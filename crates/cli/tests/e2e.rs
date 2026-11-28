@@ -9057,6 +9057,224 @@ fn npm_proxy_answers_dist_tags_from_its_packument() {
     );
 }
 
+/// An npm proxy's packument, read from the proxy or through a group,
+/// has an ETag of the body it sends, as a hosted registry's has: a HEAD
+/// has the GET's headers, and an If-None-Match it matches (weakly too,
+/// in a list, or `*`) is answered 304 with that ETag and Cache-Control,
+/// by GET and HEAD; another tag gets the document.
+#[test]
+fn npm_proxy_packument_is_revalidated_by_its_etag() {
+    let s = Server::start();
+    let doc = json!({
+        "name": "hello",
+        "versions": {"1.0.0": {"name": "hello", "version": "1.0.0",
+            "dist": {"tarball": "http://upstream.invalid/hello/-/hello-1.0.0.tgz"}}},
+        "dist-tags": {"latest": "1.0.0"},
+    })
+    .to_string()
+    .into_bytes();
+    let (port, log) = stub_upstream_log(0, vec![("/hello".into(), doc)]);
+    s.cli(&[
+        "repo",
+        "create",
+        "np",
+        "-f",
+        "npm",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream=http://127.0.0.1:{port}/"),
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "ng",
+        "-f",
+        "npm",
+        "-k",
+        "group",
+        "-s",
+        "members=np",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    let c = reqwest::blocking::Client::new();
+    // Status, (content-type, cache-control, etag, content-length), body.
+    let ask = |head: bool, p: &str, inm: Option<&str>| {
+        let mut b = if head {
+            c.head(s.url(p))
+        } else {
+            c.get(s.url(p))
+        };
+        if let Some(t) = inm {
+            b = b.header("if-none-match", t);
+        }
+        let r = b.send().unwrap();
+        let h = |k: &str| {
+            r.headers()
+                .get(k)
+                .map_or(String::new(), |v| v.to_str().unwrap().to_string())
+        };
+        let hs = [
+            h("content-type"),
+            h("cache-control"),
+            h("etag"),
+            h("content-length"),
+        ];
+        (r.status().as_u16(), hs, r.text().unwrap())
+    };
+    let mut tags = Vec::new();
+    for p in ["/np/hello", "/ng/hello"] {
+        let (st, hs, body) = ask(false, p, None);
+        let etag = format!("\"{}\"", pkgpod_base::Digest::of(body.as_bytes()).hex());
+        assert_eq!(st, 200, "GET {p}: {body}");
+        assert_eq!(
+            hs,
+            [
+                "application/json".to_string(),
+                "no-cache".into(),
+                etag.clone(),
+                body.len().to_string(),
+            ],
+            "GET {p}"
+        );
+        assert_eq!(
+            ask(true, p, None),
+            (200, hs.clone(), String::new()),
+            "HEAD {p}"
+        );
+        let weak = format!("W/{etag}");
+        let listed = format!("\"other\", {etag}");
+        for (inm, want) in [
+            (etag.as_str(), 304),
+            ("*", 304),
+            (weak.as_str(), 304),
+            (listed.as_str(), 304),
+            ("\"other\"", 200),
+        ] {
+            for head in [false, true] {
+                let (st, got, rest) = ask(head, p, Some(inm));
+                let want_body = if want == 200 && !head { &body } else { "" };
+                assert_eq!(
+                    (st, &got[1..3], rest.as_str()),
+                    (want, &hs[1..3], want_body),
+                    "If-None-Match {inm} {p} head {head}"
+                );
+            }
+        }
+        tags.push(etag);
+    }
+    // The group's packument names its own tarball URLs: another body,
+    // another tag. Both were read from what the proxy kept.
+    assert_ne!(tags[0], tags[1]);
+    assert_eq!(*log.lock().unwrap(), ["/hello"], "upstream asked");
+}
+
+/// What a proxy serves of the documents it keeps is marked used when it
+/// is read, as a file it keeps is: an npm packument, a package's
+/// dist-tags (read from its packument's row) and a pypi project page,
+/// so the cache's last use (the console's, and the order in which the
+/// least used are evicted) sees them read.
+#[test]
+fn proxy_documents_read_are_marked_used() {
+    let s = Server::start();
+    let packument = |name: &str| {
+        json!({
+            "name": name,
+            "versions": {"1.0.0": {"name": name, "version": "1.0.0"}},
+            "dist-tags": {"latest": "1.0.0"},
+        })
+        .to_string()
+        .into_bytes()
+    };
+    let port = stub_upstream_on(
+        0,
+        vec![
+            ("/hello".into(), packument("hello")),
+            ("/tagged".into(), packument("tagged")),
+            (
+                "/simple/hello/".into(),
+                pypi_doc("hello", "hello-1.0.0.tar.gz"),
+            ),
+        ],
+    );
+    for (name, format, upstream) in [
+        ("np", "npm", format!("http://127.0.0.1:{port}/")),
+        ("pp", "pypi", format!("http://127.0.0.1:{port}/simple/")),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            format,
+            "-k",
+            "proxy",
+            "-s",
+            &format!("upstream={upstream}"),
+            "-s",
+            "public=true",
+        ])
+        .unwrap();
+    }
+    // A row's (fetched, used), as the cache lists it (the marks of use
+    // are written then).
+    let row = |repo: &str, path: &str| {
+        let v = s.json(&["cache", repo]);
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == path)
+            .map(|r| (r["fetched"].as_i64().unwrap(), r["used"].as_i64().unwrap()))
+            .unwrap_or_else(|| panic!("{repo} {path}: {v}"))
+    };
+    let ok = |p: &str| {
+        let r = reqwest::blocking::get(s.url(p)).unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{p}");
+    };
+    for (repo, fetch, read, path) in [
+        ("np", "/np/hello", "/np/hello", "hello"),
+        (
+            "np",
+            "/np/tagged",
+            "/np/-/package/tagged/dist-tags",
+            "tagged",
+        ),
+        (
+            "pp",
+            "/pp/simple/hello/",
+            "/pp/simple/hello/",
+            "simple/hello/",
+        ),
+    ] {
+        ok(fetch);
+        let (fetched, used) = row(repo, path);
+        // Read in a later second than its last use, from the cache.
+        while pkgpod_base_now() <= used {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ok(read);
+        // Marked once the answer is sent: soon after.
+        let t = Instant::now();
+        let mut now = row(repo, path);
+        while now.1 == used && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(100));
+            now = row(repo, path);
+        }
+        assert_eq!(now.0, fetched, "{read}: {path} fetched again");
+        assert!(
+            now.1 > used,
+            "{read}: {path} not marked used: used {} as before the read",
+            now.1
+        );
+    }
+}
+
 /// An npm, cargo or go group's address answers the group's own note:
 /// how many members it lists and how a client reads through it, the
 /// same to every caller who may read it, with no member's name, no
@@ -16139,6 +16357,83 @@ fn files_proxy() {
     // Downloads counted by path.
     let d = s.json(&["downloads", "p"]);
     assert!(d.to_string().contains("img/disk.qcow2"), "{d}");
+}
+
+/// A files proxy's HEAD of a file it has not kept (asked of the
+/// upstream by HEAD, nothing fetched) has the headers its GET then has,
+/// streamed through: the length, the type (bytes where the upstream
+/// gives none), asked for again each time, sandboxed. A directory's
+/// HEAD has its GET's headers and no body.
+#[test]
+fn files_proxy_head_says_what_its_get_does() {
+    let s = Server::start();
+    let port = stub_upstream_on(
+        0,
+        vec![
+            (
+                "/".into(),
+                b"<html><body><a href=\"a.bin\">a.bin</a></body></html>\n".to_vec(),
+            ),
+            ("/a.bin".into(), b"hello bytes\n".to_vec()),
+        ],
+    );
+    s.cli(&[
+        "repo",
+        "create",
+        "fp",
+        "-f",
+        "files",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream=http://127.0.0.1:{port}/"),
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    let c = reqwest::blocking::Client::new();
+    // Every header but the date, in order.
+    let headers = |r: &reqwest::blocking::Response| {
+        let mut v: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| *k != "date")
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        v.sort();
+        v
+    };
+    let r = c.head(s.url("/fp/a.bin")).send().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let head = headers(&r);
+    assert!(!s.cli(&["cache", "fp"]).unwrap().contains("a.bin"));
+    let r = c.get(s.url("/fp/a.bin")).send().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let get = headers(&r);
+    assert_eq!(r.bytes().unwrap().as_ref(), b"hello bytes\n");
+    for (k, v) in [
+        ("cache-control", "no-cache"),
+        ("content-length", "12"),
+        ("content-type", "application/octet-stream"),
+    ] {
+        assert!(get.contains(&(k.into(), v.into())), "GET {k}: {get:?}");
+    }
+    assert_eq!(head, get, "the HEAD of a file not kept, and its GET");
+    for p in ["/fp/", "/fp/?sort=size&order=desc"] {
+        let r = c.get(s.url(p)).send().unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{p}");
+        let get = headers(&r);
+        let page = r.text().unwrap();
+        assert!(page.contains("a.bin"), "{p}: {page}");
+        let r = c.head(s.url(p)).send().unwrap();
+        assert_eq!(r.status().as_u16(), 200, "HEAD {p}");
+        assert_eq!(headers(&r), get, "HEAD {p}");
+        assert!(
+            get.contains(&("content-length".into(), page.len().to_string())),
+            "{p}: {get:?}"
+        );
+        assert_eq!(r.text().unwrap(), "", "HEAD {p}");
+    }
 }
 
 /// `.HEADER.md` and `.FOOTER.md` in a files repository's directory are

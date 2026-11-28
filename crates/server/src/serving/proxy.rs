@@ -1364,6 +1364,8 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 "the upstream's document is not JSON".into(),
             );
         };
+        // Read, as a file served from here is.
+        used(&app, &r.name, &a.path);
         if tags.is_some() {
             return match v.get("dist-tags").filter(|t| t.is_object()) {
                 Some(t) => npm_tags_reply(t),
@@ -1381,22 +1383,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 }
             }
         }
-        // A HEAD says the GET's length, without its body.
-        let body = v.to_string();
-        let len = body.len();
-        let mut resp = Response::new(if method == Method::HEAD {
-            Body::empty()
-        } else {
-            Body::from(body)
-        });
-        let h = resp.headers_mut();
-        h.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        return resp;
+        return npm_packument(req.headers(), method == Method::HEAD, v.to_string());
     }
     if r.format == "pypi" && a.kind == CacheKind::Meta {
         let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
@@ -1406,6 +1393,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 "the upstream's project page is not PEP 691 JSON".into(),
             );
         };
+        used(&app, &r.name, &a.path);
         // JSON or HTML as Accept weighs them, as at a hosted repository.
         let accept = req
             .headers()
@@ -1430,11 +1418,18 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     if a.count {
         app.stats.named(counts, &resp, &r.name, &a.name, &a.version);
     }
-    let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
+    used(&app, &r.name, &a.path);
+    resp
+}
+
+/// Notes that `repo`'s cache row at `path` was served now, without
+/// holding up the answer (the marks are written together later): the
+/// cache's last use, which the console shows and evictions go by.
+fn used(app: &Arc<App>, repo: &str, path: &str) {
+    let (app2, name, path) = (app.clone(), repo.to_string(), path.to_string());
     tokio::spawn(async move {
         let _ = tokio::task::spawn_blocking(move || app2.engine.cache_used(&name, &path)).await;
     });
-    resp
 }
 
 /// A prefetch's state for a path the server refuses as a request's.
@@ -1546,6 +1541,42 @@ fn pypi_page(v: &Value, base: &str, project: &str, json: bool, head: bool) -> Re
     r
 }
 
+/// A package's packument `body` (its tarballs through here), as the
+/// hosted registry answers its own, to a request with headers `h`:
+/// JSON, asked for again each time, with an ETag of the body sent (a
+/// 304, with that ETag and the Cache-Control, to an If-None-Match it
+/// matches, or `*`), a HEAD having the GET's headers.
+fn npm_packument(h: &axum::http::HeaderMap, head: bool, body: String) -> Response {
+    let etag = format!("\"{}\"", Digest::of(body.as_bytes()).hex());
+    let fresh = h
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| crate::serving::inm_matches(v, &etag));
+    let mut r = if fresh {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        let len = body.len();
+        let mut r = Response::new(if head {
+            Body::empty()
+        } else {
+            Body::from(body)
+        });
+        let h = r.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        r
+    };
+    let h = r.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, v);
+    }
+    r
+}
+
 /// A package's dist-tags, as the hosted registry answers them: JSON,
 /// asked for again each time, a HEAD saying its length.
 fn npm_tags_reply(t: &Value) -> Response {
@@ -1594,7 +1625,8 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
     };
     let head = req.method() == Method::HEAD;
     if at.rel.is_empty() || at.raw_path.ends_with('/') {
-        return files_listing(&app, &r, &up, &at, req.uri().query().unwrap_or("")).await;
+        let query = req.uri().query().unwrap_or("");
+        return files_listing(&app, &r, &up, &at, query, head).await;
     }
     let Some(a) = files(&at.rel) else {
         return status(StatusCode::NOT_FOUND);
@@ -1632,22 +1664,23 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         // Not kept: what the upstream says of it, nothing fetched.
         return match client().head(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                // Its length as the upstream says it, or none, as its
-                // GET (streamed as it comes) then says none: a body of no
-                // known size, never sent to a HEAD, where an empty one
-                // would say 0.
+                // The headers its GET, streamed through, then has. Its
+                // length as the upstream's Content-Length says it (the
+                // answer to a HEAD has no body to measure), or none, as
+                // that GET then says none: a body of no known size,
+                // never sent to a HEAD, where an empty one would say 0.
+                let h = |k: header::HeaderName| {
+                    resp.headers()
+                        .get(k)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let length = h(header::CONTENT_LENGTH).parse::<u64>().ok();
                 let none = futures_util::stream::empty::<std::io::Result<axum::body::Bytes>>();
                 let mut out = Response::new(Body::from_stream(none));
-                for k in [
-                    header::CONTENT_LENGTH,
-                    header::CONTENT_TYPE,
-                    header::LAST_MODIFIED,
-                ] {
-                    if let Some(v) = resp.headers().get(&k) {
-                        out.headers_mut().insert(k, v.clone());
-                    }
-                }
-                crate::serving::sandbox(out.headers_mut());
+                let (ct, lm) = (h(header::CONTENT_TYPE), h(header::LAST_MODIFIED));
+                streamed_headers(out.headers_mut(), length, &ct, &lm);
                 out
             }
             Ok(resp) if matches!(resp.status().as_u16(), 404 | 410) => {
@@ -2058,10 +2091,7 @@ async fn files_kept(
         resp.headers_mut().insert(header::CONTENT_TYPE, v);
     }
     app.stats.named(counts, &resp, &r.name, &a.name, "");
-    let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
-    tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || app2.engine.cache_used(&name, &path)).await;
-    });
+    used(app, &r.name, &a.path);
     resp
 }
 
@@ -2216,37 +2246,46 @@ async fn files_stream(
         }
     });
     let mut out = Response::new(Body::from_stream(body));
-    let hs = out.headers_mut();
+    streamed_headers(out.headers_mut(), length, &ct, &lm);
+    out
+}
+
+/// The headers of a file streamed from the upstream as it arrives (the
+/// length, type and time the upstream says, `ct` and `lm` empty where
+/// it says none), and so of a HEAD of a file not kept: its length if
+/// known, its type or bytes, its time, asked for again each time (it is
+/// not yet what is kept), sandboxed.
+fn streamed_headers(hs: &mut axum::http::HeaderMap, length: Option<u64>, ct: &str, lm: &str) {
     if let Some(n) = length {
         hs.insert(header::CONTENT_LENGTH, HeaderValue::from(n));
     }
     if let Ok(v) = HeaderValue::from_str(if ct.is_empty() {
         "application/octet-stream"
     } else {
-        &ct
+        ct
     }) {
         hs.insert(header::CONTENT_TYPE, v);
     }
-    if let Ok(v) = HeaderValue::from_str(&lm)
+    if let Ok(v) = HeaderValue::from_str(lm)
         && !lm.is_empty()
     {
         hs.insert(header::LAST_MODIFIED, v);
     }
     hs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     crate::serving::sandbox(hs);
-    out
 }
 
 /// A directory of the upstream, listed as pkgpod lists its own: the
 /// upstream's HTML listing (kept as metadata) read for its entries; a
-/// file kept here shows its size. A HEAD's page is made whole too: the
-/// router says its length and sends no body.
+/// file kept here shows its size. A HEAD (`head`) has the GET's
+/// headers, its length too, and no body.
 async fn files_listing(
     app: &Arc<App>,
     r: &RepoInfo,
     up: &Upstream,
     at: &At,
     query: &str,
+    head: bool,
 ) -> Response {
     let dir = if at.rel.is_empty() {
         String::new()
@@ -2258,7 +2297,7 @@ async fn files_listing(
             &at.raw_path,
             entries,
             query,
-            false,
+            head,
             &Default::default(),
             None,
         ),
