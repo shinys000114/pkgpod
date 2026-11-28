@@ -494,33 +494,64 @@ async fn searched(r: Response) -> Searched {
     }
 }
 
-/// Groups a member of which could not be asked a moment ago, and until
-/// when (see [`member_failed`]).
+/// What groups' members could not be asked or read a moment ago, and
+/// until when: a group's own name marks a member it could not ask (see
+/// [`member_failed`]), a [`union_mark`] a member its union could not
+/// read.
 fn failing() -> &'static Mutex<HashMap<String, i64>> {
     static F: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
     F.get_or_init(Default::default)
 }
 
-/// Group `g`'s answer where its member `member` could not be asked for
-/// `asked`: its own 502, which names neither the member nor its
-/// upstream, the same to every reader. Why (`e`, which may name its
-/// upstream) is logged, the operator's. Once a while per group, as a
-/// proxy's slow upstream is told (a caller may send such requests as
-/// fast as it likes); `asked` comes from the request's path, decoded,
-/// and `e` may quote it, so both are written with their control
+/// Logs that group `g`'s member `member` could not be `what` (asked,
+/// listed, searched) for `asked`, as `e` says: once a while for `mark`
+/// in [`failing`], as a proxy's slow upstream is told (a caller may
+/// send such requests as fast as it likes). `asked` comes from the
+/// request (its path, decoded; a search's query) and `e` may quote it
+/// or the member's upstream, so both are written with their control
 /// characters escaped: a newline in them does not start a line of the
 /// log.
-fn member_failed(g: &str, member: &str, asked: &str, e: &str) -> Response {
-    if crate::serving::proxy::once_a_while(failing(), g, pkgpod_base::now()) {
+fn warn_failed(mark: &str, g: &str, member: &str, what: &str, asked: &str, e: &str) {
+    if crate::serving::proxy::once_a_while(failing(), mark, pkgpod_base::now()) {
         tracing::warn!(
-            "{g}: its member {member} could not be asked for {asked:?}: {}",
+            "{g}: its member {member} could not be {what} for {asked:?}: {}",
             e.escape_debug()
         );
     }
+}
+
+/// Group `g`'s answer where its member `member` could not be asked for
+/// `asked`: its own 502, which names neither the member nor its
+/// upstream, the same to every reader. Why (`e`, which may name its
+/// upstream) is logged, the operator's, once a while per group (see
+/// [`warn_failed`]): a group stops at the first member that fails.
+fn member_failed(g: &str, member: &str, asked: &str, e: &str) -> Response {
+    warn_failed(g, g, member, "asked", asked, e);
     text(
         StatusCode::BAD_GATEWAY,
         format!("{g}: a member could not be asked"),
     )
+}
+
+/// The mark in [`failing`] of group `g`'s member `member` that a union
+/// could not read: one per member, beside the group's own. A union goes
+/// on past a member it could not read, so several may fail in one
+/// request: the group's mark, renewed by each failure, would tell the
+/// first alone, and while it failed, no other that came to fail; nor
+/// would a member that could not be asked be told while a union failed,
+/// or the other way round. Of configured names alone, so a caller
+/// asking other paths makes no more of them; the space is in no
+/// repository's name, so it is never a group's own mark.
+fn union_mark(g: &str, member: &str) -> String {
+    format!("{g} {member}")
+}
+
+/// Logs that group `g`'s union could not read its member `member`
+/// for `asked`, the request in the group, as `e` says (see
+/// [`warn_failed`]): once a while per group and member. The answer
+/// names no member, as the Name arm's does; it says it is incomplete.
+fn union_failed(g: &str, member: &str, what: &str, asked: &str, e: &str) {
+    warn_failed(&union_mark(g, member), g, member, what, asked, e);
 }
 
 /// Member `member`'s answer `r` to `asked`, the request's path, as
@@ -640,6 +671,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             // proxy's from its upstream.
             let mut out: Vec<ListEntry> = Vec::new();
             let mut any = false;
+            let dir = format!("{}/", at.rel.join("/"));
             let (ms, mut unread) = unioned(&Ask::Listing, ms);
             for m in &ms {
                 let es = if m.repo.kind == Kind::Proxy && m.repo.format == "files" {
@@ -664,13 +696,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                     Ok(None) => {}
                     Err(e) => {
                         unread.failed += 1;
-                        // The operator's, as the Name arm's: the answer
-                        // names no member.
-                        tracing::warn!(
-                            "{}: its member {} could not be listed: {e}",
-                            g.name,
-                            m.repo.name
-                        );
+                        union_failed(&g.name, &m.repo.name, "listed", &dir, &e);
                     }
                 }
             }
@@ -691,7 +717,9 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                     .into_response();
             }
             let (app2, rel) = (app.clone(), at.rel.clone());
+            let dir = format!("{}/", at.rel.join("/"));
             let (ms, mut unread) = unioned(&Ask::PypiRoot, ms);
+            let who: Vec<String> = ms.iter().map(|m| m.repo.name.clone()).collect();
             let read = tokio::task::spawn_blocking(move || {
                 ms.iter()
                     .map(|m| {
@@ -703,9 +731,8 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             .await
             .unwrap_or_else(|e| {
                 // None read: the list is empty, as it was.
-                tracing::warn!("{}: its members could not be listed: {e}", g.name);
-                unread.failed = unread.of;
-                Vec::new()
+                let e = e.to_string();
+                who.into_iter().map(|m| (m, Err(e.clone()))).collect()
             });
             let mut names: Vec<String> = Vec::new();
             for (m, es) in read {
@@ -715,7 +742,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                     }
                     Err(e) => {
                         unread.failed += 1;
-                        tracing::warn!("{}: its member {m} could not be listed: {e}", g.name);
+                        union_failed(&g.name, &m, "listed", &dir, &e);
                     }
                 }
             }
@@ -743,6 +770,10 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 headers: again.headers.clone(),
             };
             let mut hits: Vec<Value> = Vec::new();
+            let sought = match at.rel.join("/") {
+                p if query.is_empty() => p,
+                p => format!("{p}?{query}"),
+            };
             let (ms, mut unread) = unioned(&Ask::Search, ms);
             for m in ms {
                 let member = m.repo.name.clone();
@@ -751,10 +782,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                     Searched::Not => continue,
                     Searched::Failed(e) => {
                         unread.failed += 1;
-                        tracing::warn!(
-                            "{}: its member {member} could not be searched: {e}",
-                            g.name
-                        );
+                        union_failed(&g.name, &member, "searched", &sought, &e);
                         continue;
                     }
                 };
@@ -1780,6 +1808,126 @@ mod tests {
             warned,
             [
                 r#"grpname: its member grpname-up could not be asked for "org/acme/hello/1.0.0/hello-1.0.0.jar": it answered 502 Bad Gateway"#
+            ],
+        );
+    }
+
+    /// The warnings of `w` about group `g`, in order.
+    fn warned_of(w: &Warned, g: &str) -> Vec<String> {
+        let of = format!("{g}: ");
+        let all = w.0.lock().unwrap();
+        all.iter().filter(|m| m.starts_with(&of)).cloned().collect()
+    }
+
+    /// A member a group's union could not read is logged on one line,
+    /// as one that could not be asked is: with what was asked, whose
+    /// directory comes from the request's path, decoded, so a newline
+    /// in it is escaped, not written into the log.
+    #[tokio::test]
+    async fn a_group_logs_a_union_s_failed_member_on_one_line() {
+        use crate::serving::proxy::tests::{app, proxy_repo, reply, stub};
+        use tracing_subscriber::layer::SubscriberExt;
+        let w = Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        let (_d, app) = app();
+        let up = stub(|_, _, c| reply(c, "500 Internal Server Error", b""));
+        proxy_repo(&app, "grpul-esc-up", "files", &up);
+        made(&app, "grpul-esc", "files", true, Some(&["grpul-esc-up"]));
+        let (st, ..) = answer(&app, Method::GET, "/grpul-esc/hello%0Aforged/").await;
+        assert_eq!(st, 404);
+        let got = warned_of(&w, "grpul-esc");
+        assert_eq!(
+            got,
+            [format!(
+                r#"grpul-esc: its member grpul-esc-up could not be listed for "hello\nforged/": the upstream answered 500 Internal Server Error for {up}hello%0Aforged/"#
+            )],
+        );
+        assert!(!got[0].contains(['\n', '\r']), "{got:?}");
+    }
+
+    /// A union's member logged writes its error escaped too, as it may
+    /// quote the request or the member's upstream: made up here, as no
+    /// member's error holds a control character today (a proxy asks
+    /// its upstream for the path percent-encoded). A search is logged
+    /// with its query, which the caller wrote.
+    #[test]
+    fn a_group_logs_a_union_s_member_s_error_escaped() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let w = Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        let (g, m) = ("grpul-err", "grpul-err-pub");
+        let asked = "-/v1/search?text=hello\u{7f}";
+        union_failed(g, m, "searched", asked, "it said no\nforged: \u{1b}[2J");
+        assert_eq!(
+            warned_of(&w, g),
+            [
+                r#"grpul-err: its member grpul-err-pub could not be searched for "-/v1/search?text=hello\u{7f}": it said no\nforged: \u{1b}[2J"#
+            ],
+        );
+    }
+
+    /// A member a group's union could not read is logged once a while,
+    /// as one that could not be asked is, but under a mark of its own
+    /// for each member: several fail in one request, as the union goes
+    /// on past them, and each is told; a later listing, of the same
+    /// directory or another, is not. Neither mark keeps the other's
+    /// failure untold.
+    #[tokio::test]
+    async fn a_group_logs_a_union_s_failed_members_once_a_while() {
+        use crate::serving::proxy::tests::{app, proxy_repo, reply, stub};
+        use tracing_subscriber::layer::SubscriberExt;
+        let w = Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        let (_d, app) = app();
+        let up = stub(|_, _, c| reply(c, "500 Internal Server Error", b""));
+        for p in ["grpul-once-a", "grpul-once-b", "grpul-other-up"] {
+            proxy_repo(&app, p, "files", &up);
+        }
+        made(&app, "grpul-once-pub", "files", true, None);
+        let ms = ["grpul-once-a", "grpul-once-b", "grpul-once-pub"];
+        made(&app, "grpul-once", "files", true, Some(&ms));
+        made(
+            &app,
+            "grpul-other",
+            "files",
+            true,
+            Some(&["grpul-other-up"]),
+        );
+        for p in [
+            "/grpul-once/dir/a.txt",
+            "/grpul-once/",
+            "/grpul-once/dir/",
+            "/grpul-once/",
+            "/grpul-once/dir/a.txt",
+            "/grpul-other/",
+            "/grpul-other/",
+            "/grpul-other/a.txt",
+        ] {
+            answer(&app, Method::GET, p).await;
+        }
+        let listed = |g: &str, m: &str| {
+            format!(
+                r#"{g}: its member {m} could not be listed for "/": the upstream answered 500 Internal Server Error for {up}"#
+            )
+        };
+        let asked = |g: &str, m: &str, p: &str| {
+            format!(
+                r#"{g}: its member {m} could not be asked for "{p}": it answered 502 Bad Gateway"#
+            )
+        };
+        assert_eq!(
+            warned_of(&w, "grpul-once"),
+            [
+                asked("grpul-once", "grpul-once-a", "dir/a.txt"),
+                listed("grpul-once", "grpul-once-a"),
+                listed("grpul-once", "grpul-once-b"),
+            ],
+        );
+        assert_eq!(
+            warned_of(&w, "grpul-other"),
+            [
+                listed("grpul-other", "grpul-other-up"),
+                asked("grpul-other", "grpul-other-up", "a.txt"),
             ],
         );
     }
