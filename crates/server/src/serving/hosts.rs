@@ -583,16 +583,24 @@ mod tests {
     /// A public repository's readers need no token: its How to use on a
     /// host page has no line that asks for one, in either spelling of
     /// the placeholder, nor what is left of such an instruction (a
-    /// login that is pasted a token, Maven's <server> entry, Terraform's
+    /// login that is given a token, Maven's <server> entry, Terraform's
     /// credentials block), whatever its format and kind. A private
-    /// repository's keeps its token lines.
+    /// repository is not listed to one who may not read it; to one who
+    /// may, its row keeps its token lines.
     #[test]
     fn a_public_repository_s_host_usage_asks_for_no_token() {
         let (_d, app) = app();
-        let list = of_every_kind(&app, "", true);
+        let public = of_every_kind(&app, "", true);
         let private = of_every_kind(&app, "-priv", false);
+        let list: Vec<(String, String)> = public.iter().chain(&private).cloned().collect();
         let anon = rows(&app, &Caller::anonymous(), "pkg.example.org", &list);
-        assert_eq!(anon.len(), list.len());
+        let mut names: Vec<&str> = public.iter().map(|(_, n)| n.as_str()).collect();
+        names.sort();
+        assert_eq!(
+            anon.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            names,
+            "the private ones are not listed"
+        );
         let mut asks = Vec::new();
         for r in &anon {
             for (l, t) in &r.uses {
@@ -648,7 +656,8 @@ mod tests {
             }),
             scope: None,
         };
-        let all = rows(&app, &admin, "pkg.example.org", &private);
+        let all = rows(&app, &admin, "pkg.example.org", &list);
+        assert_eq!(all.len(), list.len(), "an admin is shown every one");
         let xml = text(uses(&all, "maven-hosted-priv"), "~/.m2/settings.xml");
         assert!(
             xml.contains(

@@ -10786,7 +10786,7 @@ fn group_of_cargo_registries() {
     };
     let (ok, out) = search(Some(&gt));
     assert!(ok && found(&out), "cargo search: {out}");
-    // cargo login as How to use says (a token pasted, here on stdin),
+    // cargo login as How to use says (the token on its stdin),
     // into cargo's own credentials: its search then sends that token.
     let (ok, out) = cargo_with(
         &home,
