@@ -1734,6 +1734,13 @@ pub fn human(n: u64) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The pages [`listing_html`] made on this thread: a test's count of
+    /// what an answer costs.
+    pub(crate) static LISTINGS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A directory listing in the manner of Caddy's file browser:
 /// breadcrumb, directories first, name / size / modified, sortable;
 /// `incomplete`, a line under the header.
@@ -1744,6 +1751,8 @@ pub fn listing_html(
     notes: &crate::ops::notes::Notes,
     incomplete: Option<&str>,
 ) -> String {
+    #[cfg(test)]
+    LISTINGS_MADE.with(|n| n.set(n.get() + 1));
     entries.sort_by(|a, b| {
         let o = match key {
             "size" => a.size.cmp(&b.size),

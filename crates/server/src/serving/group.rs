@@ -20,6 +20,7 @@
 //! (anonymous readers of a public group only its public members), and
 //! downloads count on the member. Publishing goes to a member.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -339,32 +340,55 @@ fn decoded(s: &str) -> String {
         .into_owned()
 }
 
-/// The page of a search the caller asks for, as (first hit, hits),
-/// with the hosted search's defaults and limits: npm's from (0) and
-/// size (20, 1 to 250); cargo's per_page (10, 1 to 100) and page (from
-/// 1, as crates.io counts).
-fn search_page(format: &str, query: &str) -> (usize, usize) {
-    if format == "npm" {
-        let q = pkgpod_proto::query::params(query);
-        let s = |k: &str| q.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let size: usize = s("size").parse().unwrap_or(20).clamp(1, NPM_SEARCH_MAX);
-        let from: usize = s("from").parse().unwrap_or(0);
-        return (from, size);
+/// Part `p` of a search's query as the format's hosted search reads it:
+/// its key and its value (not decoded), if it reads one. npm's search
+/// reads its query as params ([`pkgpod_proto::query::params`]: the key
+/// percent-decoded, a part without `=` a key of `true`); cargo's
+/// matches a key as given, of a part with `=` alone. The caller's page
+/// and the parts not asked of the members are read by this one rule,
+/// so that a part is the caller's paging to both or to neither.
+fn search_part<'a>(format: &str, p: &'a str) -> Option<(Cow<'a, str>, &'a str)> {
+    if p.is_empty() {
+        return None;
     }
-    let (mut page, mut per_page) = (1usize, 10usize);
-    for (k, v) in query.split('&').filter_map(|p| p.split_once('=')) {
-        match k {
-            "per_page" => per_page = decoded(v).parse().unwrap_or(10).clamp(1, CARGO_SEARCH_MAX),
-            "page" => page = decoded(v).parse().unwrap_or(1).max(1),
+    if format == "npm" {
+        let (k, v) = p.split_once('=').unwrap_or((p, "true"));
+        Some((Cow::Owned(decoded(k)), v))
+    } else {
+        p.split_once('=').map(|(k, v)| (Cow::Borrowed(k), v))
+    }
+}
+
+/// The page of a search the caller asks for, as (first hit, hits),
+/// read as the hosted search reads it (see [`search_part`]), with its
+/// defaults and limits: npm's from (0) and size (20, 1 to 250); cargo's
+/// per_page (10, 1 to 100) and page (from 1, as crates.io counts). Of a
+/// repeated key, the last.
+fn search_page(format: &str, query: &str) -> (usize, usize) {
+    let npm = format == "npm";
+    let (mut from, mut page) = (0usize, 1usize);
+    let mut size: usize = if npm { 20 } else { 10 };
+    for (k, v) in query.split('&').filter_map(|p| search_part(format, p)) {
+        let v = decoded(v);
+        match (npm, k.as_ref()) {
+            (true, "from") => from = v.parse().unwrap_or(0),
+            (true, "size") => size = v.parse().unwrap_or(20).clamp(1, NPM_SEARCH_MAX),
+            (false, "page") => page = v.parse().unwrap_or(1).max(1),
+            (false, "per_page") => size = v.parse().unwrap_or(10).clamp(1, CARGO_SEARCH_MAX),
             _ => {}
         }
     }
-    ((page - 1).saturating_mul(per_page), per_page)
+    if npm {
+        (from, size)
+    } else {
+        ((page - 1).saturating_mul(size), size)
+    }
 }
 
 /// The query a member's search is asked with: the caller's without its
-/// paging, from the first hit, as many as the member answers at once.
-/// Ours come last, as a repeated key's last value is the one read.
+/// paging (the parts [`search_part`] reads as it), from the first hit,
+/// as many as the member answers at once. Ours come last, as a repeated
+/// key's last value is the one read.
 fn member_query(format: &str, query: &str) -> String {
     let (paging, ours): (&[&str], String) = if format == "npm" {
         (&["from", "size"], format!("from=0&size={NPM_SEARCH_MAX}"))
@@ -377,8 +401,8 @@ fn member_query(format: &str, query: &str) -> String {
     let mut kept: Vec<&str> = query
         .split('&')
         .filter(|p| {
-            let k = p.split_once('=').map_or(*p, |(k, _)| k);
-            !p.is_empty() && !paging.contains(&decoded(k).as_str())
+            !p.is_empty()
+                && !search_part(format, p).is_some_and(|(k, _)| paging.contains(&k.as_ref()))
         })
         .collect();
     kept.push(&ours);
@@ -580,10 +604,11 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         // Its body read first, whatever the answer: else the connection
         // is closed under a client still sending it.
         crate::serving::drain(req).await;
-        // A write to npm's own endpoints is 404: audit's as a hosted
-        // registry's is, dist-tag add and rm because a group takes none.
+        // A write to npm's own endpoints is the hosted registry's 404:
+        // audit's as a hosted registry's is, dist-tag add and rm because
+        // a group takes none.
         if g.format == "npm" && at.rel.first().map(String::as_str) == Some("-") {
-            return crate::serving::status(StatusCode::NOT_FOUND);
+            return crate::protocols::npm::not_found();
         }
         // The group's own words, the same to every caller: a member's
         // name would tell an anonymous writer at a public group of a
@@ -844,8 +869,8 @@ fn pypi_root(names: &[String], h: &HeaderMap, head: bool, incomplete: Option<&st
 /// an ETag of the page a GET sends, a HEAD's too, answered 304 to an
 /// If-None-Match that names it (see [`tag_of`]): the page is merged from
 /// the members anew for each request, so a client or a cache in front
-/// revalidates it by its tag, as pypi's project list. A HEAD is the
-/// listing's own, with that tag.
+/// revalidates it by its tag, as pypi's project list. The page is made
+/// once: a HEAD has the GET's headers, with that tag, and no body.
 async fn union_listing(
     path: &str,
     entries: Vec<ListEntry>,
@@ -854,24 +879,9 @@ async fn union_listing(
     head: bool,
     incomplete: Option<&str>,
 ) -> Response {
-    let listed = |es: Vec<ListEntry>, head: bool| {
-        crate::serving::listing(path, es, query, head, &Default::default(), incomplete)
-    };
-    // The page a GET sends, for its tag; a HEAD is listed again.
-    let again: Vec<ListEntry> = if head {
-        entries
-            .iter()
-            .map(|e| ListEntry {
-                name: e.name.clone(),
-                dir: e.dir,
-                size: e.size,
-                modified: e.modified,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let (parts, body) = listed(entries, false).into_parts();
+    let listed =
+        crate::serving::listing(path, entries, query, false, &Default::default(), incomplete);
+    let (parts, body) = listed.into_parts();
     let page = axum::body::to_bytes(body, usize::MAX)
         .await
         .unwrap_or_default();
@@ -879,7 +889,7 @@ async fn union_listing(
     let r = if fresh {
         StatusCode::NOT_MODIFIED.into_response()
     } else if head {
-        listed(again, true)
+        Response::from_parts(parts, Body::empty())
     } else {
         Response::from_parts(parts, Body::from(page))
     };
@@ -955,9 +965,11 @@ pub fn check_members(
         // "no repository <m>", as everywhere a name is not there or who
         // asks may not read it: what it is is told only to its readers.
         let r = app.repo_for(who, m, Role::Read)?;
+        // No article: a format's name takes "an" or "a" as it is
+        // spoken (an npm, an rpm, a nuget), not as it is spelt.
         if r.format != format {
             return Err(crate::Error::Invalid(format!(
-                "{m} is a {} repository, not {format}",
+                "{m} is of format {}, not {format}",
                 r.format
             )));
         }
@@ -1295,6 +1307,86 @@ mod tests {
         let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
         let v: Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(v, json!({"crates": [{"name": "d"}], "meta": {"total": 4}}));
+    }
+
+    /// A group reads a search's keys by one rule, the hosted search's:
+    /// a part it takes as the caller's page is the one it does not ask
+    /// its members. npm's keys are percent-decoded, a part without `=`
+    /// one too (as every query read as params); cargo's are as given,
+    /// of a part with `=` alone, so `pa%67e=2` or a bare `per_page` is
+    /// no paging and is asked on.
+    #[test]
+    fn a_group_reads_a_search_s_keys_as_the_hosted_search() {
+        for (f, q, want) in [
+            ("cargo", "pa%67e=2&q=x", "pa%67e=2&q=x&per_page=100"),
+            ("cargo", "q=x&page=2&per_page", "q=x&per_page&per_page=100"),
+            ("npm", "fro%6D=5&text=x&size", "text=x&from=0&size=250"),
+        ] {
+            assert_eq!(member_query(f, q), want, "{f} {q}");
+        }
+        for (f, q, want) in [
+            ("cargo", "pa%67e=2&per_pag%65=5", (0, 10)),
+            ("cargo", "page&per_page=3", (0, 3)),
+            ("npm", "fro%6D=5&si%7Ae=3", (5, 3)),
+            ("npm", "from=4&size=3&size", (4, 20)),
+        ] {
+            assert_eq!(search_page(f, q), want, "{f} {q}");
+        }
+    }
+
+    /// A union's listing is made once, for a HEAD too: the HEAD has the
+    /// GET's headers (its ETag, Content-Length, the CSP...) and sends
+    /// no body, and an If-None-Match naming the tag is answered 304.
+    #[tokio::test]
+    async fn a_group_s_listing_is_made_once_for_a_head_too() {
+        let entries = || {
+            vec![
+                ListEntry {
+                    name: "a.txt".into(),
+                    dir: false,
+                    size: Some(3),
+                    modified: None,
+                },
+                ListEntry {
+                    name: "d".into(),
+                    dir: true,
+                    size: None,
+                    modified: None,
+                },
+            ]
+        };
+        let made = || crate::serving::LISTINGS_MADE.with(|n| n.get());
+        let mut got = Vec::new();
+        for head in [false, true] {
+            let before = made();
+            let r = union_listing("/g/", entries(), "", &HeaderMap::new(), head, None).await;
+            assert_eq!(made() - before, 1, "pages made for head {head}");
+            let (parts, body) = r.into_parts();
+            let b = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            got.push((parts.status, parts.headers, b));
+        }
+        let ((st, get, page), (head_st, head, sent)) = (&got[0], &got[1]);
+        assert_eq!((st, get), (head_st, head));
+        assert!(!page.is_empty() && sent.is_empty(), "{sent:?}");
+        for k in [
+            header::ETAG,
+            header::CONTENT_LENGTH,
+            header::CONTENT_SECURITY_POLICY,
+            header::CONTENT_TYPE,
+        ] {
+            assert!(head.contains_key(&k), "{k}");
+        }
+        assert_eq!(head[header::CONTENT_LENGTH], page.len().to_string());
+        let mut inm = HeaderMap::new();
+        inm.insert(header::IF_NONE_MATCH, head[header::ETAG].clone());
+        for head_asked in [false, true] {
+            let r = union_listing("/g/", entries(), "", &inm, head_asked, None).await;
+            assert_eq!(
+                (r.status(), &r.headers()[header::ETAG]),
+                (StatusCode::NOT_MODIFIED, &head[header::ETAG]),
+                "head {head_asked}"
+            );
+        }
     }
 
     /// pypi's project list at a group, HTML or JSON as asked: it says
@@ -1986,6 +2078,67 @@ mod tests {
         }
         for path in ["/grpnote-priv", "/grpnote-priv/"] {
             assert_eq!(answer(&app, Method::GET, path).await.0, 401, "{path}");
+        }
+    }
+
+    /// A write to npm's own endpoints (under `-/`) at an npm group or
+    /// proxy is answered as a hosted registry answers `npm audit`'s:
+    /// its 404, in its JSON, of its type and Cache-Control. The proxy's
+    /// upstream is not asked.
+    #[tokio::test]
+    async fn a_group_or_proxy_answers_npm_s_own_writes_as_a_hosted_registry() {
+        use crate::serving::proxy::tests::{app, proxy_repo};
+        use tower::ServiceExt;
+        let (_d, app) = app();
+        made(&app, "grpown-pub", "npm", true, None);
+        made(&app, "grpown", "npm", true, Some(&["grpown-pub"]));
+        proxy_repo(&app, "grpown-up", "npm", "http://127.0.0.1:9/");
+        let asked = |method: Method, path: String| {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "localhost")
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let r = crate::serving::router(app).oneshot(req).await.unwrap();
+                let h = |k| {
+                    r.headers()
+                        .get(k)
+                        .map_or(String::new(), |v| v.to_str().unwrap().to_string())
+                };
+                let (st, ct, cc) = (
+                    r.status().as_u16(),
+                    h(header::CONTENT_TYPE),
+                    h(header::CACHE_CONTROL),
+                );
+                let b = axum::body::to_bytes(r.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (st, ct, cc, String::from_utf8(b.to_vec()).unwrap())
+            }
+        };
+        let audit = "-/npm/v1/security/audits/quick";
+        let hosted = asked(Method::POST, format!("/grpown-pub/{audit}")).await;
+        assert_eq!(
+            hosted,
+            (
+                404,
+                "application/json".into(),
+                "no-cache".into(),
+                r#"{"error":"Not found"}"#.into()
+            )
+        );
+        for r in ["grpown", "grpown-up"] {
+            for (m, rel) in [
+                (Method::POST, audit),
+                (Method::PUT, "-/package/hello/dist-tags/next"),
+                (Method::DELETE, "-/package/hello/dist-tags/beta"),
+            ] {
+                let got = asked(m.clone(), format!("/{r}/{rel}")).await;
+                assert_eq!(got, hosted, "{m} /{r}/{rel}");
+            }
         }
     }
 }

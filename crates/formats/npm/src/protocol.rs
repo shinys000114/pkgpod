@@ -27,7 +27,10 @@ fn reply(st: StatusCode, v: Value) -> Response {
     r
 }
 
-fn not_found() -> Response {
+/// The registry's 404, in the JSON npm reads a registry's error from:
+/// what a name, version or endpoint it does not have answers, a write
+/// to its own endpoints under `-/` at a group or a proxy too.
+pub fn not_found() -> Response {
     reply(StatusCode::NOT_FOUND, json!({"error": "Not found"}))
 }
 

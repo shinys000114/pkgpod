@@ -1270,10 +1270,11 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         // Its body read first, whatever the answer: else the connection
         // is closed under a client still sending it.
         crate::serving::drain(req).await;
-        // A write to npm's own endpoints is 404: audit's as a hosted
-        // registry's is, dist-tag add and rm because a proxy takes none.
+        // A write to npm's own endpoints is the hosted registry's 404:
+        // audit's as a hosted registry's is, dist-tag add and rm because
+        // a proxy takes none.
         if r.format == "npm" && at.rel.first().map(String::as_str) == Some("-") {
-            return status(StatusCode::NOT_FOUND);
+            return crate::protocols::npm::not_found();
         }
         // The proxy's own words, the same to every caller, as a group's:
         // its upstream's address is not told to all who may read it.

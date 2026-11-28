@@ -23,6 +23,12 @@ impl Host for crate::App {
     }
 }
 
+/// The hosted registry's 404 (see [`pkgpod_npm::protocol::not_found`]),
+/// as a group or a proxy answers a write to npm's own endpoints.
+pub(crate) fn not_found() -> Response {
+    pkgpod_npm::protocol::not_found().map(axum::body::Body::new)
+}
+
 /// npm's registry on an npm repository's address: every request
 /// there is its.
 pub(crate) struct Serving;

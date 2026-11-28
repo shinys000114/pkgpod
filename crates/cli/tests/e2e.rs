@@ -7565,7 +7565,7 @@ fn group_of_files_repositories() {
     assert!(e.contains("no repository nosuch"), "{e}");
     s.cli(&["repo", "create", "n", "-f", "npm"]).unwrap();
     let e = s.cli(&["repo", "set", "g", "members=a,n"]).unwrap_err();
-    assert!(e.contains("n is a npm repository"), "{e}");
+    assert!(e.contains("n is of format npm, not files"), "{e}");
     let e = s.cli(&["repo", "set", "g", "members=g"]).unwrap_err();
     assert!(e.contains("own member"), "{e}");
     let e = s
@@ -7813,7 +7813,7 @@ fn group_members_not_readable_are_refused_as_not_there() {
     // What u may read is said what it is.
     let (st, body) = patch(json!(["a", "rn"]));
     assert_eq!(st, 400, "{body}");
-    assert!(body.contains("rn is a npm repository, not files"), "{body}");
+    assert!(body.contains("rn is of format npm, not files"), "{body}");
     let (st, body) = patch(json!(["a", "rg"]));
     assert_eq!(st, 400, "{body}");
     assert!(
