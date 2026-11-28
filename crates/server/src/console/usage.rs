@@ -383,7 +383,7 @@ pub(crate) fn usage(
     if r.format == "pub" {
         out.push(UseLine {
             label: "Log in".into(),
-            text: format!("dart pub token add {base}   # paste a pkgpod token"),
+            text: format!("echo <token> | dart pub token add {base}"),
         });
         out.push(UseLine {
             label: "pubspec.yaml: depend".into(),
@@ -396,7 +396,7 @@ pub(crate) fn usage(
         out.push(UseLine {
             label: "A labelled version".into(),
             text: format!(
-                "hosted: {base}@<label>/\n# its own token: dart pub token add {base}@<label>/"
+                "hosted: {base}@<label>/\n# its own token: echo <token> | dart pub token add {base}@<label>/"
             ),
         });
         return out;
@@ -723,10 +723,12 @@ pub(crate) fn usage(
         } else {
             String::new()
         };
+        // The server entry is one line, as Gradle's credentials are:
+        // without_token leaves none of it to one who needs no token.
         out.push(UseLine {
             label: "~/.m2/settings.xml".into(),
             text: format!(
-                "<settings>\n  <servers>\n    <server>\n      <id>{id}</id>\n      <username>token</username>\n      <password>&lt;token&gt;</password>\n    </server>\n  </servers>\n{mirror}</settings>"
+                "<settings>\n  <servers>\n    <server><id>{id}</id><username>token</username><password>&lt;token&gt;</password></server>\n  </servers>\n{mirror}</settings>"
             ),
         });
         out.push(UseLine {
@@ -946,7 +948,7 @@ pub(crate) fn usage(
         out.push(UseLine {
             label: "Token".into(),
             text: format!(
-                "cargo login --registry {reg}   # paste a pkgpod token\n# or: export CARGO_REGISTRIES_{}_TOKEN=<token>",
+                "echo <token> | cargo login --registry {reg}\n# or: export CARGO_REGISTRIES_{}_TOKEN=<token>",
                 reg.to_ascii_uppercase().replace('-', "_")
             ),
         });
@@ -1273,8 +1275,53 @@ const TOKEN: &str = "<token>";
 const TOKEN_IN_XML: &str = "&lt;token&gt;";
 
 /// Does this How to use text ask for a token?
-pub(crate) fn asks_for_token(text: &str) -> bool {
+fn asks_for_token(text: &str) -> bool {
     text.contains(TOKEN) || text.contains(TOKEN_IN_XML)
+}
+
+/// This How to use text as one who needs no token reads it: without
+/// its lines that ask for one, nor a block (an XML element, a `{ }`
+/// block) that had nothing else in it. Each line of a token instruction
+/// is written to ask for one (a login is given the token, not told to
+/// paste it; Maven's server entry is one line), so that this drops them
+/// all and Make a token fills them all.
+pub(crate) fn without_token(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    // The blocks open here: where each starts in `kept`, and whether a
+    // line of it was dropped.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if asks_for_token(t) {
+            if let Some(b) = open.last_mut() {
+                b.1 = true;
+            }
+            continue;
+        }
+        if t.starts_with("</") || t.starts_with('}') {
+            if let Some((at, dropped)) = open.pop()
+                && dropped
+                && kept.len() == at + 1
+            {
+                kept.truncate(at);
+                if let Some(b) = open.last_mut() {
+                    b.1 = true;
+                }
+                continue;
+            }
+        } else if t.ends_with('{')
+            || (t.starts_with('<')
+                && t.ends_with('>')
+                && !t.ends_with("/>")
+                && !t.starts_with("<!")
+                && !t.starts_with("<?")
+                && t.matches('<').count() == 1)
+        {
+            open.push((kept.len(), false));
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
 }
 
 /// This How to use text with `token` where it wants one (in XML escaped
@@ -1623,7 +1670,7 @@ mod tests {
         // Its token goes with the mirror's id.
         assert!(
             xml.contains(
-                "    <server>\n      <id>maven-all</id>\n      <username>token</username>\n"
+                "  <servers>\n    <server><id>maven-all</id><username>token</username><password>&lt;token&gt;</password></server>\n  </servers>\n"
             ),
             "{xml}"
         );
@@ -1636,6 +1683,106 @@ mod tests {
         let ls = lines(&app, &hosted);
         let xml = text(&ls, "~/.m2/settings.xml");
         assert!(!xml.contains("mirror"), "{xml}");
+    }
+
+    /// A reader's copy of a How to use text has no line that asks for a
+    /// token, nor a block that held only such lines (Maven's servers,
+    /// a hosted repository's whole settings.xml, Terraform's
+    /// credentials); what else is in a block stays (Gradle's url, a
+    /// group's mirror), and a text that asks for none is as it was.
+    #[test]
+    fn usage_without_token_drops_the_blocks_left_empty() {
+        let (_d, app) = app();
+        let hosted = repo(&app, "mvn", "maven", Kind::Hosted, json!({}));
+        let g = repo(
+            &app,
+            "mvn-all",
+            "maven",
+            Kind::Group,
+            json!({"members": ["mvn"]}),
+        );
+        let tf = repo(&app, "tf", "terraform", Kind::Hosted, json!({}));
+        let ls = lines(&app, &hosted);
+        assert_eq!(without_token(text(&ls, "~/.m2/settings.xml")), "");
+        assert_eq!(
+            without_token(text(&ls, "Gradle")),
+            "repositories {\n    maven {\n        url = uri(\"https://pkg.example.org/mvn/\")\n    }\n}"
+        );
+        let ls = lines(&app, &g);
+        assert_eq!(
+            without_token(text(&ls, "~/.m2/settings.xml")),
+            "<settings>\n  <mirrors>\n    <mirror>\n      <id>mvn-all</id>\n      <mirrorOf>*</mirrorOf>\n      <url>https://pkg.example.org/mvn-all/</url>\n    </mirror>\n  </mirrors>\n</settings>"
+        );
+        let ls = lines(&app, &tf);
+        assert_eq!(
+            without_token(text(&ls, "~/.terraformrc (or TF_CLI_CONFIG_FILE)")),
+            ""
+        );
+        let provider = text(&ls, "A provider");
+        assert_eq!(without_token(provider), provider);
+        // An empty block of its own stays; a line after a dropped one too.
+        assert_eq!(without_token("a {\n}\nb = <token>\nc"), "a {\n}\nc");
+    }
+
+    /// Make a token puts it in every line that logs in or gives a
+    /// password, of every format and kind: in cargo's and dart pub's
+    /// logins too, which once asked for a token to be pasted.
+    #[test]
+    fn a_made_token_is_in_every_login_line_of_usage() {
+        let (_d, app) = app();
+        let t = "made-up-for-the-test";
+        let mut missed = Vec::new();
+        for f in crate::registry::get().formats() {
+            let id = f.id();
+            let mut rs = Vec::new();
+            if f.kinds().contains(&Kind::Hosted) {
+                rs.push(repo(
+                    &app,
+                    &format!("{id}-hosted"),
+                    id,
+                    Kind::Hosted,
+                    json!({}),
+                ));
+            }
+            if f.proxy() {
+                rs.push(repo(
+                    &app,
+                    &format!("{id}-proxy"),
+                    id,
+                    Kind::Proxy,
+                    json!({"upstream": "http://127.0.0.1:9/"}),
+                ));
+            }
+            if f.groups() && !rs.is_empty() {
+                let members: Vec<&str> = rs.iter().map(|r| r.name.as_str()).collect();
+                let g = repo(
+                    &app,
+                    &format!("{id}-group"),
+                    id,
+                    Kind::Group,
+                    json!({ "members": members }),
+                );
+                rs.push(g);
+            }
+            for r in &rs {
+                for (l, text) in lines(&app, r) {
+                    if l == "Note" {
+                        continue;
+                    }
+                    for line in with_token(&text, t).lines() {
+                        let w = line.to_ascii_lowercase();
+                        if ["login", "token add", "password"]
+                            .iter()
+                            .any(|x| w.contains(x))
+                            && !line.contains(t)
+                        {
+                            missed.push(format!("{}: {l}: {line}", r.name));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missed.is_empty(), "no token in:\n{}", missed.join("\n"));
     }
 
     /// `html`'s text: its character references read, in one pass.
@@ -1712,7 +1859,9 @@ mod tests {
         let mvn = app.engine.repo("maven-priv").unwrap();
         let page = shown_with(&app, &mvn, t).await;
         assert!(
-            page.contains(&format!("      <password>{t}</password>\n")),
+            page.contains(&format!(
+                "<username>token</username><password>{t}</password></server>\n"
+            )),
             "{page}"
         );
         let nu = app.engine.repo("nuget-priv").unwrap();

@@ -13729,6 +13729,21 @@ fn host_pages() {
     .unwrap();
     let p = page(None);
     assert!(p.contains("<title>Packages</title>"), "{p}");
+    // A HEAD says the GET's length, notes and all, and sends none of it.
+    let r = c
+        .head(s.url("/"))
+        .header("host", "pkgs.test")
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(
+        r.headers()
+            .get("content-length")
+            .map(|v| v.to_str().unwrap().to_string()),
+        Some(p.len().to_string()),
+        "HEAD: the GET's length"
+    );
+    assert!(r.bytes().unwrap().is_empty(), "HEAD: no body");
     let (h, list, f) = (
         p.find("<h1>Team packages</h1>").expect("header"),
         p.find(r#"href="tools/""#).unwrap(),

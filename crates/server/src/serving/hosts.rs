@@ -11,7 +11,8 @@
 
 use std::sync::Arc;
 
-use axum::http::{StatusCode, header};
+use axum::body::Body;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_engine::{Kind, RepoInfo};
 use rusqlite::{OptionalExtension, params};
@@ -309,17 +310,13 @@ fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Ve
                 !crate::console::for_publishing(&l.label) && !l.label.eq_ignore_ascii_case("note")
             })
             .filter_map(|l| {
-                // A public repository's readers need no token: lines that
-                // ask for one are for publishing.
+                // A public repository's readers need no token: what asks
+                // for one is for publishing.
                 if !r.setting_bool("public") {
                     return Some((l.label, l.text));
                 }
-                let text: Vec<&str> = l
-                    .text
-                    .lines()
-                    .filter(|x| !crate::console::asks_for_token(x))
-                    .collect();
-                (!text.is_empty()).then(|| (l.label, text.join("\n")))
+                let text = crate::console::without_token(&l.text);
+                (!text.is_empty()).then_some((l.label, text))
             })
             .collect();
         let (state, good) = state(app, r);
@@ -348,7 +345,8 @@ fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Ve
 }
 
 /// The page at `raw_path` of `host` listing `list` (path segment,
-/// repository); a host's root has its title and notes.
+/// repository); a host's root has its title and notes. A HEAD has the
+/// GET's headers, its Content-Length too, and no body.
 pub async fn index(
     app: &Arc<App>,
     caller: &Caller,
@@ -375,21 +373,25 @@ pub async fn index(
     let Ok((rows, page)) = built else {
         return crate::serving::status(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    let body = if head {
-        String::new()
-    } else {
-        html(host, raw_path, &rows, page.as_ref())
-    };
-    (
+    let body = html(host, raw_path, &rows, page.as_ref());
+    let len = body.len();
+    let mut r = (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-cache"),
             (header::CONTENT_SECURITY_POLICY, crate::serving::LISTING_CSP),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        body,
+        if head {
+            Body::empty()
+        } else {
+            Body::from(body)
+        },
     )
-        .into_response()
+        .into_response();
+    r.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    r
 }
 
 fn esc(s: &str) -> String {
@@ -547,57 +549,94 @@ mod tests {
             .unwrap_or_else(|| panic!("no {label:?} line in {uses:#?}"))
     }
 
+    /// Every format's repositories of each kind but a mirror (whose
+    /// usage names a token only when it is private): hosted, proxy and
+    /// group, named `<format>-<kind><tail>`, as (path segment, name).
+    fn of_every_kind(app: &App, tail: &str, public: bool) -> Vec<(String, String)> {
+        let mut names = Vec::new();
+        for f in crate::registry::get().formats() {
+            let id = f.id();
+            let mut made = |kind: Kind, mut settings: Value| {
+                let name = format!("{id}-{}{tail}", kind.as_str());
+                settings["public"] = json!(public);
+                repo(app, &name, id, kind, settings);
+                names.push(name.clone());
+                name
+            };
+            let mut members = Vec::new();
+            if f.kinds().contains(&Kind::Hosted) {
+                members.push(made(Kind::Hosted, json!({})));
+            }
+            if f.proxy() {
+                members.push(made(
+                    Kind::Proxy,
+                    json!({"upstream": "http://127.0.0.1:9/"}),
+                ));
+            }
+            if f.groups() && !members.is_empty() {
+                made(Kind::Group, json!({ "members": members }));
+            }
+        }
+        names.into_iter().map(|n| (n.clone(), n)).collect()
+    }
+
     /// A public repository's readers need no token: its How to use on a
     /// host page has no line that asks for one, in either spelling of
-    /// the placeholder (Maven's settings.xml has it escaped, as XML).
-    /// A private repository's keeps its token lines.
+    /// the placeholder, nor what is left of such an instruction (a
+    /// login that is pasted a token, Maven's <server> entry, Terraform's
+    /// credentials block), whatever its format and kind. A private
+    /// repository's keeps its token lines.
     #[test]
     fn a_public_repository_s_host_usage_asks_for_no_token() {
         let (_d, app) = app();
-        let mut list = Vec::new();
-        for f in crate::registry::get().formats() {
-            if !f.kinds().contains(&Kind::Hosted) {
-                continue;
-            }
-            let name = format!("{}-pub", f.id());
-            repo(&app, &name, f.id(), Kind::Hosted, json!({"public": true}));
-            list.push((name.clone(), name));
-        }
-        repo(
-            &app,
-            "maven-all",
-            "maven",
-            Kind::Group,
-            json!({"members": ["maven-pub"], "public": true}),
-        );
-        repo(&app, "maven-priv", "maven", Kind::Hosted, json!({}));
-        for n in ["maven-all", "maven-priv"] {
-            list.push((n.to_string(), n.to_string()));
-        }
+        let list = of_every_kind(&app, "", true);
+        let private = of_every_kind(&app, "-priv", false);
         let anon = rows(&app, &Caller::anonymous(), "pkg.example.org", &list);
-        assert_eq!(anon.len(), list.len() - 1, "the private one is not listed");
+        assert_eq!(anon.len(), list.len());
+        let mut asks = Vec::new();
         for r in &anon {
             for (l, t) in &r.uses {
-                assert!(
-                    !t.contains("<token>") && !t.contains("&lt;token&gt;"),
-                    "{}: {l}: {t}",
-                    r.name
-                );
+                for line in t.lines() {
+                    let w = line.to_ascii_lowercase();
+                    if ["token", "password", "login", "credential"]
+                        .iter()
+                        .any(|x| w.contains(x))
+                    {
+                        asks.push(format!("{}: {l}: {line}", r.name));
+                    }
+                }
             }
         }
-        // What else Maven is told stays: the server's id and user, a
-        // group's mirror.
-        let xml = text(uses(&anon, "maven-pub"), "~/.m2/settings.xml");
+        assert!(asks.is_empty(), "for a token:\n{}", asks.join("\n"));
+        let labels = |name: &str| -> Vec<&str> {
+            uses(&anon, name).iter().map(|(l, _)| l.as_str()).collect()
+        };
+        // Nothing is left of a use that was only for the token.
+        for (name, label) in [
+            ("maven-hosted", "~/.m2/settings.xml"),
+            ("maven-proxy", "~/.m2/settings.xml"),
+            ("terraform-hosted", "~/.terraformrc (or TF_CLI_CONFIG_FILE)"),
+            ("cargo-hosted", "Token"),
+            ("cargo-proxy", "Token"),
+            ("cargo-group", "Token"),
+            ("pub-hosted", "Log in"),
+        ] {
+            assert!(!labels(name).contains(&label), "{name}: {label}");
+        }
+        // A group's settings.xml is its mirror, whole.
+        let xml = text(uses(&anon, "maven-group"), "~/.m2/settings.xml");
         assert!(
-            xml.contains(
-                "      <id>maven-pub</id>\n      <username>token</username>\n    </server>"
-            ),
+            xml.starts_with("<settings>\n  <mirrors>\n    <mirror>\n      <id>maven-group</id>\n")
+                && xml.ends_with("    </mirror>\n  </mirrors>\n</settings>")
+                && !xml.contains("<server"),
             "{xml}"
         );
-        let xml = text(uses(&anon, "maven-all"), "~/.m2/settings.xml");
+        // What else a reader is told stays.
+        let gradle = text(uses(&anon, "maven-hosted"), "Gradle");
         assert!(
-            xml.contains("<mirrorOf>*</mirrorOf>") && !xml.contains("<password>"),
-            "{xml}"
+            gradle.starts_with("repositories {\n    maven {\n        url = uri(\"")
+                && gradle.ends_with("\")\n    }\n}"),
+            "{gradle}"
         );
         let admin = Caller {
             user: Some(User {
@@ -609,11 +648,81 @@ mod tests {
             }),
             scope: None,
         };
-        let all = rows(&app, &admin, "pkg.example.org", &list);
-        let xml = text(uses(&all, "maven-priv"), "~/.m2/settings.xml");
+        let all = rows(&app, &admin, "pkg.example.org", &private);
+        let xml = text(uses(&all, "maven-hosted-priv"), "~/.m2/settings.xml");
         assert!(
-            xml.contains("      <password>&lt;token&gt;</password>\n"),
+            xml.contains(
+                "    <server><id>maven-hosted-priv</id><username>token</username><password>&lt;token&gt;</password></server>\n"
+            ),
             "{xml}"
         );
+        let login = text(uses(&all, "cargo-hosted-priv"), "Token");
+        assert!(
+            login.starts_with("echo <token> | cargo login --registry cargo-hosted-priv\n"),
+            "{login}"
+        );
+    }
+
+    /// A HEAD of a host's page says the length of the GET's, its notes
+    /// and all, and sends none of it.
+    #[tokio::test]
+    async fn a_host_index_head_says_the_get_length() {
+        let (_d, app) = app();
+        repo(
+            &app,
+            "tools",
+            "files",
+            Kind::Hosted,
+            json!({"public": true}),
+        );
+        repo(
+            &app,
+            "crates",
+            "cargo",
+            Kind::Hosted,
+            json!({"public": true}),
+        );
+        put(
+            &app,
+            "pkg.example.org",
+            Some("Acme packages".into()),
+            Some("# Hello\n\nThe *team's* builds.\n".into()),
+            Some("Kept by ops.".into()),
+            "test",
+        )
+        .unwrap();
+        let list: Vec<(String, String)> = ["crates", "tools"]
+            .iter()
+            .map(|n| (n.to_string(), n.to_string()))
+            .collect();
+        let anon = Caller::anonymous();
+        let get = index(&app, &anon, "pkg.example.org", "/", list.clone(), false).await;
+        assert_eq!(get.status(), StatusCode::OK);
+        let page = axum::body::to_bytes(get.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&page)
+                .unwrap()
+                .contains("<h1>Acme packages</h1>"),
+            "the page's notes"
+        );
+        let head = index(&app, &anon, "pkg.example.org", "/", list, true).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()
+                .get(header::CONTENT_LENGTH)
+                .map(|v| v.to_str().unwrap().to_string()),
+            Some(page.len().to_string()),
+            "HEAD: the GET's length"
+        );
+        assert_eq!(
+            head.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(head.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(body.is_empty(), "HEAD: no body");
     }
 }
