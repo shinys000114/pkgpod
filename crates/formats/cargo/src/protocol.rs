@@ -234,26 +234,31 @@ fn gate(a: &Ask, need: Need) -> Option<Response> {
     })
 }
 
-/// A generated text with an ETag of its content.
+/// A generated text with an ETag of its content, revalidated: a 304 to
+/// an If-None-Match that names it, with the ETag and Cache-Control the
+/// text has (a cache takes a 304's in place of what it kept).
 fn text(req: &Request, ctype: &'static str, body: String) -> Response {
     let etag = format!("\"{}\"", pkgpod_base::Digest::of(body.as_bytes()).hex());
-    if req
+    let fresh = req
         .headers()
         .get(header::IF_NONE_MATCH)
         .and_then(|x| x.to_str().ok())
-        .is_some_and(|x| pkgpod_proto::cache::inm_matches(x, &etag))
-    {
-        return pkgpod_proto::reply::status(StatusCode::NOT_MODIFIED);
-    }
-    let len = body.len();
-    let mut resp = Response::new(if req.method() == Method::HEAD {
-        body::empty()
+        .is_some_and(|x| pkgpod_proto::cache::inm_matches(x, &etag));
+    let mut resp = if fresh {
+        pkgpod_proto::reply::status(StatusCode::NOT_MODIFIED)
     } else {
-        body::full(body)
-    });
+        let len = body.len();
+        let mut r = Response::new(if req.method() == Method::HEAD {
+            body::empty()
+        } else {
+            body::full(body)
+        });
+        let h = r.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        r
+    };
     let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     if let Ok(e) = HeaderValue::from_str(&etag) {
         h.insert(header::ETAG, e);
@@ -442,5 +447,75 @@ mod tests {
             json!({"crates": [], "meta": {"total": 1}})
         );
         assert_eq!(Search::parse("q=HELLO+pod&page=2").q, "hello pod");
+    }
+
+    /// A generated text (an index file, config.json) answers an
+    /// If-None-Match that names its ETag (weakly too) or any with a 304
+    /// that carries the ETag and Cache-Control its 200 has, by GET and
+    /// HEAD, and no body nor a body's headers; another ETag gets the
+    /// text again.
+    #[test]
+    fn a_text_s_304_keeps_its_validator() {
+        let doc = r#"{"dl":"http://127.0.0.1/cpub/api/v1/crates"}"#;
+        let ask = |method: &Method, inm: Option<&str>| {
+            let mut b = http::Request::builder()
+                .method(method)
+                .uri("/cpub/index/config.json");
+            if let Some(v) = inm {
+                b = b.header(header::IF_NONE_MATCH, v);
+            }
+            text(
+                &b.body(body::empty()).unwrap(),
+                "application/json",
+                doc.to_string(),
+            )
+        };
+        let said = |r: &Response, k: header::HeaderName| {
+            r.headers().get(k).map(|v| v.to_str().unwrap().to_string())
+        };
+        let ok = ask(&Method::GET, None);
+        assert_eq!(ok.status(), StatusCode::OK);
+        let (etag, cc) = (said(&ok, header::ETAG), said(&ok, header::CACHE_CONTROL));
+        assert!(etag.is_some() && cc.is_some(), "{:?}", ok.headers());
+        let tag = etag.clone().unwrap();
+        let weak = format!("W/{tag}");
+        for method in [Method::GET, Method::HEAD] {
+            for inm in [tag.as_str(), weak.as_str(), "*", "\"other\", *"] {
+                let r = ask(&method, Some(inm));
+                assert_eq!(
+                    (
+                        r.status(),
+                        said(&r, header::ETAG),
+                        said(&r, header::CACHE_CONTROL),
+                        said(&r, header::CONTENT_TYPE),
+                        said(&r, header::CONTENT_LENGTH),
+                    ),
+                    (
+                        StatusCode::NOT_MODIFIED,
+                        etag.clone(),
+                        cc.clone(),
+                        None,
+                        None
+                    ),
+                    "{method} If-None-Match {inm}"
+                );
+            }
+            let r = ask(&method, Some("\"other\""));
+            assert_eq!(
+                (
+                    r.status(),
+                    said(&r, header::ETAG),
+                    said(&r, header::CACHE_CONTROL),
+                    said(&r, header::CONTENT_LENGTH),
+                ),
+                (
+                    StatusCode::OK,
+                    etag.clone(),
+                    cc.clone(),
+                    Some(doc.len().to_string())
+                ),
+                "{method} If-None-Match of another"
+            );
+        }
     }
 }
