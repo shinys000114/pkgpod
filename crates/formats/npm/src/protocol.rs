@@ -250,6 +250,42 @@ fn packages(app: &dyn Host, v: &Version, pkg: &str) -> Packages {
     Packages::of(&leaves)
 }
 
+/// A packument, `body`, as the answer to `req`, with an ETag of it,
+/// revalidated: a 304 to an If-None-Match that names it, with the ETag
+/// and Cache-Control the packument has (a cache takes a 304's in place
+/// of what it kept).
+fn packument_reply(req: &Request, body: Vec<u8>) -> Response {
+    let etag = format!("\"{}\"", pkgpod_base::Digest::of(&body).hex());
+    let fresh = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|x| x.to_str().ok())
+        .is_some_and(|x| pkgpod_proto::cache::inm_matches(x, &etag));
+    let mut resp = if fresh {
+        pkgpod_proto::reply::status(StatusCode::NOT_MODIFIED)
+    } else {
+        let len = body.len();
+        let mut r = Response::new(if req.method() == Method::HEAD {
+            body::empty()
+        } else {
+            body::full(body)
+        });
+        let h = r.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        r
+    };
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(e) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, e);
+    }
+    resp
+}
+
 async fn read(
     app: &Arc<dyn Host>,
     r: &RepoInfo,
@@ -279,33 +315,7 @@ async fn read(
             let Some(doc) = doc else {
                 return not_found();
             };
-            let body = serde_json::to_vec(&doc).expect("json");
-            let etag = format!("\"{}\"", pkgpod_base::Digest::of(&body).hex());
-            if req
-                .headers()
-                .get(header::IF_NONE_MATCH)
-                .and_then(|x| x.to_str().ok())
-                .is_some_and(|x| pkgpod_proto::cache::inm_matches(x, &etag))
-            {
-                return pkgpod_proto::reply::status(StatusCode::NOT_MODIFIED);
-            }
-            let len = body.len();
-            let mut resp = Response::new(if req.method() == Method::HEAD {
-                body::empty()
-            } else {
-                body::full(body)
-            });
-            let h = resp.headers_mut();
-            h.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            if let Ok(e) = HeaderValue::from_str(&etag) {
-                h.insert(header::ETAG, e);
-            }
-            resp
+            packument_reply(&req, serde_json::to_vec(&doc).expect("json"))
         }
         [dash, file] if dash == "-" => {
             let short = name.rsplit('/').next().unwrap_or(&name);
@@ -639,5 +649,73 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
             }
         }
         _ => not_found(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A packument answers an If-None-Match that names its ETag (weakly
+    /// too) or any with a 304 that carries the ETag and Cache-Control
+    /// its 200 has, by GET and HEAD, and no body nor a body's headers;
+    /// another ETag gets the packument again.
+    #[test]
+    fn a_packument_s_304_keeps_its_validator() {
+        let doc = br#"{"name":"hello","dist-tags":{"latest":"1.0.0"}}"#;
+        let ask = |method: &Method, inm: Option<&str>| {
+            let mut b = http::Request::builder().method(method).uri("/npub/hello");
+            if let Some(v) = inm {
+                b = b.header(header::IF_NONE_MATCH, v);
+            }
+            packument_reply(&b.body(body::empty()).unwrap(), doc.to_vec())
+        };
+        let said = |r: &Response, k: header::HeaderName| {
+            r.headers().get(k).map(|v| v.to_str().unwrap().to_string())
+        };
+        let ok = ask(&Method::GET, None);
+        assert_eq!(ok.status(), StatusCode::OK);
+        let (etag, cc) = (said(&ok, header::ETAG), said(&ok, header::CACHE_CONTROL));
+        assert!(etag.is_some() && cc.is_some(), "{:?}", ok.headers());
+        let tag = etag.clone().unwrap();
+        let weak = format!("W/{tag}");
+        for method in [Method::GET, Method::HEAD] {
+            for inm in [tag.as_str(), weak.as_str(), "*", "\"other\", *"] {
+                let r = ask(&method, Some(inm));
+                assert_eq!(
+                    (
+                        r.status(),
+                        said(&r, header::ETAG),
+                        said(&r, header::CACHE_CONTROL),
+                        said(&r, header::CONTENT_TYPE),
+                        said(&r, header::CONTENT_LENGTH),
+                    ),
+                    (
+                        StatusCode::NOT_MODIFIED,
+                        etag.clone(),
+                        cc.clone(),
+                        None,
+                        None
+                    ),
+                    "{method} If-None-Match {inm}"
+                );
+            }
+            let r = ask(&method, Some("\"other\""));
+            assert_eq!(
+                (
+                    r.status(),
+                    said(&r, header::ETAG),
+                    said(&r, header::CACHE_CONTROL),
+                    said(&r, header::CONTENT_LENGTH),
+                ),
+                (
+                    StatusCode::OK,
+                    etag.clone(),
+                    cc.clone(),
+                    Some(doc.len().to_string())
+                ),
+                "{method} If-None-Match of another"
+            );
+        }
     }
 }
