@@ -7841,6 +7841,84 @@ fn group_members_not_readable_are_refused_as_not_there() {
     assert_eq!(save("a, p"), nosuch.replace("nosuch", "p"));
 }
 
+/// The console's settings save answers what the API answers, the
+/// caller's right checked first: a repository there is not and one the
+/// caller may not see alike, but for the name; one it may only read (a
+/// repository) or write (a group) as needing admin; its admin's save is
+/// kept. A refused save changes nothing.
+#[test]
+fn console_settings_save_of_a_repo_or_group_answers_as_the_api() {
+    let s = Server::start();
+    for r in ["hidden", "seen", "mine"] {
+        s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
+    }
+    s.cli(&[
+        "repo",
+        "create",
+        "g",
+        "-f",
+        "files",
+        "-k",
+        "group",
+        "-s",
+        "members=mine",
+    ])
+    .unwrap();
+    s.cli_in(&["user", "add", "u", "--password-stdin"], "u-password")
+        .unwrap();
+    s.cli(&["grant", "set", "seen", "user:u", "read"]).unwrap();
+    s.cli(&["grant", "set", "g", "user:u", "write"]).unwrap();
+    s.cli(&["grant", "set", "mine", "user:u", "admin"]).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let patch = |repo: &str| {
+        let r = c
+            .patch(format!("{}/api/v1/repos/{repo}", s.api))
+            .basic_auth("u", Some("u-password"))
+            .json(&json!({"settings": {"description": "changed"}}))
+            .send()
+            .unwrap();
+        let st = r.status().as_u16();
+        let v: Value = r.json().unwrap();
+        (st, v["error"].as_str().unwrap_or_default().to_string())
+    };
+    let (cc, sid, csrf) = console_login(&s, "u", "u-password");
+    let save = |repo: &str| {
+        cc.post(format!("{}/c/r/{repo}/settings", s.api))
+            .header("cookie", format!("pkgpod_session={sid}"))
+            .header("x-csrf-token", &csrf)
+            .form(&[("description", "changed")])
+            .send()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
+    let described = |r: &str| s.json(&["repo", "show", r])["settings"]["description"].clone();
+    let before = ["hidden", "seen", "g"].map(described);
+    // Not there, and there but not for u: the API's one answer.
+    let (st, e) = patch("nosuch");
+    assert_eq!((st, e.as_str()), (404, "no repository nosuch"));
+    assert_eq!(patch("hidden"), (st, e.replace("nosuch", "hidden")));
+    let nosuch = save("nosuch");
+    assert!(nosuch.contains(&e), "{nosuch}");
+    assert_eq!(save("hidden"), nosuch.replace("nosuch", "hidden"));
+    // Read or write: refused as needing admin, the API's text.
+    for (r, who) in [("seen", "read"), ("g", "write")] {
+        let (st, e) = patch(r);
+        assert_eq!(st, 403, "{who}: {e}");
+        assert_eq!(e, format!("u may not do that on {r} (admin needed)"));
+        let saved = save(r);
+        assert!(saved.contains(&e), "{who}: {saved}");
+        assert!(!saved.contains("Saved."), "{who}: {saved}");
+    }
+    assert_eq!(["hidden", "seen", "g"].map(described), before);
+    assert_ne!(before[0], json!("changed"));
+    // Its admin: saved, by the console as by the API.
+    let saved = save("mine");
+    assert!(saved.contains("Saved."), "{saved}");
+    assert_eq!(described("mine"), json!("changed"));
+    assert_eq!(patch("mine").0, 200);
+}
+
 /// A group of a format that has no groups is refused with one text,
 /// members given or not, when it is made and when its settings change;
 /// the text names the formats that have groups, in the registry's order.

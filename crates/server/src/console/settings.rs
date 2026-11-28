@@ -611,12 +611,16 @@ pub(crate) async fn settings_save(
             .flatten()
             .map(|v| v.seq)
     };
+    // The right first, as the API checks it: a repository's settings and
+    // how its form reads are for its admins, so one there is not, one the
+    // caller may not see and one it may not change are answered as the
+    // API answers them, whatever the form holds.
+    let r = match app.repo_for(&v.caller, &repo, Role::Admin) {
+        Ok(r) => r,
+        Err(e) => return err_part(e),
+    };
     let before = seq(&app);
-    let fields = match app
-        .engine
-        .repo(&repo)
-        .and_then(|r| app.engine.fields(&r.format, r.kind))
-    {
+    let fields = match app.engine.fields(&r.format, r.kind) {
         Ok(f) => f,
         Err(e) => return err_part(e.into()),
     };
