@@ -41,36 +41,80 @@ pub fn redirect(rel: &[String], raw_path: &str) -> Option<Response> {
     })
 }
 
-/// The q-value `accept` gives `ty` (0 if absent).
-fn q_of(accept: &str, ty: &str) -> f32 {
-    accept
-        .split(',')
-        .filter_map(|part| {
-            let mut it = part.split(';');
-            let t = it.next()?.trim();
-            if t != ty && !(t == "*/*" && ty == "text/html") {
-                return None;
-            }
-            let q = it
-                .find_map(|p| {
-                    p.trim()
-                        .strip_prefix("q=")
-                        .map(|q| q.parse().unwrap_or(0.0))
-                })
-                .unwrap_or(1.0);
-            Some(q)
-        })
-        .fold(0.0, f32::max)
+/// A q-value (RFC 9110, 12.4.2: 0 to 1, at most three decimals) in
+/// thousandths; None for any other text (`2`, `.5`, `1e0`, `inf`).
+fn qvalue(s: &str) -> Option<u16> {
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let frac = frac
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(3)
+        .fold(0, |n, b| n * 10 + u16::from(b - b'0'));
+    match int {
+        "0" => Some(frac),
+        "1" if frac == 0 => Some(1000),
+        _ => None,
+    }
+}
+
+/// How `accept` weighs `ty` (RFC 9110, 12.5.1): the q-value, in
+/// thousandths, of the most specific range that matches it, and how
+/// closely that range does (2 `ty` itself, 1 its `type/*`, 0 `*/*`; of
+/// two as close, the higher q); None when none does. Types and the `q`
+/// are case-insensitive. A range whose q-value is not one is left out:
+/// what the client meant by it is not known, and reading it as q=0
+/// would make it refuse what it never refused.
+fn weight(accept: &str, ty: &str) -> Option<(u16, u8)> {
+    let (ty_type, ty_sub) = ty.split_once('/')?;
+    let mut best = None;
+    for part in accept.split(',') {
+        let mut it = part.split(';');
+        let Some((t, sub)) = it.next().and_then(|r| r.trim().split_once('/')) else {
+            continue;
+        };
+        let close = if t == "*" && sub == "*" {
+            0
+        } else if !t.eq_ignore_ascii_case(ty_type) {
+            continue;
+        } else if sub == "*" {
+            1
+        } else if sub.eq_ignore_ascii_case(ty_sub) {
+            2
+        } else {
+            continue;
+        };
+        let q = it.find_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            k.trim().eq_ignore_ascii_case("q").then(|| v.trim())
+        });
+        let Some(q) = q.map_or(Some(1000), qvalue) else {
+            continue;
+        };
+        best = best.max(Some((close, q)));
+    }
+    best.map(|(close, q)| (q, close))
 }
 
 /// Whether `accept` asks for a simple index page's JSON form (PEP 691)
-/// rather than its HTML: JSON's q-value is above 0 and at least the
-/// HTML forms' (`*/*` counting as HTML). The hosted pages, a group's
-/// project list and a proxy's project page all choose by it.
+/// rather than its HTML. Each form weighs what the range closest to it
+/// gives (see [`weight`]). The HTML is sent as text/html; its PEP 691
+/// name weighs it too where the client names that (itself or by
+/// `application/*`), not by `*/*`, which gives text/html as much. JSON
+/// when its q-value is above 0 and above the HTML's, or as high by a
+/// range as close; a tie through `*/*` alone, as no Accept is (PEP
+/// 691), is HTML, the form every simple-index client reads. The hosted
+/// pages, a group's project list and a proxy's project page all choose
+/// by it.
 pub fn wants_json(accept: &str) -> bool {
-    let json = q_of(accept, crate::JSON_TYPE);
-    let html = q_of(accept, "application/vnd.pypi.simple.v1+html").max(q_of(accept, "text/html"));
-    json > 0.0 && json >= html
+    let Some(json) = weight(accept, crate::JSON_TYPE) else {
+        return false;
+    };
+    let named = weight(accept, "application/vnd.pypi.simple.v1+html").filter(|&(_, c)| c > 0);
+    let html = weight(accept, "text/html").max(named);
+    json.0 > 0 && html.is_none_or(|h| json > h || (json == h && json.1 > 0))
 }
 
 /// A directory of the simple index: its page, JSON or HTML as asked.
@@ -199,9 +243,33 @@ mod tests {
     #[test]
     fn accept() {
         let pip = "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01";
-        assert!(q_of(pip, crate::JSON_TYPE) > q_of(pip, "text/html"));
-        assert_eq!(q_of("text/html", crate::JSON_TYPE), 0.0);
-        assert_eq!(q_of("*/*", "text/html"), 1.0);
+        assert_eq!(weight(pip, crate::JSON_TYPE), Some((1000, 2)));
+        assert_eq!(weight(pip, "text/html"), Some((10, 2)));
+        assert_eq!(weight("text/html", crate::JSON_TYPE), None);
+        assert_eq!(weight("*/*", "text/html"), Some((1000, 0)));
+        assert_eq!(
+            weight("text/*;q=0.3, */*;q=0.9", "text/html"),
+            Some((300, 1))
+        );
+        for (q, want) in [
+            ("0", Some(0)),
+            ("0.", Some(0)),
+            ("0.5", Some(500)),
+            ("0.001", Some(1)),
+            ("1", Some(1000)),
+            ("1.000", Some(1000)),
+            ("1.001", None),
+            ("0.0001", None),
+            ("2", None),
+            (".5", None),
+            ("+0.5", None),
+            ("00.5", None),
+            ("1e0", None),
+            ("inf", None),
+            ("", None),
+        ] {
+            assert_eq!(qvalue(q), want, "{q:?}");
+        }
         // JSON refused (q=0) or weighed below HTML is HTML.
         for a in [
             "",
@@ -221,6 +289,121 @@ mod tests {
         ] {
             assert!(wants_json(a), "{a}");
         }
+    }
+
+    /// Accept is read as RFC 9110 has it: types and the `q` are
+    /// case-insensitive, `text/*` and `*/*` weigh text/html, `*/*` and
+    /// `application/*` weigh JSON too, and a range whose q-value is not
+    /// one (0 to 1, at most three decimals) is left out. A tie through
+    /// `*/*` alone, as no Accept is (PEP 691), is HTML; the Accept
+    /// values the replay corpus sends keep the answer they had.
+    #[test]
+    fn pypi_accept_is_read_as_rfc_9110_says() {
+        let rows: &[(&str, bool)] = &[
+            // Types and q are case-insensitive.
+            ("Application/VND.PyPI.Simple.V1+JSON", true),
+            ("application/vnd.pypi.simple.v1+json; Q=0, text/html", false),
+            (
+                "TEXT/HTML, application/vnd.pypi.simple.v1+json; q=0.5",
+                false,
+            ),
+            (
+                "text/html; q=0.5, APPLICATION/vnd.pypi.simple.v1+json",
+                true,
+            ),
+            // text/* is text/html's; application/* and */* are JSON's too.
+            ("application/vnd.pypi.simple.v1+json; q=0.5, text/*", false),
+            (
+                "text/*; q=0.2, application/vnd.pypi.simple.v1+json; q=0.5",
+                true,
+            ),
+            ("text/*", false),
+            ("application/*", true),
+            ("application/*, text/html", false),
+            ("text/html; q=0, */*", true),
+            ("text/html; q=0.1, */*", true),
+            ("application/vnd.pypi.simple.v1+json; q=0, */*", false),
+            ("application/vnd.pypi.simple.v1+json; q=0.5, */*", false),
+            (
+                "application/vnd.pypi.simple.v1+json; q=0.5, */*; q=0.5",
+                true,
+            ),
+            ("text/html; q=0.5, */*; q=0.5", false),
+            (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                false,
+            ),
+            // A q-value out of the grammar leaves its range out.
+            (
+                "application/vnd.pypi.simple.v1+json; q=2, text/html; q=0.5",
+                false,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; q=inf, text/html; q=0.5",
+                false,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; q=1e0, text/html; q=0.5",
+                false,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; q=+0.5, text/html; q=0.1",
+                false,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; q=.5, text/html; q=0.1",
+                false,
+            ),
+            ("application/vnd.pypi.simple.v1+json; q=1.5", false),
+            (
+                "application/vnd.pypi.simple.v1+json; q=0.0005, text/html; q=0.0001",
+                false,
+            ),
+            (
+                "text/html; q=0.0001, application/vnd.pypi.simple.v1+json; q=0.001",
+                true,
+            ),
+            // Left out, not refused: */* still weighs JSON.
+            (
+                "application/vnd.pypi.simple.v1+json; q=5, text/html; q=0.1, */*; q=0.5",
+                true,
+            ),
+            // In the grammar: 1.000, "0." and spaces around a part.
+            (
+                "application/vnd.pypi.simple.v1+json; q=1.000, text/html; q=0.999",
+                true,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; q=0., text/html",
+                false,
+            ),
+            (
+                " application/vnd.pypi.simple.v1+json ; q=0.5 , text/html;q=0.6 ",
+                false,
+            ),
+            // What the replay corpus sends to pypi pages, as today.
+            ("", false),
+            ("*/*", false),
+            ("application/json", false),
+            ("text/html", false),
+            ("text/plain; q=0", false),
+            ("application/vnd.pypi.simple.v1+html", false),
+            ("application/vnd.npm.install-v1+json", false),
+            ("application/vnd.oci.image.index.v1+json", false),
+            ("application/vnd.oci.image.manifest.v1+json", false),
+            ("application/vnd.pypi.simple.v1+json; q=0, text/html", false),
+            (crate::JSON_TYPE, true),
+            (
+                "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01",
+                true,
+            ),
+        ];
+        let wrong: Vec<_> = rows
+            .iter()
+            .filter(|(a, want)| wants_json(a) != *want)
+            .map(|(a, want)| format!("{a:?}: JSON {want} expected"))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

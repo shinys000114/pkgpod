@@ -511,6 +511,19 @@ pub(crate) fn private(r: &mut Response) {
     h.append(header::VARY, HeaderValue::from_static("Authorization"));
 }
 
+/// A request's Accept as one list: its field lines joined by commas, as
+/// RFC 9110 (5.3) reads a list field sent on more lines than one (a
+/// client or a proxy on the way may split it), not the first line
+/// alone. A line that is not text is left out; None without a line.
+pub(crate) fn accept_of(h: &HeaderMap) -> Option<String> {
+    let lines: Vec<&str> = h
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(","))
+}
+
 pub(crate) use pkgpod_proto::cache::inm_matches;
 
 /// Takes a leading `@<label>` segment off `rel` (and onto `base_url`):
@@ -753,11 +766,7 @@ async fn get(
                 Err(e) => return Error::from(e).into_response(),
             };
             if let Some(h) = hooks {
-                let accept = req
-                    .headers()
-                    .get(header::ACCEPT)
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
+                let accept = accept_of(req.headers());
                 if let Some(r) = h.dir_page(&s.repo, &t, accept, head).await {
                     return r;
                 }

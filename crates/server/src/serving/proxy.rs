@@ -1395,11 +1395,8 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         };
         used(&app, &r.name, &a.path);
         // JSON or HTML as Accept weighs them, as at a hosted repository.
-        let accept = req
-            .headers()
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok());
-        let json = pkgpod_pypi::protocol::wants_json(accept.unwrap_or(""));
+        let accept = crate::serving::accept_of(req.headers());
+        let json = pkgpod_pypi::protocol::wants_json(accept.as_deref().unwrap_or(""));
         return pypi_page(&v, &base, &a.name, json, method == Method::HEAD);
     }
     let counts = crate::serving::stats::counts(req.method(), req.headers());
@@ -2566,6 +2563,60 @@ pub(crate) mod tests {
                 "Accept {accept:?}: {body}"
             );
         }
+    }
+
+    /// A pypi proxy's project page weighs every Accept line, as one
+    /// list (RFC 9110, 5.3), not the first alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pypi_proxy_page_reads_every_accept_line() {
+        use tower::ServiceExt;
+        let (_d, app) = app();
+        let up = stub(|_, path, c| match path {
+            "/simple/hello/" => reply(
+                c,
+                "200 OK\r\nContent-Type: application/vnd.pypi.simple.v1+json",
+                json!({"meta": {"api-version": "1.0"}, "name": "hello",
+                       "files": [{"filename": "hello-1.0.0.tar.gz",
+                                  "url": "hello-1.0.0.tar.gz", "hashes": {}}]})
+                .to_string()
+                .as_bytes(),
+            ),
+            _ => reply(c, "404 Not Found", b""),
+        });
+        proxy_repo(&app, "pp", "pypi", &format!("{up}simple/"));
+        let json = "application/vnd.pypi.simple.v1+json";
+        let cases = [
+            (["text/html; q=0.5", json], json),
+            (
+                ["application/vnd.pypi.simple.v1+json; q=0.5", "text/html"],
+                "text/html; charset=utf-8",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (lines, want) in cases {
+            let mut req = axum::http::Request::builder()
+                .uri("/pp/simple/hello/")
+                .header(header::HOST, "localhost");
+            for l in lines {
+                req = req.header(header::ACCEPT, l);
+            }
+            let req = req.body(Body::empty()).unwrap();
+            assert_eq!(req.headers().get_all(header::ACCEPT).iter().count(), 2);
+            let resp = crate::serving::router(app.clone())
+                .oneshot(req)
+                .await
+                .unwrap();
+            let got = (
+                resp.status(),
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .map(|v| v.to_str().unwrap().to_string()),
+            );
+            if got != (StatusCode::OK, Some(want.to_string())) {
+                wrong.push(format!("{lines:?}: {got:?}, {want} expected"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

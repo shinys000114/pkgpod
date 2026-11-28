@@ -835,8 +835,8 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
 /// to If-None-Match), and a HEAD has its headers. `incomplete`, a line
 /// of the HTML saying what it may lack.
 fn pypi_root(names: &[String], h: &HeaderMap, head: bool, incomplete: Option<&str>) -> Response {
-    let accept = h.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let (ct, body) = if pkgpod_pypi::protocol::wants_json(accept.unwrap_or("")) {
+    let accept = crate::serving::accept_of(h);
+    let (ct, body) = if pkgpod_pypi::protocol::wants_json(accept.as_deref().unwrap_or("")) {
         (
             "application/vnd.pypi.simple.v1+json",
             json!({
@@ -1520,6 +1520,38 @@ mod tests {
                 "Accept {accept:?}"
             );
         }
+    }
+
+    /// pypi's project list at a group weighs every Accept line, as one
+    /// list (RFC 9110, 5.3), not the first alone; a line that is not
+    /// text is left out.
+    #[tokio::test]
+    async fn a_group_s_pypi_project_list_reads_every_accept_line() {
+        let names = v(&["hello-world"]);
+        let json = "application/vnd.pypi.simple.v1+json";
+        let cases: [(&[&[u8]], &str); 3] = [
+            (&[b"text/html; q=0.5", json.as_bytes()], json),
+            (
+                &[b"application/vnd.pypi.simple.v1+json; q=0.5", b"text/html"],
+                "text/html; charset=utf-8",
+            ),
+            (&[b"text/html\xff", json.as_bytes()], json),
+        ];
+        let mut wrong = Vec::new();
+        for (lines, want) in cases {
+            let mut h = HeaderMap::new();
+            for l in lines {
+                h.append(header::ACCEPT, HeaderValue::from_bytes(l).unwrap());
+            }
+            assert_eq!(h.get_all(header::ACCEPT).iter().count(), 2);
+            let r = pypi_root(&names, &h, false, None);
+            let ct = r.headers()[header::CONTENT_TYPE].to_str().unwrap();
+            if ct != want {
+                let shown: Vec<_> = lines.iter().map(|l| String::from_utf8_lossy(l)).collect();
+                wrong.push(format!("{shown:?}: {ct}, {want} expected"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A union says how many of its members could not be read, in a

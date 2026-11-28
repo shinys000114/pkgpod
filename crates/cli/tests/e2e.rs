@@ -10056,6 +10056,96 @@ fn group_pypi_documents_vary_by_accept() {
     assert_ne!(tags[0], tags[1], "the HTML list's and the JSON list's");
 }
 
+/// pypi pages weigh every Accept line a client sends, as one list (RFC
+/// 9110, 5.3), not the first alone: a hosted repository's, a proxy's,
+/// a group's own project list and the pages it relays.
+#[test]
+fn pypi_pages_read_every_accept_line() {
+    if !have("python3") {
+        return;
+    }
+    let s = Server::start();
+    let port = stub_upstream_on(
+        0,
+        vec![(
+            "/simple/remote-pkg/".into(),
+            pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
+        )],
+    );
+    s.cli(&["repo", "create", "ph", "-f", "pypi", "-s", "public=true"])
+        .unwrap();
+    let d = s.dir.path().join("dists");
+    std::fs::create_dir_all(&d).unwrap();
+    let w = make_dist(&d, "hello", "1.0", "wheel", "", 0);
+    s.cli(&["upload", "ph", w.to_str().unwrap()]).unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pp",
+        "-f",
+        "pypi",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream=http://127.0.0.1:{port}/simple/"),
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pg",
+        "-f",
+        "pypi",
+        "-k",
+        "group",
+        "-s",
+        "members=ph,pp",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    let c = reqwest::blocking::Client::new();
+    let json = "application/vnd.pypi.simple.v1+json";
+    let cases = [
+        (["text/html; q=0.5", json], json),
+        (
+            ["application/vnd.pypi.simple.v1+json; q=0.5", "text/html"],
+            "text/html; charset=utf-8",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for path in [
+        "/ph/simple/",
+        "/ph/simple/hello/",
+        "/pp/simple/remote-pkg/",
+        "/pg/simple/",
+        "/pg/simple/hello/",
+        "/pg/simple/remote-pkg/",
+    ] {
+        for (lines, want) in cases {
+            let mut b = c.get(s.url(path));
+            for l in lines {
+                b = b.header("accept", l);
+            }
+            let req = b.build().unwrap();
+            assert_eq!(req.headers().get_all("accept").iter().count(), 2);
+            let r = c.execute(req).unwrap();
+            let got = (
+                r.status().as_u16(),
+                r.headers()
+                    .get("content-type")
+                    .map(|v| v.to_str().unwrap().to_string()),
+            );
+            if got != (200, Some(want.to_string())) {
+                wrong.push(format!("{path} {lines:?}: {got:?}, {want} expected"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A Maven group does not ask a proxy member's upstream for an
 /// artifact the proxy excludes (`groupId:artifactId`).
 #[test]
