@@ -105,6 +105,18 @@ fn joined(rel: &[String]) -> String {
         .join("/")
 }
 
+/// `path` (a name's, decoded, as `index_file` or a group puts it
+/// together) with each segment encoded as [`joined`] encodes a
+/// request's: the same cache path as the request for it, and no byte of
+/// the name raw in the upstream's URL (a newline the URL would drop, a
+/// '?' or '#' that would cut it, a '%' read again).
+fn encoded(path: &str) -> String {
+    path.split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Whether `segs`, a go path's part before `@v` or `@latest`, name a
 /// module: some, and none a label. A module path holds no '@', so
 /// `@first/<module>` (or a label at any other place) names none, and is
@@ -294,7 +306,7 @@ fn pypi(rel: &[String]) -> Option<Asked> {
         [s, p] if s == "simple" => {
             let n = pkgpod_pypi::dist::normalize(p);
             Some(a(
-                format!("simple/{n}/"),
+                format!("simple/{}/", percent_encode(&n)),
                 CacheKind::Meta,
                 n,
                 String::new(),
@@ -313,7 +325,7 @@ fn pypi(rel: &[String]) -> Option<Asked> {
                 .unwrap_or("")
                 .to_string();
             Some(a(
-                format!("files/{n}/{}", percent_encode(file)),
+                format!("files/{}/{}", percent_encode(&n), percent_encode(file)),
                 CacheKind::File,
                 n,
                 version,
@@ -344,7 +356,7 @@ fn cargo(rel: &[String]) -> Option<Asked> {
                 return None;
             }
             Some(a(
-                format!("index/{}", path.join("/")),
+                format!("index/{}", joined(path)),
                 CacheKind::Meta,
                 name,
                 String::new(),
@@ -406,7 +418,7 @@ fn files(rel: &[String]) -> Option<Asked> {
 async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> Result<bool> {
     if r.format == "pypi" && a.kind == CacheKind::Meta {
         // The upstream is an index (…/simple/): its project page.
-        a.url = Some(format!("{}{}/", up.base, a.name));
+        a.url = Some(format!("{}{}/", up.base, percent_encode(&a.name)));
         return Ok(true);
     }
     if r.format == "cargo" && a.kind == CacheKind::Meta {
@@ -538,7 +550,8 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
                 .and_then(|v| v["dl"].as_str().map(String::from))
                 .ok_or_else(|| Error::Invalid("the upstream's config.json has no dl".into()))?;
             let file = pkgpod_cargo::index_file(&a.name);
-            let idx = meta(format!("index/{file}"), format!("{}{file}", up.base));
+            let at = encoded(&file);
+            let idx = meta(format!("index/{at}"), format!("{}{at}", up.base));
             let Got::Row(row) = get(app, r, up, &idx).await? else {
                 return Ok(false);
             };
@@ -598,9 +611,10 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
             if have.is_some_and(|h| h.kind == CacheKind::File) {
                 return Ok(true);
             }
-            let doc_url = format!("{}{}/", up.base, a.name);
+            let project = percent_encode(&a.name);
+            let doc_url = format!("{}{project}/", up.base);
             let doc = Asked {
-                path: format!("simple/{}/", a.name),
+                path: format!("simple/{project}/"),
                 kind: CacheKind::Meta,
                 name: a.name.clone(),
                 version: String::new(),
@@ -710,10 +724,13 @@ fn name_doc(format: &str, name: &str) -> Option<String> {
             })
         }
         // Groups name a Maven artifact by its directory.
-        "maven" => Some(format!("{name}/maven-metadata.xml")),
+        "maven" => Some(format!("{}/maven-metadata.xml", encoded(name))),
         "npm" => Some(npm_path(name)),
-        "pypi" => Some(format!("simple/{name}/")),
-        "cargo" => Some(format!("index/{}", pkgpod_cargo::index_file(name))),
+        "pypi" => Some(format!("simple/{}/", percent_encode(name))),
+        "cargo" => Some(format!(
+            "index/{}",
+            encoded(&pkgpod_cargo::index_file(name))
+        )),
         _ => None,
     }
 }
@@ -1420,17 +1437,21 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     resp
 }
 
+/// A prefetch's state for a path the server refuses as a request's.
+const REFUSED_PATH: &str = "not a path: '.', '..', a NUL, a backslash or bytes not UTF-8 in it";
+
 /// Fetches what `paths` name now (as a client asking would), so they are
 /// there when the upstream is not; returns what each came to.
 pub async fn prefetch(app: &Arc<App>, r: &RepoInfo, paths: &[String]) -> Result<Vec<Value>> {
     let up = Upstream::of(r)?;
     let mut out = Vec::new();
     for p in paths {
-        let rel: Vec<String> = p
-            .trim_matches('/')
-            .split('/')
-            .map(|s| String::from_utf8_lossy(&crate::serving::percent_decode(s)).into_owned())
-            .collect();
+        // As a request's path is read: an encoded slash separates, and
+        // what the server refuses to read is not asked for here either.
+        let Some(rel) = crate::serving::segments(p) else {
+            out.push(json!({"path": p, "state": REFUSED_PATH}));
+            continue;
+        };
         let Some(mut a) = classify(&r.format, &rel) else {
             out.push(json!({"path": p, "state": "not a file or document of this format"}));
             continue;
@@ -2660,6 +2681,175 @@ pub(crate) mod tests {
         assert_eq!(
             name_doc("go", "example.com/hello").as_deref(),
             Some("example.com/hello/@v/list")
+        );
+    }
+
+    /// A group asks a proxy member for a package at the path the proxy
+    /// keeps its own request for it under, each segment encoded as a
+    /// request's is: one cache row, and no byte of the name raw in the
+    /// upstream's URL.
+    #[test]
+    fn a_proxy_keys_a_group_s_lookup_as_its_own_request() {
+        for (format, rel, name, path) in [
+            (
+                "maven",
+                &["org", "a?b", "hello", "maven-metadata.xml"][..],
+                "org/a?b/hello",
+                "org/a%3Fb/hello/maven-metadata.xml",
+            ),
+            (
+                "pypi",
+                &["simple", "He\nllo"][..],
+                "he\nllo",
+                "simple/he%0Allo/",
+            ),
+            (
+                "cargo",
+                &["index", "he", "\nl", "he\nllo"][..],
+                "he\nllo",
+                "index/he/%0Al/he%0Allo",
+            ),
+        ] {
+            let a = classify(format, &v(rel)).unwrap();
+            assert_eq!(a.path, path, "{format}: the proxy's own request");
+            assert_eq!(
+                name_doc(format, name).as_deref(),
+                Some(path),
+                "{format}: a group's lookup"
+            );
+        }
+    }
+
+    /// A proxy asks its upstream for a name as it was asked, encoded: a
+    /// newline is not dropped (asking for another name), a '?' or '#'
+    /// does not cut the path, a '%' is not read again. A pypi project's
+    /// page, for itself or for a file, a cargo index file, for itself or
+    /// for a download, and what a group asks a pypi, maven or cargo
+    /// member for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxy_asks_its_upstream_for_names_encoded() {
+        let (_d, app) = app();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let asked2 = asked.clone();
+        let at = Arc::new(OnceLock::<String>::new());
+        let at2 = at.clone();
+        let up = stub(move |_, path, c| {
+            asked2.lock().unwrap().push(path.to_string());
+            if path == "/cargo/config.json" {
+                let dl = format!("{}cargo/dl", at2.get().cloned().unwrap_or_default());
+                return reply(c, "200 OK", json!({ "dl": dl }).to_string().as_bytes());
+            }
+            reply(c, "404 Not Found", b"")
+        });
+        at.set(up.clone()).unwrap();
+        for (p, g, f) in [
+            ("pyp", "gpy", "pypi"),
+            ("mvp", "gmv", "maven"),
+            ("cgp", "gcg", "cargo"),
+        ] {
+            proxy_repo(&app, p, f, &format!("{up}{f}/"));
+            let g = pkgpod_engine::NewRepo {
+                name: g.into(),
+                format: f.into(),
+                kind: pkgpod_engine::Kind::Group,
+                storage: None,
+                settings: json!({"members": [p], "public": true}),
+            };
+            app.engine.create_repo(g, "test").unwrap();
+        }
+        let mut bad = Vec::new();
+        for (path, want) in [
+            ("/pyp/simple/he%0Allo/", "/pypi/he%0Allo/"),
+            ("/pyp/simple/a%3Fb/", "/pypi/a%3Fb/"),
+            ("/pyp/files/c%23d/c-1.0.tar.gz", "/pypi/c%23d/"),
+            ("/gpy/simple/e%25f/", "/pypi/e%25f/"),
+            (
+                "/gmv/org/a%3Fb/hello/maven-metadata.xml",
+                "/maven/org/a%3Fb/hello/maven-metadata.xml",
+            ),
+            (
+                "/cgp/index/a%3F/b%3F/a%3Fb%3Fc",
+                "/cargo/a%3F/b%3F/a%3Fb%3Fc",
+            ),
+            ("/gcg/index/he/%0Al/he%0Allo", "/cargo/he/%0Al/he%0Allo"),
+            (
+                "/cgp/api/v1/crates/x%0Ay/1.0.0/download",
+                "/cargo/3/x/x%0Ay",
+            ),
+        ] {
+            asked.lock().unwrap().clear();
+            let (st, _) = get(&app, path).await;
+            let got = asked.lock().unwrap().clone();
+            if st != 404 || !got.iter().any(|p| p == want) {
+                bad.push(format!("{path}: {st}, asked {got:?}, not {want}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// A prefetch reads its paths as a request's are read: an encoded
+    /// slash separates and empty segments go, and a path the server
+    /// refuses (a '.' or '..' segment, a NUL, a backslash, bytes not
+    /// UTF-8) is refused, asking the upstream nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxy_prefetch_reads_paths_as_requests_are_read() {
+        let (_d, app) = app();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let asked2 = asked.clone();
+        let up = stub(move |_, path, c| {
+            asked2.lock().unwrap().push(path.to_string());
+            reply(c, "404 Not Found", b"")
+        });
+        let go = proxy_repo(&app, "pfgo", "go", &format!("{up}go/"));
+        let files = proxy_repo(&app, "pffiles", "files", &format!("{up}files/"));
+        let none = "not a file or document of this format";
+        let refused = "not a path: '.', '..', a NUL, a backslash or bytes not UTF-8 in it";
+        let state = |got: Vec<Value>| -> Vec<(String, String)> {
+            got.iter()
+                .map(|g| {
+                    let s = |k: &str| g[k].as_str().unwrap().to_string();
+                    (s("path"), s("state"))
+                })
+                .collect()
+        };
+        for (r, cases) in [
+            (
+                &go,
+                &[
+                    // A label once the encoded slash separates: no module.
+                    ("example.com%2F@x/hello/@v/list", none),
+                    ("example.com/../hello/@v/list", refused),
+                    ("example.com/%2e%2e/hello/@v/list", refused),
+                    ("./example.com/hello/@v/list", refused),
+                    ("example.com/a%00b/@v/list", refused),
+                    ("example.com/a%5Cb/@v/list", refused),
+                    ("example.com/%FF/@v/list", refused),
+                ][..],
+            ),
+            (&files, &[("../x", refused), ("a/%2E/b", refused)][..]),
+        ] {
+            let paths: Vec<String> = cases.iter().map(|c| c.0.to_string()).collect();
+            let want: Vec<(String, String)> = cases
+                .iter()
+                .map(|(p, s)| (p.to_string(), s.to_string()))
+                .collect();
+            assert_eq!(state(prefetch(&app, r, &paths).await.unwrap()), want);
+        }
+        assert_eq!(*asked.lock().unwrap(), Vec::<String>::new(), "asked");
+        // Read as the server reads a request: the same module.
+        let paths = v(&[
+            "example.com%2Fhello/@v/list",
+            "/example.com//hello/@v/list/",
+        ]);
+        let path = "example.com/hello/@v/list";
+        assert_eq!(
+            state(prefetch(&app, &go, &paths).await.unwrap()),
+            vec![(path.to_string(), "not upstream".to_string()); 2]
+        );
+        let got = asked.lock().unwrap().clone();
+        assert!(
+            !got.is_empty() && got.iter().all(|p| p == "/go/example.com/hello/@v/list"),
+            "{got:?}"
         );
     }
 
