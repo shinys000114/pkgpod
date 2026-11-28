@@ -22,6 +22,9 @@ struct Known {
 pub struct HashCache {
     path: PathBuf,
     entries: HashMap<String, Known>,
+    /// An entry was added, changed or dropped since the file was read or
+    /// written: only then is there anything to save.
+    changed: bool,
 }
 
 fn stamp(meta: &fs::Metadata) -> i128 {
@@ -52,7 +55,11 @@ impl HashCache {
                 }
             }
         }
-        Self { path, entries }
+        Self {
+            path,
+            entries,
+            changed: false,
+        }
     }
 
     /// The recorded sha256 of `rel` if the file at `full` still has the
@@ -65,24 +72,33 @@ impl HashCache {
 
     pub fn put(&mut self, rel: &str, full: &Path, sha256: &str) {
         if let Ok(meta) = fs::metadata(full) {
-            self.entries.insert(
-                rel.to_string(),
-                Known {
-                    size: meta.len(),
-                    mtime_ns: stamp(&meta),
-                    sha256: sha256.to_string(),
-                },
-            );
+            let k = Known {
+                size: meta.len(),
+                mtime_ns: stamp(&meta),
+                sha256: sha256.to_string(),
+            };
+            if self.entries.get(rel) != Some(&k) {
+                self.entries.insert(rel.to_string(), k);
+                self.changed = true;
+            }
         }
     }
 
     /// Keeps only entries `keep` accepts (e.g. files still on disk).
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        let before = self.entries.len();
         self.entries.retain(|k, _| keep(k));
+        self.changed |= self.entries.len() != before;
     }
 
-    /// Writes the cache atomically.
-    pub fn save(&self) -> Result<(), Error> {
+    /// Writes the cache atomically, when an entry was added, changed or
+    /// dropped since it was read or written: otherwise the file (or its
+    /// absence, for a cache that never had an entry) already says it, and
+    /// a sync that learnt nothing does not rewrite and flush all of it.
+    pub fn save(&mut self) -> Result<(), Error> {
+        if !self.changed {
+            return Ok(());
+        }
         let dir = self.path.parent().expect("has parent");
         fs::create_dir_all(dir)?;
         let tmp = dir.join(format!(".hashes.{}.tmp", std::process::id()));
@@ -95,6 +111,7 @@ impl HashCache {
         }
         f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         fs::rename(&tmp, &self.path)?;
+        self.changed = false;
         Ok(())
     }
 }
@@ -116,5 +133,40 @@ mod tests {
         assert_eq!(c.get("x", &f), Some("h1"));
         fs::write(&f, "abcd").unwrap();
         assert!(c.get("x", &f).is_none(), "size changed");
+    }
+
+    #[test]
+    fn an_unchanged_cache_is_not_written() {
+        let d = tempfile::tempdir().unwrap();
+        let state = d.path().join("state");
+        let file = state.join("hashes.tsv");
+        let f = d.path().join("x");
+        fs::write(&f, "abc").unwrap();
+        // Nothing learnt, as in a sync whose upstream did not answer.
+        let mut c = HashCache::load(&state);
+        c.retain(|_| true);
+        c.save().unwrap();
+        assert!(!file.exists(), "a cache nothing was put in was written");
+        c.put("x", &f, "h1");
+        c.save().unwrap();
+        // The same entry again and nothing dropped: the file stays (a
+        // write renames a new file over it).
+        let ino = fs::metadata(&file).unwrap().ino();
+        let mut c = HashCache::load(&state);
+        c.put("x", &f, "h1");
+        c.retain(|_| true);
+        c.save().unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap().ino(),
+            ino,
+            "an unchanged cache was written again"
+        );
+        // Another hash for it, then the entry dropped: each written.
+        c.put("x", &f, "h2");
+        c.save().unwrap();
+        assert!(fs::read_to_string(&file).unwrap().starts_with("h2\t"));
+        c.retain(|_| false);
+        c.save().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "");
     }
 }

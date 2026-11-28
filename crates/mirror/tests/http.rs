@@ -597,6 +597,65 @@ fn a_rebuilt_pool_file_waits_for_its_dist() {
 }
 
 #[test]
+fn the_hash_cache_is_written_only_when_it_changed() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(e) = Env::new() else { return };
+    let a = e.up.deb("aa", "1.0", "amd64", "a");
+    e.up.publish("stable", &["amd64"], &[("main", vec![a.clone()])]);
+    let m = e.mirror(&["stable"]);
+    ok(&e.run(&m));
+    let file = e.out.path().join("state/hashes.tsv");
+    let line = |rel: &str| {
+        String::from_utf8(read(&file))
+            .unwrap()
+            .lines()
+            .find(|l| l.ends_with(&format!("\t{rel}")))
+            .map(String::from)
+    };
+    let pa = e.up.pool_of("main", &a);
+    let first = line(&pa).expect("the pool file in the cache");
+
+    // Nothing new upstream: nothing learnt, and the file stays as it is
+    // (a write renames a new file over it).
+    let ino = std::fs::metadata(&file).unwrap().ino();
+    let r = e.run(&m);
+    ok(&r);
+    assert_eq!(r.downloaded, 0, "{r:#?}");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().ino(),
+        ino,
+        "an unchanged hash cache was written again"
+    );
+
+    // A pool file added, one rebuilt under its name, one removed: each
+    // is written.
+    let b = e.up.deb("bb", "1.0", "amd64", "b");
+    e.up.publish(
+        "stable",
+        &["amd64"],
+        &[("main", vec![a.clone(), b.clone()])],
+    );
+    ok(&e.run(&m));
+    assert!(line(&e.up.pool_of("main", &b)).is_some());
+    let a2 = e.up.deb("aa", "1.0", "amd64", "rebuilt");
+    e.up.publish(
+        "stable",
+        &["amd64"],
+        &[("main", vec![a2.clone(), b.clone()])],
+    );
+    let r = e.run(&m);
+    ok(&r);
+    assert_eq!(r.replaced, 1, "{r:#?}");
+    let rebuilt = line(&pa).expect("the rebuilt file in the cache");
+    assert_ne!(rebuilt, first);
+    e.up.publish("stable", &["amd64"], &[("main", vec![b.clone()])]);
+    let r = e.run(&m);
+    ok(&r);
+    assert_eq!(r.deleted, 1, "{r:#?}");
+    assert_eq!(line(&pa), None);
+}
+
+#[test]
 fn unsafe_upstream_paths() {
     let Some(e) = Env::new() else { return };
     let a = e.up.deb("aa", "1.0", "amd64", "a");

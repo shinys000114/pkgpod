@@ -152,7 +152,8 @@ pub fn sync(m: &HttpMirror, ctx: &Ctx) -> Result<SyncReport, Error> {
     let res = run(&m, ctx, &mut cache, &mut report);
     // Keep what was learnt even when the run failed or was interrupted;
     // on those paths the files fetched so far were not flushed yet, and
-    // the cache must not vouch for data still in memory.
+    // the cache must not vouch for data still in memory. A cache that
+    // learnt and lost nothing is not written (as when no dist staged).
     if res.is_err() {
         let _ = sync_fs(ctx.dest);
     }
