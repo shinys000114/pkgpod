@@ -15,11 +15,15 @@ rules in RULES, each counted in the report.
                                         OUT.commit;
                                         --cov: instrumented for coverage
     replay.py seed ROOT BINARY          ROOT/seed: data made by BINARY
-    replay.py run ROOT BINARY OUT.json [PROFDIR]
+    replay.py run ROOT BINARY OUT.json [PROFDIR] [--only FMT[,FMT...]]
                                         the corpus against a copy of the seed
-                                        (a --cov build's profiles into PROFDIR)
+                                        (a --cov build's profiles into PROFDIR);
+                                        --only: only the requests of those
+                                        formats ("core": of none; see ONLY)
     replay.py diff A.json B.json        which builds ran, what differs (exit 1 if
-                                        anything)
+                                        anything; 2 if they do not compare: a
+                                        partial run compares only with one of
+                                        the same formats)
     replay.py cover BINARY PROFDIR PATH...
                                         lines of the sources under PATH that
                                         the runs reached, and those they did not
@@ -75,11 +79,17 @@ for _m in [core] + FORMATS:
             raise SystemExit(f"{_m.__name__}: a part of no known kind, {_k!r}")
 
 
-def parts(kind):
+def owned(kind):
     """The things of `kind` the core and the formats bring, in order of
-    their places (a tie: the core's first, then in FORMATS's order)."""
-    return core.ordered([(place, x) for m in [core] + FORMATS
-                         for k, place, x in m.PARTS if k == kind])
+    their places (a tie: the core's first, then in FORMATS's order),
+    each (whose, thing): "core" or the format's NAME."""
+    return core.ordered([(place, ("core" if m is core else m.NAME, x))
+                         for m in [core] + FORMATS for k, place, x in m.PARTS if k == kind])
+
+
+def parts(kind):
+    """The things of `kind`, in order (see owned)."""
+    return [x for _, x in owned(kind)]
 
 
 def token_repos(kind):
@@ -391,34 +401,66 @@ def corpus(fx):
 
 
 def make_corpus(fx):
-    """The corpus (see corpus) as a core.Corpus: its requests (out), and
-    where its writes start (writes_from)."""
+    """The corpus (see corpus) as a core.Corpus: its requests (out),
+    where its writes start (writes_from), and whose each request is
+    (of, see ONLY)."""
     c = Corpus(fx)
+
+    def each(kind, *args):
+        for fmt, part in owned(kind):
+            c.fmt = fmt
+            part(c, *args)
+        c.fmt = "core"
     for who in IDENTS:
-        for part in parts("reads"):
-            part(c, who)
-    for part in parts("reads end"):
-        part(c)
+        each("reads", who)
+    each("reads end")
     # Writes, by each identity: from the first on, an answer may hold
     # the run's times.
     c.writes_from = len(c.out)
     for who in IDENTS:
-        for part in parts("writes"):
-            part(c, who)
-    for part in parts("writes end"):
-        part(c)
+        each("writes", who)
+    each("writes end")
     # What the writes made.
     for who in ("anon", "writer"):
-        for part in parts("after"):
-            part(c, who)
+        each("after", who)
     # Requests made at random from a fixed seed, after the rest: some from
     # the formats' words, some the corpus's own a little changed.
     curated = list(c.out)
     for rid, who, method, path, h, body in fuzz_requests() + fuzz_mutants(curated):
+        # Its id names its format, or "root" or "other" (the core's).
+        f = rid.split()[2]
+        c.fmt = f if f in ONLY else "core"
         c.add(rid, who, method, path, h, body)
-    for part in parts("last"):
-        part(c)
+    c.fmt = "core"
+    each("last")
     return c
+
+
+# What a partial run (run --only) may name: whose its requests are. A
+# format's are those its module's parts make, and the fuzz and mutant
+# requests whose ids name it; the core's, the host index and the
+# mutants whose ids name no format ("root", "other"). The corpus is
+# made whole, from the whole seed, and those of the formats named are
+# sent in its order: each the same request as in a full run. A format's
+# requests ask only for its own repositories (at its hosts' roots too)
+# and stubs (a stub one stops, it starts again in the same part), and
+# fill no template from another's answers: run alone, a format answers
+# as in a full run. The core's mutants write nothing (see fuzz_mutants),
+# but some read what the formats' writes left (the host index, a badge,
+# a host's root): without those formats, they find the seed's state.
+ONLY = ["core"] + [m.NAME for m in FORMATS]
+
+
+def only_formats(arg):
+    """--only's formats, in ONLY's order (so a filter is the same
+    whatever its order), or None and why not."""
+    want = [x for x in arg.split(",") if x]
+    bad = [x for x in want if x not in ONLY]
+    if not want:
+        return None, f"--only {arg!r} names none of {','.join(ONLY)}"
+    if bad:
+        return None, f"--only {arg!r}: {', '.join(bad)}: not one of {','.join(ONLY)}"
+    return [x for x in ONLY if x in want], None
 
 
 # ---- what is compared, and what is masked ---------------------------------
@@ -442,7 +484,10 @@ def built(binary):
     return {"path": binary, "sha256": sha, "commit": commit if of == sha else None}
 
 
-def run(root, binary, out_path, profdir=None):
+def run(root, binary, out_path, profdir=None, only=None):
+    """The corpus against `binary` on a copy of ROOT's seed, its answers
+    and end state into `out_path`; with `only` (a list of ONLY), only
+    the requests of those formats (see ONLY)."""
     core.need_ports()
     # A root that is not there (mistyped) is not made by holding it.
     if not os.path.isdir(os.path.join(root, "seed")) and not os.path.isdir(
@@ -491,6 +536,8 @@ def run(root, binary, out_path, profdir=None):
         wait_port(SERVE, p.proc)
         seen = {}
         for i, entry in enumerate(entries):
+            if only is not None and made.of[i] not in only:
+                continue
             rid, who = entry["id"], entry["who"]
             after_writes = i >= made.writes_from
             loc = None
@@ -545,15 +592,20 @@ def run(root, binary, out_path, profdir=None):
         env["LLVM_PROFILE_FILE"] = os.path.join(os.path.abspath(profdir), "version-%p.profraw")
     bv = subprocess.run([p.bin, "--version"], capture_output=True, text=True,
                         env=env).stdout.strip()
-    result = {"binary": bv, "build": built(p.bin), "tool": TOOL, "seed": seed_info,
-              "requests": steps_sent,
-              "answers": answers,
-              "upstream": Upstream.log, "state": state, "masked": mask.counts}
+    result = {"binary": bv, "build": built(p.bin), "tool": TOOL, "seed": seed_info}
+    if only is not None:
+        # The formats of a partial run: it compares only with another
+        # of the same (see diff).
+        result["only"] = only
+    result.update({"requests": steps_sent,
+                   "answers": answers,
+                   "upstream": Upstream.log, "state": state, "masked": mask.counts})
     with open(out_path, "w") as f:
         json.dump(result, f, indent=1)
     errors = sum(1 for a in answers for x in a["steps"] if x.get("status", 0) >= 500)
     closed = sum(1 for a in answers for x in a["steps"] if x.get("status", 1) == 0)
-    say(f"{steps_sent} requests in {len(answers)} sequences, {errors} answered 5xx, "
+    of = "" if only is None else f" of {','.join(only)}"
+    say(f"{steps_sent} requests in {len(answers)} sequences{of}, {errors} answered 5xx, "
         f"{closed} closed unanswered, {skipped} skipped; "
         f"masked {mask.counts}; in {out_path}")
 
@@ -568,6 +620,16 @@ def diff(a_path, b_path):
     sha = (a.get("build") or {}).get("sha256")
     if sha is not None and sha == (b.get("build") or {}).get("sha256"):
         print("warning: A and B are the same binary")
+    # A partial run compares only with one of the same formats: a full
+    # run has answers the other has not asked for, and another end state.
+    fa, fb = a.get("only"), b.get("only")
+    if (fa is None) != (fb is None) or (fa is not None and set(fa) != set(fb)):
+        def what(f):
+            return "a full run" if f is None else "a run of only " + ",".join(f)
+        print(f"not comparable: {what(fa)} against {what(fb)}")
+        return 2
+    if fa is not None:
+        print(f"only {','.join(fa)}")
     # Only runs of the same tool on the same seed compare.
     for k in ("tool", "seed"):
         if a.get(k) != b.get(k) or a.get(k) is None:
@@ -713,6 +775,17 @@ def main():
     if not a:
         print(__doc__)
         return 2
+    only = None
+    if a[0] == "run" and "--only" in a:
+        i = a.index("--only")
+        if i + 1 == len(a):
+            print(__doc__)
+            return 2
+        only, why = only_formats(a[i + 1])
+        if why:
+            print(why)
+            return 2
+        del a[i:i + 2]
     if a[0] == "build" and len(a) == 4 and a[1] == "--cov":
         build(a[2], a[3], cov=True)
     elif a[0] == "build" and len(a) == 3:
@@ -722,7 +795,7 @@ def main():
     elif a[0] == "seed" and len(a) == 3:
         seed(os.path.abspath(a[1]), a[2])
     elif a[0] == "run" and len(a) in (4, 5):
-        run(os.path.abspath(a[1]), a[2], a[3], a[4] if len(a) == 5 else None)
+        run(os.path.abspath(a[1]), a[2], a[3], a[4] if len(a) == 5 else None, only)
     elif a[0] == "diff" and len(a) == 3:
         return diff(a[1], a[2])
     else:

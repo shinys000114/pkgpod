@@ -280,9 +280,14 @@ class Corpus:
         # The index in out of the first request of the writes (set when
         # they start): the answers from it on are "after writes".
         self.writes_from = None
+        # Whose each request of out is (see replay.make_corpus): a
+        # format's NAME, or "core"; fmt, whose those added now are.
+        self.of = []
+        self.fmt = "core"
 
     def seq(self, rid, ident, steps):
         self.out.append({"id": rid, "who": ident, "steps": steps})
+        self.of.append(self.fmt)
 
     def add(self, rid, ident, method, path, headers=None, body=None):
         self.seq(rid, ident, [(method, path, headers or {}, body)])
