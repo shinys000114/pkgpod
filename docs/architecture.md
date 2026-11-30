@@ -371,7 +371,9 @@ how many (`Pkgpod-Incomplete`). What a group makes itself names no
 member: its note at the address of an npm, pypi, cargo or go group
 (`group::note`), cargo's `config.json` (`group::cargo_config`), and
 its listings and pypi's project list; all but the note have an ETag of
-what they send (`own_document`, `union_listing`).
+what they send (`union_listing`, and `pkgpod_proto::reply::document`,
+which answers a proxy's npm packument and pypi project page and a
+hosted npm packument too).
 
 ## Jobs
 

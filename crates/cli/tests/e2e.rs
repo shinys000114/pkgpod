@@ -18417,6 +18417,215 @@ fn pypi_pages_revalidate_and_name_their_form() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A pypi proxy's project page is a hosted page's equal, at the proxy
+/// and through a group. A name not normalized is a 308 to the
+/// normalized one, the name encoded, and one that is nothing
+/// normalized (`-`) a 404, before the upstream is asked for anything
+/// (it is never asked for its index's `simple//`). The page has an ETag
+/// of the bytes sent, HTML or JSON, a HEAD's too, and an If-None-Match
+/// that names it (weakly too) or `*` is answered 304 with that ETag,
+/// Cache-Control and Vary, by GET and HEAD. Its file links have the
+/// project encoded, as a path is.
+#[test]
+fn pypi_proxy_pages_revalidate_and_redirect_as_hosted_ones() {
+    use sha2::Digest as _;
+    let s = Server::start();
+    let (port, asked) = stub_upstream_log(
+        0,
+        vec![
+            (
+                "/simple/remote-pkg/".into(),
+                pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
+            ),
+            ("/simple/a%3Fb/".into(), pypi_doc("a?b", "a_b-1.0.tar.gz")),
+        ],
+    );
+    s.cli(&["repo", "create", "ph", "-f", "pypi", "-s", "public=true"])
+        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pp",
+        "-f",
+        "pypi",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream=http://127.0.0.1:{port}/simple/"),
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pg",
+        "-f",
+        "pypi",
+        "-k",
+        "group",
+        "-s",
+        "members=ph,pp",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let ask = |method: reqwest::Method, path: &str, h: &[(&str, &str)]| {
+        let mut b = c.request(method, s.url(path));
+        for (k, v) in h {
+            b = b.header(*k, *v);
+        }
+        b.send().unwrap()
+    };
+    let said = |r: &reqwest::blocking::Response, k: &str| {
+        let v: Vec<_> = r
+            .headers()
+            .get_all(k)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        (!v.is_empty()).then(|| v.join(", "))
+    };
+    let mut wrong = Vec::new();
+    // Before any page is kept: what is a 308 or a 404 asks nothing.
+    let redirects = |repo: &str| {
+        let at = |p: &str| format!("/{repo}/simple/{p}");
+        [
+            (at("Remote_Pkg/"), Some(at("remote-pkg/"))),
+            (at("remote.pkg/"), Some(at("remote-pkg/"))),
+            (at("REMOTE-PKG"), Some(at("remote-pkg/"))),
+            (at("A%3FB/"), Some(at("a%3Fb/"))),
+            (at("-/"), None),
+            (at("_./"), None),
+            (format!("/{repo}/files/-/remote_pkg-1.0.tar.gz"), None),
+        ]
+    };
+    for repo in ["pp", "pg"] {
+        for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+            for (path, to) in redirects(repo) {
+                let r = ask(method.clone(), &path, &[]);
+                let got = (r.status().as_u16(), said(&r, "location"));
+                let want = (if to.is_some() { 308 } else { 404 }, to);
+                if got != want {
+                    wrong.push(format!("{method} {path}: {got:?}, {want:?} expected"));
+                }
+            }
+        }
+        if repo == "pp" {
+            let up = asked.lock().unwrap().clone();
+            if !up.is_empty() {
+                wrong.push(format!("the proxy asked its upstream for {up:?}"));
+            }
+        }
+    }
+    // A group looks the normalized name up at its proxy member (the
+    // upstream asked for that name): never for no name.
+    let up = asked.lock().unwrap().clone();
+    if up.iter().any(|p| p.contains("//")) {
+        wrong.push(format!("the upstream asked for no name: {up:?}"));
+    }
+    let json = "application/vnd.pypi.simple.v1+json";
+    for path in ["/pp/simple/remote-pkg/", "/pg/simple/remote-pkg/"] {
+        for accept in ["text/html", json] {
+            let ok = ask(reqwest::Method::GET, path, &[("accept", accept)]);
+            let heads = |r: &reqwest::blocking::Response| {
+                [
+                    r.status().as_u16().to_string(),
+                    format!("{:?}", said(r, "etag")),
+                    format!("{:?}", said(r, "cache-control")),
+                    format!("{:?}", said(r, "vary")),
+                    format!("{:?}", said(r, "content-type")),
+                    format!("{:?}", said(r, "content-length")),
+                ]
+            };
+            let h = heads(&ok);
+            let (etag, cc, vary) = (
+                said(&ok, "etag"),
+                said(&ok, "cache-control"),
+                said(&ok, "vary"),
+            );
+            let body = ok.bytes().unwrap();
+            let hex: String = sha2::Sha256::digest(&body)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect();
+            let tag = format!("\"{hex}\"");
+            if etag.as_ref() != Some(&tag) {
+                wrong.push(format!("{path} {accept}: ETag {etag:?}, {tag} expected"));
+                continue;
+            }
+            let r = ask(reqwest::Method::HEAD, path, &[("accept", accept)]);
+            let hh = heads(&r);
+            if hh != h || !r.bytes().unwrap().is_empty() {
+                wrong.push(format!("HEAD {path} {accept}: {hh:?}, {h:?} expected"));
+            }
+            let weak = format!("W/{tag}");
+            let listed = format!("\"other\", {tag}");
+            for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+                for inm in [tag.as_str(), &weak, "*", &listed] {
+                    let r = ask(
+                        method.clone(),
+                        path,
+                        &[("accept", accept), ("if-none-match", inm)],
+                    );
+                    let got = (
+                        r.status().as_u16(),
+                        said(&r, "etag"),
+                        said(&r, "cache-control"),
+                        said(&r, "vary"),
+                        said(&r, "content-type"),
+                    );
+                    let b = r.bytes().unwrap();
+                    let want = (304, etag.clone(), cc.clone(), vary.clone(), None);
+                    if got != want || !b.is_empty() {
+                        wrong.push(format!(
+                            "{method} {path} {accept} If-None-Match {inm}: {got:?} ({} bytes), {want:?} expected",
+                            b.len()
+                        ));
+                    }
+                }
+                let r = ask(
+                    method.clone(),
+                    path,
+                    &[("accept", accept), ("if-none-match", "\"other\"")],
+                );
+                let got = (r.status().as_u16(), said(&r, "etag"));
+                if got != (200, etag.clone()) {
+                    wrong.push(format!(
+                        "{method} {path} {accept} If-None-Match of another: {got:?}"
+                    ));
+                }
+            }
+        }
+    }
+    // A file's link has its project encoded: a '?' would cut the path.
+    let link = format!("{}files/a%3Fb/a_b-1.0.tar.gz", s.url("/pp/"));
+    for accept in ["text/html", json] {
+        let r = ask(
+            reqwest::Method::GET,
+            "/pp/simple/a%3Fb/",
+            &[("accept", accept)],
+        );
+        let st = r.status().as_u16();
+        let page = r.text().unwrap();
+        let has = if accept == json {
+            page.contains(&format!("\"url\":\"{link}\""))
+        } else {
+            page.contains(&format!("href=\"{link}#sha256="))
+        };
+        if st != 200 || !has {
+            wrong.push(format!(
+                "{accept} page of a?b: {st}, no link {link}: {page}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// npm with its own home, config and cache under `dir`.
 fn npm(dir: &Path, cwd: &Path, args: &[&str]) -> (bool, String) {
     let o = Command::new("npm")

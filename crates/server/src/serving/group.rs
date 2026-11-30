@@ -299,32 +299,7 @@ pub(crate) fn cargo_config(base: &str, auth: bool, h: &HeaderMap, head: bool) ->
         "api": base.trim_end_matches('/'),
         "auth-required": auth,
     });
-    own_document(h, head, "application/json", doc.to_string())
-}
-
-/// A document a group (or a proxy, its cargo config) makes itself,
-/// `body` of type `ct`, answering a request with headers `h`:
-/// revalidated, with an ETag of the body (a 304 to an If-None-Match it
-/// matches, with the ETag and Cache-Control the document has), and a
-/// HEAD has the GET's headers.
-fn own_document(h: &HeaderMap, head: bool, ct: &'static str, body: String) -> Response {
-    let (etag, fresh) = tag_of(body.as_bytes(), h);
-    let r = if fresh {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        let len = body.len();
-        let mut r = Response::new(if head {
-            Body::empty()
-        } else {
-            Body::from(body)
-        });
-        r.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
-        r.headers_mut()
-            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        r
-    };
-    tagged(r, &etag)
+    pkgpod_proto::reply::document(h, head, "application/json", doc.to_string()).map(Body::new)
 }
 
 /// The most hits a group asks each member of its search for: the
@@ -858,7 +833,7 @@ fn pypi_root(names: &[String], h: &HeaderMap, head: bool, incomplete: Option<&st
         s.push_str("</body></html>\n");
         s
     };
-    let mut r = own_document(h, head, form.content_type(), body);
+    let mut r = pkgpod_proto::reply::document(h, head, form.content_type(), body).map(Body::new);
     r.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept"));
     r

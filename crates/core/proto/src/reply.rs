@@ -2,9 +2,11 @@
 
 //! Replies of the shapes every format gives: a status alone, a text, a
 //! JSON value, each with the headers axum's reply of it had (a format
-//! adds its own after).
+//! adds its own after); and a document made anew for each request,
+//! revalidated by an ETag of its bytes.
 
-use http::{HeaderValue, StatusCode, header};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde_json::Value;
 
 use crate::body::{self, Response};
@@ -38,11 +40,126 @@ pub fn json(st: StatusCode, v: &Value) -> Response {
     r
 }
 
+/// A document made anew for each request (an npm packument, a pypi
+/// project page, cargo's config of a group or a proxy), `body` of type
+/// `ct`, as the answer to a request with headers `h`, a HEAD if `head`:
+/// asked for again each time (`Cache-Control: no-cache`), with an ETag
+/// of the bytes sent. An If-None-Match that names it, weakly too, or
+/// `*` is answered 304 with that ETag and Cache-Control (a cache takes
+/// a 304's in place of what it kept) and no body nor a body's headers;
+/// else the document, its type and length, a HEAD's without the bytes.
+pub fn document(h: &HeaderMap, head: bool, ct: &'static str, body: impl Into<Bytes>) -> Response {
+    let body = body.into();
+    let etag = format!("\"{}\"", pkgpod_base::Digest::of(&body).hex());
+    let fresh = h
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| crate::cache::inm_matches(v, &etag));
+    let mut r = if fresh {
+        status(StatusCode::NOT_MODIFIED)
+    } else {
+        let len = body.len();
+        let mut r = Response::new(if head {
+            body::empty()
+        } else {
+            body::full(body)
+        });
+        let h = r.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        r
+    };
+    let h = r.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, v);
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use http_body::Body as _;
     use serde_json::json;
+
+    /// A document answers an If-None-Match that names its ETag (weakly
+    /// too) or any with a 304 that carries the ETag and Cache-Control
+    /// its 200 has, by GET and HEAD, and no body nor a body's headers;
+    /// another ETag gets the document again, a HEAD its headers alone.
+    #[test]
+    fn a_document_s_304_keeps_its_validator() {
+        let doc = br#"{"name":"hello","dist-tags":{"latest":"1.0.0"}}"#;
+        let ct = "application/json";
+        let ask = |head: bool, inm: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(v) = inm {
+                h.insert(header::IF_NONE_MATCH, HeaderValue::from_str(v).unwrap());
+            }
+            document(&h, head, ct, doc.to_vec())
+        };
+        let said = |r: &Response, k: header::HeaderName| {
+            r.headers().get(k).map(|v| v.to_str().unwrap().to_string())
+        };
+        let rt = |f| futures_util::FutureExt::now_or_never(f).expect("ready");
+        let ok = ask(false, None);
+        assert_eq!(ok.status(), StatusCode::OK);
+        let tag = format!("\"{}\"", pkgpod_base::Digest::of(doc).hex());
+        let (etag, cc) = (Some(tag.clone()), Some("no-cache".to_string()));
+        assert_eq!(
+            (said(&ok, header::ETAG), said(&ok, header::CACHE_CONTROL)),
+            (etag.clone(), cc.clone())
+        );
+        assert_eq!(
+            rt(body::to_bytes(ok.into_body(), 1 << 10)).unwrap(),
+            &doc[..]
+        );
+        let weak = format!("W/{tag}");
+        for head in [false, true] {
+            for inm in [tag.as_str(), weak.as_str(), "*", "\"other\", *"] {
+                let r = ask(head, Some(inm));
+                assert_eq!(
+                    (
+                        r.status(),
+                        said(&r, header::ETAG),
+                        said(&r, header::CACHE_CONTROL),
+                        said(&r, header::CONTENT_TYPE),
+                        said(&r, header::CONTENT_LENGTH),
+                        r.body().size_hint().exact(),
+                    ),
+                    (
+                        StatusCode::NOT_MODIFIED,
+                        etag.clone(),
+                        cc.clone(),
+                        None,
+                        None,
+                        Some(0)
+                    ),
+                    "HEAD {head}, If-None-Match {inm}"
+                );
+            }
+            let r = ask(head, Some("\"other\""));
+            assert_eq!(
+                (
+                    r.status(),
+                    said(&r, header::ETAG),
+                    said(&r, header::CACHE_CONTROL),
+                    said(&r, header::CONTENT_TYPE),
+                    said(&r, header::CONTENT_LENGTH),
+                    r.body().size_hint().exact(),
+                ),
+                (
+                    StatusCode::OK,
+                    etag.clone(),
+                    cc.clone(),
+                    Some(ct.to_string()),
+                    Some(doc.len().to_string()),
+                    Some(if head { 0 } else { doc.len() as u64 })
+                ),
+                "HEAD {head}, If-None-Match of another"
+            );
+        }
+    }
 
     #[test]
     fn shapes_as_axum_gave_them() {

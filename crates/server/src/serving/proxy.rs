@@ -291,7 +291,9 @@ fn npm_dist_tags(rel: &[String]) -> Option<&[String]> {
 
 /// PyPI's simple API: a project's page (metadata, asked for upstream in
 /// PEP 691 JSON; served as JSON or HTML, its files through here) and its
-/// files (`files/<project>/<file>`, with PEP 658 `.metadata`).
+/// files (`files/<project>/<file>`, with PEP 658 `.metadata`). A name
+/// that normalizes to nothing (`-`) names no project: it is not asked
+/// for (its page would be the upstream index's `simple//`).
 fn pypi(rel: &[String]) -> Option<Asked> {
     let a = |path: String, kind, name: String, version: String, count| Asked {
         path,
@@ -305,6 +307,9 @@ fn pypi(rel: &[String]) -> Option<Asked> {
     match rel {
         [s, p] if s == "simple" => {
             let n = pkgpod_pypi::dist::normalize(p);
+            if n.is_empty() {
+                return None;
+            }
             Some(a(
                 format!("simple/{}/", percent_encode(&n)),
                 CacheKind::Meta,
@@ -315,6 +320,9 @@ fn pypi(rel: &[String]) -> Option<Asked> {
         }
         [f, p, file] if f == "files" => {
             let n = pkgpod_pypi::dist::normalize(p);
+            if n.is_empty() {
+                return None;
+            }
             let meta = file.ends_with(".metadata");
             let stem = file.trim_end_matches(".metadata");
             let version = stem
@@ -726,7 +734,9 @@ fn name_doc(format: &str, name: &str) -> Option<String> {
         // Groups name a Maven artifact by its directory.
         "maven" => Some(format!("{}/maven-metadata.xml", encoded(name))),
         "npm" => Some(npm_path(name)),
-        "pypi" => Some(format!("simple/{}/", percent_encode(name))),
+        // A name that normalizes to nothing names no project (its
+        // page would be the upstream index's `simple//`).
+        "pypi" => (!name.is_empty()).then(|| format!("simple/{}/", percent_encode(name))),
         "cargo" => Some(format!(
             "index/{}",
             encoded(&pkgpod_cargo::index_file(name))
@@ -1327,6 +1337,14 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             method == Method::HEAD,
         );
     }
+    // A pypi project's page asked for by a name not normalized: there,
+    // as at a hosted repository (PEP 503), before its upstream is asked
+    // (it is asked for the normalized name alone).
+    if r.format == "pypi"
+        && let Some(to) = pkgpod_pypi::protocol::redirect(&at.rel, &at.raw_path)
+    {
+        return to.map(Body::new);
+    }
     // npm's dist-tags of a package are its packument's, read as that is
     // (kept, renewed, never asked for an excluded name).
     let tags = (r.format == "npm")
@@ -1383,7 +1401,16 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 }
             }
         }
-        return npm_packument(req.headers(), method == Method::HEAD, v.to_string());
+        // As the hosted registry answers its own: revalidated by an
+        // ETag of the body sent.
+        let head = method == Method::HEAD;
+        return pkgpod_proto::reply::document(
+            req.headers(),
+            head,
+            "application/json",
+            v.to_string(),
+        )
+        .map(Body::new);
     }
     if r.format == "pypi" && a.kind == CacheKind::Meta {
         let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
@@ -1398,7 +1425,14 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         // as at a hosted repository.
         let accept = crate::serving::accept_of(req.headers());
         let form = pkgpod_pypi::protocol::Form::of(accept.as_deref().unwrap_or(""));
-        return pypi_page(&v, &base, &a.name, form, method == Method::HEAD);
+        return pypi_page(
+            req.headers(),
+            &v,
+            &base,
+            &a.name,
+            form,
+            method == Method::HEAD,
+        );
     }
     let counts = crate::serving::stats::counts(req.method(), req.headers());
     let file = r.store().path(&sha);
@@ -1475,9 +1509,15 @@ pub async fn prefetch(app: &Arc<App>, r: &RepoInfo, paths: &[String]) -> Result<
     Ok(out)
 }
 
-/// A project's page from its PEP 691 JSON, its files through here, in
-/// the `form` asked for.
+/// A project's page from its PEP 691 JSON, its files through here (the
+/// project's name encoded in their links, as a path is), in the `form`
+/// asked for, as a hosted repository's page is answered to a request
+/// with headers `h`: asked for again each time, with an ETag of the
+/// bytes sent (an If-None-Match that names it is answered 304), a HEAD
+/// having the GET's headers; HTML or JSON at one URL, so it says it
+/// varies by Accept, its 304 too.
 fn pypi_page(
+    h: &axum::http::HeaderMap,
     v: &Value,
     base: &str,
     project: &str,
@@ -1491,7 +1531,11 @@ fn pypi_page(
         let Some(name) = f["filename"].as_str() else {
             continue;
         };
-        let url = format!("{base}files/{project}/{}", percent_encode(name));
+        let url = format!(
+            "{base}files/{}/{}",
+            percent_encode(project),
+            percent_encode(name)
+        );
         let mut g = f.clone();
         g["url"] = json!(url);
         let sha = f["hashes"]["sha256"].as_str().unwrap_or("");
@@ -1528,57 +1572,9 @@ fn pypi_page(
             html(project)
         )
     };
-    let len = body.len();
-    let mut r = Response::new(if head {
-        Body::empty()
-    } else {
-        Body::from(body)
-    });
-    let h = r.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(form.content_type()),
-    );
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    // HTML or JSON at one URL, as a hosted page is.
-    h.insert(header::VARY, HeaderValue::from_static("Accept"));
-    r
-}
-
-/// A package's packument `body` (its tarballs through here), as the
-/// hosted registry answers its own, to a request with headers `h`:
-/// JSON, asked for again each time, with an ETag of the body sent (a
-/// 304, with that ETag and the Cache-Control, to an If-None-Match it
-/// matches, or `*`), a HEAD having the GET's headers.
-fn npm_packument(h: &axum::http::HeaderMap, head: bool, body: String) -> Response {
-    let etag = format!("\"{}\"", Digest::of(body.as_bytes()).hex());
-    let fresh = h
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| crate::serving::inm_matches(v, &etag));
-    let mut r = if fresh {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        let len = body.len();
-        let mut r = Response::new(if head {
-            Body::empty()
-        } else {
-            Body::from(body)
-        });
-        let h = r.headers_mut();
-        h.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        r
-    };
-    let h = r.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Ok(v) = HeaderValue::from_str(&etag) {
-        h.insert(header::ETAG, v);
-    }
+    let mut r = pkgpod_proto::reply::document(h, head, form.content_type(), body).map(Body::new);
+    r.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept"));
     r
 }
 
@@ -2481,7 +2477,8 @@ pub(crate) mod tests {
         for form in [Form::Html, Form::PepHtml, Form::Json] {
             let mut got = Vec::new();
             for head in [false, true] {
-                let r = pypi_page(&doc, "http://h/pp/", "hello", form, head);
+                let none = axum::http::HeaderMap::new();
+                let r = pypi_page(&none, &doc, "http://h/pp/", "hello", form, head);
                 let vary: Vec<String> = r
                     .headers()
                     .get_all(header::VARY)
@@ -2623,6 +2620,139 @@ pub(crate) mod tests {
             );
             if got != (StatusCode::OK, Some(want.to_string())) {
                 wrong.push(format!("{lines:?}: {got:?}, {want} expected"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A pypi project name that normalizes to nothing (`-`, `_.`) names
+    /// no project: neither its page nor a file of it is a request of
+    /// the proxy's, nor is a group's lookup of it a document of the
+    /// upstream (which would be its index's `simple//`).
+    #[test]
+    fn a_pypi_name_of_nothing_is_no_project() {
+        let mut wrong = Vec::new();
+        for rel in [
+            &["simple", "-"][..],
+            &["simple", "_."][..],
+            &["files", "-", "x-1.0.tar.gz"][..],
+        ] {
+            if let Some(a) = classify("pypi", &v(rel)) {
+                wrong.push(format!("{rel:?}: asked as {}", a.path));
+            }
+        }
+        if let Some(p) = name_doc("pypi", "") {
+            wrong.push(format!("a group's lookup of no name: asked as {p}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A pypi proxy's project page is a hosted page's equal. A name not
+    /// normalized is a 308 to the normalized one and a name that is
+    /// nothing normalized a 404, neither asked of the upstream; the
+    /// page has an ETag of the bytes sent, and an If-None-Match that
+    /// names it is answered 304 with that ETag, Cache-Control and Vary
+    /// and no body, by GET and HEAD.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pypi_proxy_page_revalidates_and_redirects() {
+        use tower::ServiceExt;
+        let (_d, app) = app();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let asked2 = asked.clone();
+        let up = stub(move |_, path, c| {
+            asked2.lock().unwrap().push(path.to_string());
+            match path {
+                "/simple/hello/" => reply(
+                    c,
+                    "200 OK\r\nContent-Type: application/vnd.pypi.simple.v1+json",
+                    json!({"meta": {"api-version": "1.0"}, "name": "hello",
+                           "files": [{"filename": "hello-1.0.0.tar.gz",
+                                      "url": "hello-1.0.0.tar.gz", "hashes": {}}]})
+                    .to_string()
+                    .as_bytes(),
+                ),
+                _ => reply(c, "404 Not Found", b""),
+            }
+        });
+        proxy_repo(&app, "pp", "pypi", &format!("{up}simple/"));
+        let ask = |method: Method, path: &str, inm: Option<&str>| {
+            let mut req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "localhost");
+            if let Some(v) = inm {
+                req = req.header(header::IF_NONE_MATCH, v);
+            }
+            let app = app.clone();
+            async move {
+                let resp = crate::serving::router(app)
+                    .oneshot(req.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let st = resp.status();
+                let said = |k: header::HeaderName| {
+                    resp.headers()
+                        .get(k)
+                        .map(|v| v.to_str().unwrap().to_string())
+                };
+                let h = [
+                    said(header::LOCATION),
+                    said(header::ETAG),
+                    said(header::CACHE_CONTROL),
+                    said(header::VARY),
+                    said(header::CONTENT_TYPE),
+                    said(header::CONTENT_LENGTH),
+                ];
+                let b = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                (st, h, b.to_vec())
+            }
+        };
+        let mut wrong = Vec::new();
+        for method in [Method::GET, Method::HEAD] {
+            for (path, want) in [
+                ("/pp/simple/Hello/", Some("/pp/simple/hello/")),
+                ("/pp/simple/hel.LO", Some("/pp/simple/hel-lo/")),
+                ("/pp/simple/-/", None),
+                ("/pp/files/_/hello-1.0.0.tar.gz", None),
+            ] {
+                let (st, h, _) = ask(method.clone(), path, None).await;
+                let w = match want {
+                    Some(to) => (StatusCode::PERMANENT_REDIRECT, Some(to.to_string())),
+                    None => (StatusCode::NOT_FOUND, None),
+                };
+                if (st, h[0].clone()) != w {
+                    wrong.push(format!("{method} {path}: {st} {:?}, {w:?} expected", h[0]));
+                }
+            }
+        }
+        let up_asked = asked.lock().unwrap().clone();
+        if !up_asked.is_empty() {
+            wrong.push(format!("the upstream asked for {up_asked:?}"));
+        }
+        let (st, h, body) = ask(Method::GET, "/pp/simple/hello/", None).await;
+        let tag = format!("\"{}\"", pkgpod_base::Digest::of(&body).hex());
+        if st != StatusCode::OK || h[1].as_ref() != Some(&tag) {
+            wrong.push(format!("the page: {st} {h:?}, ETag {tag} expected"));
+        }
+        let (st, hh, b) = ask(Method::HEAD, "/pp/simple/hello/", None).await;
+        if (st, &hh, b.len()) != (StatusCode::OK, &h, 0) {
+            wrong.push(format!("its HEAD: {st} {hh:?} ({} bytes)", b.len()));
+        }
+        for method in [Method::GET, Method::HEAD] {
+            for inm in [tag.clone(), format!("W/{tag}"), "*".into()] {
+                let (st, got, b) = ask(method.clone(), "/pp/simple/hello/", Some(&inm)).await;
+                // No type (the router says a length of 0, which the
+                // connection leaves out of a 304).
+                let got = &got[..5];
+                let want = [None, h[1].clone(), h[2].clone(), h[3].clone(), None];
+                if (st, got, b.len()) != (StatusCode::NOT_MODIFIED, &want[..], 0) {
+                    wrong.push(format!(
+                        "{method} If-None-Match {inm}: {st} {got:?} ({} bytes), 304 {want:?} expected",
+                        b.len()
+                    ));
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

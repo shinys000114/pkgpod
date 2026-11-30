@@ -19,7 +19,9 @@ use pkgpod_proto::host::Host;
 use pkgpod_proto::reply::{self, text};
 use serde_json::json;
 
-/// A project page asked for by a name not normalized: there.
+/// A project page asked for by a name not normalized: there, the name
+/// encoded as a path segment is (a '?' or '#' in it does not cut the
+/// path). At a hosted repository and at a proxy alike.
 pub fn redirect(rel: &[String], raw_path: &str) -> Option<Response> {
     if rel.len() != 2 || rel[0] != "simple" {
         return None;
@@ -30,7 +32,11 @@ pub fn redirect(rel: &[String], raw_path: &str) -> Option<Response> {
     }
     let base = raw_path.trim_end_matches('/');
     let cut = base.rfind('/').map_or(0, |i| i + 1);
-    let to = format!("{}{norm}/", &base[..cut]);
+    let to = format!(
+        "{}{}/",
+        &base[..cut],
+        pkgpod_base::percent::percent_encode(&norm)
+    );
     Some(match HeaderValue::try_from(to) {
         Ok(location) => {
             let mut r = reply::status(StatusCode::PERMANENT_REDIRECT);
@@ -773,5 +779,29 @@ mod tests {
         let r = redirect(&rel(&["simple", "Foo_Bar"]), "/r/simple/Foo_Bar/").unwrap();
         assert_eq!(r.headers()["location"], "/r/simple/foo-bar/");
         assert!(redirect(&rel(&["files", "Foo"]), "/r/files/Foo").is_none());
+    }
+
+    /// The normalized name is a path segment of the Location, encoded
+    /// as a path is: a '?' or '#' in it does not cut the path, a
+    /// newline does not make the redirect fail.
+    #[test]
+    fn a_redirect_encodes_the_name() {
+        let rel = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut wrong = Vec::new();
+        for (name, raw, want) in [
+            ("A?B", "/r/simple/A%3FB/", "/r/simple/a%3Fb/"),
+            ("C#d_E", "/r/simple/C%23d_E", "/r/simple/c%23d-e/"),
+            ("He\nllo", "/r/simple/He%0Allo/", "/r/simple/he%0Allo/"),
+        ] {
+            let got = redirect(&rel(&["simple", name]), raw).map(|r| {
+                let at = r.headers().get(header::LOCATION);
+                (r.status(), at.map(|v| v.to_str().unwrap().to_string()))
+            });
+            let w = (StatusCode::PERMANENT_REDIRECT, Some(want.to_string()));
+            if got.as_ref() != Some(&w) {
+                wrong.push(format!("{name:?}: {got:?}, {w:?} expected"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
