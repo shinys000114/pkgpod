@@ -34,11 +34,16 @@ pub fn not_found() -> Response {
     reply(StatusCode::NOT_FOUND, json!({"error": "Not found"}))
 }
 
-fn err(st: StatusCode, msg: impl Into<String>) -> Response {
+/// The registry's error of status `st`: `{"error": msg}`, the JSON npm
+/// reads a registry's error from and prints after the status (of a body
+/// that is not, it prints none), not to be cached. A group or a proxy
+/// says its own refusals in it too.
+pub fn err(st: StatusCode, msg: impl Into<String>) -> Response {
     reply(st, json!({"error": msg.into()}))
 }
 
-fn unauthorized() -> Response {
+/// The registry's 401 to a caller it needs to know, with its challenge.
+pub fn unauthorized() -> Response {
     let mut r = err(StatusCode::UNAUTHORIZED, "authentication required");
     r.headers_mut().insert(
         header::WWW_AUTHENTICATE,

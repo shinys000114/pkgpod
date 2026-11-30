@@ -7987,7 +7987,9 @@ fn group_of_a_format_without_groups_is_refused_alike() {
 }
 
 /// A group of npm registries with npm: a package from the first member
-/// that has it, alone.
+/// that has it, alone. What the group refuses, npm shows the group's
+/// reason for, as a hosted registry's: a package no member has, and a
+/// publish, which goes to a member.
 #[test]
 fn group_of_npm_registries() {
     if !have("npm") {
@@ -8055,6 +8057,10 @@ fn group_of_npm_registries() {
     assert!(app.join("node_modules/other-pkg/index.js").is_file());
     let (ok, out) = npm(&home, &app, &["install", "hello-pkg@2.0.0"]);
     assert!(!ok, "a later member's version: {out}");
+    // A package no member has: npm's 404, with the registry's reason.
+    let (ok, out) = npm(&home, &app, &["install", "nope-pkg"]);
+    let said = format!("404 Not Found - GET http://127.0.0.1:{port}/jsg/nope-pkg - Not found");
+    assert!(!ok && out.contains(&said), "{out}");
     // Search shows both members' packages.
     let r: Value = reqwest::blocking::Client::new()
         .get(s.url("/jsg/-/v1/search?text=pkg"))
@@ -8076,7 +8082,10 @@ fn group_of_npm_registries() {
     // Publishing goes to a member; downloads count there.
     let d = npm_package(&src.join("g"), "new-pkg", "1.0.0");
     let (ok, out) = npm(&home, &d, &["publish"]);
-    assert!(!ok, "{out}");
+    let said = format!(
+        "405 Method Not Allowed - PUT http://127.0.0.1:{port}/jsg/new-pkg - jsg is a group: it is read only"
+    );
+    assert!(!ok && out.contains(&said), "{out}");
     assert_eq!(
         s.json(&["downloads", "js2"])["packages"][0]["name"],
         "other-pkg"
@@ -8592,7 +8601,8 @@ fn group_listing_has_an_etag_of_its_page() {
 /// A group's write refusal names no member: every caller who may read
 /// the group (an anonymous one at a public group whose first member is
 /// private among them) is told it is read only, with the methods it
-/// takes. npm's own endpoints answer as a hosted registry's do.
+/// takes, in the JSON npm reads a registry's reason from. npm's own
+/// endpoints answer as a hosted registry's do.
 #[test]
 fn group_refusals_name_no_member() {
     let s = Server::start();
@@ -8642,7 +8652,11 @@ fn group_refusals_name_no_member() {
             let body = r.text().unwrap();
             assert_eq!(
                 (st, body.as_str(), allow.as_deref()),
-                (405, "g is a group: it is read only\n", Some("GET, HEAD")),
+                (
+                    405,
+                    r#"{"error":"g is a group: it is read only"}"#,
+                    Some("GET, HEAD")
+                ),
                 "{m} {p} {t:?}"
             );
         }
@@ -8657,7 +8671,8 @@ fn group_refusals_name_no_member() {
 
 /// A proxy's write refusal does not show its upstream: every caller
 /// who may read the proxy is told it is read only, with the methods it
-/// takes, as a group's are. Callers who may not read it are refused as
+/// takes, as a group's are (an npm proxy's in the JSON npm reads a
+/// registry's reason from). Callers who may not read it are refused as
 /// before, and npm's own endpoints answer as a hosted registry's do.
 #[test]
 fn proxy_refusals_name_no_upstream() {
@@ -8724,13 +8739,15 @@ fn proxy_refusals_name_no_upstream() {
     ] {
         let repo = p.split('/').nth(1).unwrap();
         let (st, body, allow) = ask(m.clone(), p, t);
+        let words = format!("{repo} is a proxy: it is read only");
+        let want = if repo == "fp" {
+            format!("{words}\n")
+        } else {
+            json!({ "error": words }).to_string()
+        };
         assert_eq!(
             (st, body.as_str(), allow.as_deref()),
-            (
-                405,
-                format!("{repo} is a proxy: it is read only\n").as_str(),
-                Some("GET, HEAD")
-            ),
+            (405, want.as_str(), Some("GET, HEAD")),
             "{m} {p} {t:?}"
         );
     }
@@ -8748,10 +8765,11 @@ fn proxy_refusals_name_no_upstream() {
 }
 
 /// An npm group or proxy is not asked for a lone scope ("@first"),
-/// which names no package: it answers 404, asking no member and no
-/// upstream (a hosted member holding the scope's packages, or a proxy
-/// member whose upstream is down, made it another answer). A scope
-/// and a name are a scoped package's, asked for as before.
+/// which names no package: it answers the hosted registry's 404, asking
+/// no member and no upstream (a hosted member holding the scope's
+/// packages, or a proxy member whose upstream is down, made it another
+/// answer). A scope and a name are a scoped package's, asked for as
+/// before.
 #[test]
 fn group_and_proxy_ask_for_no_lone_npm_scope() {
     let s = Server::start();
@@ -8822,7 +8840,8 @@ fn group_and_proxy_ask_for_no_lone_npm_scope() {
         "/nup/@team",
         "/nup/@first/",
     ] {
-        assert_eq!(get(p), (404, "Not Found".to_string()), "{p}");
+        let nf = r#"{"error":"Not found"}"#;
+        assert_eq!(get(p), (404, nf.to_string()), "{p}");
     }
     assert_eq!(*log.lock().unwrap(), Vec::<String>::new(), "upstream asked");
     let (st, body) = get("/ng/@team/lib");
@@ -8899,6 +8918,224 @@ fn group_and_proxy_read_a_refused_npm_body() {
             .map(|(i, _)| &out[i + 9..i + 12])
             .collect();
         assert_eq!(answers, ["404", "200"], "{r}: {out}");
+    }
+}
+
+/// An npm group's and an npm proxy's own refusals are a hosted
+/// registry's errors: `{"error": ...}` as application/json, not to be
+/// cached, which npm prints after the status as the registry's reason
+/// (of a text body it prints none). A name no member has, npm's endpoint
+/// no member answers, a label, a lone scope; a name the upstream has
+/// not (through a group too), one the proxy excludes, dist-tags its
+/// packument has not, npm's endpoint: the hosted registry's 404, its
+/// headers alike. To a caller who may not read them, at their address
+/// too: the hosted registry's 401 and 404, their Basic challenge kept
+/// (one). A write: their 405 in their own words, Allow kept. A HEAD has
+/// the GET's headers. A group and a proxy of another format answer as
+/// before.
+#[test]
+fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
+    let s = Server::start();
+    let doc = json!({"name": "hello", "versions": {}}).to_string();
+    let (port, log) = stub_upstream_log(0, vec![("/hello".into(), doc.into_bytes())]);
+    for (r, format, public) in [
+        ("np", "npm", "true"),
+        ("npp", "npm", "false"),
+        ("fp", "files", "false"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            r,
+            "-f",
+            format,
+            "-k",
+            "proxy",
+            "-s",
+            &format!("upstream=http://127.0.0.1:{port}/"),
+            "-s",
+            &format!("public={public}"),
+            "-s",
+            "exclude=mine*",
+        ])
+        .unwrap();
+    }
+    for (r, public) in [("nh", "true"), ("nhp", "false")] {
+        s.cli(&[
+            "repo",
+            "create",
+            r,
+            "-f",
+            "npm",
+            "-s",
+            &format!("public={public}"),
+        ])
+        .unwrap();
+    }
+    for (g, format, members, public) in [
+        ("ng", "npm", "np,nh", "true"),
+        ("ngp", "npm", "np,nh", "false"),
+        ("fg", "files", "fp", "false"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            g,
+            "-f",
+            format,
+            "-k",
+            "group",
+            "-s",
+            &format!("members={members}"),
+            "-s",
+            &format!("public={public}"),
+        ])
+        .unwrap();
+    }
+    // One who may read another repository alone.
+    let o = s
+        .cli(&["token", "create", "o", "--repos", "nh"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    // The status, every header but Date (each value, sorted), the body.
+    type Said = (u16, Vec<(String, String)>, String);
+    let ask = |m: &reqwest::Method, p: &str, t: Option<&str>| -> Said {
+        let mut b = c.request(m.clone(), s.url(p));
+        if let Some(t) = t {
+            b = b.bearer_auth(t);
+        }
+        if *m == reqwest::Method::PUT {
+            b = b.body("{}");
+        }
+        let r = b.send().unwrap();
+        let mut hs: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| *k != "date")
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        hs.sort();
+        (r.status().as_u16(), hs, r.text().unwrap())
+    };
+    let (get, put, head) = (
+        reqwest::Method::GET,
+        reqwest::Method::PUT,
+        reqwest::Method::HEAD,
+    );
+    let h = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        v.sort();
+        v
+    };
+    // What a hosted registry answers: a name it has not, to anyone; a
+    // caller who may not read it, known and not (its challenge Bearer).
+    let lost = ask(&get, "/nh/nope-pkg", None);
+    let hidden = ask(&get, "/nhp/hello", Some(o.as_str()));
+    let unknown = ask(&get, "/nhp/hello", None);
+    let nf = r#"{"error":"Not found"}"#;
+    let au = r#"{"error":"authentication required"}"#;
+    let json = ("content-type", "application/json");
+    assert_eq!(
+        lost,
+        (
+            404,
+            h(&[
+                json,
+                ("cache-control", "no-cache"),
+                ("content-length", "21")
+            ]),
+            nf.into()
+        )
+    );
+    let private = [
+        json,
+        ("cache-control", "private, no-cache"),
+        ("vary", "Authorization"),
+    ];
+    let mut want = private.to_vec();
+    want.push(("content-length", "21"));
+    assert_eq!(hidden, (404, h(&want), nf.into()));
+    want.pop();
+    want.extend([
+        ("content-length", "35"),
+        ("www-authenticate", "Bearer realm=\"pkgpod\""),
+    ]);
+    assert_eq!(unknown, (401, h(&want), au.into()));
+    want.pop();
+    want.push(("www-authenticate", "Basic realm=\"pkgpod\""));
+    let refused = (401, h(&want), au.to_string());
+    let o = Some(o.as_str());
+    let mut asked: Vec<(&reqwest::Method, &str, Option<&str>, &Said)> = Vec::new();
+    for p in [
+        // A name no member has, npm's endpoint no member answers, a
+        // label, a lone scope, a name a proxy member has and not its
+        // tarball (its 404).
+        "/ng/nope-pkg",
+        "/ng/-/nope",
+        "/ng/-/label/x/hello",
+        "/ng/@first",
+        "/ng/hello/-/hello-9.9.9.tgz",
+        // A name the upstream has not, one excluded, dist-tags of a
+        // packument with none, npm's endpoint, a tarball not there.
+        "/np/nope-pkg",
+        "/np/mine-pkg",
+        "/np/-/package/hello/dist-tags",
+        "/np/-/ping",
+        "/np/hello/-/hello-9.9.9.tgz",
+    ] {
+        asked.push((&get, p, None, &lost));
+    }
+    for p in ["/ngp/hello", "/npp/hello", "/ngp/", "/npp/"] {
+        asked.push((&get, p, o, &hidden));
+        asked.push((&get, p, None, &refused));
+    }
+    for p in ["/ngp/hello", "/npp/"] {
+        asked.push((&put, p, o, &hidden));
+        asked.push((&put, p, None, &refused));
+    }
+    for (m, p, t, want) in asked {
+        let said = ask(m, p, t);
+        assert_eq!(&said, want, "{m} {p} {t:?}");
+        if *m == get {
+            let (st, hs, _) = want;
+            let headed = (*st, hs.clone(), String::new());
+            assert_eq!(ask(&head, p, t), headed, "HEAD {p} {t:?}");
+        }
+    }
+    // A write, in their own words, with the methods they take.
+    for (p, words) in [
+        ("/ng/hello", "ng is a group: it is read only"),
+        ("/np/hello", "np is a proxy: it is read only"),
+    ] {
+        let body = json!({ "error": words }).to_string();
+        let len = body.len().to_string();
+        let hs = h(&[
+            json,
+            ("cache-control", "no-cache"),
+            ("allow", "GET, HEAD"),
+            ("content-length", &len),
+        ]);
+        assert_eq!(ask(&put, p, None), (405, hs, body), "PUT {p}");
+    }
+    assert!(
+        !log.lock().unwrap().iter().any(|p| p.contains("mine")),
+        "an excluded name was asked: {:?}",
+        log.lock().unwrap()
+    );
+    // A group and a proxy of another format refuse in text, as before.
+    let text = ("content-type", "text/plain; charset=utf-8");
+    for p in ["/fg/x.txt", "/fp/x.txt"] {
+        let (st, hs, body) = ask(&get, p, None);
+        assert_eq!((st, body.as_str()), (401, "Unauthorized"), "{p}: {hs:?}");
+        assert!(hs.contains(&h(&[text])[0]), "{p}: {hs:?}");
+        let (st, hs, body) = ask(&get, p, o);
+        assert_eq!((st, body.as_str()), (404, "Not Found"), "{p}: {hs:?}");
+        assert!(hs.contains(&h(&[text])[0]), "{p}: {hs:?}");
     }
 }
 

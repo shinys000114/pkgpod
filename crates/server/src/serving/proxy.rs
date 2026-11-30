@@ -1286,11 +1286,15 @@ pub async fn has_name(app: &Arc<App>, m: &Served, name: &str) -> Has {
 
 pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let r = at.served.repo.clone();
+    // Its own refusals in its format's words (npm's JSON at an npm
+    // proxy): to who may not read it, a write, what it has not.
+    let refusal = |res| crate::serving::refusal(&r.format, res);
+    let lost = || refusal(status(StatusCode::NOT_FOUND));
     if at.role.is_none() {
         if !matches!(*req.method(), Method::GET | Method::HEAD) {
             crate::serving::drain(req).await;
         }
-        return crate::serving::deny(&at.caller);
+        return refusal(crate::serving::deny(&at.caller)).await;
     }
     let method = req.method().clone();
     if method != Method::GET && method != Method::HEAD {
@@ -1311,7 +1315,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         );
         res.headers_mut()
             .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-        return res;
+        return refusal(res).await;
     }
     if r.format == "files" {
         return files_serve(app, at, req).await;
@@ -1351,27 +1355,27 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         .then(|| npm_dist_tags(&at.rel))
         .flatten();
     let Some(mut a) = classify(&r.format, tags.unwrap_or(&at.rel)) else {
-        return status(StatusCode::NOT_FOUND);
+        return lost().await;
     };
     let up = match Upstream::of(&r) {
         Ok(u) => u,
         Err(e) => return text(StatusCode::BAD_GATEWAY, e.to_string()),
     };
     if up.excluded(&a.name) {
-        return status(StatusCode::NOT_FOUND);
+        return lost().await;
     }
     match prepare(&app, &r, &up, &mut a).await {
         Ok(true) => {}
-        Ok(false) => return status(StatusCode::NOT_FOUND),
+        Ok(false) => return lost().await,
         Err(e) => return text(StatusCode::BAD_GATEWAY, e.to_string()),
     }
     let row = match get(&app, &r, &up, &a).await {
         Ok(Got::Row(row)) => row,
-        Ok(Got::Missing | Got::Moved(_)) => return status(StatusCode::NOT_FOUND),
+        Ok(Got::Missing | Got::Moved(_)) => return lost().await,
         Err(e) => return text(StatusCode::BAD_GATEWAY, e.to_string()),
     };
     let Some(sha) = row.sha256 else {
-        return status(StatusCode::NOT_FOUND);
+        return lost().await;
     };
     if r.format == "npm" && a.kind == CacheKind::Meta {
         // Its tarballs through here.
@@ -1387,7 +1391,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         if tags.is_some() {
             return match v.get("dist-tags").filter(|t| t.is_object()) {
                 Some(t) => npm_tags_reply(t),
-                None => status(StatusCode::NOT_FOUND),
+                None => lost().await,
             };
         }
         if let Some(vs) = v["versions"].as_object_mut() {

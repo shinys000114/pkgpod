@@ -309,6 +309,45 @@ pub(crate) fn deny(c: &Caller) -> Response {
     }
 }
 
+/// A group's or a proxy's own refusal `r`, made in plain text ([`deny`]'s,
+/// a [`status`], or in its own words), as the clients of its format
+/// read one. At an npm group or proxy, it is the hosted registry's error
+/// (see [`pkgpod_npm::protocol::err`]), which npm prints after the
+/// status as the registry's reason: its 401 and 404 in the hosted
+/// registry's words, another (a write's 405) in `r`'s. Its status and
+/// its other headers are `r`'s: deny's Basic challenge in place of the
+/// hosted registry's own, a 405's Allow. At a group or proxy of another
+/// format, `r` as it is.
+pub(crate) async fn refusal(format: &str, r: Response) -> Response {
+    if format != "npm" {
+        return r;
+    }
+    let (parts, body) = r.into_parts();
+    let npm = match parts.status {
+        StatusCode::UNAUTHORIZED => pkgpod_npm::protocol::unauthorized(),
+        StatusCode::NOT_FOUND => pkgpod_npm::protocol::not_found(),
+        st => {
+            let words = axum::body::to_bytes(body, 1 << 16)
+                .await
+                .unwrap_or_default();
+            let words = String::from_utf8_lossy(&words);
+            pkgpod_npm::protocol::err(st, words.trim_end())
+        }
+    };
+    let mut out = npm.map(Body::new);
+    let h = out.headers_mut();
+    for k in parts.headers.keys() {
+        if *k == header::CONTENT_TYPE || *k == header::CONTENT_LENGTH {
+            continue;
+        }
+        h.remove(k);
+        for v in parts.headers.get_all(k) {
+            h.append(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
 async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     let method = req.method().clone();
     let registry = req.uri().path() == "/v2" || req.uri().path().starts_with("/v2/");

@@ -568,11 +568,13 @@ fn relayed(g: &str, member: &str, asked: &str, r: Response) -> Response {
 
 pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let g = at.served.repo.clone();
+    // Its own refusals in its format's words (npm's JSON at an npm group).
+    let refusal = |r| crate::serving::refusal(&g.format, r);
     if at.role.is_none() {
         if !matches!(*req.method(), Method::GET | Method::HEAD) {
             crate::serving::drain(req).await;
         }
-        return crate::serving::deny(&at.caller);
+        return refusal(crate::serving::deny(&at.caller)).await;
     }
     let method = req.method().clone();
     if method != Method::GET && method != Method::HEAD {
@@ -594,7 +596,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         );
         r.headers_mut()
             .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-        return r;
+        return refusal(r).await;
     }
     let query = req.uri().query().unwrap_or("").to_string();
     let a = ask(&g.format, &at.rel, at.raw_path.ends_with('/'));
@@ -605,7 +607,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let again = Again::of(&req);
     let head = method == Method::HEAD;
     match a {
-        Ask::Nothing => crate::serving::status(StatusCode::NOT_FOUND),
+        Ask::Nothing => refusal(crate::serving::status(StatusCode::NOT_FOUND)).await,
         // As a hosted repository answers there; a proxy member would
         // answer its own note, naming its upstream (maven's), or its
         // upstream's listing or failure (files').
@@ -653,7 +655,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                     return relayed(&g.name, &member, &at.rel.join("/"), r);
                 }
             }
-            crate::serving::status(StatusCode::NOT_FOUND)
+            refusal(crate::serving::status(StatusCode::NOT_FOUND)).await
         }
         Ask::First => {
             for m in ms {
@@ -664,7 +666,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 }
                 return relayed(&g.name, &member, &at.rel.join("/"), r);
             }
-            crate::serving::status(StatusCode::NOT_FOUND)
+            refusal(crate::serving::status(StatusCode::NOT_FOUND)).await
         }
         Ask::Listing => {
             // The entries of the members asked, in order; a files
