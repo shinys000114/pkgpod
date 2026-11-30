@@ -1442,11 +1442,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let file = r.store().path(&sha);
     let name = at.rel.last().cloned().unwrap_or_default();
     let mut resp = crate::serving::serve_blob(&file, &sha, &name, None, false, req).await;
-    if !row.content_type.is_empty()
-        && let Ok(v) = HeaderValue::from_str(&row.content_type)
-    {
-        resp.headers_mut().insert(header::CONTENT_TYPE, v);
-    }
+    kept_type(&mut resp, &row);
     if a.kind == CacheKind::Meta {
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -1456,6 +1452,19 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     }
     used(&app, &r.name, &a.path);
     resp
+}
+
+/// The type cache row `row` keeps for its file, on `resp`, an answer
+/// of that file from the store: not on a 304, which has no body and so
+/// none of a body's headers (RFC 9110 15.4.5), as the store's own 304
+/// has none. A group relays it as it is.
+fn kept_type(resp: &mut Response, row: &CacheRow) {
+    if resp.status() == StatusCode::NOT_MODIFIED || row.content_type.is_empty() {
+        return;
+    }
+    if let Ok(v) = HeaderValue::from_str(&row.content_type) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
 }
 
 /// Notes that `repo`'s cache row at `path` was served now, without
@@ -1905,24 +1914,8 @@ async fn follow(
             }
         });
     let mut out = Response::new(Body::from_stream(body));
-    let hs = out.headers_mut();
-    if let Some(n) = length {
-        hs.insert(header::CONTENT_LENGTH, HeaderValue::from(n));
-    }
-    if let Ok(v) = HeaderValue::from_str(if content_type.is_empty() {
-        "application/octet-stream"
-    } else {
-        &content_type
-    }) {
-        hs.insert(header::CONTENT_TYPE, v);
-    }
-    if !last_modified.is_empty()
-        && let Ok(v) = HeaderValue::from_str(&last_modified)
-    {
-        hs.insert(header::LAST_MODIFIED, v);
-    }
-    hs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    crate::serving::sandbox(hs);
+    // The lead's headers, as it streams the same file.
+    streamed_headers(out.headers_mut(), length, &content_type, &last_modified);
     app.stats.named(counts, &out, &r.name, &a.name, "");
     out
 }
@@ -2090,11 +2083,7 @@ async fn files_kept(
     let name = a.path.rsplit('/').next().unwrap_or("").to_string();
     let name = String::from_utf8_lossy(&crate::serving::percent_decode(&name)).into_owned();
     let mut resp = crate::serving::serve_blob(&file, &sha, &name, None, true, req).await;
-    if !row.content_type.is_empty()
-        && let Ok(v) = HeaderValue::from_str(&row.content_type)
-    {
-        resp.headers_mut().insert(header::CONTENT_TYPE, v);
-    }
+    kept_type(&mut resp, &row);
     app.stats.named(counts, &resp, &r.name, &a.name, "");
     used(app, &r.name, &a.path);
     resp
@@ -2257,9 +2246,10 @@ async fn files_stream(
 
 /// The headers of a file streamed from the upstream as it arrives (the
 /// length, type and time the upstream says, `ct` and `lm` empty where
-/// it says none), and so of a HEAD of a file not kept: its length if
-/// known, its type or bytes, its time, asked for again each time (it is
-/// not yet what is kept), sandboxed.
+/// it says none), and so of a HEAD of a file not kept and of a GET that
+/// follows another's fetch of it: its length if known, its type or
+/// bytes, its time, asked for again each time (it is not yet what is
+/// kept), sandboxed.
 fn streamed_headers(hs: &mut axum::http::HeaderMap, length: Option<u64>, ct: &str, lm: &str) {
     if let Some(n) = length {
         hs.insert(header::CONTENT_LENGTH, HeaderValue::from(n));
@@ -2382,6 +2372,8 @@ async fn files_entries(
     let Some((html, kept)) = read else {
         return Err(Listed::Failed("the upstream's listing is not here".into()));
     };
+    // Read, as the proxy's other documents are (a group's listing too).
+    used(app, &r.name, &a.path);
     let Ok(base) = reqwest::Url::parse(&url) else {
         return Err(Listed::Missing);
     };

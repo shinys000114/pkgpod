@@ -9512,6 +9512,168 @@ fn proxy_documents_read_are_marked_used() {
     }
 }
 
+/// A files proxy's listing of a directory is read from the upstream's
+/// listing it keeps, and marks that row used as the proxy's other
+/// documents are, a group's listing too: a directory listed every day
+/// is not the least used to the console, or to an eviction.
+#[test]
+fn files_proxy_listing_read_is_marked_used() {
+    let s = Server::start();
+    let port = stub_upstream_on(
+        0,
+        vec![(
+            "/".into(),
+            b"<html><body><a href=\"a.txt\">a.txt</a></body></html>\n".to_vec(),
+        )],
+    );
+    for (name, kind, setting) in [
+        ("fp", "proxy", format!("upstream=http://127.0.0.1:{port}/")),
+        ("fg", "group", "members=fp".to_string()),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            "files",
+            "-k",
+            kind,
+            "-s",
+            &setting,
+            "-s",
+            "public=true",
+        ])
+        .unwrap();
+    }
+    // The root's row (fetched, used), as the cache lists it (the marks
+    // of use are written then).
+    let row = || {
+        let v = s.json(&["cache", "fp"]);
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == "/")
+            .map(|r| (r["fetched"].as_i64().unwrap(), r["used"].as_i64().unwrap()))
+            .unwrap_or_else(|| panic!("fp /: {v}"))
+    };
+    let ok = |p: &str| {
+        let r = reqwest::blocking::get(s.url(p)).unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{p}");
+        let page = r.text().unwrap();
+        assert!(page.contains("a.txt"), "{p}: {page}");
+    };
+    ok("/fp/");
+    for read in ["/fp/", "/fg/"] {
+        let (fetched, used) = row();
+        // Read in a later second than its last use, from the cache.
+        while pkgpod_base_now() <= used {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ok(read);
+        // Marked once the answer is sent: soon after.
+        let t = Instant::now();
+        let mut now = row();
+        while now.1 == used && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(100));
+            now = row();
+        }
+        assert_eq!(now.0, fetched, "{read}: the listing fetched again");
+        assert!(
+            now.1 > used,
+            "{read}: the listing's row not marked used: used {} as before the read",
+            now.1
+        );
+    }
+}
+
+/// A proxy's 304 (to an If-None-Match of its ETag) says no Content-Type,
+/// as RFC 9110 has it: a 304 carries what a cache revalidates with, the
+/// ETag and Cache-Control, and no body's headers; the type the proxy
+/// keeps is on its 200 alone. A group relays its proxy member's 304 as
+/// the member says it, adding none. By GET and HEAD, through the common
+/// path (a cargo proxy's index file) and a files proxy's.
+#[test]
+fn proxy_and_group_304s_carry_no_content_type() {
+    let s = Server::start();
+    let (port, _, _) = stub_upstream_held(vec![
+        (
+            "/he/ll/hello".into(),
+            "text/plain",
+            b"{\"name\":\"hello\",\"vers\":\"1.0.0\"}\n".to_vec(),
+        ),
+        ("/a.txt".into(), "text/x-hello", b"hello\n".to_vec()),
+    ]);
+    let up = format!("upstream=http://127.0.0.1:{port}/");
+    for (name, format, kind, setting) in [
+        ("cp", "cargo", "proxy", up.as_str()),
+        ("fp", "files", "proxy", up.as_str()),
+        ("cg", "cargo", "group", "members=cp"),
+        ("fg", "files", "group", "members=fp"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            format,
+            "-k",
+            kind,
+            "-s",
+            setting,
+            "-s",
+            "public=true",
+        ])
+        .unwrap();
+    }
+    let c = reqwest::blocking::Client::new();
+    for (path, ct) in [
+        ("/cp/index/he/ll/hello", "text/plain"),
+        ("/cg/index/he/ll/hello", "text/plain"),
+        ("/fp/a.txt", "text/x-hello"),
+        ("/fg/a.txt", "text/x-hello"),
+    ] {
+        // Its ETag, once kept (a files proxy's first answer, streamed
+        // as it arrives, has none, and is kept once read whole).
+        let mut etag = None;
+        for _ in 0..2 {
+            let r = c.get(s.url(path)).send().unwrap();
+            assert_eq!(r.status().as_u16(), 200, "{path}");
+            let got = r.headers().get("content-type").map(|v| v.to_str().unwrap());
+            assert_eq!(got, Some(ct), "{path}: the 200's type");
+            etag = r.headers().get("etag").cloned();
+            assert!(!r.bytes().unwrap().is_empty(), "{path}: no body");
+            if etag.is_some() {
+                break;
+            }
+        }
+        let etag = etag.unwrap_or_else(|| panic!("{path}: no ETag"));
+        for head in [false, true] {
+            let b = if head {
+                c.head(s.url(path))
+            } else {
+                c.get(s.url(path))
+            };
+            let r = b.header("if-none-match", etag.clone()).send().unwrap();
+            assert_eq!(r.status().as_u16(), 304, "{path} head {head}");
+            let h = r.headers();
+            assert_eq!(
+                h.get("content-type"),
+                None,
+                "{path} head {head}: a 304 with a type"
+            );
+            assert_eq!(
+                (
+                    h.get("etag"),
+                    h.get("cache-control").map(|v| v.to_str().unwrap())
+                ),
+                (Some(&etag), Some("no-cache")),
+                "{path} head {head}"
+            );
+        }
+    }
+}
+
 /// An npm, cargo or go group's address answers the group's own note:
 /// how many members it lists and how a client reads through it, the
 /// same to every caller who may read it, with no member's name, no
@@ -16776,6 +16938,124 @@ fn files_proxy_head_says_what_its_get_does() {
         );
         assert_eq!(r.text().unwrap(), "", "HEAD {p}");
     }
+}
+
+/// A GET of a file a files proxy is fetching for another GET reads it
+/// as it is written, with the headers that first GET has, and the HEAD
+/// before it of the file not kept: the length, the upstream's type and
+/// time, asked for again each time, sandboxed. The upstream is asked
+/// for it once.
+#[test]
+fn files_proxy_follower_has_the_first_get_s_headers() {
+    use std::io::{BufRead, Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let s = Server::start();
+    let body: Vec<u8> = (0..(256u32 << 10)).map(|i| (i % 251) as u8).collect();
+    let half = body.len() / 2;
+    // An upstream that sends the head and half the file, then the rest
+    // once released.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (release, gets) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (body2, release2, gets2) = (body.clone(), release.clone(), gets.clone());
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let (body, release, gets) = (body2.clone(), release2.clone(), gets2.clone());
+            std::thread::spawn(move || {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).is_err() {
+                    return;
+                }
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let _ = c.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-hello\r\nContent-Length: {}\r\nLast-Modified: Mon, 02 Nov 2026 10:00:00 GMT\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                if line.starts_with("HEAD ") {
+                    return;
+                }
+                gets.fetch_add(1, Ordering::SeqCst);
+                let _ = c.write_all(&body[..half]);
+                let t = Instant::now();
+                while !release.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = c.write_all(&body[half..]);
+            });
+        }
+    });
+    s.cli(&[
+        "repo",
+        "create",
+        "fp",
+        "-f",
+        "files",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream=http://127.0.0.1:{port}/"),
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    let c = reqwest::blocking::Client::new();
+    // Every header but the date, in order.
+    let headers = |r: &reqwest::blocking::Response| {
+        let mut v: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| *k != "date")
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        v.sort();
+        v
+    };
+    let url = s.url("/fp/big.bin");
+    let r = c.head(&url).send().unwrap();
+    assert_eq!(r.status().as_u16(), 200, "HEAD");
+    let head = headers(&r);
+    let mut first = c.get(&url).send().unwrap();
+    assert_eq!(first.status().as_u16(), 200, "the first GET");
+    // Half of it written here: the next GET follows this one.
+    let mut got = vec![0u8; half];
+    first.read_exact(&mut got).unwrap();
+    let mut next = c.get(&url).send().unwrap();
+    assert_eq!(next.status().as_u16(), 200, "the GET that follows");
+    let lead = headers(&first);
+    for (k, v) in [
+        ("cache-control", "no-cache"),
+        ("content-length", "262144"),
+        ("content-security-policy", "sandbox"),
+        ("content-type", "application/x-hello"),
+        ("last-modified", "Mon, 02 Nov 2026 10:00:00 GMT"),
+    ] {
+        assert!(
+            lead.contains(&(k.into(), v.into())),
+            "first GET {k}: {lead:?}"
+        );
+    }
+    assert_eq!(headers(&next), lead, "the GET that follows, and the first");
+    assert_eq!(head, lead, "the HEAD of the file not kept, and its GET");
+    release.store(true, Ordering::SeqCst);
+    first.read_to_end(&mut got).unwrap();
+    assert!(got == body, "the first GET: {} bytes", got.len());
+    let mut all = Vec::new();
+    next.read_to_end(&mut all).unwrap();
+    assert!(all == body, "the GET that follows: {} bytes", all.len());
+    assert_eq!(gets.load(Ordering::SeqCst), 1, "GETs the upstream had");
 }
 
 /// `.HEADER.md` and `.FOOTER.md` in a files repository's directory are
