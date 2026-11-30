@@ -71,10 +71,11 @@ global-credential-providers = ["cargo:token"]
 ```
 
 A private registry says so in its `config.json` (`auth-required`), and
-cargo then sends its token for every request. The token, once:
+cargo then sends its token for every request. The token, once, on
+cargo's standard input, as How to use gives it:
 
 ```sh
-cargo login --registry crates          # paste a pkgpod token
+echo <token> | cargo login --registry crates
 ```
 
 or in the environment:

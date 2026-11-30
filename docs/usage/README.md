@@ -69,14 +69,20 @@ repository) comes from the first member that has it, and a member that
 answers it with a server error ends the search the same way. An npm,
 pypi, cargo, go, maven or files group's 502 is its own, `<group>: a
 member could not be asked`: it names neither the member nor its
-upstream (the server's log does). A directory listing
-names each entry once, the first member's that has it, and so do
-pypi's project list and npm's and cargo's search. They read the hosted
-and mirror members, and a listing reads a files proxy's upstream
-listing too (other proxies are not asked); when some of those, not
-all, could not be read, the answer has the others' entries and says
-so, naming none: a `Pkgpod-Incomplete` header (`1 of 2 members could
-not be read`) and, in an HTML listing or project list, a line. Its
+upstream. The server's log names them, in a warning once a while per
+group: for a member's server error, the member, the path asked in the
+group and the status it answered (`<group>: its member <member> could
+not be asked for "<path>": it answered 502 Bad Gateway`); for a proxy
+member that could not say whether it has the name, the member, the
+name and the upstream's error. A directory listing names each entry
+once, the first member's that has it, and so do pypi's project list
+and npm's and cargo's search. They read the hosted and mirror members,
+and a listing reads a files proxy's upstream listing too (other
+proxies are not asked); when some of those, not all, could not be
+read, the answer has the others' entries and says so, naming none: a
+`Pkgpod-Incomplete` header (`1 of 2 members could not be read`) and,
+in an HTML listing or project list, a line. The log names each member
+that could not be read, once a while per group and member. Its
 readers read the members through it (a token for the group alone is
 enough; anonymous readers of a public group read only its public
 members, so while it has a member that is not public, its answers vary
@@ -93,8 +99,9 @@ of what it sends, answered 304 to an `If-None-Match` that names it,
 and a HEAD has the GET's headers, `Content-Length` too. Nothing is
 uploaded to a group: a write is answered 405, `<group> is a group: it
 is read only`, which names no member, and a write to npm's own
-endpoints, under `-/`, is answered 404, each of them: `npm audit`'s,
-as a hosted registry answers it, and `npm dist-tag add` and `rm` (a
+endpoints, under `-/`, is answered the hosted registry's 404,
+`{"error":"Not found"}` as JSON, each of them: `npm audit`'s, as a
+hosted registry answers it, and `npm dist-tag add` and `rm` (a
 `PUT` or `DELETE` of `-/package/<name>/dist-tags/<tag>`), which a
 hosted registry takes. An OCI group refuses a write in the registry
 API's words, by the rights first: a caller who may only read the
@@ -170,9 +177,12 @@ shows a page of the repositories there, whatever their format, as far
 as the reader may read them: each with its description, kind, how it
 stands (a mirror's last sync, a hosted repository's version) and how to
 use it (as its How to use tab says, without what only publishing
-needs). A tree (files, deb, rpm, ...) is linked to be browsed; a
-registry (npm, OCI, ...) is named with its clients' commands. A shared
-prefix (`/team/` above `/team/ppa/`) shows the same list.
+needs; for a public repository, whose readers need no token, without
+what asks for a token either: its logins and credentials, and a
+client file that held nothing else). A tree (files, deb, rpm, ...) is
+linked to be browsed; a registry (npm, OCI, ...) is named with its
+clients' commands. A shared prefix (`/team/` above `/team/ppa/`) shows
+the same list.
 
 Server admins give a host's page a title and Markdown above and below
 the list (rendered as a files repository's `.HEADER.md`: tables, links,

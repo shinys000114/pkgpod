@@ -13,6 +13,17 @@ name; PEP 691's `latest` names get the v1 forms. A page has an ETag, a
 proxy's project page too: an `If-None-Match` that names it (pip's
 revalidation) is answered 304, through a group too.
 
+A page is JSON when `Accept` gives JSON
+(`application/vnd.pypi.simple.v1+json`) a q-value above 0 and above
+the HTML's (`text/html`; PEP 691's `application/vnd.pypi.simple.v1+html`
+too, by a range other than `*/*`), or the same by a range at least as
+specific that is not `*/*`; else it is HTML, as for a request without
+`Accept`. `Accept` is read as RFC 9110 has it: every line of it, types
+and `q` case-insensitive, each form weighed by the most specific range
+that matches it, and a range whose `q` is not a q-value (0 to 1, three
+decimals at most) left out. A proxy's project pages and a group's
+pages choose the same way.
+
 Repositories, versions, labels, tokens and rights are the same for every
 format: see [the common part](README.md). On this page the repository
 is `py`, served at `https://pkg.example.org/py/`, and `<token>` is a

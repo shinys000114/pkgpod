@@ -223,8 +223,11 @@ curl -fLO https://pkg.example.org/debian-cloud/images/cloud/trixie/latest/debian
   once it is all in, so a large image starts at once; a download that
   breaks off keeps nothing. Clients asking for it while it arrives read
   the same download as it is written: the upstream is asked once. A
-  part (`Range`) of a file not kept yet is fetched whole first, and a
-  HEAD of one says the length the upstream's HEAD gives, if any.
+  part (`Range`) of a file not kept yet is fetched whole first. A HEAD
+  of one has the headers its GET would: the length, type and time the
+  upstream's HEAD gives (no length where it gives none,
+  `application/octet-stream` where it gives no type) and
+  `Cache-Control: no-cache`.
 - A kept file is asked for again, with its validators, once it is older
   than `metadata_minutes`: a file replaced upstream under the same name
   (`latest/`) is fetched again, and one the upstream dropped answers

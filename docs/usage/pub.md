@@ -43,10 +43,11 @@ pkgpod token create dev --repos dartpkgs             # read only, for dart pub g
 
 ## Logging in
 
-dart pub keeps a token for each repository URL:
+dart pub keeps a token for each repository URL; give it the token on
+its standard input, as How to use does:
 
 ```sh
-dart pub token add https://pkg.example.org/dartpkgs/      # paste a pkgpod token
+echo <token> | dart pub token add https://pkg.example.org/dartpkgs/
 ```
 
 or from the environment, as CI does it:
@@ -57,8 +58,13 @@ dart pub token add https://pkg.example.org/dartpkgs/ --env-var PUB_TOKEN
 ```
 
 A labelled version's URL is another repository to dart pub: it needs a
-`dart pub token add` of its own. A public repository needs a token only
-to publish.
+`dart pub token add` of its own:
+
+```sh
+echo <token> | dart pub token add https://pkg.example.org/dartpkgs/@release-1/
+```
+
+A public repository needs a token only to publish.
 
 ## Publishing
 

@@ -360,15 +360,24 @@ answers as a private repository does, for caches:
 `group::all_public`), downloads count on the member, and writes are
 refused in the group's own words, which name no member.
 
-In `serving/group.rs`, a member's 5xx for what names no package ends
-the search with a 502 too; the 502 is the group's own and names no
-member, which the log names, once a while per group (`member_failed`).
-Listings, pypi's project list and search name each entry once, the
-first member's that has it, of the members they ask (hosted and mirror
-members, and in a listing a files proxy: `unioned`); one that could
-not be read is left out, and while others were read the answer says
-how many (`Pkgpod-Incomplete`). What a group makes itself names no
-member: its note at the address of an npm, pypi, cargo or go group
+In `serving/group.rs`, a 5xx of the member that has the package is
+answered with that 502 too, and so is a member's 5xx for what names no
+package, which ends the search (`relayed`): the member's own words may
+name it or its upstream. The 502 is the group's own, `<group>: a
+member could not be asked`, and names no member. The log does, in a
+warning once a while per group (`member_failed`): the member, what
+was asked (the path in the group, or the name a proxy member could
+not say it has) and why (the status the member answered, or the
+proxy's upstream error), control characters escaped. Listings, pypi's
+project list and search name each entry once, the first member's that
+has it, of the members they ask (hosted and mirror members, and in a
+listing a files proxy: `unioned`); one that could not be read is left
+out and logged as one that could not be asked is (the directory, or
+the search and its query), but once a while per group and member
+(`union_failed`), as several may fail in one request. While others
+were read, the answer says how many could not be
+(`Pkgpod-Incomplete`). What a group makes itself names no member: its
+note at the address of an npm, pypi, cargo or go group
 (`group::note`), cargo's `config.json` (`group::cargo_config`), and
 its listings and pypi's project list; all but the note have an ETag of
 what they send (`union_listing`, and `pkgpod_proto::reply::document`,

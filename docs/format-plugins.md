@@ -327,10 +327,22 @@ composer, terraform, whose uploads are PUTs), and share a shape:
 lines (`UseLine`: a label and the text to copy) for a repository: its
 address (`base`, from the first of its `urls`, else the listener), the
 client configuration, how to log in, publish and install, and a
-labelled version. Write `<token>` where a token goes (it is replaced
-when one has just been made) and `<package>` (or `<crate>`, `<gem>`,
-`<chart>`, `<module>`, `<project>`) where a package name goes. Labels
-are read by the code around it:
+labelled version. Write `<token>` where a token goes (`&lt;token&gt;`
+in XML, so that the XML is whole as given): Make a token puts the
+token it has just made in each (`with_token`). Write every line of a
+token instruction to hold it: a login is given the token on its
+standard input (`echo <token> | cargo login --registry ...`), not told
+to paste it, and a Maven server entry is one line, as Gradle's
+credentials are. A public repository's row on a host page, whose
+readers need no token, leaves out each line that holds it, then each
+block (an XML element, a `{ }` block) left with nothing but what was
+left out, and a text left empty is not shown at all
+(`without_token`): a line of the instruction without the placeholder
+would stay, telling those readers to log in. A test holds every line
+that logs in or gives a password to holding it
+(`a_made_token_is_in_every_login_line_of_usage`). Write `<package>` (or
+`<crate>`, `<gem>`, `<chart>`, `<module>`, `<project>`) where a
+package name goes. Labels are read by the code around it:
 
 - Lines whose label starts with "Install", "Gemfile", "Publish and
   install" or "Repository", or contains "depend", get a real package
