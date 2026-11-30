@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::cache::HashCache;
 use crate::fetch::{FetchError, join_url, sha256_file, sha256_hex};
-use crate::http::{Ctx, sync_fs};
+use crate::http::Ctx;
 use crate::pkgs::{Wanted, fetch_all, fetch_optional, index_path, prune, write_atomic};
 use crate::{Error, swap_dir};
 
@@ -412,7 +412,8 @@ pub fn sync(m: &RpmMirror, ctx: &Ctx) -> Result<RpmReport, Error> {
             }
         }
     }
-    cache.save()?;
+    // What a failed repository fetched is flushed before it is saved.
+    cache.save(ctx.dest)?;
     // Only where the run went well: a failed repository's packages stay.
     let p = prune(
         ctx.dest,
@@ -594,7 +595,7 @@ fn sync_repo(
         m.retries,
         ctx.cancel,
     )?;
-    sync_fs(ctx.dest)?;
+    cache.flush(ctx.dest)?;
     swap_dir(&staging, &current)?;
     Ok(wanted.into_iter().map(|w| w.path).collect())
 }
@@ -690,5 +691,95 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A repository at the upstream's root whose primary names these
+    /// packages (path, content), each served.
+    fn repo(p: &crate::testing::Places, pkgs: &[(&str, &str)]) {
+        let mut primary = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common">"#,
+        );
+        for (path, content) in pkgs {
+            p.put(path, content.as_bytes());
+            primary.push_str(&format!(
+                r#"<package type="rpm"><name>x</name><checksum type="sha256" pkgid="YES">{}</checksum><size package="{}"/><location href="{path}"/></package>"#,
+                sha256_hex(content.as_bytes()),
+                content.len()
+            ));
+        }
+        primary.push_str("</metadata>");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, primary.as_bytes()).unwrap();
+        let gz = gz.finish().unwrap();
+        let href = format!("repodata/{}-primary.xml.gz", sha256_hex(&gz));
+        p.put(&href, &gz);
+        let repomd = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo">
+  <data type="primary"><checksum type="sha256">{}</checksum><location href="{href}"/><size>{}</size></data>
+</repomd>"#,
+            sha256_hex(&gz),
+            gz.len()
+        );
+        p.put("repodata/repomd.xml", repomd.as_bytes());
+    }
+
+    /// A sync that fails after fetching, or whose own flush fails,
+    /// leaves a hash cache that vouches only for files a flush put on
+    /// the disk: none a failed flush was for, also when a later one
+    /// goes well (a disk reports a write error once).
+    #[test]
+    fn an_rpm_mirror_caches_only_flushed_files() {
+        let p = crate::testing::Places::new();
+        let mut m = RpmMirror::new(&p.url(), &[]);
+        m.retries = 0;
+        let (a, b) = (("Packages/a-1.rpm", "a1"), ("Packages/b-1.rpm", "b1"));
+        repo(&p, &[a, b]);
+        // b not served: a is fetched, then the repository fails; the
+        // flush before the cache is saved fails.
+        p.remove(b.0);
+        p.fail_flushes(1);
+        let r = sync(&m, &p.ctx());
+        assert!(p.dest.join(a.0).is_file(), "{r:?}");
+        assert_eq!(
+            p.vouched(a.0),
+            None,
+            "the cache vouches for {}, which no flush put on the disk",
+            a.0
+        );
+        assert!(r.is_err(), "the failed flush is not reported: {r:?}");
+        // The flush going well: what the failed repository fetched is
+        // kept, by one flush.
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(!r.ok(), "{r:#?}");
+        assert_eq!(p.vouched(a.0), Some(sha256_hex(a.1.as_bytes())));
+        assert_eq!(p.flushes(), n + 1);
+        // b served, but the flush before the switch fails, and the
+        // flushes after it go well.
+        repo(&p, &[a, b]);
+        p.fail_flushes(1);
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(!r.ok(), "{r:#?}");
+        assert!(p.dest.join(b.0).is_file());
+        assert_eq!(
+            p.vouched(b.0),
+            None,
+            "the cache vouches for {}, whose flush failed",
+            b.0
+        );
+        assert!(p.vouched(a.0).is_some(), "an entry a flush covered went");
+        assert!(!p.dest.join("repodata/repomd.xml").exists());
+        assert_eq!(p.flushes(), n + 1, "flushed again after a failed flush");
+        // All well: switched and both vouched for, by the one flush
+        // before the switch.
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(r.ok(), "{r:#?}");
+        assert!(p.dest.join("repodata/repomd.xml").is_file());
+        assert_eq!(p.vouched(b.0), Some(sha256_hex(b.1.as_bytes())));
+        assert_eq!(p.flushes(), n + 1);
     }
 }

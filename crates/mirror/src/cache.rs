@@ -3,6 +3,17 @@
 //! Known hashes of mirrored files, so a sync does not re-read every pool
 //! file: an entry is trusted while the file's size and mtime are unchanged.
 //! Kept in the mirror's state directory, outside the served tree.
+//!
+//! The cache never vouches for a file that may not be on the disk. An
+//! entry put in a run is trusted in that run at once, but saved only
+//! once a flush of the mirror's filesystem after it went well: the
+//! engine's own, before it switches an index in, or the one
+//! [`HashCache::save`] makes for entries put since (a run that failed
+//! after fetching keeps what it learnt). A flush that fails ends that:
+//! what was put since the last good one is forgotten, and nothing put
+//! later in the run is saved, since a later flush that goes well says
+//! nothing of data an earlier one lost (the kernel reports a write
+//! error once).
 
 use std::collections::HashMap;
 use std::fs;
@@ -11,6 +22,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
+use crate::http::sync_fs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Known {
@@ -21,7 +33,14 @@ struct Known {
 
 pub struct HashCache {
     path: PathBuf,
+    /// Entries whose files are on the disk: read from the file, or put
+    /// before a flush that went well. Only these are saved.
     entries: HashMap<String, Known>,
+    /// Entries put since the last flush: trusted in this run (the files
+    /// are there for it), saved only once a flush covers them.
+    unflushed: HashMap<String, Known>,
+    /// A flush failed in this run: nothing put in it is saved any more.
+    flush_failed: bool,
     /// An entry was added, changed or dropped since the file was read or
     /// written: only then is there anything to save.
     changed: bool,
@@ -58,6 +77,8 @@ impl HashCache {
         Self {
             path,
             entries,
+            unflushed: HashMap::new(),
+            flush_failed: false,
             changed: false,
         }
     }
@@ -65,11 +86,14 @@ impl HashCache {
     /// The recorded sha256 of `rel` if the file at `full` still has the
     /// recorded size and mtime.
     pub fn get(&self, rel: &str, full: &Path) -> Option<&str> {
-        let k = self.entries.get(rel)?;
+        let k = self.unflushed.get(rel).or_else(|| self.entries.get(rel))?;
         let meta = fs::metadata(full).ok()?;
         (meta.len() == k.size && stamp(&meta) == k.mtime_ns).then_some(k.sha256.as_str())
     }
 
+    /// Records `rel`'s sha256 for the file at `full` as it is now:
+    /// trusted at once, saved only after a flush that goes well (see
+    /// [`HashCache::flush`]).
     pub fn put(&mut self, rel: &str, full: &Path, sha256: &str) {
         if let Ok(meta) = fs::metadata(full) {
             let k = Known {
@@ -77,17 +101,43 @@ impl HashCache {
                 mtime_ns: stamp(&meta),
                 sha256: sha256.to_string(),
             };
-            if self.entries.get(rel) != Some(&k) {
-                self.entries.insert(rel.to_string(), k);
+            if self.entries.get(rel) == Some(&k) {
+                // Vouched for already, the file unchanged since.
+                self.unflushed.remove(rel);
+            } else {
+                self.unflushed.insert(rel.to_string(), k);
+            }
+        }
+    }
+
+    /// Flushes the filesystem holding `dest`, the mirror. When that goes
+    /// well, the files of the entries put so far are on the disk, and
+    /// the entries may be saved; when it fails, they may not be: they
+    /// are forgotten, and so is every entry put later in the run (see
+    /// the module's note).
+    pub fn flush(&mut self, dest: &Path) -> Result<(), Error> {
+        let flushed = sync_fs(dest);
+        if flushed.is_err() {
+            self.flush_failed = true;
+        }
+        if self.flush_failed {
+            self.unflushed.clear();
+            return flushed;
+        }
+        for (rel, k) in self.unflushed.drain() {
+            if self.entries.get(&rel) != Some(&k) {
+                self.entries.insert(rel, k);
                 self.changed = true;
             }
         }
+        Ok(())
     }
 
     /// Keeps only entries `keep` accepts (e.g. files still on disk).
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         let before = self.entries.len();
         self.entries.retain(|k, _| keep(k));
+        self.unflushed.retain(|k, _| keep(k));
         self.changed |= self.entries.len() != before;
     }
 
@@ -95,7 +145,24 @@ impl HashCache {
     /// dropped since it was read or written: otherwise the file (or its
     /// absence, for a cache that never had an entry) already says it, and
     /// a sync that learnt nothing does not rewrite and flush all of it.
-    pub fn save(&mut self) -> Result<(), Error> {
+    ///
+    /// Entries put since the last flush (a run that stopped before its
+    /// own, or put more after it) are flushed first, with the mirror
+    /// `dest`: only when there are any, so a run that learnt nothing
+    /// flushes nothing. When that flush fails they are left out, the
+    /// rest is written, and the flush's error returned.
+    pub fn save(&mut self, dest: &Path) -> Result<(), Error> {
+        let flushed = if self.unflushed.is_empty() || self.flush_failed {
+            self.unflushed.clear();
+            Ok(())
+        } else {
+            self.flush(dest)
+        };
+        let written = self.write();
+        flushed.and(written)
+    }
+
+    fn write(&mut self) -> Result<(), Error> {
         if !self.changed {
             return Ok(());
         }
@@ -128,7 +195,7 @@ mod tests {
         let mut c = HashCache::load(&d.path().join("state"));
         assert!(c.get("x", &f).is_none());
         c.put("x", &f, "h1");
-        c.save().unwrap();
+        c.save(d.path()).unwrap();
         let c = HashCache::load(&d.path().join("state"));
         assert_eq!(c.get("x", &f), Some("h1"));
         fs::write(&f, "abcd").unwrap();
@@ -145,17 +212,17 @@ mod tests {
         // Nothing learnt, as in a sync whose upstream did not answer.
         let mut c = HashCache::load(&state);
         c.retain(|_| true);
-        c.save().unwrap();
+        c.save(d.path()).unwrap();
         assert!(!file.exists(), "a cache nothing was put in was written");
         c.put("x", &f, "h1");
-        c.save().unwrap();
+        c.save(d.path()).unwrap();
         // The same entry again and nothing dropped: the file stays (a
         // write renames a new file over it).
         let ino = fs::metadata(&file).unwrap().ino();
         let mut c = HashCache::load(&state);
         c.put("x", &f, "h1");
         c.retain(|_| true);
-        c.save().unwrap();
+        c.save(d.path()).unwrap();
         assert_eq!(
             fs::metadata(&file).unwrap().ino(),
             ino,
@@ -163,10 +230,88 @@ mod tests {
         );
         // Another hash for it, then the entry dropped: each written.
         c.put("x", &f, "h2");
-        c.save().unwrap();
+        c.save(d.path()).unwrap();
         assert!(fs::read_to_string(&file).unwrap().starts_with("h2\t"));
         c.retain(|_| false);
-        c.save().unwrap();
+        c.save(d.path()).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "");
+    }
+
+    /// Only entries a flush that went well covered are saved: one put
+    /// after the engine's flush is flushed by the save; one a failed
+    /// flush was for is left out, and so is every one put after that
+    /// failure, also when a later flush goes well.
+    #[test]
+    fn a_cache_saves_only_entries_a_flush_covered() {
+        use crate::testing::{fail_flushes, flushes};
+        let d = tempfile::tempdir().unwrap();
+        let (state, dest) = (d.path().join("state"), d.path().join("mirror"));
+        fs::create_dir_all(&dest).unwrap();
+        let file = |name: &str| {
+            let f = dest.join(name);
+            fs::write(&f, name).unwrap();
+            f
+        };
+        let (x, y, z) = (file("x"), file("y"), file("z"));
+        let saved =
+            |rel: &str, full: &Path| HashCache::load(&state).get(rel, full).map(String::from);
+        fail_flushes(&dest, 0);
+        // x flushed by the engine, y by the save.
+        let mut c = HashCache::load(&state);
+        c.put("x", &x, "hx");
+        c.flush(&dest).unwrap();
+        c.put("y", &y, "hy");
+        let n = flushes(&dest);
+        c.save(&dest).unwrap();
+        assert_eq!(flushes(&dest), n + 1);
+        assert_eq!(saved("x", &x).as_deref(), Some("hx"));
+        assert_eq!(saved("y", &y).as_deref(), Some("hy"));
+        // Nothing learnt: no flush, and the file stays as it is.
+        let file = state.join("hashes.tsv");
+        let ino = fs::metadata(&file).unwrap().ino();
+        let mut c = HashCache::load(&state);
+        c.put("x", &x, "hx");
+        c.save(&dest).unwrap();
+        assert_eq!(flushes(&dest), n + 1, "a cache that learnt nothing flushed");
+        assert_eq!(fs::metadata(&file).unwrap().ino(), ino);
+        // The save's flush fails: z left out, the rest written (y
+        // dropped), the flush's error returned.
+        let mut c = HashCache::load(&state);
+        c.put("z", &z, "hz");
+        c.retain(|rel| rel != "y");
+        fail_flushes(&dest, 1);
+        assert!(c.save(&dest).is_err(), "the failed flush is not reported");
+        assert_eq!(
+            saved("z", &z),
+            None,
+            "an entry whose flush failed was saved"
+        );
+        assert_eq!(saved("y", &y), None, "the rest was not written");
+        assert_eq!(saved("x", &x).as_deref(), Some("hx"));
+        // The engine's flush fails and later ones go well: z, put before
+        // the failure, and y, put after it, are trusted in the run but
+        // not saved, and the save flushes nothing for them.
+        let mut c = HashCache::load(&state);
+        c.put("z", &z, "hz");
+        fail_flushes(&dest, 1);
+        assert!(c.flush(&dest).is_err());
+        c.put("y", &y, "hy");
+        assert_eq!(c.get("y", &y), Some("hy"), "not trusted in its run");
+        c.flush(&dest).unwrap();
+        c.put("y", &y, "hy");
+        let n = flushes(&dest);
+        c.save(&dest).unwrap();
+        assert_eq!(flushes(&dest), n, "flushed for entries it cannot save");
+        assert_eq!(
+            saved("z", &z),
+            None,
+            "an entry whose flush failed was saved"
+        );
+        assert_eq!(
+            saved("y", &y),
+            None,
+            "an entry put after a failed flush was saved"
+        );
+        assert_eq!(saved("x", &x).as_deref(), Some("hx"));
     }
 }

@@ -19,6 +19,8 @@ pub mod pkgs;
 pub mod release;
 pub mod rpm;
 pub mod rsync;
+#[cfg(test)]
+pub(crate) mod testing;
 
 use std::fs;
 use std::path::Path;

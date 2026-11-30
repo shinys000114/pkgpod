@@ -150,15 +150,14 @@ pub fn sync(m: &HttpMirror, ctx: &Ctx) -> Result<SyncReport, Error> {
     let mut cache = HashCache::load(ctx.state_dir);
     let mut report = SyncReport::default();
     let res = run(&m, ctx, &mut cache, &mut report);
-    // Keep what was learnt even when the run failed or was interrupted;
-    // on those paths the files fetched so far were not flushed yet, and
-    // the cache must not vouch for data still in memory. A cache that
-    // learnt and lost nothing is not written (as when no dist staged).
-    if res.is_err() {
-        let _ = sync_fs(ctx.dest);
-    }
+    // Keep what was learnt even when the run failed or was interrupted:
+    // what the cache learnt since the run's flush (all of it, on a path
+    // that stopped before that) is flushed by the save before the cache
+    // vouches for it, and left out if that flush or the run's failed. A
+    // cache that learnt and lost nothing is not written (as when no
+    // dist staged).
     cache.retain(|rel| ctx.dest.join(rel).is_file());
-    let saved = cache.save();
+    let saved = cache.save(ctx.dest);
     res?;
     saved?;
     Ok(report)
@@ -367,7 +366,7 @@ fn run(
     // of the whole filesystem and waits for every other writer's data
     // on it as well.
     if !staged.is_empty()
-        && let Err(e) = sync_fs(ctx.dest)
+        && let Err(e) = cache.flush(ctx.dest)
     {
         remove_staging(&staged, Path::new(""));
         return Err(e);
@@ -451,6 +450,8 @@ fn run(
 /// Flushes the filesystem holding `dir` (one `syncfs`, not an fsync per
 /// file).
 pub fn sync_fs(dir: &Path) -> Result<(), Error> {
+    #[cfg(test)]
+    crate::testing::flush(dir)?;
     let d = fs::File::open(dir)?;
     rustix::fs::syncfs(&d).map_err(|e| {
         Error::Io(std::io::Error::other(format!(
@@ -1322,4 +1323,73 @@ pub fn probe(m: &HttpMirror, http: &Http) -> Vec<(String, Result<String, String>
             (d.clone(), r)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fetch::sha256_hex;
+    use crate::testing::Places;
+
+    /// An unsigned dist `stable` whose one Packages names `pool` with
+    /// `content`.
+    fn dist(p: &Places, pool: &str, content: &[u8]) {
+        p.put(pool, content);
+        let packages = format!(
+            "Package: hello\nVersion: 1.0\nArchitecture: amd64\nFilename: {pool}\nSize: {}\nSHA256: {}\n",
+            content.len(),
+            sha256_hex(content)
+        );
+        p.put(
+            "dists/stable/main/binary-amd64/Packages",
+            packages.as_bytes(),
+        );
+        let release = format!(
+            "Suite: stable\nComponents: main\nArchitectures: amd64\nSHA256:\n {} {} main/binary-amd64/Packages\n",
+            sha256_hex(packages.as_bytes()),
+            packages.len()
+        );
+        p.put("dists/stable/Release", release.as_bytes());
+    }
+
+    /// The flush before an apt mirror's switch fails, and the flushes
+    /// after it go well (a disk reports a write error once): the cache
+    /// vouches for none of the pool files fetched for it.
+    #[test]
+    fn an_apt_mirror_whose_flush_fails_caches_nothing_it_fetched() {
+        let p = Places::new();
+        let pool = "pool/main/h/hello/hello_1.0_amd64.deb";
+        dist(&p, pool, b"hello 1.0");
+        let mut m = HttpMirror::new(&p.url(), &["stable"]);
+        m.retries = 0;
+        p.fail_flushes(1);
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx());
+        assert!(p.dest.join(pool).is_file(), "{r:?}");
+        assert_eq!(
+            p.vouched(pool),
+            None,
+            "the cache vouches for {pool}, whose flush failed"
+        );
+        assert!(r.is_err(), "{r:?}");
+        assert!(!p.dest.join("dists/stable/Release").exists());
+        assert_eq!(p.flushes(), n + 1, "flushed again after a failed flush");
+        // Flushed: switched and vouched for, by the one flush before
+        // the switch.
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(r.ok(), "{r:#?}");
+        assert!(p.dest.join("dists/stable/Release").is_file());
+        assert_eq!(p.vouched(pool), Some(sha256_hex(b"hello 1.0")));
+        assert_eq!(p.flushes(), n + 1);
+        // Rebuilt under its name: the replacement, renamed into place
+        // after that flush, is flushed once more before the cache
+        // vouches for it.
+        dist(&p, pool, b"hello 1.0 rebuilt");
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert_eq!((r.ok(), r.replaced), (true, 1), "{r:#?}");
+        assert_eq!(p.vouched(pool), Some(sha256_hex(b"hello 1.0 rebuilt")));
+        assert_eq!(p.flushes(), n + 2);
+    }
 }

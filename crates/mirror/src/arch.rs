@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::cache::HashCache;
 use crate::fetch::{FetchError, join_url};
-use crate::http::{Ctx, sync_fs};
+use crate::http::Ctx;
 use crate::pkgs::{
     Wanted, decompress_any, fetch_all, fetch_optional, index_path, prune, write_atomic,
 };
@@ -206,7 +206,8 @@ pub fn sync(m: &ArchMirror, ctx: &Ctx) -> Result<ArchReport, Error> {
             }
         }
     }
-    cache.save()?;
+    // What a failed repository fetched is flushed before it is saved.
+    cache.save(ctx.dest)?;
     let p = prune(
         ctx.dest,
         &ok_dirs,
@@ -312,7 +313,7 @@ fn sync_one(
         Err(FetchError::Interrupted) => return Err(Error::Interrupted),
         Err(e) => return Err(Error::Http(format!("{dir}/{files_name}: {e}"))),
     };
-    sync_fs(ctx.dest)?;
+    cache.flush(ctx.dest)?;
     if let Some(b) = &files {
         write_atomic(&local.join(&files_name), b)?;
     }
@@ -383,5 +384,73 @@ mod tests {
         assert_eq!(m.dir("core", "x86_64"), "core/os/x86_64");
         m.layout = "$arch/$repo".into();
         assert_eq!(m.dir("core", "aarch64"), "aarch64/core");
+    }
+
+    /// A sync that fails after fetching, or whose own flush fails,
+    /// leaves a hash cache that vouches only for files a flush put on
+    /// the disk: none a failed flush was for, also when a later one
+    /// goes well.
+    #[test]
+    fn an_arch_mirror_caches_only_flushed_files() {
+        use crate::fetch::sha256_hex;
+        let p = crate::testing::Places::new();
+        let dir = "core/os/x86_64";
+        let (a, b) = ("a-1-1-x86_64.pkg.tar.zst", "b-1-1-any.pkg.tar.zst");
+        let desc = |file: &str| {
+            format!(
+                "%FILENAME%\n{file}\n\n%CSIZE%\n{}\n\n%SHA256SUM%\n{}\n",
+                file.len(),
+                sha256_hex(file.as_bytes())
+            )
+        };
+        // Each package's content is its name.
+        p.put(
+            &format!("{dir}/core.db"),
+            &db(&[("a-1-1/desc", &desc(a)), ("b-1-1/desc", &desc(b))]),
+        );
+        p.put(&format!("{dir}/{a}"), a.as_bytes());
+        let (ra, rb) = (format!("{dir}/{a}"), format!("{dir}/{b}"));
+        let mut m = ArchMirror::new(&p.url(), &["core".into()], &["x86_64".into()]);
+        m.retries = 0;
+        // b not served: a is fetched, then the repository fails; the
+        // flush before the cache is saved fails.
+        p.fail_flushes(1);
+        let r = sync(&m, &p.ctx());
+        assert!(p.dest.join(&ra).is_file(), "{r:?}");
+        assert_eq!(
+            p.vouched(&ra),
+            None,
+            "the cache vouches for {ra}, which no flush put on the disk"
+        );
+        assert!(r.is_err(), "the failed flush is not reported: {r:?}");
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(!r.ok(), "{r:#?}");
+        assert_eq!(p.vouched(&ra), Some(sha256_hex(a.as_bytes())));
+        assert_eq!(p.flushes(), n + 1);
+        // b served, but the flush before the database fails, and the
+        // flushes after it go well.
+        p.put(&rb, b.as_bytes());
+        p.fail_flushes(1);
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(!r.ok(), "{r:#?}");
+        assert!(p.dest.join(&rb).is_file());
+        assert_eq!(
+            p.vouched(&rb),
+            None,
+            "the cache vouches for {rb}, whose flush failed"
+        );
+        assert!(p.vouched(&ra).is_some(), "an entry a flush covered went");
+        assert!(!p.dest.join(dir).join("core.db").exists());
+        assert_eq!(p.flushes(), n + 1, "flushed again after a failed flush");
+        // All well: the database in place, both vouched for, by the one
+        // flush before it.
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(r.ok(), "{r:#?}");
+        assert!(p.dest.join(dir).join("core.db").is_file());
+        assert_eq!(p.vouched(&rb), Some(sha256_hex(b.as_bytes())));
+        assert_eq!(p.flushes(), n + 1);
     }
 }

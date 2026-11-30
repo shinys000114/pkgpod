@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::cache::HashCache;
 use crate::fetch::{FetchError, join_url};
-use crate::http::{Ctx, sync_fs};
+use crate::http::Ctx;
 use crate::pkgs::{index_path, prune, write_atomic};
 use crate::{Error, safe_rel};
 
@@ -204,7 +204,8 @@ pub fn sync(m: &ApkMirror, ctx: &Ctx) -> Result<ApkReport, Error> {
             }
         }
     }
-    cache.save()?;
+    // What a failed repository fetched is flushed before it is saved.
+    cache.save(ctx.dest)?;
     let p = prune(
         ctx.dest,
         &ok_dirs,
@@ -328,7 +329,7 @@ fn sync_one(
         )));
     }
     // The index last.
-    sync_fs(ctx.dest)?;
+    cache.into_inner().unwrap().flush(ctx.dest)?;
     write_atomic(&ctx.dest.join(dir).join("APKINDEX.tar.gz"), &index)?;
     Ok(paths)
 }
@@ -370,5 +371,82 @@ mod tests {
             false,
         ));
         assert!(parse_index(&bad).is_err());
+    }
+
+    /// A sync that fails after fetching, or whose own flush fails,
+    /// leaves a hash cache that vouches only for files a flush put on
+    /// the disk: none a failed flush was for, also when a later one
+    /// goes well. (The index has no sha256 of a package: what the cache
+    /// does not vouch for is fetched again.)
+    #[test]
+    fn an_apk_mirror_caches_only_flushed_files() {
+        use pkgpod_apk::testutil::make_apk;
+        let p = crate::testing::Places::new();
+        let dir = "v3.22/main/x86_64";
+        let hello = make_apk("hello", "1.0-r0", "x86_64", ("usr/bin/hello", b"1"));
+        let tool = make_apk("tool", "2-r0", "x86_64", ("usr/bin/tool", b"2"));
+        let stanzas: Vec<String> = [&hello, &tool]
+            .iter()
+            .map(|a| pkgpod_apk::read_package(a).unwrap().stanza)
+            .collect();
+        let refs: Vec<&str> = stanzas.iter().map(String::as_str).collect();
+        let idx = pkgpod_apk::index("test", &refs, 0, |_| {
+            Ok(("test.rsa.pub".into(), vec![1, 2, 3]))
+        })
+        .unwrap();
+        p.put(&format!("{dir}/APKINDEX.tar.gz"), &idx);
+        let (rh, rt) = (
+            format!("{dir}/hello-1.0-r0.apk"),
+            format!("{dir}/tool-2-r0.apk"),
+        );
+        p.put(&rh, &hello);
+        let mut m = ApkMirror::new(
+            &p.url(),
+            &["v3.22".into()],
+            &["main".into()],
+            &["x86_64".into()],
+        );
+        m.retries = 0;
+        // tool not served: hello is fetched, then the repository fails;
+        // the flush before the cache is saved fails.
+        p.fail_flushes(1);
+        let r = sync(&m, &p.ctx());
+        assert!(p.dest.join(&rh).is_file(), "{r:?}");
+        assert_eq!(
+            p.vouched(&rh),
+            None,
+            "the cache vouches for {rh}, which no flush put on the disk"
+        );
+        assert!(r.is_err(), "the failed flush is not reported: {r:?}");
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(!r.ok(), "{r:#?}");
+        assert!(p.vouched(&rh).is_some());
+        assert_eq!(p.flushes(), n + 1);
+        // tool served, but the flush before the index fails, and the
+        // flushes after it go well.
+        p.put(&rt, &tool);
+        p.fail_flushes(1);
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(!r.ok(), "{r:#?}");
+        assert_eq!(r.downloaded, 1, "hello fetched again: {r:#?}");
+        assert!(p.dest.join(&rt).is_file());
+        assert_eq!(
+            p.vouched(&rt),
+            None,
+            "the cache vouches for {rt}, whose flush failed"
+        );
+        assert!(p.vouched(&rh).is_some(), "an entry a flush covered went");
+        assert!(!p.dest.join(dir).join("APKINDEX.tar.gz").exists());
+        assert_eq!(p.flushes(), n + 1, "flushed again after a failed flush");
+        // All well: the index in place, both vouched for, by the one
+        // flush before it.
+        let n = p.flushes();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(r.ok(), "{r:#?}");
+        assert!(p.dest.join(dir).join("APKINDEX.tar.gz").is_file());
+        assert!(p.vouched(&rt).is_some());
+        assert_eq!(p.flushes(), n + 1);
     }
 }
