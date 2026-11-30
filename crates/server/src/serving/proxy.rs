@@ -1394,10 +1394,11 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             );
         };
         used(&app, &r.name, &a.path);
-        // JSON or HTML as Accept weighs them, as at a hosted repository.
+        // JSON or HTML as Accept weighs them, the HTML named as asked:
+        // as at a hosted repository.
         let accept = crate::serving::accept_of(req.headers());
-        let json = pkgpod_pypi::protocol::wants_json(accept.as_deref().unwrap_or(""));
-        return pypi_page(&v, &base, &a.name, json, method == Method::HEAD);
+        let form = pkgpod_pypi::protocol::Form::of(accept.as_deref().unwrap_or(""));
+        return pypi_page(&v, &base, &a.name, form, method == Method::HEAD);
     }
     let counts = crate::serving::stats::counts(req.method(), req.headers());
     let file = r.store().path(&sha);
@@ -1474,8 +1475,15 @@ pub async fn prefetch(app: &Arc<App>, r: &RepoInfo, paths: &[String]) -> Result<
     Ok(out)
 }
 
-/// A project's page from its PEP 691 JSON, its files through here.
-fn pypi_page(v: &Value, base: &str, project: &str, json: bool, head: bool) -> Response {
+/// A project's page from its PEP 691 JSON, its files through here, in
+/// the `form` asked for.
+fn pypi_page(
+    v: &Value,
+    base: &str,
+    project: &str,
+    form: pkgpod_pypi::protocol::Form,
+    head: bool,
+) -> Response {
     let html = crate::serving::html;
     let mut files = Vec::new();
     let mut links = String::new();
@@ -1510,17 +1518,14 @@ fn pypi_page(v: &Value, base: &str, project: &str, json: bool, head: bool) -> Re
         links.push_str(&a);
         files.push(g);
     }
-    let (ct, body) = if json {
+    let body = if form.is_json() {
         let mut out = v.clone();
         out["files"] = json!(files);
-        ("application/vnd.pypi.simple.v1+json", out.to_string())
+        out.to_string()
     } else {
-        (
-            "text/html; charset=utf-8",
-            format!(
-                "<!DOCTYPE html>\n<html>\n<head><meta name=\"pypi:repository-version\" content=\"1.0\"><title>Links for {0}</title></head>\n<body>\n<h1>Links for {0}</h1>\n{links}</body>\n</html>\n",
-                html(project)
-            ),
+        format!(
+            "<!DOCTYPE html>\n<html>\n<head><meta name=\"pypi:repository-version\" content=\"1.0\"><title>Links for {0}</title></head>\n<body>\n<h1>Links for {0}</h1>\n{links}</body>\n</html>\n",
+            html(project)
         )
     };
     let len = body.len();
@@ -1530,7 +1535,10 @@ fn pypi_page(v: &Value, base: &str, project: &str, json: bool, head: bool) -> Re
         Body::from(body)
     });
     let h = r.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(form.content_type()),
+    );
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     // HTML or JSON at one URL, as a hosted page is.
@@ -2469,10 +2477,11 @@ pub(crate) mod tests {
         let doc = json!({"meta": {"api-version": "1.0"}, "name": "hello",
                          "files": [{"filename": "hello-1.0.tar.gz", "url": "x",
                                     "hashes": {"sha256": "0".repeat(64)}}]});
-        for json in [false, true] {
+        use pkgpod_pypi::protocol::Form;
+        for form in [Form::Html, Form::PepHtml, Form::Json] {
             let mut got = Vec::new();
             for head in [false, true] {
-                let r = pypi_page(&doc, "http://h/pp/", "hello", json, head);
+                let r = pypi_page(&doc, "http://h/pp/", "hello", form, head);
                 let vary: Vec<String> = r
                     .headers()
                     .get_all(header::VARY)
@@ -2487,12 +2496,12 @@ pub(crate) mod tests {
                 got.push((vary, len, b.len()));
             }
             let n = got[0].2;
-            assert!(n > 0, "json {json}");
+            assert!(n > 0, "{form:?}");
             let want = (vec!["Accept".to_string()], Some(n.to_string()));
             assert_eq!(
                 got,
                 [(want.0.clone(), want.1.clone(), n), (want.0, want.1, 0)],
-                "json {json}"
+                "{form:?}"
             );
         }
     }

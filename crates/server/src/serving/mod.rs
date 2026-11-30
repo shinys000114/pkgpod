@@ -516,8 +516,19 @@ pub(crate) fn private(r: &mut Response) {
 /// client or a proxy on the way may split it), not the first line
 /// alone. A line that is not text is left out; None without a line.
 pub(crate) fn accept_of(h: &HeaderMap) -> Option<String> {
+    list_of(h, header::ACCEPT)
+}
+
+/// A request's If-None-Match as one list, as [`accept_of`] reads Accept.
+fn inm_of(h: &HeaderMap) -> Option<String> {
+    list_of(h, header::IF_NONE_MATCH)
+}
+
+/// The lines of list field `name` joined by commas (RFC 9110, 5.3), but
+/// those that are not text; None without a line.
+fn list_of(h: &HeaderMap, name: header::HeaderName) -> Option<String> {
     let lines: Vec<&str> = h
-        .get_all(header::ACCEPT)
+        .get_all(name)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .collect();
@@ -767,7 +778,8 @@ async fn get(
             };
             if let Some(h) = hooks {
                 let accept = accept_of(req.headers());
-                if let Some(r) = h.dir_page(&s.repo, &t, accept, head).await {
+                let inm = inm_of(req.headers());
+                if let Some(r) = h.dir_page(&s.repo, &t, accept, inm, head).await {
                     return r;
                 }
             }

@@ -5,7 +5,11 @@ as HTML or as JSON by the `Accept` header (PEP 691), with each wheel's
 metadata beside it (PEP 658), `Requires-Python` and yanked releases
 (PEP 592). Packages are uploaded as twine sends them. Project names are
 normalized (`Foo.Bar_baz` is `foo-bar-baz`); a page asked for by
-another spelling redirects to the normalized one.
+another spelling redirects to the normalized one. The HTML is sent as
+`text/html`, or as `application/vnd.pypi.simple.v1+html` to a client
+that asks for that name; PEP 691's `latest` names get the v1 forms. A
+page has an ETag: an `If-None-Match` that names it (pip's revalidation)
+is answered 304.
 
 Repositories, versions, labels, tokens and rights are the same for every
 format: see [the common part](README.md). On this page the repository

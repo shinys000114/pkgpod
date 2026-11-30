@@ -24,10 +24,11 @@ impl crate::registry::TreeHooks for Hooks {
         repo: &'a RepoInfo,
         t: &'a Tree,
         accept: Option<String>,
+        inm: Option<String>,
         head: bool,
     ) -> BoxFuture<'a, Option<Response>> {
         Box::pin(async move {
-            index_page(repo, t, accept, head)
+            index_page(repo, t, accept, inm, head)
                 .await
                 .map(|r| r.map(axum::body::Body::new))
         })

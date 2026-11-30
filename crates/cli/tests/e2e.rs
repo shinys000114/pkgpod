@@ -18193,6 +18193,230 @@ fn pypi_with_pip() {
     assert!(found.to_string().contains("(yanked)"), "{found}");
 }
 
+/// A pypi page revalidates and names its form as PEP 691 asks. A
+/// hosted repository's page, and a group's relayed from its hosted
+/// member, answers an If-None-Match that names its ETag (weakly too)
+/// or `*` with a 304 keeping the ETag, Cache-Control and Vary, by GET
+/// and HEAD; pip's second install revalidates the page it kept so. A
+/// client asking for PEP 691's HTML name gets that type, the `latest`
+/// names are the v1 forms', and Accept is read as RFC 9110 has it (a
+/// quoted comma separates nothing, a range with more parameters is
+/// more specific): at a hosted page, a group's project list and the
+/// pages it relays, and a proxy's project page.
+#[test]
+fn pypi_pages_revalidate_and_name_their_form() {
+    if !have_pip() {
+        return;
+    }
+    let s = Server::start();
+    let port = stub_upstream_on(
+        0,
+        vec![(
+            "/simple/remote-pkg/".into(),
+            pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
+        )],
+    );
+    s.cli(&["repo", "create", "ph", "-f", "pypi", "-s", "public=true"])
+        .unwrap();
+    let d = s.dir.path().join("dists");
+    std::fs::create_dir_all(&d).unwrap();
+    let w = make_dist(&d, "hello", "1.0", "wheel", "", 0);
+    s.cli(&["upload", "ph", w.to_str().unwrap()]).unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pp",
+        "-f",
+        "pypi",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream=http://127.0.0.1:{port}/simple/"),
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pg",
+        "-f",
+        "pypi",
+        "-k",
+        "group",
+        "-s",
+        "members=ph,pp",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    let c = reqwest::blocking::Client::new();
+    let ask = |method: reqwest::Method, path: &str, h: &[(&str, &str)]| {
+        let mut b = c.request(method, s.url(path));
+        for (k, v) in h {
+            b = b.header(*k, *v);
+        }
+        b.send().unwrap()
+    };
+    let said = |r: &reqwest::blocking::Response, k: &str| {
+        let v: Vec<_> = r
+            .headers()
+            .get_all(k)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        (!v.is_empty()).then(|| v.join(", "))
+    };
+    let json = "application/vnd.pypi.simple.v1+json";
+    let mut wrong = Vec::new();
+    for path in [
+        "/ph/simple/",
+        "/ph/simple/hello/",
+        "/pg/simple/",
+        "/pg/simple/hello/",
+    ] {
+        for accept in ["text/html", json] {
+            let ok = ask(reqwest::Method::GET, path, &[("accept", accept)]);
+            let (etag, cc, vary) = (
+                said(&ok, "etag"),
+                said(&ok, "cache-control"),
+                said(&ok, "vary"),
+            );
+            let Some(tag) = etag.clone() else {
+                wrong.push(format!("{path} {accept}: no etag: {:?}", ok.headers()));
+                continue;
+            };
+            let weak = format!("W/{tag}");
+            let listed = format!("\"other\", {tag}");
+            for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+                for inm in [tag.as_str(), &weak, "*", &listed] {
+                    let r = ask(
+                        method.clone(),
+                        path,
+                        &[("accept", accept), ("if-none-match", inm)],
+                    );
+                    let got = (
+                        r.status().as_u16(),
+                        said(&r, "etag"),
+                        said(&r, "cache-control"),
+                        said(&r, "vary"),
+                        said(&r, "content-type"),
+                    );
+                    let body = r.bytes().unwrap();
+                    let want = (304, etag.clone(), cc.clone(), vary.clone(), None);
+                    if got != want || !body.is_empty() {
+                        wrong.push(format!(
+                            "{method} {path} {accept} If-None-Match {inm}: {got:?} ({} bytes), {want:?} expected",
+                            body.len()
+                        ));
+                    }
+                }
+                let r = ask(
+                    method.clone(),
+                    path,
+                    &[("accept", accept), ("if-none-match", "\"other\"")],
+                );
+                let got = (r.status().as_u16(), said(&r, "etag"));
+                if got != (200, etag.clone()) {
+                    wrong.push(format!(
+                        "{method} {path} {accept} If-None-Match of another: {got:?}"
+                    ));
+                }
+            }
+        }
+    }
+    let html = "text/html; charset=utf-8";
+    let pep = "application/vnd.pypi.simple.v1+html";
+    let forms = [
+        (pep, pep),
+        ("application/vnd.pypi.simple.latest+html", pep),
+        ("application/vnd.pypi.simple.latest+json", json),
+        (
+            "application/vnd.pypi.simple.v1+json; q=0, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01",
+            pep,
+        ),
+        (
+            "application/*, application/vnd.pypi.simple.v1+json; q=0",
+            pep,
+        ),
+        ("text/html, application/vnd.pypi.simple.v1+html", html),
+        ("*/*", html),
+        ("", html),
+        (
+            "application/vnd.pypi.simple.v1+json; q=0.5, image/png; x=\"a, text/html, b\"",
+            json,
+        ),
+        (
+            "text/html; q=0.9, text/html; charset=utf-8; q=0.1, application/vnd.pypi.simple.v1+json; q=0.5",
+            json,
+        ),
+    ];
+    for path in [
+        "/ph/simple/",
+        "/ph/simple/hello/",
+        "/pg/simple/",
+        "/pg/simple/hello/",
+        "/pp/simple/remote-pkg/",
+        "/pg/simple/remote-pkg/",
+    ] {
+        for (accept, want) in forms {
+            let r = ask(reqwest::Method::GET, path, &[("accept", accept)]);
+            let got = (r.status().as_u16(), said(&r, "content-type"));
+            if got != (200, Some(want.to_string())) {
+                wrong.push(format!(
+                    "{path} Accept {accept:?}: {got:?}, {want} expected"
+                ));
+            }
+        }
+    }
+    // pip keeps the page it read (by its ETag) and asks again with it:
+    // the second install's page is a 304.
+    let cache = s.dir.path().join("pip-cache");
+    let index = format!("http://127.0.0.1:{}/ph/simple/", s.serve_port);
+    let install = |t: &str| {
+        let o = Command::new("python3")
+            .args([
+                "-m",
+                "pip",
+                "install",
+                "--isolated",
+                "--no-input",
+                "--disable-pip-version-check",
+                "--no-deps",
+                "-vv",
+                "--trusted-host",
+                "127.0.0.1",
+                "--index-url",
+                &index,
+                "--cache-dir",
+            ])
+            .arg(&cache)
+            .arg("--target")
+            .arg(s.dir.path().join(t))
+            .arg("hello")
+            .output()
+            .unwrap();
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o.status.success(), out)
+    };
+    let (ok, out) = install("t1");
+    assert!(ok, "{out}");
+    let (ok, out) = install("t2");
+    assert!(ok, "{out}");
+    let page: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("GET /ph/simple/hello/ "))
+        .collect();
+    if !page.iter().any(|l| l.contains(" 304")) {
+        wrong.push(format!("pip's second install, its page: {page:#?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// npm with its own home, config and cache under `dir`.
 fn npm(dir: &Path, cwd: &Path, args: &[&str]) -> (bool, String) {
     let o = Command::new("npm")

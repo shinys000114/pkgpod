@@ -60,92 +60,267 @@ fn qvalue(s: &str) -> Option<u16> {
     }
 }
 
-/// How `accept` weighs `ty` (RFC 9110, 12.5.1): the q-value, in
-/// thousandths, of the most specific range that matches it, and how
-/// closely that range does (2 `ty` itself, 1 its `type/*`, 0 `*/*`; of
-/// two as close, the higher q); None when none does. Types and the `q`
-/// are case-insensitive. A range whose q-value is not one is left out:
-/// what the client meant by it is not known, and reading it as q=0
-/// would make it refuse what it never refused.
-fn weight(accept: &str, ty: &str) -> Option<(u16, u8)> {
-    let (ty_type, ty_sub) = ty.split_once('/')?;
-    let mut best = None;
-    for part in accept.split(',') {
-        let mut it = part.split(';');
-        let Some((t, sub)) = it.next().and_then(|r| r.trim().split_once('/')) else {
-            continue;
-        };
-        let close = if t == "*" && sub == "*" {
+/// PEP 691's name of the HTML form, and its `latest` names: the forms
+/// of the version served, which is v1.
+const V1_HTML: &str = "application/vnd.pypi.simple.v1+html";
+const LATEST_JSON: &str = "application/vnd.pypi.simple.latest+json";
+const LATEST_HTML: &str = "application/vnd.pypi.simple.latest+html";
+
+/// Whether `s` is a token (RFC 9110, 5.6.2).
+fn is_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// `s` cut at each `sep` outside a quoted string (RFC 9110, 5.6.4: a
+/// backslash in one escapes the next character). A quote not closed
+/// runs to the end, in the last part.
+fn split_unquoted(s: &str, sep: u8) -> Vec<&str> {
+    let b = s.as_bytes();
+    let (mut parts, mut start, mut quoted, mut i) = (Vec::new(), 0, false, 0);
+    while i < b.len() {
+        match b[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            c if c == sep && !quoted => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// A parameter's value (RFC 9110, 5.6.6): a token, or a quoted string
+/// read (5.6.4); None for anything else.
+fn param_value(v: &str) -> Option<String> {
+    if is_token(v) {
+        return Some(v.to_string());
+    }
+    let mut it = v.strip_prefix('"')?.strip_suffix('"')?.chars();
+    let mut out = String::new();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => out.push(it.next()?),
+            '"' => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// A media range of an Accept field (RFC 9110, 12.5.1): its type and
+/// subtype, its parameters (names lowercased) and its q-value in
+/// thousandths.
+struct Range<'a> {
+    ty: &'a str,
+    sub: &'a str,
+    params: Vec<(String, String)>,
+    q: u16,
+}
+
+impl<'a> Range<'a> {
+    /// One element of an Accept list; None when it is out of the
+    /// grammar (no `type/subtype` of tokens, a parameter that is no
+    /// `name=value` without spaces around the `=`, a quote not closed,
+    /// a q-value that is not one): what the client meant by it is not
+    /// known, and reading it as q=0 would make it refuse what it never
+    /// refused. The parameters after q are not the range's: RFC 7231
+    /// called them accept-ext, RFC 9110 has none.
+    fn parse(el: &'a str) -> Option<Range<'a>> {
+        let ows: &[char] = &[' ', '\t'];
+        let mut parts = split_unquoted(el, b';').into_iter();
+        let (ty, sub) = parts.next()?.trim_matches(ows).split_once('/')?;
+        if !is_token(ty) || !is_token(sub) || (ty == "*" && sub != "*") {
+            return None;
+        }
+        let (mut params, mut q) = (Vec::new(), None);
+        for p in parts {
+            let p = p.trim_matches(ows);
+            if p.is_empty() {
+                continue;
+            }
+            let (k, v) = p.split_once('=')?;
+            if !is_token(k) {
+                return None;
+            }
+            if q.is_some() {
+                param_value(v)?;
+            } else if k.eq_ignore_ascii_case("q") {
+                q = Some(qvalue(v)?);
+            } else {
+                params.push((k.to_ascii_lowercase(), param_value(v)?));
+            }
+        }
+        Some(Range {
+            ty,
+            sub,
+            params,
+            q: q.unwrap_or(1000),
+        })
+    }
+
+    /// How closely the range names `ty` (2 `ty` itself, 1 its
+    /// `type/*`, 0 `*/*`; types are case-insensitive), if it applies to
+    /// a form of that type: the form has each of its parameters. Every
+    /// form is UTF-8 and has no other parameter: a range's charset=utf-8
+    /// (in any case) applies to each form, any other parameter to none.
+    fn names(&self, ty: &str) -> Option<u8> {
+        let (t, sub) = ty.split_once('/')?;
+        let close = if self.ty == "*" {
             0
-        } else if !t.eq_ignore_ascii_case(ty_type) {
-            continue;
-        } else if sub == "*" {
+        } else if !self.ty.eq_ignore_ascii_case(t) {
+            return None;
+        } else if self.sub == "*" {
             1
-        } else if sub.eq_ignore_ascii_case(ty_sub) {
+        } else if self.sub.eq_ignore_ascii_case(sub) {
             2
         } else {
-            continue;
+            return None;
         };
-        let q = it.find_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            k.trim().eq_ignore_ascii_case("q").then(|| v.trim())
-        });
-        let Some(q) = q.map_or(Some(1000), qvalue) else {
-            continue;
-        };
-        best = best.max(Some((close, q)));
+        self.params
+            .iter()
+            .all(|(k, v)| k == "charset" && v.eq_ignore_ascii_case("utf-8"))
+            .then_some(close)
     }
-    best.map(|(close, q)| (q, close))
 }
 
-/// Whether `accept` asks for a simple index page's JSON form (PEP 691)
-/// rather than its HTML. Each form weighs what the range closest to it
-/// gives (see [`weight`]). The HTML is sent as text/html; its PEP 691
-/// name weighs it too where the client names that (itself or by
-/// `application/*`), not by `*/*`, which gives text/html as much. JSON
-/// when its q-value is above 0 and above the HTML's, or as high by a
-/// range as close; a tie through `*/*` alone, as no Accept is (PEP
-/// 691), is HTML, the form every simple-index client reads. The hosted
-/// pages, a group's project list and a proxy's project page all choose
-/// by it.
+/// How `accept` weighs a form named `names` (RFC 9110, 12.5.1): the
+/// q-value, in thousandths, of the most specific range that applies to
+/// it, and how closely that range names it (see [`Range::names`]). Of
+/// two ranges, the more specific is the one that names the form more
+/// closely, then the one with more parameters; of two as specific, the
+/// higher q. None when no range applies. The list is cut at commas
+/// outside quoted strings; an element out of the grammar is left out.
+fn weight(accept: &str, names: &[&str]) -> Option<(u16, u8)> {
+    split_unquoted(accept, b',')
+        .into_iter()
+        .filter_map(Range::parse)
+        .filter_map(|r| {
+            let close = names.iter().filter_map(|n| r.names(n)).max()?;
+            Some(((close, r.params.len()), r.q))
+        })
+        .max()
+        .map(|((close, _), q)| (q, close))
+}
+
+/// A simple index page's form, as a request's Accept chooses it (PEP
+/// 691). The hosted pages, a group's project list and a proxy's
+/// project page all choose by [`Form::of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// The JSON, application/vnd.pypi.simple.v1+json.
+    Json,
+    /// The HTML as text/html.
+    Html,
+    /// The HTML as PEP 691 names it, application/vnd.pypi.simple.v1+html.
+    PepHtml,
+}
+
+impl Form {
+    /// The form `accept` asks for. Each form weighs what the range
+    /// closest to it gives (see [`weight`]); the `latest` names are the
+    /// v1 forms' (PEP 691: the version served). The HTML weighs what
+    /// text/html is given, and what its PEP 691 names are where the
+    /// client names those (itself or by `application/*`), not by `*/*`,
+    /// which gives text/html as much. JSON when its q-value is above 0
+    /// and above the HTML's, or as high by a range as close; a tie
+    /// through `*/*` alone, as no Accept is (PEP 691), is HTML, the form
+    /// every simple-index client reads. The HTML is sent as PEP 691
+    /// names it when that name outweighs text/html, as text/html
+    /// otherwise (a tie too: the name every client knows).
+    pub fn of(accept: &str) -> Form {
+        let json = weight(accept, &[crate::JSON_TYPE, LATEST_JSON]);
+        let pep = weight(accept, &[V1_HTML, LATEST_HTML]).filter(|&(_, c)| c > 0);
+        let text = weight(accept, &["text/html"]);
+        let html = text.max(pep);
+        if let Some(j) = json
+            && j.0 > 0
+            && html.is_none_or(|h| j > h || (j == h && j.1 > 0))
+        {
+            return Form::Json;
+        }
+        match pep {
+            Some(p) if p.0 > 0 && text.is_none_or(|t| p > t) => Form::PepHtml,
+            _ => Form::Html,
+        }
+    }
+
+    /// Its Content-Type: the v1 type of the form, whichever of its
+    /// names was asked for (PEP 691 has the server answer with the
+    /// version it serves).
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Form::Json => crate::JSON_TYPE,
+            Form::Html => "text/html; charset=utf-8",
+            Form::PepHtml => V1_HTML,
+        }
+    }
+
+    pub fn is_json(self) -> bool {
+        self == Form::Json
+    }
+}
+
+/// Whether `accept` asks for a simple index page's JSON form rather
+/// than its HTML (see [`Form::of`]).
 pub fn wants_json(accept: &str) -> bool {
-    let Some(json) = weight(accept, crate::JSON_TYPE) else {
-        return false;
-    };
-    let named = weight(accept, "application/vnd.pypi.simple.v1+html").filter(|&(_, c)| c > 0);
-    let html = weight(accept, "text/html").max(named);
-    json.0 > 0 && html.is_none_or(|h| json > h || (json == h && json.1 > 0))
+    Form::of(accept).is_json()
 }
 
-/// A directory of the simple index: its page, JSON or HTML as asked.
+/// A directory of the simple index: its page, JSON or HTML as asked
+/// (see [`Form`]), revalidated: an If-None-Match (`inm`) that names its
+/// ETag (weakly too) or `*` is answered 304, with the ETag,
+/// Cache-Control and Vary the page has (a cache takes a 304's in place
+/// of what it kept), and no body nor a body's headers; by GET and HEAD.
+/// The ETag is the file's, the same for both names of the HTML: the
+/// bytes are the same.
 pub async fn index_page(
     r: &RepoInfo,
     t: &Tree,
     accept: Option<String>,
+    inm: Option<String>,
     head: bool,
 ) -> Option<Response> {
-    let accept = accept.unwrap_or_default();
-    let (name, ty) = if wants_json(&accept) {
-        ("index.json", crate::JSON_TYPE)
+    let form = Form::of(accept.as_deref().unwrap_or(""));
+    let name = if form.is_json() {
+        "index.json"
     } else {
-        ("index.html", "text/html; charset=utf-8")
+        "index.html"
     };
     let Some(Entry::Blob { sha256, size, .. }) = t.get(name) else {
         return None;
     };
-    let body = if head {
-        body::empty()
+    let etag = format!("\"{}\"", sha256.hex());
+    let fresh = inm
+        .as_deref()
+        .is_some_and(|v| pkgpod_proto::cache::inm_matches(v, &etag));
+    let mut resp = if fresh {
+        reply::status(StatusCode::NOT_MODIFIED)
     } else {
-        body::full(tokio::fs::read(r.store().path(sha256)).await.ok()?)
+        let body = if head {
+            body::empty()
+        } else {
+            body::full(tokio::fs::read(r.store().path(sha256)).await.ok()?)
+        };
+        let mut resp = Response::new(body);
+        let h = resp.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(form.content_type()),
+        );
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(*size));
+        resp
     };
-    let mut resp = Response::new(body);
     let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ty));
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(*size));
     // A new upload shows at once; the ETag makes revalidating cheap.
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     h.insert(header::VARY, HeaderValue::from_static("Accept"));
-    if let Ok(v) = HeaderValue::from_str(&format!("\"{}\"", sha256.hex())) {
+    if let Ok(v) = HeaderValue::from_str(&etag) {
         h.insert(header::ETAG, v);
     }
     Some(resp)
@@ -243,12 +418,12 @@ mod tests {
     #[test]
     fn accept() {
         let pip = "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01";
-        assert_eq!(weight(pip, crate::JSON_TYPE), Some((1000, 2)));
-        assert_eq!(weight(pip, "text/html"), Some((10, 2)));
-        assert_eq!(weight("text/html", crate::JSON_TYPE), None);
-        assert_eq!(weight("*/*", "text/html"), Some((1000, 0)));
+        assert_eq!(weight(pip, &[crate::JSON_TYPE]), Some((1000, 2)));
+        assert_eq!(weight(pip, &["text/html"]), Some((10, 2)));
+        assert_eq!(weight("text/html", &[crate::JSON_TYPE]), None);
+        assert_eq!(weight("*/*", &["text/html"]), Some((1000, 0)));
         assert_eq!(
-            weight("text/*;q=0.3, */*;q=0.9", "text/html"),
+            weight("text/*;q=0.3, */*;q=0.9", &["text/html"]),
             Some((300, 1))
         );
         for (q, want) in [
@@ -402,6 +577,191 @@ mod tests {
             .iter()
             .filter(|(a, want)| wants_json(a) != *want)
             .map(|(a, want)| format!("{a:?}: JSON {want} expected"))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// PEP 691's `latest` names are the current version's forms, and
+    /// Accept is parsed as RFC 9110 has it: a comma or a semicolon in a
+    /// quoted string (a backslash escaping in it) separates nothing; a
+    /// range applies to a form only if the form has its parameters
+    /// (every form is UTF-8: charset=utf-8 applies to each), and of
+    /// those that apply the one with more parameters is the more
+    /// specific; a range out of the grammar (an unclosed quote, a
+    /// parameter that is no `name=value`, spaces around the `=`, a
+    /// quoted q-value) is left out; parameters after q are not the
+    /// range's (RFC 7231's accept-ext).
+    #[test]
+    fn pypi_accept_knows_latest_and_reads_parameters() {
+        let rows: &[(&str, bool)] = &[
+            ("application/vnd.pypi.simple.latest+json", true),
+            ("Application/VND.PyPI.Simple.Latest+JSON", true),
+            (
+                "application/vnd.pypi.simple.latest+json, text/html; q=0.5",
+                true,
+            ),
+            (
+                "text/html, application/vnd.pypi.simple.latest+json; q=0.5",
+                false,
+            ),
+            (
+                "application/vnd.pypi.simple.latest+json; q=0, text/html",
+                false,
+            ),
+            ("application/vnd.pypi.simple.latest+html", false),
+            (
+                "application/vnd.pypi.simple.latest+html, application/vnd.pypi.simple.latest+json; q=0.5",
+                false,
+            ),
+            // A quoted string is one value, commas, semicolons and an
+            // escaped quote in it.
+            (
+                "application/vnd.pypi.simple.v1+json; q=0.5, image/png; x=\"a, text/html, b\"",
+                true,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; q=0.5, image/png; x=\"a\\\", text/html; q=1, b\"",
+                true,
+            ),
+            (
+                "text/html; x=\", application/vnd.pypi.simple.v1+json, y=\"",
+                false,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; q=0.5, text/html; x=\"never closed, text/html",
+                true,
+            ),
+            // The more specific of the ranges that apply.
+            (
+                "text/html; q=0.9, text/html; charset=utf-8; q=0.1, application/vnd.pypi.simple.v1+json; q=0.5",
+                true,
+            ),
+            (
+                "text/html; charset=utf-8; q=0.1, text/html; q=0.9, application/vnd.pypi.simple.v1+json; q=0.5",
+                true,
+            ),
+            (
+                "text/html; q=0.9, text/html; Charset=\"UTF-8\"; q=0.1, application/vnd.pypi.simple.v1+json; q=0.5",
+                true,
+            ),
+            (
+                "text/*; charset=utf-8; q=0.1, text/html; q=0.9, application/vnd.pypi.simple.v1+json; q=0.5",
+                false,
+            ),
+            // A range with a parameter the form lacks does not apply.
+            (
+                "application/vnd.pypi.simple.v1+json; q=0.5, text/html; level=1",
+                true,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; q=0.5, text/html; charset=latin1",
+                true,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; charset=utf-8, text/html; q=0.5",
+                true,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; charset=latin1, text/html; q=0.5",
+                false,
+            ),
+            // Out of the grammar: left out.
+            (
+                "application/vnd.pypi.simple.v1+json; q=0.5, text/html; level",
+                true,
+            ),
+            (
+                "text/html; q=0.1, application/vnd.pypi.simple.v1+json; q = 0.5",
+                false,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; q=\"1\", text/html; q=0.5",
+                false,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json; q=0.5, text/html x; q=0.9",
+                true,
+            ),
+            // After q: not the range's.
+            (
+                "application/vnd.pypi.simple.v1+json; q=0.5, text/html; q=0.9; level=1",
+                false,
+            ),
+            // An empty parameter or element is no fault.
+            (
+                "application/vnd.pypi.simple.v1+json;; q=0.5;, , text/html; q=0.1",
+                true,
+            ),
+        ];
+        let wrong: Vec<_> = rows
+            .iter()
+            .filter(|(a, want)| wants_json(a) != *want)
+            .map(|(a, want)| format!("{a:?}: JSON {want} expected"))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A page is sent with the type of the form asked for: the HTML as
+    /// application/vnd.pypi.simple.v1+html when that name (or its
+    /// `latest`, or `application/*`) outweighs text/html, as text/html
+    /// otherwise (no Accept, `*/*`, a tie); a `latest` name is answered
+    /// with the v1 type.
+    #[test]
+    fn pypi_forms_name_their_content_type() {
+        let (json, html, pep) = (
+            crate::JSON_TYPE,
+            "text/html; charset=utf-8",
+            "application/vnd.pypi.simple.v1+html",
+        );
+        let rows: &[(&str, &str)] = &[
+            ("", html),
+            ("*/*", html),
+            ("text/html", html),
+            ("text/*", html),
+            ("application/json", html),
+            ("application/vnd.pypi.simple.v1+html", pep),
+            ("Application/VND.PyPI.Simple.V1+HTML", pep),
+            ("application/vnd.pypi.simple.latest+html", pep),
+            ("application/vnd.pypi.simple.latest+json", json),
+            ("application/vnd.pypi.simple.v1+json", json),
+            ("application/vnd.pypi.simple.v1+html; charset=utf-8", pep),
+            ("application/vnd.pypi.simple.v1+html; charset=latin1", html),
+            ("application/vnd.pypi.simple.v1+html, */*", pep),
+            ("application/vnd.pypi.simple.v1+html, text/html", html),
+            ("text/html, application/vnd.pypi.simple.v1+html", html),
+            ("text/html; q=0.5, application/vnd.pypi.simple.v1+html", pep),
+            (
+                "application/vnd.pypi.simple.v1+html; q=0.5, text/html",
+                html,
+            ),
+            ("application/vnd.pypi.simple.v1+html; q=0.5, text/*", html),
+            ("application/vnd.pypi.simple.v1+html; q=0", html),
+            (
+                "application/vnd.pypi.simple.v1+json; q=0, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01",
+                pep,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01",
+                json,
+            ),
+            ("application/*", json),
+            (
+                "application/*, application/vnd.pypi.simple.v1+json; q=0",
+                pep,
+            ),
+            (
+                "application/*, application/vnd.pypi.simple.v1+json; q=0, text/html",
+                html,
+            ),
+            (
+                "application/vnd.pypi.simple.latest+json; q=0, application/vnd.pypi.simple.latest+html",
+                pep,
+            ),
+        ];
+        let wrong: Vec<_> = rows
+            .iter()
+            .filter(|(a, want)| Form::of(a).content_type() != *want)
+            .map(|(a, want)| format!("{a:?}: {}, {want} expected", Form::of(a).content_type()))
             .collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

@@ -49,12 +49,14 @@ pub(crate) trait TreeHooks: Send + Sync {
         None
     }
     /// A directory's page in place of its listing (`head`: without a
-    /// body), if the format has one for it.
+    /// body; `accept` and `inm`: the request's Accept and If-None-Match,
+    /// each field's lines joined), if the format has one for it.
     fn dir_page<'a>(
         &'a self,
         _repo: &'a RepoInfo,
         _t: &'a Tree,
         _accept: Option<String>,
+        _inm: Option<String>,
         _head: bool,
     ) -> BoxFuture<'a, Option<Response>> {
         Box::pin(async { None })

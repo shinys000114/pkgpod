@@ -830,21 +830,20 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
 }
 
 /// pypi's project list (PEP 503 HTML, or PEP 691 JSON when Accept
-/// weighs it first, as at a hosted repository): at one URL, so it says
-/// it varies by Accept; its ETag is of the body it sends (answered 304
-/// to If-None-Match), and a HEAD has its headers. `incomplete`, a line
-/// of the HTML saying what it may lack.
+/// weighs it first, the HTML named as asked: the form a hosted
+/// repository's page would have, see [`pkgpod_pypi::protocol::Form`]):
+/// at one URL, so it says it varies by Accept; its ETag is of the body
+/// it sends (answered 304 to If-None-Match), and a HEAD has its
+/// headers. `incomplete`, a line of the HTML saying what it may lack.
 fn pypi_root(names: &[String], h: &HeaderMap, head: bool, incomplete: Option<&str>) -> Response {
     let accept = crate::serving::accept_of(h);
-    let (ct, body) = if pkgpod_pypi::protocol::wants_json(accept.as_deref().unwrap_or("")) {
-        (
-            "application/vnd.pypi.simple.v1+json",
-            json!({
-                "meta": {"api-version": "1.1"},
-                "projects": names.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
-            })
-            .to_string(),
-        )
+    let form = pkgpod_pypi::protocol::Form::of(accept.as_deref().unwrap_or(""));
+    let body = if form.is_json() {
+        json!({
+            "meta": {"api-version": "1.1"},
+            "projects": names.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
+        })
+        .to_string()
     } else {
         let mut s = String::from(
             "<!DOCTYPE html>\n<html><head><meta name=\"pypi:repository-version\" content=\"1.1\"><title>Simple index</title></head><body>\n",
@@ -857,9 +856,9 @@ fn pypi_root(names: &[String], h: &HeaderMap, head: bool, incomplete: Option<&st
             s.push_str(&format!("<a href=\"{n}/\">{n}</a><br>\n"));
         }
         s.push_str("</body></html>\n");
-        ("text/html; charset=utf-8", s)
+        s
     };
-    let mut r = own_document(h, head, ct, body);
+    let mut r = own_document(h, head, form.content_type(), body);
     r.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept"));
     r
