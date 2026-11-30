@@ -88,8 +88,8 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             let Some(name) = path.last() else {
                 return not_found();
             };
-            if crate::check_name(name).is_err()
-                || path.join("/") != index_file(name)
+            // A name that is not a crate name has no index file.
+            if index_file(name).as_deref() != Some(path.join("/").as_str())
                 || name.to_ascii_lowercase() != *name
             {
                 return not_found();

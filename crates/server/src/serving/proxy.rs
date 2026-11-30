@@ -347,6 +347,8 @@ fn pypi(rel: &[String]) -> Option<Asked> {
 /// Cargo's sparse index: a crate's index file (metadata, at the
 /// upstream index's path) and its .crate (a file, from where the
 /// upstream's config.json says, checked against the index's cksum).
+/// A name that is not a crate name is neither: no index has it, and its
+/// index file is not made (nor asked for).
 fn cargo(rel: &[String]) -> Option<Asked> {
     let a = |path: String, kind, name: String, version: String, count| Asked {
         path,
@@ -360,7 +362,7 @@ fn cargo(rel: &[String]) -> Option<Asked> {
     match rel {
         [i, path @ ..] if i == "index" && !path.is_empty() => {
             let name = path.last()?.to_ascii_lowercase();
-            if path.join("/") != pkgpod_cargo::index_file(&name) {
+            if pkgpod_cargo::index_file(&name).as_deref() != Some(path.join("/").as_str()) {
                 return None;
             }
             Some(a(
@@ -374,9 +376,14 @@ fn cargo(rel: &[String]) -> Option<Asked> {
         [x, v1, c, name, ver, d]
             if x == "api" && v1 == "v1" && c == "crates" && d == "download" =>
         {
+            pkgpod_cargo::check_name(name).ok()?;
             let name = name.to_ascii_lowercase();
             Some(a(
-                format!("api/v1/crates/{name}/{}/download", percent_encode(ver)),
+                format!(
+                    "api/v1/crates/{}/{}/download",
+                    percent_encode(&name),
+                    percent_encode(ver)
+                ),
                 CacheKind::File,
                 name,
                 ver.clone(),
@@ -557,7 +564,9 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
                 .await
                 .and_then(|v| v["dl"].as_str().map(String::from))
                 .ok_or_else(|| Error::Invalid("the upstream's config.json has no dl".into()))?;
-            let file = pkgpod_cargo::index_file(&a.name);
+            let Some(file) = pkgpod_cargo::index_file(&a.name) else {
+                return Ok(false);
+            };
             let at = encoded(&file);
             let idx = meta(format!("index/{at}"), format!("{}{at}", up.base));
             let Got::Row(row) = get(app, r, up, &idx).await? else {
@@ -579,28 +588,8 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
             a.expect = line["cksum"]
                 .as_str()
                 .map(|h| Expect::Sha256(h.to_ascii_lowercase()));
-            let markers = [
-                "{crate}",
-                "{version}",
-                "{prefix}",
-                "{lowerprefix}",
-                "{sha256-checksum}",
-            ];
-            let url = if markers.iter().any(|m| dl.contains(m)) {
-                let prefix = file.rsplit_once('/').map_or("", |x| x.0).to_string();
-                dl.replace("{crate}", &a.name)
-                    .replace("{version}", &a.version)
-                    .replace("{lowerprefix}", &prefix.to_ascii_lowercase())
-                    .replace("{prefix}", &prefix)
-                    .replace("{sha256-checksum}", line["cksum"].as_str().unwrap_or(""))
-            } else {
-                format!(
-                    "{}/{}/{}/download",
-                    dl.trim_end_matches('/'),
-                    a.name,
-                    a.version
-                )
-            };
+            let cksum = line["cksum"].as_str().unwrap_or("");
+            let url = cargo_dl(&dl, &file, &a.name, &a.version, cksum);
             if !(url.starts_with("https://") || url.starts_with("http://")) {
                 return Err(Error::Invalid(format!(
                     "the upstream's dl is not http(s): {dl}"
@@ -667,6 +656,32 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
             Ok(false)
         }
         _ => Ok(true),
+    }
+}
+
+/// Where a crate's version is downloaded, as the upstream's config.json
+/// says (`dl`): its markers filled, or `<dl>/<name>/<version>/download`.
+/// `file` is the crate's index file, whose directory is its prefix.
+/// What is filled in is encoded as every other path's segments are: a
+/// '#' or '?' in a version does not cut the URL short.
+fn cargo_dl(dl: &str, file: &str, name: &str, version: &str, cksum: &str) -> String {
+    let markers = [
+        "{crate}",
+        "{version}",
+        "{prefix}",
+        "{lowerprefix}",
+        "{sha256-checksum}",
+    ];
+    let (name, version) = (percent_encode(name), percent_encode(version));
+    if markers.iter().any(|m| dl.contains(m)) {
+        let prefix = encoded(file.rsplit_once('/').map_or("", |x| x.0));
+        dl.replace("{crate}", &name)
+            .replace("{version}", &version)
+            .replace("{lowerprefix}", &prefix.to_ascii_lowercase())
+            .replace("{prefix}", &prefix)
+            .replace("{sha256-checksum}", &percent_encode(cksum))
+    } else {
+        format!("{}/{name}/{version}/download", dl.trim_end_matches('/'))
     }
 }
 
@@ -737,10 +752,8 @@ fn name_doc(format: &str, name: &str) -> Option<String> {
         // A name that normalizes to nothing names no project (its
         // page would be the upstream index's `simple//`).
         "pypi" => (!name.is_empty()).then(|| format!("simple/{}/", percent_encode(name))),
-        "cargo" => Some(format!(
-            "index/{}",
-            encoded(&pkgpod_cargo::index_file(name))
-        )),
+        // A name that is not a crate name has no index file to ask for.
+        "cargo" => pkgpod_cargo::index_file(name).map(|f| format!("index/{}", encoded(&f))),
         _ => None,
     }
 }
@@ -2909,10 +2922,83 @@ pub(crate) mod tests {
         );
     }
 
+    /// A cargo proxy's download is kept under its path with each segment
+    /// encoded, as every other path is, and is asked for at the dl the
+    /// upstream's config.json names with the name and version encoded
+    /// too: a '#' or '?' in a version does not cut the URL short.
+    #[test]
+    fn cargo_downloads_are_asked_for_encoded() {
+        let a = classify(
+            "cargo",
+            &v(&[
+                "api",
+                "v1",
+                "crates",
+                "Hello_pod",
+                "1.0.0+b#x?y",
+                "download",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            (a.path.as_str(), a.name.as_str(), a.version.as_str()),
+            (
+                "api/v1/crates/hello_pod/1.0.0+b%23x%3Fy/download",
+                "hello_pod",
+                "1.0.0+b#x?y"
+            )
+        );
+        let at = |dl: &str| cargo_dl(dl, "he/ll/hello_pod", "hello_pod", "1.0.0+b#x?y", "c0ffee");
+        for (dl, want) in [
+            (
+                "https://up/dl",
+                "https://up/dl/hello_pod/1.0.0+b%23x%3Fy/download",
+            ),
+            (
+                "https://up/dl/",
+                "https://up/dl/hello_pod/1.0.0+b%23x%3Fy/download",
+            ),
+            (
+                "https://up/{prefix}/{lowerprefix}/{crate}/{crate}-{version}.crate?s={sha256-checksum}",
+                "https://up/he/ll/he/ll/hello_pod/hello_pod-1.0.0+b%23x%3Fy.crate?s=c0ffee",
+            ),
+        ] {
+            assert_eq!(at(dl), want, "{dl}");
+        }
+    }
+
+    /// A cargo name that is not a crate name (one not ASCII, which an
+    /// index path cut by bytes would split inside a character; a '?',
+    /// a newline, a leading digit, a device name) names no index file
+    /// and no download at a proxy, and a group asking a proxy member
+    /// for it asks nothing.
+    #[test]
+    fn cargo_names_that_are_no_crate_names_name_nothing() {
+        for (name, at) in [
+            ("éa", &["3", "é"][..]),
+            ("aéb", &["a", "b"][..]),
+            ("éab", &["é", "ab"][..]),
+            ("a?b", &["3", "a"][..]),
+            ("he\nllo", &["he", "\nl"][..]),
+            ("1abc", &["1a", "bc"][..]),
+            ("nul", &["3", "n"][..]),
+        ] {
+            let mut index = vec!["index"];
+            index.extend_from_slice(at);
+            index.push(name);
+            assert_eq!(classify("cargo", &v(&index)), None, "{name:?}: index");
+            let dl = ["api", "v1", "crates", name, "1.0.0", "download"];
+            assert_eq!(classify("cargo", &v(&dl)), None, "{name:?}: download");
+            assert_eq!(name_doc("cargo", name), None, "{name:?}: a group's lookup");
+        }
+    }
+
     /// A group asks a proxy member for a package at the path the proxy
     /// keeps its own request for it under, each segment encoded as a
     /// request's is: one cache row, and no byte of the name raw in the
-    /// upstream's URL.
+    /// upstream's URL. (A cargo name is a crate name, which encoding
+    /// leaves as it is; one that is not names nothing, as
+    /// cargo_names_that_are_no_crate_names_name_nothing says.)
     #[test]
     fn a_proxy_keys_a_group_s_lookup_as_its_own_request() {
         for (format, rel, name, path) in [
@@ -2930,9 +3016,9 @@ pub(crate) mod tests {
             ),
             (
                 "cargo",
-                &["index", "he", "\nl", "he\nllo"][..],
-                "he\nllo",
-                "index/he/%0Al/he%0Allo",
+                &["index", "he", "ll", "hello_pod"][..],
+                "hello_pod",
+                "index/he/ll/hello_pod",
             ),
         ] {
             let a = classify(format, &v(rel)).unwrap();
@@ -2948,9 +3034,11 @@ pub(crate) mod tests {
     /// A proxy asks its upstream for a name as it was asked, encoded: a
     /// newline is not dropped (asking for another name), a '?' or '#'
     /// does not cut the path, a '%' is not read again. A pypi project's
-    /// page, for itself or for a file, a cargo index file, for itself or
-    /// for a download, and what a group asks a pypi, maven or cargo
-    /// member for.
+    /// page, for itself or for a file, a cargo download of a version its
+    /// index has, and what a group asks a pypi or maven member for. A
+    /// cargo name that is not a crate name (a '?' or a newline in it) is
+    /// not asked for at all: not by the proxy, for itself or for a
+    /// download, nor by a group of it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_proxy_asks_its_upstream_for_names_encoded() {
         let (_d, app) = app();
@@ -2963,6 +3051,10 @@ pub(crate) mod tests {
             if path == "/cargo/config.json" {
                 let dl = format!("{}cargo/dl", at2.get().cloned().unwrap_or_default());
                 return reply(c, "200 OK", json!({ "dl": dl }).to_string().as_bytes());
+            }
+            if path == "/cargo/he/ll/hello" {
+                let line = json!({"name": "hello", "vers": "1.0.0#x", "cksum": "0".repeat(64)});
+                return reply(c, "200 OK", format!("{line}\n").as_bytes());
             }
             reply(c, "404 Not Found", b"")
         });
@@ -2993,13 +3085,8 @@ pub(crate) mod tests {
                 "/maven/org/a%3Fb/hello/maven-metadata.xml",
             ),
             (
-                "/cgp/index/a%3F/b%3F/a%3Fb%3Fc",
-                "/cargo/a%3F/b%3F/a%3Fb%3Fc",
-            ),
-            ("/gcg/index/he/%0Al/he%0Allo", "/cargo/he/%0Al/he%0Allo"),
-            (
-                "/cgp/api/v1/crates/x%0Ay/1.0.0/download",
-                "/cargo/3/x/x%0Ay",
+                "/cgp/api/v1/crates/hello/1.0.0%23x/download",
+                "/cargo/dl/hello/1.0.0%23x/download",
             ),
         ] {
             asked.lock().unwrap().clear();
@@ -3007,6 +3094,19 @@ pub(crate) mod tests {
             let got = asked.lock().unwrap().clone();
             if st != 404 || !got.iter().any(|p| p == want) {
                 bad.push(format!("{path}: {st}, asked {got:?}, not {want}"));
+            }
+        }
+        for path in [
+            "/cgp/index/a%3F/b%3F/a%3Fb%3Fc",
+            "/gcg/index/he/%0Al/he%0Allo",
+            "/gcg/api/v1/crates/he%0Allo/1.0.0/download",
+            "/cgp/api/v1/crates/x%0Ay/1.0.0/download",
+        ] {
+            asked.lock().unwrap().clear();
+            let (st, _) = get(&app, path).await;
+            let got = asked.lock().unwrap().clone();
+            if st != 404 || !got.is_empty() {
+                bad.push(format!("{path}: {st}, asked {got:?}, not nothing"));
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");

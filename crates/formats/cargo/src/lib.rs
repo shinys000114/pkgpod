@@ -64,15 +64,18 @@ pub fn check_version(v: &str) -> Result<semver::Version> {
 }
 
 /// The index file of a crate, below `index/`: `1/a`, `2/ab`, `3/a/abc`,
-/// `ab/cd/abcd...` (from the lowercase name).
-pub fn index_file(name: &str) -> String {
+/// `ab/cd/abcd...` (from the lowercase name). None for a name that is
+/// not a crate name ([`check_name`]): no index has it, and the path,
+/// cut from the name by bytes, is only made of an ASCII one.
+pub fn index_file(name: &str) -> Option<String> {
+    check_name(name).ok()?;
     let n = name.to_ascii_lowercase();
-    match n.len() {
+    Some(match n.len() {
         1 => format!("1/{n}"),
         2 => format!("2/{n}"),
         3 => format!("3/{}/{n}", &n[..1]),
         _ => format!("{}/{}/{n}", &n[..2], &n[2..4]),
-    }
+    })
 }
 
 /// Where a version is kept.
@@ -604,14 +607,26 @@ mod tests {
         for bad in ["", "1abc", "a b", "nul", "COM1", "é", &"a".repeat(65)] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
-        assert_eq!(index_file("a"), "1/a");
-        assert_eq!(index_file("ab"), "2/ab");
-        assert_eq!(index_file("abc"), "3/a/abc");
-        assert_eq!(index_file("Cargo"), "ca/rg/cargo");
+        assert_eq!(index_file("a").as_deref(), Some("1/a"));
+        assert_eq!(index_file("ab").as_deref(), Some("2/ab"));
+        assert_eq!(index_file("abc").as_deref(), Some("3/a/abc"));
+        assert_eq!(index_file("Cargo").as_deref(), Some("ca/rg/cargo"));
         assert!(same_version("1.0.7", "1.0.7+extra"));
         assert!(!same_version("1.0.7", "1.0.8"));
         assert_eq!(folded("Foo_Bar"), "foo-bar");
         assert_eq!(pubtime(1_763_976_612), "2025-11-24T09:30:12Z");
+    }
+
+    /// Only a crate name has an index file: one not ASCII, which the
+    /// index path, cut from the name by bytes, would split inside a
+    /// character, has none (and does not panic), nor has any other name
+    /// check_name refuses.
+    #[test]
+    fn index_files_of_crate_names_only() {
+        for bad in ["éa", "aéb", "éab", "é", "", "a b", "a?b", "1abc", "nul"] {
+            let got = std::panic::catch_unwind(|| index_file(bad));
+            assert!(matches!(got, Ok(None)), "{bad:?}: {got:?}");
+        }
     }
 
     #[test]

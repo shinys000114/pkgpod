@@ -12635,6 +12635,112 @@ fn cargo_proxy_answers_its_own_config() {
     }
 }
 
+/// A cargo name that is not a crate name (here one not ASCII: "éa",
+/// "aéb", "éab") names no crate: a hosted registry, a proxy and a
+/// group of the two answer 404 for its index file and its download,
+/// and no upstream is asked for it (nor for the config that names
+/// where downloads are); a publish of it is refused as a hosted
+/// registry refuses any name that is not a crate name. The server
+/// serves on.
+#[test]
+fn cargo_names_that_are_not_crate_names() {
+    let s = Server::start();
+    s.cli(&["repo", "create", "ch", "-f", "cargo", "-s", "public=true"])
+        .unwrap();
+    let port = free_port();
+    let (port, log) = stub_upstream_log(
+        port,
+        vec![(
+            "/index/config.json".into(),
+            format!("{{\"dl\":\"http://127.0.0.1:{port}/dl\"}}").into_bytes(),
+        )],
+    );
+    s.cli(&[
+        "repo",
+        "create",
+        "cpx",
+        "-f",
+        "cargo",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream=http://127.0.0.1:{port}/index/"),
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "cgx",
+        "-f",
+        "cargo",
+        "-k",
+        "group",
+        "-s",
+        "members=cpx,ch",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    let c = reqwest::blocking::Client::new();
+    // What the client gets: a status, or the error of no answer.
+    let got = |r: reqwest::Result<reqwest::blocking::Response>| {
+        r.map(|r| r.status().as_u16()).map_err(|e| e.to_string())
+    };
+    let mut paths = Vec::new();
+    for repo in ["ch", "cpx", "cgx"] {
+        for rel in [
+            "index/3/%C3%A9/%C3%A9a",
+            "index/a/b/a%C3%A9b",
+            "index/%C3%A9/ab/%C3%A9ab",
+            "api/v1/crates/%C3%A9a/1.0.0/download",
+            "api/v1/crates/a%C3%A9b/1.0.0/download",
+            "api/v1/crates/%C3%A9ab/1.0.0/download",
+        ] {
+            paths.push(format!("/{repo}/{rel}"));
+        }
+    }
+    let answers: Vec<(String, std::result::Result<u16, String>)> = paths
+        .iter()
+        .map(|p| (p.clone(), got(c.get(s.url(p)).send())))
+        .collect();
+    let want: Vec<(String, std::result::Result<u16, String>)> =
+        paths.iter().map(|p| (p.clone(), Ok(404))).collect();
+    assert_eq!(answers, want);
+    assert_eq!(*log.lock().unwrap(), Vec::<String>::new(), "upstream asked");
+    // A publish of such a name: the hosted registry's refusal.
+    let w = s
+        .cli(&["token", "create", "w", "--repos", "ch", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let meta = json!({"name": "éa", "vers": "1.0.0", "deps": []}).to_string();
+    let mut body = (meta.len() as u32).to_le_bytes().to_vec();
+    body.extend_from_slice(meta.as_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    let r = c
+        .put(s.url("/ch/api/v1/crates/new"))
+        .header("authorization", &w)
+        .body(body)
+        .send()
+        .unwrap();
+    let st = r.status().as_u16();
+    let text = r.text().unwrap();
+    assert!(
+        st == 400 && text.contains("is not a crate name"),
+        "{st} {text}"
+    );
+    // And the server serves on.
+    for p in [
+        "/ch/index/config.json",
+        "/cpx/index/config.json",
+        "/cgx/index/config.json",
+    ] {
+        assert_eq!(got(c.get(s.url(p)).send()), Ok(200), "{p}");
+    }
+}
+
 /// An OCI proxy of another pkgpod's registry, and a group of a hosted
 /// registry and the proxy, with docker.
 #[test]

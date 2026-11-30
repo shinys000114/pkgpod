@@ -121,19 +121,25 @@ fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
             _ if label => Ask::Nothing,
             _ => Ask::First,
         },
-        "cargo" => match rel {
-            [] => Ask::Note,
-            [i, c] if i == "index" && c == "config.json" => Ask::CargoConfig,
-            [i, .., name] if i == "index" => Ask::Name(name.to_ascii_lowercase()),
-            // With no query too: the hosted search then lists every
-            // crate, and the group's every member's.
-            [a, v1, c] if a == "api" && v1 == "v1" && c == "crates" => Ask::Search,
-            [a, v1, c, name, ..] if a == "api" && v1 == "v1" && c == "crates" => {
-                Ask::Name(name.to_ascii_lowercase())
+        "cargo" => {
+            // A name that is not a crate name is no member's (and a
+            // proxy member's upstream is not asked for it).
+            let named = |name: &String| match pkgpod_cargo::check_name(name) {
+                Ok(()) => Ask::Name(name.to_ascii_lowercase()),
+                Err(_) => Ask::Nothing,
+            };
+            match rel {
+                [] => Ask::Note,
+                [i, c] if i == "index" && c == "config.json" => Ask::CargoConfig,
+                [i, .., name] if i == "index" => named(name),
+                // With no query too: the hosted search then lists every
+                // crate, and the group's every member's.
+                [a, v1, c] if a == "api" && v1 == "v1" && c == "crates" => Ask::Search,
+                [a, v1, c, name, ..] if a == "api" && v1 == "v1" && c == "crates" => named(name),
+                _ if label => Ask::Nothing,
+                _ => Ask::First,
             }
-            _ if label => Ask::Nothing,
-            _ => Ask::First,
-        },
+        }
         "go" if rel.is_empty() => Ask::Note,
         // A module path holds no '@': a label anywhere before @v or
         // @latest (`@first/<module>`, `<a>/@first/<b>`) names no module,
@@ -1000,9 +1006,10 @@ mod tests {
             ask("cargo", &v(&["@first", "index", "config.json"]), false),
             Ask::Nothing
         );
+        // Nor is it a crate's: config.json is no crate name.
         assert_eq!(
             ask("cargo", &v(&["index", "CONFIG.JSON"]), false),
-            Ask::Name("config.json".into())
+            Ask::Nothing
         );
         // cargo's search, whatever its query (with none the hosted
         // search lists every crate), with its slash or without: every
@@ -1066,6 +1073,23 @@ mod tests {
             assert_eq!(ask(f, &[], false), Ask::Slash, "{f}");
         }
         assert_eq!(ask("files", &v(&["@first", "b"]), false), Ask::Nothing);
+    }
+
+    /// A cargo name that is not a crate name (one not ASCII, a '?', a
+    /// leading digit, a device name) names no crate through a group: its
+    /// index file and its api (a download, its owners) are asked of no
+    /// member, nor of a proxy member's upstream.
+    #[test]
+    fn cargo_names_that_are_no_crate_names_ask_no_member() {
+        for name in ["éa", "aéb", "éab", "a?b", "he\nllo", "1abc", "nul", "-p"] {
+            for rel in [
+                &["index", "3", "x", name][..],
+                &["api", "v1", "crates", name, "1.0.0", "download"][..],
+                &["api", "v1", "crates", name, "owners"][..],
+            ] {
+                assert_eq!(ask("cargo", &v(rel), false), Ask::Nothing, "{rel:?}");
+            }
+        }
     }
 
     /// A go module path holds no '@': a label before @v or @latest, at
