@@ -8,8 +8,9 @@ normalized (`Foo.Bar_baz` is `foo-bar-baz`); a page asked for by
 another spelling redirects to the normalized one. The HTML is sent as
 `text/html`, or as `application/vnd.pypi.simple.v1+html` to a client
 that asks for that name; PEP 691's `latest` names get the v1 forms. A
-page has an ETag: an `If-None-Match` that names it (pip's revalidation)
-is answered 304.
+hosted repository's page has an ETag: an `If-None-Match` that names it
+(pip's revalidation) is answered 304, through a group too. A proxy's
+project page has none.
 
 Repositories, versions, labels, tokens and rights are the same for every
 format: see [the common part](README.md). On this page the repository
