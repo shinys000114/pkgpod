@@ -161,7 +161,7 @@ mod tests {
     use super::*;
     use crate::body::{Response, to_bytes};
     use crate::gate::{Refusal, decide};
-    use crate::refuse::{Refused, drains, refuse};
+    use crate::refuse::{Refused, refuse};
     use http::{StatusCode, header};
     use serde_json::json;
 
@@ -412,10 +412,12 @@ mod tests {
         );
         assert_eq!(nuget.label.of(&p, None), None, "R8 a key of no role");
 
-        // R9: a refused request's body is read first at a proxy and a
-        // group only.
-        assert!(!drains(Hosted) && !drains(Mirror), "R9");
-        assert!(drains(Proxy) && drains(Group), "R9");
+        // R9 (done): a refused request's body is read off before the
+        // refusal at every kind of repository, no longer at a proxy and
+        // a group only, so a client still uploading gets the refusal on
+        // a connection it may keep. The server does it for every refusal
+        // (its serving::drained), pinned by the e2e test
+        // drain_refused_bodies_and_keep_the_connection.
 
         // R10 (done): Terraform, Composer, Go and RPM read their label
         // themselves, after the rights; now the dispatch does

@@ -5,8 +5,7 @@
 //! ([`Server`]) but where the format says otherwise; each with its
 //! refusal's status, and a 401 with the format's challenge, whatever
 //! the words say ([`refuse`]; [`refuse_at`] where the challenge names
-//! the address the request reached). And whether a refused request's
-//! body is read before the answer ([`drains`]).
+//! the address the request reached).
 
 use http::{HeaderValue, StatusCode, header};
 use pkgpod_engine::{Kind, RepoInfo};
@@ -117,15 +116,6 @@ pub fn refuse(words: &dyn Refuse, r: &Refused<'_>) -> Response {
         h.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(c));
     }
     res
-}
-
-/// Whether a refused request's body is read (up to a limit) before the
-/// refusal: else a refusal sent while the client still uploads closes
-/// the connection under it, and the client reports a reset instead of
-/// the refusal. Today at a proxy and a group, not at a hosted
-/// repository nor a mirror (R9).
-pub fn drains(kind: Kind) -> bool {
-    matches!(kind, Kind::Proxy | Kind::Group)
 }
 
 /// A refusal's status, which a format's words may say in their body
