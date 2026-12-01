@@ -590,14 +590,27 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 host,
                 raw_path,
             };
+            // A NuGet API key is a caller's credential as Authorization
+            // is: the answer is the key holder's, and another key's may
+            // be another.
+            let keyed = req.headers().contains_key(API_KEY);
             let mut r = serve_repo(app, at, req).await;
-            if authorized || !shared {
+            if authorized || keyed || !shared {
                 private(&mut r);
+            }
+            if keyed {
+                r.headers_mut()
+                    .append(header::VARY, HeaderValue::from_static(API_KEY));
             }
             r
         }
     }
 }
+
+/// The header NuGet's clients send a token in, in place of
+/// Authorization (dotnet nuget push's key; a client may send it with
+/// every request), which a feed reads as its caller's.
+const API_KEY: &str = "X-NuGet-ApiKey";
 
 /// Whether `repo`'s answers are the same to every caller, so that a
 /// shared cache may keep them: a public repository's, but a group's

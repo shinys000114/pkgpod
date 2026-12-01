@@ -24630,6 +24630,66 @@ fn nuget_symbols_are_pushed_once() {
     assert_eq!(versions(), n);
 }
 
+/// A token sent as NuGet's API key (X-NuGet-ApiKey, which a client may
+/// send with every request) makes the answer the key holder's, as one
+/// to Authorization is: a cache in between keeps it for no one else,
+/// and the client's own cache asks again for another key. A private
+/// feed's answer and a public one's alike; the public one's answer to
+/// no one in particular stays everyone's.
+#[test]
+fn nuget_key_cache_keeps_a_key_holders_answer_private() {
+    let s = Server::start();
+    s.cli(&["repo", "create", "feed", "-f", "nuget"]).unwrap();
+    s.cli(&["repo", "create", "open", "-f", "nuget", "-s", "public=true"])
+        .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "feed,open"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    // The status, Cache-Control and the names Vary gives (on any of
+    // its lines), as the server answers a GET of `path`.
+    let ask = |path: &str, key: Option<&str>| {
+        let mut r = c.get(s.url(path));
+        if let Some(k) = key {
+            r = r.header("X-NuGet-ApiKey", k);
+        }
+        let r = r.send().unwrap();
+        let cache = r
+            .headers()
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap().to_string());
+        let mut vary: Vec<String> = r
+            .headers()
+            .get_all("vary")
+            .iter()
+            .flat_map(|v| v.to_str().unwrap().split(','))
+            .map(|n| n.trim().to_ascii_lowercase())
+            .collect();
+        vary.sort();
+        (r.status().as_u16(), cache, vary)
+    };
+    let private = Some("private, no-cache".to_string());
+    let keyed = (
+        200,
+        private,
+        vec!["authorization".to_string(), "x-nuget-apikey".to_string()],
+    );
+    for path in [
+        "/feed/index.json",
+        "/feed/query?q=hello",
+        "/open/index.json",
+        "/open/query?q=hello",
+    ] {
+        assert_eq!(ask(path, Some(&tok)), keyed, "{path} with the key");
+    }
+    let shared = (200, Some("no-cache".to_string()), Vec::new());
+    for path in ["/open/index.json", "/open/query?q=hello"] {
+        assert_eq!(ask(path, None), shared, "{path} without a key");
+    }
+}
+
 #[test]
 fn a_key_from_gpg_is_imported_and_signs() {
     if !have("gpg") || !have("gpgv") || !have("dpkg-deb") {
