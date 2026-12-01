@@ -2022,11 +2022,12 @@ mod tests {
     }
 
     /// A write to npm's own endpoints (under `-/`) at an npm group or
-    /// proxy is a write, which an anonymous caller is asked to log in
-    /// for, in npm's JSON with the server's challenge; one who logged in
-    /// is answered as a hosted registry answers `npm audit`'s: its 404,
-    /// in its JSON, of its type and Cache-Control. The proxy's upstream
-    /// is not asked.
+    /// proxy (a dist-tag's) is a write, which an anonymous caller is
+    /// asked to log in for, in npm's JSON with the server's challenge;
+    /// one who logged in is answered as a hosted registry answers it:
+    /// its 404, in its JSON, of its type and Cache-Control. `npm
+    /// audit`'s POSTs are queries, answered so to every caller, as at a
+    /// public hosted registry. The proxy's upstream is not asked.
     #[tokio::test]
     async fn a_group_or_proxy_answers_npm_s_own_writes_as_a_hosted_registry() {
         use crate::serving::proxy::tests::{app, proxy_repo};
@@ -2077,9 +2078,9 @@ mod tests {
             }
         };
         let audit = "-/npm/v1/security/audits/quick";
-        let hosted = asked(Method::POST, format!("/grpown-pub/{audit}"), false).await;
+        let anon = asked(Method::POST, format!("/grpown-pub/{audit}"), false).await;
         assert_eq!(
-            hosted,
+            anon,
             (
                 404,
                 "application/json".into(),
@@ -2106,8 +2107,9 @@ mod tests {
             ] {
                 let got = asked(m.clone(), format!("/{r}/{rel}"), true).await;
                 assert_eq!(got, hosted, "{m} /{r}/{rel}");
+                let want = if m == Method::POST { &anon } else { &login };
                 let got = asked(m.clone(), format!("/{r}/{rel}"), false).await;
-                assert_eq!(got, login, "{m} /{r}/{rel} anonymous");
+                assert_eq!(&got, want, "{m} /{r}/{rel} anonymous");
             }
         }
     }

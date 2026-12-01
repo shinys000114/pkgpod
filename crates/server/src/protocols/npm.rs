@@ -40,6 +40,10 @@ impl crate::registry::Serve for Serving {
         pkgpod_npm::protocol::route(method, rel)
     }
 
+    fn query(&self, method: &Method, rel: &[String]) -> bool {
+        pkgpod_npm::protocol::query(method, rel)
+    }
+
     fn serve(&self, app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response> {
         Box::pin(Serving::answer(app, at, req))
     }

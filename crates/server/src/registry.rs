@@ -33,6 +33,13 @@ pub(crate) trait Serve: Send + Sync {
     /// says it: a route whose handler still refuses by itself says so
     /// ([`pkgpod_proto::Need::OWN`]).
     fn route(&self, method: &Method, rel: &[String], kind: Kind) -> Route;
+    /// Whether a request to a proxy or a group of the format is a query
+    /// the protocol answers there as at a hosted repository, a read
+    /// though not a GET (`npm audit`'s POSTs), rather than one the
+    /// proxy's or group's serving refuses as a write. None by default.
+    fn query(&self, _method: &Method, _rel: &[String]) -> bool {
+        false
+    }
     /// Whether the query of a request whose route takes a signed URL
     /// ([`pkgpod_proto::Credential::Signed`]) signs its path `rel` (its
     /// label on) in `repo`: then a caller without a role may read it.

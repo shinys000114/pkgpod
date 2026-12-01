@@ -103,6 +103,12 @@ npm unpublish hello-pkg@1.1.0
 npm unpublish hello-pkg --force           # every version
 ```
 
+`npm deprecate` and `npm unpublish` send the package back at the
+revision they read; if another publish changed it meanwhile, the
+change is refused (409: read it again). Who may not write is told
+that first (401 to an anonymous caller, 403 to a reader), whatever
+the revision.
+
 Or as pkgpod operations:
 
 | Operation | Parameters | What it does |

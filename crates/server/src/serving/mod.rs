@@ -756,8 +756,10 @@ pub(crate) enum Handler {
 
 /// What answers `method` at `rel` in `repo`, and what its route
 /// declares to the rights gate, in today's order: a group or a proxy
-/// is its serving's whatever the format, then a request its format's
-/// protocol claims is the protocol's, the rest its tree's.
+/// is its serving's whatever the format (but a query its format's
+/// protocol answers there, [`crate::registry::Serve::query`]), then a
+/// request its format's protocol claims is the protocol's, the rest its
+/// tree's.
 pub(crate) fn routed(
     registry: &crate::registry::Registry,
     repo: &pkgpod_engine::RepoInfo,
@@ -774,6 +776,15 @@ pub(crate) fn routed(
             Need::WRITE
         })
     };
+    // A query a proxy's or a group's format answers there as at a
+    // hosted repository (`npm audit`'s POSTs): a read, its protocol's.
+    if matches!(repo.kind, Kind::Group | Kind::Proxy)
+        && let Some(p) = registry
+            .serving(&repo.format)
+            .filter(|p| p.query(method, rel))
+    {
+        return (Handler::Protocol(p), p.route(method, rel, repo.kind));
+    }
     match repo.kind {
         Kind::Group => (Handler::Group, read_through()),
         Kind::Proxy => (Handler::Proxy, read_through()),
@@ -2264,7 +2275,8 @@ mod tests {
     /// label (but at a mirror, whose tree has none), its 405s need a
     /// read's rights first; a proxy's and a group's reads need
     /// read and their writes write, npm's own endpoints too (whose
-    /// refusal is its 404 to who logged in); a format's protocol
+    /// refusal is its 404 to who logged in), but `npm audit`'s POSTs,
+    /// queries npm's protocol answers there as reads; a format's protocol
     /// declares its own (legacy where it still refuses by itself). The
     /// tree's refusals are in the server's words, a proxy's and a
     /// group's in the format's.
@@ -2441,7 +2453,37 @@ mod tests {
                 Group,
                 &post,
                 "-/npm/v1/security/audits/quick",
+                "protocol",
+                read,
+                Label::None,
+                fmt,
+            ),
+            (
+                "npm",
+                Proxy,
+                &post,
+                "-/npm/v1/security/advisories/bulk",
+                "protocol",
+                read,
+                Label::None,
+                fmt,
+            ),
+            (
+                "npm",
+                Group,
+                &put,
+                "-/npm/v1/security/audits/quick",
                 "group",
+                write,
+                Label::None,
+                fmt,
+            ),
+            (
+                "npm",
+                Proxy,
+                &post,
+                "-/npm/v1/security/audits",
+                "proxy",
                 write,
                 Label::None,
                 fmt,
@@ -2611,8 +2653,8 @@ mod tests {
             npm GET /@acme/lib protocol read none format -
             npm PUT /hello protocol write none format -
             npm PUT /@acme/lib protocol write none format -
-            npm PUT /hello/-rev/1-abc protocol own none format -
-            npm DELETE /@acme/lib/-rev/1-abc protocol own none format -
+            npm PUT /hello/-rev/1-abc protocol write none format -
+            npm DELETE /@acme/lib/-rev/1-abc protocol write none format -
             npm DELETE /hello/-/hello-1.0.0.tgz/-rev/1-abc protocol write none format -
             npm DELETE /hello protocol read none format -
             npm POST /hello protocol read none format -

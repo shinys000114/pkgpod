@@ -8893,7 +8893,8 @@ fn group_listing_has_an_etag_of_its_page() {
 /// and may read the group (at a public group whose first member is
 /// private) is told it is read only, with the methods it takes, in the
 /// JSON npm reads a registry's reason from; an anonymous one is asked to
-/// log in first. npm's own endpoints answer as a hosted registry's do.
+/// log in first. npm's own endpoints answer as a hosted registry's do:
+/// `npm audit`'s 404 to every caller, an anonymous one too.
 #[test]
 fn group_refusals_name_no_member() {
     let s = Server::start();
@@ -8952,7 +8953,7 @@ fn group_refusals_name_no_member() {
             assert_eq!((st, body.as_str(), allow.as_deref()), want, "{m} {p} {t:?}");
         }
     }
-    for (t, st) in [(None, 401), (Some(w.as_str()), 404)] {
+    for (t, st) in [(None, 404), (Some(w.as_str()), 404)] {
         let mut b = c
             .post(s.url("/g/-/npm/v1/security/audits/quick"))
             .body("{}");
@@ -8968,7 +8969,8 @@ fn group_refusals_name_no_member() {
 /// the methods it takes, as a group's are (an npm proxy's in the JSON
 /// npm reads a registry's reason from); an anonymous one is asked to log
 /// in first. Callers who may not read it are refused as before, and
-/// npm's own endpoints answer as a hosted registry's do.
+/// npm's own endpoints answer as a hosted registry's do (`npm audit`'s
+/// 404 to an anonymous caller too).
 #[test]
 fn proxy_refusals_name_no_upstream() {
     let s = Server::start();
@@ -9059,19 +9061,135 @@ fn proxy_refusals_name_no_upstream() {
     let (st, _, _) = ask(reqwest::Method::PUT, "/npriv/hello", Some(&o));
     assert_eq!(st, 404);
     let audit = "/np/-/npm/v1/security/audits/quick";
-    let (st, _, _) = ask(reqwest::Method::POST, audit, None);
-    assert_eq!(st, 401);
-    let (st, body, _) = ask(reqwest::Method::POST, audit, Some(&w));
-    assert_eq!((st, body.as_str()), (404, r#"{"error":"Not found"}"#));
+    for t in [None, Some(w.as_str())] {
+        let (st, body, _) = ask(reqwest::Method::POST, audit, t);
+        assert_eq!(
+            (st, body.as_str()),
+            (404, r#"{"error":"Not found"}"#),
+            "{t:?}"
+        );
+    }
+}
+
+/// `npm audit`'s POSTs (`-/npm/v1/security/advisories/bulk` and
+/// `-/npm/v1/security/audits/quick`, which `npm install` sends unless
+/// told not to) ask, not write: a public npm group or proxy answers
+/// them as a public hosted registry does, its 404 in npm's JSON, to an
+/// anonymous caller as to one who logged in, its upstream not asked.
+/// Who may not read it is refused as for a read, and npm's other writes
+/// under `-/` (a dist-tag's) are still writes.
+#[test]
+fn npm_audit_is_a_query_not_a_stale_rev_write() {
+    use reqwest::Method as M;
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    let up = format!("upstream=http://127.0.0.1:{}/", dead_port());
+    for (name, public) in [("na", "true"), ("nsec", "false")] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            "npm",
+            "-s",
+            &format!("public={public}"),
+        ])
+        .unwrap();
+    }
+    for (name, kind, set, public) in [
+        ("np", "proxy", up.as_str(), "true"),
+        ("ng", "group", "members=na", "true"),
+        ("nps", "proxy", up.as_str(), "false"),
+        ("ngs", "group", "members=nsec", "false"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            "npm",
+            "-k",
+            kind,
+            "-s",
+            set,
+            "-s",
+            &format!("public={public}"),
+        ])
+        .unwrap();
+    }
+    let c = reqwest::blocking::Client::new();
+    // (status, (content type, cache control, challenge, allow), body)
+    let ask = |m: &M, p: &str, dev: bool| {
+        let mut b = c
+            .request(m.clone(), s.url(p))
+            .header("content-type", "application/json")
+            .body("{}");
+        if dev {
+            b = b.basic_auth("dev", Some("dev-password"));
+        }
+        let r = b.send().unwrap();
+        let h = |k: &str| {
+            r.headers()
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
+        };
+        let head = (
+            h("content-type"),
+            h("cache-control"),
+            h("www-authenticate"),
+            h("allow"),
+        );
+        (r.status().as_u16(), head, r.text().unwrap())
+    };
+    let not_found = json!({"error": "Not found"}).to_string();
+    for audit in [
+        "-/npm/v1/security/advisories/bulk",
+        "-/npm/v1/security/audits/quick",
+    ] {
+        for dev in [false, true] {
+            let hosted = ask(&M::POST, &format!("/na/{audit}"), dev);
+            assert_eq!(
+                (hosted.0, hosted.1.2.as_deref(), hosted.2.as_str()),
+                (404, None, not_found.as_str()),
+                "/na/{audit} {dev}"
+            );
+            for r in ["np", "ng"] {
+                assert_eq!(
+                    ask(&M::POST, &format!("/{r}/{audit}"), dev),
+                    hosted,
+                    "/{r}/{audit} {dev}"
+                );
+            }
+        }
+        // Who may not read it: an anonymous caller is asked to log in.
+        for r in ["nps", "ngs"] {
+            let (st, (_, _, challenge, _), _) = ask(&M::POST, &format!("/{r}/{audit}"), false);
+            assert_eq!(
+                (st, challenge.as_deref()),
+                (401, Some("Basic realm=\"pkgpod\"")),
+                "/{r}/{audit}"
+            );
+        }
+    }
+    // A dist-tag's write is a write: an anonymous caller is asked to log
+    // in, one who did is answered the hosted registry's 404.
+    for r in ["np", "ng"] {
+        let p = format!("/{r}/-/package/hello/dist-tags/beta");
+        assert_eq!(ask(&M::PUT, &p, false).0, 401, "{p}");
+        assert_eq!(ask(&M::PUT, &p, true).0, 404, "{p} dev");
+    }
 }
 
 /// An anonymous write to a public proxy or group is asked for
 /// credentials first, as at a hosted repository: a 401 with the
 /// format's challenge (npm's in its JSON), before the 405 that says the
 /// repository is read through, which those who log in get, a reader as
-/// a writer. npm's own endpoints there are writes too: an anonymous
-/// caller is asked to log in, one who did gets the hosted registry's
-/// 404.
+/// a writer. npm's own endpoints there are writes too (a dist-tag's):
+/// an anonymous caller is asked to log in, one who did gets the hosted
+/// registry's 404. `npm audit`'s POSTs are not writes: the hosted
+/// registry's 404 to every caller.
 #[test]
 fn anon_write_to_a_public_proxy_or_group_is_asked_to_log_in() {
     use reqwest::Method as M;
@@ -9147,8 +9265,6 @@ fn anon_write_to_a_public_proxy_or_group_is_asked_to_log_in() {
         (M::PUT, "/ng/hello"),
         (M::DELETE, "/ng/hello/-rev/1-x"),
         (M::POST, "/ng/hello"),
-        (M::POST, "/np/-/npm/v1/security/audits/quick"),
-        (M::POST, "/ng/-/npm/v1/security/audits/quick"),
         (M::PUT, "/ng/-/package/hello/dist-tags/beta"),
     ] {
         assert_eq!(
@@ -9195,6 +9311,17 @@ fn anon_write_to_a_public_proxy_or_group_is_asked_to_log_in() {
                 "POST {p} {who}"
             );
         }
+    }
+    let not_found = json!({"error": "Not found"}).to_string();
+    for p in [
+        "/np/-/npm/v1/security/audits/quick",
+        "/ng/-/npm/v1/security/audits/quick",
+    ] {
+        assert_eq!(
+            ask(&M::POST, p, None),
+            (404, None, None, not_found.clone()),
+            "POST {p} anonymous"
+        );
     }
 }
 
@@ -10187,10 +10314,11 @@ fn group_and_proxy_ask_for_no_lone_npm_scope() {
     assert_eq!(*log.lock().unwrap(), ["/@team%2Flib"], "upstream asked");
 }
 
-/// A write to npm's own endpoints (`/-/`) of a group or a proxy is
-/// answered once its body is read, 404 as a hosted registry's to one
-/// who logged in, 401 to an anonymous caller: not before the body is
-/// there, and the connection serves the client's next request.
+/// A request to npm's own endpoints (`/-/`) of a group or a proxy with
+/// a body is answered once its body is read: `npm audit`'s POST 404 as
+/// a hosted registry's to every caller, a write (a dist-tag's) 404 to
+/// one who logged in, 401 to an anonymous caller; not before the body
+/// is there, and the connection serves the client's next request.
 #[test]
 fn group_and_proxy_read_a_refused_npm_body() {
     use std::io::{Read, Write};
@@ -10229,18 +10357,25 @@ fn group_and_proxy_read_a_refused_npm_body() {
         .trim()
         .to_string();
     let logged_in = format!("Authorization: Bearer {t}\r\n");
-    for (r, auth, st) in [
-        ("ng", logged_in.as_str(), "404"),
-        ("np", logged_in.as_str(), "404"),
-        ("ng", "", "401"),
-        ("np", "", "401"),
+    let audit = "POST /{r}/-/npm/v1/security/audits/quick";
+    let tag = "PUT /{r}/-/package/hello/dist-tags/beta";
+    for (r, auth, asked, st) in [
+        ("ng", logged_in.as_str(), audit, "404"),
+        ("np", logged_in.as_str(), audit, "404"),
+        ("ng", "", audit, "404"),
+        ("np", "", audit, "404"),
+        ("ng", logged_in.as_str(), tag, "404"),
+        ("np", logged_in.as_str(), tag, "404"),
+        ("ng", "", tag, "401"),
+        ("np", "", tag, "401"),
     ] {
+        let asked = asked.replace("{r}", r);
         let mut c = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
         c.set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         c.write_all(
             format!(
-                "POST /{r}/-/npm/v1/security/audits/quick HTTP/1.1\r\nHost: t\r\n{auth}\
+                "{asked} HTTP/1.1\r\nHost: t\r\n{auth}\
                  Content-Type: application/json\r\nContent-Length: 2\r\n\r\n"
             )
             .as_bytes(),
@@ -10250,7 +10385,7 @@ fn group_and_proxy_read_a_refused_npm_body() {
         let early = c.read(&mut buf);
         assert!(
             early.is_err(),
-            "{r}: answered before its body was sent: {:?}",
+            "{asked}: answered before its body was sent: {:?}",
             early.map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
         );
         c.write_all(
@@ -10267,7 +10402,7 @@ fn group_and_proxy_read_a_refused_npm_body() {
             .match_indices("HTTP/1.1 ")
             .map(|(i, _)| &out[i + 9..i + 12])
             .collect();
-        assert_eq!(answers, [st, "200"], "{r} {st}: {out}");
+        assert_eq!(answers, [st, "200"], "{asked} {st}: {out}");
     }
 }
 
@@ -25290,6 +25425,101 @@ fn npm_deprecate_and_unpublish_with_npm() {
         .send()
         .unwrap();
     assert_eq!(r.status().as_u16(), 404);
+}
+
+/// An unpublish or a deprecation at a package's revision (a `PUT` or a
+/// `DELETE` of `<name>/-rev/<rev>`) is a write, refused before its
+/// revision is looked at: an anonymous caller is asked to log in (npm's
+/// 401 and challenge), one who may only read is told so (403), whether
+/// the revision is stale or the package's own. Only one who may write
+/// is told it is stale (409); the package is as it was.
+#[test]
+fn npm_stale_rev_is_told_only_to_a_writer() {
+    use reqwest::Method as M;
+    let s = Server::start();
+    s.cli(&["repo", "create", "js", "-f", "npm", "-s", "public=true"])
+        .unwrap();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    let w = s
+        .cli(&["token", "create", "w", "--repos", "js", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let r = s
+        .cli(&["token", "create", "r", "--repos", "js"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    let tgz = b"hello 1.0.0".to_vec();
+    let doc = json!({
+        "name": "hello",
+        "versions": {"1.0.0": {"name": "hello", "version": "1.0.0"}},
+        "dist-tags": {"latest": "1.0.0"},
+        "_attachments": {"hello-1.0.0.tgz": {"data": b64(&tgz), "length": tgz.len()}},
+    });
+    let put = c
+        .put(s.url("/js/hello"))
+        .bearer_auth(&w)
+        .json(&doc)
+        .send()
+        .unwrap();
+    assert_eq!(put.status().as_u16(), 201, "{}", put.text().unwrap());
+    let read = || -> Value { c.get(s.url("/js/hello")).send().unwrap().json().unwrap() };
+    let before = read();
+    let rev = before["_rev"].as_str().unwrap().to_string();
+    // (status, challenge, body)
+    let ask = |m: &M, p: &str, who: Option<&str>| {
+        let mut b = c
+            .request(m.clone(), s.url(p))
+            .json(&json!({"name": "hello", "versions": {}}));
+        b = match who {
+            Some("dev") => b.basic_auth("dev", Some("dev-password")),
+            Some(t) => b.bearer_auth(t),
+            None => b,
+        };
+        let res = b.send().unwrap();
+        let challenge = res
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        (res.status().as_u16(), challenge, res.text().unwrap())
+    };
+    let login = (
+        401,
+        Some("Bearer realm=\"pkgpod\"".to_string()),
+        json!({"error": "authentication required"}).to_string(),
+    );
+    let reader = (
+        403,
+        None,
+        json!({"error": "no write access to js"}).to_string(),
+    );
+    for p in [
+        "/js/hello/-rev/1-stale".to_string(),
+        format!("/js/hello/-rev/{rev}"),
+    ] {
+        for m in [M::PUT, M::DELETE] {
+            assert_eq!(ask(&m, &p, None), login, "{m} {p} anonymous");
+            for who in ["dev", r.as_str()] {
+                assert_eq!(ask(&m, &p, Some(who)), reader, "{m} {p} {who}");
+            }
+        }
+    }
+    let stale = json!({
+        "error": "hello changed since it was read (revision 1-stale): read it again"
+    })
+    .to_string();
+    for m in [M::PUT, M::DELETE] {
+        assert_eq!(
+            ask(&m, "/js/hello/-rev/1-stale", Some(&w)),
+            (409, None, stale.clone()),
+            "{m} writer"
+        );
+    }
+    assert_eq!(read(), before);
 }
 
 #[test]

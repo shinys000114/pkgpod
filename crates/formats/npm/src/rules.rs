@@ -85,8 +85,9 @@ fn dist_tags(rel: &[String]) -> Option<&[String]> {
 }
 
 /// A write to npm's own endpoints at a group or a proxy is the hosted
-/// registry's 404: audit's as a hosted registry's is, dist-tag add and
-/// rm because neither takes any.
+/// registry's 404: dist-tag add and rm because neither takes any, the
+/// rest as a hosted registry's is (`npm audit`'s POSTs are not writes:
+/// [`crate::protocol::query`]).
 fn own_write(rel: &[String]) -> Option<Response> {
     (rel.first().map(String::as_str) == Some("-")).then(crate::protocol::not_found)
 }
@@ -541,10 +542,7 @@ mod tests {
     /// hosted registry's 404; any other is theirs to refuse.
     #[tokio::test]
     async fn own_writes_are_the_hosted_registry_s_404() {
-        for rel in [
-            &["-"][..],
-            &["-", "npm", "v1", "security", "audits", "quick"],
-        ] {
+        for rel in [&["-"][..], &["-", "package", "hello", "dist-tags", "beta"]] {
             for r in [
                 ProxyRules::own_write(&Rules, &v(rel)),
                 GroupRules::own_write(&Rules, &v(rel)),

@@ -21,7 +21,7 @@ use pkgpod_proto::body::{self, Request, Response};
 use pkgpod_proto::route::Route;
 use serde_json::{Value, json};
 
-use pkgpod_proto::{Caller, Gate, Need, Refusal, Refuse, Refused, Role};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
 
 fn reply(st: StatusCode, v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(st, &v);
@@ -109,13 +109,14 @@ fn split_name(rel: &[String]) -> Option<(String, &[String])> {
 }
 
 /// What a request declares to the server's rights gate, by its method
-/// and path, as [`handle`] matches them: a change (a publish, a
-/// tarball's removal, a dist-tag set or removed) writes, who am I needs
-/// a login, the rest reads (what is not offered is not found, to a
-/// reader too). Unpublishing at `-rev/<rev>` is legacy: its handler
-/// tells a stale revision before the rights (R3, which the next change
-/// flips to [`Need::WRITE`]). A leading `@` is a scope, not a label:
-/// labels are under `-/label/`, which the handler reads.
+/// and path, as [`handle`] matches them: a change (a publish, an
+/// unpublish or a deprecation at a revision, a tarball's removal, a
+/// dist-tag set or removed) writes, who am I needs a login, the rest
+/// reads (what is not offered is not found, to a reader too, `npm
+/// audit`'s POSTs among them: [`query`]). A revision that is not the
+/// package's is told only to one who may write. A leading `@` is a
+/// scope, not a label: labels are under `-/label/`, which the handler
+/// reads.
 pub fn route(method: &Method, rel: &[String]) -> Route {
     let need = if rel.first().map(String::as_str) == Some("-") {
         match (&rel[1..], method) {
@@ -139,7 +140,7 @@ pub fn route(method: &Method, rel: &[String]) -> Route {
                 let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
                 match (method, rest.as_slice()) {
                     (&Method::PUT, []) => Need::WRITE,
-                    (&Method::PUT | &Method::DELETE, ["-rev", _]) => Need::OWN,
+                    (&Method::PUT | &Method::DELETE, ["-rev", _]) => Need::WRITE,
                     (&Method::DELETE, ["-", _, "-rev", _]) => Need::WRITE,
                     _ => Need::READ,
                 }
@@ -148,6 +149,22 @@ pub fn route(method: &Method, rel: &[String]) -> Route {
     };
     Route::new(need)
 }
+
+/// Whether `method` at `rel` is `npm audit`'s, which `npm install`
+/// sends unless told not to: a POST of
+/// `-/npm/v1/security/advisories/bulk` or of
+/// `-/npm/v1/security/audits/quick`, which asks, not writes. The
+/// registry does not offer it (404, which npm goes on after), to every
+/// caller who may read: at a group or a proxy too, where it is the
+/// registry's as here, a read, not a write their serving refuses.
+pub fn query(method: &Method, rel: &[String]) -> bool {
+    *method == Method::POST
+        && (rel == ["-", "npm", "v1", "security", "advisories", "bulk"]
+            || rel == ["-", "npm", "v1", "security", "audits", "quick"])
+}
+
+/// The most of a [`query`]'s body read before it is answered.
+const QUERY_BODY: usize = 16 << 20;
 
 /// What npm's registry asks of the server it runs in, besides what
 /// every format does.
@@ -169,15 +186,16 @@ pub struct Ask {
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     let method = req.method().clone();
     let reading = method == Method::GET || method == Method::HEAD;
-    // The gate refused any other route's requests first: these are
-    // for the legacy unpublish (R3), which is read first, its
-    // revision told, then refused as a change.
-    if let Some(r) = gate(&a, Need::READ) {
-        return r;
-    }
     let rel = a.rel.as_slice();
     // The registry's own endpoints.
     if rel.first().map(String::as_str) == Some("-") {
+        // `npm audit`'s, not offered: its body read first (up to a
+        // limit), else the answer closes the connection under a client
+        // still sending it.
+        if query(&method, rel) {
+            let _ = body::to_bytes(req.into_body(), QUERY_BODY).await;
+            return not_found();
+        }
         return match (&rel[1..], &method) {
             ([p], _) if p == "ping" => reply(StatusCode::OK, json!({})),
             ([w], _) if w == "whoami" => {
@@ -214,8 +232,9 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             (&Method::PUT, []) => Some(Change::Put { unpublish: false }),
             (&Method::PUT, ["-rev", r]) | (&Method::DELETE, ["-rev", r]) => {
                 // What the client read must still be what is here: else it
-                // would undo another's publish. The package's tree is read
-                // off the async threads.
+                // would undo another's publish. Only one who may write
+                // gets this far (the gate refused any other first). The
+                // package's tree is read off the async threads.
                 let here = match a.current.clone() {
                     Some(v) => {
                         let (app2, name2) = (app.clone(), name.clone());
@@ -235,9 +254,6 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                         StatusCode::CONFLICT,
                         format!("{name} changed since it was read (revision {r}): read it again"),
                     );
-                }
-                if let Some(r) = gate(&a, Need::WRITE) {
-                    return r;
                 }
                 Some(if method == Method::PUT {
                     Change::Put { unpublish: true }
@@ -297,30 +313,6 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     }
     // Endpoints not offered (audit, login): npm goes on without.
     not_found()
-}
-
-/// The answer to a request that needs `need` by a caller the rights
-/// rule refuses, if so: the gate's, by the handler of the legacy
-/// unpublish (R3).
-fn gate(a: &Ask, need: Need) -> Option<Response> {
-    let g = Gate {
-        role: a.role,
-        anonymous: a.caller.anonymous(),
-        need,
-        kind: a.repo.kind,
-        // A write under /-/label/ is not offered (404) rather than
-        // refused as a label's.
-        labelled: false,
-    };
-    let why = pkgpod_proto::decide(&g).err()?;
-    Some(pkgpod_proto::refuse::refuse(
-        &Refusals,
-        &Refused {
-            why,
-            repo: &a.repo,
-            name: &a.repo.name,
-        },
-    ))
 }
 
 /// The packages of the version (one package's subtree only).
@@ -740,6 +732,39 @@ mod tests {
         h.push(("content-length".into(), b.len().to_string()));
         h.sort();
         (st, h, b)
+    }
+
+    /// `npm audit`'s two POSTs are queries, nothing else under them: not
+    /// another method, not a path above or below them.
+    #[test]
+    fn npm_audit_s_posts_are_queries() {
+        let v = |p: &str| p.split('/').map(String::from).collect::<Vec<_>>();
+        for p in [
+            "-/npm/v1/security/advisories/bulk",
+            "-/npm/v1/security/audits/quick",
+        ] {
+            assert!(query(&Method::POST, &v(p)), "{p}");
+            for m in [Method::GET, Method::HEAD, Method::PUT, Method::DELETE] {
+                assert!(!query(&m, &v(p)), "{m} {p}");
+            }
+            assert_eq!(route(&Method::POST, &v(p)).need, Need::READ, "{p}");
+        }
+        for p in [
+            "-/npm/v1/security/audits",
+            "-/npm/v1/security/audits/quick/x",
+            "-/npm/v1/security/advisories",
+            "-/v1/search",
+            "hello",
+            "-/package/hello/dist-tags/beta",
+        ] {
+            assert!(!query(&Method::POST, &v(p)), "{p}");
+        }
+        // An unpublish or a deprecation at a revision writes.
+        for m in [Method::PUT, Method::DELETE] {
+            for p in ["hello/-rev/1-x", "@team/lib/-rev/1-x"] {
+                assert_eq!(route(&m, &v(p)).need, Need::WRITE, "{m} {p}");
+            }
+        }
     }
 
     /// npm's words for the gate's refusals are the answers of today, as
