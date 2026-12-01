@@ -127,7 +127,11 @@ impl App {
             e => e.into(),
         })?;
         match self.auth.role(c, name, r.setting_bool("public")) {
-            Some(role) if role >= need => Ok(r),
+            Some(role) if role >= need => {
+                #[cfg(test)]
+                self.after_check(name);
+                Ok(r)
+            }
             Some(_) => Err(Error::Forbidden(format!(
                 "{} may not do that on {name} ({} needed)",
                 c.name(),
@@ -570,34 +574,35 @@ pub(crate) async fn repo_create(
 ) -> Result<(StatusCode, Json<Value>)> {
     app.require_admin(&c)?;
     blocking(&app, move |app| {
-        app.check_urls(&req.name, &req.settings)?;
-        if req.kind == "group" {
-            // Every member is added at create.
-            crate::serving::group::check_members(
-                app,
-                &c,
-                &req.name,
-                &req.format,
-                &[],
-                &req.settings,
-            )?;
-        }
-        if req.kind == "proxy" {
-            crate::serving::proxy::check_settings(&req.format, &req.settings)?;
-            if req.format == "files" && req.settings.get("upstream").is_none() {
-                crate::serving::proxy::check_settings(&req.format, &json!({"upstream": ""}))?;
+        // Checked as no repository is made or deleted: the members
+        // checked are the group's.
+        let r = app.create_repo_checked(c.name(), |app| {
+            app.check_urls(&req.name, &req.settings)?;
+            if req.kind == "group" {
+                // Every member is added at create.
+                crate::serving::group::check_members(
+                    app,
+                    &c,
+                    &req.name,
+                    &req.format,
+                    &[],
+                    &req.settings,
+                )?;
             }
-        }
-        let r = app.create_repo(
-            NewRepo {
+            if req.kind == "proxy" {
+                crate::serving::proxy::check_settings(&req.format, &req.settings)?;
+                if req.format == "files" && req.settings.get("upstream").is_none() {
+                    crate::serving::proxy::check_settings(&req.format, &json!({"upstream": ""}))?;
+                }
+            }
+            Ok(NewRepo {
                 name: req.name,
                 format: req.format,
                 kind: Kind::parse(&req.kind)?,
                 storage: req.storage,
                 settings: req.settings,
-            },
-            c.name(),
-        )?;
+            })
+        })?;
         Ok((StatusCode::CREATED, Json(repo_json(app, &r, &c))))
     })
     .await
@@ -681,6 +686,8 @@ pub(crate) async fn badge_token(
     Path(repo): Path<String>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
+        // A secret: the checked repository's, not one's made again.
+        let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Admin)?;
         Ok(Json(
             json!({"token": crate::serving::badge::token(app, &repo)?}),
@@ -695,6 +702,7 @@ pub(crate) async fn badge_token_new(
     Path(repo): Path<String>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Admin)?;
         let t = crate::serving::badge::new_token(app, &repo)?;
         app.auth.audit(c.name(), "badge token", &repo, "made");
@@ -709,6 +717,7 @@ pub(crate) async fn badge_token_drop(
     Path(repo): Path<String>,
 ) -> Result<StatusCode> {
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Admin)?;
         crate::serving::badge::drop_token(app, &repo)?;
         app.auth.audit(c.name(), "badge token", &repo, "removed");
@@ -775,8 +784,12 @@ pub(crate) async fn cache_change(
     let out = match action.as_str() {
         "prefetch" => json!(crate::serving::proxy::prefetch(&app, &r, &req.paths).await?),
         "pin" | "unpin" | "evict" => {
-            let (paths, a, oci) = (req.paths.clone(), action.clone(), r.format == "oci");
+            let (paths, a, c2) = (req.paths.clone(), action.clone(), c.clone());
             let n = blocking(&app, move |app| {
+                // Checked again with the names held through the change:
+                // the cache changed is the proxy's checked.
+                let _held = app.hold_names();
+                let oci = proxy_for(app, &c2, &repo, Role::Write)?.format == "oci";
                 // An image's tag or manifest: what it names too.
                 let paths = if oci && a != "evict" {
                     let tagged: Vec<String> = paths
@@ -963,6 +976,9 @@ pub(crate) async fn repo_patch(
     Json(req): Json<PatchReq>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
+        // Through the change, its republish and its audit row: they are
+        // the repository's checked, and so are the members checked.
+        let _held = app.hold_names();
         let r0 = app.repo_for(&c, &repo, Role::Admin)?;
         // Addresses decide which repository a request reaches, so one
         // could take over another's paths: server admins set them. The
@@ -1058,11 +1074,6 @@ pub(crate) async fn repo_delete(
     Query(q): Query<DeleteQ>,
 ) -> Result<StatusCode> {
     app.require_admin(&c)?;
-    if let Some(id) = app.jobs.running(&repo) {
-        return Err(Error::Conflict(format!(
-            "{repo} is syncing (job {id}); stop it first"
-        )));
-    }
     let remove_tree = matches!(q.remove_tree.as_deref(), Some("1" | "true" | "yes"));
     blocking(&app, move |app| {
         app.delete_repo(&repo, c.name(), remove_tree)?;
@@ -1345,6 +1356,7 @@ pub(crate) async fn op(
 ) -> Result<Json<Value>> {
     let params = body.map(|b| b.0).unwrap_or(Value::Null);
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
         let (plan, _) = app.engine.op(&repo, &op, &params, c.name(), false)?;
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
@@ -1365,6 +1377,7 @@ pub(crate) async fn remove(
     Json(req): Json<RemoveReq>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
         let plan = app.engine.plan_remove(&repo, &req.paths, c.name())?;
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
@@ -1380,6 +1393,7 @@ pub(crate) async fn cleanup(
     Query(q): Query<ApplyQ>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         let r = app.repo_for(&c, &repo, Role::Write)?;
         let _ = app.stats.flush(app);
         let p = crate::jobs::cleanup::propose(app, &r, c.name())?;
@@ -1414,6 +1428,7 @@ pub(crate) async fn rollback(
     Json(req): Json<RollbackReq>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
         let v = app.engine.resolve(&repo, &req.version)?;
         let plan = app.engine.plan_rollback(&repo, v.seq, c.name())?;
@@ -1443,6 +1458,8 @@ pub(crate) async fn promote(
     Json(req): Json<PromoteReq>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
+        // The source read is the one checked too.
+        let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
         let src = app.repo_for(&c, &req.from, Role::Read)?;
         if src.kind == Kind::Mirror {
@@ -1473,6 +1490,7 @@ pub(crate) async fn republish(
     Path(repo): Path<String>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
         let v = app.engine.republish(&repo, c.name())?;
         Ok(Json(json!({"version": v.map(|v| v.seq)})))
@@ -1499,6 +1517,7 @@ pub(crate) async fn plan_apply(
 ) -> Result<Json<Value>> {
     let plan = app.take_plan(&id, c.name())?;
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         // Rights may have changed since the plan was made.
         app.repo_for(&c, &plan.repo, Role::Write)?;
         let out = app.engine.apply(&plan, c.name())?;
@@ -1619,6 +1638,7 @@ pub(crate) async fn label(
     Json(req): Json<LabelReq>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
         let seq = match &req.version {
             Some(v) => Some(app.engine.resolve(&repo, v)?.seq),
@@ -1644,6 +1664,7 @@ pub(crate) async fn unlabel(
     Path((repo, l)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
         app.engine.unlabel(&repo, &l)?;
         app.auth.audit(c.name(), "unlabel", &repo, &l);
@@ -1681,6 +1702,7 @@ pub(crate) async fn grant(
     Json(req): Json<GrantReq>,
 ) -> Result<StatusCode> {
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         if repo == "*" {
             app.require_admin(&c)?;
         } else {
@@ -1705,6 +1727,7 @@ pub(crate) async fn revoke(
     Path((repo, subject)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     blocking(&app, move |app| {
+        let _held = app.hold_names();
         if repo == "*" {
             app.require_admin(&c)?;
         } else {
@@ -2248,6 +2271,8 @@ pub(crate) async fn trust_save(
     let app2 = app.clone();
     let c2 = c.clone();
     let r = blocking(&app, move |_| {
+        // The repositories the caller admins are those the rule names.
+        let _held = app2.hold_names();
         let stored = crate::auth::oidc::rules(&app2)?
             .into_iter()
             .find(|x| x.name == rule.name.trim());
@@ -2290,6 +2315,7 @@ pub(crate) async fn trust_delete(
 ) -> Result<StatusCode> {
     let (app2, n2, c2) = (app.clone(), name.clone(), c.clone());
     blocking(&app, move |_| {
+        let _held = app2.hold_names();
         let stored = crate::auth::oidc::rules(&app2)?
             .into_iter()
             .find(|x| x.name == n2);
@@ -2688,15 +2714,18 @@ pub(crate) async fn sync(
     Who(c): Who,
     Path(repo): Path<String>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let (c2, repo2) = (c.clone(), repo.clone());
-    blocking(&app, move |app| {
-        app.repo_for(&c2, &repo2, Role::Write)?;
-        Ok(())
+    let app2 = app.clone();
+    let id = blocking(&app, move |app| {
+        // Started on the mirror checked: a delete waits for the start,
+        // then refuses while the sync runs.
+        let _held = app.hold_names();
+        app.repo_for(&c, &repo, Role::Write)?;
+        let id = crate::jobs::start_sync(&app2, &repo, c.name())?;
+        app.auth
+            .audit(c.name(), "sync start", &repo, &id.to_string());
+        Ok(id)
     })
     .await?;
-    let id = crate::jobs::start_sync(&app, &repo, c.name())?;
-    app.auth
-        .audit(c.name(), "sync start", &repo, &id.to_string());
     Ok((StatusCode::ACCEPTED, Json(json!({"job": id}))))
 }
 
@@ -2932,19 +2961,21 @@ pub(crate) async fn import(
     Path(repo): Path<String>,
     Json(req): Json<crate::jobs::import::ImportReq>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let (c2, repo2) = (c.clone(), repo.clone());
-    blocking(&app, move |app| {
-        app.repo_for(&c2, &repo2, Role::Write)?;
-        Ok(())
+    let app2 = app.clone();
+    let id = blocking(&app, move |app| {
+        // Into the repository checked, as a sync.
+        let _held = app.hold_names();
+        app.repo_for(&c, &repo, Role::Write)?;
+        if crate::jobs::import::local_source(&req.source).is_some() && !c.is_admin() {
+            return Err(Error::Forbidden(
+                "reading a directory on the server is for server admins".into(),
+            ));
+        }
+        let id = crate::jobs::import::start(&app2, &repo, req, c.name())?;
+        app.auth
+            .audit(c.name(), "import start", &repo, &id.to_string());
+        Ok(id)
     })
     .await?;
-    if crate::jobs::import::local_source(&req.source).is_some() && !c.is_admin() {
-        return Err(Error::Forbidden(
-            "reading a directory on the server is for server admins".into(),
-        ));
-    }
-    let id = crate::jobs::import::start(&app, &repo, req, c.name())?;
-    app.auth
-        .audit(c.name(), "import start", &repo, &id.to_string());
     Ok((StatusCode::ACCEPTED, Json(json!({"job": id}))))
 }

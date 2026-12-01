@@ -19,7 +19,8 @@ mod console;
 mod web;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -130,11 +131,20 @@ pub struct App {
     pub oidc: oidc::Verifier,
     /// When this process opened the data (seconds).
     pub started: i64,
-    /// Held while a repository is made or deleted, with what is dropped
-    /// by its name (see `create_repo`).
-    names: Mutex<()>,
+    /// Repositories' names: held alone while a repository is made or
+    /// deleted, with what is dropped by its name (see `create_repo`), and
+    /// shared from a check of a caller's rights on a repository by its
+    /// name through what the rights allow ([`App::hold_names`]).
+    names: RwLock<()>,
     cache: Mutex<Cache>,
+    /// Tests: called with a repository's name once a caller's rights on
+    /// it are found enough ([`App::repo_for`]), before what they allow.
+    #[cfg(test)]
+    checked: Mutex<Option<Checked>>,
 }
+
+#[cfg(test)]
+type Checked = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Default)]
 struct Cache {
@@ -201,8 +211,10 @@ impl App {
             stats: stats::Stats::default(),
             oidc: oidc::Verifier::default(),
             started: pkgpod_base::now(),
-            names: Mutex::new(()),
+            names: RwLock::new(()),
             cache: Mutex::new(Cache::default()),
+            #[cfg(test)]
+            checked: Mutex::new(None),
         }))
     }
 
@@ -235,10 +247,23 @@ impl App {
     /// its "repo create" audit row comes after every row of a deleted
     /// one's delete: its Activity begins there ([`auth::Auth::audit_for`]).
     pub fn create_repo(&self, n: pkgpod_engine::NewRepo, actor: &str) -> Result<RepoInfo> {
+        self.create_repo_checked(actor, |_| Ok(n))
+    }
+
+    /// Makes the repository `make` checks and says ([`App::create_repo`]),
+    /// `make` run with no repository made or deleted meanwhile: what it
+    /// finds of others by their names (a group's members) holds for the
+    /// repository made.
+    pub fn create_repo_checked(
+        &self,
+        actor: &str,
+        make: impl FnOnce(&App) -> Result<pkgpod_engine::NewRepo>,
+    ) -> Result<RepoInfo> {
+        let _one = self.names();
+        let n = make(self)?;
         // Before anything is dropped by it: `*` names every repository
         // in grants.
         pkgpod_engine::check_name("repository", &n.name)?;
-        let _one = self.names();
         match self.engine.repo(&n.name) {
             // Taken: what is kept is that one's, and the engine refuses.
             Ok(_) => {}
@@ -255,39 +280,97 @@ impl App {
         Ok(r)
     }
 
-    /// One repository made or deleted at a time.
-    fn names(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.names.lock().unwrap_or_else(|e| e.into_inner())
+    /// One repository made or deleted at a time, and none while names
+    /// are held ([`App::hold_names`]).
+    fn names(&self) -> RwLockWriteGuard<'_, ()> {
+        self.names.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds repositories' names as they are: no repository is made or
+    /// deleted until the guard is dropped. A request that checks a
+    /// caller's rights on a repository by its name, then writes by that
+    /// name (a grant, a label, settings), takes it before the check and
+    /// keeps it through the write, so the write is to the repository the
+    /// rights were checked on, not to one made again under its name
+    /// meanwhile, whose admins are others. Kept only through work that
+    /// waits for no other request, and never taken again while held: a
+    /// create or delete waiting for the names keeps others from them.
+    pub fn hold_names(&self) -> RwLockReadGuard<'_, ()> {
+        self.names.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Tests: what runs after a check of a caller's rights.
+    #[cfg(test)]
+    pub(crate) fn after_check(&self, repo: &str) {
+        let f = self
+            .checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = f {
+            f(repo)
+        }
     }
 
     /// Deletes repository `repo` (the API's delete) and drops what is
     /// kept by its name; `remove_tree`: a mirror's received tree too.
-    /// Its "repo delete" audit row says what became of that tree, written
-    /// before another repository of the name is made. Once the repository
-    /// is gone, a drop that fails is logged: the next making of the name
-    /// does it.
+    /// Refused while a job of it runs. Its "repo delete" audit row says
+    /// what became of that tree, written before another repository of
+    /// the name is made. Once the repository is gone, a drop that fails
+    /// is logged: the next making of the name does it. A tree removed is
+    /// set aside at once and removed once repositories may be made and
+    /// deleted again: none waits for a removal of terabytes.
     pub fn delete_repo(&self, repo: &str, actor: &str, remove_tree: bool) -> Result<()> {
-        let _one = self.names();
-        let r = self.engine.repo(repo)?;
-        self.engine.delete_repo(repo)?;
-        crate::jobs::import::remove_staging(self, &r);
-        if let Err(e) = self.forget_name(repo, actor) {
-            tracing::warn!("{repo} deleted, but not all kept by its name was dropped: {e}");
-        }
-        // A mirror's received tree (perhaps an adopted multi-TB one) stays
-        // unless asked for.
-        let tree = r.tree_dir();
-        let detail = match (r.kind, remove_tree) {
-            (Kind::Mirror, false) => format!("kept {}", tree.display()),
-            (Kind::Mirror, true) => {
-                std::fs::remove_dir_all(&tree).map_err(|e| {
-                    Error::Invalid(format!("deleted, but removing {}: {e}", tree.display()))
-                })?;
-                format!("removed {}", tree.display())
+        self.delete_repo_then(repo, actor, remove_tree, remove_set_aside)
+    }
+
+    /// [`App::delete_repo`], whose `remove` removes the trees set aside
+    /// in a storage's trees directory.
+    fn delete_repo_then(
+        &self,
+        repo: &str,
+        actor: &str,
+        remove_tree: bool,
+        remove: impl FnOnce(&Path),
+    ) -> Result<()> {
+        let trees = {
+            let _one = self.names();
+            // With the names: a sync or an import is started with them
+            // held, and none starts after this.
+            if let Some(id) = self.jobs.running(repo) {
+                return Err(Error::Conflict(format!(
+                    "{repo} is syncing (job {id}); stop it first"
+                )));
             }
-            _ => String::new(),
+            let r = self.engine.repo(repo)?;
+            self.engine.delete_repo(repo)?;
+            crate::jobs::import::remove_staging(self, &r);
+            if let Err(e) = self.forget_name(repo, actor) {
+                tracing::warn!("{repo} deleted, but not all kept by its name was dropped: {e}");
+            }
+            // A mirror's received tree (perhaps an adopted multi-TB one)
+            // stays unless asked for.
+            let tree = r.tree_dir();
+            let (detail, aside) = match (r.kind, remove_tree) {
+                (Kind::Mirror, false) => (format!("kept {}", tree.display()), false),
+                (Kind::Mirror, true) => {
+                    // Beside the trees, on their filesystem: no mirror
+                    // made again under the name finds it, and as no
+                    // repository's name starts with a '.', none serves it.
+                    let aside = tree.with_file_name(format!(".{}.deleted-{}", r.name, r.id));
+                    std::fs::rename(&tree, &aside).map_err(|e| {
+                        Error::Invalid(format!("deleted, but removing {}: {e}", tree.display()))
+                    })?;
+                    (format!("removed {}", tree.display()), true)
+                }
+                _ => (String::new(), false),
+            };
+            self.auth.audit(actor, "repo delete", repo, &detail);
+            aside.then(|| r.storage_path.join("trees"))
         };
-        self.auth.audit(actor, "repo delete", repo, &detail);
+        if let Some(trees) = trees {
+            remove(&trees);
+        }
         Ok(())
     }
 
@@ -382,6 +465,39 @@ impl App {
     }
 }
 
+/// Removes from `trees`, a storage's trees directory, what deletes set
+/// aside of the trees they removed ([`App::delete_repo`]): the last
+/// one's, and what an earlier one left (the server stopped during the
+/// removal, or it failed). A failure is logged; the next delete or start
+/// tries again. One removal at a time.
+fn remove_set_aside(trees: &Path) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(rd) = std::fs::read_dir(trees) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if !e.file_name().to_str().is_some_and(set_aside) {
+            continue;
+        }
+        let p = e.path();
+        match std::fs::remove_dir_all(&p) {
+            Ok(()) => tracing::info!("removed {}, a deleted mirror's tree", p.display()),
+            Err(e) => tracing::warn!("removing {}, a deleted mirror's tree: {e}", p.display()),
+        }
+    }
+}
+
+/// Whether `name`, in a storage's trees directory, is a deleted
+/// mirror's tree set aside: `.<name>.deleted-<id>`.
+fn set_aside(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|n| n.rsplit_once(".deleted-"))
+        .is_some_and(|(n, id)| {
+            !n.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 /// The detail of a group's "repo settings" audit row that says member
 /// `repo` was taken out as it was deleted.
 fn member_deleted(repo: &str) -> String {
@@ -403,6 +519,16 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     // database while a server runs.
     jobs::recover(&app.db).map_err(|e| e.to_string())?;
     jobs::remove_leftovers(&app);
+    // Trees deleted mirrors' deletes set aside and did not remove, aside
+    // from the start: they may be large.
+    let a = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("remove-trees".into())
+        .spawn(move || {
+            for (_, path) in a.engine.storages().unwrap_or_default() {
+                remove_set_aside(&path.join("trees"));
+            }
+        });
     listeners::reconcile(&app);
     let sched = jobs::scheduler(app.clone());
     let counts = stats::writer(app.clone());
@@ -599,11 +725,14 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
+    use axum::Json;
+    use axum::extract::{Path, State};
     use pkgpod_engine::NewRepo;
     use pkgpod_proto::host::Host;
     use serde_json::json;
 
     use super::*;
+    use crate::api::{self, Who};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_job_that_does_not_stop_in_time_is_recorded_stopped() {
@@ -848,5 +977,219 @@ mod tests {
         }
         assert_eq!(kept(&app), [1; 7], "hello's own");
         assert_eq!(app.auth.grants(Some("*")).unwrap().len(), 1);
+    }
+
+    /// `hello`, and dev, who has `role` on it, as a caller.
+    fn dev_on_hello(app: &App, role: auth::Role) -> auth::Caller {
+        app.create_repo(new("hello", Kind::Hosted, json!({})), "test")
+            .unwrap();
+        let dev = app.auth.create_user("dev", "dev-password", false).unwrap();
+        app.auth.grant("hello", "user:dev", role).unwrap();
+        auth::Caller {
+            user: Some(dev),
+            scope: None,
+        }
+    }
+
+    /// Deletes hello and makes it again, on a thread; the receiver hears
+    /// when it is made.
+    fn made_again(app: &Arc<App>) -> (std::thread::JoinHandle<()>, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let a = app.clone();
+        let t = std::thread::spawn(move || {
+            a.delete_repo("hello", "test", false).unwrap();
+            a.create_repo(new("hello", Kind::Hosted, json!({})), "test")
+                .unwrap();
+            tx.send(()).unwrap();
+        });
+        (t, rx)
+    }
+
+    /// A write by name after a check of the caller's right on that name,
+    /// both under the names held: hello is deleted and made again only
+    /// after, so the write is the deleted hello's (dropped with it), and
+    /// the new hello has none of it.
+    #[test]
+    fn a_deleted_repositorys_admin_checked_under_the_names_writes_not_to_a_new_one() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let dev = dev_on_hello(&app, auth::Role::Admin);
+        let held = app.hold_names();
+        app.repo_for(&dev, "hello", auth::Role::Admin).unwrap();
+        let (t, made) = made_again(&app);
+        let between = made.recv_timeout(Duration::from_millis(300)).is_ok();
+        app.auth
+            .grant("hello", "user:dev", auth::Role::Admin)
+            .unwrap();
+        drop(held);
+        t.join().unwrap();
+        assert_eq!(
+            app.auth.grants(Some("hello")).unwrap().len(),
+            0,
+            "the deleted hello's admin granted itself the new hello"
+        );
+        assert!(
+            !between,
+            "hello deleted and made again under the names held"
+        );
+    }
+
+    /// Runs `write`, a handler of the API on hello, deleting hello and
+    /// making it again between the handler's check of the caller's right
+    /// and what it does then; whether that delete was done meanwhile.
+    async fn across_a_delete<T: Send + 'static>(
+        app: &Arc<App>,
+        write: impl std::future::Future<Output = Result<T>> + Send + 'static,
+    ) -> bool {
+        let (checked_tx, checked) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel::<()>();
+        let go_rx = Mutex::new(Some(go_rx));
+        *app.checked.lock().unwrap() = Some(Arc::new(move |repo: &str| {
+            let first = go_rx.lock().unwrap().take();
+            if let (true, Some(go)) = (repo == "hello", first) {
+                checked_tx.send(()).unwrap();
+                go.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+        }));
+        let w = tokio::spawn(write);
+        checked
+            .recv_timeout(Duration::from_secs(30))
+            .expect("hello's right checked");
+        let (t, made) = made_again(app);
+        let between = made.recv_timeout(Duration::from_millis(300)).is_ok();
+        go.send(()).unwrap();
+        // Done on the deleted hello, or refused: either way not on the new.
+        let _ = w.await.unwrap();
+        t.join().unwrap();
+        *app.checked.lock().unwrap() = None;
+        between
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_repositorys_admin_grants_nothing_on_a_new_one() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let dev = dev_on_hello(&app, auth::Role::Admin);
+        let req = api::GrantReq {
+            subject: "user:dev".into(),
+            role: "admin".into(),
+        };
+        let write = api::grant(
+            State(app.clone()),
+            Who(dev),
+            Path("hello".into()),
+            Json(req),
+        );
+        let between = across_a_delete(&app, write).await;
+        assert_eq!(
+            app.auth.grants(Some("hello")).unwrap().len(),
+            0,
+            "the deleted hello's admin granted itself the new hello"
+        );
+        assert!(!between, "hello deleted and made again during the grant");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_repositorys_admin_changes_no_settings_of_a_new_one() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let dev = dev_on_hello(&app, auth::Role::Admin);
+        let req = api::PatchReq {
+            settings: json!({"public": true}),
+        };
+        let write = api::repo_patch(
+            State(app.clone()),
+            Who(dev),
+            Path("hello".into()),
+            Json(req),
+        );
+        let between = across_a_delete(&app, write).await;
+        assert!(
+            !app.engine.repo("hello").unwrap().setting_bool("public"),
+            "the deleted hello's admin made the new hello public"
+        );
+        assert!(!between, "hello deleted and made again during the change");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_repositorys_writer_labels_nothing_of_a_new_one() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let dev = dev_on_hello(&app, auth::Role::Write);
+        let req = api::LabelReq {
+            name: "stable".into(),
+            version: None,
+            note: String::new(),
+            force: false,
+        };
+        let write = api::label(
+            State(app.clone()),
+            Who(dev),
+            Path("hello".into()),
+            Json(req),
+        );
+        let between = across_a_delete(&app, write).await;
+        assert!(
+            app.engine.resolve("hello", "stable").is_err(),
+            "the deleted hello's writer labelled the new hello's version"
+        );
+        assert!(!between, "hello deleted and made again during the label");
+    }
+
+    /// A mirror's tree removed with it is set aside while creates and
+    /// deletes wait, and removed once they no longer do: a repository is
+    /// made while it is removed.
+    #[test]
+    fn a_deleted_repositorys_tree_is_removed_with_the_names_free() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let m = app
+            .create_repo(new("m", Kind::Mirror, json!({})), "test")
+            .unwrap();
+        let tree = m.tree_dir();
+        std::fs::write(tree.join("hello.txt"), "hello").unwrap();
+        let aside = tree.with_file_name(format!(".m.deleted-{}", m.id));
+        let mut ran = false;
+        app.delete_repo_then("m", "test", true, |trees| {
+            let (tx, rx) = mpsc::channel();
+            let a = app.clone();
+            std::thread::spawn(move || {
+                let made = a.create_repo(new("other", Kind::Hosted, json!({})), "test");
+                tx.send(made.is_ok()).unwrap()
+            });
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(true),
+                "a repository made while m's tree is removed"
+            );
+            assert!(!tree.exists(), "m's tree is no more where it was");
+            assert!(aside.join("hello.txt").is_file(), "set aside");
+            remove_set_aside(trees);
+            ran = true;
+        })
+        .unwrap();
+        assert!(ran);
+        assert!(!aside.exists() && !tree.exists(), "m's tree removed");
+        let rows = app.auth.audit_log(10).unwrap();
+        let deleted: Vec<_> = rows
+            .iter()
+            .filter(|r| r["action"] == "repo delete")
+            .map(|r| (&r["target"], &r["detail"]))
+            .collect();
+        let said = json!(format!("removed {}", tree.display()));
+        assert_eq!(deleted, [(&json!("m"), &said)]);
+    }
+
+    /// What a delete set aside and did not remove (the server stopped) is
+    /// removed by the next removal; nothing else in the trees is.
+    #[test]
+    fn a_deleted_repositorys_tree_left_set_aside_is_removed_next_time() {
+        let d = tempfile::tempdir().unwrap();
+        let trees = d.path().join("trees");
+        for dir in [".m.deleted-3/a", ".m.deleted-/a", "m/a", ".m.import/a"] {
+            std::fs::create_dir_all(trees.join(dir)).unwrap();
+        }
+        remove_set_aside(&trees);
+        let mut left: Vec<String> = std::fs::read_dir(&trees)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".m.deleted-", ".m.import", "m"]);
     }
 }
