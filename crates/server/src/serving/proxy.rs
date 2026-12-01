@@ -27,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use pkgpod_base::Digest;
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
-use pkgpod_proto::rules::{Doc, Made, Own, ProxyCx, ProxyRules};
+use pkgpod_proto::rules::{Doc, Failure, Made, Own, ProxyCx, ProxyRules};
 use serde_json::{Value, json};
 
 use crate::serving::{At, percent_encode, status};
@@ -67,7 +67,12 @@ fn joined(rel: &[String]) -> String {
 /// the upstream says (as the format's rules say: Maven's `.sha1` beside
 /// it, npm's package document's tarball URL and integrity). False if
 /// the upstream has no such file.
-async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> Result<bool> {
+async fn prepare(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    up: &Upstream,
+    a: &mut Asked,
+) -> std::result::Result<bool, Failed> {
     // A file there already needs nothing from the upstream.
     if a.kind == CacheKind::File {
         let have = {
@@ -82,19 +87,32 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
     }
     match rules(&r.format) {
         Some(rules) => {
-            let cx = Cx { app, r, up };
-            rules.prepare(&cx, a).await.map_err(Error::Invalid)
+            let cx = Cx {
+                app,
+                r,
+                up,
+                failed: Mutex::new(None),
+            };
+            rules.prepare(&cx, a).await.map_err(|why| {
+                // The kind of the document's failure, where one failed;
+                // else what it says cannot be used.
+                let kind = cx.failed.lock().unwrap_or_else(|e| e.into_inner()).take();
+                Failed::new(kind.unwrap_or(Failure::Unusable), why)
+            })
         }
         None => Ok(true),
     }
 }
 
 /// What the rules of a proxy's format may ask of it: its upstream, and
-/// the documents it keeps, read as for a request.
+/// the documents it keeps, read as for a request; the kind of failure
+/// of the last that could not be read, which the rules are told only
+/// the words of.
 struct Cx<'a> {
     app: &'a Arc<App>,
     r: &'a RepoInfo,
     up: &'a Upstream,
+    failed: Mutex<Option<Failure>>,
 }
 
 impl ProxyCx for Cx<'_> {
@@ -107,9 +125,10 @@ impl ProxyCx for Cx<'_> {
         a: &'b Asked,
     ) -> futures_util::future::BoxFuture<'b, std::result::Result<Option<Vec<u8>>, String>> {
         Box::pin(async move {
-            let Got::Row(row) = get(self.app, self.r, self.up, a)
-                .await
-                .map_err(|e| e.to_string())?
+            let Got::Row(row) = get(self.app, self.r, self.up, a).await.map_err(|e| {
+                *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.kind);
+                e.why
+            })?
             else {
                 return Ok(None);
             };
@@ -290,39 +309,120 @@ pub(crate) fn once_a_while(marks: &Mutex<HashMap<String, i64>>, name: &str, now:
     m.insert(name.to_string(), now + QUIET_SECS).is_none()
 }
 
-/// Proxies whose upstream could not be asked a moment ago, and until
-/// when (see [`log_failed`]).
-fn failing() -> &'static Mutex<HashMap<String, i64>> {
-    static F: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+/// Of one kind of failure of one proxy: until when the next is not
+/// logged, and how many were not since the last that was.
+#[derive(Default)]
+struct Told {
+    until: i64,
+    untold: u64,
+}
+
+/// What kinds of failure of which proxies were logged a moment ago
+/// (see [`log_failed`]).
+fn failing() -> &'static Mutex<HashMap<(String, Failure), Told>> {
+    static F: OnceLock<Mutex<HashMap<(String, Failure), Told>>> = OnceLock::new();
     F.get_or_init(Default::default)
 }
 
-/// Logs that proxy `repo`'s upstream could not be asked, and why (`e`,
-/// which may name its address), control characters escaped: the
-/// operator's, once a while per proxy ([`once_a_while`]), as any caller
-/// who may read it can make it fail again. An OCI proxy's are logged
-/// here too.
-pub(crate) fn log_failed(repo: &str, e: &str) {
-    if once_a_while(failing(), repo, pkgpod_base::now()) {
-        tracing::warn!(
-            "{repo}: its upstream could not be asked: {}",
-            e.escape_debug()
-        );
+/// Whether proxy `repo`'s failure of kind `kind` at `now` is logged,
+/// as `marks` say: then how many of its kind were not since the last
+/// that was. One each [`QUIET_SECS`] for each proxy and kind, the
+/// period counted from the one logged: one not logged does not put the
+/// next off, so a failure that goes on is told again each period, and
+/// one of another kind at once.
+fn tell(
+    marks: &Mutex<HashMap<(String, Failure), Told>>,
+    repo: &str,
+    kind: Failure,
+    now: i64,
+) -> Option<u64> {
+    let mut m = marks.lock().unwrap_or_else(|e| e.into_inner());
+    // Over, and nothing left to tell: as if never logged. A count not
+    // told yet stays, for the next line of its kind.
+    m.retain(|_, t| now < t.until || t.untold > 0);
+    let t = m.entry((repo.to_string(), kind)).or_default();
+    if now < t.until {
+        t.untold += 1;
+        return None;
     }
+    t.until = now + QUIET_SECS;
+    Some(std::mem::take(&mut t.untold))
+}
+
+/// Logs that proxy `repo`'s upstream could not be asked, and why
+/// (`why`, which may name its address; of kind `kind`), control
+/// characters escaped: the operator's, once a while for each proxy
+/// and kind ([`tell`]), as any caller who may read it can make it fail
+/// again, with how many of its kind were not logged since the last.
+/// An OCI proxy's are logged here too.
+pub(crate) fn log_failed(repo: &str, kind: Failure, why: &str) {
+    let Some(untold) = tell(failing(), repo, kind, pkgpod_base::now()) else {
+        return;
+    };
+    let more = match untold {
+        0 => String::new(),
+        n => format!(" ({n} more of its kind not logged since the last)"),
+    };
+    tracing::warn!(
+        "{repo}: its upstream could not be asked: {}{more}",
+        why.escape_debug()
+    );
 }
 
 /// Proxy `repo`'s answer where its upstream could not be asked (not
-/// there, an error, or what it sent could not be used: `e`): its own
-/// 502, `<proxy>: its upstream could not be asked`, one text for every
-/// failure and every caller, as a group's is. It names no address,
-/// which only those who may write the proxy are shown
-/// ([`crate::serving::sees_upstream`]); why is logged ([`log_failed`]).
-pub(crate) fn upstream_failed(repo: &str, e: &str) -> Response {
-    log_failed(repo, e);
+/// there, an error, or what it sent could not be used: `why`, of kind
+/// `kind`): its own 502, `<proxy>: its upstream could not be asked`,
+/// one text for every failure and every caller, as a group's is. It
+/// names no address, which only those who may write the proxy are
+/// shown ([`crate::serving::sees_upstream`]); why is logged
+/// ([`log_failed`]).
+pub(crate) fn upstream_failed(repo: &str, kind: Failure, why: &str) -> Response {
+    log_failed(repo, kind, why);
     text(
         StatusCode::BAD_GATEWAY,
         format!("{repo}: its upstream could not be asked"),
     )
+}
+
+/// Why a proxy's upstream could not be asked for something: the kind
+/// of failure, which its log is told by, and the words.
+#[derive(Debug)]
+struct Failed {
+    kind: Failure,
+    why: String,
+}
+
+impl Failed {
+    fn new(kind: Failure, why: impl Into<String>) -> Failed {
+        Failed {
+            kind,
+            why: why.into(),
+        }
+    }
+
+    /// Proxy `repo`'s 502 for it ([`upstream_failed`]).
+    fn answer(&self, repo: &str) -> Response {
+        upstream_failed(repo, self.kind, &self.why)
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+/// What failed here: storing or recording what the upstream sent.
+impl From<Error> for Failed {
+    fn from(e: Error) -> Failed {
+        Failed::new(Failure::Here, e.to_string())
+    }
+}
+
+impl From<pkgpod_engine::Error> for Failed {
+    fn from(e: pkgpod_engine::Error) -> Failed {
+        Error::from(e).into()
+    }
 }
 
 /// What proxies asked their upstream again for and still wait for,
@@ -513,7 +613,12 @@ fn renews(r: &RepoInfo, row: &CacheRow) -> bool {
 
 /// The cache row for `a`, fetched from the upstream when it is not
 /// there (or, for metadata, too old).
-async fn get(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &Asked) -> Result<Got> {
+async fn get(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    up: &Upstream,
+    a: &Asked,
+) -> std::result::Result<Got, Failed> {
     let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
     let have = tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
         .await
@@ -587,7 +692,7 @@ async fn got(
     url: &str,
     sent: reqwest::Result<reqwest::Response>,
     began: i64,
-) -> Result<Got> {
+) -> std::result::Result<Got, Failed> {
     let now = pkgpod_base::now();
     let resp = match sent {
         Ok(r) => r,
@@ -595,7 +700,10 @@ async fn got(
             // Not there: the metadata as it was.
             return match have {
                 Some(row) if renews(r, &row) => Ok(Got::Row(Box::new(row))),
-                _ => Err(Error::Invalid(format!("the upstream: {e}"))),
+                _ => Err(Failed::new(
+                    Failure::Unanswered,
+                    format!("the upstream: {e}"),
+                )),
             };
         }
     };
@@ -641,9 +749,10 @@ async fn got(
     if !st.is_success() {
         return match have {
             Some(row) if renews(r, &row) => Ok(Got::Row(Box::new(row))),
-            _ => Err(Error::Invalid(format!(
-                "the upstream answered {st} for {url}"
-            ))),
+            _ => Err(Failed::new(
+                Failure::Answered(st.as_u16()),
+                format!("the upstream answered {st} for {url}"),
+            )),
         };
     }
     let h = |k: header::HeaderName| {
@@ -659,12 +768,22 @@ async fn got(
         h(header::CONTENT_TYPE),
     );
     if resp.content_length().is_some_and(|n| n > MAX_FILE) {
-        return Err(Error::Invalid(format!(
-            "{url} is larger than {MAX_FILE} bytes"
-        )));
+        return Err(Failed::new(
+            Failure::Unusable,
+            format!("{url} is larger than {MAX_FILE} bytes"),
+        ));
     }
-    let (sha, size) =
-        crate::serving::stream_to_store(r.store(), resp.bytes_stream(), MAX_FILE).await?;
+    // Cut off by the upstream, or not stored here.
+    let cut = std::sync::atomic::AtomicBool::new(false);
+    let body = futures_util::TryStreamExt::inspect_err(resp.bytes_stream(), |_| {
+        cut.store(true, std::sync::atomic::Ordering::Relaxed)
+    });
+    let (sha, size) = crate::serving::stream_to_store(r.store(), body, MAX_FILE)
+        .await
+        .map_err(|e| match cut.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Failed::new(Failure::Unanswered, e.to_string()),
+            false => e.into(),
+        })?;
     if let Some(want) = a.expect.clone() {
         let p = r.store().path(&sha);
         let ok = tokio::task::spawn_blocking(move || hash_file(&p, &want))
@@ -673,9 +792,12 @@ async fn got(
             .map_err(|e| Error::Invalid(e.to_string()))?;
         if !ok {
             // Not kept: the stored blob goes at the next collection.
-            return Err(Error::Invalid(format!(
-                "{url}: its digest is not the one the upstream's metadata gives (SHA-1 or integrity)"
-            )));
+            return Err(Failed::new(
+                Failure::Digest,
+                format!(
+                    "{url}: its digest is not the one the upstream's metadata gives (SHA-1 or integrity)"
+                ),
+            ));
         }
     }
     let row = CacheRow {
@@ -836,7 +958,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     };
     let up = match Upstream::of(&r) {
         Ok(u) => u,
-        Err(e) => return upstream_failed(&r.name, &e.to_string()),
+        Err(e) => return upstream_failed(&r.name, Failure::Nowhere, &e.to_string()),
     };
     if up.excluded(&a.name) {
         return lost().await;
@@ -844,12 +966,12 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     match prepare(&app, &r, &up, &mut a).await {
         Ok(true) => {}
         Ok(false) => return lost().await,
-        Err(e) => return upstream_failed(&r.name, &e.to_string()),
+        Err(e) => return e.answer(&r.name),
     }
     let row = match get(&app, &r, &up, &a).await {
         Ok(Got::Row(row)) => row,
         Ok(Got::Missing | Got::Moved(_)) => return lost().await,
-        Err(e) => return upstream_failed(&r.name, &e.to_string()),
+        Err(e) => return e.answer(&r.name),
     };
     let Some(sha) = row.sha256 else {
         return lost().await;
@@ -869,7 +991,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             head: method == Method::HEAD,
         };
         let made = match own.make(&a, doc) {
-            Made::Unreadable(words) => return upstream_failed(&r.name, words),
+            Made::Unreadable(words) => return upstream_failed(&r.name, Failure::Unusable, words),
             made => made,
         };
         // Read, as a file served from here is.
@@ -994,7 +1116,7 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
     let r = at.served.repo.clone();
     let up = match Upstream::of(&r) {
         Ok(u) => u,
-        Err(e) => return upstream_failed(&r.name, &e.to_string()),
+        Err(e) => return upstream_failed(&r.name, Failure::Nowhere, &e.to_string()),
     };
     let head = req.method() == Method::HEAD;
     if at.rel.is_empty() || at.raw_path.ends_with('/') {
@@ -1061,9 +1183,10 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
             }
             Ok(resp) => upstream_failed(
                 &r.name,
+                Failure::Answered(resp.status().as_u16()),
                 &format!("the upstream answered {} for {url}", resp.status()),
             ),
-            Err(e) => upstream_failed(&r.name, &format!("the upstream: {e}")),
+            Err(e) => upstream_failed(&r.name, Failure::Unanswered, &format!("the upstream: {e}")),
         };
     }
     // While the upstream did not answer in time: what is kept, without
@@ -1111,7 +1234,9 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         Ok(resp) => resp,
         // Not there: what is kept, as it was.
         Err(_) if have.is_some() => return files_kept(&app, &r, &a, have, req).await,
-        Err(e) => return upstream_failed(&r.name, &format!("the upstream: {e}")),
+        Err(e) => {
+            return upstream_failed(&r.name, Failure::Unanswered, &format!("the upstream: {e}"));
+        }
     };
     let st = resp.status();
     if st == reqwest::StatusCode::NOT_MODIFIED && have.is_some() {
@@ -1128,7 +1253,11 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         if have.is_some() {
             return files_kept(&app, &r, &a, have, req).await;
         }
-        return upstream_failed(&r.name, &format!("the upstream answered {st} for {url}"));
+        return upstream_failed(
+            &r.name,
+            Failure::Answered(st.as_u16()),
+            &format!("the upstream answered {st} for {url}"),
+        );
     }
     if ranged {
         // Changed upstream, and a part asked for: fetched whole first.
@@ -1415,7 +1544,7 @@ async fn files_cached(
     let row = match get(app, r, up, a).await {
         Ok(Got::Row(row)) => Some(*row),
         Ok(Got::Missing | Got::Moved(_)) => return status(StatusCode::NOT_FOUND),
-        Err(e) => return upstream_failed(&r.name, &e.to_string()),
+        Err(e) => return e.answer(&r.name),
     };
     files_kept(app, r, a, row, req).await
 }
@@ -1662,11 +1791,12 @@ async fn files_listing(
                 }
                 _ => upstream_failed(
                     &r.name,
+                    Failure::Unusable,
                     &format!("the upstream moves {}{dir} out of itself, to {to}", up.base),
                 ),
             }
         }
-        Err(Listed::Failed(e)) => upstream_failed(&r.name, &e),
+        Err(Listed::Failed(e)) => e.answer(&r.name),
     }
 }
 
@@ -1674,7 +1804,7 @@ async fn files_listing(
 enum Listed {
     Missing,
     Moved(String),
-    Failed(String),
+    Failed(Failed),
 }
 
 /// The entries of an upstream directory (`rel`) of a files proxy.
@@ -1708,7 +1838,7 @@ async fn files_entries(
         Ok(Got::Row(row)) => *row,
         Ok(Got::Missing) => return Err(Listed::Missing),
         Ok(Got::Moved(to)) => return Err(Listed::Moved(to)),
-        Err(e) => return Err(Listed::Failed(e.to_string())),
+        Err(e) => return Err(Listed::Failed(e)),
     };
     let Some(sha) = row.sha256 else {
         return Err(Listed::Missing);
@@ -1726,7 +1856,10 @@ async fn files_entries(
     .ok()
     .flatten();
     let Some((html, kept)) = read else {
-        return Err(Listed::Failed("the upstream's listing is not here".into()));
+        return Err(Listed::Failed(Failed::new(
+            Failure::Here,
+            "the upstream's listing is not here",
+        )));
     };
     // Read, as the proxy's other documents are (a group's listing too).
     used(app, &r.name, &a.path);
@@ -1768,7 +1901,7 @@ pub(crate) async fn group_entries(
         Ok(es) => Ok(Some(es)),
         Err(Listed::Missing) => Ok(None),
         Err(Listed::Moved(to)) => Err(format!("the upstream moves the directory to {to}")),
-        Err(Listed::Failed(e)) => Err(e),
+        Err(Listed::Failed(e)) => Err(e.why),
     }
 }
 
@@ -2855,6 +2988,133 @@ pub(crate) mod tests {
         assert!(
             !got.is_empty() && got.iter().all(|p| p == "/go/example.com/hello/@v/list"),
             "{got:?}"
+        );
+    }
+
+    /// The messages of the warnings logged on the thread it is the
+    /// subscriber of (a request through the router is served on the
+    /// test's own).
+    #[derive(Clone, Default)]
+    pub(crate) struct Warned(pub(crate) Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
+        fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+            }
+            if *e.metadata().level() == tracing::Level::WARN {
+                let mut m = Message(String::new());
+                e.record(&mut m);
+                self.0.lock().unwrap().push(m.0);
+            }
+        }
+    }
+
+    /// A proxy's failures are logged once a while for each kind: one of
+    /// another kind (another status too) within the period is, one of
+    /// the same kind is not, and the same kind is again once the period
+    /// from the one logged ended, however many were not meanwhile, with
+    /// how many those were.
+    #[test]
+    fn proxy_log_tells_each_kind_once_a_while() {
+        let marks = Mutex::new(HashMap::new());
+        let told = |repo: &str, kind: Failure, now: i64| tell(&marks, repo, kind, now);
+        let (t, q) = (1000, QUIET_SECS);
+        assert_eq!(told("p", Failure::Answered(503), t), Some(0));
+        assert_eq!(told("p", Failure::Digest, t + 1), Some(0), "another kind");
+        assert_eq!(
+            told("p", Failure::Answered(500), t + 1),
+            Some(0),
+            "another status"
+        );
+        assert_eq!(told("p", Failure::Answered(503), t + 2), None, "the same");
+        assert_eq!(told("p", Failure::Answered(503), t + q - 1), None);
+        assert_eq!(
+            told("q", Failure::Answered(503), t + q - 1),
+            Some(0),
+            "another proxy"
+        );
+        assert_eq!(
+            told("p", Failure::Answered(503), t + q),
+            Some(2),
+            "the period from the one logged over, not put off by the rest"
+        );
+        assert_eq!(told("p", Failure::Answered(503), t + q + 1), None);
+        assert_eq!(
+            told("p", Failure::Answered(503), t + 9 * q),
+            Some(1),
+            "a count is told with the next line of its kind"
+        );
+        assert_eq!(told("p", Failure::Digest, t + 9 * q), Some(0));
+    }
+
+    /// A proxy's 502s are logged by kind of failure: while its upstream
+    /// answers an error, which is logged once, a document not JSON and a
+    /// tarball not its digest are logged as they come.
+    #[tokio::test]
+    async fn proxy_log_tells_a_later_failure_of_another_kind() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let w = Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        let (_d, app) = app();
+        let base = Arc::new(OnceLock::<String>::new());
+        let up = stub({
+            let base = base.clone();
+            move |_, path, c| match path {
+                "/acme" => reply(c, "503 Service Unavailable", b""),
+                "/hello" => {
+                    let up = base.get().unwrap();
+                    let doc = json!({"name": "hello", "versions": {"1.0.0": {"dist": {
+                        "tarball": format!("{up}hello/-/hello-1.0.0.tgz"),
+                        "shasum": "0000000000000000000000000000000000000000",
+                    }}}});
+                    reply(c, "200 OK", doc.to_string().as_bytes())
+                }
+                "/hello/-/hello-1.0.0.tgz" | "/nojson" => reply(c, "200 OK", b"hello"),
+                _ => reply(c, "404 Not Found", b""),
+            }
+        });
+        base.set(up.clone()).unwrap();
+        proxy_repo(&app, "plog", "npm", &up);
+        for p in [
+            "/plog/acme",
+            "/plog/acme",
+            "/plog/hello/-/hello-1.0.0.tgz",
+            "/plog/acme",
+            "/plog/nojson",
+        ] {
+            assert_eq!(get(&app, p).await.0, 502, "{p}");
+        }
+        // Escaped as the log escapes it (a quote too).
+        let said = |why: &str| {
+            format!(
+                "plog: its upstream could not be asked: {}",
+                why.escape_debug()
+            )
+        };
+        let got: Vec<String> =
+            w.0.lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.starts_with("plog: "))
+                .cloned()
+                .collect();
+        assert_eq!(
+            got,
+            [
+                said(&format!(
+                    "the upstream answered 503 Service Unavailable for {up}acme"
+                )),
+                said(&format!(
+                    "{up}hello/-/hello-1.0.0.tgz: its digest is not the one the upstream's metadata gives (SHA-1 or integrity)"
+                )),
+                said("the upstream's document is not JSON"),
+            ]
         );
     }
 

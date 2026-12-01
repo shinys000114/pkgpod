@@ -164,8 +164,11 @@ and where its cache is listed, and when its upstream could not be asked
 (not there, an error, or what it sent could not be used) it answers 502
 `<proxy>: its upstream could not be asked` as plain text, an OCI proxy
 its blob or registry error with `the proxy's upstream could not be
-asked`. Why is in the server's log, in a warning once a while per
-proxy, with the address.
+asked`. Why is in the server's log, with the address, in a warning
+once a minute for each proxy and kind of failure (its upstream not
+reached, an error status it answered, a file not its digest, what it
+sent not usable, ...), with how many of that kind were not logged since
+the last.
 
 ### Common settings
 

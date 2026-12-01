@@ -825,6 +825,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::serving::proxy::tests::Warned;
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
@@ -1601,30 +1602,6 @@ mod tests {
             unread.failed = 1;
             let words = files.then(|| "1 of 2 members could not be read".to_string());
             assert_eq!(unread.words(), words, "{f}");
-        }
-    }
-
-    /// The messages of the warnings logged on the thread it is the
-    /// subscriber of (a request through the router is served on the
-    /// test's own).
-    #[derive(Clone, Default)]
-    struct Warned(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
-        fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-            struct Message(String);
-            impl tracing::field::Visit for Message {
-                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
-                    if f.name() == "message" {
-                        self.0 = format!("{v:?}");
-                    }
-                }
-            }
-            if *e.metadata().level() == tracing::Level::WARN {
-                let mut m = Message(String::new());
-                e.record(&mut m);
-                self.0.lock().unwrap().push(m.0);
-            }
         }
     }
 

@@ -9,6 +9,7 @@ use pkgpod_base::Digest;
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::CacheRow;
 use pkgpod_proto::body::{self, Request, Response};
+use pkgpod_proto::rules::Failure;
 
 use super::{Fetch, Fetched, Host, Names, State};
 use crate::App;
@@ -33,8 +34,8 @@ impl Host for App {
         proxy::QUIET_SECS
     }
 
-    fn upstream_failed(&self, repo: &str, why: &str) {
-        proxy::log_failed(repo, why);
+    fn upstream_failed(&self, repo: &str, kind: Failure, why: &str) {
+        proxy::log_failed(repo, kind, why);
     }
 
     fn waited(

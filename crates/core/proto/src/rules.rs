@@ -108,6 +108,31 @@ pub enum Made {
     Unreadable(&'static str),
 }
 
+/// What kind of failure a proxy met asking its upstream, as the
+/// server's log tells them: each kind of each proxy once a while, so
+/// that one going on keeps no other untold. A closed set, so that what
+/// a caller asks for makes no more of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Failure {
+    /// Nothing to ask: its upstream setting, with what was asked for,
+    /// names nothing that can be asked.
+    Nowhere,
+    /// No answer: not reached, not in time, or cut off.
+    Unanswered,
+    /// An answer with this status, an error.
+    Answered(u16),
+    /// No answer or an error, where its client does not tell which (an
+    /// OCI registry's).
+    Asking,
+    /// What it sent is not what its digest says.
+    Digest,
+    /// What it sent cannot be used: not the document its format reads,
+    /// larger than is kept, or moved out of it.
+    Unusable,
+    /// Here: what it sent could not be stored or recorded.
+    Here,
+}
+
 /// A format's rules for its proxies.
 pub trait ProxyRules: Send + Sync {
     /// What a request is (its path in the repository), or `None` where

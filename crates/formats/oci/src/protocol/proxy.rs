@@ -166,6 +166,11 @@ pub(super) async fn proxy(
     }
     let upstream = r.setting_str("upstream").to_string();
     if !app.state().upstream.names(&upstream, image) {
+        app.upstream_failed(
+            &r.name,
+            Failure::Nowhere,
+            &format!("{upstream:?} with {image:?} names no image of a registry"),
+        );
         return oci_err(
             StatusCode::BAD_GATEWAY,
             "UNKNOWN",
@@ -180,7 +185,8 @@ pub(super) async fn proxy(
     match reg {
         Some(Ok(())) => {}
         Some(Err(e)) => {
-            app.upstream_failed(&r.name, &e);
+            // Its client could not be made.
+            app.upstream_failed(&r.name, Failure::Here, &e);
             return oci_err(StatusCode::BAD_GATEWAY, "UNKNOWN", UPSTREAM_FAILED);
         }
         None => {
@@ -283,6 +289,11 @@ pub(super) async fn proxy(
                         )));
                     };
                     if format!("sha256:{}", sha.hex()) != digest {
+                        app2.upstream_failed(
+                            &r2.name,
+                            Failure::Digest,
+                            &format!("{path2}: the manifest it sent is not its digest {digest}"),
+                        );
                         return Err(Some((
                             StatusCode::BAD_GATEWAY,
                             "the manifest is not its digest",
@@ -361,12 +372,19 @@ pub(super) async fn proxy(
             if cached(path.clone()).await.is_none() {
                 let (reg2, up2, d2, store) = (app.clone(), up.clone(), d.clone(), r.store());
                 let name2 = r.name.clone();
-                let stored = blocking(move || -> Result<(Digest, u64), String> {
-                    let mut inc = store.incoming().map_err(|e| e.to_string())?;
+                // Why it failed, of which kind: asking the upstream,
+                // what it sent not the digest, or storing it here.
+                let stored = blocking(move || -> Result<(Digest, u64), (Failure, String)> {
+                    let here = |e: pkgpod_base::Error| (Failure::Here, e.to_string());
+                    let mut inc = store.incoming().map_err(here)?;
                     reg2.state()
                         .upstream
-                        .blob(&name2, &up2.0, &up2.1, &d2, &mut inc)?;
-                    store.commit(inc, Some(&want)).map_err(|e| e.to_string())
+                        .blob(&name2, &up2.0, &up2.1, &d2, &mut inc)
+                        .map_err(|e| (Failure::Asking, e))?;
+                    store.commit(inc, Some(&want)).map_err(|e| match e {
+                        pkgpod_base::Error::Invalid(e) => (Failure::Digest, e),
+                        e => here(e),
+                    })
                 })
                 .await;
                 match stored {
@@ -382,8 +400,8 @@ pub(super) async fn proxy(
                         .await;
                         shrink(app, r).await;
                     }
-                    Some(Err(e)) => {
-                        app.upstream_failed(&r.name, &e);
+                    Some(Err((kind, e))) => {
+                        app.upstream_failed(&r.name, kind, &e);
                         return oci_err(StatusCode::BAD_GATEWAY, "BLOB_UNKNOWN", UPSTREAM_FAILED);
                     }
                     None => {

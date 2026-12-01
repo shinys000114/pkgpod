@@ -348,11 +348,16 @@ text for every failure and caller (`proxy::upstream_failed`,
 `<proxy>: its upstream could not be asked`; an OCI proxy's
 `UPSTREAM_FAILED` in its registry error), and its note names no
 upstream either: why it failed, with the address, is logged in a
-warning once a while per proxy (`proxy::log_failed`, which an OCI proxy
-reaches through its `Host`). The errors inside, which a group's log
-and a writer's prefetch report, keep the address. Where a proxy or a
-mirror fetches from is shown only to callers who may write it
-(`serving::sees_upstream`): the host index, the API's repository
+warning once a minute for each proxy and kind of failure
+(`proxy::log_failed`, which an OCI proxy reaches through its `Host`;
+the kinds are `pkgpod_proto::rules::Failure`: not reached, a status
+answered, not its digest, what it sent unusable, ...), the minute
+counted from the line logged, with how many of its kind were not
+logged since the last: one failure going on keeps no other untold,
+and a caller cannot make more kinds. The errors inside, which a
+group's log and a writer's prefetch report, keep the address. Where a
+proxy or a mirror fetches from is shown only to callers who may write
+it (`serving::sees_upstream`): the host index, the API's repository
 (`hidden`), the console's pages and a mirror's syncs ([Jobs](#jobs))
 ask it.
 

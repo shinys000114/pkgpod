@@ -39,6 +39,7 @@ use pkgpod_engine::cache::CacheRow;
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{Kind, RepoInfo};
 use pkgpod_proto::body::{self, Request, Response};
+use pkgpod_proto::rules::Failure;
 use serde_json::{Value, json};
 
 pub use pkgpod_proto::{Caller, Who};
@@ -162,9 +163,10 @@ pub trait Host: pkgpod_proto::host::Host {
     /// How long a proxy's upstream has to answer (seconds).
     fn quiet_secs(&self) -> i64;
     /// Logs that proxy `repo`'s upstream could not be asked, and why
-    /// (`why`, which may name its address), for the operator: its client
-    /// is told only that it could not be asked.
-    fn upstream_failed(&self, repo: &str, why: &str);
+    /// (`why`, which may name its address; of kind `kind`), for the
+    /// operator, once a while for each proxy and kind: its client is
+    /// told only that it could not be asked.
+    fn upstream_failed(&self, repo: &str, kind: Failure, why: &str);
     /// `fetch` waited for a while; past that `None` (and what is kept
     /// is served), the fetch going on: what it brings is kept if `got`
     /// says it got something.
