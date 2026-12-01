@@ -97,7 +97,13 @@ fn schemas() -> Value {
                 "",
                 vec![
                     ("pkgpod", text("The server's version.")),
-                    ("user", nullable("string", "The caller; null: anonymous.")),
+                    (
+                        "user",
+                        nullable(
+                            "string",
+                            "The caller (a trust rule's token without a user: trust:<rule>); null: anonymous, no credentials.",
+                        ),
+                    ),
                     ("admin", boolean()),
                 ],
                 &["pkgpod", "user", "admin"],

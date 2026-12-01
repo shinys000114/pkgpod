@@ -72,7 +72,8 @@ For one scope only, the rest from registry.npmjs.org:
 ```
 
 A public repository needs the token only to publish. `npm login` is not
-offered: put the token in `.npmrc`. `npm whoami` says whose token it is.
+offered: put the token in `.npmrc`. `npm whoami` says whose token it is
+(`trust:<rule>` for a trust rule's token without a user).
 
 ## Publishing
 

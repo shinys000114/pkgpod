@@ -15,8 +15,10 @@
 //! 6. a write to a labelled version: labels are read only (405);
 //! 7. a role below the route's, logged in: 403.
 //!
-//! Anonymous is no user: a trusted publisher's token too, which may
-//! write where its rule lets it (rule 4 does not refuse it there).
+//! Anonymous is no credentials at all. A trust rule's token without a
+//! user (`trust:<rule>`) logged in: it has its rule's rights and no
+//! other, and is refused as any caller who logged in (404 where it may
+//! not read, 405 or 403 where it may not write).
 //!
 //! A route whose handler still refuses by itself, in its own order,
 //! declares [`Need::OWN`]: the rule lets its requests go on, and the
@@ -446,6 +448,52 @@ mod tests {
                 Ok(()),
                 None,
             ),
+            // A trust rule's token without a user logged in: refused as
+            // any caller who did where its rule gives it no right.
+            (
+                "npm npub/-/whoami ptoken",
+                w,
+                false,
+                login,
+                Hosted,
+                false,
+                200,
+                Ok(()),
+                None,
+            ),
+            (
+                "files fpriv/ ptoken",
+                None,
+                false,
+                Need::READ,
+                Hosted,
+                false,
+                404,
+                Err(Refusal::Hidden),
+                None,
+            ),
+            (
+                "put files fpub ptoken",
+                r,
+                false,
+                Need::WRITE,
+                Hosted,
+                false,
+                403,
+                Err(Refusal::Forbidden),
+                None,
+            ),
+            (
+                "files group fgall writes ptoken",
+                r,
+                false,
+                Need::WRITE,
+                Group,
+                false,
+                405,
+                Err(Refusal::ReadThrough),
+                None,
+            ),
             (
                 "npm public publish, no grant",
                 r,
@@ -469,7 +517,7 @@ mod tests {
                 None,
             ),
             // A write to a label: an anonymous caller who may not write
-            // is asked to log in first; any other, a publisher's token
+            // is asked to log in first; any other, a trust rule's token
             // that may write too, is told the label is read only before
             // its role is looked at.
             (
@@ -484,9 +532,9 @@ mod tests {
                 None,
             ),
             (
-                "cargo labelled publish, publisher",
+                "cargo labelled publish, trust token",
                 w,
-                true,
+                false,
                 Need::WRITE,
                 Hosted,
                 true,
@@ -606,9 +654,9 @@ mod tests {
 
     /// A write to a proxy, a group or a label: an anonymous caller who
     /// may not write is asked to log in before it is told what is read
-    /// only, which is told to one who logged in, whatever its role, and
-    /// to a publisher's token that may write; the legacy handlers'
-    /// label refusal is the same.
+    /// only, which is told to one who logged in (a trust rule's token
+    /// too), whatever its role, and to any that may write; the legacy
+    /// handlers' label refusal is the same.
     #[test]
     fn rights_an_anonymous_writer_is_asked_to_log_in_first() {
         use Kind::*;

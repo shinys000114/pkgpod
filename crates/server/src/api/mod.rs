@@ -123,7 +123,7 @@ impl App {
     /// The repository, if `c` has at least `need` on it.
     pub fn repo_for(&self, c: &Caller, name: &str, need: Role) -> Result<RepoInfo> {
         let r = self.engine.repo(name).map_err(|e| match e {
-            pkgpod_engine::Error::NotFound(_) if c.user.is_none() => Error::Unauthorized,
+            pkgpod_engine::Error::NotFound(_) if c.is_anonymous() => Error::Unauthorized,
             e => e.into(),
         })?;
         match self.auth.role(c, name, r.setting_bool("public")) {
@@ -137,7 +137,7 @@ impl App {
                 c.name(),
                 need.as_str()
             ))),
-            None if c.user.is_none() => Err(Error::Unauthorized),
+            None if c.is_anonymous() => Err(Error::Unauthorized),
             None => Err(Error::NotFound(format!("no repository {name}"))),
         }
     }
@@ -145,15 +145,24 @@ impl App {
     pub fn require_admin(&self, c: &Caller) -> Result<()> {
         if c.is_admin() {
             Ok(())
-        } else if c.user.is_none() {
+        } else if c.is_anonymous() {
             Err(Error::Unauthorized)
         } else {
             Err(Error::Forbidden("server admins only".into()))
         }
     }
 
+    /// The caller's user: an anonymous caller is asked to log in; a
+    /// trust rule's token, which logged in as no user, is refused.
     pub fn require_user<'a>(&self, c: &'a Caller) -> Result<&'a crate::auth::User> {
-        c.user.as_ref().ok_or(Error::Unauthorized)
+        match &c.user {
+            Some(u) => Ok(u),
+            None if c.is_anonymous() => Err(Error::Unauthorized),
+            None => Err(Error::Forbidden(format!(
+                "{} is a trust rule's token, of no user",
+                c.name()
+            ))),
+        }
     }
 
     /// Checks addresses against the other repositories', a schedule's
@@ -504,7 +513,8 @@ pub fn router() -> Router<Arc<App>> {
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
     Json(json!({
         "pkgpod": pkgpod_base::version(),
-        "user": c.user.as_ref().map(|u| &u.name),
+        // Who logged in: a user, or a trust rule's token (trust:<rule>).
+        "user": (!c.is_anonymous()).then(|| c.name()),
         "admin": c.is_admin(),
     }))
 }

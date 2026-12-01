@@ -20,7 +20,7 @@ struct ServerWho {
 
 impl Who for ServerWho {
     fn anonymous(&self) -> bool {
-        self.caller.user.is_none()
+        self.caller.is_anonymous()
     }
 
     fn name(&self) -> &str {

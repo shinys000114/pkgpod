@@ -17645,9 +17645,10 @@ fn trusted_publishing_without_a_user() {
         ),
         403
     );
+    // It logged in, as no user: not asked to log in again (401).
     assert_eq!(
         call(reqwest::Method::GET, "/api/v1/tokens", Value::Null),
-        401
+        403
     );
     let log = s.json(&["versions", "out"]);
     assert_eq!(log[0]["actor"], "trust:pub", "{log}");
@@ -17834,6 +17835,159 @@ fn trusted_publishing_without_a_user() {
         !rules.contains("elsewhere") && rules.contains("admins"),
         "{rules}"
     );
+}
+
+/// A trust rule without a user, `rule`, for `repos`, and the token a CI
+/// job's OIDC token is given for it (`trust:<rule>`).
+fn publisher_token_of(s: &Server, rule: &str, repos: &str) -> String {
+    let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
+    s.cli(&[
+        "trust",
+        "add",
+        rule,
+        "--issuer",
+        &issuer,
+        "--claim",
+        "repository=org/app",
+        "--repos",
+        repos,
+    ])
+    .unwrap();
+    let t = iss.token(json!({"aud": "pkgpod", "repository": "org/app", "jti": rule}));
+    let v: Value = reqwest::blocking::Client::new()
+        .post(format!("{}/api/v1/oidc/token", s.api))
+        .json(&json!({ "token": t }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(v["user"].is_null() && v["rule"] == rule, "{v}");
+    v["token"].as_str().unwrap().to_string()
+}
+
+/// A trust rule's token without a user is a caller who logged in, as
+/// `trust:<rule>`: asked who it is, npm's whoami, a registry's version
+/// check (where docker logs in) and Conan's login say so, where an
+/// anonymous caller is asked to log in; so does the API's status.
+#[test]
+fn trust_token_logs_in_as_its_rule() {
+    let s = Server::start();
+    for (name, format) in [("na", "npm"), ("img", "oci"), ("cpp", "conan")] {
+        s.cli(&["repo", "create", name, "-f", format, "-s", "public=true"])
+            .unwrap();
+    }
+    s.cli(&["repo", "create", "out", "-f", "files"]).unwrap();
+    let tok = publisher_token_of(&s, "ci", "out");
+    let c = reqwest::blocking::Client::new();
+    // (status, body): anonymous, as npm sends a token (Bearer), or as
+    // docker and Conan send it (Basic, the token as the password).
+    let ask = |url: String, who: Option<&str>| {
+        let b = c.get(url);
+        let b = match who {
+            Some("bearer") => b.bearer_auth(&tok),
+            Some(_) => b.basic_auth("token", Some(&tok)),
+            None => b,
+        };
+        let r = b.send().unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let whoami = s.url("/na/-/whoami");
+    assert_eq!(ask(whoami.clone(), None).0, 401);
+    assert_eq!(
+        ask(whoami, Some("bearer")),
+        (200, json!({"username": "trust:ci"}).to_string())
+    );
+    let v2 = s.url("/v2/");
+    assert_eq!(ask(v2.clone(), None).0, 401);
+    assert_eq!(ask(v2, Some("basic")), (200, "{}".into()));
+    let check = s.url("/cpp/v2/users/check_credentials");
+    assert_eq!(ask(check.clone(), None).0, 401);
+    assert_eq!(ask(check, Some("basic")), (200, "trust:ci".into()));
+    assert_eq!(
+        ask(s.url("/cpp/v2/users/authenticate"), Some("basic")),
+        (200, tok.clone())
+    );
+    let status = format!("{}/api/v1/status", s.api);
+    let v: Value = serde_json::from_str(&ask(status.clone(), Some("bearer")).1).unwrap();
+    assert_eq!(
+        (&v["user"], &v["admin"]),
+        (&json!("trust:ci"), &json!(false))
+    );
+    let v: Value = serde_json::from_str(&ask(status, None).1).unwrap();
+    assert!(v["user"].is_null(), "{v}");
+}
+
+/// A trust rule's token without a user has its rule's rights and no
+/// other, as a caller who logged in: a private repository it may not
+/// read is not there for it (404, where an anonymous caller is asked to
+/// log in), whether the server's gate refuses it or a format's own
+/// handler (pub's publishing); a public one it may only read refuses
+/// its write (403, a group's says it is read through, 405); its own
+/// repository it writes. The API answers it alike, and what needs a
+/// user it refuses (403) rather than asking it to log in.
+#[test]
+fn trust_token_has_its_rule_s_rights_only() {
+    use reqwest::Method as M;
+    let s = Server::start();
+    for r in ["out", "secret"] {
+        s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
+    }
+    s.cli(&["repo", "create", "dp", "-f", "pub"]).unwrap();
+    s.cli(&["repo", "create", "open", "-f", "files", "-s", "public=true"])
+        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "fg",
+        "-f",
+        "files",
+        "-k",
+        "group",
+        "-s",
+        "members=open",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    let tok = publisher_token_of(&s, "ci", "out");
+    let c = reqwest::blocking::Client::new();
+    let ask = |m: M, url: String, auth: bool| {
+        let b = c.request(m, url).body("hello\n");
+        let b = if auth {
+            b.basic_auth("token", Some(&tok))
+        } else {
+            b
+        };
+        b.send().unwrap().status().as_u16()
+    };
+    for (m, p, anonymous, token) in [
+        (M::GET, "/secret/", 401, 404),
+        (M::GET, "/secret/a.txt", 401, 404),
+        (M::PUT, "/secret/a.txt", 401, 404),
+        (M::GET, "/dp/api/packages/versions/new", 401, 404),
+        (M::PUT, "/open/a.txt", 401, 403),
+        (M::PUT, "/fg/a.txt", 401, 405),
+        (M::PUT, "/out/a.txt", 401, 201),
+    ] {
+        assert_eq!(
+            ask(m.clone(), s.url(p), false),
+            anonymous,
+            "{m} {p} anonymous"
+        );
+        assert_eq!(ask(m.clone(), s.url(p), true), token, "{m} {p} trust token");
+    }
+    let log = s.json(&["versions", "out"]);
+    assert_eq!(log[0]["actor"], "trust:ci", "{log}");
+    let api = |p: &str| format!("{}/api/v1{p}", s.api);
+    for (p, anonymous, token) in [
+        ("/repos/secret", 401, 404),
+        ("/repos/out", 401, 200),
+        ("/tokens", 401, 403),
+        ("/me", 401, 403),
+    ] {
+        assert_eq!(ask(M::GET, api(p), false), anonymous, "GET {p} anonymous");
+        assert_eq!(ask(M::GET, api(p), true), token, "GET {p} trust token");
+    }
 }
 
 #[test]

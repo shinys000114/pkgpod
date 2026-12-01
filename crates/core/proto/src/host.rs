@@ -16,8 +16,9 @@ use crate::body::{Body, Request, Response};
 
 /// Who asks, as a format's protocol sees them.
 pub trait Who: Send + Sync {
-    /// No user behind the request (clients such as Docker send their
-    /// credentials only after a 401).
+    /// No credentials at all with the request (clients such as Docker
+    /// send theirs only after a 401). A trust rule's token without a
+    /// user is not anonymous: it logged in, with its rule's rights.
     fn anonymous(&self) -> bool;
     /// The name what they do is recorded under.
     fn name(&self) -> &str;

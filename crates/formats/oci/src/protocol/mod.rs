@@ -597,10 +597,10 @@ mod tests {
 
     /// The registry's own gate gives the rule its repository's kind
     /// (R6): a write to a proxy or a group asks an anonymous caller to
-    /// log in, and tells any who logged in and may read it, whatever
-    /// its role (a reader was refused 403 before), that it is read
-    /// through, as a publisher's token that may write; reads go on. A
-    /// hosted repository's write by a reader is refused 403.
+    /// log in, and tells any who logged in (a trust rule's token too)
+    /// and may read it, whatever its role (a reader was refused 403
+    /// before), that it is read through, as any that may write; reads
+    /// go on. A hosted repository's write by a reader is refused 403.
     #[test]
     fn rights_a_proxy_s_or_group_s_write_is_read_through_after_a_login() {
         let basic = Some("Basic realm=\"pkgpod\"".to_string());
@@ -621,7 +621,7 @@ mod tests {
                 for role in [r, w, a] {
                     assert_eq!(gate(role, false), read_through, "{kind:?} {m} {role:?}");
                 }
-                assert_eq!(gate(w, true), read_through, "{kind:?} {m} publisher");
+                assert_eq!(gate(w, true), read_through, "{kind:?} {m} may write");
             }
             for m in [Method::GET, Method::HEAD] {
                 assert!(refused(r, true, &m, &at, "op/w").is_none(), "{kind:?} {m}");

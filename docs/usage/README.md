@@ -358,11 +358,17 @@ A rule without `--user` gives a **publisher token** instead: it writes
 to the rule's repositories (reads, with `--read-only`) and nothing else,
 as `trust:<rule>` in the history, whoever is granted what; it can do
 what a writer can there (upload, sync, remove, roll back), not change
-settings, rights or rules. A repository's admins may make such rules
-themselves, for repositories they admin, trusting GitHub Actions; rules
-that act as a user, or trust another CI, are made by server admins. A
-token a rule gave changes no rule, and removing or narrowing a rule
-takes its publisher tokens' rights at once.
+settings, rights or rules. It is a caller who logged in, as
+`trust:<rule>`: `npm whoami`, `docker login` (the registry's `/v2/`),
+`conan remote login` and the API's `GET /api/v1/status` say so.
+Elsewhere it is refused as a user without a grant is: a private
+repository is not there for it (404), a write to a public one is
+refused (403; 405 at a proxy, a group or a label), and what needs a
+user (`/api/v1/me`, tokens) is refused 403. A repository's admins may
+make such rules themselves, for repositories they admin, trusting
+GitHub Actions; rules that act as a user, or trust another CI, are made
+by server admins. A token a rule gave changes no rule, and removing or
+narrowing a rule takes its publisher tokens' rights at once.
 
 ```sh
 pkgpod trust add release --github org/app --workflow release.yml --repos ppa

@@ -167,7 +167,7 @@ pub(crate) async fn schedule_preview(
 ) -> Response {
     // For those who may set a schedule: an expression that never runs
     // is looked for a year ahead.
-    if v.caller.user.is_none() {
+    if v.caller.is_anonymous() {
         return err_part(Error::Unauthorized);
     }
     let expr = q.get("schedule").map(|s| s.trim()).unwrap_or_default();

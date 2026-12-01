@@ -121,8 +121,17 @@ pub struct Caller {
 }
 
 impl Caller {
+    /// A caller without credentials.
     pub fn anonymous() -> Caller {
         Caller::default()
+    }
+
+    /// Whether the caller sent no credentials at all: the one question
+    /// every place that asks an anonymous caller to log in (401) asks.
+    /// A trust rule's token without a user is not anonymous: it logged
+    /// in, as `trust:<rule>`, with its rule's rights and no other.
+    pub fn is_anonymous(&self) -> bool {
+        self.user.is_none() && self.scope.is_none()
     }
 
     pub fn name(&self) -> &str {

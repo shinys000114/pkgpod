@@ -298,7 +298,7 @@ pub(crate) fn status(s: StatusCode) -> Response {
 }
 
 pub(crate) fn deny(c: &Caller) -> Response {
-    if c.user.is_none() {
+    if c.is_anonymous() {
         let mut r = status(StatusCode::UNAUTHORIZED);
         r.headers_mut().insert(
             header::WWW_AUTHENTICATE,
@@ -831,7 +831,7 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     let kind = at.served.repo.kind;
     let gate = route.gate(
         role.map(Into::into),
-        at.caller.user.is_none(),
+        at.caller.is_anonymous(),
         kind,
         at.label.is_some(),
     );
