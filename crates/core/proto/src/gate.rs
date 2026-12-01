@@ -20,11 +20,11 @@
 //! other, and is refused as any caller who logged in (404 where it may
 //! not read, 405 or 403 where it may not write).
 //!
-//! Every route a format declares is the rule's, but one whose handler
-//! still refuses by itself, in its own order: npm's unpublish at a
-//! revision (R3), which declares [`Need::OWN`]; the rule lets its
-//! requests go on, and the handler answers them as it does today (see
-//! [`crate::route`]).
+//! Every route a format declares is the rule's: the server asks it
+//! before the route's handler runs, so no handler refuses by itself
+//! what the rule decides (see [`crate::route`]). OCI's registry
+//! declares no routes: pkgpod-oci asks the rule itself, before it looks
+//! at an image's name.
 
 use pkgpod_engine::Kind;
 
@@ -45,32 +45,16 @@ pub struct Need {
     /// A logged-in caller, whatever the repository lets anyone do (who
     /// am I, a client's token).
     pub login: bool,
-    /// Legacy: the route's handler refuses by itself ([`Need::OWN`]).
-    own: bool,
 }
 
 impl Need {
     pub const READ: Need = Need {
         right: Role::Read,
         login: false,
-        own: false,
     };
     pub const WRITE: Need = Need {
         right: Role::Write,
         login: false,
-        own: false,
-    };
-    /// Legacy: the route's handler refuses by itself, in its own order
-    /// and words, as it does today; the rule lets its requests go on.
-    /// Only npm's unpublish at a revision is declared so, a named row of
-    /// the rights tests (its stale revision told before the rights,
-    /// R3), which a later change declares by the rule. OCI's registry
-    /// declares no routes: pkgpod-oci asks the rule itself, its own gate
-    /// (its names first, R7).
-    pub const OWN: Need = Need {
-        right: Role::Read,
-        login: false,
-        own: true,
     };
 
     /// This need, of a logged-in caller.
@@ -85,11 +69,6 @@ impl Need {
     /// more.
     pub fn writes(self) -> bool {
         self.right >= Role::Write
-    }
-
-    /// Whether the route's handler refuses by itself ([`Need::OWN`]).
-    pub const fn own(self) -> bool {
-        self.own
     }
 }
 
@@ -132,11 +111,8 @@ impl Refusal {
 }
 
 /// The rule, in its order: whether the request goes on to its
-/// route's handler (under [`Need::OWN`], always: the handler decides).
+/// route's handler.
 pub fn decide(g: &Gate) -> Result<(), Refusal> {
-    if g.need.own {
-        return Ok(());
-    }
     let Some(role) = g.role else {
         return Err(if g.anonymous {
             Refusal::Unauthenticated
@@ -823,27 +799,11 @@ mod tests {
         }
     }
 
-    /// A route whose handler refuses by itself goes on, whoever asks.
+    /// A need writes from write up, whether it needs a login or not.
     #[test]
-    fn rights_own_leaves_the_refusal_to_the_handler() {
-        for role in [None, Some(Role::Read), Some(Role::Write)] {
-            for anonymous in [true, false] {
-                for kind in [Kind::Hosted, Kind::Proxy, Kind::Group] {
-                    for labelled in [true, false] {
-                        let g = Gate {
-                            role,
-                            anonymous,
-                            need: Need::OWN,
-                            kind,
-                            labelled,
-                        };
-                        assert_eq!(decide(&g), Ok(()), "{g:?}");
-                    }
-                }
-            }
-        }
-        assert!(Need::OWN.own() && !Need::READ.own() && !Need::WRITE.own());
-        assert!(!Need::OWN.writes() && !Need::READ.writes() && Need::WRITE.writes());
+    fn rights_a_need_writes_or_needs_a_login() {
+        assert!(!Need::READ.writes() && Need::WRITE.writes());
+        assert!(!Need::READ.logged_in().writes() && Need::WRITE.logged_in().writes());
         assert_eq!(
             Need::READ.logged_in(),
             Need {

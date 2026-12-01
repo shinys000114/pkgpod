@@ -321,11 +321,9 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   write to a proxy, a group or a label, 403 to other writes without
   the right. The dispatch asks it before `serve`, and refuses in the
   format's words (its `pkgpod_proto::Refuse`, the row's
-  `.refusals(...)`) or the server's, as the route says. A route whose
-  handler still refuses by itself, in its own order, is legacy
-  (`Need::OWN`): each is a named row of the rights tests, which a
-  later change moves to the rule. OCI's registry (`/v2/`) asks the
-  rule itself.
+  `.refusals(...)`) or the server's, as the route says. No handler
+  refuses by itself what the rule decides. OCI's registry (`/v2/`)
+  asks the rule itself, before it looks at an image's name.
 - Uploads go to the store with `Host::store_body` (with a size limit),
   then into a version with `engine().upload`, `upload_batch` or
   `change`, inside `tokio::task::spawn_blocking`, and are recorded with

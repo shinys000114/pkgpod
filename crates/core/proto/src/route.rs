@@ -6,12 +6,11 @@
 //! ([`Credential`]) and whose words its refusals are in ([`Words`]).
 //!
 //! Some declarations keep an answer of today that the rule would give
-//! otherwise: a handler that refuses by itself ([`Need::OWN`], npm's
-//! stale revision, R3), the server's words where the format has its
-//! own ([`Words::Server`]), a format's words that are the server's for
-//! one refusal ([`crate::refuse::Refuse`]). Each is a named row of the
-//! rights tests below (R1 to R10), which a later change flips to the
-//! rule on purpose.
+//! otherwise: the server's words where the format has its own
+//! ([`Words::Server`]), a format's words that are the server's for one
+//! refusal ([`crate::refuse::Refuse`]). Each quirk is a named row of
+//! the rights tests below (R1 to R10): those done are the rule's now,
+//! the others answered as today until a change flips them on purpose.
 
 use crate::gate::{Gate, Need, Role};
 use crate::refuse::{Refuse, Server};
@@ -230,104 +229,64 @@ mod tests {
         ))
     }
 
-    /// The requests of the corpus (tools/replay) answered today
-    /// otherwise than the rule would, each declared as it is answered
-    /// today, one row per quirk: what the gate does with today's
-    /// declaration gives today's answer, and the rule's declaration,
-    /// which a later change flips the row to, another, on purpose.
+    /// The requests of the corpus (tools/replay) that were answered
+    /// otherwise than the rule would, one row per quirk: a row done is
+    /// answered by the rule now, through its route as declared today;
+    /// one still open (R5) as it is answered today, which a later
+    /// change flips on purpose.
     #[test]
     fn rights_quirks_are_answered_as_today() {
         use Kind::*;
         let (r, w) = (Some(Role::Read), Some(Role::Write));
-        let own = Route::new(Need::OWN);
         let write = Route::new(Need::WRITE);
         let read = Route::new(Need::READ);
-        // (row, request of the corpus, today's declaration, role,
-        // anonymous, kind, today's status, the rule's declaration, the
-        // rule's refusal)
-        type Row = (
-            &'static str,
-            &'static str,
-            Route,
-            Option<Role>,
-            bool,
-            Kind,
-            u16,
-            Route,
-            Refusal,
-        );
-        let gated: &[Row] = &[
-            // R3: npm's stale revision is told before the rights (409).
+
+        // R3 (done): npm's unpublish or deprecation at a revision (a PUT
+        // or a DELETE of <pkg>/-rev/<rev>) writes, as its other changes
+        // do: the gate refuses an anonymous reader (401) and a reader
+        // who logged in (403) before the handler reads the package, and
+        // only a caller who may write is told the revision is stale
+        // (the handler's 409). Pinned by npm's declared routes and the
+        // e2e test npm_stale_rev_is_told_only_to_a_writer.
+        for (case, role, anonymous, want) in [
+            ("npm unpublish anon", r, true, Err(Refusal::Unauthenticated)),
+            ("npm unpublish reader", r, false, Err(Refusal::Forbidden)),
+            ("npm unpublish writer", w, false, Ok(())),
+        ] {
+            assert_eq!(
+                decide(&write.gate(role, anonymous, Hosted, false)),
+                want,
+                "R3 {case}"
+            );
+        }
+
+        // R7 (done): OCI's registry declares no routes; pkgpod-oci's own
+        // gate (its protocol's `handle`) asks the rule, a GET or a HEAD
+        // a read and any other method a write, before it looks at the
+        // image's name: one without a role is refused as at any name
+        // (401 anonymous, 404 logged in), and only a caller the gate
+        // lets through is told a name is not an image's (the handler's
+        // 400). Pinned by the e2e test
+        // oci_name_invalid_only_after_the_rights.
+        for (case, role, anonymous, want) in [
             (
-                "R3",
-                "npm unpublish anon",
-                own,
-                r,
-                true,
-                Hosted,
-                409,
-                write,
-                Refusal::Unauthenticated,
-            ),
-            (
-                "R3",
-                "npm unpublish reader",
-                own,
-                r,
-                false,
-                Hosted,
-                409,
-                write,
-                Refusal::Forbidden,
-            ),
-            // R7: OCI's registry declares no routes; pkgpod-oci's own
-            // gate (its protocol's `handle`), which `own` stands for
-            // here, refuses a name that is not an image's before it asks
-            // the rule (400), which tells an outsider the repository is
-            // there; `read` is the rule's declaration a later change
-            // gives that gate.
-            (
-                "R7",
                 "oci /v2/opriv/App/manifests/1 anon",
-                own,
                 None,
                 true,
-                Hosted,
-                400,
-                read,
-                Refusal::Unauthenticated,
+                Err(Refusal::Unauthenticated),
             ),
             (
-                "R7",
                 "oci /v2/opriv/App/manifests/1 noone",
-                own,
                 None,
                 false,
-                Hosted,
-                400,
-                read,
-                Refusal::Hidden,
+                Err(Refusal::Hidden),
             ),
-        ];
-        for &(row, case, today, role, anonymous, kind, status, rule, refusal) in gated {
-            // Today: the gate lets it go on, and the handler answers.
-            assert!(today.need.own(), "{row} {case}");
+            ("oci /v2/opriv/App/manifests/1 reader", r, false, Ok(())),
+        ] {
             assert_eq!(
-                decide(&today.gate(role, anonymous, kind, false)),
-                Ok(()),
-                "{row} {case}: the gate refuses what the handler answers {status} today"
-            );
-            // Flipped: the rule answers, and otherwise than today.
-            assert!(!rule.need.own(), "{row} {case}");
-            assert_eq!(
-                decide(&rule.gate(role, anonymous, kind, false)),
-                Err(refusal),
-                "{row} {case}"
-            );
-            assert_ne!(
-                refusal.status(),
-                status,
-                "{row} {case}: the flip changes nothing"
+                decide(&read.gate(role, anonymous, Hosted, false)),
+                want,
+                "R7 {case}"
             );
         }
 
@@ -356,7 +315,6 @@ mod tests {
                 write.label(Label::Leading).credential(key),
             ),
         ] {
-            assert!(!route.need.own(), "R1 {case}");
             assert_eq!(
                 decide(&route.gate(r, true, Hosted, false)),
                 Err(Refusal::Unauthenticated),
@@ -377,7 +335,6 @@ mod tests {
 
         // R4 (done): npm's dist-tag writes are the rule's, as other
         // writes are: an anonymous reader is asked to log in.
-        assert!(!write.need.own(), "R4");
         assert_eq!(
             decide(&write.gate(r, true, Hosted, false)),
             Err(Refusal::Unauthenticated),
@@ -448,7 +405,6 @@ mod tests {
         // and the e2e test nuget_key_label_is_taken_with_the_key_s_role.
         let p = rel("@first/index.json");
         let nuget = read.label(Label::Leading).credential(key);
-        assert!(!nuget.need.own(), "R8");
         assert_eq!(
             nuget.label.of(&p, r),
             Some("first"),

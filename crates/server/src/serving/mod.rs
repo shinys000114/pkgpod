@@ -922,8 +922,6 @@ fn read_through(
 /// proxy's or a group's write in its format's own for that path, where
 /// it has some: [`read_through`]), the refused request's body read first
 /// at every kind of repository ([`drained`]), as for a label not there.
-/// A legacy route ([`pkgpod_proto::Need::OWN`]) goes on to its handler,
-/// which refuses by itself as it does today.
 pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Response {
     let method = req.method().clone();
     let (handler, route) = routed(app.registry, &at.served.repo, &method, &at.rel);
@@ -2277,9 +2275,8 @@ mod tests {
     /// read and their writes write, npm's own endpoints too (whose
     /// refusal is its 404 to who logged in), but `npm audit`'s POSTs,
     /// queries npm's protocol answers there as reads; a format's protocol
-    /// declares its own (legacy where it still refuses by itself). The
-    /// tree's refusals are in the server's words, a proxy's and a
-    /// group's in the format's.
+    /// declares its own. The tree's refusals are in the server's words, a
+    /// proxy's and a group's in the format's.
     #[test]
     fn rights_dispatch_picks_the_declared_route() {
         use Kind::*;
@@ -2292,7 +2289,7 @@ mod tests {
             Method::POST,
             Method::DELETE,
         );
-        let (read, write, own) = (Need::READ, Need::WRITE, Need::OWN);
+        let (read, write) = (Need::READ, Need::WRITE);
         let (fmt, server) = (Words::Format, Words::Server);
         // (format, kind, method, path, handler, need, label, words)
         type Row<'a> = (
@@ -2553,16 +2550,6 @@ mod tests {
             (
                 "probe",
                 Hosted,
-                &delete,
-                "@first/a",
-                "protocol",
-                own,
-                Label::None,
-                fmt,
-            ),
-            (
-                "probe",
-                Hosted,
                 &get,
                 "plain/a",
                 "protocol",
@@ -2588,12 +2575,11 @@ mod tests {
     /// Every format's protocol declares its routes as they are answered
     /// today, matched as its handler matches them (method guards too),
     /// past a leading label where it takes one: what needs read, what
-    /// writes, a login (NuGet's every method but a read writes, as its
-    /// handler refused them); the routes whose handler still refuses by
-    /// itself (R3: legacy, which a later change flips); where a label
-    /// is taken (Go's and RPM's where they took one, R10), and whose
-    /// words a refusal is in (the server's at the notes the server
-    /// writes at a repository's address, and at the formats whose
+    /// writes (npm's unpublish at a revision too, R3), a login (NuGet's
+    /// every method but a read writes, as its handler refused them);
+    /// where a label is taken (Go's and RPM's where they took one, R10),
+    /// and whose words a refusal is in (the server's at the notes the
+    /// server writes at a repository's address, and at the formats whose
     /// handlers were refused in them); and a credential of the format's
     /// (NuGet's key at every route of a feed, its note too: R8).
     #[test]
@@ -2726,7 +2712,6 @@ mod tests {
             let need = match need {
                 "read" => Need::READ,
                 "write" => Need::WRITE,
-                "own" => Need::OWN,
                 "login" => Need::READ.logged_in(),
                 _ => panic!("{line}"),
             };
@@ -2941,11 +2926,10 @@ mod tests {
     /// the gate refuses in the format's words, with its challenge, but
     /// where the route says the server's; a label is taken for a caller
     /// with a role, its version handed on, and one not there is not
-    /// found; a write to a label is refused before the role; a legacy
-    /// route reaches its handler whoever asks. A signed URL lets a
-    /// caller without a role read what it signs, its label taken (the
-    /// path signed is the one asked, label and all); a caller with a
-    /// role has no signature looked at.
+    /// found; a write to a label is refused before the role. A signed
+    /// URL lets a caller without a role read what it signs, its label
+    /// taken (the path signed is the one asked, label and all); a caller
+    /// with a role has no signature looked at.
     #[tokio::test(flavor = "multi_thread")]
     async fn rights_dispatch_gates_a_declared_protocol_route() {
         let d = tempfile::tempdir().unwrap();
@@ -3114,16 +3098,6 @@ mod tests {
                 200,
                 None,
                 "POST / label None version Some(1)",
-            ),
-            (
-                "legacy, no role",
-                None,
-                false,
-                Method::DELETE,
-                "@first/a",
-                200,
-                None,
-                "DELETE /@first/a label None version Some(1)",
             ),
             (
                 "in the server's words",
