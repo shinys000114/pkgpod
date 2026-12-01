@@ -2,14 +2,15 @@
 """npm: hosted public and private (two versions, a scoped package, a
 dist-tag, a label), a proxy of the stub, a group; public groups (of
 public members with a proxy first, of a private member first, of a
-proxy whose upstream fails first)."""
+proxy whose upstream fails first); a proxy that asks the stub again at
+every read."""
 
 import base64
 import hashlib
 import json
 import re
 
-from core import PROXY_KEPT, UP, IDENTS, auth_header, group_badges, request, times
+from core import PROXY_KEPT, UP, IDENTS, Upstream, auth_header, group_badges, request, times
 
 NAME = "npm"
 # The paths of npm's answers, which may hold the run's times.
@@ -354,6 +355,64 @@ def group_kept_reads(c, who):
           {"If-None-Match": "{npm group ngall/hello/-/hello-7.0.0.tgz %s.etag}" % who})
 
 
+# ---- a proxy that asks again -----------------------------------------------
+
+# The stub's third registry, behind nrenew, a proxy that keeps nothing
+# fresh (metadata_minutes=0): every read of a packument asks it again,
+# with the validators it came with. renew-pkg's has an ETag and a
+# Last-Modified, and is answered 304 to its ETag (the copy kept is
+# served), and afresh to anything else; changed-pkg is 1.0.0 to who
+# asks afresh, 2.0.0 (changed since) to who asks again with 1.0.0's
+# ETag, and 304 to 2.0.0's. What the proxy sent is in the stub's log.
+RENEW_LM = "Mon, 02 Nov 2026 10:00:00 GMT"
+RENEW_DOC = npm_doc("renew-pkg", "1.0.0", b"renew 1.0.0",
+                    tarball=f"http://127.0.0.1:{UP}/npm-r/renew-pkg/-/renew-pkg-1.0.0.tgz")
+CHANGED_DOCS = {v: npm_doc("changed-pkg", v, f"changed {v}".encode(),
+                           tarball=f"http://127.0.0.1:{UP}/npm-r/changed-pkg/-/"
+                                   f"changed-pkg-{v}.tgz") for v in ("1.0.0", "2.0.0")}
+
+
+def renew_stub(method, path, auth, bearer):
+    inm = Upstream.now.headers.get("If-None-Match")
+    js = {"Content-Type": "application/json"}
+    if path == "/npm-r/renew-pkg":
+        if inm == '"r1"':
+            return 304, {"ETag": '"r1"'}, b""
+        return 200, dict(js, **{"ETag": '"r1"', "Last-Modified": RENEW_LM}), RENEW_DOC
+    if path == "/npm-r/changed-pkg":
+        if inm == '"c2"':
+            return 304, {"ETag": '"c2"'}, b""
+        if inm == '"c1"':
+            return 200, dict(js, ETag='"c2"'), CHANGED_DOCS["2.0.0"]
+        return 200, dict(js, ETag='"c1"'), CHANGED_DOCS["1.0.0"]
+    return None
+
+
+def seed_renew(p, fx):
+    p.cli("repo", "create", "nrenew", "-f", "npm", "-k", "proxy", "-s",
+          f"upstream=http://127.0.0.1:{UP}/npm-r/", "-s", "public=true", "-s",
+          "metadata_minutes=0")
+
+
+def renew_reads(c, who):
+    # Each read asks the stub again: anon's first renew-pkg fetches it,
+    # every later one is answered 304 by the stub and served as kept (by
+    # GET, HEAD, with the caller's own If-None-Match, its dist-tags);
+    # changed-pkg is 1.0.0 to anon's first read, 2.0.0 to its second
+    # (fetched again: the stub's changed since), then 2.0.0 as kept.
+    b = "/nrenew"
+    add = c.add
+    add(f"npm nrenew renew-pkg {who}", who, "GET", f"{b}/renew-pkg")
+    add(f"npm nrenew renew-pkg again {who}", who, "GET", f"{b}/renew-pkg")
+    add(f"npm nrenew renew-pkg HEAD {who}", who, "HEAD", f"{b}/renew-pkg")
+    add(f"npm nrenew renew-pkg inm {who}", who, "GET", f"{b}/renew-pkg",
+        {"If-None-Match": "{npm nrenew renew-pkg %s.etag}" % who})
+    add(f"npm nrenew renew-pkg dist-tags {who}", who, "GET",
+        f"{b}/-/package/renew-pkg/dist-tags")
+    add(f"npm nrenew changed-pkg {who}", who, "GET", f"{b}/changed-pkg")
+    add(f"npm nrenew changed-pkg again {who}", who, "GET", f"{b}/changed-pkg")
+
+
 def mask(masker):
     def answer(path, hd, body, after_writes, etag):
         if re.match(TIMES, path):
@@ -363,11 +422,11 @@ def mask(masker):
     return answer
 
 
-FUZZ = (["npub", "npriv", "nproxy", "ngroup", "ngall", "ngmix", "ngfail"],
+FUZZ = (["npub", "npriv", "nproxy", "ngroup", "ngall", "ngmix", "ngfail", "nrenew"],
         ["hello", "@team", "lib", "@team%2flib", "-", "ping", "whoami", "v1", "search",
          "package", "dist-tags", "label", "first", "-rev", "1-x", "hello-1.0.0.tgz",
          "1.0.0", "latest", "up-pkg", "x", "sec-only", "5.0.0", "hello-7.0.0.tgz",
-         "hidden-pkg"])
+         "hidden-pkg", "renew-pkg", "changed-pkg"])
 FUZZ_WRITABLE = True
 
 PARTS = [
@@ -391,6 +450,10 @@ PARTS = [
     ("writes", 260, group_writes),
     ("after", 110, group_after),
     ("reads", 220, group_kept_reads),
+    # A proxy that asks its upstream again at each read.
+    ("seed", 220, seed_renew),
+    ("stub", 150, renew_stub),
+    ("reads", 260, renew_reads),
     # npm keeps when each version was published (its packument's time,
     # in the tree too) and a search says when it was made.
     ("rule", 40, ("npm times", "timestamps at or after the seed in npm answers (same length; a "

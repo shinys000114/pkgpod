@@ -111,13 +111,25 @@ class Upstream(http.server.BaseHTTPRequestHandler):
     # (method, path, auth, bearer) to (status, headers, body), or to None
     # for a path that is not its.
     answers = []
+    # The request being answered, on its own thread (the server answers
+    # each on one): `headers`, for an answer that looks at more than its
+    # four arguments (a conditional request's validators).
+    now = threading.local()
+    # The validators a proxy asking again sends: logged with the request
+    # where it sent any.
+    VALIDATORS = ("If-None-Match", "If-Modified-Since")
 
     def handle_one(self, head_only):
         path = self.path.split("?")[0]
         auth = self.headers.get("Authorization", "")
         bearer = getattr(self.server, "bearer", False)
-        Upstream.log.append([self.server.server_port, self.command, self.path,
-                             auth.split(" ")[0] if auth else "-"])
+        Upstream.now.headers = self.headers
+        entry = [self.server.server_port, self.command, self.path,
+                 auth.split(" ")[0] if auth else "-"]
+        sent = [f"{k}: {self.headers[k]}" for k in Upstream.VALIDATORS if k in self.headers]
+        if sent:
+            entry.append(sent)
+        Upstream.log.append(entry)
         for answer in Upstream.answers:
             got = answer(self.command, path, auth, bearer)
             if got is not None:
