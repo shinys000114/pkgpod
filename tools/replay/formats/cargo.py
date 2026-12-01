@@ -241,12 +241,13 @@ def seed_groups(p, fx):
               "-s", "public=true")
 
 
-# What a cargo group is asked: its address (First); the config (First,
-# with the group's own rights and addresses); an index file and a
-# download (Name, lower-cased: the first member that has the crate
-# answers alone), of each member's version, a name a proxy excludes;
-# the search (Search: every member's hits, with paging parameters;
-# without a query, First); a label (Nothing).
+# What a cargo group is asked: its address, with the slash and without
+# (Note: the group's own, naming no member); the config (CargoConfig:
+# the group's own rights and addresses, asked of no member); an index
+# file and a download (Name, lower-cased: the first member that has the
+# crate answers alone), of each member's version, a name a proxy
+# excludes; the search (Search: every member's hits, with paging
+# parameters, and without a query); a label (Nothing).
 GROUP_READS = ("", "/", "/index/config.json", "/index/", f"/index/{HP}", "/index/he/ll/Hello_pod",
                "/index/he/ll/HELLO_POD", f"/index/{cargo_index_file('other-crate')}",
                f"/index/{cargo_index_file('sec_only')}", f"/index/{cargo_index_file('up-pkg')}",
@@ -283,8 +284,9 @@ def group_reads(c, who):
 
 
 def group_writes(c, who):
-    # Writes to each group, read back: refused (405 naming its first
-    # member, or as the caller may not read the group).
+    # Writes to each group, read back: refused (405 in the group's own
+    # words, the same to every caller; or as the caller may not read
+    # the group).
     for g in ["cgroup"] + [g for g, _ in GROUPS]:
         b = f"/{g}"
         y = f"{b}/api/v1/crates/hello_pod/1.0.0"
@@ -321,10 +323,10 @@ def group_kept_reads(c, who):
 
 
 def group_config_heads(c, who):
-    # The config by HEAD: the group reads its first member's answer as
-    # JSON to put its own rights in, and a hosted member answers a HEAD
-    # with no body (cgroup's cpub, cgmix's csec), a proxy with its own
-    # config whole (cgall's cgup, cgfail's c500).
+    # The config by HEAD: the group's own, asked of no member, the
+    # GET's headers with no body (its first member's, a hosted one's,
+    # cgroup's cpub and cgmix's csec, or a proxy's, cgall's cgup and
+    # cgfail's c500, would name that member's address).
     for g in ["cgroup"] + [g for g, _ in GROUPS]:
         c.add(f"cargo group {g} HEAD config {who}", who, "HEAD", f"/{g}/index/config.json")
 

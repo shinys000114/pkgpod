@@ -268,7 +268,8 @@ def seed_groups(p, fx):
               "-s", "public=true")
 
 
-# What a PyPI group is asked: its address (First); the project list
+# What a PyPI group is asked: its address, with the slash and without
+# (Note: the group's own, naming no member); the project list
 # (PypiRoot, without the slash a redirect); a project's page and files
 # (Name, by the normalized name: the first member that has the project
 # answers alone), a name a proxy excludes; what is no project (First);
@@ -334,8 +335,9 @@ def group_writes_of(c, who, g):
 
 
 def group_writes(c, who):
-    # Writes to each group, read back: refused (405 naming its first
-    # member, or as the caller may not read the group).
+    # Writes to each group, read back: refused (405 in the group's own
+    # words, the same to every caller; or as the caller may not read
+    # the group).
     for g in ["pgroup"] + [g for g, _ in GROUPS]:
         group_writes_of(c, who, g)
 
@@ -381,8 +383,9 @@ PGBAD_ASKED = {"/", "/simple/", "/simple/hello-world/", f"/files/hello-world/{W1
 def bad_group_reads(c, who):
     # pgbad as the other groups are asked; its page again with the ETag
     # of ppub's, which it would answer were pnone not first (pgbad's
-    # gives none). Every group's project list (made of its members',
-    # with no ETag) again with ppub's list's ETag and with a later time.
+    # 502 gives none). Every group's project list (made of its members',
+    # with an ETag of the page it sends) again with ppub's list's ETag,
+    # another page's, and with a later time (none to compare it with).
     group_asked(c, who, "pgbad", PGBAD_ASKED, "{pypi ppub/simple/hello-world/ %s.etag}" % who)
     for g in ["pgroup"] + [g for g, _ in GROUPS] + ["pgbad"]:
         for name, h in (("inm", {"If-None-Match": "{pypi ppub/simple/ %s.etag}" % who}),
@@ -391,8 +394,8 @@ def bad_group_reads(c, who):
 
 
 def bad_group_writes(c, who):
-    # Writes to pgbad, read back: refused (405 naming ppub, the first
-    # member that keeps versions).
+    # Writes to pgbad, read back: refused (405 in the group's own words,
+    # as the other groups'), the reads 502 (pnone first).
     group_writes_of(c, who, "pgbad")
 
 

@@ -766,13 +766,13 @@ def seed_groups(p, fx):
               "-s", f"public={public}")
 
 
-# What a Maven group is asked: its address (First without the slash,
-# Listing with it); listings (every member's entries); an artifact's
-# metadata and checksums, a SNAPSHOT's, a group's of its plugins, a
-# file and its checksums (Name, the artifact's directory: the first
-# member that has its metadata answers alone), of each member's
-# version, names a proxy excludes; what names no artifact (First); a
-# label (Nothing).
+# What a Maven group is asked: its address (Slash without the slash, a
+# redirect to it; Listing with it); listings (every member's entries);
+# an artifact's metadata and checksums, a SNAPSHOT's, a group's of its
+# plugins, a file and its checksums (Name, the artifact's directory:
+# the first member that has its metadata answers alone), of each
+# member's version, names a proxy excludes; what names no artifact
+# (First); a label (Nothing).
 GROUP_READS = (
     "", "/", "/org/acme/", "/org/acme", f"/{HELLO}/", f"/{HELLO}", f"/{HELLO}/1.0.0/",
     "/missing/", f"/{HELLO}/maven-metadata.xml", f"/{HELLO}/maven-metadata.xml.sha1",
@@ -805,8 +805,9 @@ def group_reads(c, who):
 
 
 def group_writes(c, who):
-    # Writes to each group, read back: refused (405 naming its first
-    # member, or as the caller may not read the group).
+    # Writes to each group, read back: refused (405 in the group's own
+    # words, the same to every caller; or as the caller may not read
+    # the group).
     a = f"wg-{who}"
     for g, _, _ in GROUPS:
         b = f"/{g}"

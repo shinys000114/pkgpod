@@ -200,12 +200,14 @@ def seed_groups(p, fx):
               "-s", "public=true")
 
 
-# What a Go group is asked: its address (First); a module's list, info,
+# What a Go group is asked: its address, with the slash and without
+# (Note: the group's own, naming no member); a module's list, info,
 # mod, zip and latest (Name, the path before @v or @latest: the first
 # member that has the module answers alone), of each member's version,
 # escaped, a module a proxy excludes; what names no module (First); a
-# label at each place (Nothing first and alone; else part of the
-# module's path, asked of the members as one).
+# label at each place (Nothing: first, alone, or anywhere before @v or
+# @latest, as a module path holds no '@'; after @v it is a version of
+# the module, Name).
 GROUP_READS = ("", "/", f"{H}/list", f"{H}/v1.0.0.info", f"{H}/v1.0.0.mod", f"{H}/v1.0.0.zip",
                f"{H}/v1.5.0.info", f"{H}/v1.7.0.info", f"{H}/v1.7.0.zip",
                "/example.com/hello/@latest", "/example.com/!upper/@v/list",
@@ -241,8 +243,9 @@ def group_reads(c, who):
 
 def group_writes(c, who):
     octet = {"Content-Type": "application/octet-stream"}
-    # Writes to each group, read back: refused (405 naming its first
-    # member, or as the caller may not read the group).
+    # Writes to each group, read back: refused (405 in the group's own
+    # words, the same to every caller; or as the caller may not read
+    # the group).
     for g in ["ggroup"] + [g for g, _ in GROUPS]:
         b = f"/{g}"
         m = f"example.com/wg{who}"

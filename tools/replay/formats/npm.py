@@ -251,13 +251,15 @@ def seed_groups(p, fx):
               "-s", "public=true")
 
 
-# What an npm group is asked: its address (First: a member's note); a
-# package (Name: the first member that has it answers alone; hello is
-# in every member, of a version of each), its versions and tarballs, a
-# scoped one, a name a proxy excludes; npm's own endpoints (First); the
-# search (Search: every member's hits; with paging parameters, at its
-# address with the slash, without a query); a label (Nothing), and a
-# label where a scope would be (a scoped package's name).
+# What an npm group is asked: its address, with the slash and without
+# (Note: the group's own, naming no member); a package (Name: the first
+# member that has it answers alone; hello is in every member, of a
+# version of each), its versions, tarballs and dist-tags, a scoped one,
+# a name a proxy excludes; npm's own endpoints (First); the search
+# (Search: every member's hits; with paging parameters, at its address
+# with the slash, without a query); a label (Nothing), and a label
+# where a scope would be (with a name after it, a scoped package's
+# name; alone, Nothing).
 GROUP_READS = ("", "/", "/hello", "/hello/1.0.0", "/hello/latest", "/hello/5.0.0",
                "/hello/-/hello-1.0.0.tgz", "/hello/-/hello-5.0.0.tgz", "/hello/-/hello-7.0.0.tgz",
                "/@team%2flib", "/@team/lib", "/@team%2flib/-/lib-1.0.0.tgz", "/sec-only",
@@ -297,8 +299,9 @@ def group_reads(c, who):
             for rel in ("/-/v1/search/", "/-/v1/search?text=hello"):
                 add(f"npm group {g} HEAD {rel} {who}", who, "HEAD", b + rel)
     groups = ["ngroup"] + [g for g, _ in GROUPS]
-    # dist-tags of each name (First today), of one only a later member
-    # or the proxy has, a private member's, a scoped one, none.
+    # dist-tags of each name (Name: the member's that has the package,
+    # as its packument), of one only a later member or the proxy has, a
+    # private member's, a scoped one, none.
     for g in groups:
         for name in ("up-pkg", "sec-only", "@team%2flib", "nope-pkg"):
             add(f"npm group {g}/-/package/{name}/dist-tags {who}", who, "GET",
@@ -308,9 +311,10 @@ def group_reads(c, who):
 
 def group_writes(c, who):
     js = JS
-    # Writes to each group, read back: refused (405 naming its first
-    # member, 404 under /-/ as a hosted registry's own endpoints, or as
-    # the caller may not read the group).
+    # Writes to each group, read back: refused (405 in the group's own
+    # words, npm's JSON, the same to every caller; 404 under /-/ as a
+    # hosted registry's own endpoints; or as the caller may not read the
+    # group).
     for g in ALL:
         b = f"/{g}"
         name = f"wg-{who}"

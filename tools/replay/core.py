@@ -301,8 +301,9 @@ def group_badges(c, fmt, who, groups, package):
     """Each group's badges as `who` reads them: its status, its count, a
     package's version and a version with no package, and its status by
     HEAD (not its downloads: counted as the server writes them, every
-    few seconds). A group shows its own catalog there today, which holds
-    nothing."""
+    few seconds). A group's badges, every kind, say "group of N" (the
+    version badge with the package's name as its label): it holds
+    nothing of its own, and looks no name up."""
     for g in groups:
         for kind, q in (("status", ""), ("packages", ""), ("version", "?package=" + package),
                         ("version", "")):
@@ -314,7 +315,8 @@ def group_badges(c, fmt, who, groups, package):
 
 # ---- what is compared, and what is masked ---------------------------------
 
-# A time in an npm, Go or cargo answer.
+# A time as a JSON string, in an answer of a format that keeps times
+# so (see times).
 STAMP = re.compile(rb'"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)"')
 HOST_TIME = re.compile(rb"(version \d+ \xc2\xb7 )(\d{4}-\d\d-\d\d \d\d:\d\d)<")
 
@@ -340,8 +342,8 @@ class Masker:
     def __init__(self, seed_time, rules, masks, times):
         self.counts = {name: 0 for name, _ in rules}
         self.seed_time = seed_time
-        # Etags of whole npm, Go and cargo answers, as sent: without the
-        # run's times, and with them.
+        # Etags of whole answers of the formats' TIMES paths, as sent:
+        # without the run's times, and with them.
         self.plain = set()
         self.timed = set()
         self.times = times
@@ -363,11 +365,11 @@ class Masker:
         return out, hit
 
     def part(self, hd, body, hit, after_writes, etag):
-        """`hd` and `body` of an npm, Go or cargo answer (`etag` as it was
-        sent): a whole one's etag is noted, as of a body with the run's
-        times or without; one that is not whole (no body, or a range) is
-        masked after writes if a whole answer with the run's times had
-        its etag."""
+        """`hd` and `body` of an answer of a format's TIMES path (`etag`
+        as it was sent): a whole one's etag is noted, as of a body with
+        the run's times or without; one that is not whole (no body, or a
+        range) is masked after writes if a whole answer with the run's
+        times had its etag."""
         if etag is None:
             return hd, body
         if body and "content-range" not in dict(hd):
@@ -380,8 +382,8 @@ class Masker:
 
     def unknown_part(self, path, headers, body, after_writes):
         """Whether an answer after writes is a part (no body, or a range)
-        of an npm, Go or cargo body whose etag no whole answer has had:
-        whether that body holds the run's times is not known."""
+        of a body of a format's TIMES path whose etag no whole answer
+        has had: whether that body holds the run's times is not known."""
         h = dict(headers)
         path = served(path)
         return bool(after_writes and any(re.match(t, path) for t in self.times)
@@ -398,10 +400,10 @@ class Masker:
 
 
 def times(masker, rule, path, hd, body, after_writes, etag, also=()):
-    """An answer of a format that keeps times (npm, Go, cargo): the run's
-    times in its body masked, counted as `rule`, with the etag (and the
-    headers `also`) of an answer they were in; then taken as a part (see
-    Masker.part)."""
+    """An answer of a format that keeps times as JSON strings (STAMP):
+    the run's times in its body masked, counted as `rule`, with the etag
+    (and the headers `also`) of an answer they were in; then taken as a
+    part (see Masker.part)."""
     body, hit = masker.run_times(path, body)
     if hit:
         masker.counts[rule] += 1
@@ -583,9 +585,9 @@ PARTS = [
     # the same caller, without the range and the conditions) and keeps it
     # with the part, as "whole".
     ("rule", 130, ("parts of answers with times", "after writes, the etag and the bytes (not "
-                                                  "their length) of an npm, Go or cargo answer "
-                                                  "with no body or a range, if a whole answer "
-                                                  "with the run's times had that etag")),
+                                                  "their length) of an answer of a format's TIMES "
+                                                  "path with no body or a range, if a whole "
+                                                  "answer with the run's times had that etag")),
     ("mask", 10, mask_date),
     ("mask", 60, mask_host_index),
     ("fuzz sample", 80, b"{}"),

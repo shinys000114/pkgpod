@@ -169,11 +169,12 @@ def seed_groups(p, fx):
               "-s", f"public={public}")
 
 
-# What a files group is asked: its address (First without the slash,
-# Listing with it); listings (every member's entries, a files proxy's
-# from its upstream's; with a query; of a directory none has); files
-# (First: the first member's that does not answer 404, fpub's and fgup's
-# a.txt, fsec's), a link, a miss, the proxies' files; a label (Nothing).
+# What a files group is asked: its address (Slash without the slash, a
+# redirect to it; Listing with it); listings (every member's entries, a
+# files proxy's from its upstream's; with a query; of a directory none
+# has); files (First: the first member's that does not answer 404,
+# fpub's and fgup's a.txt, fsec's), a link, a miss, the proxies' files;
+# a label (Nothing).
 GROUP_READS = ("", "/", "/?sort=size&order=desc", "/dir", "/dir/", "/only/", "/v2/", "/missing/",
                "/a.txt", "/dir/dir_b.txt", "/latest/dir_b.txt", "/c.txt", "/big.bin",
                "/v2/x.txt", "/only/s.txt", "/up.txt", "/a.img", "/dir/b.img", "/missing",
@@ -205,8 +206,8 @@ def group_reads(c, who):
 
 
 def group_writes(c, who):
-    # Writes to each group, read back: refused (405 naming the first
-    # member that keeps versions, or none; or as the caller may not read
+    # Writes to each group, read back: refused (405 in the group's own
+    # words, the same to every caller; or as the caller may not read
     # the group).
     for g, _, _ in GROUPS:
         b = f"/{g}"
@@ -238,9 +239,10 @@ def group_kept_reads(c, who):
 
 
 def group_listing_conditionals(c, who):
-    # A group's listing gives no ETag or Last-Modified to send again
-    # (the listing inm above is sent for no one): each group's listing
-    # with If-None-Match of any and of another tag, and a later time.
+    # A group's listing, made anew for each request, has an ETag of the
+    # page it sends and no Last-Modified: each group's listing with
+    # If-None-Match of any (304) and of another tag, and a later time
+    # (no time to compare it with).
     for g, _, _ in GROUPS:
         for name, h in (("any", {"If-None-Match": "*"}),
                         ("other", {"If-None-Match": '"0123456789abcdef"'}),
