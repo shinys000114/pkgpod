@@ -277,7 +277,8 @@ NGROUP_ASKED = {"/up-pkg", "/nope-pkg", "/hello", "/hello/-/hello-1.0.0.tgz", "/
 def group_reads(c, who):
     add = c.add
     # The group's search by HEAD, at its address with the slash and with
-    # a query (see "npm group search length").
+    # a query: the GET's headers, its length too (the time the search
+    # holds is in whole seconds, of one length).
     for rel in ("/-/v1/search/", "/-/v1/search?text=hello"):
         add(f"npm ngroup HEAD {rel} {who}", who, "HEAD", f"/ngroup{rel}")
     abbrev = {"Accept": "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8"}
@@ -359,19 +360,6 @@ def mask(masker):
         if re.match(TIMES, path):
             also = ("content-length",) if "/-/v1/search" in path else ()
             hd, body = times(masker, "npm times", path, hd, body, after_writes, etag, also)
-        # A group's search says when it was asked, with as many digits
-        # of the nanoseconds as that time needs, so its length is the
-        # clock's; a HEAD of it has no body for "npm times" to find the
-        # time in. Its address with the slash is a search too. Its 401s
-        # and 404s are text/plain, with no Cache-Control; its 200 says
-        # "private" alone, or nothing where every member is public and
-        # the caller sent no credentials.
-        h = dict(hd)
-        if (re.match(r"/ng(roup|all|mix|fail)/-/v1/search(/|\?|$)", path) and not body
-                and h.get("content-type") == "application/json"
-                and h.get("cache-control", "private") == "private"):
-            masker.counts["npm group search length"] += 1
-            hd = [[k, "*" if k == "content-length" else v] for k, v in hd]
         return hd, body
     return answer
 
@@ -410,9 +398,6 @@ PARTS = [
                                "search's of any length, with its content-length), the etag of "
                                "an answer they were in, the root of an npm version made in the "
                                "run")),
-    ("rule", 41, ("npm group search length", "the content-length of a HEAD of an npm group's "
-                                             "search: the time it holds is the request's, of "
-                                             "any length")),
     ("mask", 30, mask),
     ("fuzz sample", 10, npm_doc("fz", "1.0.0", b"fz")),
     ("fuzz sample", 70, b'"1.0.0"'),
