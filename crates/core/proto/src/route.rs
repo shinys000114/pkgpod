@@ -346,44 +346,12 @@ mod tests {
                 write,
                 Refusal::Forbidden,
             ),
-            // R6: an OCI proxy's or group's write is refused as a hosted
-            // repository's (401, 403) before it is read through (405).
-            (
-                "R6",
-                "oci push oproxy anon",
-                own,
-                r,
-                true,
-                Proxy,
-                401,
-                write,
-                Refusal::ReadThrough,
-            ),
-            (
-                "R6",
-                "oci push oproxy noone",
-                own,
-                r,
-                false,
-                Proxy,
-                403,
-                write,
-                Refusal::ReadThrough,
-            ),
-            (
-                "R6",
-                "oci push ogroup reader",
-                own,
-                r,
-                false,
-                Group,
-                403,
-                write,
-                Refusal::ReadThrough,
-            ),
-            // R7: a name that is not an image's is refused before the
-            // rights (400), which tells an outsider the repository is
-            // there.
+            // R7: OCI's registry declares no routes; pkgpod-oci's own
+            // gate (its protocol's `handle`), which `own` stands for
+            // here, refuses a name that is not an image's before it asks
+            // the rule (400), which tells an outsider the repository is
+            // there; `read` is the rule's declaration a later change
+            // gives that gate.
             (
                 "R7",
                 "oci /v2/opriv/App/manifests/1 anon",
@@ -428,6 +396,12 @@ mod tests {
                 "{row} {case}: the flip changes nothing"
             );
         }
+
+        // R6 (done): pkgpod-oci's own gate asks the rule with its
+        // proxy's or group's kind, no longer a hosted repository's: an
+        // anonymous caller is asked to log in, any other told it is read
+        // through (pinned by pkgpod-oci's tests of that gate and by the
+        // e2e test oci_anon_write_to_a_proxy_or_group_and_a_reader_s).
 
         // R4 (done): npm's dist-tag writes are the rule's, as other
         // writes are: an anonymous reader is asked to log in.

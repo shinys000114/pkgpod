@@ -116,10 +116,12 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     }
     let method = req.method().clone();
     let r: Vec<&str> = a.rel.iter().map(String::as_str).collect();
-    // Publishing: an anonymous reader is refused 403 too (R1).
+    // Publishing: an anonymous reader is refused 403 too (R1), but at
+    // a label, where it is asked to log in first, as the rule asks.
     let writer = || -> Option<Response> {
         if a.labelled {
-            return Some(refused(&a, Refusal::LabelReadOnly));
+            let why = pkgpod_proto::gate::labelled_write(a.role, a.caller.anonymous());
+            return Some(refused(&a, why));
         }
         (a.role < Some(Role::Write)).then(|| refused(&a, Refusal::Forbidden))
     };

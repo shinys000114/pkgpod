@@ -879,11 +879,11 @@ pub async fn has_name(app: &Arc<App>, m: &Served, name: &str) -> Has {
 }
 
 /// A request to proxy `at`, which its route's rights let on (see
-/// [`crate::serving::serve_repo`]): a caller with a role, and a write
-/// only where its format answers it itself. Any other write is refused
-/// before, read through, in the proxy's own words, the same to every
-/// caller, as a group's: its upstream's address is not told to all who
-/// may read it.
+/// [`crate::serving::serve_repo`]): a read by a caller with a role.
+/// Every write is refused before, read through, in the proxy's own
+/// words, the same to every caller who may read it, as a group's (its
+/// upstream's address is not told to all who may read it), after an
+/// anonymous one is asked to log in.
 pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let r = at.served.repo.clone();
     // What it has not, in its format's words (npm's JSON at an npm
@@ -891,14 +891,11 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let lost = || crate::serving::not_found_in(&app, &r);
     let method = req.method().clone();
     if method != Method::GET && method != Method::HEAD {
-        // Its body read first, whatever the answer: else the connection
-        // is closed under a client still sending it.
+        // Never a write here, which the gate refuses: none is answered
+        // as a read. Its body read first: else the connection is closed
+        // under a client still sending it.
         crate::serving::drain(req).await;
-        // A write the format answers in its own words.
-        return match rules(&r.format).and_then(|x| x.own_write(&at.rel)) {
-            Some(res) => res.map(Body::new),
-            None => crate::serving::read_through_in(&app, &r),
-        };
+        return crate::serving::read_through_in(&app, &r);
     }
     if file_server(&r.format) {
         return files_serve(app, at, req).await;

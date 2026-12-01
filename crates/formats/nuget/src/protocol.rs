@@ -101,11 +101,17 @@ pub async fn handle(app: Arc<dyn Host>, mut a: Ask, req: Request) -> Response {
     let r: Vec<&str> = rel.iter().map(String::as_str).collect();
     let reading = method == Method::GET || method == Method::HEAD;
     if !reading {
+        // At a label, an anonymous caller is asked to log in first, as
+        // the rule asks.
         if a.labelled {
-            return text(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "a labelled version is read-only",
-            );
+            let why = pkgpod_proto::gate::labelled_write(a.role, a.caller.anonymous());
+            return match why {
+                pkgpod_proto::Refusal::Unauthenticated => unauthorized(),
+                _ => text(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "a labelled version is read-only",
+                ),
+            };
         }
         if a.role < Some(Role::Write) {
             return text(

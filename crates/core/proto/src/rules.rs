@@ -194,8 +194,11 @@ pub trait ProxyRules: Send + Sync {
     fn proxy_name(&self, name: &str) -> Option<String> {
         Some(name.to_string())
     }
-    /// The answer to a write at `rel` in the format's words, where the
-    /// format has one (else the proxy's own refusal).
+    /// What a write at `rel` is told in the format's words where the
+    /// format has some for that path (npm's own endpoints: its hosted
+    /// registry's 404), when the gate refuses it as read through (to a
+    /// caller who logged in: an anonymous one is asked to log in first);
+    /// else the proxy's refusal.
     fn own_write(&self, _rel: &[String]) -> Option<Response> {
         None
     }
@@ -267,8 +270,11 @@ pub trait GroupRules: Send + Sync {
     fn own(&self, _rel: &[String], _o: Own<'_>) -> Option<Response> {
         None
     }
-    /// The answer to a write at `rel` in the format's words, where the
-    /// format has one (else the group's own refusal).
+    /// What a write at `rel` is told in the format's words where the
+    /// format has some for that path (npm's own endpoints: its hosted
+    /// registry's 404), when the gate refuses it as read through (to a
+    /// caller who logged in: an anonymous one is asked to log in first);
+    /// else the group's refusal.
     fn own_write(&self, _rel: &[String]) -> Option<Response> {
         None
     }

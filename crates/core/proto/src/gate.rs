@@ -8,11 +8,15 @@
 //! 1. no role, anonymous: authentication required (401);
 //! 2. no role, logged in: as if the repository were not there (404);
 //! 3. the route needs a login and the caller is anonymous: 401;
-//! 4. a write to a proxy or a group: they are read through (405);
-//! 5. a write to a labelled version: labels are read only (405);
-//! 6. a role below the route's, anonymous: 401 (clients send their
-//!    credentials only after one);
+//! 4. a role below the route's, anonymous: 401 (clients send their
+//!    credentials only after one), before a write is told what is
+//!    read only;
+//! 5. a write to a proxy or a group: they are read through (405);
+//! 6. a write to a labelled version: labels are read only (405);
 //! 7. a role below the route's, logged in: 403.
+//!
+//! Anonymous is no user: a trusted publisher's token too, which may
+//! write where its rule lets it (rule 4 does not refuse it there).
 //!
 //! A route whose handler still refuses by itself, in its own order,
 //! declares [`Need::OWN`]: the rule lets its requests go on, and the
@@ -56,8 +60,9 @@ impl Need {
     /// and words, as it does today; the rule lets its requests go on.
     /// Each route declared so is a named row of the rights tests (an
     /// anonymous reader's write refused 403, npm's stale revision
-    /// before the rights, OCI's names and its proxies' and groups'
-    /// writes, NuGet's key), which a later change declares by the rule.
+    /// before the rights, NuGet's key), which a later change declares
+    /// by the rule. OCI's registry declares no routes: pkgpod-oci asks
+    /// the rule itself, its own gate (its names first, R7).
     pub const OWN: Need = Need {
         right: Role::Read,
         login: false,
@@ -138,20 +143,36 @@ pub fn decide(g: &Gate) -> Result<(), Refusal> {
     if g.need.login && g.anonymous {
         return Err(Refusal::Unauthenticated);
     }
+    let below = role < g.need.right;
+    if below && g.anonymous {
+        return Err(Refusal::Unauthenticated);
+    }
     if g.need.writes() && matches!(g.kind, Kind::Proxy | Kind::Group) {
         return Err(Refusal::ReadThrough);
     }
     if g.need.writes() && g.labelled {
         return Err(Refusal::LabelReadOnly);
     }
-    if role < g.need.right {
-        return Err(if g.anonymous {
-            Refusal::Unauthenticated
-        } else {
-            Refusal::Forbidden
-        });
+    if below {
+        return Err(Refusal::Forbidden);
     }
     Ok(())
+}
+
+/// The rule's refusal of a write to a labelled version of a hosted
+/// repository by a caller of role `role`: for the legacy handlers that
+/// refuse those writes themselves (R1), in the rule's order. An
+/// anonymous caller who may not write is asked to log in; any other is
+/// told the label is read only.
+pub fn labelled_write(role: Option<Role>, anonymous: bool) -> Refusal {
+    let g = Gate {
+        role,
+        anonymous,
+        need: Need::WRITE,
+        kind: Kind::Hosted,
+        labelled: true,
+    };
+    decide(&g).err().unwrap_or(Refusal::LabelReadOnly)
 }
 
 #[cfg(test)]
@@ -276,6 +297,9 @@ mod tests {
                 Ok(()),
                 None,
             ),
+            // An anonymous caller is asked to log in before it is told
+            // a proxy or a group is read through, which is told to one
+            // who logged in.
             (
                 "files proxy write, anonymous",
                 r,
@@ -283,8 +307,19 @@ mod tests {
                 Need::WRITE,
                 Proxy,
                 false,
-                405,
-                Err(Refusal::ReadThrough),
+                401,
+                Err(Refusal::Unauthenticated),
+                None,
+            ),
+            (
+                "files group fgall write, anonymous",
+                r,
+                true,
+                Need::WRITE,
+                Group,
+                false,
+                401,
+                Err(Refusal::Unauthenticated),
                 None,
             ),
             (
@@ -320,8 +355,9 @@ mod tests {
                 Ok(()),
                 None,
             ),
-            // OCI proxies and groups answer a write as any write before
-            // the rule: 401 or 403 by the role (R6).
+            // OCI's registry declares no routes: pkgpod-oci's own gate
+            // asks the rule with its repository's kind (R6, done), so its
+            // proxies and groups answer a write as the others do.
             (
                 "oci proxy push, anonymous",
                 r,
@@ -330,8 +366,8 @@ mod tests {
                 Proxy,
                 false,
                 401,
-                Err(Refusal::ReadThrough),
-                Some("R6"),
+                Err(Refusal::Unauthenticated),
+                None,
             ),
             (
                 "oci proxy push, writer",
@@ -340,9 +376,9 @@ mod tests {
                 Need::WRITE,
                 Proxy,
                 false,
-                403,
+                405,
                 Err(Refusal::ReadThrough),
-                Some("R6"),
+                None,
             ),
             (
                 "oci proxy push, admin",
@@ -362,9 +398,9 @@ mod tests {
                 Need::WRITE,
                 Group,
                 false,
-                403,
+                405,
                 Err(Refusal::ReadThrough),
-                Some("R6"),
+                None,
             ),
             (
                 "oci group push, admin",
@@ -432,11 +468,24 @@ mod tests {
                 Err(Refusal::Forbidden),
                 None,
             ),
-            // cargo refuses a write to a label before it looks at the
-            // role, as the rule does.
+            // A write to a label: an anonymous caller who may not write
+            // is asked to log in first; any other, a publisher's token
+            // that may write too, is told the label is read only before
+            // its role is looked at.
             (
                 "cargo labelled publish, anonymous",
                 r,
+                true,
+                Need::WRITE,
+                Hosted,
+                true,
+                401,
+                Err(Refusal::Unauthenticated),
+                None,
+            ),
+            (
+                "cargo labelled publish, publisher",
+                w,
                 true,
                 Need::WRITE,
                 Hosted,
@@ -555,23 +604,60 @@ mod tests {
         assert_eq!(decide(&g), Err(Refusal::Unauthenticated));
     }
 
+    /// A write to a proxy, a group or a label: an anonymous caller who
+    /// may not write is asked to log in before it is told what is read
+    /// only, which is told to one who logged in, whatever its role, and
+    /// to a publisher's token that may write; the legacy handlers'
+    /// label refusal is the same.
+    #[test]
+    fn rights_an_anonymous_writer_is_asked_to_log_in_first() {
+        use Kind::*;
+        let (r, w) = (Some(Role::Read), Some(Role::Write));
+        for (kind, labelled, read_only) in [
+            (Proxy, false, Refusal::ReadThrough),
+            (Group, false, Refusal::ReadThrough),
+            (Hosted, true, Refusal::LabelReadOnly),
+        ] {
+            for (role, anonymous, want) in [
+                (r, true, Refusal::Unauthenticated),
+                (w, true, read_only),
+                (r, false, read_only),
+                (w, false, read_only),
+                (Some(Role::Admin), false, read_only),
+            ] {
+                let g = Gate {
+                    role,
+                    anonymous,
+                    need: Need::WRITE,
+                    kind,
+                    labelled,
+                };
+                assert_eq!(decide(&g), Err(want), "{g:?}");
+                if kind == Hosted {
+                    assert_eq!(labelled_write(role, anonymous), want, "{g:?}");
+                }
+            }
+        }
+        assert_eq!(labelled_write(None, true), Refusal::Unauthenticated);
+        assert_eq!(labelled_write(None, false), Refusal::Hidden);
+    }
+
     /// Rule `n` alone: its refusal of `g`, if it refuses it.
     fn rule(n: u8, g: &Gate) -> Option<Refusal> {
         let anon = |yes, no| if g.anonymous { yes } else { no };
         let writes = g.need.writes();
+        let below = g.role.is_some_and(|r| r < g.need.right);
         match n {
             1 | 2 => g
                 .role
                 .is_none()
                 .then(|| anon(Refusal::Unauthenticated, Refusal::Hidden)),
             3 => (g.need.login && g.anonymous).then_some(Refusal::Unauthenticated),
-            4 => (writes && matches!(g.kind, Kind::Proxy | Kind::Group))
+            4 => (below && g.anonymous).then_some(Refusal::Unauthenticated),
+            5 => (writes && matches!(g.kind, Kind::Proxy | Kind::Group))
                 .then_some(Refusal::ReadThrough),
-            5 => (writes && g.labelled).then_some(Refusal::LabelReadOnly),
-            6 | 7 => g
-                .role
-                .is_some_and(|r| r < g.need.right)
-                .then(|| anon(Refusal::Unauthenticated, Refusal::Forbidden)),
+            6 => (writes && g.labelled).then_some(Refusal::LabelReadOnly),
+            7 => (below && !g.anonymous).then_some(Refusal::Forbidden),
             _ => None,
         }
     }
@@ -608,7 +694,7 @@ mod tests {
                 Group,
                 false,
                 401,
-                Some(4),
+                Some(5),
             ),
             (
                 2,
@@ -619,7 +705,7 @@ mod tests {
                 Group,
                 false,
                 404,
-                Some(4),
+                Some(5),
             ),
             (
                 3,
@@ -640,30 +726,30 @@ mod tests {
                 Need::WRITE,
                 Proxy,
                 false,
-                405,
-                Some(6),
+                401,
+                Some(5),
             ),
             (
                 5,
-                "cargo publishes refused anon (step 11, at a label)",
+                "put files proxy noone",
                 r,
-                true,
+                false,
+                Need::WRITE,
+                Proxy,
+                false,
+                405,
+                Some(7),
+            ),
+            (
+                6,
+                "cargo publishes refused noone (step 11, at a label)",
+                r,
+                false,
                 Need::WRITE,
                 Hosted,
                 true,
                 405,
-                Some(6),
-            ),
-            (
-                6,
-                "put files fpub anon",
-                r,
-                true,
-                Need::WRITE,
-                Hosted,
-                false,
-                401,
-                None,
+                Some(7),
             ),
             (
                 7,
@@ -688,11 +774,9 @@ mod tests {
                 kind,
                 labelled,
             };
-            // Rules 1 and 2, 6 and 7 are one condition each, told apart
-            // by who asks.
+            // Rules 1 and 2 are one condition, told apart by who asks.
             let first = (1..=7).find(|&k| rule(k, &g).is_some());
             let first = first.map(|k| if k == 1 && !anonymous { 2 } else { k });
-            let first = first.map(|k| if k == 6 && !anonymous { 7 } else { k });
             assert_eq!(first, Some(n), "rule {n}: {case}");
             let got = decide(&g);
             assert_eq!(got, Err(rule(n, &g).unwrap()), "rule {n}: {case}");
@@ -702,7 +786,7 @@ mod tests {
                 "rule {n}: {case}"
             );
             let next = (n + 1..=7)
-                .filter(|&k| !matches!((n, k), (1, 2) | (6, 7)))
+                .filter(|&k| (n, k) != (1, 2))
                 .find(|&k| rule(k, &g).is_some());
             assert_eq!(next, later, "rule {n}: {case}");
             if let Some(k) = later {

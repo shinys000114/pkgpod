@@ -8889,11 +8889,11 @@ fn group_listing_has_an_etag_of_its_page() {
     }
 }
 
-/// A group's write refusal names no member: every caller who may read
-/// the group (an anonymous one at a public group whose first member is
-/// private among them) is told it is read only, with the methods it
-/// takes, in the JSON npm reads a registry's reason from. npm's own
-/// endpoints answer as a hosted registry's do.
+/// A group's write refusal names no member: every caller who logged in
+/// and may read the group (at a public group whose first member is
+/// private) is told it is read only, with the methods it takes, in the
+/// JSON npm reads a registry's reason from; an anonymous one is asked to
+/// log in first. npm's own endpoints answer as a hosted registry's do.
 #[test]
 fn group_refusals_name_no_member() {
     let s = Server::start();
@@ -8941,30 +8941,34 @@ fn group_refusals_name_no_member() {
                 .and_then(|v| v.to_str().ok())
                 .map(String::from);
             let body = r.text().unwrap();
-            assert_eq!(
-                (st, body.as_str(), allow.as_deref()),
-                (
+            let want = match t {
+                Some(_) => (
                     405,
                     r#"{"error":"g is a group: it is read only"}"#,
-                    Some("GET, HEAD")
+                    Some("GET, HEAD"),
                 ),
-                "{m} {p} {t:?}"
-            );
+                None => (401, r#"{"error":"authentication required"}"#, None),
+            };
+            assert_eq!((st, body.as_str(), allow.as_deref()), want, "{m} {p} {t:?}");
         }
     }
-    let r = c
-        .post(s.url("/g/-/npm/v1/security/audits/quick"))
-        .body("{}")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 404);
+    for (t, st) in [(None, 401), (Some(w.as_str()), 404)] {
+        let mut b = c
+            .post(s.url("/g/-/npm/v1/security/audits/quick"))
+            .body("{}");
+        if let Some(t) = t {
+            b = b.bearer_auth(t);
+        }
+        assert_eq!(b.send().unwrap().status().as_u16(), st, "{t:?}");
+    }
 }
 
 /// A proxy's write refusal does not show its upstream: every caller
-/// who may read the proxy is told it is read only, with the methods it
-/// takes, as a group's are (an npm proxy's in the JSON npm reads a
-/// registry's reason from). Callers who may not read it are refused as
-/// before, and npm's own endpoints answer as a hosted registry's do.
+/// who logged in and may read the proxy is told it is read only, with
+/// the methods it takes, as a group's are (an npm proxy's in the JSON
+/// npm reads a registry's reason from); an anonymous one is asked to log
+/// in first. Callers who may not read it are refused as before, and
+/// npm's own endpoints answer as a hosted registry's do.
 #[test]
 fn proxy_refusals_name_no_upstream() {
     let s = Server::start();
@@ -9016,15 +9020,13 @@ fn proxy_refusals_name_no_upstream() {
         (st, r.text().unwrap(), allow)
     };
     for (m, p, t) in [
-        (reqwest::Method::PUT, "/np/hello", None),
         (reqwest::Method::PUT, "/np/hello", Some(w.as_str())),
         (
             reqwest::Method::DELETE,
             "/np/hello/-rev/1-x",
             Some(w.as_str()),
         ),
-        (reqwest::Method::POST, "/np/hello", None),
-        (reqwest::Method::PUT, "/fp/a.txt", None),
+        (reqwest::Method::POST, "/np/hello", Some(w.as_str())),
         (reqwest::Method::PUT, "/fp/a.txt", Some(w.as_str())),
         (reqwest::Method::PUT, "/npriv/hello", Some(w.as_str())),
     ] {
@@ -9042,17 +9044,418 @@ fn proxy_refusals_name_no_upstream() {
             "{m} {p} {t:?}"
         );
     }
+    // An anonymous caller is asked to log in, at a public proxy too.
+    let npm_401 = r#"{"error":"authentication required"}"#;
+    for (m, p, want) in [
+        (reqwest::Method::PUT, "/np/hello", npm_401),
+        (reqwest::Method::POST, "/np/hello", npm_401),
+        (reqwest::Method::PUT, "/fp/a.txt", "Unauthorized"),
+        (reqwest::Method::PUT, "/npriv/hello", npm_401),
+    ] {
+        let (st, body, allow) = ask(m.clone(), p, None);
+        assert_eq!((st, body.as_str(), allow), (401, want, None), "{m} {p}");
+    }
     // Who may not read the proxy is refused before it says anything.
-    let (st, _, _) = ask(reqwest::Method::PUT, "/npriv/hello", None);
-    assert_eq!(st, 401);
     let (st, _, _) = ask(reqwest::Method::PUT, "/npriv/hello", Some(&o));
     assert_eq!(st, 404);
-    let (st, _, _) = ask(
-        reqwest::Method::POST,
-        "/np/-/npm/v1/security/audits/quick",
-        None,
+    let audit = "/np/-/npm/v1/security/audits/quick";
+    let (st, _, _) = ask(reqwest::Method::POST, audit, None);
+    assert_eq!(st, 401);
+    let (st, body, _) = ask(reqwest::Method::POST, audit, Some(&w));
+    assert_eq!((st, body.as_str()), (404, r#"{"error":"Not found"}"#));
+}
+
+/// An anonymous write to a public proxy or group is asked for
+/// credentials first, as at a hosted repository: a 401 with the
+/// format's challenge (npm's in its JSON), before the 405 that says the
+/// repository is read through, which those who log in get, a reader as
+/// a writer. npm's own endpoints there are writes too: an anonymous
+/// caller is asked to log in, one who did gets the hosted registry's
+/// 404.
+#[test]
+fn anon_write_to_a_public_proxy_or_group_is_asked_to_log_in() {
+    use reqwest::Method as M;
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    let up = format!("upstream=http://127.0.0.1:{}/", dead_port());
+    for (name, format) in [("fa", "files"), ("na", "npm")] {
+        s.cli(&["repo", "create", name, "-f", format, "-s", "public=true"])
+            .unwrap();
+    }
+    for (name, format, kind, set) in [
+        ("fp", "files", "proxy", up.as_str()),
+        ("np", "npm", "proxy", up.as_str()),
+        ("fg", "files", "group", "members=fa"),
+        ("ng", "npm", "group", "members=na"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            format,
+            "-k",
+            kind,
+            "-s",
+            set,
+            "-s",
+            "public=true",
+        ])
+        .unwrap();
+    }
+    let w = s
+        .cli(&["token", "create", "w", "--repos", "fp,np,fg,ng", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    // (status, challenge, allow, body)
+    let ask = |m: &M, p: &str, who: Option<&str>| {
+        let mut b = c.request(m.clone(), s.url(p)).body("{\"name\":\"hello\"}");
+        b = match who {
+            Some("dev") => b.basic_auth("dev", Some("dev-password")),
+            Some(t) => b.bearer_auth(t),
+            None => b,
+        };
+        let r = b.send().unwrap();
+        let h = |k: &str| {
+            r.headers()
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
+        };
+        let (challenge, allow) = (h("www-authenticate"), h("allow"));
+        (r.status().as_u16(), challenge, allow, r.text().unwrap())
+    };
+    let basic = Some("Basic realm=\"pkgpod\"".to_string());
+    let npm_401 = json!({"error": "authentication required"}).to_string();
+    for (m, p) in [
+        (M::PUT, "/fp/a.txt"),
+        (M::DELETE, "/fp/a.txt"),
+        (M::PUT, "/fg/a.txt"),
+        (M::POST, "/fg/"),
+    ] {
+        assert_eq!(
+            ask(&m, p, None),
+            (401, basic.clone(), None, "Unauthorized".into()),
+            "{m} {p}"
+        );
+    }
+    for (m, p) in [
+        (M::PUT, "/np/hello"),
+        (M::PUT, "/ng/hello"),
+        (M::DELETE, "/ng/hello/-rev/1-x"),
+        (M::POST, "/ng/hello"),
+        (M::POST, "/np/-/npm/v1/security/audits/quick"),
+        (M::POST, "/ng/-/npm/v1/security/audits/quick"),
+        (M::PUT, "/ng/-/package/hello/dist-tags/beta"),
+    ] {
+        assert_eq!(
+            ask(&m, p, None),
+            (401, basic.clone(), None, npm_401.clone()),
+            "{m} {p}"
+        );
+    }
+    // Who logged in is told it is read through, or not there.
+    let reads = Some("GET, HEAD".to_string());
+    for who in ["dev", w.as_str()] {
+        for (m, p, want) in [
+            (
+                M::PUT,
+                "/fp/a.txt",
+                "fp is a proxy: it is read only\n".into(),
+            ),
+            (M::POST, "/fg/", "fg is a group: it is read only\n".into()),
+            (
+                M::PUT,
+                "/np/hello",
+                json!({"error": "np is a proxy: it is read only"}).to_string(),
+            ),
+            (
+                M::DELETE,
+                "/ng/hello/-rev/1-x",
+                json!({"error": "ng is a group: it is read only"}).to_string(),
+            ),
+        ] {
+            assert_eq!(
+                ask(&m, p, Some(who)),
+                (405, None, reads.clone(), want),
+                "{m} {p} {who}"
+            );
+        }
+        let not_found = json!({"error": "Not found"}).to_string();
+        for p in [
+            "/np/-/npm/v1/security/audits/quick",
+            "/ng/-/npm/v1/security/audits/quick",
+        ] {
+            assert_eq!(
+                ask(&M::POST, p, Some(who)),
+                (404, None, None, not_found.clone()),
+                "POST {p} {who}"
+            );
+        }
+    }
+}
+
+/// An anonymous write to a labelled version is asked for credentials
+/// first, in the format's words and with its challenge, where the
+/// server's gate refuses it (cargo) as where the format's handler does
+/// (Conan, whose 401 has none; Swift); who logged in is told the label
+/// is read only, a reader as a writer.
+#[test]
+fn anon_write_to_a_label_is_asked_to_log_in() {
+    if !have("tar") || !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    for (name, format) in [("crates", "cargo"), ("cpp", "conan"), ("sw", "swift")] {
+        s.cli(&["repo", "create", name, "-f", format, "-s", "public=true"])
+            .unwrap();
+    }
+    let tok = s
+        .cli(&[
+            "token",
+            "create",
+            "w",
+            "--repos",
+            "crates,cpp,sw",
+            "--write",
+        ])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    let work = s.dir.path().join("labelled");
+    std::fs::create_dir_all(&work).unwrap();
+    let run = |cmd: &str, args: &[&str]| {
+        let ok = Command::new(cmd)
+            .args(args)
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(ok.success(), "{cmd} {args:?}");
+    };
+    // A version of each, then its label.
+    std::fs::create_dir_all(work.join("hello_pod-1.0.0")).unwrap();
+    std::fs::write(
+        work.join("hello_pod-1.0.0/Cargo.toml"),
+        "[package]\nname = \"hello_pod\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    run("tar", &["czf", "hello.crate", "hello_pod-1.0.0"]);
+    let krate = std::fs::read(work.join("hello.crate")).unwrap();
+    let meta = br#"{"name":"hello_pod","vers":"1.0.0","deps":[]}"#;
+    let mut publish = (meta.len() as u32).to_le_bytes().to_vec();
+    publish.extend_from_slice(meta);
+    publish.extend_from_slice(&(krate.len() as u32).to_le_bytes());
+    publish.extend_from_slice(&krate);
+    let r = c
+        .put(s.url("/crates/api/v1/crates/new"))
+        .header("authorization", &tok)
+        .body(publish.clone())
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().unwrap());
+    let file = |f: &str| format!("/v2/conans/hello/1.0/_/_/revisions/0123abcd/files/{f}");
+    for (f, body) in [
+        ("conanfile.py", "from conan import ConanFile\n"),
+        ("conanmanifest.txt", "1\n"),
+    ] {
+        let r = c
+            .put(s.url(&format!("/cpp{}", file(f))))
+            .bearer_auth(&tok)
+            .body(body)
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201, "{f}");
+    }
+    std::fs::create_dir_all(work.join("G")).unwrap();
+    std::fs::write(
+        work.join("G/Package.swift"),
+        "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Greeting\")\n",
+    )
+    .unwrap();
+    run("zip", &["-qr", "g.zip", "G"]);
+    let zip = work.join("g.zip");
+    s.cli(&[
+        "upload",
+        "sw",
+        zip.to_str().unwrap(),
+        "-s",
+        "scope=team",
+        "-s",
+        "name=Greeting",
+        "-s",
+        "version=1.0.0",
+    ])
+    .unwrap();
+    for r in ["crates", "cpp", "sw"] {
+        s.cli(&["label", r, "first"]).unwrap();
+    }
+    // (status, challenge, body)
+    let ask = |m: reqwest::Method, p: &str, who: Option<&str>, body: Vec<u8>| {
+        let mut b = c.request(m, s.url(p)).body(body);
+        b = match who {
+            Some("dev") => b.basic_auth("dev", Some("dev-password")),
+            Some(t) => b.bearer_auth(t),
+            None => b,
+        };
+        let r = b.send().unwrap();
+        let challenge = r
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        (r.status().as_u16(), challenge, r.text().unwrap())
+    };
+    let cargo_err = |m: &str| json!({"errors": [{"detail": m}]}).to_string();
+    let swift_err = |m: &str| json!({"detail": m}).to_string();
+    let conan_401 = "log in: conan remote login <remote> token -p <token>".to_string();
+    let label = "a labelled version is read-only";
+    let cases = [
+        (
+            reqwest::Method::PUT,
+            "/crates/@first/api/v1/crates/new".to_string(),
+            publish,
+            (Some("Cargo"), cargo_err("authentication required")),
+            cargo_err(label),
+        ),
+        (
+            reqwest::Method::DELETE,
+            "/crates/@first/api/v1/crates/hello_pod/1.0.0/yank".to_string(),
+            Vec::new(),
+            (Some("Cargo"), cargo_err("authentication required")),
+            cargo_err(label),
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("/cpp/@first{}", file("conanfile.py")),
+            b"from conan import ConanFile\n".to_vec(),
+            (None, conan_401.clone()),
+            label.to_string(),
+        ),
+        (
+            reqwest::Method::DELETE,
+            "/cpp/@first/v2/conans/hello/1.0/_/_".to_string(),
+            Vec::new(),
+            (None, conan_401),
+            label.to_string(),
+        ),
+        (
+            reqwest::Method::PUT,
+            "/sw/@first/team/Greeting/2.0.0".to_string(),
+            std::fs::read(&zip).unwrap(),
+            (
+                Some("Bearer realm=\"pkgpod\""),
+                swift_err("authentication required"),
+            ),
+            swift_err(label),
+        ),
+    ];
+    for (m, p, body, (challenge, said), read_only) in cases {
+        assert_eq!(
+            ask(m.clone(), &p, None, body.clone()),
+            (401, challenge.map(String::from), said),
+            "{m} {p} anonymous"
+        );
+        for who in ["dev", tok.as_str()] {
+            assert_eq!(
+                ask(m.clone(), &p, Some(who), body.clone()),
+                (405, None, read_only.clone()),
+                "{m} {p} {who}"
+            );
+        }
+    }
+}
+
+/// An OCI proxy's or group's write: an anonymous caller is asked to log
+/// in (docker sends its credentials after a 401), and any who logged in
+/// and may read it is told it is read through (405 UNSUPPORTED), a
+/// reader as an admin; who may not read a private group finds no
+/// repository there.
+#[test]
+fn oci_anon_write_to_a_proxy_or_group_and_a_reader_s() {
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    s.cli(&["repo", "create", "mine", "-f", "oci", "-s", "public=true"])
+        .unwrap();
+    let up = format!("upstream=http://127.0.0.1:{}/img", dead_port());
+    for (name, kind, set, public) in [
+        ("op", "proxy", up.as_str(), "public=true"),
+        ("og", "group", "members=mine,op", "public=true"),
+        ("ogp", "group", "members=mine", "public=false"),
+    ] {
+        s.cli(&[
+            "repo", "create", name, "-f", "oci", "-k", kind, "-s", set, "-s", public,
+        ])
+        .unwrap();
+    }
+    let admin = s
+        .cli(&["token", "create", "a", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    // (status, challenge, the error's code)
+    let ask = |m: reqwest::Method, p: &str, who: Option<&str>| {
+        let mut b = c.request(m, s.url(p)).body("{}");
+        b = match who {
+            Some("dev") => b.basic_auth("dev", Some("dev-password")),
+            Some(t) => b.basic_auth("token", Some(t)),
+            None => b,
+        };
+        let r = b.send().unwrap();
+        let challenge = r
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let st = r.status().as_u16();
+        let v: Value = r.json().unwrap();
+        let code = v["errors"][0]["code"].as_str().map(String::from);
+        (st, challenge, code)
+    };
+    let basic = Some("Basic realm=\"pkgpod\"".to_string());
+    for repo in ["op", "og"] {
+        for (m, p) in [
+            (
+                reqwest::Method::POST,
+                format!("/v2/{repo}/w/blobs/uploads/"),
+            ),
+            (reqwest::Method::PUT, format!("/v2/{repo}/w/manifests/1")),
+            (reqwest::Method::DELETE, format!("/v2/{repo}/w/manifests/1")),
+        ] {
+            assert_eq!(
+                ask(m.clone(), &p, None),
+                (401, basic.clone(), Some("UNAUTHORIZED".into())),
+                "{m} {p} anonymous"
+            );
+            for who in ["dev", admin.as_str()] {
+                assert_eq!(
+                    ask(m.clone(), &p, Some(who)),
+                    (405, None, Some("UNSUPPORTED".into())),
+                    "{m} {p} {who}"
+                );
+            }
+        }
+    }
+    let p = "/v2/ogp/w/blobs/uploads/";
+    assert_eq!(
+        ask(reqwest::Method::POST, p, None),
+        (401, basic, Some("UNAUTHORIZED".into()))
     );
-    assert_eq!(st, 404);
+    assert_eq!(
+        ask(reqwest::Method::POST, p, Some("dev")),
+        (404, None, Some("NAME_UNKNOWN".into()))
+    );
+    assert_eq!(
+        ask(reqwest::Method::POST, p, Some(&admin)),
+        (405, None, Some("UNSUPPORTED".into()))
+    );
 }
 
 /// A proxy's 502 is one text, the same to every caller, which names no
@@ -9500,9 +9903,9 @@ fn group_and_proxy_ask_for_no_lone_npm_scope() {
 }
 
 /// A write to npm's own endpoints (`/-/`) of a group or a proxy is
-/// answered 404 as a hosted registry's, once its body is read: not
-/// before the body is there, and the connection serves the client's
-/// next request.
+/// answered once its body is read, 404 as a hosted registry's to one
+/// who logged in, 401 to an anonymous caller: not before the body is
+/// there, and the connection serves the client's next request.
 #[test]
 fn group_and_proxy_read_a_refused_npm_body() {
     use std::io::{Read, Write};
@@ -9535,13 +9938,24 @@ fn group_and_proxy_read_a_refused_npm_body() {
         "public=true",
     ])
     .unwrap();
-    for r in ["ng", "np"] {
+    let t = s
+        .cli(&["token", "create", "t", "--repos", "ng,np"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let logged_in = format!("Authorization: Bearer {t}\r\n");
+    for (r, auth, st) in [
+        ("ng", logged_in.as_str(), "404"),
+        ("np", logged_in.as_str(), "404"),
+        ("ng", "", "401"),
+        ("np", "", "401"),
+    ] {
         let mut c = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
         c.set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         c.write_all(
             format!(
-                "POST /{r}/-/npm/v1/security/audits/quick HTTP/1.1\r\nHost: t\r\n\
+                "POST /{r}/-/npm/v1/security/audits/quick HTTP/1.1\r\nHost: t\r\n{auth}\
                  Content-Type: application/json\r\nContent-Length: 2\r\n\r\n"
             )
             .as_bytes(),
@@ -9562,12 +9976,13 @@ fn group_and_proxy_read_a_refused_npm_body() {
         let mut out = Vec::new();
         let _ = c.read_to_end(&mut out);
         let out = String::from_utf8_lossy(&out);
-        // The 404's body ends in no newline: the next answer follows it.
+        // The refusal's body ends in no newline: the next answer
+        // follows it.
         let answers: Vec<&str> = out
             .match_indices("HTTP/1.1 ")
             .map(|(i, _)| &out[i + 9..i + 12])
             .collect();
-        assert_eq!(answers, ["404", "200"], "{r}: {out}");
+        assert_eq!(answers, [st, "200"], "{r} {st}: {out}");
     }
 }
 
@@ -9580,9 +9995,10 @@ fn group_and_proxy_read_a_refused_npm_body() {
 /// packument has not, npm's endpoint: the hosted registry's 404, its
 /// headers alike. To a caller who may not read them, at their address
 /// too: the hosted registry's 401 and 404, their Basic challenge kept
-/// (one). A write: their 405 in their own words, Allow kept. A HEAD has
-/// the GET's headers. A group and a proxy of another format answer as
-/// before.
+/// (one). A write: to an anonymous caller the hosted registry's 401, at
+/// a public one too; to one who logged in their 405 in their own words,
+/// Allow kept. A HEAD has the GET's headers. A group and a proxy of
+/// another format answer as before.
 #[test]
 fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
     let s = Server::start();
@@ -9757,7 +10173,9 @@ fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
             assert_eq!(ask(&head, p, t), headed, "HEAD {p} {t:?}");
         }
     }
-    // A write, in their own words, with the methods they take.
+    // A write: an anonymous caller is asked to log in; one who did is
+    // told it is read only, in their own words, with the methods they
+    // take.
     for (p, words) in [
         ("/ng/hello", "ng is a group: it is read only"),
         ("/np/hello", "np is a proxy: it is read only"),
@@ -9766,11 +10184,23 @@ fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
         let len = body.len().to_string();
         let hs = h(&[
             json,
-            ("cache-control", "no-cache"),
+            ("cache-control", "private, no-cache"),
+            ("vary", "Authorization"),
             ("allow", "GET, HEAD"),
             ("content-length", &len),
         ]);
-        assert_eq!(ask(&put, p, None), (405, hs, body), "PUT {p}");
+        assert_eq!(ask(&put, p, o), (405, hs, body), "PUT {p}");
+        let hs = h(&[
+            json,
+            ("cache-control", "no-cache"),
+            ("content-length", "35"),
+            ("www-authenticate", "Basic realm=\"pkgpod\""),
+        ]);
+        assert_eq!(
+            ask(&put, p, None),
+            (401, hs, au.to_string()),
+            "PUT {p} anonymous"
+        );
     }
     assert!(
         !log.lock().unwrap().iter().any(|p| p.contains("mine")),
@@ -12439,9 +12869,9 @@ fn go_proxy_cache() {
         &["mod", "download", "example.com/big2@v1.0.0"],
     );
     assert!(ok, "{out}");
-    // Writes are refused.
+    // Writes are refused: an anonymous caller is asked to log in first.
     let r = c.put(s.url("/gp/upload")).body("x").send().unwrap();
-    assert_eq!(r.status().as_u16(), 405);
+    assert_eq!(r.status().as_u16(), 401);
     // The console's pages of a proxy.
     let (cc, sid, csrf) = console_session(&s, "pc", "pc-password");
     let page = |p: &str| {

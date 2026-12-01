@@ -807,7 +807,7 @@ mod tests {
                 r#"{"error":"Not found"}"#,
             ),
             (
-                "npm publish nproxy anon",
+                "npm publish nproxy noone",
                 Refusal::ReadThrough,
                 "nproxy",
                 Kind::Proxy,
@@ -821,7 +821,7 @@ mod tests {
                 r#"{"error":"nproxy is a proxy: it is read only"}"#,
             ),
             (
-                "npm group ngall writes anon",
+                "npm group ngall writes noone",
                 Refusal::ReadThrough,
                 "ngall",
                 Kind::Group,

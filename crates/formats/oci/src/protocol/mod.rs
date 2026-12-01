@@ -378,45 +378,20 @@ pub async fn handle(
         ));
     }
     let r = app.repo(&repo)?;
-    let need = need(&method);
-    let writing = need.writes();
-    let gate = Gate {
-        role: role_of(&caller, &repo, r.setting_bool("public")).await,
-        anonymous: caller.anonymous(),
-        need,
-        // A write to a proxy or a group is answered after the rights, as
-        // it was (R6): as to a hosted repository here.
-        kind: Kind::Hosted,
-        labelled: false,
-    };
-    if let Err(refused) = pkgpod_proto::decide(&gate) {
-        return Some(match refused {
-            // Docker sends its credentials only after a 401.
-            Refusal::Unauthenticated => unauthorized(),
-            Refusal::Forbidden => oci_err(
-                StatusCode::FORBIDDEN,
-                "DENIED",
-                format!("no write access to {repo}"),
-            ),
-            Refusal::Hidden => oci_err(
-                StatusCode::NOT_FOUND,
-                "NAME_UNKNOWN",
-                format!("no repository holds {name}"),
-            ),
-            Refusal::ReadThrough | Refusal::LabelReadOnly => read_only(&r.name),
-        });
+    let role = role_of(&caller, &repo, r.setting_bool("public")).await;
+    if let Some(refusal) = refused(role, caller.anonymous(), &method, &r, &name) {
+        return Some(refusal);
+    }
+    // The rule refused every write to a proxy or a group: none goes on
+    // to be answered as a read.
+    if matches!(r.kind, Kind::Proxy | Kind::Group) && need(&method).writes() {
+        return Some(read_only(&r.name));
     }
     if r.kind == Kind::Proxy {
-        if writing {
-            return Some(read_only(&r.name));
-        }
         let (uri, headers) = (req.uri().clone(), req.headers().clone());
         return Some(proxy(&app, &r, &image, &target, &method, uri, headers).await);
     }
     if r.kind == Kind::Group {
-        if writing {
-            return Some(read_only(&r.name));
-        }
         return Some(group(app, caller, host, names, r, name, image, target, req).await);
     }
     let cx = Ctx {
@@ -429,6 +404,43 @@ pub async fn handle(
         image,
     };
     Some(answer(cx, target, req).await)
+}
+
+/// The registry's own gate (it declares no routes to the server's):
+/// the rule's refusal of `method` at repository `r` (image `name`), by a
+/// caller of role `role`, in the registry's words; none if it goes on.
+/// The rule is given `r`'s kind: a write to a proxy or a group is read
+/// through (405) for any who logged in, after an anonymous caller is
+/// asked to log in (docker sends its credentials only after a 401).
+fn refused(
+    role: Option<Role>,
+    anonymous: bool,
+    method: &Method,
+    r: &RepoInfo,
+    name: &str,
+) -> Option<Response> {
+    let gate = Gate {
+        role,
+        anonymous,
+        need: need(method),
+        kind: r.kind,
+        labelled: false,
+    };
+    let why = pkgpod_proto::decide(&gate).err()?;
+    Some(match why {
+        Refusal::Unauthenticated => unauthorized(),
+        Refusal::Forbidden => oci_err(
+            StatusCode::FORBIDDEN,
+            "DENIED",
+            format!("no write access to {}", r.name),
+        ),
+        Refusal::Hidden => oci_err(
+            StatusCode::NOT_FOUND,
+            "NAME_UNKNOWN",
+            format!("no repository holds {name}"),
+        ),
+        Refusal::ReadThrough | Refusal::LabelReadOnly => read_only(&r.name),
+    })
 }
 
 /// What a request needs: a GET or HEAD reads, anything else writes.
@@ -553,5 +565,73 @@ mod tests {
         );
         assert_eq!(t("app/other/x"), None);
         assert_eq!(t("manifests/x"), None);
+    }
+
+    fn repo(name: &str, kind: Kind) -> RepoInfo {
+        RepoInfo {
+            id: 1,
+            name: name.into(),
+            format: "oci".into(),
+            kind,
+            storage: String::new(),
+            storage_path: Default::default(),
+            settings: json!({}),
+            current: None,
+            created: 0,
+        }
+    }
+
+    /// A refusal's status, challenge and error code.
+    fn seen(r: Response) -> (u16, Option<String>, String) {
+        let st = r.status().as_u16();
+        let ch = r
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .map(|v| v.to_str().unwrap().to_string());
+        let b = futures_util::FutureExt::now_or_never(body::to_bytes(r.into_body(), 1 << 16))
+            .expect("ready")
+            .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        (st, ch, v["errors"][0]["code"].as_str().unwrap().to_string())
+    }
+
+    /// The registry's own gate gives the rule its repository's kind
+    /// (R6): a write to a proxy or a group asks an anonymous caller to
+    /// log in, and tells any who logged in and may read it, whatever
+    /// its role (a reader was refused 403 before), that it is read
+    /// through, as a publisher's token that may write; reads go on. A
+    /// hosted repository's write by a reader is refused 403.
+    #[test]
+    fn rights_a_proxy_s_or_group_s_write_is_read_through_after_a_login() {
+        let basic = Some("Basic realm=\"pkgpod\"".to_string());
+        let (r, w, a) = (Some(Role::Read), Some(Role::Write), Some(Role::Admin));
+        let unauthorized = Some((401, basic.clone(), "UNAUTHORIZED".to_string()));
+        let read_through = Some((405, None, "UNSUPPORTED".to_string()));
+        for kind in [Kind::Proxy, Kind::Group] {
+            let at = repo("op", kind);
+            for m in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+                let gate = |role, anonymous| refused(role, anonymous, &m, &at, "op/w").map(seen);
+                assert_eq!(gate(r, true), unauthorized, "{kind:?} {m}");
+                assert_eq!(gate(None, true), unauthorized, "{kind:?} {m}");
+                assert_eq!(
+                    gate(None, false),
+                    Some((404, None, "NAME_UNKNOWN".into())),
+                    "{kind:?} {m}"
+                );
+                for role in [r, w, a] {
+                    assert_eq!(gate(role, false), read_through, "{kind:?} {m} {role:?}");
+                }
+                assert_eq!(gate(w, true), read_through, "{kind:?} {m} publisher");
+            }
+            for m in [Method::GET, Method::HEAD] {
+                assert!(refused(r, true, &m, &at, "op/w").is_none(), "{kind:?} {m}");
+            }
+        }
+        let at = repo("opub", Kind::Hosted);
+        let gate =
+            |role, anonymous| refused(role, anonymous, &Method::PUT, &at, "opub/w").map(seen);
+        assert_eq!(gate(r, false), Some((403, None, "DENIED".into())));
+        assert_eq!(gate(r, true), unauthorized);
+        assert!(gate(w, false).is_none());
     }
 }

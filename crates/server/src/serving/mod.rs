@@ -675,37 +675,18 @@ pub(crate) fn routed(
     rel: &[String],
 ) -> (Handler, pkgpod_proto::Route) {
     use pkgpod_proto::{Need, Route};
-    let reads = matches!(*method, Method::GET | Method::HEAD);
-    // A write the format answers itself at a proxy or a group (npm's own
-    // endpoints: the hosted registry's 404) is refused only as a read
-    // is, to a caller without a role; any other write is read through.
-    let read_through = |own_write: Option<_>| {
-        let need = if reads || own_write.is_some() {
+    // A proxy's or a group's every write writes, whatever the format:
+    // the gate refuses each one, read through (see [`read_through`]).
+    let read_through = || {
+        Route::new(if matches!(*method, Method::GET | Method::HEAD) {
             Need::READ
         } else {
             Need::WRITE
-        };
-        Route::new(need)
+        })
     };
     match repo.kind {
-        Kind::Group => (
-            Handler::Group,
-            read_through(
-                (!reads)
-                    .then(|| registry.group_rules(&repo.format))
-                    .flatten()
-                    .and_then(|x| x.own_write(rel)),
-            ),
-        ),
-        Kind::Proxy => (
-            Handler::Proxy,
-            read_through(
-                (!reads)
-                    .then(|| registry.proxy_rules(&repo.format))
-                    .flatten()
-                    .and_then(|x| x.own_write(rel)),
-            ),
-        ),
+        Kind::Group => (Handler::Group, read_through()),
+        Kind::Proxy => (Handler::Proxy, read_through()),
         Kind::Hosted | Kind::Mirror => match registry
             .serving(&repo.format)
             .filter(|p| p.claims(method, rel))
@@ -783,6 +764,30 @@ pub(crate) fn read_through_in(app: &App, repo: &pkgpod_engine::RepoInfo) -> Resp
     )
 }
 
+/// What proxy or group `repo`'s format says to a write at `rel` that
+/// the gate refuses as read through (`why`), where it says otherwise
+/// for that path than its refusals do
+/// ([`pkgpod_proto::rules::GroupRules::own_write`]: npm's own
+/// endpoints, the hosted registry's 404). Only a caller who logged in
+/// and may read it is told so: an anonymous one is asked to log in
+/// first, whatever the path.
+fn read_through(
+    app: &App,
+    repo: &pkgpod_engine::RepoInfo,
+    rel: &[String],
+    why: pkgpod_proto::Refusal,
+) -> Option<Response> {
+    if why != pkgpod_proto::Refusal::ReadThrough {
+        return None;
+    }
+    let own = match repo.kind {
+        Kind::Group => app.registry.group_rules(&repo.format)?.own_write(rel),
+        Kind::Proxy => app.registry.proxy_rules(&repo.format)?.own_write(rel),
+        Kind::Hosted | Kind::Mirror => None,
+    };
+    own.map(|r| r.map(Body::new))
+}
+
 /// Answers a request to a repository, as the caller's `role` allows
 /// (a group's readers read its members with read: see
 /// [`group::serve`]): through its route's declaration ([`routed`]). A
@@ -790,9 +795,10 @@ pub(crate) fn read_through_in(app: &App, repo: &pkgpod_engine::RepoInfo) -> Resp
 /// what a good one signs ([`crate::registry::Serve::signed`]). A route
 /// whose rule takes a leading label has it taken off `rel`, for a
 /// caller with a role ([`take_label`]); then the rights gate decides
-/// ([`pkgpod_proto::decide`]), and refuses in the route's words, a
-/// refused write's body read first at a proxy or a group
-/// ([`pkgpod_proto::refuse::drains`]). A legacy route
+/// ([`pkgpod_proto::decide`]), and refuses in the route's words (a
+/// proxy's or a group's write in its format's own for that path, where
+/// it has some: [`read_through`]), a refused write's body read first at
+/// a proxy or a group ([`pkgpod_proto::refuse::drains`]). A legacy route
 /// ([`pkgpod_proto::Need::OWN`]) goes on to its handler, which refuses
 /// by itself as it does today.
 pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Response {
@@ -832,6 +838,9 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     if let Err(why) = pkgpod_proto::decide(&gate) {
         if pkgpod_proto::refuse::drains(kind) && !matches!(method, Method::GET | Method::HEAD) {
             drain(req).await;
+        }
+        if let Some(r) = read_through(&app, &at.served.repo, &at.rel, why) {
+            return r;
         }
         return refused(&app, &at.served.repo, route.words, why);
     }
@@ -2115,11 +2124,11 @@ mod tests {
     /// reads need read and take a leading label (but at a mirror,
     /// whose tree has none), its uploads write and take none, its 405s
     /// need a read's rights first; a proxy's and a group's reads need
-    /// read and their writes write, but a write the format answers
-    /// itself there (npm's own endpoints, its 404), which needs a
-    /// read's; a format's protocol declares its own (legacy where it
-    /// still refuses by itself). The tree's refusals are in the
-    /// server's words, a proxy's and a group's in the format's.
+    /// read and their writes write, npm's own endpoints too (whose
+    /// refusal is its 404 to who logged in); a format's protocol
+    /// declares its own (legacy where it still refuses by itself). The
+    /// tree's refusals are in the server's words, a proxy's and a
+    /// group's in the format's.
     #[test]
     fn rights_dispatch_picks_the_declared_route() {
         use Kind::*;
@@ -2264,7 +2273,7 @@ mod tests {
                 &post,
                 "-/npm/v1/security/audits/quick",
                 "group",
-                read,
+                write,
                 Label::None,
                 fmt,
             ),
@@ -2294,7 +2303,7 @@ mod tests {
                 &delete,
                 "-/package/hello/dist-tags/beta",
                 "proxy",
-                read,
+                write,
                 Label::None,
                 fmt,
             ),
@@ -2612,8 +2621,10 @@ mod tests {
             cargo cpriv/index/config.json anon | Unauthenticated | cpriv | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Cargo | {"errors":[{"detail":"authentication required"}]}
             cargo cpriv HEAD noone | Hidden | cpriv | hosted | 404 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"not found"}]}
             cargo publish cpub noone | Forbidden | cpub | hosted | 403 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"no write access to cpub"}]}
-            cargo publishes refused anon | LabelReadOnly | cpub | hosted | 405 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"a labelled version is read-only"}]}
-            cargo publish cproxy anon | ReadThrough | cproxy | proxy | 405 | allow: GET, HEAD; content-type: text/plain; charset=utf-8 | cproxy is a proxy: it is read only\n
+            cargo publishes refused anon | Unauthenticated | cpub | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Cargo | {"errors":[{"detail":"authentication required"}]}
+            cargo publishes refused noone | LabelReadOnly | cpub | hosted | 405 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"a labelled version is read-only"}]}
+            cargo publish cproxy anon | Unauthenticated | cproxy | proxy | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | Unauthorized
+            cargo publish cproxy noone | ReadThrough | cproxy | proxy | 405 | allow: GET, HEAD; content-type: text/plain; charset=utf-8 | cproxy is a proxy: it is read only\n
             cargo group cgroup HEAD index anon | Unauthenticated | cgroup | group | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | Unauthorized
             cargo group cgroup HEAD index noone | Hidden | cgroup | group | 404 | content-type: text/plain; charset=utf-8 | Not Found
             conan kpriv/@first anon | Unauthenticated | kpriv | hosted | 401 | content-type: text/plain | log in: conan remote login <remote> token -p <token>
@@ -2635,7 +2646,8 @@ mod tests {
             swift swpriv/@first/ anon | Unauthenticated | swpriv | hosted | 401 | content-type: application/problem+json; content-version: 1; www-authenticate: Bearer realm="pkgpod" | {"detail":"authentication required"}
             swift swpriv HEAD root noone | Hidden | swpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
             swift publish swpub noone | Forbidden | swpub | hosted | 403 | content-type: application/problem+json; content-version: 1 | {"detail":"no write access to swpub"}
-            swift publish labelled swpub anon | LabelReadOnly | swpub | hosted | 405 | content-type: application/problem+json; content-version: 1 | {"detail":"a labelled version is read-only"}
+            swift publish labelled swpub anon | Unauthenticated | swpub | hosted | 401 | content-type: application/problem+json; content-version: 1; www-authenticate: Bearer realm="pkgpod" | {"detail":"authentication required"}
+            swift publish labelled swpub noone | LabelReadOnly | swpub | hosted | 405 | content-type: application/problem+json; content-version: 1 | {"detail":"a labelled version is read-only"}
         "#;
         let reg = crate::registry::get();
         for line in ROWS.lines().map(str::trim).filter(|l| !l.is_empty()) {

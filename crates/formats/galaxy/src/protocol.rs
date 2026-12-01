@@ -282,8 +282,11 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             }
         }
         (&Method::POST, ["api", "v3", "artifacts", "collections"]) => {
+            // At a label, an anonymous caller is asked to log in first,
+            // as the rule asks.
             if a.labelled {
-                return refused(&a, Refusal::LabelReadOnly);
+                let why = pkgpod_proto::gate::labelled_write(a.role, a.caller.anonymous());
+                return refused(&a, why);
             }
             // An anonymous reader too (R1).
             if a.role < Some(Role::Write) {

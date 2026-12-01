@@ -219,7 +219,7 @@ mod tests {
                 "Forbidden",
             ),
             (
-                "put files proxy anon",
+                "put files proxy noone",
                 Refusal::ReadThrough,
                 "fproxy",
                 Kind::Proxy,
@@ -232,7 +232,7 @@ mod tests {
                 "fproxy is a proxy: it is read only\n",
             ),
             (
-                "files group fgall writes anon",
+                "files group fgall writes noone",
                 Refusal::ReadThrough,
                 "fgall",
                 Kind::Group,

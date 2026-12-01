@@ -449,26 +449,22 @@ fn relayed(g: &str, member: &str, asked: &str, r: Response) -> Response {
 }
 
 /// A request to group `at`, which its route's rights let on (see
-/// [`crate::serving::serve_repo`]): a caller with a role, and a write
-/// only where its format answers it itself. Any other write is refused
-/// before, read through, in the group's own words, the same to every
-/// caller: a member's name would tell an anonymous writer at a public
-/// group of a member it may not read.
+/// [`crate::serving::serve_repo`]): a read by a caller with a role.
+/// Every write is refused before, read through, in the group's own
+/// words, the same to every caller who may read it (a member's name
+/// would tell of a member they may not read), after an anonymous one
+/// is asked to log in.
 pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let g = at.served.repo.clone();
     // What it has not, in its format's words (npm's JSON at an npm group).
     let not_found = || crate::serving::not_found_in(&app, &g);
     let method = req.method().clone();
     if method != Method::GET && method != Method::HEAD {
-        // Its body read first, whatever the answer: else the connection
-        // is closed under a client still sending it.
+        // Never a write here, which the gate refuses: none is answered
+        // as a read. Its body read first: else the connection is closed
+        // under a client still sending it.
         crate::serving::drain(req).await;
-        // A write the format answers in its own words (npm's own
-        // endpoints: the hosted registry's 404).
-        return match rules(&g.format).and_then(|x| x.own_write(&at.rel)) {
-            Some(res) => res.map(Body::new),
-            None => crate::serving::read_through_in(&app, &g),
-        };
+        return crate::serving::read_through_in(&app, &g);
     }
     let query = req.uri().query().unwrap_or("").to_string();
     // What the request is, as the format's rules say (a format with
@@ -2026,24 +2022,34 @@ mod tests {
     }
 
     /// A write to npm's own endpoints (under `-/`) at an npm group or
-    /// proxy is answered as a hosted registry answers `npm audit`'s:
-    /// its 404, in its JSON, of its type and Cache-Control. The proxy's
-    /// upstream is not asked.
+    /// proxy is a write, which an anonymous caller is asked to log in
+    /// for, in npm's JSON with the server's challenge; one who logged in
+    /// is answered as a hosted registry answers `npm audit`'s: its 404,
+    /// in its JSON, of its type and Cache-Control. The proxy's upstream
+    /// is not asked.
     #[tokio::test]
     async fn a_group_or_proxy_answers_npm_s_own_writes_as_a_hosted_registry() {
         use crate::serving::proxy::tests::{app, proxy_repo};
+        use base64::Engine;
         use tower::ServiceExt;
         let (_d, app) = app();
+        app.auth.create_user("dev", "dev-password", false).unwrap();
         made(&app, "grpown-pub", "npm", true, None);
         made(&app, "grpown", "npm", true, Some(&["grpown-pub"]));
         proxy_repo(&app, "grpown-up", "npm", "http://127.0.0.1:9/");
-        let asked = |method: Method, path: String| {
-            let req = axum::http::Request::builder()
+        let dev = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("dev:dev-password")
+        );
+        let asked = |method: Method, path: String, logged_in: bool| {
+            let mut req = axum::http::Request::builder()
                 .method(method)
                 .uri(path)
-                .header(header::HOST, "localhost")
-                .body(Body::empty())
-                .unwrap();
+                .header(header::HOST, "localhost");
+            if logged_in {
+                req = req.header(header::AUTHORIZATION, dev.as_str());
+            }
+            let req = req.body(Body::empty()).unwrap();
             let app = app.clone();
             async move {
                 let r = crate::serving::router(app).oneshot(req).await.unwrap();
@@ -2052,36 +2058,56 @@ mod tests {
                         .get(k)
                         .map_or(String::new(), |v| v.to_str().unwrap().to_string())
                 };
-                let (st, ct, cc) = (
+                let (st, ct, cc, challenge) = (
                     r.status().as_u16(),
                     h(header::CONTENT_TYPE),
                     h(header::CACHE_CONTROL),
+                    h(header::WWW_AUTHENTICATE),
                 );
                 let b = axum::body::to_bytes(r.into_body(), usize::MAX)
                     .await
                     .unwrap();
-                (st, ct, cc, String::from_utf8(b.to_vec()).unwrap())
+                (
+                    st,
+                    ct,
+                    cc,
+                    challenge,
+                    String::from_utf8(b.to_vec()).unwrap(),
+                )
             }
         };
         let audit = "-/npm/v1/security/audits/quick";
-        let hosted = asked(Method::POST, format!("/grpown-pub/{audit}")).await;
+        let hosted = asked(Method::POST, format!("/grpown-pub/{audit}"), false).await;
         assert_eq!(
             hosted,
             (
                 404,
                 "application/json".into(),
                 "no-cache".into(),
+                String::new(),
                 r#"{"error":"Not found"}"#.into()
             )
         );
+        let login = (
+            401,
+            "application/json".into(),
+            "no-cache".into(),
+            "Basic realm=\"pkgpod\"".into(),
+            r#"{"error":"authentication required"}"#.into(),
+        );
+        // As a hosted registry answers one who logged in.
+        let hosted = asked(Method::POST, format!("/grpown-pub/{audit}"), true).await;
+        assert_eq!(hosted.0, 404);
         for r in ["grpown", "grpown-up"] {
             for (m, rel) in [
                 (Method::POST, audit),
                 (Method::PUT, "-/package/hello/dist-tags/next"),
                 (Method::DELETE, "-/package/hello/dist-tags/beta"),
             ] {
-                let got = asked(m.clone(), format!("/{r}/{rel}")).await;
+                let got = asked(m.clone(), format!("/{r}/{rel}"), true).await;
                 assert_eq!(got, hosted, "{m} /{r}/{rel}");
+                let got = asked(m.clone(), format!("/{r}/{rel}"), false).await;
+                assert_eq!(got, login, "{m} /{r}/{rel} anonymous");
             }
         }
     }
