@@ -44,10 +44,10 @@ fn unauthorized() -> Response {
 
 /// What the feed's requests declare to the server's rights gate:
 /// legacy, every one. [`handle`] reads the key (X-NuGet-ApiKey), which
-/// changes who asks after the gate looked, and refuses by itself, an
-/// anonymous reader's write 403 (R1); the label is taken with the role
-/// from before the key (R8). The next change flips them: the key
-/// first, then the label and the rule.
+/// changes who asks after the gate looked, and refuses by itself, in
+/// the rule's order (an anonymous reader's write is asked to log in);
+/// the label is taken with the role from before the key (R8). The next
+/// change flips them: the key first, then the label and the rule.
 pub const ROUTE: Route = Route::new(Need::OWN)
     .label(Label::Leading)
     .credential(Credential::ApiKey("x-nuget-apikey"));
@@ -113,7 +113,12 @@ pub async fn handle(app: Arc<dyn Host>, mut a: Ask, req: Request) -> Response {
                 ),
             };
         }
+        // An anonymous reader is asked to log in first, as the rule
+        // asks (clients send their credentials after a 401).
         if a.role < Some(Role::Write) {
+            if a.caller.anonymous() {
+                return unauthorized();
+            }
             return text(
                 StatusCode::FORBIDDEN,
                 format!("no write access to {}", a.repo.name),

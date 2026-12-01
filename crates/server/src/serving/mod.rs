@@ -826,19 +826,27 @@ fn pypi_upload(repo: &pkgpod_engine::RepoInfo, rel: &[String]) -> bool {
 }
 
 /// The gate's refusal `why` of a request to `repo` in `words`: the
-/// format's ([`crate::registry::Registry::refusals`]) or the server's.
+/// format's ([`crate::registry::Registry::refusals`]) or the server's;
+/// a 401's challenge naming `address`, the repository's URL as the
+/// request reached it, where the format's names it (pub's).
 fn refused(
     app: &App,
     repo: &pkgpod_engine::RepoInfo,
     words: pkgpod_proto::route::Words,
     why: pkgpod_proto::Refusal,
+    address: Option<&str>,
 ) -> Response {
     let r = pkgpod_proto::Refused {
         why,
         repo,
         name: &repo.name,
     };
-    pkgpod_proto::refuse::refuse(words.of(app.registry.refusals(&repo.format)), &r).map(Body::new)
+    let words = words.of(app.registry.refusals(&repo.format));
+    match address {
+        Some(a) => pkgpod_proto::refuse::refuse_at(words, &r, a),
+        None => pkgpod_proto::refuse::refuse(words, &r),
+    }
+    .map(Body::new)
 }
 
 /// A proxy's or a group's 404 of what it has not, in its format's
@@ -850,6 +858,7 @@ pub(crate) fn not_found_in(app: &App, repo: &pkgpod_engine::RepoInfo) -> Respons
         repo,
         pkgpod_proto::route::Words::Format,
         pkgpod_proto::Refusal::Hidden,
+        None,
     )
 }
 
@@ -861,6 +870,7 @@ pub(crate) fn read_through_in(app: &App, repo: &pkgpod_engine::RepoInfo) -> Resp
         repo,
         pkgpod_proto::route::Words::Format,
         pkgpod_proto::Refusal::ReadThrough,
+        None,
     )
 }
 
@@ -936,8 +946,10 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         at.label.is_some(),
     );
     if let Err(why) = pkgpod_proto::decide(&gate) {
+        // A 401's challenge may name the repository's address (pub's).
+        let address = client_base(at.route.as_ref(), &at.host, &at.base, &req);
         let r = read_through(&app, &at.served.repo, &at.rel, why)
-            .unwrap_or_else(|| refused(&app, &at.served.repo, route.words, why));
+            .unwrap_or_else(|| refused(&app, &at.served.repo, route.words, why, Some(&address)));
         return drained(req, r).await;
     }
     match handler {
@@ -2510,7 +2522,7 @@ mod tests {
     /// today, matched as its handler matches them (method guards too),
     /// past a leading label where it takes one: what needs read, what
     /// writes, a login; the routes whose handler still refuses by itself
-    /// (R1, R3, R8: legacy, which the next changes flip); where a label
+    /// (R3, R8: legacy, which the next changes flip); where a label
     /// is taken (Go's and RPM's where they took one, R10), and whose
     /// words a refusal is in (the server's at the notes the server
     /// writes at a repository's address, and at the formats whose
@@ -2544,12 +2556,12 @@ mod tests {
             conan GET /v1/ping protocol read leading format token
             conan GET /v2/users/authenticate protocol read leading format token
             conan POST /v2/conans/a protocol read leading format token
-            conan PUT /v2/conans/a/1.0/_/_/revisions/r/files/f protocol own leading format token
-            conan DELETE /@first/v2/conans/a/1.0/_/_ protocol own leading format token
+            conan PUT /v2/conans/a/1.0/_/_/revisions/r/files/f protocol write leading format token
+            conan DELETE /@first/v2/conans/a/1.0/_/_ protocol write leading format token
             galaxy GET / protocol read leading format -
             galaxy GET /@first/api/v3/collections/t/h/ protocol read leading format -
-            galaxy POST /api/v3/artifacts/collections/ protocol own leading format -
-            galaxy POST /@first/api/v3/artifacts/collections protocol own leading format -
+            galaxy POST /api/v3/artifacts/collections/ protocol write leading format -
+            galaxy POST /@first/api/v3/artifacts/collections protocol write leading format -
             galaxy PUT /api/v3/artifacts/collections protocol read leading format -
             gems POST /api/v1/gems protocol write none format -
             gems DELETE /api/v1/gems/yank protocol write none format -
@@ -2596,10 +2608,10 @@ mod tests {
             pub GET / protocol read none server -
             pub GET /@first protocol read leading format -
             pub GET /api/packages/hello protocol read leading format -
-            pub GET /api/packages/versions/new protocol own leading format -
-            pub GET /@first/api/packages/versions/new protocol own leading format -
+            pub GET /api/packages/versions/new protocol write leading format -
+            pub GET /@first/api/packages/versions/new protocol write leading format -
             pub HEAD /api/packages/versions/new protocol read leading format -
-            pub POST /api/packages/versions/upload protocol own leading format -
+            pub POST /api/packages/versions/upload protocol write leading format -
             pub GET /api/packages/versions/finalize protocol read leading format -
             rpm GET /el9.repo protocol read none server -
             rpm HEAD /@first/el9.repo protocol read leading server -
@@ -2609,8 +2621,8 @@ mod tests {
             swift POST / protocol read leading format -
             swift POST /login protocol read leading format -
             swift GET /team/hello protocol read leading format -
-            swift PUT /team/hello/1.0.0 protocol own leading format -
-            swift PUT /@first/team/hello/1.0.0 protocol own leading format -
+            swift PUT /team/hello/1.0.0 protocol write leading format -
+            swift PUT /@first/team/hello/1.0.0 protocol write leading format -
             swift PUT /team/hello protocol read leading format -
             terraform GET / protocol read leading server signed
             terraform GET /@first/v1/modules/t/n/s/versions protocol read leading server signed
@@ -2741,10 +2753,12 @@ mod tests {
     /// hooks' now, the answers of today as the corpus (tools/replay)
     /// records them, but the headers the server adds (the date; Vary
     /// and a private Cache-Control where the answer may not be shared):
-    /// a 401 with the format's challenge or none (helm's, conan's: R5),
-    /// a logged-in caller without a role told the server's plain 404 at
-    /// Galaxy and Swift (R2), cargo's proxies and groups the server's
-    /// words.
+    /// a 401 with the format's challenge or none (conan's), pub's naming
+    /// the repository's address as the request reached it (here
+    /// `http://127.0.0.1/<repo>/`); a logged-in caller without a role
+    /// told the format's 404 (Galaxy's and Swift's too, R2); cargo's
+    /// proxies and groups the server's words, but that a write is read
+    /// through, in cargo's errors.
     #[test]
     fn rights_formats_word_their_refusals_as_today() {
         use pkgpod_proto::Refusal::*;
@@ -2757,27 +2771,28 @@ mod tests {
             cargo publishes refused anon | Unauthenticated | cpub | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Cargo | {"errors":[{"detail":"authentication required"}]}
             cargo publishes refused noone | LabelReadOnly | cpub | hosted | 405 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"a labelled version is read-only"}]}
             cargo publish cproxy anon | Unauthenticated | cproxy | proxy | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | Unauthorized
-            cargo publish cproxy noone | ReadThrough | cproxy | proxy | 405 | allow: GET, HEAD; content-type: text/plain; charset=utf-8 | cproxy is a proxy: it is read only\n
+            cargo publish cproxy noone | ReadThrough | cproxy | proxy | 405 | allow: GET, HEAD; cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"cproxy is a proxy: it is read only"}]}
+            cargo group cgroup writes reader | ReadThrough | cgroup | group | 405 | allow: GET, HEAD; cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"cgroup is a group: it is read only"}]}
             cargo group cgroup HEAD index anon | Unauthenticated | cgroup | group | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | Unauthorized
             cargo group cgroup HEAD index noone | Hidden | cgroup | group | 404 | content-type: text/plain; charset=utf-8 | Not Found
             conan kpriv/@first anon | Unauthenticated | kpriv | hosted | 401 | content-type: text/plain | log in: conan remote login <remote> token -p <token>
             conan upload kpub noone | Forbidden | kpub | hosted | 403 | content-type: text/plain | no write access to kpub
             galaxy galpriv anon | Unauthenticated | galpriv | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Token realm="pkgpod" | {"errors":[{"status":"401","code":"invalid","title":"authentication required"}]}
-            galaxy galpriv HEAD root noone | Hidden | galpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
+            galaxy galpriv/@first/api/ noone | Hidden | galpriv | hosted | 404 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"404","code":"not_found","title":"not found"}]}
             galaxy publish galpub noone | Forbidden | galpub | hosted | 403 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"403","code":"invalid","title":"no write access to galpub"}]}
             galaxy labelled noone | LabelReadOnly | galpub | hosted | 405 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"405","code":"invalid","title":"a labelled version is read-only"}]}
             gems push gempub anon | Unauthenticated | gempub | hosted | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | authentication required
             gems push gempriv noone | Hidden | gempriv | hosted | 404 | content-type: text/plain; charset=utf-8 | not found
             gems push gempub noone | Forbidden | gempub | hosted | 403 | content-type: text/plain; charset=utf-8 | no write access to gempub
-            helm hpriv/api/charts anon | Unauthenticated | hpriv | hosted | 401 | content-type: application/json | {"error":"not allowed"}
+            helm hpriv/api/charts anon | Unauthenticated | hpriv | hosted | 401 | content-type: application/json; www-authenticate: Basic realm="pkgpod" | {"error":"not allowed"}
             helm hpriv/api/charts noone | Hidden | hpriv | hosted | 404 | content-type: application/json | {"error":"not allowed"}
             helm push hpub noone | Forbidden | hpub | hosted | 403 | content-type: application/json | {"error":"not allowed"}
-            pub dartpriv/api/packages/hello_pk anon | Unauthenticated | dartpriv | hosted | 401 | cache-control: no-cache; content-type: application/vnd.pub.v2+json; www-authenticate: Bearer realm="pub", message="use a pkgpod token: dart pub token add <url>" | {"error":{"code":"401","message":"authentication required"}}
+            pub dartpriv/api/packages/hello_pk anon | Unauthenticated | dartpriv | hosted | 401 | cache-control: no-cache; content-type: application/vnd.pub.v2+json; www-authenticate: Bearer realm="pub", message="use a pkgpod token: dart pub token add http://127.0.0.1/dartpriv/" | {"error":{"code":"401","message":"authentication required"}}
             pub dartpriv/api/packages/hello_pk noone | Hidden | dartpriv | hosted | 404 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"404","message":"not found"}}
             pub dartpub/api/packages/versions/new noone | Forbidden | dartpub | hosted | 403 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"403","message":"no write access to dartpub"}}
             pub dartpub/@first/api/packages/versions/new noone | LabelReadOnly | dartpub | hosted | 405 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"405","message":"a labelled version is read-only"}}
             swift swpriv/@first/ anon | Unauthenticated | swpriv | hosted | 401 | content-type: application/problem+json; content-version: 1; www-authenticate: Bearer realm="pkgpod" | {"detail":"authentication required"}
-            swift swpriv HEAD root noone | Hidden | swpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
+            swift swpriv/@first/identifiers noone | Hidden | swpriv | hosted | 404 | content-type: application/problem+json; content-version: 1 | {"detail":"not found"}
             swift publish swpub noone | Forbidden | swpub | hosted | 403 | content-type: application/problem+json; content-version: 1 | {"detail":"no write access to swpub"}
             swift publish labelled swpub anon | Unauthenticated | swpub | hosted | 401 | content-type: application/problem+json; content-version: 1; www-authenticate: Bearer realm="pkgpod" | {"detail":"authentication required"}
             swift publish labelled swpub noone | LabelReadOnly | swpub | hosted | 405 | content-type: application/problem+json; content-version: 1 | {"detail":"a labelled version is read-only"}
@@ -2798,13 +2813,14 @@ mod tests {
                 _ => panic!("{line}"),
             };
             let at = repo_of(name, format, Kind::parse(kind).unwrap());
-            let r = pkgpod_proto::refuse::refuse(
+            let r = pkgpod_proto::refuse::refuse_at(
                 reg.refusals(format),
                 &pkgpod_proto::Refused {
                     why,
                     repo: &at,
                     name,
                 },
+                &format!("http://127.0.0.1/{name}/"),
             );
             let st = r.status().as_u16();
             let mut got: Vec<(String, String)> = r

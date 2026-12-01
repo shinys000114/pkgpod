@@ -9371,6 +9371,291 @@ fn anon_write_to_a_label_is_asked_to_log_in() {
     }
 }
 
+/// An anonymous write to a public repository, which anyone may read, is
+/// asked for credentials first (clients send theirs only after a 401),
+/// in the format's words and with its challenge: pub's names the
+/// repository's address, for `dart pub token add`; Conan's is none (it
+/// logs in when told so); helm's API has the server's, as its reads of
+/// a private repository do. Who logged in and may only read is refused
+/// 403, as before.
+#[test]
+fn anon_reader_write_is_asked_to_log_in_in_the_format_s_words() {
+    use reqwest::Method as M;
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    for (name, format) in [
+        ("dp", "pub"),
+        ("nu", "nuget"),
+        ("gal", "galaxy"),
+        ("sw", "swift"),
+        ("cpp", "conan"),
+        ("charts", "helm"),
+    ] {
+        s.cli(&["repo", "create", name, "-f", format, "-s", "public=true"])
+            .unwrap();
+    }
+    for (name, format) in [("dpriv", "pub"), ("hpriv", "helm")] {
+        s.cli(&["repo", "create", name, "-f", format]).unwrap();
+    }
+    let c = reqwest::blocking::Client::new();
+    // (status, challenge, body)
+    let ask = |m: &M, p: &str, dev: bool| {
+        let mut b = c.request(m.clone(), s.url(p)).body("hello");
+        if dev {
+            b = b.basic_auth("dev", Some("dev-password"));
+        }
+        let r = b.send().unwrap();
+        let challenge = r
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        (r.status().as_u16(), challenge, r.text().unwrap())
+    };
+    let dart = |repo: &str| {
+        Some(format!(
+            "Bearer realm=\"pub\", message=\"use a pkgpod token: dart pub token add {}\"",
+            s.url(&format!("/{repo}/"))
+        ))
+    };
+    let pub_err = |code: &str, m: &str| json!({"error": {"code": code, "message": m}}).to_string();
+    let galaxy_err = |code: &str, m: &str| {
+        json!({"errors": [{"status": code, "code": "invalid", "title": m}]}).to_string()
+    };
+    let swift_err = |m: &str| json!({"detail": m}).to_string();
+    let basic = Some("Basic realm=\"pkgpod\"".to_string());
+    let conan_401 = "log in: conan remote login <remote> token -p <token>".to_string();
+    let helm = json!({"error": "not allowed"}).to_string();
+    let anon = "authentication required";
+    let conan_file = "/cpp/v2/conans/hello/1.0/_/_/revisions/0123abcd/files/conanfile.py";
+    // (method, path, the 401's challenge and body, a reader's 403)
+    let cases = [
+        (
+            M::GET,
+            "/dp/api/packages/versions/new",
+            dart("dp"),
+            pub_err("401", anon),
+            pub_err("403", "no write access to dp"),
+        ),
+        (
+            M::POST,
+            "/dp/api/packages/versions/upload",
+            dart("dp"),
+            pub_err("401", anon),
+            pub_err("403", "no write access to dp"),
+        ),
+        (
+            M::PUT,
+            "/nu/api/v2/package",
+            basic.clone(),
+            anon.to_string(),
+            "no write access to nu".to_string(),
+        ),
+        (
+            M::DELETE,
+            "/nu/api/v2/package/Hello.Pk/1.0.0",
+            basic.clone(),
+            anon.to_string(),
+            "no write access to nu".to_string(),
+        ),
+        (
+            M::POST,
+            "/gal/api/v3/artifacts/collections/",
+            Some("Token realm=\"pkgpod\"".to_string()),
+            galaxy_err("401", anon),
+            galaxy_err("403", "no write access to gal"),
+        ),
+        (
+            M::PUT,
+            "/sw/team/hello/1.0.0",
+            Some("Bearer realm=\"pkgpod\"".to_string()),
+            swift_err(anon),
+            swift_err("no write access to sw"),
+        ),
+        (
+            M::PUT,
+            conan_file,
+            None,
+            conan_401.clone(),
+            "no write access to cpp".to_string(),
+        ),
+        (
+            M::DELETE,
+            "/cpp/v2/conans/hello/1.0/_/_",
+            None,
+            conan_401,
+            "no write access to cpp".to_string(),
+        ),
+        (
+            M::POST,
+            "/charts/api/charts",
+            basic.clone(),
+            helm.clone(),
+            helm.clone(),
+        ),
+        (
+            M::DELETE,
+            "/charts/api/charts/web/0.1.0",
+            basic.clone(),
+            helm.clone(),
+            helm.clone(),
+        ),
+    ];
+    for (m, p, challenge, said, forbidden) in cases {
+        assert_eq!(
+            ask(&m, p, false),
+            (401, challenge, said),
+            "{m} {p} anonymous"
+        );
+        assert_eq!(ask(&m, p, true), (403, None, forbidden), "{m} {p} dev");
+    }
+    // A private repository's reads: the same challenges.
+    assert_eq!(
+        ask(&M::GET, "/dpriv/api/packages/hello", false),
+        (401, dart("dpriv"), pub_err("401", anon)),
+        "pub read"
+    );
+    assert_eq!(
+        ask(&M::GET, "/hpriv/api/charts", false),
+        (401, basic, helm),
+        "helm read"
+    );
+}
+
+/// Who logged in without a role on a private Swift or Galaxy repository
+/// finds it not there in the API's own words (its 404 of anything not
+/// there), not in the server's plain text; and a write to a cargo proxy
+/// or group is told it is read through in cargo's JSON errors, which
+/// cargo shows, with the methods it takes, as a hosted registry's
+/// refusals are in.
+#[test]
+fn anon_reader_write_neighbours_are_refused_in_the_format_s_words() {
+    use reqwest::Method as M;
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    for (name, format) in [("swpriv", "swift"), ("galpriv", "galaxy")] {
+        s.cli(&["repo", "create", name, "-f", format]).unwrap();
+    }
+    s.cli(&[
+        "repo",
+        "create",
+        "crates",
+        "-f",
+        "cargo",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    let up = format!("upstream=http://127.0.0.1:{}/", dead_port());
+    for (name, kind, set) in [
+        ("cp", "proxy", up.as_str()),
+        ("cg", "group", "members=crates"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            "cargo",
+            "-k",
+            kind,
+            "-s",
+            set,
+            "-s",
+            "public=true",
+        ])
+        .unwrap();
+    }
+    let c = reqwest::blocking::Client::new();
+    // (status, content type, Content-Version, Allow, body)
+    let ask = |m: &M, p: &str| {
+        let r = c
+            .request(m.clone(), s.url(p))
+            .basic_auth("dev", Some("dev-password"))
+            .body("hello")
+            .send()
+            .unwrap();
+        let h = |k: &str| {
+            r.headers()
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
+        };
+        let seen = (
+            h("content-type"),
+            h("content-version"),
+            h("allow"),
+            h("www-authenticate"),
+        );
+        (r.status().as_u16(), seen, r.text().unwrap())
+    };
+    let problem = Some("application/problem+json".to_string());
+    let json_type = Some("application/json".to_string());
+    let swift_404 = json!({"detail": "not found"}).to_string();
+    let galaxy_404 =
+        json!({"errors": [{"status": "404", "code": "not_found", "title": "not found"}]})
+            .to_string();
+    for (m, p, seen, body) in [
+        (
+            M::GET,
+            "/swpriv/identifiers?url=x",
+            (problem.clone(), Some("1".to_string()), None, None),
+            swift_404.clone(),
+        ),
+        (
+            M::PUT,
+            "/swpriv/team/hello/1.0.0",
+            (problem, Some("1".to_string()), None, None),
+            swift_404,
+        ),
+        (
+            M::GET,
+            "/galpriv/api/",
+            (json_type.clone(), None, None, None),
+            galaxy_404.clone(),
+        ),
+        (
+            M::POST,
+            "/galpriv/api/v3/artifacts/collections/",
+            (json_type.clone(), None, None, None),
+            galaxy_404,
+        ),
+    ] {
+        assert_eq!(ask(&m, p), (404, seen, body), "{m} {p}");
+    }
+    let reads = Some("GET, HEAD".to_string());
+    let cargo_err = |m: &str| json!({"errors": [{"detail": m}]}).to_string();
+    for (m, p, said) in [
+        (
+            M::PUT,
+            "/cp/api/v1/crates/new",
+            "cp is a proxy: it is read only",
+        ),
+        (
+            M::PUT,
+            "/cg/api/v1/crates/new",
+            "cg is a group: it is read only",
+        ),
+        (
+            M::DELETE,
+            "/cg/api/v1/crates/hello/1.0.0/yank",
+            "cg is a group: it is read only",
+        ),
+    ] {
+        assert_eq!(
+            ask(&m, p),
+            (
+                405,
+                (json_type.clone(), None, reads.clone(), None),
+                cargo_err(said)
+            ),
+            "{m} {p}"
+        );
+    }
+}
+
 /// An OCI proxy's or group's write: an anonymous caller is asked to log
 /// in (docker sends its credentials after a 401), and any who logged in
 /// and may read it is told it is read through (405 UNSUPPORTED), a

@@ -197,22 +197,17 @@ mod tests {
 
     const BEARER: &str = "Bearer realm=\"pkgpod\"";
 
-    /// A format's own words: one body for every refusal, but a 404 in
-    /// the server's where `server_404` says so; its challenge by the
-    /// repository's kind.
+    /// A format's own words: one body for every refusal; its challenge
+    /// by the repository's kind.
     struct Own {
         challenge: fn(Kind) -> Option<&'static str>,
-        server_404: bool,
     }
 
     impl Refuse for Own {
         fn challenge(&self, repo: &pkgpod_engine::RepoInfo) -> Option<&'static str> {
             (self.challenge)(repo.kind)
         }
-        fn refusal(&self, r: &Refused<'_>) -> Response {
-            if self.server_404 && r.why == Refusal::Hidden {
-                return crate::refuse::server(r);
-            }
+        fn refusal(&self, _r: &Refused<'_>) -> Response {
             crate::reply::json(StatusCode::OK, &json!({"error": "not allowed"}))
         }
     }
@@ -260,69 +255,6 @@ mod tests {
             Refusal,
         );
         let gated: &[Row] = &[
-            // R1: an anonymous reader's write is refused 403, without a
-            // challenge, by the handler.
-            (
-                "R1",
-                "pub dartpub/api/packages/versions/new anon",
-                own.label(Label::Leading),
-                r,
-                true,
-                Hosted,
-                403,
-                write.label(Label::Leading),
-                Refusal::Unauthenticated,
-            ),
-            (
-                "R1",
-                "swift publish swpub anon",
-                own.label(Label::Leading),
-                r,
-                true,
-                Hosted,
-                403,
-                write.label(Label::Leading),
-                Refusal::Unauthenticated,
-            ),
-            (
-                "R1",
-                "galaxy publish galpub anon",
-                own.label(Label::Leading),
-                r,
-                true,
-                Hosted,
-                403,
-                write.label(Label::Leading),
-                Refusal::Unauthenticated,
-            ),
-            (
-                "R1",
-                "conan remove kpub anon",
-                own.label(Label::Leading)
-                    .credential(Credential::PresentedToken),
-                r,
-                true,
-                Hosted,
-                403,
-                write
-                    .label(Label::Leading)
-                    .credential(Credential::PresentedToken),
-                Refusal::Unauthenticated,
-            ),
-            (
-                "R1",
-                "nuget push nupub anon",
-                own.label(Label::Leading)
-                    .credential(Credential::ApiKey("x-nuget-apikey")),
-                r,
-                true,
-                Hosted,
-                403,
-                write
-                    .label(Label::Leading)
-                    .credential(Credential::ApiKey("x-nuget-apikey")),
-                Refusal::Unauthenticated,
-            ),
             // R3: npm's stale revision is told before the rights (409).
             (
                 "R3",
@@ -397,6 +329,40 @@ mod tests {
             );
         }
 
+        // R1 (done): pub's, Swift's, Galaxy's and Conan's writes are the
+        // rule's (their routes declare write): an anonymous reader is
+        // asked to log in, with the format's challenge, where one who
+        // logged in is refused 403. NuGet's handler, legacy for its key
+        // (R8), asks the same of it. Pinned by the server's declared
+        // routes and the e2e test
+        // anon_reader_write_is_asked_to_log_in_in_the_format_s_words.
+        for (case, route) in [
+            (
+                "pub dartpub/api/packages/versions/new anon",
+                write.label(Label::Leading),
+            ),
+            ("swift publish swpub anon", write.label(Label::Leading)),
+            ("galaxy publish galpub anon", write.label(Label::Leading)),
+            (
+                "conan remove kpub anon",
+                write
+                    .label(Label::Leading)
+                    .credential(Credential::PresentedToken),
+            ),
+        ] {
+            assert!(!route.need.own(), "R1 {case}");
+            assert_eq!(
+                decide(&route.gate(r, true, Hosted, false)),
+                Err(Refusal::Unauthenticated),
+                "R1 {case}"
+            );
+            assert_eq!(
+                decide(&route.gate(r, false, Hosted, false)),
+                Err(Refusal::Forbidden),
+                "R1 {case}, logged in"
+            );
+        }
+
         // R6 (done): pkgpod-oci's own gate asks the rule with its
         // proxy's or group's kind, no longer a hosted repository's: an
         // anonymous caller is asked to log in, any other told it is read
@@ -412,49 +378,38 @@ mod tests {
             "R4"
         );
 
-        // R2: at Swift and Galaxy, a logged-in caller without a role is
-        // answered in the server's words (a plain 404), on the routes
-        // where an anonymous one is answered in the format's (its 401
-        // and challenge): the format's words but for that refusal.
-        // Flipped, its 404 is the format's too, the status the same.
+        // R2 (done): at Swift and Galaxy, a logged-in caller without a
+        // role is answered in the format's words (its 404), as an
+        // anonymous one is (its 401 and challenge), no longer in the
+        // server's plain 404; the status the same.
         let at = repo("swpriv", Hosted);
-        let today = Own {
+        let swift = Own {
             challenge: |_| Some(BEARER),
-            server_404: true,
         };
         let format = r#"{"error":"not allowed"}"#.to_string();
         assert_eq!(
-            refused(Words::Format.of(&today), Refusal::Hidden, &at),
-            (404, None, "Not Found".into()),
+            refused(Words::Format.of(&swift), Refusal::Hidden, &at),
+            (404, None, format.clone()),
             "R2 swift swpriv/@first/ noone"
         );
         assert_eq!(
-            refused(Words::Format.of(&today), Refusal::Unauthenticated, &at),
+            refused(Words::Format.of(&swift), Refusal::Unauthenticated, &at),
             (401, Some(BEARER.into()), format.clone()),
             "R2 swift swpriv/@first/ anon"
         );
-        let flipped = Own {
-            server_404: false,
-            ..today
-        };
-        assert_eq!(
-            refused(&flipped, Refusal::Hidden, &at),
-            (404, None, format.clone()),
-            "R2 flipped"
-        );
 
         // R5: a format's 401 has no challenge where it gives none
-        // (helm's API), and npm's at a group or a proxy is the
-        // server's, at a hosted repository its own; flipped, every 401
-        // has the format's.
-        let helm = Own {
+        // (Conan's, which logs in when told so; helm's API has the
+        // server's, done, and pub's names the repository's address,
+        // done: crate::refuse::refuse_at), and npm's at a group or a
+        // proxy is the server's, at a hosted repository its own.
+        let conan = Own {
             challenge: |_| None,
-            server_404: false,
         };
         assert_eq!(
-            refused(&helm, Refusal::Unauthenticated, &repo("hpriv", Hosted)),
+            refused(&conan, Refusal::Unauthenticated, &repo("kpriv", Hosted)),
             (401, None, format.clone()),
-            "R5 helm hpriv/api/charts anon"
+            "R5 conan kpriv/@first anon"
         );
         let npm = Own {
             challenge: |k| {
@@ -464,7 +419,6 @@ mod tests {
                     crate::refuse::BASIC
                 })
             },
-            server_404: false,
         };
         assert_eq!(
             refused(&npm, Refusal::Unauthenticated, &repo("ngroup", Group)),

@@ -47,12 +47,10 @@ fn problem(st: StatusCode, m: impl Into<String>) -> Response {
 
 /// What a request declares to the server's rights gate, by its method
 /// and its path (past a label, which every route takes): reads, but a
-/// publish, legacy: its handler refuses an anonymous reader 403 by
-/// itself, and a caller without a role as the gate would (R1, which
-/// the next change flips to [`Need::WRITE`]).
+/// publish, which writes.
 pub fn route(method: &Method, rel: &[String]) -> Route {
     let need = if *method == Method::PUT && unlabelled(rel).len() == 3 {
-        Need::OWN
+        Need::WRITE
     } else {
         Need::READ
     };
@@ -60,8 +58,8 @@ pub fn route(method: &Method, rel: &[String]) -> Route {
 }
 
 /// The registry's words for the gate's refusals: problem details, a
-/// 401 with its Bearer challenge; but a logged-in caller without a role
-/// is told the server's plain 404 (R2).
+/// 401 with its Bearer challenge; a logged-in caller without a role is
+/// told the registry is not there as anything else not there is.
 pub struct Refusals;
 
 impl Refuse for Refusals {
@@ -73,24 +71,12 @@ impl Refuse for Refusals {
         let st = pkgpod_proto::refuse::status(r.why);
         match r.why {
             Refusal::Unauthenticated => problem(st, "authentication required"),
+            Refusal::Hidden => problem(st, "not found"),
             Refusal::Forbidden => problem(st, format!("no write access to {}", r.repo.name)),
             Refusal::LabelReadOnly => problem(st, "a labelled version is read-only"),
-            Refusal::Hidden | Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
+            Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
         }
     }
-}
-
-/// The refusal `why` of a request of `a`, in the registry's words, by
-/// its handler (at its legacy route).
-fn refused(a: &Ask, why: Refusal) -> Response {
-    pkgpod_proto::refuse::refuse(
-        &Refusals,
-        &Refused {
-            why,
-            repo: &a.repo,
-            name: &a.repo.name,
-        },
-    )
 }
 
 pub struct Ask {
@@ -143,18 +129,6 @@ async fn releases(
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     let method = req.method().clone();
-    // A caller without a role reaches here at the legacy publish only
-    // (R1): the gate refused them any other request first.
-    if a.role.is_none() {
-        return refused(
-            &a,
-            if a.caller.anonymous() {
-                Refusal::Unauthenticated
-            } else {
-                Refusal::Hidden
-            },
-        );
-    }
     // Scope and name match in any case; a release version (the third
     // segment) is compared as it is spelt, as semver orders it.
     let r: Vec<String> = a
@@ -337,16 +311,6 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             versioned(resp)
         }
         (&Method::PUT, [_, _, ver]) => {
-            // At a label, an anonymous caller is asked to log in first,
-            // as the rule asks.
-            if a.labelled {
-                let why = pkgpod_proto::gate::labelled_write(a.role, a.caller.anonymous());
-                return refused(&a, why);
-            }
-            // An anonymous reader too (R1).
-            if a.role < Some(Role::Write) {
-                return refused(&a, Refusal::Forbidden);
-            }
             // As published: the scope and name in their own case.
             let (scope, name) = (a.rel[0].clone(), a.rel[1].clone());
             publish(&app, &a, &scope, &name, ver, req).await

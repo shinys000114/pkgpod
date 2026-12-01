@@ -4,8 +4,9 @@
 //! format ([`Refuse`], one per format), which are the server's of today
 //! ([`Server`]) but where the format says otherwise; each with its
 //! refusal's status, and a 401 with the format's challenge, whatever
-//! the words say ([`refuse`]). And whether a refused request's body is
-//! read before the answer ([`drains`]).
+//! the words say ([`refuse`]; [`refuse_at`] where the challenge names
+//! the address the request reached). And whether a refused request's
+//! body is read before the answer ([`drains`]).
 
 use http::{HeaderValue, StatusCode, header};
 use pkgpod_engine::{Kind, RepoInfo};
@@ -31,9 +32,16 @@ pub struct Refused<'a> {
 /// format says otherwise.
 pub trait Refuse: Send + Sync {
     /// The challenge of a 401 at `repo` (its `WWW-Authenticate`), if it
-    /// has one: some give none today (helm's API, R5).
+    /// has one: Conan's has none (conan logs in when told so).
     fn challenge(&self, _repo: &RepoInfo) -> Option<&'static str> {
         Some(BASIC)
+    }
+    /// The challenge of a 401 at `repo`, whose client reached it at
+    /// `address` (its URL, ending in `/`), where the format's names the
+    /// address (pub's tells which URL to give `dart pub token add`);
+    /// none: the 401 has [`Refuse::challenge`]'s.
+    fn challenge_at(&self, _repo: &RepoInfo, _address: &str) -> Option<HeaderValue> {
+        None
     }
     /// The answer to `r`: its body and headers, but its status, which is
     /// its refusal's, and its challenge, which is
@@ -81,6 +89,19 @@ pub fn read_through(r: &Refused<'_>) -> Option<String> {
 pub fn allow_reads(res: &mut Response) {
     res.headers_mut()
         .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+}
+
+/// [`refuse`], of a request that reached `r`'s repository at `address`
+/// (its URL, ending in `/`): a 401's challenge names it where the
+/// format's does ([`Refuse::challenge_at`]).
+pub fn refuse_at(words: &dyn Refuse, r: &Refused<'_>, address: &str) -> Response {
+    let mut res = refuse(words, r);
+    if r.why == Refusal::Unauthenticated
+        && let Some(c) = words.challenge_at(r.repo, address)
+    {
+        res.headers_mut().insert(header::WWW_AUTHENTICATE, c);
+    }
+    res
 }
 
 /// The answer to `r` in `words`: their body and headers, with `r`'s
@@ -330,6 +351,63 @@ mod tests {
         // The server's challenge is Basic, at every kind.
         for kind in [Kind::Hosted, Kind::Mirror, Kind::Proxy, Kind::Group] {
             assert_eq!(Server.challenge(&repo("r", kind)), Some(BASIC));
+        }
+    }
+
+    /// A format whose challenge names the address the request reached
+    /// (as pub's does).
+    struct Named;
+
+    impl Refuse for Named {
+        fn challenge(&self, _repo: &RepoInfo) -> Option<&'static str> {
+            Some("Bearer realm=\"x\"")
+        }
+        fn challenge_at(&self, _repo: &RepoInfo, address: &str) -> Option<HeaderValue> {
+            HeaderValue::from_str(&format!("Bearer realm=\"x\", message=\"{address}\"")).ok()
+        }
+    }
+
+    /// A 401 has the challenge that names the address the request
+    /// reached, where the format's does, and only a 401; without the
+    /// address, and in the words of a format whose challenge names none,
+    /// its plain one.
+    #[test]
+    fn rights_a_challenge_names_the_address_where_the_format_s_does() {
+        let at = repo("dartpriv", Kind::Hosted);
+        let r = |why| Refused {
+            why,
+            repo: &at,
+            name: "dartpriv",
+        };
+        let address = "http://127.0.0.1/dartpriv/";
+        let challenge = |res: Response| {
+            res.headers()
+                .get(header::WWW_AUTHENTICATE)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        let res = refuse_at(&Named, &r(Refusal::Unauthenticated), address);
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            challenge(res).as_deref(),
+            Some("Bearer realm=\"x\", message=\"http://127.0.0.1/dartpriv/\"")
+        );
+        assert_eq!(
+            challenge(refuse(&Named, &r(Refusal::Unauthenticated))).as_deref(),
+            Some("Bearer realm=\"x\"")
+        );
+        assert_eq!(
+            challenge(refuse_at(&Server, &r(Refusal::Unauthenticated), address)).as_deref(),
+            Some(BASIC)
+        );
+        for why in [
+            Refusal::Hidden,
+            Refusal::Forbidden,
+            Refusal::ReadThrough,
+            Refusal::LabelReadOnly,
+        ] {
+            let res = refuse_at(&Named, &r(why), address);
+            assert_eq!(res.status().as_u16(), why.status(), "{why:?}");
+            assert_eq!(challenge(res), None, "{why:?}");
         }
     }
 }

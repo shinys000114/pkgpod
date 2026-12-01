@@ -48,21 +48,19 @@ fn error(st: StatusCode, m: impl Into<String>) -> Response {
 
 /// What a request declares to the server's rights gate, by its method
 /// and its path (past a label, which every route takes): reads, but a
-/// publish, legacy: its handler refuses an anonymous reader 403 by
-/// itself, and a caller without a role as the gate would (R1, which
-/// the next change flips to [`Need::WRITE`]).
+/// publish, which writes.
 pub fn route(method: &Method, rel: &[String]) -> Route {
     let r: Vec<&str> = unlabelled(rel).iter().map(String::as_str).collect();
     let need = match (method, r.as_slice()) {
-        (&Method::POST, ["api", "v3", "artifacts", "collections"]) => Need::OWN,
+        (&Method::POST, ["api", "v3", "artifacts", "collections"]) => Need::WRITE,
         _ => Need::READ,
     };
     Route::new(need).label(Label::Leading)
 }
 
 /// The API's words for the gate's refusals: its errors, a 401 with its
-/// Token challenge; but a logged-in caller without a role is told the
-/// server's plain 404 (R2).
+/// Token challenge; a logged-in caller without a role is told the
+/// server is not there as anything else not there is.
 pub struct Refusals;
 
 impl Refuse for Refusals {
@@ -74,24 +72,12 @@ impl Refuse for Refusals {
         let st = pkgpod_proto::refuse::status(r.why);
         match r.why {
             Refusal::Unauthenticated => error(st, "authentication required"),
+            Refusal::Hidden => error(st, "not found"),
             Refusal::Forbidden => error(st, format!("no write access to {}", r.repo.name)),
             Refusal::LabelReadOnly => error(st, "a labelled version is read-only"),
-            Refusal::Hidden | Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
+            Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
         }
     }
-}
-
-/// The refusal `why` of a request of `a`, in the API's words, by its
-/// handler (at its legacy route).
-fn refused(a: &Ask, why: Refusal) -> Response {
-    pkgpod_proto::refuse::refuse(
-        &Refusals,
-        &Refused {
-            why,
-            repo: &a.repo,
-            name: &a.repo.name,
-        },
-    )
 }
 
 pub struct Ask {
@@ -140,18 +126,6 @@ async fn versions(
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
-    // A caller without a role reaches here at the legacy publish only
-    // (R1): the gate refused them any other request first.
-    if a.role.is_none() {
-        return refused(
-            &a,
-            if a.caller.anonymous() {
-                Refusal::Unauthenticated
-            } else {
-                Refusal::Hidden
-            },
-        );
-    }
     let method = req.method().clone();
     let r: Vec<&str> = a.rel.iter().map(String::as_str).collect();
     let base = a.base.clone();
@@ -281,19 +255,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 _ => error(StatusCode::NOT_FOUND, "not found"),
             }
         }
-        (&Method::POST, ["api", "v3", "artifacts", "collections"]) => {
-            // At a label, an anonymous caller is asked to log in first,
-            // as the rule asks.
-            if a.labelled {
-                let why = pkgpod_proto::gate::labelled_write(a.role, a.caller.anonymous());
-                return refused(&a, why);
-            }
-            // An anonymous reader too (R1).
-            if a.role < Some(Role::Write) {
-                return refused(&a, Refusal::Forbidden);
-            }
-            upload(&app, &a, req).await
-        }
+        (&Method::POST, ["api", "v3", "artifacts", "collections"]) => upload(&app, &a, req).await,
         (m, ["api", "v3", "imports", "collections", id])
             if *m == Method::GET || *m == Method::HEAD =>
         {

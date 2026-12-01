@@ -43,27 +43,42 @@ fn error(st: StatusCode, m: impl Into<String>) -> Response {
 
 /// What a request declares to the server's rights gate, by its method
 /// and its path (past a label, which every route takes): reads, but
-/// publishing (its upload URL asked for, the archive posted), legacy:
-/// its handler refuses an anonymous reader 403 by itself, and a caller
-/// without a role as the gate would (R1, which the next change flips
-/// to [`Need::WRITE`]).
+/// publishing (its upload URL asked for, the archive posted), which
+/// writes.
 pub fn route(method: &Method, rel: &[String]) -> Route {
     let r: Vec<&str> = unlabelled(rel).iter().map(String::as_str).collect();
     let need = match (method, r.as_slice()) {
         (&Method::GET, ["api", "packages", "versions", "new"])
-        | (&Method::POST, ["api", "packages", "versions", "upload"]) => Need::OWN,
+        | (&Method::POST, ["api", "packages", "versions", "upload"]) => Need::WRITE,
         _ => Need::READ,
     };
     Route::new(need).label(Label::Leading)
 }
 
+/// pub's challenge: dart answers a 401 with it by showing its message.
+const CHALLENGE: &str = "Bearer realm=\"pub\"";
+
 /// The API's words for the gate's refusals: its errors, a 401 with its
-/// challenge, which tells dart how to give it a token.
+/// challenge, whose message tells which URL to give dart a token for.
 pub struct Refusals;
 
 impl Refuse for Refusals {
+    /// Without the address the request reached: no message.
     fn challenge(&self, _repo: &RepoInfo) -> Option<&'static str> {
-        Some("Bearer realm=\"pub\", message=\"use a pkgpod token: dart pub token add <url>\"")
+        Some(CHALLENGE)
+    }
+
+    /// The message names the repository's address, as `dart pub token
+    /// add` takes it; none where the address cannot be said in a quoted
+    /// string.
+    fn challenge_at(&self, _repo: &RepoInfo, address: &str) -> Option<HeaderValue> {
+        if address.contains(['"', '\\']) {
+            return None;
+        }
+        HeaderValue::from_str(&format!(
+            "{CHALLENGE}, message=\"use a pkgpod token: dart pub token add {address}\""
+        ))
+        .ok()
     }
 
     fn refusal(&self, r: &Refused<'_>) -> Response {
@@ -78,19 +93,6 @@ impl Refuse for Refusals {
     }
 }
 
-/// The refusal `why` of a request of `a`, in the API's words, by its
-/// handler (at its legacy routes).
-fn refused(a: &Ask, why: Refusal) -> Response {
-    pkgpod_proto::refuse::refuse(
-        &Refusals,
-        &Refused {
-            why,
-            repo: &a.repo,
-            name: &a.repo.name,
-        },
-    )
-}
-
 pub struct Ask {
     pub repo: RepoInfo,
     pub version: Option<Version>,
@@ -102,46 +104,15 @@ pub struct Ask {
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
-    // A caller without a role reaches here at the legacy publishing
-    // routes only (R1): the gate refused them any other request first.
-    if a.role.is_none() {
-        return refused(
-            &a,
-            if a.caller.anonymous() {
-                Refusal::Unauthenticated
-            } else {
-                Refusal::Hidden
-            },
-        );
-    }
     let method = req.method().clone();
     let r: Vec<&str> = a.rel.iter().map(String::as_str).collect();
-    // Publishing: an anonymous reader is refused 403 too (R1), but at
-    // a label, where it is asked to log in first, as the rule asks.
-    let writer = || -> Option<Response> {
-        if a.labelled {
-            let why = pkgpod_proto::gate::labelled_write(a.role, a.caller.anonymous());
-            return Some(refused(&a, why));
-        }
-        (a.role < Some(Role::Write)).then(|| refused(&a, Refusal::Forbidden))
-    };
     let base = a.base.clone();
     match (&method, r.as_slice()) {
-        (&Method::GET, ["api", "packages", "versions", "new"]) => {
-            if let Some(r) = writer() {
-                return r;
-            }
-            reply(
-                StatusCode::OK,
-                json!({"url": format!("{base}api/packages/versions/upload"), "fields": {}}),
-            )
-        }
-        (&Method::POST, ["api", "packages", "versions", "upload"]) => {
-            if let Some(r) = writer() {
-                return r;
-            }
-            upload(&app, &a, req).await
-        }
+        (&Method::GET, ["api", "packages", "versions", "new"]) => reply(
+            StatusCode::OK,
+            json!({"url": format!("{base}api/packages/versions/upload"), "fields": {}}),
+        ),
+        (&Method::POST, ["api", "packages", "versions", "upload"]) => upload(&app, &a, req).await,
         (&Method::GET, ["api", "packages", "versions", "finalize"]) => {
             let q = pkgpod_proto::query::params(req.uri().query().unwrap_or(""));
             if let Some(e) = q.get("error").and_then(Value::as_str) {
@@ -299,4 +270,45 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
         r.headers_mut().insert(header::LOCATION, v);
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo() -> RepoInfo {
+        RepoInfo {
+            id: 1,
+            name: "dartpkgs".into(),
+            format: "pub".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: String::new(),
+            storage_path: Default::default(),
+            settings: json!({}),
+            current: None,
+            created: 0,
+        }
+    }
+
+    /// The 401's message names the repository's address for `dart pub
+    /// token add`; an address that cannot be said in a quoted string,
+    /// none (the challenge without a message).
+    #[test]
+    fn rights_pub_s_challenge_names_the_repository_s_address() {
+        let at = repo();
+        assert_eq!(Refusals.challenge(&at), Some("Bearer realm=\"pub\""));
+        assert_eq!(
+            Refusals
+                .challenge_at(&at, "http://127.0.0.1:8080/dartpkgs/")
+                .unwrap(),
+            "Bearer realm=\"pub\", message=\"use a pkgpod token: dart pub token add http://127.0.0.1:8080/dartpkgs/\""
+        );
+        for odd in [
+            "http://a\"b/dartpkgs/",
+            "http://a\\b/dartpkgs/",
+            "http://a\nb/",
+        ] {
+            assert_eq!(Refusals.challenge_at(&at, odd), None, "{odd:?}");
+        }
+    }
 }

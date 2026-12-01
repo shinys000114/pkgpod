@@ -50,14 +50,10 @@ pub fn route(method: &Method) -> Route {
 }
 
 /// The API's words for the gate's refusals: one for all, and a 401
-/// without a challenge (R5).
+/// with the server's challenge (helm cm-push logs in with Basic).
 pub struct Refusals;
 
 impl Refuse for Refusals {
-    fn challenge(&self, _repo: &RepoInfo) -> Option<&'static str> {
-        None
-    }
-
     fn refusal(&self, r: &Refused<'_>) -> Response {
         error(pkgpod_proto::refuse::status(r.why), "not allowed")
     }

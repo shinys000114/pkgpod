@@ -53,8 +53,10 @@ pub fn route(method: &Method, rel: &[String]) -> Route {
 }
 
 /// cargo's words for the gate's refusals: its errors, a 401 with its
-/// own challenge (cargo retries with its token after one). Its proxies
-/// and groups are refused in the server's words, as they were.
+/// own challenge (cargo retries with its token after one). A write to
+/// its proxies and groups is told they are read through in its errors
+/// too, which cargo shows; their other refusals are the server's, as
+/// they were.
 pub struct Refusals;
 
 impl Refuse for Refusals {
@@ -67,10 +69,15 @@ impl Refuse for Refusals {
     }
 
     fn refusal(&self, r: &Refused<'_>) -> Response {
+        let st = pkgpod_proto::refuse::status(r.why);
+        if let Some(words) = pkgpod_proto::refuse::read_through(r) {
+            let mut res = err(st, words);
+            pkgpod_proto::refuse::allow_reads(&mut res);
+            return res;
+        }
         if matches!(r.repo.kind, Kind::Proxy | Kind::Group) {
             return pkgpod_proto::refuse::server(r);
         }
-        let st = pkgpod_proto::refuse::status(r.why);
         match r.why {
             Refusal::Unauthenticated => err(st, "authentication required"),
             Refusal::Hidden => not_found(),

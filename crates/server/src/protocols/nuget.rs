@@ -36,7 +36,7 @@ impl crate::registry::Serve for Serving {
     }
 
     /// The note at the feed's address, gated on the role from before
-    /// the key, which it does not read; the rest legacy (R1, R8).
+    /// the key, which it does not read; the rest legacy (R8).
     fn route(&self, method: &Method, rel: &[String], _: Kind) -> Route {
         if is_note(method, rel) {
             return note_route();

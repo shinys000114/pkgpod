@@ -60,11 +60,11 @@ impl Need {
     };
     /// Legacy: the route's handler refuses by itself, in its own order
     /// and words, as it does today; the rule lets its requests go on.
-    /// Each route declared so is a named row of the rights tests (an
-    /// anonymous reader's write refused 403, npm's stale revision
-    /// before the rights, NuGet's key), which a later change declares
-    /// by the rule. OCI's registry declares no routes: pkgpod-oci asks
-    /// the rule itself, its own gate (its names first, R7).
+    /// Each route declared so is a named row of the rights tests (npm's
+    /// stale revision before the rights, NuGet's key), which a later
+    /// change declares by the rule. OCI's registry declares no routes:
+    /// pkgpod-oci asks the rule itself, its own gate (its names first,
+    /// R7).
     pub const OWN: Need = Need {
         right: Role::Read,
         login: false,
@@ -163,7 +163,7 @@ pub fn decide(g: &Gate) -> Result<(), Refusal> {
 
 /// The rule's refusal of a write to a labelled version of a hosted
 /// repository by a caller of role `role`: for the legacy handlers that
-/// refuse those writes themselves (R1), in the rule's order. An
+/// refuse those writes themselves (NuGet's, R8), in the rule's order. An
 /// anonymous caller who may not write is asked to log in; any other is
 /// told the label is read only.
 pub fn labelled_write(role: Option<Role>, anonymous: bool) -> Refusal {

@@ -94,12 +94,10 @@ fn text(st: StatusCode, m: impl Into<String>) -> Response {
 /// What a request declares to the server's rights gate, by its method
 /// (past a label, which every route takes; its token, given as the
 /// Basic password, is read by the server for every route): reads, but
-/// a write (a PUT or a DELETE), legacy: its handler refuses an
-/// anonymous reader 403 by itself, and a caller without a role as the
-/// gate would (R1, which the next change flips to [`Need::WRITE`]).
+/// a write (a PUT or a DELETE).
 pub fn route(method: &Method) -> Route {
     let need = if matches!(*method, Method::PUT | Method::DELETE) {
-        Need::OWN
+        Need::WRITE
     } else {
         Need::READ
     };
@@ -132,19 +130,6 @@ impl Refuse for Refusals {
             Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
         }
     }
-}
-
-/// The refusal `why` of a request of `a`, in the remote's words, by its
-/// handler (at its legacy routes).
-fn refused(a: &Ask, why: Refusal) -> Response {
-    pkgpod_proto::refuse::refuse(
-        &Refusals,
-        &Refused {
-            why,
-            repo: &a.repo,
-            name: &a.repo.name,
-        },
-    )
 }
 
 fn reply(v: Value) -> Response {
@@ -256,19 +241,6 @@ fn glob(pattern: &str, name: &str) -> bool {
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     let method = req.method().clone();
     let r: Vec<&str> = a.rel.iter().map(String::as_str).collect();
-    // A caller without a role reaches here at the legacy writes only
-    // (R1): the gate refused them any other request first. Logging in,
-    // conan pings with the credentials it logs in with, or not at all.
-    if a.role.is_none() {
-        return refused(
-            &a,
-            if a.caller.anonymous() {
-                Refusal::Unauthenticated
-            } else {
-                Refusal::Hidden
-            },
-        );
-    }
     // Pinging and logging in come before the rest.
     match (&method, r.as_slice()) {
         (&Method::GET, ["v1", "ping"]) => {
@@ -297,19 +269,6 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             };
         }
         _ => {}
-    }
-    let writing = matches!(method, Method::PUT | Method::DELETE);
-    if writing {
-        // At a label, an anonymous caller is asked to log in first, as
-        // the rule asks.
-        if a.labelled {
-            let why = pkgpod_proto::gate::labelled_write(a.role, a.caller.anonymous());
-            return refused(&a, why);
-        }
-        // An anonymous reader too (R1).
-        if a.role < Some(Role::Write) {
-            return refused(&a, Refusal::Forbidden);
-        }
     }
     let Some(v) = a.version.clone() else {
         return text(StatusCode::NOT_FOUND, "nothing here yet");
