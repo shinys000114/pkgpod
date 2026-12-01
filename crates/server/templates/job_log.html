@@ -4,5 +4,5 @@
     {% if running %}<button class="danger job-stop" hx-post="/c/jobs/{{ id }}/cancel" hx-target="next .result">Stop</button>{% endif %}</div>
   <div class="result card-body"></div>
   {% if cut %}<p class="card-body muted small">Only the end of the log is shown: <a href="/api/v1/jobs/{{ id }}/log">download the whole log</a>.</p>{% endif %}
-  <pre class="log">{{ log }}</pre>
+  {% if hidden %}<p class="card-body muted">Its log is shown to those who may sync the mirror.</p>{% else %}<pre class="log">{{ log }}</pre>{% endif %}
 </div>

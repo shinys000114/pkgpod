@@ -70,11 +70,16 @@ pub(crate) fn log_progress(log: &str) -> (Option<u32>, String) {
 }
 
 /// How far a running job's log says it got (its end only: the page
-/// asks every few seconds, and a log can be gigabytes).
-pub(crate) fn live_job(app: &App, j: &crate::jobs::Job) -> LiveJob {
+/// asks every few seconds, and a log can be gigabytes), with its last
+/// lines when `whole` ([`crate::jobs::whole_to`]).
+pub(crate) fn live_job(app: &App, j: &crate::jobs::Job, whole: bool) -> LiveJob {
     let log = crate::jobs::log_tail(app, j.id, 64 << 10).text;
     let lines: Vec<&str> = log.lines().collect();
-    let tail = lines[lines.len().saturating_sub(12)..].join("\n");
+    let tail = if whole {
+        lines[lines.len().saturating_sub(12)..].join("\n")
+    } else {
+        String::new()
+    };
     let (pct, at) = log_progress(&log);
     LiveJob {
         id: j.id,
@@ -88,17 +93,20 @@ pub(crate) async fn jobs_part(State(app): St, v: Viewer, Path(repo): Path<String
     match api::repo_jobs(
         State(app.clone()),
         v.who(),
-        Path(repo),
+        Path(repo.clone()),
         Query(Default::default()),
     )
     .await
     {
         Ok(Json(list)) => {
             let jobs: Vec<crate::jobs::Job> = serde_json::from_value(list).unwrap_or_default();
-            let live = jobs
-                .iter()
-                .find(|j| j.state == "running")
-                .map(|j| live_job(&app, j));
+            let live = jobs.iter().find(|j| j.state == "running").map(|j| {
+                let whole = app
+                    .engine
+                    .repo(&repo)
+                    .is_ok_and(|r| crate::jobs::whole_to(&app, &v.caller, &r, &j.kind));
+                live_job(&app, j, whole)
+            });
             render(&JobsPart {
                 rows: jobs.iter().map(job_row).collect(),
                 live,
@@ -121,6 +129,8 @@ pub(crate) struct JobPage {
     pub(crate) running: bool,
     pub(crate) id: i64,
     pub(crate) state: String,
+    /// The viewer is not shown the log ([`crate::jobs::whole_to`]).
+    pub(crate) hidden: bool,
     /// Files upstream no longer has that the repository does not allow
     /// to be missing yet.
     pub(crate) missing: Vec<String>,
@@ -152,16 +162,24 @@ pub(crate) fn still_missing(app: &App, job: &crate::jobs::Job) -> Vec<String> {
 /// download.
 const PAGE_LOG: u64 = 1 << 20;
 
-/// A job the viewer may read, with the end of its log.
+/// A job the viewer may read, as they are shown it, with the end of its
+/// log, and whether they are shown it whole ([`crate::jobs::whole_to`]):
+/// otherwise none of its log.
 async fn job_with_log(
     app: &Arc<App>,
     v: &Viewer,
     id: i64,
-) -> Result<(crate::jobs::Job, crate::jobs::LogPart)> {
+) -> Result<(crate::jobs::Job, crate::jobs::LogPart, bool)> {
     let c = v.caller.clone();
     api::blocking(app, move |app| {
-        let j = api::job_for(app, &c, id)?;
-        Ok((j, crate::jobs::log_tail(app, id, PAGE_LOG)))
+        let (j, r) = api::job_for(app, &c, id)?;
+        let whole = crate::jobs::whole_to(app, &c, &r, &j.kind);
+        let log = if whole {
+            crate::jobs::log_tail(app, id, PAGE_LOG)
+        } else {
+            Default::default()
+        };
+        Ok((j.shown_to(app, &c, &r), log, whole))
     })
     .await
 }
@@ -172,7 +190,7 @@ pub(crate) async fn job_page(st: St, v: Viewer, id: Path<i64>) -> Response {
 }
 
 async fn job_page_of(State(app): St, v: Viewer, Path(id): Path<i64>) -> Result<Response> {
-    let (job, log) = job_with_log(&app, &v, id).await?;
+    let (job, log, whole) = job_with_log(&app, &v, id).await?;
     let missing = still_missing(&app, &job);
     let repo = app.engine.repo(&job.repo).ok();
     let allows = repo.as_ref().is_some_and(|r| {
@@ -196,6 +214,7 @@ async fn job_page_of(State(app): St, v: Viewer, Path(id): Path<i64>) -> Result<R
         state: job.state.clone(),
         // A queued job is on its way: followed, and can be stopped.
         running: matches!(job.state.as_str(), "running" | "queued"),
+        hidden: !whole,
         repo: job.repo.clone(),
         job: job_row(&job),
         from: log.next,
@@ -209,7 +228,7 @@ async fn job_page_of(State(app): St, v: Viewer, Path(id): Path<i64>) -> Result<R
 pub(crate) async fn job_allow_missing(State(app): St, v: Viewer, Path(id): Path<i64>) -> Response {
     let c = v.caller.clone();
     let job = match api::blocking(&app, move |app| api::job_for(app, &c, id)).await {
-        Ok(j) => j,
+        Ok((j, _)) => j,
         Err(e) => return err_part(e),
     };
     let missing = still_missing(&app, &job);
@@ -264,11 +283,13 @@ pub(crate) struct JobLog {
     pub(crate) cut: bool,
     pub(crate) running: bool,
     pub(crate) state: String,
+    /// The viewer is not shown the log ([`crate::jobs::whole_to`]).
+    pub(crate) hidden: bool,
 }
 
 pub(crate) async fn job_log(State(app): St, v: Viewer, Path(id): Path<i64>) -> Response {
     match job_with_log(&app, &v, id).await {
-        Ok((j, log)) => render(&JobLog {
+        Ok((j, log, whole)) => render(&JobLog {
             id,
             from: log.next,
             cut: log.from > 0,
@@ -276,6 +297,7 @@ pub(crate) async fn job_log(State(app): St, v: Viewer, Path(id): Path<i64>) -> R
             // A queued job is on its way: followed too.
             running: matches!(j.state.as_str(), "running" | "queued"),
             state: j.state,
+            hidden: !whole,
         }),
         Err(e) => err_part(e),
     }
@@ -292,7 +314,8 @@ pub(crate) struct StreamQ {
 /// lines, or a piece of a line longer than a read, which the next goes
 /// on), `state` events the job's state, first and whenever it changes (a
 /// queued job starts), and an `end` event its final state, after which
-/// the stream ends.
+/// the stream ends. A viewer not shown the job whole
+/// ([`crate::jobs::whole_to`]) is sent no `log` events.
 pub(crate) async fn job_stream(
     State(app): St,
     v: Viewer,
@@ -308,11 +331,18 @@ pub(crate) async fn job_stream(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
         .unwrap_or(q.from);
-    // Who may read the job's repository may read its log.
+    // Who may read the job's repository may follow it; its log, who is
+    // shown it whole.
     let c = v.caller.clone();
-    if let Err(e) = api::blocking(&app, move |app| api::job_for(app, &c, id)).await {
-        return err_part(e);
-    }
+    let whole = match api::blocking(&app, move |app| {
+        let (j, r) = api::job_for(app, &c, id)?;
+        Ok(crate::jobs::whole_to(app, &c, &r, &j.kind))
+    })
+    .await
+    {
+        Ok(w) => w,
+        Err(e) => return err_part(e),
+    };
     // The state last sent: none yet, as the page may have been drawn
     // before the job started.
     let start = (app, from, String::new(), false);
@@ -325,7 +355,15 @@ pub(crate) async fn job_stream(
             let (part, state) = tokio::task::spawn_blocking(move || {
                 // Whole lines; a line longer than the read in pieces that
                 // end at a character's end, else it would stop the stream.
-                let part = crate::jobs::log_from(&app2, id, from, 1 << 20);
+                let part = if whole {
+                    crate::jobs::log_from(&app2, id, from, 1 << 20)
+                } else {
+                    crate::jobs::LogPart {
+                        from,
+                        next: from,
+                        ..Default::default()
+                    }
+                };
                 let state = crate::jobs::get(&app2.db, id)
                     .map(|j| j.state)
                     .unwrap_or_default();

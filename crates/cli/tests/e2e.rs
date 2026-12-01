@@ -9290,6 +9290,130 @@ fn upstream_hidden_from_callers_below_write() {
     }
 }
 
+/// What a mirror's sync did, and why it failed, can name its source: a
+/// failed sync's summary holds the error, the address it could not
+/// reach, and its log names the source as it fetches. They are shown
+/// whole only to those who see the source, who may write the mirror. A
+/// reader, an anonymous one of a public mirror too, is shown the sync's
+/// state and times, a summary that says who is shown it, and no log: the
+/// mirror's status, its jobs, a job and its log, the schedules, and the
+/// console's Sync tab, job page, log and log stream name no address. A
+/// writer and an admin are shown the reason as before.
+#[test]
+fn sync_results_upstream_hidden_below_write() {
+    let s = Server::start();
+    let port = dead_port();
+    let src = format!("http://127.0.0.1:{port}/files/");
+    let at = format!("127.0.0.1:{port}");
+    s.cli(&[
+        "repo",
+        "create",
+        "fm",
+        "-f",
+        "files",
+        "-k",
+        "mirror",
+        "-s",
+        &format!("source={src}"),
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    for u in ["rd", "wr"] {
+        s.cli_in(
+            &["user", "add", u, "--password-stdin"],
+            &format!("{u}-password"),
+        )
+        .unwrap();
+    }
+    s.cli(&["grant", "set", "fm", "user:rd", "read"]).unwrap();
+    s.cli(&["grant", "set", "fm", "user:wr", "write"]).unwrap();
+    // A sync that fails: nothing listens at the source.
+    assert!(s.cli(&["sync", "fm", "--wait"]).is_err());
+    let jobs = s.json(&["jobs", "fm"]);
+    let id = jobs[0]["id"].as_i64().unwrap();
+    assert_eq!(jobs[0]["state"], "failed", "{jobs}");
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let pw = pw.trim().to_string();
+    let c = reqwest::blocking::Client::new();
+    let who: [(&str, Option<(&str, &str)>); 4] = [
+        ("anonymous", None),
+        ("rd", Some(("rd", "rd-password"))),
+        ("wr", Some(("wr", "wr-password"))),
+        ("admin", Some(("admin", pw.as_str()))),
+    ];
+    // Each caller's surfaces that do not show what they should: the
+    // address to who sees it, none to the others.
+    let mut wrong = Vec::new();
+    for (name, auth) in who {
+        let sees = matches!(name, "wr" | "admin");
+        let get = |url: String| {
+            let mut r = c.get(url);
+            if let Some((u, p)) = auth {
+                r = r.basic_auth(u, Some(p));
+            }
+            let r = r.send().unwrap();
+            (r.status().as_u16(), r.text().unwrap())
+        };
+        let api = |p: &str| format!("{}/api/v1{p}", s.api);
+        let mut bodies = Vec::new();
+        for (what, url) in [
+            ("status", api("/repos/fm/status")),
+            ("jobs", api("/repos/fm/jobs")),
+            ("job", api(&format!("/jobs/{id}"))),
+            ("job log", api(&format!("/jobs/{id}/log"))),
+            ("schedules", api("/schedules")),
+        ] {
+            let (st, body) = get(url);
+            bodies.push((what.to_string(), st, body));
+        }
+        // The state is everyone's; what it did and why, who sees the
+        // source's.
+        let status: Value = serde_json::from_str(&bodies[0].2).unwrap();
+        assert_eq!(status["sync"]["state"], "failed", "{name}: {status}");
+        let list: Value = serde_json::from_str(&bodies[1].2).unwrap();
+        assert_eq!(list[0]["state"], "failed", "{name}: {list}");
+        let hidden = (
+            &json!("its summary and log are shown to those who may sync the mirror"),
+            &Value::Null,
+        );
+        if !sees && (&list[0]["summary"], &list[0]["report"]) != hidden {
+            wrong.push(format!("{name}: its summary and report: {list}"));
+        }
+        if let Some((user, password)) = auth {
+            let (cc, sid, _) = console_login(&s, user, password);
+            for p in [
+                "/r/fm/jobs".to_string(),
+                format!("/jobs/{id}"),
+                format!("/jobs/{id}/log"),
+                format!("/jobs/{id}/stream?from=0"),
+                "/schedules".to_string(),
+            ] {
+                let r = cc
+                    .get(format!("{}{p}", s.api))
+                    .header("cookie", format!("pkgpod_session={sid}"))
+                    .send()
+                    .unwrap();
+                let st = r.status().as_u16();
+                bodies.push((format!("console {p}"), st, r.text().unwrap()));
+            }
+        }
+        for (what, st, body) in bodies {
+            let names = body.contains(&at);
+            // The console's schedules show no summary, to anyone.
+            let should = sees && what != "console /schedules";
+            if names != should {
+                wrong.push(format!("{name}: {what} ({st}) names the source: {names}"));
+            }
+            let refused = !sees && what == "job log";
+            if (st == 200) == refused {
+                wrong.push(format!("{name}: {what}: {st}: {body}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// An npm group or proxy is not asked for a lone scope ("@first"),
 /// which names no package: it answers the hosted registry's 404, asking
 /// no member and no upstream (a hosted member holding the scope's

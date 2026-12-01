@@ -353,7 +353,8 @@ reaches through its `Host`). The errors inside, which a group's log
 and a writer's prefetch report, keep the address. Where a proxy or a
 mirror fetches from is shown only to callers who may write it
 (`serving::sees_upstream`): the host index, the API's repository
-(`hidden`) and the console's pages ask it.
+(`hidden`), the console's pages and a mirror's syncs ([Jobs](#jobs))
+ask it.
 
 ## Group repositories
 
@@ -425,6 +426,17 @@ where a character does), and `GET /api/v1/jobs/<id>/log` all of it,
 streamed: an rsync log can be gigabytes. A stopping server cancels its
 jobs and waits up to 10 seconds for them; jobs still running when it
 stopped otherwise are marked failed on the next start.
+
+Who may read a repository may read its jobs, but a sync is shown whole
+only to who sees the mirror's source (`jobs::whole_to`, which asks
+`serving::sees_upstream`): its log names the source as it fetches, and
+a failed sync's summary and report hold the error, with the address it
+could not reach. To anyone else, the API's jobs, a mirror's status and
+the schedules give a sync's state and times, `jobs::HIDDEN` for its
+summary and a null report; `GET /api/v1/jobs/<id>` gives none of its
+log, `/log` answers 403, and the console's Sync tab, job page and log
+stream show none of it. What is stored is the same for everyone. An
+import's source is its own, given to be shown to every reader.
 
 ## Rights
 

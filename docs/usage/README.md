@@ -156,11 +156,12 @@ a public one too, a proxy's row on a host page says `proxy` (not
 `proxy of <upstream>`), the API's repository leaves the setting out of
 `settings` and says so in `hidden` (`{"upstream": true}`, a mirror's
 `{"source": true}`), and the console's repository page, How to use,
-Settings and Sync tabs leave it out. What a proxy answers its clients
-names no upstream, the same to everyone: the note at its address (npm,
-pypi, cargo, go and maven proxies) says what it is and where its cache
-is listed, and when its upstream could not be asked (not there, an
-error, or what it sent could not be used) it answers 502
+Settings and Sync tabs leave it out, as a mirror's syncs leave out what
+can name the source ([Jobs](#jobs-syncs-and-imports)). What a proxy
+answers its clients names no upstream, the same to everyone: the note
+at its address (npm, pypi, cargo, go and maven proxies) says what it is
+and where its cache is listed, and when its upstream could not be asked
+(not there, an error, or what it sent could not be used) it answers 502
 `<proxy>: its upstream could not be asked` as plain text, an OCI proxy
 its blob or registry error with `the proxy's upstream could not be
 asked`. Why is in the server's log, in a warning once a while per
@@ -501,6 +502,16 @@ tree as it was. Mirrors take no uploads and have no versions;
 promotion (deb) takes chosen packages of a mirror into a hosted
 repository, where they stay whatever the mirror does later.
 
+A sync's log names the mirror's source as it fetches, and a failed
+sync's summary holds the error, with the address it could not reach:
+they are shown only to those who may write the mirror (and its
+admins), who see its source. Anyone else who may read it, a reader of
+a public one too, is shown a sync's state and times; its summary says
+`its summary and log are shown to those who may sync the mirror`, its
+report is null, `pkgpod job` and `GET /api/v1/jobs/<id>` give none of
+its log and `GET /api/v1/jobs/<id>/log` answers 403. The same holds for
+a mirror's status (`sync.summary`) and the schedules.
+
 An **import** takes an upstream's content into a hosted repository as
 one version: an apt archive (deb), a tree (files) or chosen images
 (oci). Importing again what is already there changes nothing. An
@@ -546,7 +557,7 @@ your role):
 | How to use | The client commands for this repository with its address (for deb, per dist; rpm, per group; apk, per branch/repository; ipk, per feed); Make a token puts a token for this repository in them. |
 | Activity | What was done to the repository and by whom (writers). |
 | Upload & change | Upload files first (all in one version, with the format's upload fields; not for OCI and npm, whose clients publish); then Change, the format's operations (each previewed as a plan before it is applied); then Import (deb, files, oci) and Promote into another repository of the format. |
-| Sync | Mirrors: the source (to those who may write it), the next scheduled run, Sync now, recent jobs and their logs. A job that found files gone upstream lists them and can allow them to be missing. |
+| Sync | Mirrors: the source (to those who may write it), the next scheduled run, Sync now, recent jobs and their logs (a sync's summary and log to those who may write it). A job that found files gone upstream lists them and can allow them to be missing. |
 | Members | Groups: the repositories it reads, in order. |
 | Cache | Proxies: what is kept, with pin, unpin, evict, and fetching paths now. |
 | Settings | The settings in one form, by what they are about (the repository, versions and cleanup, a proxy's cache, the format's own; changed by repository admins, the addresses by server admins), Republish (indexes made and signed again, contents as they are), Cleanup preview, Badges, Make a repository like this one, Delete. |

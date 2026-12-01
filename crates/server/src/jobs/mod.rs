@@ -28,6 +28,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::auth::Caller;
 use crate::{App, Error, Result};
 
 #[derive(Default)]
@@ -52,6 +53,33 @@ pub struct Job {
     pub finished: Option<i64>,
     pub summary: String,
     pub report: Value,
+}
+
+/// A sync's summary to a caller who is not shown it whole ([`whole_to`]).
+pub const HIDDEN: &str = "its summary and log are shown to those who may sync the mirror";
+
+/// Whether caller `c` is shown a job of `kind` of repository `r` whole:
+/// its summary, report and log. A sync names the mirror's source, in its
+/// log as it fetches and, failed, in its summary and report (the error,
+/// with the address it could not reach): it is shown whole only to who
+/// sees the source ([`crate::serving::sees_upstream`]). An import's
+/// source is its own, given to be shown to every reader of the
+/// repository ([`import::start`] takes none with a password).
+pub(crate) fn whole_to(app: &App, c: &Caller, r: &RepoInfo, kind: &str) -> bool {
+    kind != "sync" || crate::serving::sees_upstream(app, c, r)
+}
+
+impl Job {
+    /// This job of repository `r` as caller `c` is shown it: whole, or
+    /// ([`whole_to`]) with [`HIDDEN`] for its summary and no report. Its
+    /// state, times and actor are shown to all who may read `r`.
+    pub(crate) fn shown_to(mut self, app: &App, c: &Caller, r: &RepoInfo) -> Job {
+        if !whole_to(app, c, r, &self.kind) {
+            self.summary = HIDDEN.to_string();
+            self.report = Value::Null;
+        }
+        self
+    }
 }
 
 const COLS: &str = "id, repo, kind, state, actor, created, started, finished, summary, report";

@@ -658,7 +658,9 @@ pub(crate) struct StatusQ {
     package: Option<String>,
 }
 
-/// A repository's state: version, packages, downloads, syncs.
+/// A repository's state: version, packages, downloads, syncs. A
+/// mirror's last sync's summary is shown as its job is
+/// ([`crate::jobs::whole_to`]).
 pub(crate) async fn repo_status(
     State(app): St,
     Who(c): Who,
@@ -669,7 +671,11 @@ pub(crate) async fn repo_status(
         let r = app.repo_for(&c, &repo, Role::Read)?;
         let p = q.package.as_deref().filter(|p| !p.is_empty());
         app.stats.flush(app)?;
-        Ok(Json(crate::serving::status::status(app, &r, p)?))
+        let mut v = crate::serving::status::status(app, &r, p)?;
+        if v["sync"]["summary"].is_string() && !crate::jobs::whole_to(app, &c, &r, "sync") {
+            v["sync"]["summary"] = json!(crate::jobs::HIDDEN);
+        }
+        Ok(Json(v))
     })
     .await
 }
@@ -2717,14 +2723,18 @@ pub(crate) async fn repo_jobs(
     Query(q): Query<PageQ>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
-        app.repo_for(&c, &repo, Role::Read)?;
+        let r = app.repo_for(&c, &repo, Role::Read)?;
         let f = crate::jobs::Filter {
             repo: Some(repo),
             before: q.before,
             ..Default::default()
         };
         let limit = q.limit.unwrap_or(50).clamp(1, 500);
-        Ok(Json(json!(crate::jobs::find(&app.db, &f, limit)?)))
+        let jobs: Vec<_> = crate::jobs::find(&app.db, &f, limit)?
+            .into_iter()
+            .map(|j| j.shown_to(app, &c, &r))
+            .collect();
+        Ok(Json(json!(jobs)))
     })
     .await
 }
@@ -2821,11 +2831,12 @@ pub(crate) async fn all_jobs(
     .await
 }
 
-/// A job, for who may read its repository.
-pub(crate) fn job_for(app: &App, c: &Caller, id: i64) -> Result<crate::jobs::Job> {
+/// A job and its repository, for who may read the repository; what of
+/// the job the caller is shown is [`crate::jobs::whole_to`]'s.
+pub(crate) fn job_for(app: &App, c: &Caller, id: i64) -> Result<(crate::jobs::Job, RepoInfo)> {
     let j = crate::jobs::get(&app.db, id)?;
-    app.repo_for(c, &j.repo, Role::Read)?;
-    Ok(j)
+    let r = app.repo_for(c, &j.repo, Role::Read)?;
+    Ok((j, r))
 }
 
 #[derive(Deserialize, Default)]
@@ -2839,7 +2850,8 @@ pub(crate) struct JobQ {
 }
 
 /// A job with a part of its log (a whole log can be gigabytes: it is
-/// read in parts, or downloaded from `/log`).
+/// read in parts, or downloaded from `/log`). A caller not shown the job
+/// whole ([`crate::jobs::whole_to`]) is given none of its log.
 pub(crate) async fn job(
     State(app): St,
     Who(c): Who,
@@ -2847,16 +2859,17 @@ pub(crate) async fn job(
     Query(q): Query<JobQ>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
-        let j = job_for(app, &c, id)?;
+        let (j, r) = job_for(app, &c, id)?;
         let max = q
             .max
             .unwrap_or(crate::jobs::LOG_PART)
             .clamp(1, crate::jobs::LOG_PART);
         let part = match q.from {
+            _ if !crate::jobs::whole_to(app, &c, &r, &j.kind) => Default::default(),
             Some(from) => crate::jobs::log_from(app, id, from, max),
             None => crate::jobs::log_tail(app, id, max),
         };
-        let mut v = json!(j);
+        let mut v = json!(j.shown_to(app, &c, &r));
         v["log"] = json!(part.text);
         v["log_from"] = json!(part.from);
         v["log_next"] = json!(part.next);
@@ -2866,9 +2879,21 @@ pub(crate) async fn job(
     .await
 }
 
-/// A job's whole log, streamed as text.
+/// A job's whole log, streamed as text, to who is shown the job whole
+/// ([`crate::jobs::whole_to`]).
 pub(crate) async fn job_log(State(app): St, Who(c): Who, Path(id): Path<i64>) -> Result<Response> {
-    blocking(&app, move |app| job_for(app, &c, id)).await?;
+    blocking(&app, move |app| {
+        let (j, r) = job_for(app, &c, id)?;
+        if crate::jobs::whole_to(app, &c, &r, &j.kind) {
+            Ok(())
+        } else {
+            Err(Error::Forbidden(format!(
+                "job {id}: a sync's log is shown to those who may sync {}",
+                r.name
+            )))
+        }
+    })
+    .await?;
     let body = match tokio::fs::File::open(crate::jobs::log_path(&app, id)).await {
         Ok(f) => axum::body::Body::from_stream(crate::ops::cli_dl::file_stream(f)),
         Err(_) => axum::body::Body::empty(),

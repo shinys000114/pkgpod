@@ -92,7 +92,8 @@ fn scheduled(app: &App, r: &RepoInfo) -> bool {
 }
 
 /// The mirrors the caller may read, with their schedules and the syncs
-/// planned for the next day.
+/// planned for the next day. A last sync's summary is shown as its job
+/// is ([`crate::jobs::whole_to`]).
 pub fn overview(app: &App, c: &Caller) -> crate::Result<Overview> {
     let tz = jiff::tz::TimeZone::system();
     let now = jiff::Timestamp::now();
@@ -110,6 +111,7 @@ pub fn overview(app: &App, c: &Caller) -> crate::Result<Overview> {
         let syncs: Vec<_> = crate::jobs::list(&app.db, Some(&r.name), 50)?
             .into_iter()
             .filter(|j| j.kind == "sync")
+            .map(|j| j.shown_to(app, c, &r))
             .collect();
         let took = syncs
             .iter()

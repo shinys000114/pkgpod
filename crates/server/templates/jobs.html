@@ -2,7 +2,7 @@
 {% if let Some(l) = live %}
 <div class="card-body live-job">
   <div class="live-head"><span class="badge run">running</span> <a href="/jobs/{{ l.id }}">job {{ l.id }}</a>{% if let Some(p) = l.pct %} <progress max="100" value="{{ p }}"></progress> <span class="muted small">{{ p }}% · {{ l.at }}</span>{% endif %}</div>
-  <pre class="log live-tail">{{ l.tail }}</pre>
+  {% if !l.tail.is_empty() %}<pre class="log live-tail">{{ l.tail }}</pre>{% endif %}
 </div>
 {% endif %}
 {% if rows.is_empty() %}<p class="empty">No jobs yet.</p>{% else %}

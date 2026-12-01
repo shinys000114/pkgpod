@@ -459,7 +459,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "sync",
-                        json!({"type": ["object", "null"], "description": "Mirrors: the last sync (state, started, finished, summary), when one last went well (last_ok), the next scheduled (next).", "properties": {"state": {"type": ["string", "null"]}, "started": {"type": ["integer", "null"]}, "finished": {"type": ["integer", "null"]}, "summary": {"type": ["string", "null"]}, "last_ok": {"type": ["integer", "null"]}, "next": {"type": ["integer", "null"], "description": "Unix seconds."}}}),
+                        json!({"type": ["object", "null"], "description": "Mirrors: the last sync (state, started, finished, summary: to a caller who may not write the mirror, only that it is shown to those who may sync it), when one last went well (last_ok), the next scheduled (next).", "properties": {"state": {"type": ["string", "null"]}, "started": {"type": ["integer", "null"]}, "finished": {"type": ["integer", "null"]}, "summary": {"type": ["string", "null"]}, "last_ok": {"type": ["integer", "null"]}, "next": {"type": ["integer", "null"], "description": "Unix seconds."}}}),
                     ),
                     (
                         "ok",
@@ -752,7 +752,7 @@ fn schemas() -> Value {
                                 ("created", integer()),
                                 ("started", nullable("integer", "")),
                                 ("finished", nullable("integer", "")),
-                                ("summary", string()),
+                                ("summary", text("As the job's (Job).")),
                             ],
                             &["job", "state", "created", "started", "finished", "summary"],
                         )),
@@ -1081,8 +1081,18 @@ fn schemas() -> Value {
                     ("created", integer()),
                     ("started", nullable("integer", "")),
                     ("finished", nullable("integer", "")),
-                    ("summary", string()),
-                    ("report", any("What the job reports; null: nothing.")),
+                    (
+                        "summary",
+                        text(
+                            "What it did, or why it failed. A sync's can name the mirror's source: to a caller who may not write the mirror, it says only that it is shown to those who may sync it.",
+                        ),
+                    ),
+                    (
+                        "report",
+                        any(
+                            "What the job reports; null: nothing, or a sync's to a caller who may not write the mirror.",
+                        ),
+                    ),
                 ],
                 &[
                     "id", "repo", "kind", "state", "actor", "created", "started", "finished",
@@ -1097,7 +1107,7 @@ fn schemas() -> Value {
                 object(
                     "",
                     vec![
-                        ("log", text("Whole lines of the job's log, at most 256 KiB: from log_from on, or its end.")),
+                        ("log", text("Whole lines of the job's log, at most 256 KiB: from log_from on, or its end; none of a sync's to a caller who may not write the mirror.")),
                         ("log_from", text_int("Where in the log (bytes) the text starts.")),
                         ("log_next", text_int("Where it ends: the next part's from.")),
                         ("log_size", text_int("The log's size in bytes.")),
@@ -1780,7 +1790,7 @@ fn ops() -> Vec<Op> {
             .query("from", integer(), "The log from this byte on (to follow it, the last log_next); without, its end.")
             .query("max", integer(), "At most this many bytes of the log (1 to 262144, the default).")
             .reply(200, "The job.", sref("JobDetail")),
-        op("get", "/api/v1/jobs/{id}/log", "job_log", "A job's whole log, as text.")
+        op("get", "/api/v1/jobs/{id}/log", "job_log", "A job's whole log, as text; a sync's only to those who may write the mirror (403 to others).")
             .reply_as(200, "The log so far.", "text/plain", string()),
         op("post", "/api/v1/jobs/{id}/cancel", "job_cancel", "Stop a running job (write).")
             .empty(202, "Asked to stop (no body)."),
