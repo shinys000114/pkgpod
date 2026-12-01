@@ -77,7 +77,7 @@ pub(super) async fn start_upload(cx: &Ctx, req: Request) -> Response {
             .await
         {
             Ok((got, _)) if got == d => {
-                cx.app.record_upload(&cx.r.name, &d);
+                record_upload(&*cx.app, &cx.r.name, &d);
                 blob_created(&cx.name, &d)
             }
             Ok(_) => oci_err(
@@ -147,7 +147,7 @@ pub(super) async fn mount(cx: &Ctx, d: &Digest, from: &str) -> Option<Response> 
     if !dst.keep(d) {
         blocking(move || dst.put_file(&srcp)).await?.ok()?;
     }
-    cx.app.record_upload(&cx.r.name, d);
+    record_upload(&*cx.app, &cx.r.name, d);
     Some(blob_created(&cx.name, d))
 }
 
@@ -262,7 +262,7 @@ pub(super) async fn finish_upload(cx: &Ctx, id: &str, req: Request) -> Response 
     let store = cx.r.store();
     match blocking(move || store.commit(s.incoming, Some(&d))).await {
         Some(Ok(_)) => {
-            cx.app.record_upload(&cx.r.name, &d);
+            record_upload(&*cx.app, &cx.r.name, &d);
             blob_created(&cx.name, &d)
         }
         Some(Err(e)) => oci_err(StatusCode::BAD_REQUEST, "DIGEST_INVALID", e.to_string()),

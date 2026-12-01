@@ -315,6 +315,11 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   `change`, inside `tokio::task::spawn_blocking`, and are recorded with
   `Host::audit`. Keep the parsing and the tree changes apart from the
   protocol (as `pkgpod_cargo::Cargo::add`).
+- What a format keeps of a repository between requests, outside its
+  versions (OCI's blobs uploaded before a manifest names them), goes
+  through `Host::kv(format)`: `has` and `put` by key, each
+  repository's apart. The server drops a repository's when it is
+  deleted, so a format has nothing to do then.
 - The repository's bare address, opened in a browser, answers a short
   text saying how clients use it (`serving::client_note`, in the
   server's module).

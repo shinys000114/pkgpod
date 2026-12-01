@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The server as the registry's [`Host`]: its proxy engine, how blobs
-//! are served, downloads counted, uploads recorded.
+//! are served, downloads counted.
 
 use futures_util::future::BoxFuture;
 use http::StatusCode;
@@ -9,7 +9,6 @@ use pkgpod_base::Digest;
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::CacheRow;
 use pkgpod_proto::body::{self, Request, Response};
-use rusqlite::params;
 
 use super::{Fetch, Fetched, Host, Names, State};
 use crate::App;
@@ -77,32 +76,5 @@ impl Host for App {
 
     fn repo(&self, name: &str) -> Option<RepoInfo> {
         App::served(self, name).ok().map(|s| s.repo)
-    }
-
-    fn uploaded(&self, repo: &str, d: &Digest) -> bool {
-        self.db
-            .read(|c| {
-                c.query_row(
-                    "SELECT 1 FROM oci_uploads WHERE repo = ?1 AND digest = ?2",
-                    params![repo, d.hex()],
-                    |_| Ok(()),
-                )
-            })
-            .is_ok()
-    }
-
-    fn record_upload(&self, repo: &str, d: &Digest) {
-        let _ = self.db.write(|tx| {
-            tx.execute(
-                "INSERT OR REPLACE INTO oci_uploads (repo, digest, created) VALUES (?1, ?2, ?3)",
-                params![repo, d.hex(), pkgpod_base::now()],
-            )
-        });
-    }
-
-    fn forget_uploads(&self, repo: &str) {
-        let _ = self
-            .db
-            .write(|tx| tx.execute("DELETE FROM oci_uploads WHERE repo = ?1", [repo]));
     }
 }

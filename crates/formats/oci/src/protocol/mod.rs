@@ -11,7 +11,8 @@
 //! whole name), else one without addresses named by its first segment.
 //!
 //! A repository serves a blob only if one of its manifests references
-//! it or it was uploaded to it (`oci_uploads`), never another
+//! it or it was uploaded to it (the registry's state of the repository,
+//! which the server keeps and drops with it), never another
 //! repository's by digest. Every manifest pushed is a version. Upload
 //! sessions are kept in memory: a restart loses them, and clients start
 //! the upload again.
@@ -184,14 +185,6 @@ pub trait Host: pkgpod_proto::host::Host {
     fn state(&self) -> &State;
     /// A repository by its name.
     fn repo(&self, name: &str) -> Option<RepoInfo>;
-    /// Whether blob `d` was uploaded to `repo` (it may serve it before a
-    /// manifest names it). Blocks.
-    fn uploaded(&self, repo: &str, d: &Digest) -> bool;
-    /// Records that blob `d` was uploaded to `repo`. Blocks.
-    fn record_upload(&self, repo: &str, d: &Digest);
-    /// Drops what was recorded uploaded to `repo` (it is deleted).
-    /// Blocks.
-    fn forget_uploads(&self, repo: &str);
 }
 
 /// A proxy's upstream registry, as the registry's code asks it; calls
@@ -287,13 +280,25 @@ fn referenced(app: &dyn Host, r: &RepoInfo) -> Arc<HashSet<Digest>> {
     set
 }
 
+/// The registry's state of a repository, which the server keeps: the
+/// blobs uploaded to it (it may serve them before a manifest names
+/// them), by their digest's hex.
+fn uploaded(app: &dyn Host) -> Box<dyn pkgpod_proto::host::Kv + '_> {
+    app.kv("oci")
+}
+
+/// Records that blob `d` was uploaded to `repo`. Blocks.
+fn record_upload(app: &dyn Host, repo: &str, d: &Digest) {
+    uploaded(app).put(repo, &d.hex(), b"");
+}
+
 /// May `r` serve blob `d`: referenced by its manifests or uploaded to
 /// it, and in its store?
 fn has_blob(app: &dyn Host, r: &RepoInfo, d: &Digest) -> bool {
     if !r.store().has(d) {
         return false;
     }
-    referenced(app, r).contains(d) || app.uploaded(&r.name, d)
+    referenced(app, r).contains(d) || uploaded(app).has(&r.name, &d.hex())
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -487,11 +492,6 @@ fn query(q: &str) -> BTreeMap<String, String> {
             )
         })
         .collect()
-}
-
-/// Drops the uploads table's rows of a repository (when it is deleted).
-pub fn forget(app: &dyn Host, repo: &str) {
-    app.forget_uploads(repo);
 }
 
 #[cfg(test)]

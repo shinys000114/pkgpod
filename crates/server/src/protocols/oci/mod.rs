@@ -18,9 +18,7 @@ use futures_util::future::BoxFuture;
 use crate::App;
 use crate::serving::{At, client_note, deny};
 
-pub use pkgpod_oci::protocol::{
-    Fetch, Fetched, Host, Names, State, Upstream, forget, handle, pin_closure,
-};
+pub use pkgpod_oci::protocol::{Fetch, Fetched, Host, Names, State, Upstream, handle, pin_closure};
 pub(crate) use upstream::Registries;
 
 /// Is `/v2/<rest>` on `host` the registry's: a name that resolves to an

@@ -18127,6 +18127,114 @@ fn oci_mounts_name_a_repository_of_the_same_registry() {
     assert_eq!(r.status().as_u16(), 201);
 }
 
+/// A blob uploaded to a repository, which no manifest names yet, is
+/// that repository's alone and only while it lives: another repository
+/// does not serve it by its digest, and a repository deleted and made
+/// again under the same name has had nothing uploaded.
+#[test]
+fn oci_uploads_are_their_repositorys_until_it_is_deleted() {
+    let s = Server::start();
+    for name in ["img", "other"] {
+        s.cli(&["repo", "create", name, "-f", "oci"]).unwrap();
+    }
+    let token = |name: &str| {
+        s.cli(&["token", "create", name, "--repos", "img,other", "--write"])
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let tok = token("ci");
+    let reg = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&tok),
+        host: None,
+    };
+    let status = |reg: &Reg, m: reqwest::Method, path: &str| {
+        reg.req(m, path).send().unwrap().status().as_u16()
+    };
+    // One in chunks, one in a single request.
+    let chunked: &[u8] = b"hello, a layer of acme 1.0.0";
+    let layer = reg.blob("img/app", chunked);
+    let single: &[u8] = b"hello, acme 1.0.0 in one request";
+    let one = format!("sha256:{}", pkgpod_deb::hash::hash_bytes(single).sha256);
+    let r = reg
+        .req(
+            reqwest::Method::POST,
+            &format!("/v2/img/app/blobs/uploads/?digest={one}"),
+        )
+        .body(single.to_vec())
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    let r = reg
+        .req(reqwest::Method::GET, &format!("/v2/img/app/blobs/{layer}"))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.bytes().unwrap().as_ref(), chunked);
+    for d in [&layer, &one] {
+        let at = |repo: &str| format!("/v2/{repo}/app/blobs/{d}");
+        assert_eq!(status(&reg, reqwest::Method::HEAD, &at("img")), 200, "{d}");
+        // Mounted into another image of its own.
+        let mount = format!("/v2/img/copy/blobs/uploads/?mount={d}&from=img/app");
+        assert_eq!(status(&reg, reqwest::Method::POST, &mount), 201, "{d}");
+        // Not another repository's, to a caller who may write both.
+        let r = reg.req(reqwest::Method::GET, &at("other")).send().unwrap();
+        assert_eq!(r.status().as_u16(), 404, "{d}");
+        assert!(r.text().unwrap().contains("BLOB_UNKNOWN"), "{d}");
+        assert_eq!(status(&reg, reqwest::Method::HEAD, &at("other")), 404);
+        let mount = format!("/v2/other/copy/blobs/uploads/?mount={d}&from=other/app");
+        assert_eq!(
+            status(&reg, reqwest::Method::POST, &mount),
+            202,
+            "no mount of {d}: a new upload instead"
+        );
+    }
+    // The same bytes uploaded to other are other's (and stay stored
+    // when img goes).
+    assert_eq!(reg.blob("other/app", chunked), layer);
+    assert_eq!(reg.blob("other/app", single), one);
+
+    // Deleted and made again: what was uploaded before is not its.
+    s.cli(&["repo", "delete", "img", "-y"]).unwrap();
+    s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
+    let tok2 = token("ci2");
+    let reg2 = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&tok2),
+        host: None,
+    };
+    for d in [&layer, &one] {
+        let at = |repo: &str| format!("/v2/{repo}/app/blobs/{d}");
+        let r = reg2.req(reqwest::Method::GET, &at("img")).send().unwrap();
+        assert_eq!(r.status().as_u16(), 404, "{d}");
+        assert!(r.text().unwrap().contains("BLOB_UNKNOWN"), "{d}");
+        assert_eq!(status(&reg2, reqwest::Method::HEAD, &at("other")), 200);
+        let mount = format!("/v2/img/copy/blobs/uploads/?mount={d}&from=img/app");
+        assert_eq!(status(&reg2, reqwest::Method::POST, &mount), 202, "{d}");
+    }
+    // A blob uploaded now is its; a manifest naming an old one is not.
+    let cfg = reg2.blob("img/app", b"{}");
+    assert_eq!(
+        status(
+            &reg2,
+            reqwest::Method::HEAD,
+            &format!("/v2/img/app/blobs/{cfg}")
+        ),
+        200
+    );
+    let (st, body) = reg2.manifest(
+        "img/app",
+        "1.0",
+        OCI_M,
+        &image_manifest(&cfg, &[(&layer, chunked.len())], None),
+    );
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("MANIFEST_BLOB_UNKNOWN"), "{body}");
+}
+
 #[test]
 fn oci_upload_sessions_referrers_and_index_children() {
     let s = Server::start();

@@ -7,10 +7,11 @@
 //! rights rule so far; the cache table is planned, and none asks it
 //! yet); the bodies its requests and replies carry ([`body`]) and the
 //! replies every format gives ([`reply`]), how its query and its upload
-//! forms are read ([`query`], [`form`]); what it asks of the server and
-//! of its caller ([`host`]); what it says of the files of its
-//! repositories' trees, which the server serves ([`tree`]), and of its
-//! proxies and groups ([`rules`]).
+//! forms are read ([`query`], [`form`]); what it asks of the server,
+//! which keeps its repositories' state for it, and of its caller
+//! ([`host`]); what it says of the files of its repositories' trees,
+//! which the server serves ([`tree`]), and of its proxies and groups
+//! ([`rules`]).
 
 pub mod body;
 pub mod cache;

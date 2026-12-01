@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! What a format's protocol asks of the server it runs in ([`Host`];
-//! a format adds what only it needs) and of the caller it answers
+//! a format adds what only it needs), the state of its repositories
+//! the server keeps for it ([`Kv`]) and the caller it answers
 //! ([`Who`]).
 
 use std::path::PathBuf;
@@ -54,4 +55,18 @@ pub trait Host: Send + Sync {
         body: Body,
         limit: u64,
     ) -> BoxFuture<'static, Result<(Digest, u64), String>>;
+    /// Format `format`'s state of its repositories.
+    fn kv(&self, format: &'static str) -> Box<dyn Kv + '_>;
+}
+
+/// A format's own state of its repositories, which the server keeps:
+/// values by key, each repository's apart, with the time each was put.
+/// The server drops a repository's when the repository is deleted, so
+/// no format needs to.
+pub trait Kv {
+    /// Whether `repo` holds `key` (not if it cannot be read). Blocks.
+    fn has(&self, repo: &str, key: &str) -> bool;
+    /// Holds `value` at `key` for `repo` as of now, in place of what was
+    /// there; a failure is not reported. Blocks.
+    fn put(&self, repo: &str, key: &str, value: &[u8]);
 }

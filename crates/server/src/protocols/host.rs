@@ -2,12 +2,13 @@
 
 //! The server as every format's protocol sees it: the App as their
 //! common [`Host`] (its engine, its audit, its stored files served and
-//! counted, bodies stored), a request's caller as their [`Who`].
+//! counted, bodies stored, their state kept), a request's caller as
+//! their [`Who`].
 
 use std::sync::Arc;
 
 use pkgpod_proto::body::{self, Body, Request, Response};
-use pkgpod_proto::host::{Caller, Host, Who};
+use pkgpod_proto::host::{Caller, Host, Kv, Who};
 
 use crate::App;
 
@@ -90,5 +91,9 @@ impl Host for App {
                 .await
                 .map_err(|e| e.to_string())
         })
+    }
+
+    fn kv(&self, format: &'static str) -> Box<dyn Kv + '_> {
+        Box::new(super::kv::FormatState { app: self, format })
     }
 }

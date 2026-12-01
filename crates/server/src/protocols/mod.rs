@@ -12,6 +12,7 @@ pub mod gems;
 pub mod go;
 pub mod helm;
 mod host;
+pub(crate) mod kv;
 pub mod npm;
 pub mod nuget;
 pub mod oci;

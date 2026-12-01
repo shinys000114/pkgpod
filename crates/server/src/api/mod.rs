@@ -954,7 +954,7 @@ pub(crate) async fn repo_delete(
         let r = app.engine.repo(&repo)?;
         app.engine.delete_repo(&repo)?;
         crate::jobs::import::remove_staging(app, &r);
-        crate::protocols::oci::forget(app, &repo);
+        crate::protocols::kv::forget(app, &repo);
         app.auth.forget_repo(&repo)?;
         crate::auth::oidc::forget_repo(app, &repo)?;
         app.stats.forget(app, &repo)?;
