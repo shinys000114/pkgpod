@@ -5,13 +5,14 @@
 //! ([`cache`]), pure tables, so that the formats that ask them answer
 //! alike and a format's own tests can run them (some formats ask the
 //! rights rule so far; the cache table is planned, and none asks it
-//! yet); the bodies its requests and replies carry ([`body`]) and the
-//! replies every format gives ([`reply`]), how its query and its upload
-//! forms are read ([`query`], [`form`]); what it asks of the server,
-//! which keeps its repositories' state for it, and of its caller
-//! ([`host`]); what it says of the files of its repositories' trees,
-//! which the server serves ([`tree`]), and of its proxies and groups
-//! ([`rules`]).
+//! yet); what each of its routes declares to the rule ([`route`]) and
+//! the words of its refusals ([`refuse`]); the bodies its requests and
+//! replies carry ([`body`]) and the replies every format gives
+//! ([`reply`]), how its query and its upload forms are read ([`query`],
+//! [`form`]); what it asks of the server, which keeps its repositories'
+//! state for it, and of its caller ([`host`]); what it says of the
+//! files of its repositories' trees, which the server serves
+//! ([`tree`]), and of its proxies and groups ([`rules`]).
 
 pub mod body;
 pub mod cache;
@@ -19,9 +20,13 @@ pub mod form;
 pub mod gate;
 pub mod host;
 pub mod query;
+pub mod refuse;
 pub mod reply;
+pub mod route;
 pub mod rules;
 pub mod tree;
 
 pub use gate::{Gate, Need, Refusal, Role, decide};
 pub use host::{Caller, Who};
+pub use refuse::{Refuse, Refused};
+pub use route::{Credential, Label, Route, Words};

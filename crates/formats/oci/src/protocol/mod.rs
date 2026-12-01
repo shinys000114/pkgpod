@@ -369,7 +369,7 @@ pub async fn handle(
     }
     let r = app.repo(&repo)?;
     let need = need(&method);
-    let writing = need.writes;
+    let writing = need.writes();
     let gate = Gate {
         role: caller.role(&repo, r.setting_bool("public")),
         anonymous: caller.anonymous(),

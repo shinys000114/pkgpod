@@ -92,16 +92,10 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     if rel.first().map(String::as_str) == Some("-") {
         return match (&rel[1..], &method) {
             ([p], _) if p == "ping" => reply(StatusCode::OK, json!({})),
-            ([w], _) if w == "whoami" => {
-                let login = Need {
-                    login: true,
-                    ..Need::READ
-                };
-                match gate(&a, login) {
-                    Some(r) => r,
-                    None => reply(StatusCode::OK, json!({"username": a.caller.name()})),
-                }
-            }
+            ([w], _) if w == "whoami" => match gate(&a, Need::READ.logged_in()) {
+                Some(r) => r,
+                None => reply(StatusCode::OK, json!({"username": a.caller.name()})),
+            },
             ([l, label, rest @ ..], m)
                 if l == "label" && (*m == Method::GET || *m == Method::HEAD) =>
             {

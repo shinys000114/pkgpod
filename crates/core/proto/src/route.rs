@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a format's route declares, which the server's one gate reads
+//! before the route's handler runs: what it needs ([`Need`]), where its
+//! version's label is ([`Label`]), a credential of the format's own
+//! ([`Credential`]) and whose words its refusals are in ([`Words`]).
+//!
+//! Some declarations keep an answer of today that the rule would give
+//! otherwise: a handler that refuses by itself ([`Need::OWN`]) or reads
+//! its label itself ([`Label::Own`]), the server's words where the
+//! format has its own ([`Words::Server`]). Each is a named row of the
+//! rights tests below (R1 to R10), which a later change flips to the
+//! rule on purpose.
+
+use crate::gate::{Gate, Need, Role};
+use crate::refuse::{Refuse, Server};
+use pkgpod_engine::Kind;
+
+/// Where a route's version is named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Label {
+    /// Labels are not the route's: a leading `@x` is a segment as
+    /// another (a tree's upload, OCI, helm's and gems' API).
+    None,
+    /// A leading `@<label>` segment names the version, for a caller with
+    /// a role; for others it stays, and they are refused as for any
+    /// request of theirs, so whether a label is there is not told to
+    /// them. A label that is not there: the route is not there (404).
+    Leading,
+    /// Legacy: the handler reads the label itself, after the rights
+    /// (Terraform, Composer, Go and RPM's repository files, R10; NuGet,
+    /// with the role before its key, R8).
+    Own,
+}
+
+impl Label {
+    /// The label `rel` names under this rule, to a caller of role
+    /// `role` (none: the first segment stays in `rel`).
+    pub fn of(self, rel: &[String], role: Option<Role>) -> Option<&str> {
+        match self {
+            Label::Leading => role.and(rel.first()?.strip_prefix('@')),
+            Label::None | Label::Own => None,
+        }
+    }
+}
+
+/// A credential a format's clients send of their own, besides the
+/// server's Authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credential {
+    /// A token in this header, whose caller is the request's from then
+    /// on (NuGet's `X-NuGet-ApiKey`).
+    ApiKey(&'static str),
+    /// A signed URL (`?sig=`), which lets a caller without a role read
+    /// what it names (Terraform's module archives).
+    Signed,
+    /// A token given as the Basic password, which logging in gives back
+    /// (Conan).
+    PresentedToken,
+}
+
+/// Whose words a route's refusals are in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Words {
+    /// The format's ([`Refuse`]).
+    Format,
+    /// The server's, whatever the format's are ([`Server`]): the tree's
+    /// and a repository's address, which a client of the format does
+    /// not read (and, today, Swift's and Galaxy's caller without a role,
+    /// R2).
+    Server,
+}
+
+impl Words {
+    /// The words a refusal is in, of a format whose own are `format`.
+    pub fn of(self, format: &dyn Refuse) -> &dyn Refuse {
+        match self {
+            Words::Format => format,
+            Words::Server => &Server,
+        }
+    }
+}
+
+/// A route's declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub need: Need,
+    pub label: Label,
+    pub credential: Option<Credential>,
+    pub words: Words,
+}
+
+impl Route {
+    /// A route that needs `need`, with no label nor credential, refused
+    /// in its format's words.
+    pub const fn new(need: Need) -> Route {
+        Route {
+            need,
+            label: Label::None,
+            credential: None,
+            words: Words::Format,
+        }
+    }
+
+    pub const fn label(self, label: Label) -> Route {
+        Route { label, ..self }
+    }
+
+    pub const fn credential(self, credential: Credential) -> Route {
+        Route {
+            credential: Some(credential),
+            ..self
+        }
+    }
+
+    pub const fn words(self, words: Words) -> Route {
+        Route { words, ..self }
+    }
+
+    /// What the rule looks at for a request of this route, by a caller
+    /// of role `role` (anonymous or not) to a repository of kind `kind`,
+    /// its version a label's or not.
+    pub const fn gate(
+        self,
+        role: Option<Role>,
+        anonymous: bool,
+        kind: Kind,
+        labelled: bool,
+    ) -> Gate {
+        Gate {
+            role,
+            anonymous,
+            need: self.need,
+            kind,
+            labelled,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::{Response, to_bytes};
+    use crate::gate::{Refusal, decide};
+    use crate::refuse::{Refused, drains, refuse};
+    use http::{StatusCode, header};
+    use serde_json::json;
+
+    fn rel(p: &str) -> Vec<String> {
+        p.split('/').map(String::from).collect()
+    }
+
+    fn repo(name: &str, kind: Kind) -> pkgpod_engine::RepoInfo {
+        pkgpod_engine::RepoInfo {
+            id: 1,
+            name: name.into(),
+            format: "files".into(),
+            kind,
+            storage: String::new(),
+            storage_path: Default::default(),
+            settings: json!({}),
+            current: None,
+            created: 0,
+        }
+    }
+
+    /// A refusal's status, challenge and body.
+    fn seen(r: Response) -> (u16, Option<String>, String) {
+        let st = r.status().as_u16();
+        let ch = r
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .map(|v| v.to_str().unwrap().to_string());
+        let b = futures_util::FutureExt::now_or_never(to_bytes(r.into_body(), 1 << 16))
+            .expect("ready")
+            .unwrap();
+        (st, ch, String::from_utf8(b.to_vec()).unwrap())
+    }
+
+    /// A format's own words, one body for every refusal, and its
+    /// challenge.
+    struct Own(Option<&'static str>);
+
+    impl Refuse for Own {
+        fn challenge(&self, _repo: &pkgpod_engine::RepoInfo) -> Option<&'static str> {
+            self.0
+        }
+        fn refusal(&self, _r: &Refused<'_>) -> Response {
+            crate::reply::json(StatusCode::OK, &json!({"error": "not allowed"}))
+        }
+    }
+
+    /// The requests of the corpus (tools/replay) answered today
+    /// otherwise than the rule would, each declared as it is answered
+    /// today, one row per quirk: what the gate does with today's
+    /// declaration gives today's answer, and the rule's declaration,
+    /// which a later change flips the row to, another, on purpose.
+    #[test]
+    fn rights_quirks_are_answered_as_today() {
+        use Kind::*;
+        let (r, w) = (Some(Role::Read), Some(Role::Write));
+        let own = Route::new(Need::OWN);
+        let write = Route::new(Need::WRITE);
+        let read = Route::new(Need::READ);
+        // (row, request of the corpus, today's declaration, role,
+        // anonymous, kind, today's status, the rule's declaration, the
+        // rule's refusal)
+        type Row = (
+            &'static str,
+            &'static str,
+            Route,
+            Option<Role>,
+            bool,
+            Kind,
+            u16,
+            Route,
+            Refusal,
+        );
+        let gated: &[Row] = &[
+            // R1: an anonymous reader's write is refused 403, without a
+            // challenge, by the handler.
+            (
+                "R1",
+                "pub dartpub/api/packages/versions/new anon",
+                own.label(Label::Leading),
+                r,
+                true,
+                Hosted,
+                403,
+                write.label(Label::Leading),
+                Refusal::Unauthenticated,
+            ),
+            (
+                "R1",
+                "swift publish swpub anon",
+                own.label(Label::Leading),
+                r,
+                true,
+                Hosted,
+                403,
+                write.label(Label::Leading),
+                Refusal::Unauthenticated,
+            ),
+            (
+                "R1",
+                "galaxy publish galpub anon",
+                own.label(Label::Leading),
+                r,
+                true,
+                Hosted,
+                403,
+                write.label(Label::Leading),
+                Refusal::Unauthenticated,
+            ),
+            (
+                "R1",
+                "conan remove kpub anon",
+                own.label(Label::Leading)
+                    .credential(Credential::PresentedToken),
+                r,
+                true,
+                Hosted,
+                403,
+                write
+                    .label(Label::Leading)
+                    .credential(Credential::PresentedToken),
+                Refusal::Unauthenticated,
+            ),
+            (
+                "R1",
+                "nuget push nupub anon",
+                own.label(Label::Own)
+                    .credential(Credential::ApiKey("x-nuget-apikey")),
+                r,
+                true,
+                Hosted,
+                403,
+                write
+                    .label(Label::Leading)
+                    .credential(Credential::ApiKey("x-nuget-apikey")),
+                Refusal::Unauthenticated,
+            ),
+            // R3: npm's stale revision is told before the rights (409).
+            (
+                "R3",
+                "npm unpublish anon",
+                own,
+                r,
+                true,
+                Hosted,
+                409,
+                write,
+                Refusal::Unauthenticated,
+            ),
+            (
+                "R3",
+                "npm unpublish reader",
+                own,
+                r,
+                false,
+                Hosted,
+                409,
+                write,
+                Refusal::Forbidden,
+            ),
+            // R6: an OCI proxy's or group's write is refused as a hosted
+            // repository's (401, 403) before it is read through (405).
+            (
+                "R6",
+                "oci push oproxy anon",
+                own,
+                r,
+                true,
+                Proxy,
+                401,
+                write,
+                Refusal::ReadThrough,
+            ),
+            (
+                "R6",
+                "oci push oproxy noone",
+                own,
+                r,
+                false,
+                Proxy,
+                403,
+                write,
+                Refusal::ReadThrough,
+            ),
+            (
+                "R6",
+                "oci push ogroup reader",
+                own,
+                r,
+                false,
+                Group,
+                403,
+                write,
+                Refusal::ReadThrough,
+            ),
+            // R7: a name that is not an image's is refused before the
+            // rights (400), which tells an outsider the repository is
+            // there.
+            (
+                "R7",
+                "oci /v2/opriv/App/manifests/1 anon",
+                own,
+                None,
+                true,
+                Hosted,
+                400,
+                read,
+                Refusal::Unauthenticated,
+            ),
+            (
+                "R7",
+                "oci /v2/opriv/App/manifests/1 noone",
+                own,
+                None,
+                false,
+                Hosted,
+                400,
+                read,
+                Refusal::Hidden,
+            ),
+        ];
+        for &(row, case, today, role, anonymous, kind, status, rule, refusal) in gated {
+            // Today: the gate lets it go on, and the handler answers.
+            assert!(today.need.own(), "{row} {case}");
+            assert_eq!(
+                decide(&today.gate(role, anonymous, kind, false)),
+                Ok(()),
+                "{row} {case}: the gate refuses what the handler answers {status} today"
+            );
+            // Flipped: the rule answers, and otherwise than today.
+            assert!(!rule.need.own(), "{row} {case}");
+            assert_eq!(
+                decide(&rule.gate(role, anonymous, kind, false)),
+                Err(refusal),
+                "{row} {case}"
+            );
+            assert_ne!(
+                refusal.status(),
+                status,
+                "{row} {case}: the flip changes nothing"
+            );
+        }
+
+        // R4 (done): npm's dist-tag writes are the rule's, as other
+        // writes are: an anonymous reader is asked to log in.
+        assert!(!write.need.own(), "R4");
+        assert_eq!(
+            decide(&write.gate(r, true, Hosted, false)),
+            Err(Refusal::Unauthenticated),
+            "R4"
+        );
+
+        // R2: a logged-in caller without a role is answered in the
+        // server's words at Swift and Galaxy (a plain 404); flipped, in
+        // the format's, the status the same.
+        let at = repo("swpriv", Hosted);
+        let hidden = Refused {
+            why: Refusal::Hidden,
+            repo: &at,
+            name: "swpriv",
+        };
+        let swift = Own(Some("Bearer realm=\"pkgpod\""));
+        assert_eq!(
+            seen(refuse(Words::Server.of(&swift), &hidden)),
+            (404, None, "Not Found".into()),
+            "R2 swift swpriv/nope noone"
+        );
+        assert_eq!(
+            seen(refuse(Words::Format.of(&swift), &hidden)),
+            (404, None, r#"{"error":"not allowed"}"#.into()),
+            "R2 flipped"
+        );
+
+        // R5: a format's 401 has no challenge where it gives none
+        // (helm's API); flipped, every 401 has one.
+        let at = repo("hpriv", Hosted);
+        let unauthenticated = Refused {
+            why: Refusal::Unauthenticated,
+            repo: &at,
+            name: "hpriv",
+        };
+        assert_eq!(
+            seen(refuse(&Own(None), &unauthenticated)),
+            (401, None, r#"{"error":"not allowed"}"#.into()),
+            "R5 helm hpriv/api/charts anon"
+        );
+
+        // R8: NuGet reads a label with the role before its key: whose
+        // role is the key's alone does not reach the label (404
+        // today); flipped, the key first, then the label.
+        let p = rel("@first/index.json");
+        let nuget = own
+            .label(Label::Own)
+            .credential(Credential::ApiKey("x-nuget-apikey"));
+        assert_eq!(nuget.label.of(&p, r), None, "R8");
+        assert_eq!(
+            Label::Leading.of(&p, None),
+            None,
+            "R8 nuget key rtoken /nupriv/@first/index.json noone"
+        );
+        assert_eq!(Label::Leading.of(&p, r), Some("first"), "R8 flipped");
+
+        // R9: a refused request's body is read first at a proxy and a
+        // group only.
+        assert!(!drains(Hosted) && !drains(Mirror), "R9");
+        assert!(drains(Proxy) && drains(Group), "R9");
+
+        // R10: Terraform, Composer, Go and RPM read their label
+        // themselves, after the rights; flipped, the gate's, the same.
+        for f in ["terraform", "composer", "go", "rpm"] {
+            let p = rel("@first/x");
+            assert_eq!(Label::Own.of(&p, w), None, "R10 {f}");
+            assert_eq!(Label::Leading.of(&p, w), Some("first"), "R10 {f} flipped");
+        }
+    }
+
+    #[test]
+    fn rights_a_label_is_read_as_take_label_reads_it() {
+        let r = Some(Role::Read);
+        assert_eq!(Label::Leading.of(&rel("@stable/a"), r), Some("stable"));
+        assert_eq!(Label::Leading.of(&rel("@"), r), Some(""));
+        // Without a role the segment stays (the request is refused).
+        assert_eq!(Label::Leading.of(&rel("@stable/a"), None), None);
+        assert_eq!(Label::Leading.of(&rel("a/@stable"), r), None);
+        assert_eq!(Label::Leading.of(&[], r), None);
+        assert_eq!(Label::None.of(&rel("@stable/a"), r), None);
+    }
+
+    #[test]
+    fn rights_a_route_declares_what_it_is_given() {
+        let d = Route::new(Need::WRITE);
+        assert_eq!(
+            (d.label, d.credential, d.words),
+            (Label::None, None, Words::Format)
+        );
+        let d = d
+            .label(Label::Leading)
+            .credential(Credential::Signed)
+            .words(Words::Server);
+        assert_eq!(d.need, Need::WRITE);
+        assert_eq!(
+            (d.label, d.credential, d.words),
+            (Label::Leading, Some(Credential::Signed), Words::Server)
+        );
+        let g = d.gate(Some(Role::Read), false, Kind::Proxy, true);
+        assert_eq!(
+            (g.role, g.anonymous, g.need, g.kind, g.labelled),
+            (Some(Role::Read), false, Need::WRITE, Kind::Proxy, true)
+        );
+    }
+}
