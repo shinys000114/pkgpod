@@ -249,9 +249,12 @@ pub fn outcome_json(o: &Outcome) -> Value {
     })
 }
 
+/// A repository as caller `c` is shown it. A group's members are those
+/// the caller may see ([`crate::serving::group::sees_member`]), in order;
+/// `hidden` says how many of them its settings leave out.
 fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
     let cur = app.engine.current(r).ok().flatten();
-    json!({
+    let mut v = json!({
         "name": r.name,
         "format": r.format,
         "kind": r.kind,
@@ -261,7 +264,13 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
         "version": cur.as_ref().map(|v| v.seq),
         "updated": cur.as_ref().map(|v| v.created),
         "role": app.auth.role(c, &r.name, r.setting_bool("public")),
-    })
+    });
+    if r.kind == Kind::Group {
+        let (shown, hidden) = crate::serving::group::shown_members(app, c, r);
+        v["settings"]["members"] = json!(shown);
+        v["hidden"] = json!({ "members": hidden });
+    }
+    v
 }
 
 #[derive(Deserialize, Default)]

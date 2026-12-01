@@ -246,8 +246,10 @@ struct Row {
     uses: Vec<(String, String)>,
 }
 
-/// What a repository is now, in a few words: (words, good or not).
-fn state(app: &App, r: &RepoInfo) -> (String, Option<bool>) {
+/// What a repository is now, in a few words, to `caller`: (words, good
+/// or not). A group's members are named as far as the caller may see
+/// them ([`crate::serving::group::sees_member`]), the rest counted.
+fn state(app: &App, caller: &Caller, r: &RepoInfo) -> (String, Option<bool>) {
     let when = |t: Option<i64>| crate::console::when(t);
     match r.kind {
         Kind::Mirror => {
@@ -267,10 +269,11 @@ fn state(app: &App, r: &RepoInfo) -> (String, Option<bool>) {
             (words, ok)
         }
         Kind::Proxy => (format!("proxy of {}", r.setting_str("upstream")), None),
-        Kind::Group => (
-            format!("group of {}", r.setting_list("members").join(", ")),
-            None,
-        ),
+        Kind::Group => {
+            let (shown, hidden) = crate::serving::group::shown_members(app, caller, r);
+            let words = crate::serving::group::members_words(&shown, hidden);
+            (format!("group of {words}"), None)
+        }
         _ => match app.engine.current(r).ok().flatten() {
             Some(v) => (
                 format!("version {} · {}", v.seq, when(Some(v.created))),
@@ -303,7 +306,7 @@ fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Ve
         urls.sort_by_key(|u| {
             !crate::routes::parse_url(u).is_ok_and(|(_, h, _)| crate::routes::host_name(&h) == here)
         });
-        let uses = crate::console::use_lines(app, r, &urls, host, "")
+        let uses = crate::console::use_lines(app, caller, r, &urls, host, "")
             .into_iter()
             .filter(|l| {
                 // What a reader does: not publishing.
@@ -319,7 +322,7 @@ fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Ve
                 (!text.is_empty()).then_some((l.label, text))
             })
             .collect();
-        let (state, good) = state(app, r);
+        let (state, good) = state(app, caller, r);
         out.push(Row {
             name: repo.clone(),
             // A tree to look into, or a registry its clients use.

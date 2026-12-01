@@ -384,7 +384,11 @@ note at the address of an npm, pypi, cargo or go group
 list; all but the note have an ETag of
 what they send (`union_listing`, and `pkgpod_proto::reply::document`,
 which answers a proxy's npm packument and pypi project page and a
-hosted npm packument too).
+hosted npm packument too). Where a group's members are named to a
+caller (a host page's row, the API's repository, the console's group
+pages and How to use), one rule decides which: `group::sees_member`,
+the group's admins and whoever may read the member by itself; the
+others are counted (`group::shown_members`).
 
 ## Jobs
 

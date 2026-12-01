@@ -125,7 +125,10 @@ pub(crate) async fn cache_change(
 #[template(path = "members.html")]
 pub(crate) struct MembersPart {
     pub(crate) repo: String,
+    /// The members the viewer may see, in order.
     pub(crate) rows: Vec<MemberRow>,
+    /// How many others there are, in words (empty: none).
+    pub(crate) hidden: String,
     pub(crate) can_admin: bool,
 }
 
@@ -142,8 +145,9 @@ pub(crate) async fn members_part(State(app): St, v: Viewer, Path(repo): Path<Str
         Ok(r) => r,
         Err(e) => return err_part(e),
     };
-    let rows = r
-        .setting_list("members")
+    // Named as far as the viewer may see them, the rest counted.
+    let (shown, hidden) = crate::serving::group::shown_members(&app, &v.caller, &r);
+    let rows: Vec<MemberRow> = shown
         .into_iter()
         .map(|m| {
             let info = app.engine.repo(&m).ok();
@@ -159,10 +163,17 @@ pub(crate) async fn members_part(State(app): St, v: Viewer, Path(repo): Path<Str
             }
         })
         .collect();
+    let s = if hidden == 1 { "" } else { "s" };
+    let hidden = match hidden {
+        0 => String::new(),
+        n if rows.is_empty() => format!("{n} member{s}, not named here"),
+        n => format!("And {n} other member{s}, not named here"),
+    };
     render(&MembersPart {
         can_admin: app.auth.role(&v.caller, &repo, r.setting_bool("public")) == Some(Role::Admin),
         repo,
         rows,
+        hidden,
     })
 }
 
@@ -382,9 +393,16 @@ pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<St
     };
     let public = r.setting_bool("public");
     let can_admin = app.auth.role(&v.caller, &repo, public) == Some(Role::Admin);
+    // A group's members as far as the viewer may see them (its admins,
+    // who save the form, see them all).
+    let mut settings = r.settings.clone();
+    if r.kind == Kind::Group {
+        let (shown, _) = crate::serving::group::shown_members(&app, &v.caller, &r);
+        settings["members"] = json!(shown);
+    }
     let fields = form_fields(
         &app.engine.fields(&r.format, r.kind).unwrap_or_default(),
-        &r.settings,
+        &settings,
         "settings",
         &settings_hints(&app),
     );

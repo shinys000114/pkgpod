@@ -229,7 +229,9 @@ async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respo
                 };
                 (text, String::new(), String::new(), None)
             } else if kind == "group" {
-                let n = strs(&r["settings"]["members"]).len();
+                // Those the viewer may see, and the others.
+                let n = strs(&r["settings"]["members"]).len()
+                    + r["hidden"]["members"].as_u64().unwrap_or(0) as usize;
                 let text = match n {
                     0 => "no members".to_string(),
                     1 => "1 member".to_string(),

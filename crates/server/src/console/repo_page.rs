@@ -257,7 +257,13 @@ async fn repo_page_of(
         ));
         stats.push(stat("Upstream", r.setting_str("source").to_string(), ""));
     } else if r.kind == Kind::Group {
-        stats.push(stat("Members", r.setting_list("members").join(", "), ""));
+        // As far as the viewer may see them, the rest counted.
+        let (shown, hidden) = crate::serving::group::shown_members(&app, &v.caller, &r);
+        stats.push(stat(
+            "Members",
+            crate::serving::group::members_words(&shown, hidden),
+            "",
+        ));
     } else if r.kind == Kind::Proxy {
         stats.push(stat("Upstream", r.setting_str("upstream").to_string(), ""));
         let (files, _) = app.engine.cache_size(&r.name).unwrap_or_default();

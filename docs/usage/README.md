@@ -114,6 +114,15 @@ Whoever adds a member must be able to read it: one they may not read
 is refused as a name there is not (404, `no repository <name>`);
 members the change keeps, moves or takes out are not checked again.
 
+A member's name is shown only to the group's admins and to those who
+may read the member by itself; anyone else is told how many others
+there are. A group's row on a host page says `group of hello and 1
+other member` (or `group of 2 members` when it names none), and so do
+the console's group pages (its header, Members tab and How to use). The
+API's repository (`GET /api/v1/repos/<group>`, the list too) gives
+the members the caller sees, in order, in `settings.members`, and how
+many it leaves out in `hidden`, `{"members": 1}`.
+
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless
 pinned). Documents that change upstream (a package's version list) are

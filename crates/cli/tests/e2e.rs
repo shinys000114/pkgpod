@@ -7841,6 +7841,193 @@ fn group_members_not_readable_are_refused_as_not_there() {
     assert_eq!(save("a, p"), nosuch.replace("nosuch", "p"));
 }
 
+/// Two public groups of files repositories: `pkgs` of hello (public)
+/// and acme (not), `lone` of acme alone. Users: gr reads the groups
+/// only, mr reads acme, ga is the groups' admin (and reads nothing
+/// else), each with the password `<name>-password`.
+fn member_names_server() -> Server {
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "hello",
+        "-f",
+        "files",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&["repo", "create", "acme", "-f", "files"]).unwrap();
+    for (g, members) in [("pkgs", "members=hello,acme"), ("lone", "members=acme")] {
+        s.cli(&[
+            "repo",
+            "create",
+            g,
+            "-f",
+            "files",
+            "-k",
+            "group",
+            "-s",
+            members,
+            "-s",
+            "public=true",
+        ])
+        .unwrap();
+    }
+    for u in ["gr", "mr", "ga"] {
+        s.cli_in(
+            &["user", "add", u, "--password-stdin"],
+            &format!("{u}-password"),
+        )
+        .unwrap();
+    }
+    for g in ["pkgs", "lone"] {
+        s.cli(&["grant", "set", g, "user:gr", "read"]).unwrap();
+        s.cli(&["grant", "set", g, "user:ga", "admin"]).unwrap();
+    }
+    s.cli(&["grant", "set", "acme", "user:mr", "read"]).unwrap();
+    s
+}
+
+/// A group's member is named only to the group's admins and to those
+/// who may read the member by itself; anyone else is told how many
+/// others there are. On the host's index a group's row says "group of"
+/// the members the caller sees, then how many more, or how many there
+/// are when it sees none; the API's repository lists the members the
+/// caller sees in its settings, in order, and how many it leaves out in
+/// `hidden`. The group's admin, who changes the list, sees it whole.
+#[test]
+fn group_member_names_on_the_host_index_and_in_the_api() {
+    let s = member_names_server();
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let who: [(&str, Option<(&str, String)>); 5] = [
+        ("anonymous", None),
+        ("gr", Some(("gr", "gr-password".into()))),
+        ("mr", Some(("mr", "mr-password".into()))),
+        ("ga", Some(("ga", "ga-password".into()))),
+        ("admin", Some(("admin", pw.trim().to_string()))),
+    ];
+    let ask = |url: String, auth: &Option<(&str, String)>| {
+        let mut r = c.get(url);
+        if let Some((u, p)) = auth {
+            r = r.basic_auth(u, Some(p));
+        }
+        let r = r.send().unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    for (name, auth) in &who {
+        let sees = matches!(*name, "mr" | "ga" | "admin");
+        let (st, index) = ask(s.url("/"), auth);
+        assert_eq!(st, 200, "{name}: {index}");
+        let (st, pkgs) = ask(format!("{}/api/v1/repos/pkgs", s.api), auth);
+        assert_eq!(st, 200, "{name}: {pkgs}");
+        let (st, lone) = ask(format!("{}/api/v1/repos/lone", s.api), auth);
+        assert_eq!(st, 200, "{name}: {lone}");
+        let (st, all) = ask(format!("{}/api/v1/repos", s.api), auth);
+        assert_eq!(st, 200, "{name}: {all}");
+        let (pkgs, lone): (Value, Value) = (
+            serde_json::from_str(&pkgs).unwrap(),
+            serde_json::from_str(&lone).unwrap(),
+        );
+        if sees {
+            assert!(
+                index.contains("group of hello, acme") && index.contains("group of acme"),
+                "{name}: {index}"
+            );
+            assert_eq!(
+                pkgs["settings"]["members"],
+                json!(["hello", "acme"]),
+                "{name}"
+            );
+            assert_eq!(pkgs["hidden"], json!({"members": 0}), "{name}: {pkgs}");
+            assert_eq!(lone["settings"]["members"], json!(["acme"]), "{name}");
+            assert_eq!(lone["hidden"], json!({"members": 0}), "{name}: {lone}");
+        } else {
+            assert!(
+                index.contains("group of hello and 1 other member")
+                    && index.contains("group of 1 member")
+                    && !index.contains("acme"),
+                "{name}: {index}"
+            );
+            assert_eq!(pkgs["settings"]["members"], json!(["hello"]), "{name}");
+            assert_eq!(pkgs["hidden"], json!({"members": 1}), "{name}: {pkgs}");
+            assert_eq!(lone["settings"]["members"], json!([]), "{name}");
+            assert_eq!(lone["hidden"], json!({"members": 1}), "{name}: {lone}");
+            assert!(!all.contains("acme"), "{name}: {all}");
+        }
+    }
+    // A server admin's CLI shows the list whole.
+    let out = s.cli(&["repo", "show", "pkgs"]).unwrap();
+    assert!(out.contains("members = [\"hello\",\"acme\"]"), "{out}");
+}
+
+/// The console names a group's members as the host index and the API
+/// do: its header, its Members tab, How to use and its settings (read
+/// only to a reader) name only the members the viewer sees and count
+/// the rest; the repository list counts them all.
+#[test]
+fn group_member_names_in_the_console() {
+    let s = member_names_server();
+    for (name, sees) in [("gr", false), ("mr", true), ("ga", true)] {
+        let (c, sid, _) = console_login(&s, name, &format!("{name}-password"));
+        let text = |p: &str| {
+            let r = c
+                .get(format!("{}{p}", s.api))
+                .header("cookie", format!("pkgpod_session={sid}"))
+                .send()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200, "{name} {p}");
+            r.text().unwrap()
+        };
+        let home = text("/");
+        assert!(
+            home.contains("2 members") && home.contains("1 member"),
+            "{name}: {home}"
+        );
+        for p in [
+            "/r/pkgs",
+            "/r/pkgs/members",
+            "/r/pkgs/use",
+            "/r/pkgs/settings",
+            "/r/lone",
+            "/r/lone/members",
+            "/r/lone/use",
+            "/r/lone/settings",
+        ] {
+            let page = text(p);
+            assert_eq!(page.contains("acme"), sees, "{name} {p}: {page}");
+        }
+        if sees {
+            assert!(text("/r/pkgs").contains("hello, acme"), "{name}");
+            assert!(
+                text("/r/pkgs/use").contains("A group of hello, acme:"),
+                "{name}"
+            );
+        } else {
+            let page = text("/r/pkgs");
+            assert!(page.contains("hello and 1 other member"), "{name}: {page}");
+            let page = text("/r/lone");
+            assert!(page.contains("1 member"), "{name}: {page}");
+            let members = text("/r/pkgs/members");
+            assert!(
+                members.contains("href=\"/r/hello\"") && members.contains("1 other member"),
+                "{name}: {members}"
+            );
+            let members = text("/r/lone/members");
+            assert!(
+                members.contains("1 member") && !members.contains("No members yet"),
+                "{name}: {members}"
+            );
+            let usage = text("/r/pkgs/use");
+            assert!(
+                usage.contains("A group of hello and 1 other member:"),
+                "{name}: {usage}"
+            );
+        }
+    }
+}
+
 /// The console's settings save answers what the API answers, the
 /// caller's right checked first: a repository there is not and one the
 /// caller may not see alike, but for the name; one it may only read (a

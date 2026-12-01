@@ -99,6 +99,53 @@ fn members(app: &App, at: &At) -> Vec<Served> {
         .collect()
 }
 
+/// Whether caller `c` may see that `m` is a member of group `g`: the
+/// group's admins may (they change the list, which a save sends whole),
+/// and so may whoever may read `m` by itself. Anyone else is told only
+/// how many members there are. Every place that names a group's
+/// members to a caller asks this (see [`shown_members`]): the host
+/// index, the API's repository, the console's group pages.
+pub(crate) fn sees_member(
+    app: &App,
+    c: &crate::auth::Caller,
+    g: &pkgpod_engine::RepoInfo,
+    m: &str,
+) -> bool {
+    app.auth.role(c, &g.name, g.setting_bool("public")) == Some(Role::Admin)
+        || app
+            .served(m)
+            .is_ok_and(|s| app.auth.role(c, m, s.repo.setting_bool("public")).is_some())
+}
+
+/// The members of group `g` that caller `c` sees ([`sees_member`]), in
+/// the group's order, and how many others it lists.
+pub(crate) fn shown_members(
+    app: &App,
+    c: &crate::auth::Caller,
+    g: &pkgpod_engine::RepoInfo,
+) -> (Vec<String>, usize) {
+    let all = g.setting_list("members");
+    let n = all.len();
+    let shown: Vec<String> = all
+        .into_iter()
+        .filter(|m| sees_member(app, c, g, m))
+        .collect();
+    let hidden = n - shown.len();
+    (shown, hidden)
+}
+
+/// [`shown_members`] in words: their names ("hello, acme"), then how
+/// many others there are ("hello and 1 other member"), or how many
+/// members when it names none ("2 members"); for no members, nothing.
+pub(crate) fn members_words(shown: &[String], hidden: usize) -> String {
+    let s = if hidden == 1 { "" } else { "s" };
+    match (shown.is_empty(), hidden) {
+        (_, 0) => shown.join(", "),
+        (true, n) => format!("{n} member{s}"),
+        (false, n) => format!("{} and {n} other member{s}", shown.join(", ")),
+    }
+}
+
 /// Whether every member the group lists is there and public: then
 /// [`members`] are the same for every caller, and so are its answers.
 pub(crate) fn all_public(app: &App, g: &pkgpod_engine::RepoInfo) -> bool {
@@ -769,6 +816,22 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// The members a caller sees are named, the rest counted; one who
+    /// sees them all is told the list as before, a group of none too.
+    #[test]
+    fn member_names_are_the_seen_ones_and_a_count() {
+        for (shown, hidden, words) in [
+            (v(&["hello", "acme"]), 0, "hello, acme"),
+            (v(&["hello"]), 1, "hello and 1 other member"),
+            (v(&["hello", "acme"]), 2, "hello, acme and 2 other members"),
+            (v(&[]), 1, "1 member"),
+            (v(&[]), 3, "3 members"),
+            (v(&[]), 0, ""),
+        ] {
+            assert_eq!(members_words(&shown, hidden), words, "{shown:?} {hidden}");
+        }
     }
 
     /// What a request is, for a format, as its rules in the registry

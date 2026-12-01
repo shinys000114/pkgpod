@@ -1331,11 +1331,13 @@ pub(crate) fn with_token(text: &str, token: &str) -> String {
         .replace(TOKEN_IN_XML, &crate::serving::html(token))
 }
 
-/// How to use a repository, as its How to use tab says it, from these
-/// addresses (the first is shown) and for this place (a deb dist; empty:
-/// the default).
+/// How to use a repository, as its How to use tab says it to `caller`,
+/// from these addresses (the first is shown) and for this place (a deb
+/// dist; empty: the default). A group's note names its members as far
+/// as the caller may see them ([`crate::serving::group::sees_member`]).
 pub(crate) fn use_lines(
     app: &App,
+    caller: &Caller,
     r: &pkgpod_engine::RepoInfo,
     urls: &[String],
     host: &str,
@@ -1362,9 +1364,10 @@ pub(crate) fn use_lines(
                     r.setting_str("upstream")
                 )
             } else {
+                let (shown, hidden) = crate::serving::group::shown_members(app, caller, r);
                 format!(
                     "A group of {}: for each package the first of them that has it answers.\nPublish to one of them.",
-                    r.setting_list("members").join(", ")
+                    crate::serving::group::members_words(&shown, hidden)
                 )
             },
         });
@@ -1391,7 +1394,7 @@ pub(crate) fn use_render(
     } else {
         places.first().cloned().unwrap_or_default()
     };
-    let mut usage = use_lines(app, r, &urls, host, &place);
+    let mut usage = use_lines(app, caller, r, &urls, host, &place);
     let mut token_note = String::new();
     if let Some((t, note)) = token {
         for u in &mut usage {
@@ -1509,13 +1512,61 @@ mod tests {
         app.engine.create_repo(n, "test").unwrap()
     }
 
-    /// How to use `r` at its address on pkg.example.org: (label, text).
+    /// How to use `r` at its address on pkg.example.org, as a server
+    /// admin is told: (label, text).
     fn lines(app: &App, r: &RepoInfo) -> Vec<(String, String)> {
+        lines_to(app, &admin(), r)
+    }
+
+    /// How to use `r` at its address on pkg.example.org, as `caller` is
+    /// told: (label, text).
+    fn lines_to(app: &App, caller: &Caller, r: &RepoInfo) -> Vec<(String, String)> {
         let urls = vec![format!("https://pkg.example.org/{}/", r.name)];
-        use_lines(app, r, &urls, "pkg.example.org", "")
+        use_lines(app, caller, r, &urls, "pkg.example.org", "")
             .into_iter()
             .map(|l| (l.label, l.text))
             .collect()
+    }
+
+    /// A server admin, who may read every repository.
+    fn admin() -> Caller {
+        Caller {
+            user: Some(crate::auth::User {
+                id: 0,
+                name: "admin".into(),
+                admin: true,
+                disabled: false,
+                created: 0,
+            }),
+            scope: None,
+        }
+    }
+
+    /// A group's note names the members the caller may read, and counts
+    /// the others: an anonymous reader of a public group with a member
+    /// that is not public is not told that member's name.
+    #[test]
+    fn a_group_s_note_names_only_the_member_names_the_caller_sees() {
+        let (_d, app) = app();
+        repo(
+            &app,
+            "hello",
+            "files",
+            Kind::Hosted,
+            json!({"public": true}),
+        );
+        repo(&app, "acme", "files", Kind::Hosted, json!({}));
+        let g = repo(
+            &app,
+            "pkgs",
+            "files",
+            Kind::Group,
+            json!({"members": ["hello", "acme"], "public": true}),
+        );
+        note_lists(&lines(&app, &g), "hello, acme");
+        let anon = lines_to(&app, &Caller::anonymous(), &g);
+        note_lists(&anon, "hello and 1 other member");
+        assert!(!text(&anon, "Note").contains("acme"), "{anon:#?}");
     }
 
     fn text<'a>(lines: &'a [(String, String)], label: &str) -> &'a str {
