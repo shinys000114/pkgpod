@@ -256,7 +256,7 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
             .upload(&r, &up, &json!({}), &actor)
-            .inspect(|o| app2.audit(&actor, "publish", &r.name, &o.summary))
+            .inspect(|o| app2.audit_in(&actor, "publish", &r, &o.summary))
     })
     .await;
     // Errors too are told at the finalizing URL, where dart pub reads

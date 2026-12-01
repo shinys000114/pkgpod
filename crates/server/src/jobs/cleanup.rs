@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use pkgpod_engine::{Plan, RepoInfo};
+use pkgpod_proto::host::Host;
 use serde_json::{Value, json};
 
 use crate::{App, Error, Result};
@@ -421,8 +422,7 @@ pub fn daily(app: &App) -> Vec<Value> {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("cleanup of {}: {e}", r.name);
-                app.auth
-                    .audit("cleanup", "cleanup failed", &r.name, &e.to_string());
+                Host::audit_in(app, "cleanup", "cleanup failed", &r, &e.to_string());
                 report("failed", e.to_string());
                 continue;
             }
@@ -437,19 +437,20 @@ pub fn daily(app: &App) -> Vec<Value> {
                 p.removals.len(),
                 rules.max
             );
-            app.auth.audit("cleanup", "cleanup held", &r.name, &why);
+            Host::audit_in(app, "cleanup", "cleanup held", &r, &why);
             report("held", why);
             continue;
         }
         match app.engine.apply(&p.plan, "cleanup") {
             Ok(o) => {
-                app.auth.audit("cleanup", "change", &r.name, &o.summary);
+                // The repository read at the run's start: its rows only
+                // while it is there.
+                Host::audit_in(app, "cleanup", "change", &r, &o.summary);
                 report("applied", o.summary);
             }
             Err(e) => {
                 tracing::warn!("cleanup of {}: {e}", r.name);
-                app.auth
-                    .audit("cleanup", "cleanup failed", &r.name, &e.to_string());
+                Host::audit_in(app, "cleanup", "cleanup failed", &r, &e.to_string());
                 report("failed", e.to_string());
             }
         }

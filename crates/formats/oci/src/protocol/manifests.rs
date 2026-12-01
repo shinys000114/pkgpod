@@ -216,7 +216,7 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
         });
         match out {
             Ok(o) => {
-                app.audit(&actor, "push", &r.name, &o.summary);
+                app.audit_in(&actor, "push", &r, &o.summary);
                 Ok(())
             }
             Err(pkgpod_engine::Error::NotFound(m)) if m.starts_with("MANIFEST_UNKNOWN") => {

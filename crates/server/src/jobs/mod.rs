@@ -29,7 +29,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::auth::Caller;
-use crate::{App, Error, Result};
+use crate::{App, Error, Names, Result};
 
 #[derive(Default)]
 pub struct Jobs {
@@ -38,6 +38,10 @@ pub struct Jobs {
     /// The server is stopping: no job starts, and those running are
     /// cancelled and recorded as stopped by the server.
     stopping: AtomicBool,
+    /// Tests: called with a repository's name once its job's running
+    /// entry is removed.
+    #[cfg(test)]
+    ended: Mutex<Option<crate::Checked>>,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -453,6 +457,15 @@ impl Jobs {
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
     }
+
+    /// Tests: what runs once a job of `repo` no longer runs here.
+    #[cfg(test)]
+    fn after_end(&self, repo: &str) {
+        let f = self.ended.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(f) = f {
+            f(repo)
+        }
+    }
 }
 
 /// What a stopping server writes for the jobs that did not end in time
@@ -492,14 +505,24 @@ type Work = Box<
         + Send,
 >;
 
-/// Starts a sync of a mirror; returns the job id.
-pub fn start_sync(app: &Arc<App>, repo: &str, actor: &str) -> Result<i64> {
-    let r = app.engine.repo(repo)?;
+/// Starts a sync of mirror `r`, as its caller found it; returns the job
+/// id. Refused if `r` was deleted since (whether or not another was made
+/// under its name).
+pub fn start_sync(app: &Arc<App>, names: &Names, r: &RepoInfo, actor: &str) -> Result<i64> {
+    // As it is now (its settings), if it is still the one found.
+    let r = match app.engine.repo(&r.name) {
+        Ok(now) if now.id == r.id => now,
+        Ok(_) | Err(pkgpod_engine::Error::NotFound(_)) => {
+            return Err(Error::NotFound(format!("{} was deleted", r.name)));
+        }
+        Err(e) => return Err(e.into()),
+    };
     if r.kind != Kind::Mirror {
-        return Err(Error::Invalid(format!("{repo} is not a mirror")));
+        return Err(Error::Invalid(format!("{} is not a mirror", r.name)));
     }
     start(
         app,
+        names,
         r,
         "sync",
         actor,
@@ -590,8 +613,20 @@ impl Drop for Held<'_> {
     }
 }
 
-/// Starts a job of `kind` on a repository, one at a time per repository.
-pub fn start(app: &Arc<App>, r: RepoInfo, kind: &str, actor: &str, work: Work) -> Result<i64> {
+/// Starts a job of `kind` on repository `r`, one at a time per
+/// repository. With the names held from the finding of `r` through the
+/// job's start, the job is of `r`: refused if `r` was deleted, and a
+/// delete of `r` after waits for the start, then is refused while the
+/// job runs. So a job of a deleted repository never runs or is listed
+/// as one made again under its name.
+pub fn start(
+    app: &Arc<App>,
+    _names: &Names,
+    r: RepoInfo,
+    kind: &str,
+    actor: &str,
+    work: Work,
+) -> Result<i64> {
     let repo = r.name.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let id = {
@@ -604,13 +639,19 @@ pub fn start(app: &Arc<App>, r: RepoInfo, kind: &str, actor: &str, work: Work) -
                 "{repo} has a job running (job {id})"
             )));
         }
+        // In one statement, only while `r` is there.
         let id = app.db.write(|tx| {
-            tx.execute(
-                "INSERT INTO jobs (repo, kind, state, actor, created, started) VALUES (?1, ?2, 'running', ?3, ?4, ?4)",
-                params![repo, kind, actor, now()],
+            let n = tx.execute(
+                "INSERT INTO jobs (repo, kind, state, actor, created, started)
+                 SELECT ?1, ?2, 'running', ?3, ?4, ?4
+                 WHERE EXISTS (SELECT 1 FROM repos WHERE id = ?5 AND name = ?1)",
+                params![repo, kind, actor, now(), r.id],
             )?;
-            Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
+            Ok::<_, rusqlite::Error>((n == 1).then(|| tx.last_insert_rowid()))
         })?;
+        let Some(id) = id else {
+            return Err(Error::NotFound(format!("{repo} was deleted")));
+        };
         running.insert(repo.clone(), (id, cancel.clone()));
         id
     };
@@ -624,7 +665,9 @@ pub fn start(app: &Arc<App>, r: RepoInfo, kind: &str, actor: &str, work: Work) -
             if let Some(d) = path.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            let file = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&path).ok());
+            // Emptied: a job's id may be a deleted repository's job's
+            // again (dropped with it), whose log may be left.
+            let file = Mutex::new(std::fs::File::create(&path).ok());
             let log = |line: &str| {
                 let t = crate::console::when(Some(now()));
                 if let Some(f) = file.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -708,8 +751,12 @@ pub fn start(app: &Arc<App>, r: RepoInfo, kind: &str, actor: &str, work: Work) -
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_secs(60));
             }
-            app2.jobs.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&r.name);
+            // Its row too, while it runs here: its repository's delete,
+            // refused until it ends, comes after it.
             app2.auth.audit(&actor2, &kind2, &r.name, state);
+            app2.jobs.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&r.name);
+            #[cfg(test)]
+            app2.jobs.after_end(&r.name);
         })
         .map_err(|e| Error::Invalid(format!("starting the job: {e}")))?;
     Ok(id)
@@ -1074,26 +1121,42 @@ pub fn scheduler(app: Arc<App>) -> tokio::task::JoinHandle<()> {
             let Ok(repos) = app.engine.repos() else {
                 continue;
             };
+            let mut due = Vec::new();
             for r in repos.into_iter().filter(|r| r.kind == Kind::Mirror) {
                 let expr = r.setting_str("schedule").trim().to_string();
                 if expr.is_empty() {
                     continue;
                 }
                 match crate::jobs::cron::Cron::parse(&expr) {
-                    Ok(c) if c.matches(now.datetime()) => {
-                        if app.jobs.running(&r.name).is_none() {
-                            match start_sync(&app, &r.name, "schedule") {
-                                Ok(id) => tracing::info!("{}: scheduled sync, job {id}", r.name),
-                                Err(e) => tracing::warn!("{}: scheduled sync: {e}", r.name),
-                            }
-                        }
-                    }
+                    Ok(c) if c.matches(now.datetime()) => due.push(r),
                     Ok(_) => {}
                     Err(e) => tracing::warn!("{}: schedule {expr:?}: {e}", r.name),
                 }
             }
+            // Started with the names held, which a create or delete holds
+            // a while: on a thread that may wait.
+            let app2 = app.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for r in &due {
+                    scheduled_sync(&app2, r);
+                }
+            })
+            .await;
         }
     })
+}
+
+/// Starts the sync of mirror `r`, as the scheduler read it, whose
+/// schedule matches the minute: if it is still that mirror (not one made
+/// again under its name since).
+fn scheduled_sync(app: &Arc<App>, r: &RepoInfo) {
+    if app.jobs.running(&r.name).is_none() {
+        let names = app.hold_names();
+        match start_sync(app, &names, r, "schedule") {
+            Ok(id) => tracing::info!("{}: scheduled sync, job {id}", r.name),
+            Err(e) => tracing::warn!("{}: scheduled sync: {e}", r.name),
+        }
+    }
 }
 
 /// The server setting: no scheduled sync starts while it is set (the
@@ -1160,6 +1223,178 @@ mod tests {
         get(&app.db, id).unwrap()
     }
 
+    /// Repository `name` of format files, made.
+    fn made(app: &App, name: &str, kind: Kind, settings: Value) -> RepoInfo {
+        app.create_repo(
+            pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind,
+                storage: None,
+                settings,
+            },
+            "test",
+        )
+        .unwrap()
+    }
+
+    /// Waits for every job to end.
+    fn all_ended(app: &App) {
+        let t = std::time::Instant::now();
+        while !app.jobs.idle() {
+            assert!(t.elapsed() < Duration::from_secs(20), "a job runs on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The scheduler read mirror m, whose schedule matches; m is deleted
+    /// with its tree, and a repository made again under its name. The
+    /// sync the scheduler starts then would be the deleted m's: none
+    /// starts, none runs as the new m's job, and m's tree, which a mirror
+    /// made again under the name would take for its own, is not made
+    /// again.
+    #[test]
+    fn a_deleted_repositorys_scheduled_sync_is_not_a_new_ones() {
+        let (_d, app) = app();
+        let m = made(
+            &app,
+            "m",
+            Kind::Mirror,
+            json!({"source": "http://127.0.0.1:1/"}),
+        );
+        let tree = m.tree_dir();
+        // Syncs on m's storage wait for a slot: one started is still
+        // there below.
+        for _ in 0..syncs_per_storage(&app) {
+            assert!(
+                app.jobs
+                    .slots
+                    .take(&app, &m.storage, &AtomicBool::new(false), || {})
+            );
+        }
+        // m's delete, by hand: with the names held alone, no job of m
+        // runs, and the scheduler starts m's sync meanwhile.
+        let delete = app.names();
+        assert!(app.jobs.running("m").is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (a, old) = (app.clone(), m.clone());
+        let t = std::thread::spawn(move || {
+            scheduled_sync(&a, &old);
+            tx.send(()).unwrap();
+        });
+        let during = rx.recv_timeout(Duration::from_millis(300)).is_ok();
+        app.engine.delete_repo("m").unwrap();
+        app.forget_name("m", "test").unwrap();
+        std::fs::remove_dir_all(&tree).unwrap();
+        drop(delete);
+        made(&app, "m", Kind::Hosted, json!({}));
+        t.join().unwrap();
+        let running = app.jobs.running("m");
+        for _ in 0..syncs_per_storage(&app) {
+            app.jobs.slots.give(&m.storage);
+        }
+        all_ended(&app);
+        assert_eq!(
+            running, None,
+            "the deleted m's sync runs as the new m's job"
+        );
+        assert!(!tree.exists(), "the deleted m's sync made its tree again");
+        assert!(list(&app.db, Some("m"), 10).unwrap().is_empty());
+        assert!(!during, "m's sync started during its delete");
+    }
+
+    /// A job's end row is written while the job runs here: a delete of
+    /// its repository, refused until then, comes after it, and the row is
+    /// not in the Activity of one made again under the name.
+    #[test]
+    fn a_deleted_repositorys_job_end_is_not_in_a_new_ones_activity() {
+        let (_d, app) = app();
+        let m = made(&app, "m", Kind::Hosted, json!({}));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let a = app.clone();
+        *app.jobs.ended.lock().unwrap() = Some(Arc::new(move |repo: &str| {
+            a.delete_repo(repo, "test", false).unwrap();
+            let again = made(&a, repo, Kind::Hosted, json!({}));
+            tx.lock().unwrap().send(again).unwrap();
+        }));
+        start(
+            &app,
+            &app.hold_names(),
+            m,
+            "test",
+            "ann",
+            Box::new(|_, _, _, _| Ok((true, "done".into(), Value::Null))),
+        )
+        .unwrap();
+        let again = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("m deleted and made again");
+        *app.jobs.ended.lock().unwrap() = None;
+        let t = std::time::Instant::now();
+        let rows = loop {
+            let rows = app.auth.audit_log(50).unwrap();
+            if rows.iter().any(|r| r["action"] == "test") {
+                break rows;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "no end row");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Newest first.
+        let at = |action: &str| rows.iter().position(|r| r["action"] == action);
+        assert!(
+            at("test") > at("repo delete"),
+            "the deleted m's job ended after its delete: {rows:?}"
+        );
+        let shown = app.auth.audit_for("m", again.created, 50).unwrap();
+        assert!(
+            shown.iter().all(|r| r["action"] != "test"),
+            "the deleted m's job end is in the new m's Activity: {shown:?}"
+        );
+    }
+
+    /// A deleted repository's newest jobs are dropped with it, so a job
+    /// started next has the id of one of them again, whose log may be
+    /// left (its removal failed): the new job's log is its own.
+    #[test]
+    fn a_deleted_repositorys_job_log_is_not_a_new_jobs() {
+        let (_d, app) = app();
+        made(&app, "old", Kind::Hosted, json!({}));
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO jobs (repo, kind, state, actor, created)
+                     VALUES ('old', 'import', 'ok', 'test', 0)",
+                    [],
+                )
+            })
+            .unwrap();
+        app.delete_repo("old", "test", false).unwrap();
+        let left = log_path(&app, 1);
+        std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+        std::fs::write(&left, "the deleted old's import\n").unwrap();
+        let m = made(&app, "m", Kind::Hosted, json!({}));
+        let id = start(
+            &app,
+            &app.hold_names(),
+            m,
+            "test",
+            "ann",
+            Box::new(|_, _, _, log| {
+                log("hello");
+                Ok((true, "done".into(), Value::Null))
+            }),
+        )
+        .unwrap();
+        all_ended(&app);
+        assert_eq!(id, 1, "the id of the deleted old's job");
+        let text = log_tail(&app, id, LOG_PART).text;
+        assert!(
+            text.contains("hello") && !text.contains("old's import"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_cancelled_waiter_takes_no_slot() {
         let (_d, app) = app();
@@ -1172,9 +1407,11 @@ mod tests {
     #[test]
     fn a_job_that_panics_ends_failed() {
         let (_d, app) = app();
+        let debian = made(&app, "debian", Kind::Hosted, json!({}));
         let id = start(
             &app,
-            repo(json!([])),
+            &app.hold_names(),
+            debian,
             "test",
             "ann",
             Box::new(|_, _, _, _| panic!("a bug")),
@@ -1195,9 +1432,11 @@ mod tests {
     #[test]
     fn a_stopping_server_cancels_its_jobs_and_starts_none() {
         let (_d, app) = app();
+        let debian = made(&app, "debian", Kind::Hosted, json!({}));
         let id = start(
             &app,
-            repo(json!([])),
+            &app.hold_names(),
+            debian.clone(),
             "test",
             "ann",
             Box::new(|_, _, cancel, _| {
@@ -1218,7 +1457,8 @@ mod tests {
         );
         let e = start(
             &app,
-            repo(json!([])),
+            &app.hold_names(),
+            debian,
             "test",
             "ann",
             Box::new(|_, _, _, _| unreachable!()),

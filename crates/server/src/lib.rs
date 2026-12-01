@@ -146,6 +146,13 @@ pub struct App {
 #[cfg(test)]
 type Checked = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Repositories' names held as they are ([`App::hold_names`]): what
+/// needs no repository made or deleted meanwhile takes it, as a job's
+/// start ([`jobs::start`]).
+pub struct Names<'a> {
+    _held: RwLockReadGuard<'a, ()>,
+}
+
 #[derive(Default)]
 struct Cache {
     generation: u64,
@@ -295,8 +302,10 @@ impl App {
     /// meanwhile, whose admins are others. Kept only through work that
     /// waits for no other request, and never taken again while held: a
     /// create or delete waiting for the names keeps others from them.
-    pub fn hold_names(&self) -> RwLockReadGuard<'_, ()> {
-        self.names.read().unwrap_or_else(|e| e.into_inner())
+    pub fn hold_names(&self) -> Names<'_> {
+        Names {
+            _held: self.names.read().unwrap_or_else(|e| e.into_inner()),
+        }
     }
 
     /// Tests: what runs after a check of a caller's rights.
@@ -316,10 +325,11 @@ impl App {
     /// kept by its name; `remove_tree`: a mirror's received tree too.
     /// Refused while a job of it runs. Its "repo delete" audit row says
     /// what became of that tree, written before another repository of
-    /// the name is made. Once the repository is gone, a drop that fails
-    /// is logged: the next making of the name does it. A tree removed is
-    /// set aside at once and removed once repositories may be made and
-    /// deleted again: none waits for a removal of terabytes.
+    /// the name is made, once the repository is gone, whatever fails
+    /// after. A drop that fails is logged: the next making of the name
+    /// does it. A tree removed is set aside at once and removed once
+    /// repositories may be made and deleted again: none waits for a
+    /// removal of terabytes.
     pub fn delete_repo(&self, repo: &str, actor: &str, remove_tree: bool) -> Result<()> {
         self.delete_repo_then(repo, actor, remove_tree, remove_set_aside)
     }
@@ -352,21 +362,35 @@ impl App {
             // stays unless asked for.
             let tree = r.tree_dir();
             let (detail, aside) = match (r.kind, remove_tree) {
-                (Kind::Mirror, false) => (format!("kept {}", tree.display()), false),
+                (Kind::Mirror, false) => (format!("kept {}", tree.display()), Ok(false)),
                 (Kind::Mirror, true) => {
                     // Beside the trees, on their filesystem: no mirror
                     // made again under the name finds it, and as no
                     // repository's name starts with a '.', none serves it.
-                    let aside = tree.with_file_name(format!(".{}.deleted-{}", r.name, r.id));
-                    std::fs::rename(&tree, &aside).map_err(|e| {
-                        Error::Invalid(format!("deleted, but removing {}: {e}", tree.display()))
-                    })?;
-                    (format!("removed {}", tree.display()), true)
+                    // Under a name of its own: what a delete of another
+                    // of this id left (ids are given again after a
+                    // restart) may still be there.
+                    let aside = tree.with_file_name(format!(
+                        ".{}.deleted-{}-{}",
+                        r.name,
+                        r.id,
+                        pkgpod_base::random_hex(4)
+                    ));
+                    match std::fs::rename(&tree, &aside) {
+                        Ok(()) => (format!("removed {}", tree.display()), Ok(true)),
+                        Err(e) => (
+                            format!("not removed {}: {e}", tree.display()),
+                            Err(Error::Invalid(format!(
+                                "deleted, but removing {}: {e}",
+                                tree.display()
+                            ))),
+                        ),
+                    }
                 }
-                _ => (String::new(), false),
+                _ => (String::new(), Ok(false)),
             };
             self.auth.audit(actor, "repo delete", repo, &detail);
-            aside.then(|| r.storage_path.join("trees"))
+            aside?.then(|| r.storage_path.join("trees"))
         };
         if let Some(trees) = trees {
             remove(&trees);
@@ -489,12 +513,19 @@ fn remove_set_aside(trees: &Path) {
 }
 
 /// Whether `name`, in a storage's trees directory, is a deleted
-/// mirror's tree set aside: `.<name>.deleted-<id>`.
+/// mirror's tree set aside: `.<name>.deleted-<id>-<hex>` (or, set aside
+/// before, `.<name>.deleted-<id>`).
 fn set_aside(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
     name.strip_prefix('.')
         .and_then(|n| n.rsplit_once(".deleted-"))
-        .is_some_and(|(n, id)| {
-            !n.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+        .is_some_and(|(n, rest)| {
+            !n.is_empty()
+                && match rest.split_once('-') {
+                    Some((id, h)) => digits(id) && hex(h),
+                    None => digits(rest),
+                }
         })
 }
 
@@ -742,22 +773,15 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let r = RepoInfo {
-            id: 1,
-            name: "m".into(),
-            format: "files".into(),
-            kind: pkgpod_engine::Kind::Mirror,
-            storage: "main".into(),
-            storage_path: Default::default(),
-            settings: serde_json::json!({}),
-            current: None,
-            created: 0,
-        };
+        let r = app
+            .create_repo(new("m", Kind::Mirror, json!({})), "test")
+            .unwrap();
         // Work that does not look at its cancel flag.
         let go_on = Arc::new(AtomicBool::new(false));
         let go = go_on.clone();
         let id = jobs::start(
             &app,
+            &app.hold_names(),
             r,
             "test",
             "ann",
@@ -1143,7 +1167,16 @@ mod tests {
             .unwrap();
         let tree = m.tree_dir();
         std::fs::write(tree.join("hello.txt"), "hello").unwrap();
-        let aside = tree.with_file_name(format!(".m.deleted-{}", m.id));
+        let asides = |trees: &std::path::Path| -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(trees)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    let n = p.file_name().unwrap().to_string_lossy();
+                    n.starts_with(&format!(".m.deleted-{}-", m.id))
+                })
+                .collect()
+        };
         let mut ran = false;
         app.delete_repo_then("m", "test", true, |trees| {
             let (tx, rx) = mpsc::channel();
@@ -1158,13 +1191,18 @@ mod tests {
                 "a repository made while m's tree is removed"
             );
             assert!(!tree.exists(), "m's tree is no more where it was");
-            assert!(aside.join("hello.txt").is_file(), "set aside");
+            let aside = asides(trees);
+            assert!(
+                aside.len() == 1 && aside[0].join("hello.txt").is_file(),
+                "set aside: {aside:?}"
+            );
             remove_set_aside(trees);
+            assert_eq!(asides(trees), Vec::<std::path::PathBuf>::new());
             ran = true;
         })
         .unwrap();
         assert!(ran);
-        assert!(!aside.exists() && !tree.exists(), "m's tree removed");
+        assert!(!tree.exists(), "m's tree removed");
         let rows = app.auth.audit_log(10).unwrap();
         let deleted: Vec<_> = rows
             .iter()
@@ -1175,13 +1213,103 @@ mod tests {
         assert_eq!(deleted, [(&json!("m"), &said)]);
     }
 
+    /// The "repo delete" rows in the audit log: (target, detail).
+    fn deletes(app: &App) -> Vec<(String, String)> {
+        let rows = app.auth.audit_log(50).unwrap();
+        rows.iter()
+            .filter(|r| r["action"] == "repo delete")
+            .map(|r| {
+                let s = |k: &str| r[k].as_str().unwrap_or("").to_string();
+                (s("target"), s("detail"))
+            })
+            .collect()
+    }
+
+    /// A delete whose removal of a mirror's tree fails (here the tree is
+    /// not there) answers the failure, and is still in the server's
+    /// record: its "repo delete" row says what became of the tree.
+    #[test]
+    fn a_deleted_repositorys_tree_not_removed_is_audited() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let m = app
+            .create_repo(new("m", Kind::Mirror, json!({})), "test")
+            .unwrap();
+        let tree = m.tree_dir();
+        std::fs::remove_dir_all(&tree).unwrap();
+        let e = app.delete_repo("m", "test", true);
+        assert!(e.is_err(), "{e:?}");
+        assert!(app.engine.repo("m").is_err(), "m is deleted");
+        let rows = deletes(&app);
+        assert_eq!(rows.len(), 1, "m's delete is not in the audit log");
+        let said = format!("not removed {}: ", tree.display());
+        assert!(rows[0].0 == "m" && rows[0].1.starts_with(&said), "{rows:?}");
+    }
+
+    /// A mirror's tree is set aside under a name no other has, though
+    /// what a deleted mirror of the same id left there (the id given
+    /// again after a restart) is still there: both are removed.
+    #[test]
+    fn a_deleted_repositorys_tree_is_set_aside_beside_one_left_of_its_id() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let m = app
+            .create_repo(new("m", Kind::Mirror, json!({})), "test")
+            .unwrap();
+        let tree = m.tree_dir();
+        std::fs::write(tree.join("hello.txt"), "hello").unwrap();
+        let left = tree.with_file_name(format!(".m.deleted-{}", m.id));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("hello.txt"), "acme").unwrap();
+        let e = app.delete_repo("m", "test", true);
+        assert!(e.is_ok(), "m's tree not set aside: {e:?}");
+        assert!(!tree.exists() && !left.exists(), "both removed");
+        let said = format!("removed {}", tree.display());
+        assert_eq!(deletes(&app), [("m".to_string(), said)]);
+    }
+
+    /// A format's change in hello whose row is written once hello was
+    /// deleted and made again: the row is not the new hello's.
+    #[test]
+    fn a_deleted_repositorys_write_is_not_in_a_new_ones_activity() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let old = app
+            .create_repo(new("hello", Kind::Hosted, json!({})), "test")
+            .unwrap();
+        app.delete_repo("hello", "test", false).unwrap();
+        let made = app
+            .create_repo(new("hello", Kind::Hosted, json!({})), "test")
+            .unwrap();
+        Host::audit_in(&*app, "dev", "upload", &old, "hello-1.0.0.txt");
+        Host::audit_in(&*app, "ann", "upload", &made, "hello-1.0.1.txt");
+        let shown: Vec<_> = app
+            .auth
+            .audit_for("hello", made.created, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r["action"] == "upload")
+            .map(|r| r["actor"].clone())
+            .collect();
+        assert_eq!(
+            shown,
+            [json!("ann")],
+            "the deleted hello's upload is in the new hello's Activity"
+        );
+    }
+
     /// What a delete set aside and did not remove (the server stopped) is
     /// removed by the next removal; nothing else in the trees is.
     #[test]
     fn a_deleted_repositorys_tree_left_set_aside_is_removed_next_time() {
         let d = tempfile::tempdir().unwrap();
         let trees = d.path().join("trees");
-        for dir in [".m.deleted-3/a", ".m.deleted-/a", "m/a", ".m.import/a"] {
+        for dir in [
+            ".m.deleted-3/a",
+            ".m.deleted-3-0a1b2c3d/a",
+            ".m.deleted-/a",
+            ".m.deleted-3-/a",
+            ".m.deleted-x-0a/a",
+            "m/a",
+            ".m.import/a",
+        ] {
             std::fs::create_dir_all(trees.join(dir)).unwrap();
         }
         remove_set_aside(&trees);
@@ -1190,6 +1318,15 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(left, [".m.deleted-", ".m.import", "m"]);
+        assert_eq!(
+            left,
+            [
+                ".m.deleted-",
+                ".m.deleted-3-",
+                ".m.deleted-x-0a",
+                ".m.import",
+                "m"
+            ]
+        );
     }
 }

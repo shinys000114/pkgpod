@@ -166,7 +166,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             .await;
             match res {
                 Ok(Ok(o)) => {
-                    app.audit(caller.name(), "delete", &repo.name, &o.summary);
+                    app.audit_in(caller.name(), "delete", &repo, &o.summary);
                     reply(StatusCode::OK, json!({"deleted": true}))
                 }
                 Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
@@ -235,7 +235,7 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
             .upload(&r, &up, &json!({"replace": force}), &actor)
-            .inspect(|o| app2.audit(&actor, "upload", &r.name, &o.summary))
+            .inspect(|o| app2.audit_in(&actor, "upload", &r, &o.summary))
     })
     .await;
     match res {

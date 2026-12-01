@@ -523,7 +523,7 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
             }
             Ok(said.join("; "))
         })?;
-        app2.audit(&actor, "npm", &r.name, &out.summary);
+        app2.audit_in(&actor, "npm", &r, &out.summary);
         Ok(Some(out.summary))
     })
     .await;
@@ -555,7 +555,7 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String
             .change(&r, &actor, |cx, e| f.op(cx, "unpublish", &p, e))
         {
             Ok(out) => {
-                app2.audit(&actor, "unpublish", &r.name, &out.summary);
+                app2.audit_in(&actor, "unpublish", &r, &out.summary);
                 Ok(())
             }
             Err(pkgpod_engine::Error::NotFound(_)) if version.is_some() => Ok(()),
@@ -623,7 +623,7 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
         });
         match out {
             Ok(o) => {
-                app2.audit(&actor, "publish", &r.name, &o.summary);
+                app2.audit_in(&actor, "publish", &r, &o.summary);
                 Ok(o.summary)
             }
             Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::FORBIDDEN, m)),

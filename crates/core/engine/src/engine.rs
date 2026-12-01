@@ -781,6 +781,18 @@ impl Engine {
         }
     }
 
+    /// Runs `f` while repository `r`, as its caller found it, is there,
+    /// holding its lock, which a delete takes: what `f` records of a
+    /// change made in `r` comes before `r`'s delete, never after one made
+    /// again under its name. Once `r` is deleted, `f` is not run
+    /// ([`Error::Deleted`]).
+    pub fn while_there<T>(&self, r: &RepoInfo, f: impl FnOnce() -> T) -> Result<T> {
+        let l = self.lock(r.id);
+        let _g = l.lock().unwrap_or_else(|e| e.into_inner());
+        self.still(r)?;
+        Ok(f())
+    }
+
     /// Applies a plan, if the repository has not changed since.
     pub fn apply(&self, plan: &Plan, actor: &str) -> Result<Outcome> {
         let r = self.repo(&plan.repo)?;

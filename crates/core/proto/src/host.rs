@@ -31,8 +31,19 @@ pub type Caller = Arc<dyn Who>;
 
 /// What every format's protocol asks of the server.
 pub trait Host: Send + Sync {
-    /// Records what `actor` did. Blocks.
+    /// Records what `actor` did to `target` (what is done in a
+    /// repository: [`Host::audit_in`]). Blocks.
     fn audit(&self, actor: &str, action: &str, target: &str, detail: &str);
+    /// Records what `actor` did in repository `repo`, the one the request
+    /// found, while it is there: its delete waits for the row, which so
+    /// comes before the delete's and is never one of a repository made
+    /// again under its name. Once `repo` is deleted, with what was done
+    /// in it, nothing is recorded. Blocks.
+    fn audit_in(&self, actor: &str, action: &str, repo: &pkgpod_engine::RepoInfo, detail: &str) {
+        let _ = self
+            .engine()
+            .while_there(repo, || self.audit(actor, action, &repo.name, detail));
+    }
     /// The repositories, formats and their states.
     fn engine(&self) -> &pkgpod_engine::Engine;
     /// Answers a request for a file of `repo` (`sha`, stored at `file`;

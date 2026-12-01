@@ -625,7 +625,7 @@ async fn file_op(
                 }
                 Ok(format!("uploaded {dir2} ({put} files)"))
             })
-            .inspect(|o| app2.audit(&actor, "upload", &r.name, &o.summary))
+            .inspect(|o| app2.audit_in(&actor, "upload", &r, &o.summary))
     })
     .await;
     match res {
@@ -654,7 +654,7 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, dir: &str, what: &str) -> Response
                 }
                 Ok(format!("removed {what2}"))
             })
-            .inspect(|o| app2.audit(&actor, "remove", &r.name, &o.summary))
+            .inspect(|o| app2.audit_in(&actor, "remove", &r, &o.summary))
     })
     .await;
     match res {

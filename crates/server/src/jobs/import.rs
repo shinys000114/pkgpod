@@ -94,8 +94,15 @@ fn local_dir(p: &std::path::Path) -> Result<std::path::PathBuf> {
     Ok(d)
 }
 
-/// Starts an import job into a hosted deb repository.
-pub fn start(app: &Arc<App>, repo: &str, mut req: ImportReq, actor: &str) -> Result<i64> {
+/// Starts an import job into a hosted deb repository, read with the
+/// names held ([`crate::jobs::start`]).
+pub fn start(
+    app: &Arc<App>,
+    names: &crate::Names,
+    repo: &str,
+    mut req: ImportReq,
+    actor: &str,
+) -> Result<i64> {
     let r = app.engine.repo(repo)?;
     // The source goes into the job's log and summary and the version's,
     // which every reader of the repository sees (anyone, for a public
@@ -123,6 +130,7 @@ pub fn start(app: &Arc<App>, repo: &str, mut req: ImportReq, actor: &str) -> Res
         let actor2 = actor.to_string();
         return crate::jobs::start(
             app,
+            names,
             r,
             "import",
             actor,
@@ -138,6 +146,7 @@ pub fn start(app: &Arc<App>, repo: &str, mut req: ImportReq, actor: &str) -> Res
         if let Some(dir) = local {
             return crate::jobs::start(
                 app,
+                names,
                 r,
                 "import",
                 actor,
@@ -154,6 +163,7 @@ pub fn start(app: &Arc<App>, repo: &str, mut req: ImportReq, actor: &str) -> Res
         }
         return crate::jobs::start(
             app,
+            names,
             r,
             "import",
             actor,
@@ -188,6 +198,7 @@ pub fn start(app: &Arc<App>, repo: &str, mut req: ImportReq, actor: &str) -> Res
     let actor2 = actor.to_string();
     crate::jobs::start(
         app,
+        names,
         r,
         "import",
         actor,

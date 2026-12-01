@@ -213,7 +213,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             let res = tokio::task::spawn_blocking(move || {
                 app2.engine()
                     .change(&r, &actor, |_, e| crate::Cargo::yank(e, &name, &vers, yank))
-                    .inspect(|o| app2.audit(&actor, "yank", &r.name, &o.summary))
+                    .inspect(|o| app2.audit_in(&actor, "yank", &r, &o.summary))
             })
             .await;
             match res {
@@ -288,7 +288,7 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
             .change(&r, &actor, |_, e| crate::Cargo::add(e, &p, sha, size))
         {
             Ok(o) => {
-                app2.audit(&actor, "publish", &r.name, &o.summary);
+                app2.audit_in(&actor, "publish", &r, &o.summary);
                 Ok(o.summary)
             }
             Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::CONFLICT, m)),

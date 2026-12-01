@@ -415,7 +415,7 @@ pub async fn upload(app: Arc<dyn Host>, repo: RepoInfo, caller: Caller, req: Req
             .await;
     match res {
         Ok(Ok(out)) => {
-            app.audit(caller.name(), "upload", &repo.name, &out.summary);
+            app.audit_in(caller.name(), "upload", &repo, &out.summary);
             text(StatusCode::OK, out.summary)
         }
         // twine --skip-existing looks for "already exists".

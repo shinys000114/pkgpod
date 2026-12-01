@@ -1622,7 +1622,7 @@ pub(crate) async fn upload(
     // repository found above, not one made again under its name since.
     blocking(&app, move |app| {
         let out = app.engine.upload_batch(&r, &files, &params, c.name())?;
-        app.auth.audit(c.name(), "upload", &repo, &out.summary);
+        pkgpod_proto::host::Host::audit_in(app, c.name(), "upload", &r, &out.summary);
         Ok(Json(
             json!([{"summary": out.summary, "version": out.version.map(|v| v.seq)}]),
         ))
@@ -2728,9 +2728,9 @@ pub(crate) async fn sync(
     let id = blocking(&app, move |app| {
         // Started on the mirror checked: a delete waits for the start,
         // then refuses while the sync runs.
-        let _held = app.hold_names();
-        app.repo_for(&c, &repo, Role::Write)?;
-        let id = crate::jobs::start_sync(&app2, &repo, c.name())?;
+        let held = app.hold_names();
+        let r = app.repo_for(&c, &repo, Role::Write)?;
+        let id = crate::jobs::start_sync(&app2, &held, &r, c.name())?;
         app.auth
             .audit(c.name(), "sync start", &repo, &id.to_string());
         Ok(id)
@@ -2974,14 +2974,14 @@ pub(crate) async fn import(
     let app2 = app.clone();
     let id = blocking(&app, move |app| {
         // Into the repository checked, as a sync.
-        let _held = app.hold_names();
+        let held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
         if crate::jobs::import::local_source(&req.source).is_some() && !c.is_admin() {
             return Err(Error::Forbidden(
                 "reading a directory on the server is for server admins".into(),
             ));
         }
-        let id = crate::jobs::import::start(&app2, &repo, req, c.name())?;
+        let id = crate::jobs::import::start(&app2, &held, &repo, req, c.name())?;
         app.auth
             .audit(c.name(), "import start", &repo, &id.to_string());
         Ok(id)

@@ -419,7 +419,7 @@ async fn publish(
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
             .upload(&r, &up, &params, &actor)
-            .inspect(|o| app2.audit(&actor, "publish", &r.name, &o.summary))
+            .inspect(|o| app2.audit_in(&actor, "publish", &r, &o.summary))
     })
     .await;
     match res {
