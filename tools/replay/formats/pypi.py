@@ -12,7 +12,7 @@ import json
 import tarfile
 import zipfile
 
-from core import PROXY_KEPT, UP, auth_header, group_badges, request
+from core import BADGES, PROXY_KEPT, UP, auth_header, group_badges, request
 
 NAME = "pypi"
 
@@ -315,7 +315,20 @@ def group_reads(c, who):
         page = f"pypi {g}/simple/hello-world/ {who}" if g == "pgroup" else \
             f"pypi group {g}/simple/hello-world/ {who}"
         group_asked(c, who, g, PGROUP_ASKED if g == "pgroup" else (), "{%s.etag}" % page)
-    group_badges(c, "pypi", who, ["pgroup"] + [g for g, _ in GROUPS] + ["pgbad"], "hello-world")
+    groups = ["pgroup"] + [g for g, _ in GROUPS] + ["pgbad"]
+    group_badges(c, "pypi", who, groups, "hello-world")
+    # The version badge of hello-world by the names ppub's catalog holds
+    # it under, as uploaded (its wheels' Hello_World, its sdist's
+    # hello_world; none holds the normalized hello-world): of ppub, which
+    # looks the name up as given, and through each group, which looks
+    # none up (the name is only its label).
+    for name in ("hello-world", "hello_world", "Hello_World"):
+        c.add(f"pypi badge ppub version?package={name} {who}", who, "GET",
+              f"{BADGES}/ppub/version.svg?package={name}")
+    for g in groups:
+        for name in ("hello_world", "Hello_World"):
+            c.add(f"pypi group badge {g} version?package={name} {who}", who, "GET",
+                  f"{BADGES}/{g}/version.svg?package={name}")
 
 
 def group_writes_of(c, who, g):
