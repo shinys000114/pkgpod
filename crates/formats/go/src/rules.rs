@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! go's rules for proxies and groups, which the server's proxy and
+//! group serving ask: a module's version list and `@latest` (documents,
+//! at the module proxy's paths) and a version's .info, .mod and .zip
+//! (files, the .zip a download); what a group asks its members for, and
+//! the lines of its note that set GOPROXY.
+
+use pkgpod_base::percent::percent_encode;
+use pkgpod_engine::cache::CacheKind;
+use pkgpod_proto::rules::{Asked, GroupAsk, GroupRules, ProxyRules};
+
+/// go's rules, for its proxies and its groups.
+pub struct Rules;
+
+/// `rel`'s segments each encoded, joined by `/`.
+fn joined(rel: &[String]) -> String {
+    rel.iter()
+        .map(|s| percent_encode(s))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Whether `segs`, a go path's part before `@v` or `@latest`, name a
+/// module: some, and none a label. A module path holds no '@', so
+/// `@first/<module>` (or a label at any other place) names none, and is
+/// asked of no member and no upstream.
+pub fn module<S: AsRef<str>>(segs: &[S]) -> bool {
+    !segs.is_empty() && !segs.iter().any(|s| s.as_ref().starts_with('@'))
+}
+
+/// Go's module proxy protocol: `<module>/@v/list`, `<module>/@latest`
+/// (metadata), `<module>/@v/<version>.info|.mod|.zip` (files).
+fn classify(rel: &[String]) -> Option<Asked> {
+    let at = rel.iter().position(|s| s == "@v" || s == "@latest")?;
+    if !module(&rel[..at]) {
+        return None;
+    }
+    let name = rel[..at].join("/");
+    let path = joined(rel);
+    match &rel[at..] {
+        [l] if l == "@latest" => Some(Asked {
+            path,
+            kind: CacheKind::Meta,
+            name,
+            version: String::new(),
+            count: false,
+            url: None,
+            expect: None,
+        }),
+        [v, l] if v == "@v" && l == "list" => Some(Asked {
+            path,
+            kind: CacheKind::Meta,
+            name,
+            version: String::new(),
+            count: false,
+            url: None,
+            expect: None,
+        }),
+        [v, f] if v == "@v" => {
+            let (ver, ext) = f.rsplit_once('.')?;
+            if !matches!(ext, "info" | "mod" | "zip") || !ver.starts_with('v') {
+                return None;
+            }
+            Some(Asked {
+                path,
+                kind: CacheKind::File,
+                name,
+                version: ver.to_string(),
+                count: ext == "zip",
+                url: None,
+                expect: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+impl ProxyRules for Rules {
+    fn classify(&self, rel: &[String]) -> Option<Asked> {
+        classify(rel)
+    }
+
+    /// A module's version list: the upstream has a module if it lists
+    /// its versions.
+    fn name_doc(&self, name: &str) -> Option<String> {
+        let segs: Vec<&str> = name.split('/').collect();
+        module(&segs).then(|| {
+            let path: Vec<String> = segs.iter().map(|s| percent_encode(s)).collect();
+            format!("{}/@v/list", path.join("/"))
+        })
+    }
+}
+
+impl GroupRules for Rules {
+    fn ask(&self, rel: &[String], _dir_url: bool) -> GroupAsk {
+        if rel.is_empty() {
+            return GroupAsk::Note;
+        }
+        let label = rel.first().is_some_and(|f| f.starts_with('@'));
+        // A module path holds no '@': a label anywhere before @v or
+        // @latest (`@first/<module>`, `<a>/@first/<b>`) names no module,
+        // and is not asked of the members (nor of a proxy's upstream).
+        match rel.iter().position(|s| s == "@v" || s == "@latest") {
+            Some(i) if module(&rel[..i]) => GroupAsk::Name(rel[..i].join("/")),
+            Some(_) => GroupAsk::Nothing,
+            None if label => GroupAsk::Nothing,
+            None => GroupAsk::First,
+        }
+    }
+
+    fn note(&self, _group: &str, base: &str) -> Option<String> {
+        Some(format!(
+            "  GOPROXY={base}\n  GONOSUMDB=<your module prefix>\n"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn rel(p: &str) -> Vec<String> {
+        p.split('/').map(str::to_string).collect()
+    }
+
+    /// What each request is, as a proxy asks its upstream for it: its
+    /// kind, module, cache path, version and whether it counts. The
+    /// paths are those the replay asks (an escaped upper-case letter, a
+    /// pseudo-version, no extension or another, a version not starting
+    /// with 'v', a label at any place, no module) and edge cases: an
+    /// empty segment, a segment that is encoded in the path and kept
+    /// raw in the module's name.
+    #[test]
+    fn what_a_proxy_asks() {
+        let file = CacheKind::File;
+        let meta = CacheKind::Meta;
+        // Kind, module, cache path, version, counted.
+        type Is = (CacheKind, &'static str, &'static str, &'static str, bool);
+        let rows: &[(&str, Option<Is>)] = &[
+            (
+                "example.com/hello/@v/list",
+                Some((
+                    meta,
+                    "example.com/hello",
+                    "example.com/hello/@v/list",
+                    "",
+                    false,
+                )),
+            ),
+            (
+                "example.com/hello/@latest",
+                Some((
+                    meta,
+                    "example.com/hello",
+                    "example.com/hello/@latest",
+                    "",
+                    false,
+                )),
+            ),
+            (
+                "example.com/hello/@v/v1.0.0.info",
+                Some((
+                    file,
+                    "example.com/hello",
+                    "example.com/hello/@v/v1.0.0.info",
+                    "v1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "example.com/hello/@v/v1.0.0.mod",
+                Some((
+                    file,
+                    "example.com/hello",
+                    "example.com/hello/@v/v1.0.0.mod",
+                    "v1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "example.com/hello/@v/v1.0.0.zip",
+                Some((
+                    file,
+                    "example.com/hello",
+                    "example.com/hello/@v/v1.0.0.zip",
+                    "v1.0.0",
+                    true,
+                )),
+            ),
+            (
+                "example.com/hello/@v/v0.0.0-20260101000000-abcdefabcdef.zip",
+                Some((
+                    file,
+                    "example.com/hello",
+                    "example.com/hello/@v/v0.0.0-20260101000000-abcdefabcdef.zip",
+                    "v0.0.0-20260101000000-abcdefabcdef",
+                    true,
+                )),
+            ),
+            (
+                "example.com/!upper/@v/list",
+                Some((
+                    meta,
+                    "example.com/!upper",
+                    "example.com/%21upper/@v/list",
+                    "",
+                    false,
+                )),
+            ),
+            (
+                "example.com/!upper/@v/v1.0.0.mod",
+                Some((
+                    file,
+                    "example.com/!upper",
+                    "example.com/%21upper/@v/v1.0.0.mod",
+                    "v1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "example.com/Upper/@v/list",
+                Some((
+                    meta,
+                    "example.com/Upper",
+                    "example.com/Upper/@v/list",
+                    "",
+                    false,
+                )),
+            ),
+            ("example.com/hello/@v/!v1.0.0.info", None),
+            ("example.com/hello/@v/V1.0.0.info", None),
+            ("example.com/hello/@v/v1.0.0", None),
+            ("example.com/hello/@v/v1.0.0.exe", None),
+            ("example.com/hello/@v/nodot", None),
+            ("example.com/hello/@v/", None),
+            ("example.com/hello/@v", None),
+            ("example.com/hello/@v/list/x", None),
+            ("example.com/hello/@latest/x", None),
+            ("example.com/hello", None),
+            ("@v/list", None),
+            ("@latest", None),
+            ("@first/example.com/hello/@v/list", None),
+            ("@first/example.com/hello/@latest", None),
+            ("@nope/example.com/hello/@v/list", None),
+            ("example.com/@first/hello/@v/v1.0.0.info", None),
+            ("example.com/hello/@first/@v/list", None),
+            // A label after @v is the file's name, not the module's.
+            ("example.com/hello/@v/@first", None),
+            // An empty segment is a module path's element as any.
+            (
+                "example.com//hello/@v/list",
+                Some((
+                    meta,
+                    "example.com//hello",
+                    "example.com//hello/@v/list",
+                    "",
+                    false,
+                )),
+            ),
+            ("/@latest", Some((meta, "", "/@latest", "", false))),
+            ("example.com/hello/@v/.zip", None),
+            (
+                "example.com/hello/@v/v.zip",
+                Some((
+                    file,
+                    "example.com/hello",
+                    "example.com/hello/@v/v.zip",
+                    "v",
+                    true,
+                )),
+            ),
+        ];
+        for (p, want) in rows {
+            let got = Rules.classify(&rel(p));
+            let got = got.as_ref().map(|a| {
+                assert_eq!((&a.url, &a.expect), (&None, &None), "{p}");
+                (
+                    a.kind,
+                    a.name.as_str(),
+                    a.path.as_str(),
+                    a.version.as_str(),
+                    a.count,
+                )
+            });
+            assert_eq!(got, *want, "{p}");
+        }
+        // A segment with what a URL cannot hold raw (a space, a '?'
+        // decoded from the request) is encoded in the path asked, and
+        // raw in the module's name.
+        let a = Rules
+            .classify(&v(&["example.com", "a b?", "@v", "list"]))
+            .unwrap();
+        assert_eq!(a.path, "example.com/a%20b%3F/@v/list");
+        assert_eq!(a.name, "example.com/a b?");
+    }
+
+    /// A group looks a module up by its version list, each element
+    /// encoded; a name with a label in it, or none, is no module.
+    #[test]
+    fn the_document_that_names_a_module() {
+        let rows: &[(&str, Option<&str>)] = &[
+            ("example.com/hello", Some("example.com/hello/@v/list")),
+            ("example.com/!upper", Some("example.com/%21upper/@v/list")),
+            ("example.com/a b", Some("example.com/a%20b/@v/list")),
+            ("example.com//hello", Some("example.com//hello/@v/list")),
+            ("", Some("/@v/list")),
+            ("@x/example.com/hello", None),
+            ("example.com/@x/hello", None),
+            ("@x", None),
+        ];
+        for (name, want) in rows {
+            assert_eq!(Rules.name_doc(name).as_deref(), *want, "{name:?}");
+        }
+    }
+
+    /// What a group asks its members for each request: the note at its
+    /// address, a module's paths of the first member that has it, a
+    /// label before @v or @latest nothing (no member and no upstream is
+    /// asked for "@first/example.com/hello"), any other path of the
+    /// first member that answers it; with its slash or without alike.
+    #[test]
+    fn what_a_group_asks() {
+        let name = |s: &str| GroupAsk::Name(s.into());
+        let rows: &[(&str, GroupAsk)] = &[
+            ("example.com/hello/@v/list", name("example.com/hello")),
+            ("example.com/hello/@latest", name("example.com/hello")),
+            (
+                "example.com/hello/@v/v1.0.0.info",
+                name("example.com/hello"),
+            ),
+            ("example.com/hello/@v/v1.0.0.zip", name("example.com/hello")),
+            ("example.com/hello/@v/v1.0.0.exe", name("example.com/hello")),
+            ("example.com/hello/@v/", name("example.com/hello")),
+            ("example.com/hello/@v", name("example.com/hello")),
+            ("example.com/hello/@v/@first", name("example.com/hello")),
+            ("example.com/!upper/@v/list", name("example.com/!upper")),
+            ("example.com/Upper/@v/list", name("example.com/Upper")),
+            ("example.com//hello/@v/list", name("example.com//hello")),
+            ("/@latest", name("")),
+            ("@first/example.com/hello/@v/list", GroupAsk::Nothing),
+            ("@first/example.com/hello/@latest", GroupAsk::Nothing),
+            ("example.com/@first/hello/@v/list", GroupAsk::Nothing),
+            ("example.com/hello/@first/@latest", GroupAsk::Nothing),
+            ("@first/@v/list", GroupAsk::Nothing),
+            ("@first/@latest", GroupAsk::Nothing),
+            ("@nope/example.com/hello/@v/list", GroupAsk::Nothing),
+            ("@v/list", GroupAsk::Nothing),
+            ("@latest", GroupAsk::Nothing),
+            ("@first", GroupAsk::Nothing),
+            ("@first/", GroupAsk::Nothing),
+            ("example.com/hello", GroupAsk::First),
+            ("example.com/hello/@first", GroupAsk::First),
+            ("", GroupAsk::First),
+        ];
+        for (p, want) in rows {
+            for dir_url in [false, true] {
+                assert_eq!(&Rules.ask(&rel(p), dir_url), want, "{p} {dir_url}");
+            }
+        }
+        for dir_url in [false, true] {
+            assert_eq!(Rules.ask(&[], dir_url), GroupAsk::Note);
+        }
+    }
+
+    /// A group's note tells go where to read through it, and that the
+    /// checksum database does not know the team's own modules.
+    #[test]
+    fn a_group_s_note() {
+        assert_eq!(
+            Rules.note("acme", "http://127.0.0.1:1/acme/").as_deref(),
+            Some("  GOPROXY=http://127.0.0.1:1/acme/\n  GONOSUMDB=<your module prefix>\n")
+        );
+    }
+}

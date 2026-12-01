@@ -74,61 +74,6 @@ fn encoded(path: &str) -> String {
         .join("/")
 }
 
-/// Whether `segs`, a go path's part before `@v` or `@latest`, name a
-/// module: some, and none a label. A module path holds no '@', so
-/// `@first/<module>` (or a label at any other place) names none, and is
-/// asked of no member and no upstream.
-pub(crate) fn go_module<S: AsRef<str>>(segs: &[S]) -> bool {
-    !segs.is_empty() && !segs.iter().any(|s| s.as_ref().starts_with('@'))
-}
-
-/// Go's module proxy protocol: `<module>/@v/list`, `<module>/@latest`
-/// (metadata), `<module>/@v/<version>.info|.mod|.zip` (files).
-fn go(rel: &[String]) -> Option<Asked> {
-    let at = rel.iter().position(|s| s == "@v" || s == "@latest")?;
-    if !go_module(&rel[..at]) {
-        return None;
-    }
-    let name = rel[..at].join("/");
-    let path = joined(rel);
-    match &rel[at..] {
-        [l] if l == "@latest" => Some(Asked {
-            path,
-            kind: CacheKind::Meta,
-            name,
-            version: String::new(),
-            count: false,
-            url: None,
-            expect: None,
-        }),
-        [v, l] if v == "@v" && l == "list" => Some(Asked {
-            path,
-            kind: CacheKind::Meta,
-            name,
-            version: String::new(),
-            count: false,
-            url: None,
-            expect: None,
-        }),
-        [v, f] if v == "@v" => {
-            let (ver, ext) = f.rsplit_once('.')?;
-            if !matches!(ext, "info" | "mod" | "zip") || !ver.starts_with('v') {
-                return None;
-            }
-            Some(Asked {
-                path,
-                kind: CacheKind::File,
-                name,
-                version: ver.to_string(),
-                count: ext == "zip",
-                url: None,
-                expect: None,
-            })
-        }
-        _ => None,
-    }
-}
-
 const CHECKSUMS: &[&str] = &[".sha1", ".md5", ".sha256", ".sha512", ".asc"];
 
 /// Maven's layout: `<group>/<artifact>/maven-metadata.xml` and what a
@@ -192,7 +137,6 @@ pub fn classify(format: &str, rel: &[String]) -> Option<Asked> {
         return rules.classify(rel);
     }
     match format {
-        "go" => go(rel),
         "maven" => maven(rel),
         "files" => files(rel),
         _ => None,
@@ -358,13 +302,6 @@ fn name_doc(format: &str, name: &str) -> Option<String> {
         return rules.name_doc(name);
     }
     match format {
-        "go" => {
-            let segs: Vec<&str> = name.split('/').collect();
-            go_module(&segs).then(|| {
-                let path: Vec<String> = segs.iter().map(|s| percent_encode(s)).collect();
-                format!("{}/@v/list", path.join("/"))
-            })
-        }
         // Groups name a Maven artifact by its directory.
         "maven" => Some(format!("{}/maven-metadata.xml", encoded(name))),
         _ => None,

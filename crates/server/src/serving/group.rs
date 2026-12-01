@@ -120,16 +120,6 @@ fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
         "maven" if dir_url => Ask::Listing,
         "maven" if rel.is_empty() => Ask::Slash,
         "maven" => maven_key(rel).map_or(Ask::First, Ask::Name),
-        "go" if rel.is_empty() => Ask::Note,
-        // A module path holds no '@': a label anywhere before @v or
-        // @latest (`@first/<module>`, `<a>/@first/<b>`) names no module,
-        // and is not asked of the members (nor of a proxy's upstream).
-        "go" => match rel.iter().position(|s| s == "@v" || s == "@latest") {
-            Some(i) if crate::serving::proxy::go_module(&rel[..i]) => Ask::Name(rel[..i].join("/")),
-            Some(_) => Ask::Nothing,
-            None if label => Ask::Nothing,
-            None => Ask::First,
-        },
         _ => Ask::Nothing,
     }
 }
@@ -253,25 +243,12 @@ fn revalidated(mut r: Response) -> Response {
 /// a redirect to its own project list, which the group's is not.
 fn note(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
     let n = g.setting_list("members").len();
-    let lines = match rules(&g.format) {
-        Some(rules) => rules.note(&g.name, base)?,
-        None => note_lines(g, base)?,
-    };
+    let lines = rules(&g.format)?.note(&g.name, base)?;
     let what = if n == 1 { "repository" } else { "repositories" };
     Some(format!(
         "{}: a group of {n} {} {what}, read through: for each package the first of them that has it answers.\n\n{lines}\nPublish to a hosted repository.\n",
         g.name, g.format
     ))
-}
-
-/// The lines of group `g`'s note at its address `base` that tell a
-/// client how to read through it, for a format whose rules do not say.
-fn note_lines(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
-    let lines = match g.format.as_str() {
-        "go" => format!("  GOPROXY={base}\n  GONOSUMDB=<your module prefix>\n"),
-        _ => return None,
-    };
-    Some(lines)
 }
 
 /// The query a member's search is asked with, as the format's rules
