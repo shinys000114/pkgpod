@@ -66,8 +66,7 @@ pub enum Words {
     Format,
     /// The server's, whatever the format's are ([`Server`]): the tree's
     /// and a repository's address, which a client of the format does
-    /// not read (and, today, Swift's and Galaxy's caller without a role,
-    /// R2).
+    /// not read.
     Server,
 }
 
@@ -177,17 +176,42 @@ mod tests {
         (st, ch, String::from_utf8(b.to_vec()).unwrap())
     }
 
-    /// A format's own words, one body for every refusal, and its
-    /// challenge.
-    struct Own(Option<&'static str>);
+    const BEARER: &str = "Bearer realm=\"pkgpod\"";
+
+    /// A format's own words: one body for every refusal, but a 404 in
+    /// the server's where `server_404` says so; its challenge by the
+    /// repository's kind.
+    struct Own {
+        challenge: fn(Kind) -> Option<&'static str>,
+        server_404: bool,
+    }
 
     impl Refuse for Own {
-        fn challenge(&self, _repo: &pkgpod_engine::RepoInfo) -> Option<&'static str> {
-            self.0
+        fn challenge(&self, repo: &pkgpod_engine::RepoInfo) -> Option<&'static str> {
+            (self.challenge)(repo.kind)
         }
-        fn refusal(&self, _r: &Refused<'_>) -> Response {
+        fn refusal(&self, r: &Refused<'_>) -> Response {
+            if self.server_404 && r.why == Refusal::Hidden {
+                return crate::refuse::server(r);
+            }
             crate::reply::json(StatusCode::OK, &json!({"error": "not allowed"}))
         }
+    }
+
+    /// `why`'s refusal at `repo` in `words`, as seen.
+    fn refused(
+        words: &dyn Refuse,
+        why: Refusal,
+        repo: &pkgpod_engine::RepoInfo,
+    ) -> (u16, Option<String>, String) {
+        seen(refuse(
+            words,
+            &Refused {
+                why,
+                repo,
+                name: &repo.name,
+            },
+        ))
     }
 
     /// The requests of the corpus (tools/replay) answered today
@@ -395,39 +419,69 @@ mod tests {
             "R4"
         );
 
-        // R2: a logged-in caller without a role is answered in the
-        // server's words at Swift and Galaxy (a plain 404); flipped, in
-        // the format's, the status the same.
+        // R2: at Swift and Galaxy, a logged-in caller without a role is
+        // answered in the server's words (a plain 404), on the routes
+        // where an anonymous one is answered in the format's (its 401
+        // and challenge): the format's words but for that refusal.
+        // Flipped, its 404 is the format's too, the status the same.
         let at = repo("swpriv", Hosted);
-        let hidden = Refused {
-            why: Refusal::Hidden,
-            repo: &at,
-            name: "swpriv",
+        let today = Own {
+            challenge: |_| Some(BEARER),
+            server_404: true,
         };
-        let swift = Own(Some("Bearer realm=\"pkgpod\""));
+        let format = r#"{"error":"not allowed"}"#.to_string();
         assert_eq!(
-            seen(refuse(Words::Server.of(&swift), &hidden)),
+            refused(Words::Format.of(&today), Refusal::Hidden, &at),
             (404, None, "Not Found".into()),
-            "R2 swift swpriv/nope noone"
+            "R2 swift swpriv/@first/ noone"
         );
         assert_eq!(
-            seen(refuse(Words::Format.of(&swift), &hidden)),
-            (404, None, r#"{"error":"not allowed"}"#.into()),
+            refused(Words::Format.of(&today), Refusal::Unauthenticated, &at),
+            (401, Some(BEARER.into()), format.clone()),
+            "R2 swift swpriv/@first/ anon"
+        );
+        let flipped = Own {
+            server_404: false,
+            ..today
+        };
+        assert_eq!(
+            refused(&flipped, Refusal::Hidden, &at),
+            (404, None, format.clone()),
             "R2 flipped"
         );
 
         // R5: a format's 401 has no challenge where it gives none
-        // (helm's API); flipped, every 401 has one.
-        let at = repo("hpriv", Hosted);
-        let unauthenticated = Refused {
-            why: Refusal::Unauthenticated,
-            repo: &at,
-            name: "hpriv",
+        // (helm's API), and npm's at a group or a proxy is the
+        // server's, at a hosted repository its own; flipped, every 401
+        // has the format's.
+        let helm = Own {
+            challenge: |_| None,
+            server_404: false,
         };
         assert_eq!(
-            seen(refuse(&Own(None), &unauthenticated)),
-            (401, None, r#"{"error":"not allowed"}"#.into()),
+            refused(&helm, Refusal::Unauthenticated, &repo("hpriv", Hosted)),
+            (401, None, format.clone()),
             "R5 helm hpriv/api/charts anon"
+        );
+        let npm = Own {
+            challenge: |k| {
+                Some(if k == Hosted {
+                    BEARER
+                } else {
+                    crate::refuse::BASIC
+                })
+            },
+            server_404: false,
+        };
+        assert_eq!(
+            refused(&npm, Refusal::Unauthenticated, &repo("ngroup", Group)),
+            (401, Some(crate::refuse::BASIC.into()), format.clone()),
+            "R5 npm group ngroup writes anon"
+        );
+        assert_eq!(
+            refused(&npm, Refusal::Unauthenticated, &repo("npriv", Hosted)),
+            (401, Some(BEARER.into()), format),
+            "R5 npm npriv/-/package/hello/dist-tags anon"
         );
 
         // R8: NuGet reads a label with the role before its key: whose
@@ -451,11 +505,34 @@ mod tests {
         assert!(drains(Proxy) && drains(Group), "R9");
 
         // R10: Terraform, Composer, Go and RPM read their label
-        // themselves, after the rights; flipped, the gate's, the same.
+        // themselves, after the rights, where the gate reads none.
+        // Terraform's and Composer's read is Leading's: flipped, the
+        // gate's, the same.
         for f in ["terraform", "composer", "go", "rpm"] {
             let p = rel("@first/x");
             assert_eq!(Label::Own.of(&p, w), None, "R10 {f}");
+        }
+        for f in ["terraform", "composer"] {
+            let p = rel("@first/x");
             assert_eq!(Label::Leading.of(&p, w), Some("first"), "R10 {f} flipped");
+        }
+        // Go's takes a leading `@x` only with more after it and but its
+        // protocol's `@v` and `@latest`; RPM's only before the group's
+        // `<group>.repo`. Leading, as it is, takes these too: their flip
+        // needs it to leave them.
+        for (f, p) in [
+            ("go", "@v/list"),
+            ("go", "@latest"),
+            ("go", "@first"),
+            ("rpm", "@el9.repo"),
+        ] {
+            assert!(
+                Label::Leading.of(&rel(p), w).is_some(),
+                "R10 {f} {p}: Leading takes what {f} leaves"
+            );
+        }
+        for (f, p) in [("go", "@first/m/@v/list"), ("rpm", "@first/el9.repo")] {
+            assert_eq!(Label::Leading.of(&rel(p), w), Some("first"), "R10 {f} {p}");
         }
     }
 
