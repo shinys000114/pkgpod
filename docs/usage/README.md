@@ -97,9 +97,11 @@ address with its slash, the group's listing. What a group makes itself
 (its listings, pypi's project list, cargo's `config.json`) has an ETag
 of what it sends, answered 304 to an `If-None-Match` that names it,
 and a HEAD has the GET's headers, `Content-Length` too. Nothing is
-uploaded to a group: a write is answered 405, `<group> is a group: it
-is read only`, which names no member, and a write to npm's own
-endpoints, under `-/`, is answered the hosted registry's 404,
+uploaded to a group: a write is answered 405, which names no member,
+`<group> is a group: it is read only` as plain text, and at an npm
+group as the registry's JSON error, `{"error":"<group> is a group: it
+is read only"}`, which npm prints after the status. A write to npm's
+own endpoints, under `-/`, is answered the hosted registry's 404,
 `{"error":"Not found"}` as JSON, each of them: `npm audit`'s, as a
 hosted registry answers it, and `npm dist-tag add` and `rm` (a
 `PUT` or `DELETE` of `-/package/<name>/dist-tags/<tag>`), which a
@@ -124,12 +126,14 @@ meanwhile). Names in `exclude` are never asked for upstream, so your
 own packages' names are not looked up in a public registry. A proxy is
 usable as the last member of a group. Nothing is uploaded to a proxy:
 a write is answered 405, `<proxy> is a proxy: it is read only`, which
-names no upstream, and a write to npm's own endpoints, under `-/`, is
-answered 404, `npm dist-tag add` and `rm` too, as at a group. An OCI
-proxy refuses a write as an OCI group does: 403 `no write access to
-<proxy>` to a caller who may only read it (401 if anonymous), 405
-`<proxy> is read through: push to a hosted repository` to one who may
-write it. A HEAD has the GET's headers, `Content-Length` too.
+names no upstream, plain text as at a group, and at an npm proxy the
+same JSON, `{"error":"<proxy> is a proxy: it is read only"}`; a write
+to npm's own endpoints, under `-/`, is answered 404, `npm dist-tag
+add` and `rm` too, as at a group. An OCI proxy refuses a write as an
+OCI group does: 403 `no write access to <proxy>` to a caller who may
+only read it (401 if anonymous), 405 `<proxy> is read through: push to
+a hosted repository` to one who may write it. A HEAD has the GET's
+headers, `Content-Length` too.
 `pkgpod cache <repo> [list|pin|unpin|evict|prefetch] [paths]` and the
 console's Cache tab manage what is kept.
 

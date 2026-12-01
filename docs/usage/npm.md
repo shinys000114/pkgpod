@@ -222,7 +222,9 @@ The group is the one registry: no `@scope:registry` line sends a scope
 elsewhere. A token for the group reads its members through it.
 Publishing goes to a member (with
 `--registry https://pkg.example.org/js/` and that registry's token);
-the group refuses it (405, `npm-all is a group: it is read only`).
+the group refuses it with a 405 in the registry's JSON,
+`{"error":"npm-all is a group: it is read only"}`, which npm prints
+after the status.
 
 ## Example
 
