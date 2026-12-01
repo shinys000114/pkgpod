@@ -9,9 +9,13 @@
 //! - `PUT <repo address>/<anything>/<file>?<params>`: an upload (write
 //!   right), taken in by the repository's format; params as the format's
 //!   upload takes them (`dists=noble,jammy&component=main`). Under
-//!   `@<label or version>/` it is refused before its body is read: a
+//!   `@<label or version>/` it is refused before its body is taken in: a
 //!   labelled version is read only (405), a label not there is not found
 //!   (404); a body past the format's own limit is refused as it comes.
+//!
+//! A request refused before anything takes its body in has the body read
+//! off and dropped first, up to 16 MiB, so that a client still sending it
+//! gets the refusal on a connection it may keep ([`drained`]).
 
 pub mod badge;
 pub mod group;
@@ -285,16 +289,56 @@ pub(crate) fn resolve_links_at(
     }
 }
 
-/// Reads (and drops) what a client sends with a request about to be
-/// refused, up to `DRAIN_BODY`: a refusal sent while the client is still
-/// uploading closes the connection under it, and the client then reports
-/// a reset instead of the refusal's reason.
-pub(crate) async fn drain(req: Request) {
-    let _ = axum::body::to_bytes(req.into_body(), DRAIN_BODY).await;
+/// Answers `r` to `req`, refused before anything read its body: what
+/// the client sends with it is read (and dropped) first, up to
+/// [`DRAIN_BODY`]. A refusal sent while the client is still uploading
+/// closes the connection under it: the client reports a reset instead
+/// of the refusal's reason, and a connection it would keep is lost. A
+/// larger body (by its Content-Length, or as it comes) is read no
+/// further, nor one whose client waits to be asked for it (`Expect:
+/// 100-continue`: it is answered at once, not asked): `r` then says the
+/// connection closes after it. A body that cannot be read is answered
+/// as before (its connection is closed too).
+pub(crate) async fn drained(req: Request, mut r: Response) -> Response {
+    if !drain(req).await {
+        r.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    r
+}
+
+/// Reads (and drops) `req`'s body for [`drained`]: whether it was read,
+/// to its end or to where it could not be read; not where it is larger
+/// than [`DRAIN_BODY`] or its client waits to be asked for it.
+async fn drain(req: Request) -> bool {
+    use axum::body::HttpBody;
+    let asks = req
+        .headers()
+        .get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let body = req.into_body();
+    if body.is_end_stream() {
+        return true;
+    }
+    if asks || body.size_hint().lower() > DRAIN_BODY {
+        return false;
+    }
+    let mut chunks = body.into_data_stream();
+    let mut read = 0u64;
+    while let Some(chunk) = chunks.next().await {
+        let Ok(chunk) = chunk else {
+            return true;
+        };
+        read += chunk.len() as u64;
+        if read > DRAIN_BODY {
+            return false;
+        }
+    }
+    true
 }
 
 /// The most of a refused request's body read before answering.
-const DRAIN_BODY: usize = 16 << 20;
+const DRAIN_BODY: u64 = 16 << 20;
 
 pub(crate) fn status(s: StatusCode) -> Response {
     (s, s.canonical_reason().unwrap_or("")).into_response()
@@ -384,19 +428,23 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         && !registry
     {
         // A host's index is read only, whatever the method.
-        if segments(&raw_path).is_some_and(|p| matches!(table.route(&host, &p), Hit::Index(_))) {
-            return not_allowed("GET, HEAD");
-        }
-        return status(StatusCode::METHOD_NOT_ALLOWED);
+        let r = if segments(&raw_path)
+            .is_some_and(|p| matches!(table.route(&host, &p), Hit::Index(_)))
+        {
+            not_allowed("GET, HEAD")
+        } else {
+            status(StatusCode::METHOD_NOT_ALLOWED)
+        };
+        return drained(req, r).await;
     }
     let Some(path) = segments(&raw_path) else {
-        return status(StatusCode::BAD_REQUEST);
+        return drained(req, status(StatusCode::BAD_REQUEST)).await;
     };
     // A browser sends cached Basic credentials with a form posted from any
     // site; it also says where the form came from. Writes from another
     // origin are refused (clients outside browsers send no Origin).
     if crate::api::cross_site_write(&method, req.headers(), &host) {
-        return status(StatusCode::FORBIDDEN);
+        return drained(req, status(StatusCode::FORBIDDEN)).await;
     }
     // Checking a password is slow on purpose: off the async threads.
     let authorized = req.headers().contains_key(header::AUTHORIZATION);
@@ -404,7 +452,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         let (app2, h) = (app.clone(), req.headers().clone());
         match tokio::task::spawn_blocking(move || basic_caller(&app2, &h, "serving")).await {
             Ok(Ok(c)) => c,
-            _ => return deny(&Caller::anonymous()),
+            _ => return drained(req, deny(&Caller::anonymous())).await,
         }
     } else {
         Caller::anonymous()
@@ -486,14 +534,14 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     if registry && method != Method::GET && method != Method::HEAD && method != Method::PUT {
         // Not the registry's: what a repository whose address covers
         // the path might take.
-        return not_allowed("GET, HEAD, PUT");
+        return drained(req, not_allowed("GET, HEAD, PUT")).await;
     }
     match table.route(&host, &path) {
-        Hit::None => status(StatusCode::NOT_FOUND),
+        Hit::None => drained(req, status(StatusCode::NOT_FOUND)).await,
         Hit::Index(list) => {
             if method != Method::GET && method != Method::HEAD {
                 // Read only, as a group or a proxy is: it says so.
-                return not_allowed("GET, HEAD");
+                return drained(req, not_allowed("GET, HEAD")).await;
             }
             // The repositories here, whatever their format, with what they
             // are and how to use them; a host's root has its page's notes.
@@ -527,7 +575,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             .await;
             let (served, role, shared) = match found {
                 Ok(Some(found)) => found,
-                Ok(None) => return status(StatusCode::NOT_FOUND),
+                Ok(None) => return drained(req, status(StatusCode::NOT_FOUND)).await,
                 Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
             };
             let at = At {
@@ -730,10 +778,10 @@ pub(crate) fn routed(
 /// words (the tree's clients read none of a format's): a read needs
 /// read; an upload (a PUT, pypi's POST) writes; each takes a leading
 /// label (a mirror's tree has none: `@x` is a name there), so that an
-/// upload under one is refused before its body is read, as a labelled
-/// version is read only and a label not there is not found. Another
-/// DELETE or POST is a 405, told only to a caller with a role, as a
-/// read's rights are.
+/// upload under one is refused before its body is taken in, as a
+/// labelled version is read only and a label not there is not found.
+/// Another DELETE or POST is a 405, told only to a caller with a role,
+/// as a read's rights are.
 fn tree_route(
     repo: &pkgpod_engine::RepoInfo,
     method: &Method,
@@ -836,10 +884,10 @@ fn read_through(
 /// caller with a role ([`take_label`]); then the rights gate decides
 /// ([`pkgpod_proto::decide`]), and refuses in the route's words (a
 /// proxy's or a group's write in its format's own for that path, where
-/// it has some: [`read_through`]), a refused write's body read first at
-/// a proxy or a group ([`pkgpod_proto::refuse::drains`]). A legacy route
-/// ([`pkgpod_proto::Need::OWN`]) goes on to its handler, which refuses
-/// by itself as it does today.
+/// it has some: [`read_through`]), the refused request's body read first
+/// at every kind of repository ([`drained`]), as for a label not there.
+/// A legacy route ([`pkgpod_proto::Need::OWN`]) goes on to its handler,
+/// which refuses by itself as it does today.
 pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Response {
     let method = req.method().clone();
     let (handler, route) = routed(app.registry, &at.served.repo, &method, &at.rel);
@@ -862,7 +910,7 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     if route.label == Label::Leading {
         let segment = at.rel.first().cloned();
         let Some((version, labelled)) = take_label(&app, &at.served, role, &mut at.rel) else {
-            return status(StatusCode::NOT_FOUND);
+            return drained(req, status(StatusCode::NOT_FOUND)).await;
         };
         at.version = version;
         at.label = segment.filter(|_| labelled);
@@ -875,13 +923,9 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         at.label.is_some(),
     );
     if let Err(why) = pkgpod_proto::decide(&gate) {
-        if pkgpod_proto::refuse::drains(kind) && !matches!(method, Method::GET | Method::HEAD) {
-            drain(req).await;
-        }
-        if let Some(r) = read_through(&app, &at.served.repo, &at.rel, why) {
-            return r;
-        }
-        return refused(&app, &at.served.repo, route.words, why);
+        let r = read_through(&app, &at.served.repo, &at.rel, why)
+            .unwrap_or_else(|| refused(&app, &at.served.repo, route.words, why));
+        return drained(req, r).await;
     }
     match handler {
         Handler::Group => Box::pin(crate::serving::group::serve(app, at, req)).await,
@@ -896,11 +940,11 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
 async fn tree(app: Arc<App>, at: At, req: Request) -> Response {
     let method = req.method().clone();
     if method == Method::DELETE {
-        return status(StatusCode::METHOD_NOT_ALLOWED);
+        return drained(req, status(StatusCode::METHOD_NOT_ALLOWED)).await;
     }
     if method == Method::POST {
         if !pypi_upload(&at.served.repo, &at.rel) {
-            return status(StatusCode::METHOD_NOT_ALLOWED);
+            return drained(req, status(StatusCode::METHOD_NOT_ALLOWED)).await;
         }
         let who = crate::protocols::who(&app, &at.caller);
         let req = req.map(pkgpod_proto::body::boxed);
@@ -1805,9 +1849,11 @@ async fn put(
     caller: Caller,
     req: Request,
 ) -> Response {
+    // Refused before its body is taken in: it is read off first.
+    let refuse = |why: String| Error::Invalid(why).into_response();
     if repo.kind == Kind::Mirror {
-        return Error::Invalid(format!("{} is a mirror: it takes no uploads", repo.name))
-            .into_response();
+        let r = refuse(format!("{} is a mirror: it takes no uploads", repo.name));
+        return drained(req, r).await;
     }
     let mut params = query_params(req.uri().query().unwrap_or(""));
     let filename = rel.last().cloned();
@@ -1821,14 +1867,14 @@ async fn put(
         if let Some(q) = params.get("path").and_then(Value::as_str)
             && q.trim_matches('/') != path
         {
-            return Error::Invalid(format!(
+            let r = refuse(format!(
                 "the URL says {path:?} and ?path= says {q:?}: PUT to the file's own address"
-            ))
-            .into_response();
+            ));
+            return drained(req, r).await;
         }
         if path.is_empty() {
-            return Error::Invalid("PUT to the file's address: <repository>/<path>".into())
-                .into_response();
+            let r = refuse("PUT to the file's address: <repository>/<path>".into());
+            return drained(req, r).await;
         }
         params["path"] = json!(path);
     }

@@ -894,8 +894,8 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         // Never a write here, which the gate refuses: none is answered
         // as a read. Its body read first: else the connection is closed
         // under a client still sending it.
-        crate::serving::drain(req).await;
-        return crate::serving::read_through_in(&app, &r);
+        let refused = crate::serving::read_through_in(&app, &r);
+        return crate::serving::drained(req, refused).await;
     }
     if file_server(&r.format) {
         return files_serve(app, at, req).await;

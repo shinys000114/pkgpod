@@ -25554,6 +25554,242 @@ fn tree_gate_conan_remove_at_a_host_root() {
     assert_eq!(r.status().as_u16(), 404, "{}", r.text().unwrap());
 }
 
+/// One answer read off connection `c`: its head (the status line and
+/// the fields, as sent) and its body, by its Content-Length; none if
+/// the connection ends, or stays quiet for its read timeout, first.
+fn answer_on(c: &mut std::net::TcpStream) -> Option<(String, Vec<u8>)> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match c.read(&mut b) {
+            Ok(1) => head.push(b[0]),
+            _ => return None,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let len = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    c.read_exact(&mut body).ok()?;
+    Some((head, body))
+}
+
+/// Whether the server closed connection `c` (or reset it), rather than
+/// leaving it quiet for its read timeout; and what it sent before.
+fn closed_after(c: &mut std::net::TcpStream) -> (bool, Vec<u8>) {
+    use std::io::{ErrorKind, Read};
+    let mut out = Vec::new();
+    let mut b = [0u8; 64 << 10];
+    loop {
+        match c.read(&mut b) {
+            Ok(0) => return (true, out),
+            Ok(n) => out.extend_from_slice(&b[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return (false, out);
+            }
+            Err(_) => return (true, out),
+        }
+    }
+}
+
+/// A request refused before anything reads its body has the body read
+/// (and dropped) first, up to 16 MiB: a client still sending it gets
+/// the refusal rather than a reset, and its connection stays open for
+/// the next request. So at each place a request is refused before its
+/// body: the rights gate (a hosted repository's 401, 404 and 403 in
+/// the server's words or a format's, a label's 405, a proxy's 405), a
+/// label not there, the tree's DELETE and POST, a PUT to no file, bad
+/// credentials, a write from another site, a bad path, the host
+/// index's 405s, /v2/ where no registry answers, no repository.
+#[test]
+fn drain_refused_bodies_and_keep_the_connection() {
+    use std::io::Write;
+
+    use base64::Engine as _;
+    let s = Server::start();
+    for (u, pw) in [
+        ("dev", "dev-password"),
+        ("ro", "ro-password"),
+        ("nobody", "nobody-password"),
+    ] {
+        s.cli_in(&["user", "add", u, "--password-stdin"], pw)
+            .unwrap();
+    }
+    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
+    s.cli(&["repo", "create", "gm", "-f", "gems"]).unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "fp",
+        "-f",
+        "files",
+        "-k",
+        "proxy",
+        "-s",
+        "upstream=http://127.0.0.1:9/",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&["grant", "set", "f", "user:dev", "write"]).unwrap();
+    s.cli(&["grant", "set", "f", "user:ro", "read"]).unwrap();
+    let r = reqwest::blocking::Client::new()
+        .put(s.url("/f/a.txt"))
+        .basic_auth("dev", Some("dev-password"))
+        .body("a")
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    s.cli(&["label", "f", "first"]).unwrap();
+    let basic = |u: &str, pw: &str| {
+        let b = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{pw}"));
+        format!("Authorization: Basic {b}\r\n")
+    };
+    let dev = basic("dev", "dev-password");
+    let fields = |who: &str| match who {
+        "anon" => String::new(),
+        "dev" => dev.clone(),
+        "ro" => basic("ro", "ro-password"),
+        "nobody" => basic("nobody", "nobody-password"),
+        "wrong" => basic("dev", "not-the-password"),
+        "elsewhere" => format!("{dev}Origin: http://elsewhere.example\r\n"),
+        _ => unreachable!(),
+    };
+    let body = vec![b'x'; 1 << 20];
+    for (method, path, who, want) in [
+        ("PUT", "/f/b.bin", "anon", 401),
+        ("PUT", "/f/b.bin", "nobody", 404),
+        ("PUT", "/f/b.bin", "ro", 403),
+        ("PUT", "/f/@first/b.bin", "dev", 405),
+        ("PUT", "/f/@nope/b.bin", "dev", 404),
+        ("POST", "/gm/api/v1/gems", "anon", 401),
+        ("PUT", "/fp/b.bin", "dev", 405),
+        ("DELETE", "/f/a.txt", "dev", 405),
+        ("POST", "/f/b.bin", "dev", 405),
+        ("PUT", "/f/", "dev", 400),
+        ("PUT", "/f/b.bin", "wrong", 401),
+        ("PUT", "/f/b.bin", "elsewhere", 403),
+        ("PUT", "/f/%2e%2e/b.bin", "dev", 400),
+        ("PATCH", "/", "anon", 405),
+        ("POST", "/", "anon", 405),
+        ("POST", "/v2/x", "anon", 405),
+        ("PUT", "/nowhere/b.bin", "dev", 404),
+    ] {
+        let case = format!("{method} {path} {who}");
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        // Sent whole before the answer is read, as a client that
+        // uploads does; a write cut short by a reset shows below.
+        let _ = c.write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: t\r\n{}Content-Length: {}\r\n\r\n",
+                fields(who),
+                body.len()
+            )
+            .as_bytes(),
+        );
+        let _ = c.write_all(&body);
+        let (head, _) = answer_on(&mut c).unwrap_or_else(|| panic!("{case}: no answer"));
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {want} ")),
+            "{case}: {head}"
+        );
+        assert!(
+            !head
+                .to_ascii_lowercase()
+                .contains("\r\nconnection: close\r\n"),
+            "{case}: {head}"
+        );
+        let _ = c.write_all(
+            format!("GET /f/a.txt HTTP/1.1\r\nHost: t\r\n{dev}Connection: close\r\n\r\n")
+                .as_bytes(),
+        );
+        let next = answer_on(&mut c);
+        assert!(
+            next.as_ref()
+                .is_some_and(|(h, b)| h.starts_with("HTTP/1.1 200 ") && b == b"a"),
+            "{case}: the connection's next request: {:?}",
+            next.map(|(h, _)| h)
+        );
+    }
+}
+
+/// A refused request's body is read off up to 16 MiB, no further: past
+/// that the refusal is answered, says the connection closes and closes
+/// it; at once where the body's Content-Length says it is larger, none
+/// of it read, and where the client waits to be asked for its body
+/// (Expect: 100-continue): it is not asked, and gets the refusal.
+#[test]
+fn drain_no_more_than_16_mib_of_a_refused_body() {
+    use std::io::Write;
+    let s = Server::start();
+    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
+    let piece = vec![b'x'; 1 << 20];
+    let mut chunked = Vec::new();
+    for _ in 0..32 {
+        chunked.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+        chunked.extend_from_slice(&piece);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+    for (case, fields, body) in [
+        (
+            "a body of 32 MiB",
+            format!("Content-Length: {}\r\n", 32 << 20),
+            piece.repeat(32),
+        ),
+        (
+            "a body of 32 MiB in chunks",
+            "Transfer-Encoding: chunked\r\n".to_string(),
+            chunked,
+        ),
+        (
+            "a body said to be of 32 MiB, not sent",
+            format!("Content-Length: {}\r\n", 32 << 20),
+            Vec::new(),
+        ),
+        (
+            "a body of 1 MiB sent when asked for",
+            format!("Content-Length: {}\r\nExpect: 100-continue\r\n", 1 << 20),
+            Vec::new(),
+        ),
+    ] {
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c.write_all(format!("PUT /f/b.bin HTTP/1.1\r\nHost: t\r\n{fields}\r\n").as_bytes())
+            .unwrap();
+        // The body as it is sent, while its answer is read: the write
+        // ends when the server closes the connection under it.
+        let mut w = c.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            let _ = w.write_all(&body);
+        });
+        let answer = answer_on(&mut c);
+        let (closed, more) = closed_after(&mut c);
+        let _ = c.shutdown(std::net::Shutdown::Both);
+        writer.join().unwrap();
+        let (head, _) = answer.unwrap_or_else(|| panic!("{case}: no answer"));
+        assert!(head.starts_with("HTTP/1.1 401 "), "{case}: {head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\nconnection: close\r\n"),
+            "{case}: {head}"
+        );
+        assert!(
+            closed && more.is_empty(),
+            "{case}: the connection stayed open: {:?}",
+            String::from_utf8_lossy(&more)
+        );
+    }
+}
+
 const MINIFORGE_IMAGE: &str = "condaforge/miniforge3:latest";
 const MICROMAMBA_IMAGE: &str = "mambaorg/micromamba:2.3.3";
 
