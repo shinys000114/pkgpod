@@ -28,8 +28,8 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_engine::Kind;
-use pkgpod_proto::rules::{GroupAsk, GroupRules};
-use serde_json::{Value, json};
+use pkgpod_proto::rules::{GroupAsk, GroupRules, Own};
+use serde_json::Value;
 
 use crate::auth::Role;
 use crate::serving::proxy::Has;
@@ -48,8 +48,9 @@ enum Ask {
     /// The group's own note: the address of a format whose clients are
     /// told there how to read through it (npm, pypi, cargo, go).
     Note,
-    /// cargo's index/config.json: the group's own.
-    CargoConfig,
+    /// The group's own document, as its format's rules make it
+    /// (cargo's index/config.json), asked of no member.
+    Own,
     /// A directory listing: the entries of the members it asks.
     Listing,
     /// The address without its slash: the redirect to the listing.
@@ -72,6 +73,7 @@ impl From<GroupAsk> for Ask {
             GroupAsk::Listing => Ask::Listing,
             GroupAsk::Packages => Ask::Packages,
             GroupAsk::Slash => Ask::Slash,
+            GroupAsk::Own => Ask::Own,
             GroupAsk::Search => Ask::Search,
             GroupAsk::Nothing => Ask::Nothing,
         }
@@ -118,25 +120,6 @@ fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
         "maven" if dir_url => Ask::Listing,
         "maven" if rel.is_empty() => Ask::Slash,
         "maven" => maven_key(rel).map_or(Ask::First, Ask::Name),
-        "cargo" => {
-            // A name that is not a crate name is no member's (and a
-            // proxy member's upstream is not asked for it).
-            let named = |name: &String| match pkgpod_cargo::check_name(name) {
-                Ok(()) => Ask::Name(name.to_ascii_lowercase()),
-                Err(_) => Ask::Nothing,
-            };
-            match rel {
-                [] => Ask::Note,
-                [i, c] if i == "index" && c == "config.json" => Ask::CargoConfig,
-                [i, .., name] if i == "index" => named(name),
-                // With no query too: the hosted search then lists every
-                // crate, and the group's every member's.
-                [a, v1, c] if a == "api" && v1 == "v1" && c == "crates" => Ask::Search,
-                [a, v1, c, name, ..] if a == "api" && v1 == "v1" && c == "crates" => named(name),
-                _ if label => Ask::Nothing,
-                _ => Ask::First,
-            }
-        }
         "go" if rel.is_empty() => Ask::Note,
         // A module path holds no '@': a label anywhere before @v or
         // @latest (`@first/<module>`, `<a>/@first/<b>`) names no module,
@@ -285,106 +268,24 @@ fn note(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
 /// client how to read through it, for a format whose rules do not say.
 fn note_lines(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
     let lines = match g.format.as_str() {
-        "cargo" => format!(
-            "  # .cargo/config.toml\n  [registries.{}]\n  index = \"sparse+{base}index/\"\n",
-            g.name.replace('.', "-")
-        ),
         "go" => format!("  GOPROXY={base}\n  GONOSUMDB=<your module prefix>\n"),
         _ => return None,
     };
     Some(lines)
 }
 
-/// cargo's index/config.json of a group or a proxy at its address
-/// `base`, for the request's headers `h`: crates are downloaded through
-/// it, and its api is its own address, as a hosted registry's is its
-/// own: cargo login needs one (cargo refuses it at a registry without
-/// once it reads the config), as does cargo search, which a group
-/// answers (a proxy has none); a publish there each refuses in its own
-/// words. `auth` (required) unless it is public, and a group every
-/// member it lists too: else an anonymous caller is refused, or reads a
-/// group's public members only, and cargo is to send its token.
-pub(crate) fn cargo_config(base: &str, auth: bool, h: &HeaderMap, head: bool) -> Response {
-    let doc = json!({
-        "dl": format!("{base}api/v1/crates"),
-        "api": base.trim_end_matches('/'),
-        "auth-required": auth,
-    });
-    pkgpod_proto::reply::document(h, head, "application/json", doc.to_string()).map(Body::new)
-}
-
-/// The most hits a group asks each member of its search for: the
-/// largest page the hosted search answers (cargo's per_page), so one
-/// request a member, and at most this many of its hits in the merge.
-const CARGO_SEARCH_MAX: usize = 100;
-
-/// A query's value as cargo's search decodes it (`+` a space).
-fn decoded(s: &str) -> String {
-    String::from_utf8_lossy(&pkgpod_base::percent::percent_decode(&s.replace('+', " ")))
-        .into_owned()
-}
-
-/// Part `p` of a search's query as cargo's hosted search reads it: its
-/// key and its value (not decoded), if it reads one: it matches a key as
-/// given, of a part with `=` alone. The caller's page and the parts not
-/// asked of the members are read by this one rule, so that a part is
-/// the caller's paging to both or to neither.
-fn search_part(p: &str) -> Option<(&str, &str)> {
-    if p.is_empty() {
-        return None;
-    }
-    p.split_once('=')
-}
-
-/// The page of a cargo search the caller asks for, as (first hit,
-/// hits), read as the hosted search reads it (see [`search_part`]),
-/// with its defaults and limits: per_page (10, 1 to 100) and page (from
-/// 1, as crates.io counts). Of a repeated key, the last.
-fn search_page(query: &str) -> (usize, usize) {
-    let mut page = 1usize;
-    let mut size: usize = 10;
-    for (k, v) in query.split('&').filter_map(search_part) {
-        let v = decoded(v);
-        match k {
-            "page" => page = v.parse().unwrap_or(1).max(1),
-            "per_page" => size = v.parse().unwrap_or(10).clamp(1, CARGO_SEARCH_MAX),
-            _ => {}
-        }
-    }
-    ((page - 1).saturating_mul(size), size)
-}
-
-/// The query a member's search is asked with: the caller's without its
-/// paging (for cargo, the parts [`search_part`] reads as it), from the
-/// first hit, as many as the member answers at once. Ours come last, as
-/// a repeated key's last value is the one read.
+/// The query a member's search is asked with, as the format's rules
+/// say: the caller's without its paging, from the first hit, as many as
+/// the member answers at once.
 fn member_query(format: &str, query: &str) -> String {
-    if let Some(rules) = rules(format) {
-        return rules.member_query(query);
-    }
-    let paging = ["page", "per_page"];
-    let ours = format!("per_page={CARGO_SEARCH_MAX}");
-    let mut kept: Vec<&str> = query
-        .split('&')
-        .filter(|p| !p.is_empty() && !search_part(p).is_some_and(|(k, _)| paging.contains(&k)))
-        .collect();
-    kept.push(&ours);
-    kept.join("&")
+    rules(format).map_or_else(|| query.to_string(), |rules| rules.member_query(query))
 }
 
 /// The search's answer: `hits` merged from the members, `total` of
 /// them, cut to the caller's page; revalidated, as a hosted search's
 /// is (a publish to a member changes it).
 fn search_answer(format: &str, hits: Vec<Value>, query: &str) -> Response {
-    let body = match rules(format) {
-        Some(rules) => rules.search_answer(hits, query),
-        None => {
-            let total = hits.len();
-            let (from, size) = search_page(query);
-            let page: Vec<Value> = hits.into_iter().skip(from).take(size).collect();
-            json!({"crates": page, "meta": {"total": total}})
-        }
-    };
+    let body = rules(format).map_or(Value::Null, |rules| rules.search_answer(hits, query));
     let mut r = axum::Json(body).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -393,19 +294,13 @@ fn search_answer(format: &str, hits: Vec<Value>, query: &str) -> Response {
 
 /// The hits of a member's answer `v` to a search.
 fn search_hits<'v>(format: &str, v: &'v Value) -> &'v [Value] {
-    match rules(format) {
-        Some(rules) => rules.hits(v),
-        None => v["crates"].as_array().map_or(&[], Vec::as_slice),
-    }
+    rules(format).map_or(&[], |rules| rules.hits(v))
 }
 
 /// What names a search's hit `h`: of two with the same, the first
 /// member's is kept.
 fn hit_name<'v>(format: &str, h: &'v Value) -> &'v Value {
-    match rules(format) {
-        Some(rules) => rules.hit_name(h),
-        None => &h["name"],
-    }
+    rules(format).map_or(h, |rules| rules.hit_name(h))
 }
 
 fn text(st: StatusCode, m: String) -> Response {
@@ -625,12 +520,22 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             }
         }
         // The group's own, asked of no member (a hosted member answers
-        // a HEAD with no body to read): its api is the group's address,
-        // where cargo searches and logs in, and a publish is refused.
-        Ask::CargoConfig => {
+        // a HEAD with no body to read): cargo's config.json. It asks a
+        // caller to say who it is unless the group and every member it
+        // lists are public.
+        Ask::Own => {
             let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
             let open = g.setting_bool("public") && all_public(&app, &g);
-            cargo_config(&base, !open, req.headers(), head)
+            let o = Own {
+                base: &base,
+                auth: !open,
+                headers: req.headers(),
+                head,
+            };
+            match rules(&g.format).and_then(|x| x.own(&at.rel, o)) {
+                Some(r) => r.map(Body::new),
+                None => refusal(crate::serving::status(StatusCode::NOT_FOUND)).await,
+            }
         }
         Ask::Name(key) => {
             for m in ms {
@@ -922,6 +827,8 @@ pub fn check_members(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn v(s: &[&str]) -> Vec<String> {
@@ -952,10 +859,7 @@ mod tests {
             ask("cargo", &v(&["index", "he", "ll", "Hello_pod"]), false),
             Ask::Name("hello_pod".into())
         );
-        assert_eq!(
-            ask("cargo", &v(&["index", "config.json"]), false),
-            Ask::CargoConfig
-        );
+        assert_eq!(ask("cargo", &v(&["index", "config.json"]), false), Ask::Own);
         // A label's, or another file's that is not config.json, is not
         // the group's.
         assert_eq!(
@@ -1184,85 +1088,6 @@ mod tests {
         }
     }
 
-    /// cargo's config.json at a group: downloads and the api at the
-    /// group's address, as a hosted registry's are at its own (cargo
-    /// searches and logs in there; a publish there the group refuses).
-    /// Its ETag is of the body, answered 304 to an If-None-Match it
-    /// matches (or any); a HEAD has the GET's headers and no body.
-    #[tokio::test]
-    async fn a_group_s_cargo_config() {
-        let doc =
-            "{\"dl\":\"http://h/cg/api/v1/crates\",\"api\":\"http://h/cg\",\"auth-required\":true}";
-        let etag = format!("\"{}\"", pkgpod_base::Digest::of(doc.as_bytes()).hex());
-        let asked = |inm: Option<&str>| {
-            let mut m = HeaderMap::new();
-            if let Some(t) = inm {
-                m.insert(header::IF_NONE_MATCH, HeaderValue::from_str(t).unwrap());
-            }
-            m
-        };
-        let h = |r: &Response, k: header::HeaderName| {
-            r.headers()
-                .get(k)
-                .map(|v| v.to_str().unwrap().to_string())
-                .unwrap_or_default()
-        };
-        for head in [false, true] {
-            let r = cargo_config("http://h/cg/", true, &asked(None), head);
-            let got = (
-                r.status(),
-                h(&r, header::CONTENT_TYPE),
-                h(&r, header::CACHE_CONTROL),
-                h(&r, header::CONTENT_LENGTH),
-                h(&r, header::ETAG),
-            );
-            let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
-            assert_eq!(
-                (got, String::from_utf8(b.to_vec()).unwrap()),
-                (
-                    (
-                        StatusCode::OK,
-                        "application/json".into(),
-                        "no-cache".into(),
-                        doc.len().to_string(),
-                        etag.clone()
-                    ),
-                    if head { "" } else { doc }.to_string()
-                ),
-                "head {head}"
-            );
-            // Its own ETag, or any: not modified; another's: the
-            // document.
-            for (inm, st) in [
-                (etag.as_str(), StatusCode::NOT_MODIFIED),
-                ("*", StatusCode::NOT_MODIFIED),
-                ("\"other\"", StatusCode::OK),
-            ] {
-                let r = cargo_config("http://h/cg/", true, &asked(Some(inm)), head);
-                let got = (
-                    r.status(),
-                    h(&r, header::ETAG),
-                    h(&r, header::CACHE_CONTROL),
-                );
-                let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
-                let len = if st == StatusCode::OK && !head {
-                    doc.len()
-                } else {
-                    0
-                };
-                assert_eq!(
-                    (got, b.len()),
-                    ((st, etag.clone(), "no-cache".into()), len),
-                    "If-None-Match {inm} head {head}"
-                );
-            }
-        }
-        let r = cargo_config("http://h/cg/", false, &HeaderMap::new(), false);
-        let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
-        let v: Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(v["auth-required"], false);
-    }
-
     /// A search through a group: each member is asked from its first
     /// hit, as many as it answers at once; the caller's page, read as
     /// the hosted search reads it, is cut from the merge.
@@ -1277,16 +1102,8 @@ mod tests {
         ] {
             assert_eq!(member_query(f, q), want, "{f} {q}");
         }
-        // npm's pages are its rules' (pkgpod-npm's tests).
-        for (q, want) in [
-            ("q=x", (0, 10)),
-            ("per_page=0", (0, 1)),
-            ("per_page=2&page=3", (4, 2)),
-            ("page=0&per_page=x", (0, 10)),
-            ("per_page=500&page=2", (100, 100)),
-        ] {
-            assert_eq!(search_page(q), want, "cargo {q}");
-        }
+        // The pages are the formats' rules' (pkgpod-npm's and
+        // pkgpod-cargo's tests).
         let hits = |k: &str| -> Vec<Value> {
             ["a", "b", "c", "d"]
                 .iter()
@@ -1333,12 +1150,6 @@ mod tests {
             ("npm", "fro%6D=5&text=x&size", "text=x&from=0&size=250"),
         ] {
             assert_eq!(member_query(f, q), want, "{f} {q}");
-        }
-        for (q, want) in [
-            ("pa%67e=2&per_pag%65=5", (0, 10)),
-            ("page&per_page=3", (0, 3)),
-        ] {
-            assert_eq!(search_page(q), want, "cargo {q}");
         }
     }
 

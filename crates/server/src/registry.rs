@@ -191,6 +191,8 @@ impl Registry {
                     .unlisted(),
                 Row::of(pkgpod_cargo::Cargo)
                     .protocol(&p::cargo::Serving)
+                    .proxy_rules(&pkgpod_cargo::rules::Rules)
+                    .group_rules(&pkgpod_cargo::rules::Rules)
                     .unlisted(),
                 Row::of(pkgpod_go::Go).protocol(&p::go::Serving).unlisted(),
                 Row::of(pkgpod_apk::Apk).tree(pkgpod_apk::TREE),
@@ -406,8 +408,14 @@ mod tests {
     #[test]
     fn formats_with_proxy_or_group_rules_have_proxies_or_groups() {
         let r = get();
-        assert_eq!(ids(|r| r.proxy_rules.is_some()), set(&["npm", "pypi"]));
-        assert_eq!(ids(|r| r.group_rules.is_some()), set(&["npm", "pypi"]));
+        assert_eq!(
+            ids(|r| r.proxy_rules.is_some()),
+            set(&["npm", "pypi", "cargo"])
+        );
+        assert_eq!(
+            ids(|r| r.group_rules.is_some()),
+            set(&["npm", "pypi", "cargo"])
+        );
         for row in r.rows() {
             let id = row.format.id();
             assert!(row.proxy_rules.is_none() || row.format.proxy(), "{id}");

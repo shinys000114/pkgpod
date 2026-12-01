@@ -27,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use pkgpod_base::Digest;
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
-use pkgpod_proto::rules::{Doc, Made, ProxyCx, ProxyRules};
+use pkgpod_proto::rules::{Doc, Made, Own, ProxyCx, ProxyRules};
 use serde_json::{Value, json};
 
 use crate::serving::{At, percent_encode, status};
@@ -186,56 +186,6 @@ fn maven(rel: &[String]) -> Option<Asked> {
     })
 }
 
-/// Cargo's sparse index: a crate's index file (metadata, at the
-/// upstream index's path) and its .crate (a file, from where the
-/// upstream's config.json says, checked against the index's cksum).
-/// A name that is not a crate name is neither: no index has it, and its
-/// index file is not made (nor asked for).
-fn cargo(rel: &[String]) -> Option<Asked> {
-    let a = |path: String, kind, name: String, version: String, count| Asked {
-        path,
-        kind,
-        name,
-        version,
-        count,
-        url: None,
-        expect: None,
-    };
-    match rel {
-        [i, path @ ..] if i == "index" && !path.is_empty() => {
-            let name = path.last()?.to_ascii_lowercase();
-            if pkgpod_cargo::index_file(&name).as_deref() != Some(path.join("/").as_str()) {
-                return None;
-            }
-            Some(a(
-                format!("index/{}", joined(path)),
-                CacheKind::Meta,
-                name,
-                String::new(),
-                false,
-            ))
-        }
-        [x, v1, c, name, ver, d]
-            if x == "api" && v1 == "v1" && c == "crates" && d == "download" =>
-        {
-            pkgpod_cargo::check_name(name).ok()?;
-            let name = name.to_ascii_lowercase();
-            Some(a(
-                format!(
-                    "api/v1/crates/{}/{}/download",
-                    percent_encode(&name),
-                    percent_encode(ver)
-                ),
-                CacheKind::File,
-                name,
-                ver.clone(),
-                true,
-            ))
-        }
-        _ => None,
-    }
-}
-
 /// What a request is, for a format.
 pub fn classify(format: &str, rel: &[String]) -> Option<Asked> {
     if let Some(rules) = rules(format) {
@@ -244,7 +194,6 @@ pub fn classify(format: &str, rel: &[String]) -> Option<Asked> {
     match format {
         "go" => go(rel),
         "maven" => maven(rel),
-        "cargo" => cargo(rel),
         "files" => files(rel),
         _ => None,
     }
@@ -290,15 +239,6 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
         let cx = Cx { app, r, up };
         return rules.prepare(&cx, a).await.map_err(Error::Invalid);
     }
-    if r.format == "cargo" && a.kind == CacheKind::Meta {
-        // The upstream is a sparse index: the file under it.
-        a.url = Some(format!(
-            "{}{}",
-            up.base,
-            a.path.trim_start_matches("index/")
-        ));
-        return Ok(true);
-    }
     if a.kind != CacheKind::File {
         return Ok(true);
     }
@@ -329,100 +269,7 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
             }
             Ok(true)
         }
-        "cargo" => {
-            let have = {
-                let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
-                tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
-                    .await
-                    .map_err(|e| Error::Invalid(e.to_string()))??
-            };
-            if have.is_some_and(|h| h.kind == CacheKind::File) {
-                return Ok(true);
-            }
-            let meta = |path: String, url: String| Asked {
-                path,
-                kind: CacheKind::Meta,
-                name: a.name.clone(),
-                version: String::new(),
-                count: false,
-                url: Some(url),
-                expect: None,
-            };
-            // Where the upstream's crates are.
-            let cfg = meta(
-                "upstream/config.json".into(),
-                format!("{}config.json", up.base),
-            );
-            let Got::Row(row) = get(app, r, up, &cfg).await? else {
-                return Err(Error::Invalid(
-                    "the upstream index has no config.json".into(),
-                ));
-            };
-            let dl = read_json(r, &row)
-                .await
-                .and_then(|v| v["dl"].as_str().map(String::from))
-                .ok_or_else(|| Error::Invalid("the upstream's config.json has no dl".into()))?;
-            let Some(file) = pkgpod_cargo::index_file(&a.name) else {
-                return Ok(false);
-            };
-            let at = encoded(&file);
-            let idx = meta(format!("index/{at}"), format!("{}{at}", up.base));
-            let Got::Row(row) = get(app, r, up, &idx).await? else {
-                return Ok(false);
-            };
-            let Some(sha) = row.sha256 else {
-                return Ok(false);
-            };
-            let text = tokio::fs::read_to_string(r.store().path(&sha))
-                .await
-                .unwrap_or_default();
-            let line = text
-                .lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .find(|l| l["vers"].as_str() == Some(a.version.as_str()));
-            let Some(line) = line else {
-                return Ok(false);
-            };
-            a.expect = line["cksum"]
-                .as_str()
-                .map(|h| Expect::Sha256(h.to_ascii_lowercase()));
-            let cksum = line["cksum"].as_str().unwrap_or("");
-            let url = cargo_dl(&dl, &file, &a.name, &a.version, cksum);
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err(Error::Invalid(format!(
-                    "the upstream's dl is not http(s): {dl}"
-                )));
-            }
-            a.url = Some(url);
-            Ok(true)
-        }
         _ => Ok(true),
-    }
-}
-
-/// Where a crate's version is downloaded, as the upstream's config.json
-/// says (`dl`): its markers filled, or `<dl>/<name>/<version>/download`.
-/// `file` is the crate's index file, whose directory is its prefix.
-/// What is filled in is encoded as every other path's segments are: a
-/// '#' or '?' in a version does not cut the URL short.
-fn cargo_dl(dl: &str, file: &str, name: &str, version: &str, cksum: &str) -> String {
-    let markers = [
-        "{crate}",
-        "{version}",
-        "{prefix}",
-        "{lowerprefix}",
-        "{sha256-checksum}",
-    ];
-    let (name, version) = (percent_encode(name), percent_encode(version));
-    if markers.iter().any(|m| dl.contains(m)) {
-        let prefix = encoded(file.rsplit_once('/').map_or("", |x| x.0));
-        dl.replace("{crate}", &name)
-            .replace("{version}", &version)
-            .replace("{lowerprefix}", &prefix.to_ascii_lowercase())
-            .replace("{prefix}", &prefix)
-            .replace("{sha256-checksum}", &percent_encode(cksum))
-    } else {
-        format!("{}/{name}/{version}/download", dl.trim_end_matches('/'))
     }
 }
 
@@ -450,7 +297,7 @@ impl ProxyCx for Cx<'_> {
             else {
                 return Ok(None);
             };
-            Ok(read_bytes(self.r, &row).await)
+            Ok(Some(read_bytes(self.r, &row).await.unwrap_or_default()))
         })
     }
 }
@@ -459,13 +306,6 @@ impl ProxyCx for Cx<'_> {
 async fn read_bytes(r: &RepoInfo, row: &CacheRow) -> Option<Vec<u8>> {
     let p = r.store().path(row.sha256.as_ref()?);
     tokio::fs::read(p).await.ok()
-}
-
-/// A cached document, read as JSON.
-async fn read_json(r: &RepoInfo, row: &CacheRow) -> Option<Value> {
-    let p = r.store().path(row.sha256.as_ref()?);
-    let b = tokio::fs::read(p).await.ok()?;
-    serde_json::from_slice(&b).ok()
 }
 
 fn hash_file(p: &std::path::Path, e: &Expect) -> std::io::Result<bool> {
@@ -527,8 +367,6 @@ fn name_doc(format: &str, name: &str) -> Option<String> {
         }
         // Groups name a Maven artifact by its directory.
         "maven" => Some(format!("{}/maven-metadata.xml", encoded(name))),
-        // A name that is not a crate name has no index file to ask for.
-        "cargo" => pkgpod_cargo::index_file(name).map(|f| format!("index/{}", encoded(&f))),
         _ => None,
     }
 }
@@ -1116,16 +954,24 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             ),
         );
     }
-    if r.format == "cargo" && at.rel == ["index", "config.json"] {
-        // Its own, as a group's: crates through here, and the api here
-        // (cargo logs in there; a publish there is refused above).
+    // Its own document, as its format's rules make it, asked of no
+    // upstream (cargo's config.json, as a group's: crates through here,
+    // and the api here, where cargo logs in; a publish there is refused
+    // above). It asks a caller to say who it is unless it is public.
+    if let Some(own) = rules(&r.format)
+        && own.is_own(&at.rel)
+    {
         let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
-        return crate::serving::group::cargo_config(
-            &base,
-            !r.setting_bool("public"),
-            req.headers(),
-            method == Method::HEAD,
-        );
+        let o = Own {
+            base: &base,
+            auth: !r.setting_bool("public"),
+            headers: req.headers(),
+            head: method == Method::HEAD,
+        };
+        return match own.own(&at.rel, o) {
+            Some(res) => res.map(Body::new),
+            None => lost().await,
+        };
     }
     // A request the format answers before its upstream is asked (pypi's
     // project page by a name not normalized: there, as at a hosted
@@ -2827,9 +2673,8 @@ pub(crate) mod tests {
     }
 
     /// A cargo proxy's download is kept under its path with each segment
-    /// encoded, as every other path is, and is asked for at the dl the
-    /// upstream's config.json names with the name and version encoded
-    /// too: a '#' or '?' in a version does not cut the URL short.
+    /// encoded, as every other path is (where it is asked for upstream
+    /// is pkgpod-cargo's rules', and tests).
     #[test]
     fn cargo_downloads_are_asked_for_encoded() {
         let a = classify(
@@ -2852,23 +2697,6 @@ pub(crate) mod tests {
                 "1.0.0+b#x?y"
             )
         );
-        let at = |dl: &str| cargo_dl(dl, "he/ll/hello_pod", "hello_pod", "1.0.0+b#x?y", "c0ffee");
-        for (dl, want) in [
-            (
-                "https://up/dl",
-                "https://up/dl/hello_pod/1.0.0+b%23x%3Fy/download",
-            ),
-            (
-                "https://up/dl/",
-                "https://up/dl/hello_pod/1.0.0+b%23x%3Fy/download",
-            ),
-            (
-                "https://up/{prefix}/{lowerprefix}/{crate}/{crate}-{version}.crate?s={sha256-checksum}",
-                "https://up/he/ll/he/ll/hello_pod/hello_pod-1.0.0+b%23x%3Fy.crate?s=c0ffee",
-            ),
-        ] {
-            assert_eq!(at(dl), want, "{dl}");
-        }
     }
 
     /// A cargo name that is not a crate name (one not ASCII, which an

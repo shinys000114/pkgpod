@@ -52,9 +52,9 @@ pub trait ProxyCx: Send + Sync {
     fn base(&self) -> &str;
     /// The document `a` names, as the proxy reads it for a request
     /// (from what it keeps, or fetched, kept and renewed as any): its
-    /// bytes, or `None` where the upstream has none (or what is kept
-    /// cannot be read). An error is the upstream's or the server's, in
-    /// words the proxy's answer gives.
+    /// bytes (none where what is kept cannot be read), or `None` where
+    /// the upstream has none. An error is the upstream's or the
+    /// server's, in words the proxy's answer gives.
     fn doc<'a>(&'a self, a: &'a Asked) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>>;
 }
 
@@ -68,6 +68,22 @@ pub struct Doc<'a> {
     pub view: bool,
     /// The proxy's address as the request reached it, ending in `/`.
     pub base: &'a str,
+    /// The request's headers.
+    pub headers: &'a HeaderMap,
+    /// Whether it is a HEAD.
+    pub head: bool,
+}
+
+/// What a proxy's or a group's own document (cargo's config.json),
+/// asked of no upstream and no member, is made for: the parts of the
+/// request and of the repository it needs.
+pub struct Own<'a> {
+    /// The repository's address as the request reached it, ending in
+    /// `/`.
+    pub base: &'a str,
+    /// Whether a caller is to say who it is: the repository is not
+    /// public (a group's every member it lists too).
+    pub auth: bool,
     /// The request's headers.
     pub headers: &'a HeaderMap,
     /// Whether it is a HEAD.
@@ -94,6 +110,16 @@ pub trait ProxyRules: Send + Sync {
     /// its own (npm's dist-tags of a package, from its packument): then
     /// that path is classified, and [`ProxyRules::make`] told so.
     fn view<'r>(&self, _rel: &'r [String]) -> Option<&'r [String]> {
+        None
+    }
+    /// Whether the request at `rel` is the proxy's own document
+    /// ([`ProxyRules::own`]), which it asks no upstream for.
+    fn is_own(&self, _rel: &[String]) -> bool {
+        false
+    }
+    /// The proxy's own document at `rel` (see [`Own`]); `None`: the
+    /// proxy answers that it has nothing there.
+    fn own(&self, _rel: &[String], _o: Own<'_>) -> Option<Response> {
         None
     }
     /// The answer to a request at `rel` (its path as asked, `raw_path`)
@@ -156,6 +182,9 @@ pub enum GroupAsk {
     Packages,
     /// The address without its slash: the redirect to the listing.
     Slash,
+    /// The group's own document ([`GroupRules::own`]), asked of no
+    /// member.
+    Own,
     /// A search: the hits of the members it asks, merged.
     Search,
     /// Not through a group (a member's label).
@@ -170,6 +199,11 @@ pub trait GroupRules: Send + Sync {
     /// The lines of a group's note that tell a client how to read
     /// through group `group` at its address `base`.
     fn note(&self, _group: &str, _base: &str) -> Option<String> {
+        None
+    }
+    /// The group's own document at `rel` (see [`Own`]); `None`: the
+    /// group answers that it has nothing there.
+    fn own(&self, _rel: &[String], _o: Own<'_>) -> Option<Response> {
         None
     }
     /// The answer to a write at `rel` in the format's words, where the
