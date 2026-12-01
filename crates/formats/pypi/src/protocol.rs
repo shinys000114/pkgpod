@@ -119,9 +119,12 @@ fn param_value(v: &str) -> Option<String> {
     Some(out)
 }
 
-/// A media range of an Accept field (RFC 9110, 12.5.1): its type and
-/// subtype, its parameters (names lowercased) and its q-value in
-/// thousandths.
+/// A media range of an Accept field: its type and subtype, its
+/// parameters (names lowercased) and its q-value in thousandths. The
+/// range and its q are read as RFC 9110 has them (12.5.1, 12.4.2), but
+/// not what follows the q: RFC 9110 has no accept-ext and reads a q as
+/// a weight wherever it is, while here the parameters after the first q
+/// are RFC 7231's accept-ext, ignored (see [`Range::parse`]).
 struct Range<'a> {
     ty: &'a str,
     sub: &'a str,
@@ -135,8 +138,11 @@ impl<'a> Range<'a> {
     /// `name=value` without spaces around the `=`, a quote not closed,
     /// a q-value that is not one): what the client meant by it is not
     /// known, and reading it as q=0 would make it refuse what it never
-    /// refused. The parameters after q are not the range's: RFC 7231
-    /// called them accept-ext, RFC 9110 has none.
+    /// refused. The parameters after the first q are RFC 7231's
+    /// accept-ext, not the range's: a later q is not read, and none of
+    /// them decides whether the range applies or how specific it is;
+    /// each must still be a `name=value`, its value a token or a quoted
+    /// string closed, or the range is out of the grammar.
     fn parse(el: &'a str) -> Option<Range<'a>> {
         let ows: &[char] = &[' ', '\t'];
         let mut parts = split_unquoted(el, b';').into_iter();
@@ -588,15 +594,15 @@ mod tests {
     }
 
     /// PEP 691's `latest` names are the current version's forms, and
-    /// Accept is parsed as RFC 9110 has it: a comma or a semicolon in a
-    /// quoted string (a backslash escaping in it) separates nothing; a
-    /// range applies to a form only if the form has its parameters
-    /// (every form is UTF-8: charset=utf-8 applies to each), and of
-    /// those that apply the one with more parameters is the more
-    /// specific; a range out of the grammar (an unclosed quote, a
-    /// parameter that is no `name=value`, spaces around the `=`, a
-    /// quoted q-value) is left out; parameters after q are not the
-    /// range's (RFC 7231's accept-ext).
+    /// Accept is parsed as RFC 9110 has it but for what follows a q: a
+    /// comma or a semicolon in a quoted string (a backslash escaping in
+    /// it) separates nothing; a range applies to a form only if the
+    /// form has its parameters (every form is UTF-8: charset=utf-8
+    /// applies to each), and of those that apply the one with more
+    /// parameters is the more specific; a range out of the grammar (an
+    /// unclosed quote, a parameter that is no `name=value`, spaces
+    /// around the `=`, a quoted q-value) is left out; parameters after
+    /// q are not the range's but RFC 7231's accept-ext, ignored.
     #[test]
     fn pypi_accept_knows_latest_and_reads_parameters() {
         let rows: &[(&str, bool)] = &[
