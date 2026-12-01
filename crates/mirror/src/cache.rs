@@ -13,7 +13,10 @@
 //! what was put since the last good one is forgotten, and nothing put
 //! later in the run is saved, since a later flush that goes well says
 //! nothing of data an earlier one lost (the kernel reports a write
-//! error once).
+//! error once). The flushes of a run all go through one handle of the
+//! mirror, opened when the run starts ([`MirrorFs`]): a handle opened
+//! later is not told of a write error another flush of the filesystem
+//! already reported.
 
 use std::collections::HashMap;
 use std::fs;
@@ -22,7 +25,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
-use crate::http::sync_fs;
+use crate::http::MirrorFs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Known {
@@ -110,13 +113,13 @@ impl HashCache {
         }
     }
 
-    /// Flushes the filesystem holding `dest`, the mirror. When that goes
-    /// well, the files of the entries put so far are on the disk, and
-    /// the entries may be saved; when it fails, they may not be: they
-    /// are forgotten, and so is every entry put later in the run (see
-    /// the module's note).
-    pub fn flush(&mut self, dest: &Path) -> Result<(), Error> {
-        let flushed = sync_fs(dest);
+    /// Flushes the filesystem holding the mirror, through `disk`, the
+    /// run's handle of it. When that goes well, the files of the
+    /// entries put so far are on the disk, and the entries may be
+    /// saved; when it fails, they may not be: they are forgotten, and
+    /// so is every entry put later in the run (see the module's note).
+    pub fn flush(&mut self, disk: &MirrorFs) -> Result<(), Error> {
+        let flushed = disk.flush();
         if flushed.is_err() {
             self.flush_failed = true;
         }
@@ -147,16 +150,16 @@ impl HashCache {
     /// a sync that learnt nothing does not rewrite and flush all of it.
     ///
     /// Entries put since the last flush (a run that stopped before its
-    /// own, or put more after it) are flushed first, with the mirror
-    /// `dest`: only when there are any, so a run that learnt nothing
+    /// own, or put more after it) are flushed first, through the run's
+    /// `disk`: only when there are any, so a run that learnt nothing
     /// flushes nothing. When that flush fails they are left out, the
     /// rest is written, and the flush's error returned.
-    pub fn save(&mut self, dest: &Path) -> Result<(), Error> {
+    pub fn save(&mut self, disk: &MirrorFs) -> Result<(), Error> {
         let flushed = if self.unflushed.is_empty() || self.flush_failed {
             self.unflushed.clear();
             Ok(())
         } else {
-            self.flush(dest)
+            self.flush(disk)
         };
         let written = self.write();
         flushed.and(written)
@@ -190,12 +193,13 @@ mod tests {
     #[test]
     fn trusted_while_unchanged() {
         let d = tempfile::tempdir().unwrap();
+        let disk = MirrorFs::open(d.path()).unwrap();
         let f = d.path().join("x");
         fs::write(&f, "abc").unwrap();
         let mut c = HashCache::load(&d.path().join("state"));
         assert!(c.get("x", &f).is_none());
         c.put("x", &f, "h1");
-        c.save(d.path()).unwrap();
+        c.save(&disk).unwrap();
         let c = HashCache::load(&d.path().join("state"));
         assert_eq!(c.get("x", &f), Some("h1"));
         fs::write(&f, "abcd").unwrap();
@@ -205,6 +209,7 @@ mod tests {
     #[test]
     fn an_unchanged_cache_is_not_written() {
         let d = tempfile::tempdir().unwrap();
+        let disk = MirrorFs::open(d.path()).unwrap();
         let state = d.path().join("state");
         let file = state.join("hashes.tsv");
         let f = d.path().join("x");
@@ -212,17 +217,17 @@ mod tests {
         // Nothing learnt, as in a sync whose upstream did not answer.
         let mut c = HashCache::load(&state);
         c.retain(|_| true);
-        c.save(d.path()).unwrap();
+        c.save(&disk).unwrap();
         assert!(!file.exists(), "a cache nothing was put in was written");
         c.put("x", &f, "h1");
-        c.save(d.path()).unwrap();
+        c.save(&disk).unwrap();
         // The same entry again and nothing dropped: the file stays (a
         // write renames a new file over it).
         let ino = fs::metadata(&file).unwrap().ino();
         let mut c = HashCache::load(&state);
         c.put("x", &f, "h1");
         c.retain(|_| true);
-        c.save(d.path()).unwrap();
+        c.save(&disk).unwrap();
         assert_eq!(
             fs::metadata(&file).unwrap().ino(),
             ino,
@@ -230,10 +235,10 @@ mod tests {
         );
         // Another hash for it, then the entry dropped: each written.
         c.put("x", &f, "h2");
-        c.save(d.path()).unwrap();
+        c.save(&disk).unwrap();
         assert!(fs::read_to_string(&file).unwrap().starts_with("h2\t"));
         c.retain(|_| false);
-        c.save(d.path()).unwrap();
+        c.save(&disk).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "");
     }
 
@@ -256,13 +261,14 @@ mod tests {
         let saved =
             |rel: &str, full: &Path| HashCache::load(&state).get(rel, full).map(String::from);
         fail_flushes(&dest, 0);
+        let disk = MirrorFs::open(&dest).unwrap();
         // x flushed by the engine, y by the save.
         let mut c = HashCache::load(&state);
         c.put("x", &x, "hx");
-        c.flush(&dest).unwrap();
+        c.flush(&disk).unwrap();
         c.put("y", &y, "hy");
         let n = flushes(&dest);
-        c.save(&dest).unwrap();
+        c.save(&disk).unwrap();
         assert_eq!(flushes(&dest), n + 1);
         assert_eq!(saved("x", &x).as_deref(), Some("hx"));
         assert_eq!(saved("y", &y).as_deref(), Some("hy"));
@@ -271,7 +277,7 @@ mod tests {
         let ino = fs::metadata(&file).unwrap().ino();
         let mut c = HashCache::load(&state);
         c.put("x", &x, "hx");
-        c.save(&dest).unwrap();
+        c.save(&disk).unwrap();
         assert_eq!(flushes(&dest), n + 1, "a cache that learnt nothing flushed");
         assert_eq!(fs::metadata(&file).unwrap().ino(), ino);
         // The save's flush fails: z left out, the rest written (y
@@ -280,7 +286,7 @@ mod tests {
         c.put("z", &z, "hz");
         c.retain(|rel| rel != "y");
         fail_flushes(&dest, 1);
-        assert!(c.save(&dest).is_err(), "the failed flush is not reported");
+        assert!(c.save(&disk).is_err(), "the failed flush is not reported");
         assert_eq!(
             saved("z", &z),
             None,
@@ -294,13 +300,13 @@ mod tests {
         let mut c = HashCache::load(&state);
         c.put("z", &z, "hz");
         fail_flushes(&dest, 1);
-        assert!(c.flush(&dest).is_err());
+        assert!(c.flush(&disk).is_err());
         c.put("y", &y, "hy");
         assert_eq!(c.get("y", &y), Some("hy"), "not trusted in its run");
-        c.flush(&dest).unwrap();
+        c.flush(&disk).unwrap();
         c.put("y", &y, "hy");
         let n = flushes(&dest);
-        c.save(&dest).unwrap();
+        c.save(&disk).unwrap();
         assert_eq!(flushes(&dest), n, "flushed for entries it cannot save");
         assert_eq!(
             saved("z", &z),

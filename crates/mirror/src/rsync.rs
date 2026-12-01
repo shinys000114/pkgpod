@@ -156,6 +156,8 @@ fn exit_meaning(code: i32) -> &'static str {
 pub fn sync(m: &RsyncMirror, ctx: &Ctx) -> Result<RsyncReport, Error> {
     m.validate()?;
     std::fs::create_dir_all(ctx.dest)?;
+    // The run's flush goes through a handle opened before rsync writes.
+    let disk = crate::http::MirrorFs::open(ctx.dest)?;
     remove_update_markers(ctx.dest, ctx.log);
     let mut report = RsyncReport::default();
     let temp: Vec<String> = TEMP_EXCLUDES
@@ -205,7 +207,7 @@ pub fn sync(m: &RsyncMirror, ctx: &Ctx) -> Result<RsyncReport, Error> {
         report.passes.push(pass);
         // Pool files on disk before the indices that name them arrive.
         if matches!(code, 0 | 24) && stage == "payloads" {
-            crate::http::sync_fs(ctx.dest)?;
+            disk.flush()?;
         }
         match code {
             0 => {}

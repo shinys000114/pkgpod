@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::cache::HashCache;
 use crate::fetch::{FetchError, join_url, sha256_file, sha256_hex};
-use crate::http::Ctx;
+use crate::http::{Ctx, MirrorFs};
 use crate::pkgs::{Wanted, fetch_all, fetch_optional, index_path, prune, write_atomic};
 use crate::{Error, swap_dir};
 
@@ -372,6 +372,9 @@ pub fn open_decompressed(path: &Path) -> Result<Box<dyn BufRead>, Error> {
 /// Mirrors every repository of `m` into `ctx.dest`.
 pub fn sync(m: &RpmMirror, ctx: &Ctx) -> Result<RpmReport, Error> {
     let mut report = RpmReport::default();
+    // The run's flushes go through one handle, opened before it writes.
+    std::fs::create_dir_all(ctx.dest)?;
+    let disk = MirrorFs::open(ctx.dest)?;
     let mut cache = HashCache::load(ctx.state_dir);
     let repos: Vec<String> = if m.repos.is_empty() {
         vec![String::new()]
@@ -387,7 +390,7 @@ pub fn sync(m: &RpmMirror, ctx: &Ctx) -> Result<RpmReport, Error> {
         }
         let shown = if dir.is_empty() { "/" } else { dir.as_str() };
         (ctx.log)(&format!("repository {shown}"));
-        match sync_repo(m, ctx, &mut cache, dir, &mut report) {
+        match sync_repo(m, ctx, &disk, &mut cache, dir, &mut report) {
             Ok(pkgs) => {
                 report.pool_files += pkgs.len();
                 report.repos.push(RepoReport {
@@ -413,7 +416,7 @@ pub fn sync(m: &RpmMirror, ctx: &Ctx) -> Result<RpmReport, Error> {
         }
     }
     // What a failed repository fetched is flushed before it is saved.
-    cache.save(ctx.dest)?;
+    cache.save(&disk)?;
     // Only where the run went well: a failed repository's packages stay.
     let p = prune(
         ctx.dest,
@@ -434,6 +437,7 @@ pub fn sync(m: &RpmMirror, ctx: &Ctx) -> Result<RpmReport, Error> {
 fn sync_repo(
     m: &RpmMirror,
     ctx: &Ctx,
+    disk: &MirrorFs,
     cache: &mut HashCache,
     dir: &str,
     report: &mut RpmReport,
@@ -595,7 +599,7 @@ fn sync_repo(
         m.retries,
         ctx.cancel,
     )?;
-    cache.flush(ctx.dest)?;
+    cache.flush(disk)?;
     swap_dir(&staging, &current)?;
     Ok(wanted.into_iter().map(|w| w.path).collect())
 }
@@ -781,5 +785,19 @@ mod tests {
         assert!(p.dest.join("repodata/repomd.xml").is_file());
         assert_eq!(p.vouched(b.0), Some(sha256_hex(b.1.as_bytes())));
         assert_eq!(p.flushes(), n + 1);
+    }
+
+    /// A run flushes an rpm mirror through one handle of it, opened
+    /// before the run fetched a byte (see the apt mirror's test).
+    #[test]
+    fn an_rpm_mirror_run_flushes_through_one_handle_opened_first() {
+        let p = crate::testing::Places::new();
+        let mut m = RpmMirror::new(&p.url(), &[]);
+        m.retries = 0;
+        repo(&p, &[("Packages/a-1.rpm", "a1")]);
+        let mark = p.mark();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(r.ok(), "{r:#?}");
+        p.flushed_through_one_handle(mark, 1);
     }
 }

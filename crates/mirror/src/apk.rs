@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::cache::HashCache;
 use crate::fetch::{FetchError, join_url};
-use crate::http::Ctx;
+use crate::http::{Ctx, MirrorFs};
 use crate::pkgs::{index_path, prune, write_atomic};
 use crate::{Error, safe_rel};
 
@@ -165,6 +165,9 @@ pub fn parse_index(data: &[u8]) -> Result<Vec<Package>, Error> {
 /// Mirrors every branch, repository and architecture of `m`.
 pub fn sync(m: &ApkMirror, ctx: &Ctx) -> Result<ApkReport, Error> {
     let mut report = ApkReport::default();
+    // The run's flushes go through one handle, opened before it writes.
+    std::fs::create_dir_all(ctx.dest)?;
+    let disk = MirrorFs::open(ctx.dest)?;
     let mut cache = HashCache::load(ctx.state_dir);
     let mut keep = BTreeSet::new();
     let mut ok_dirs = BTreeSet::new();
@@ -177,7 +180,7 @@ pub fn sync(m: &ApkMirror, ctx: &Ctx) -> Result<ApkReport, Error> {
                 }
                 let dir = format!("{b}/{r}/{a}");
                 (ctx.log)(&format!("repository {dir}"));
-                match sync_one(m, ctx, &mut cache, &dir, &mut report) {
+                match sync_one(m, ctx, &disk, &mut cache, &dir, &mut report) {
                     Ok(paths) => {
                         report.pool_files += paths.len();
                         report.repos.push(RepoReport {
@@ -205,7 +208,7 @@ pub fn sync(m: &ApkMirror, ctx: &Ctx) -> Result<ApkReport, Error> {
         }
     }
     // What a failed repository fetched is flushed before it is saved.
-    cache.save(ctx.dest)?;
+    cache.save(&disk)?;
     let p = prune(
         ctx.dest,
         &ok_dirs,
@@ -224,6 +227,7 @@ pub fn sync(m: &ApkMirror, ctx: &Ctx) -> Result<ApkReport, Error> {
 fn sync_one(
     m: &ApkMirror,
     ctx: &Ctx,
+    disk: &MirrorFs,
     cache: &mut HashCache,
     dir: &str,
     report: &mut ApkReport,
@@ -329,7 +333,7 @@ fn sync_one(
         )));
     }
     // The index last.
-    cache.into_inner().unwrap().flush(ctx.dest)?;
+    cache.into_inner().unwrap().flush(disk)?;
     write_atomic(&ctx.dest.join(dir).join("APKINDEX.tar.gz"), &index)?;
     Ok(paths)
 }
@@ -448,5 +452,33 @@ mod tests {
         assert!(p.dest.join(dir).join("APKINDEX.tar.gz").is_file());
         assert!(p.vouched(&rt).is_some());
         assert_eq!(p.flushes(), n + 1);
+    }
+
+    /// A run flushes an apk mirror through one handle of it, opened
+    /// before the run fetched a byte (see the apt mirror's test).
+    #[test]
+    fn an_apk_mirror_run_flushes_through_one_handle_opened_first() {
+        use pkgpod_apk::testutil::make_apk;
+        let p = crate::testing::Places::new();
+        let dir = "v3.22/main/x86_64";
+        let hello = make_apk("hello", "1.0-r0", "x86_64", ("usr/bin/hello", b"1"));
+        let stanza = pkgpod_apk::read_package(&hello).unwrap().stanza;
+        let idx = pkgpod_apk::index("test", &[stanza.as_str()], 0, |_| {
+            Ok(("test.rsa.pub".into(), vec![1, 2, 3]))
+        })
+        .unwrap();
+        p.put(&format!("{dir}/APKINDEX.tar.gz"), &idx);
+        p.put(&format!("{dir}/hello-1.0-r0.apk"), &hello);
+        let mut m = ApkMirror::new(
+            &p.url(),
+            &["v3.22".into()],
+            &["main".into()],
+            &["x86_64".into()],
+        );
+        m.retries = 0;
+        let mark = p.mark();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(r.ok(), "{r:#?}");
+        p.flushed_through_one_handle(mark, 1);
     }
 }

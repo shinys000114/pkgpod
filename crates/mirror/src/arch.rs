@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::cache::HashCache;
 use crate::fetch::{FetchError, join_url};
-use crate::http::Ctx;
+use crate::http::{Ctx, MirrorFs};
 use crate::pkgs::{
     Wanted, decompress_any, fetch_all, fetch_optional, index_path, prune, write_atomic,
 };
@@ -165,6 +165,9 @@ pub fn parse_db(data: &[u8]) -> Result<Vec<Package>, Error> {
 /// Mirrors every repository and architecture of `m` into `ctx.dest`.
 pub fn sync(m: &ArchMirror, ctx: &Ctx) -> Result<ArchReport, Error> {
     let mut report = ArchReport::default();
+    // The run's flushes go through one handle, opened before it writes.
+    std::fs::create_dir_all(ctx.dest)?;
+    let disk = MirrorFs::open(ctx.dest)?;
     let mut cache = HashCache::load(ctx.state_dir);
     let mut keep = BTreeSet::new();
     let mut ok_dirs = BTreeSet::new();
@@ -176,7 +179,7 @@ pub fn sync(m: &ArchMirror, ctx: &Ctx) -> Result<ArchReport, Error> {
             }
             let dir = m.dir(repo, arch);
             (ctx.log)(&format!("repository {repo} ({arch}) at {dir}/"));
-            match sync_one(m, ctx, &mut cache, repo, &dir, &mut report) {
+            match sync_one(m, ctx, &disk, &mut cache, repo, &dir, &mut report) {
                 Ok(paths) => {
                     let n = paths.iter().filter(|p| !p.ends_with(".sig")).count();
                     report.pool_files += n;
@@ -207,7 +210,7 @@ pub fn sync(m: &ArchMirror, ctx: &Ctx) -> Result<ArchReport, Error> {
         }
     }
     // What a failed repository fetched is flushed before it is saved.
-    cache.save(ctx.dest)?;
+    cache.save(&disk)?;
     let p = prune(
         ctx.dest,
         &ok_dirs,
@@ -228,6 +231,7 @@ pub fn sync(m: &ArchMirror, ctx: &Ctx) -> Result<ArchReport, Error> {
 fn sync_one(
     m: &ArchMirror,
     ctx: &Ctx,
+    disk: &MirrorFs,
     cache: &mut HashCache,
     repo: &str,
     dir: &str,
@@ -313,7 +317,7 @@ fn sync_one(
         Err(FetchError::Interrupted) => return Err(Error::Interrupted),
         Err(e) => return Err(Error::Http(format!("{dir}/{files_name}: {e}"))),
     };
-    cache.flush(ctx.dest)?;
+    cache.flush(disk)?;
     if let Some(b) = &files {
         write_atomic(&local.join(&files_name), b)?;
     }
@@ -452,5 +456,38 @@ mod tests {
         assert!(p.dest.join(dir).join("core.db").is_file());
         assert_eq!(p.vouched(&rb), Some(sha256_hex(b.as_bytes())));
         assert_eq!(p.flushes(), n + 1);
+    }
+
+    /// A run flushes an arch mirror, once per repository, through one
+    /// handle of it, opened before the run fetched a byte (see the apt
+    /// mirror's test).
+    #[test]
+    fn an_arch_mirror_run_flushes_through_one_handle_opened_first() {
+        use crate::fetch::sha256_hex;
+        let p = crate::testing::Places::new();
+        for repo in ["core", "extra"] {
+            let file = format!("{repo}-1-1-any.pkg.tar.zst");
+            let desc = format!(
+                "%FILENAME%\n{file}\n\n%CSIZE%\n{}\n\n%SHA256SUM%\n{}\n",
+                file.len(),
+                sha256_hex(file.as_bytes())
+            );
+            let dir = format!("{repo}/os/x86_64");
+            p.put(
+                &format!("{dir}/{repo}.db"),
+                &db(&[(&format!("{repo}-1-1/desc"), &desc)]),
+            );
+            p.put(&format!("{dir}/{file}"), file.as_bytes());
+        }
+        let mut m = ArchMirror::new(
+            &p.url(),
+            &["core".into(), "extra".into()],
+            &["x86_64".into()],
+        );
+        m.retries = 0;
+        let mark = p.mark();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(r.ok(), "{r:#?}");
+        p.flushed_through_one_handle(mark, 2);
     }
 }

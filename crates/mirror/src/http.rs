@@ -146,10 +146,11 @@ pub fn sync(m: &HttpMirror, ctx: &Ctx) -> Result<SyncReport, Error> {
     let mut m = m.clone();
     m.validate()?;
     fs::create_dir_all(ctx.dest.join("dists"))?;
+    let disk = MirrorFs::open(ctx.dest)?;
     clean_staging(&ctx.dest.join("dists"))?;
     let mut cache = HashCache::load(ctx.state_dir);
     let mut report = SyncReport::default();
-    let res = run(&m, ctx, &mut cache, &mut report);
+    let res = run(&m, ctx, &disk, &mut cache, &mut report);
     // Keep what was learnt even when the run failed or was interrupted:
     // what the cache learnt since the run's flush (all of it, on a path
     // that stopped before that) is flushed by the save before the cache
@@ -157,7 +158,7 @@ pub fn sync(m: &HttpMirror, ctx: &Ctx) -> Result<SyncReport, Error> {
     // cache that learnt and lost nothing is not written (as when no
     // dist staged).
     cache.retain(|rel| ctx.dest.join(rel).is_file());
-    let saved = cache.save(ctx.dest);
+    let saved = cache.save(&disk);
     res?;
     saved?;
     Ok(report)
@@ -247,6 +248,7 @@ pub(crate) fn fe(what: &str, e: FetchError) -> DistErr {
 fn run(
     m: &HttpMirror,
     ctx: &Ctx,
+    disk: &MirrorFs,
     cache: &mut HashCache,
     report: &mut SyncReport,
 ) -> Result<(), Error> {
@@ -366,7 +368,7 @@ fn run(
     // of the whole filesystem and waits for every other writer's data
     // on it as well.
     if !staged.is_empty()
-        && let Err(e) = cache.flush(ctx.dest)
+        && let Err(e) = cache.flush(disk)
     {
         remove_staging(&staged, Path::new(""));
         return Err(e);
@@ -447,18 +449,46 @@ fn run(
     cleanup(m, ctx, report, &protect)
 }
 
-/// Flushes the filesystem holding `dir` (one `syncfs`, not an fsync per
-/// file).
-pub fn sync_fs(dir: &Path) -> Result<(), Error> {
+/// The filesystem holding a mirror, opened when a run starts, before
+/// it writes anything: every flush of the run goes through this one
+/// handle. Linux reports a writeback error of a filesystem to a
+/// `syncfs` relative to when the handle was opened, and marks it seen
+/// once reported: a handle opened later, after another `syncfs` of
+/// that filesystem (another mirror's run, `sync -f`) reported the
+/// error, is not told of it, and its flush would say the run's files
+/// are on the disk when they may not be.
+pub struct MirrorFs {
+    dir: PathBuf,
+    file: fs::File,
     #[cfg(test)]
-    crate::testing::flush(dir)?;
-    let d = fs::File::open(dir)?;
-    rustix::fs::syncfs(&d).map_err(|e| {
-        Error::Io(std::io::Error::other(format!(
-            "syncfs {}: {e}",
-            dir.display()
-        )))
-    })
+    handle: usize,
+}
+
+impl MirrorFs {
+    /// Opens the mirror `dir`, which exists, for the flushes of a run.
+    pub fn open(dir: &Path) -> Result<Self, Error> {
+        let file = fs::File::open(dir)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            file,
+            #[cfg(test)]
+            handle: crate::testing::opened(dir),
+        })
+    }
+
+    /// Flushes the filesystem (one `syncfs`, not an fsync per file):
+    /// fails when a write to it failed since the run opened it and no
+    /// flush of the run reported that yet.
+    pub fn flush(&self) -> Result<(), Error> {
+        #[cfg(test)]
+        crate::testing::flush(&self.dir, self.handle)?;
+        rustix::fs::syncfs(&self.file).map_err(|e| {
+            Error::Io(std::io::Error::other(format!(
+                "syncfs {}: {e}",
+                self.dir.display()
+            )))
+        })
+    }
 }
 
 fn remove_staging(staged: &[Staged], extra: &Path) {
@@ -1391,5 +1421,28 @@ mod tests {
         assert_eq!((r.ok(), r.replaced), (true, 1), "{r:#?}");
         assert_eq!(p.vouched(pool), Some(sha256_hex(b"hello 1.0 rebuilt")));
         assert_eq!(p.flushes(), n + 2);
+    }
+
+    /// Every flush of an apt mirror's run goes through one handle of the
+    /// mirror, opened before the run fetched a byte: a write error of
+    /// the run is reported to it even when another syncfs of the same
+    /// filesystem saw it first (a handle opened later would not see it).
+    #[test]
+    fn an_apt_mirror_run_flushes_through_one_handle_opened_first() {
+        let p = Places::new();
+        let pool = "pool/main/h/hello/hello_1.0_amd64.deb";
+        dist(&p, pool, b"hello 1.0");
+        let mut m = HttpMirror::new(&p.url(), &["stable"]);
+        m.retries = 0;
+        let mark = p.mark();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert!(r.ok(), "{r:#?}");
+        p.flushed_through_one_handle(mark, 1);
+        // Rebuilt under its name: two flushes, through the one handle.
+        dist(&p, pool, b"hello 1.0 rebuilt");
+        let mark = p.mark();
+        let r = sync(&m, &p.ctx()).unwrap();
+        assert_eq!((r.ok(), r.replaced), (true, 1), "{r:#?}");
+        p.flushed_through_one_handle(mark, 2);
     }
 }
