@@ -180,7 +180,10 @@ impl Registry {
                     .protocol(&p::oci::Serving)
                     .unlisted()
                     .host(HostClaim::V2),
-                Row::of(pkgpod_pypi::Pypi).hooks(&p::pypi::Hooks),
+                Row::of(pkgpod_pypi::Pypi)
+                    .hooks(&p::pypi::Hooks)
+                    .proxy_rules(&pkgpod_pypi::rules::Rules)
+                    .group_rules(&pkgpod_pypi::rules::Rules),
                 Row::of(pkgpod_npm::Npm)
                     .protocol(&p::npm::Serving)
                     .proxy_rules(&pkgpod_npm::rules::Rules)
@@ -403,8 +406,8 @@ mod tests {
     #[test]
     fn formats_with_proxy_or_group_rules_have_proxies_or_groups() {
         let r = get();
-        assert_eq!(ids(|r| r.proxy_rules.is_some()), set(&["npm"]));
-        assert_eq!(ids(|r| r.group_rules.is_some()), set(&["npm"]));
+        assert_eq!(ids(|r| r.proxy_rules.is_some()), set(&["npm", "pypi"]));
+        assert_eq!(ids(|r| r.group_rules.is_some()), set(&["npm", "pypi"]));
         for row in r.rows() {
             let id = row.format.id();
             assert!(row.proxy_rules.is_none() || row.format.proxy(), "{id}");

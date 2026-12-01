@@ -54,8 +54,9 @@ enum Ask {
     Listing,
     /// The address without its slash: the redirect to the listing.
     Slash,
-    /// pypi's list of projects.
-    PypiRoot,
+    /// The format's list of packages (pypi's projects): the members'
+    /// directories there, merged, as the format's rules answer them.
+    Packages,
     /// npm's or cargo's search: the hits of the members it asks.
     Search,
     /// Not through a group (a member's label).
@@ -69,6 +70,7 @@ impl From<GroupAsk> for Ask {
             GroupAsk::First => Ask::First,
             GroupAsk::Note => Ask::Note,
             GroupAsk::Listing => Ask::Listing,
+            GroupAsk::Packages => Ask::Packages,
             GroupAsk::Slash => Ask::Slash,
             GroupAsk::Search => Ask::Search,
             GroupAsk::Nothing => Ask::Nothing,
@@ -116,15 +118,6 @@ fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
         "maven" if dir_url => Ask::Listing,
         "maven" if rel.is_empty() => Ask::Slash,
         "maven" => maven_key(rel).map_or(Ask::First, Ask::Name),
-        "pypi" => match rel {
-            [] => Ask::Note,
-            [s] if s == "simple" => Ask::PypiRoot,
-            [s, p, ..] if s == "simple" || s == "files" => {
-                Ask::Name(pkgpod_pypi::dist::normalize(p))
-            }
-            _ if label => Ask::Nothing,
-            _ => Ask::First,
-        },
         "cargo" => {
             // A name that is not a crate name is no member's (and a
             // proxy member's upstream is not asked for it).
@@ -292,7 +285,6 @@ fn note(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
 /// client how to read through it, for a format whose rules do not say.
 fn note_lines(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
     let lines = match g.format.as_str() {
-        "pypi" => format!("  pip install --index-url {base}simple/ <project>\n"),
         "cargo" => format!(
             "  # .cargo/config.toml\n  [registries.{}]\n  index = \"sparse+{base}index/\"\n",
             g.name.replace('.', "-")
@@ -724,14 +716,14 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             };
             unread.mark(r)
         }
-        Ask::PypiRoot => {
+        Ask::Packages => {
             if !at.raw_path.ends_with('/') {
                 return axum::response::Redirect::permanent(&format!("{}/", at.raw_path))
                     .into_response();
             }
             let (app2, rel) = (app.clone(), at.rel.clone());
             let dir = format!("{}/", at.rel.join("/"));
-            let (ms, mut unread) = unioned(&Ask::PypiRoot, ms);
+            let (ms, mut unread) = unioned(&Ask::Packages, ms);
             let who: Vec<String> = ms.iter().map(|m| m.repo.name.clone()).collect();
             let read = tokio::task::spawn_blocking(move || {
                 ms.iter()
@@ -762,7 +754,12 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             names.sort();
             names.dedup();
             let line = unread.line();
-            unread.mark(pypi_root(&names, req.headers(), head, line.as_deref()))
+            let list = rules(&g.format)
+                .and_then(|x| x.packages(&names, req.headers(), head, line.as_deref()));
+            unread.mark(match list {
+                Some(r) => r.map(Body::new),
+                None => crate::serving::status(StatusCode::NOT_FOUND),
+            })
         }
         Ask::Search => {
             // Each member for its hits from the first, by GET (its
@@ -804,41 +801,6 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             unread.mark(search_answer(&g.format, hits, &query))
         }
     }
-}
-
-/// pypi's project list (PEP 503 HTML, or PEP 691 JSON when Accept
-/// weighs it first, the HTML named as asked: the form a hosted
-/// repository's page would have, see [`pkgpod_pypi::protocol::Form`]):
-/// at one URL, so it says it varies by Accept; its ETag is of the body
-/// it sends (answered 304 to If-None-Match), and a HEAD has its
-/// headers. `incomplete`, a line of the HTML saying what it may lack.
-fn pypi_root(names: &[String], h: &HeaderMap, head: bool, incomplete: Option<&str>) -> Response {
-    let accept = crate::serving::accept_of(h);
-    let form = pkgpod_pypi::protocol::Form::of(accept.as_deref().unwrap_or(""));
-    let body = if form.is_json() {
-        json!({
-            "meta": {"api-version": "1.1"},
-            "projects": names.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
-        })
-        .to_string()
-    } else {
-        let mut s = String::from(
-            "<!DOCTYPE html>\n<html><head><meta name=\"pypi:repository-version\" content=\"1.1\"><title>Simple index</title></head><body>\n",
-        );
-        if let Some(l) = incomplete {
-            s.push_str(&format!("<p>{}</p>\n", crate::serving::html(l)));
-        }
-        for n in names {
-            let n = crate::serving::html(n);
-            s.push_str(&format!("<a href=\"{n}/\">{n}</a><br>\n"));
-        }
-        s.push_str("</body></html>\n");
-        s
-    };
-    let mut r = pkgpod_proto::reply::document(h, head, form.content_type(), body).map(Body::new);
-    r.headers_mut()
-        .insert(header::VARY, HeaderValue::from_static("Accept"));
-    r
 }
 
 /// A union's directory listing (see [`crate::serving::listing`]) with
@@ -985,7 +947,7 @@ mod tests {
             ask("pypi", &v(&["simple", "Hello_World"]), true),
             Ask::Name("hello-world".into())
         );
-        assert_eq!(ask("pypi", &v(&["simple"]), true), Ask::PypiRoot);
+        assert_eq!(ask("pypi", &v(&["simple"]), true), Ask::Packages);
         assert_eq!(
             ask("cargo", &v(&["index", "he", "ll", "Hello_pod"]), false),
             Ask::Name("hello_pod".into())
@@ -1435,6 +1397,21 @@ mod tests {
         }
     }
 
+    /// pypi's project list of `names` at a group, as its rules answer
+    /// it to a request with headers `h`.
+    fn pypi_root(
+        names: &[String],
+        h: &HeaderMap,
+        head: bool,
+        incomplete: Option<&str>,
+    ) -> Response {
+        let rules = crate::registry::get().group_rules("pypi").unwrap();
+        rules
+            .packages(names, h, head, incomplete)
+            .unwrap()
+            .map(Body::new)
+    }
+
     /// pypi's project list at a group, HTML or JSON as asked: it says
     /// it varies by Accept, has an ETag of the body it sends (answered
     /// 304 to If-None-Match), and a HEAD has the GET's headers.
@@ -1668,6 +1645,47 @@ mod tests {
         }
     }
 
+    /// What each request through a pypi group asks of its members: its
+    /// address the group's note; `simple` the members' project list, with
+    /// its slash or without (then redirected); a project's page or file
+    /// the member that has the project, by its name normalized (one that
+    /// normalizes to nothing too); a label's path nothing; any other the
+    /// first member that answers.
+    #[test]
+    fn pypi_what_a_group_asks() {
+        let name = |n: &str| Ask::Name(n.into());
+        let rows: &[(&[&str], bool, Ask)] = &[
+            (&[], false, Ask::Note),
+            (&[], true, Ask::Note),
+            (&["simple"], true, Ask::Packages),
+            (&["simple"], false, Ask::Packages),
+            (&["simple", "Hello_World"], true, name("hello-world")),
+            (&["simple", "hello-world"], false, name("hello-world")),
+            (&["simple", "Up_Pkg", "x"], true, name("up-pkg")),
+            (&["simple", "index.json"], false, name("index-json")),
+            (&["simple", "a b"], true, name("a b")),
+            (&["simple", "-"], true, name("")),
+            (&["simple", ""], true, name("")),
+            (
+                &["files", "Up_Pkg", "up_pkg-1.0.0-py3-none-any.whl"],
+                false,
+                name("up-pkg"),
+            ),
+            (&["files", "-", "x-1.0.tar.gz"], false, name("")),
+            (&["files", "acme"], true, name("acme")),
+            (&["files"], true, Ask::First),
+            (&["legacy"], true, Ask::First),
+            (&["x", "@y"], false, Ask::First),
+            (&[""], false, Ask::First),
+            (&["@x", "simple"], true, Ask::Nothing),
+            (&["@first", "simple", "hello"], true, Ask::Nothing),
+            (&["@first"], false, Ask::Nothing),
+        ];
+        for (rel, dir_url, want) in rows {
+            assert_eq!(&ask("pypi", &v(rel), *dir_url), want, "{rel:?} {dir_url}");
+        }
+    }
+
     /// A group's union asks, and counts among the members it could not
     /// read, its hosted members and in a listing a files proxy (whose
     /// upstream's listing it reads); a proxy of another format has no
@@ -1682,7 +1700,7 @@ mod tests {
         for (f, a) in [
             ("files", Ask::Listing),
             ("maven", Ask::Listing),
-            ("pypi", Ask::PypiRoot),
+            ("pypi", Ask::Packages),
             ("npm", Ask::Search),
             ("cargo", Ask::Search),
         ] {

@@ -49,38 +49,10 @@ fn rules(format: &str) -> Option<&'static dyn ProxyRules> {
     crate::registry::get().proxy_rules(format)
 }
 
-/// What to ask the upstream for a document in (pypi's JSON).
+/// What to ask the upstream for a document in, as the format's rules
+/// say (pypi's JSON).
 fn accept(format: &str, a: &Asked) -> Option<&'static str> {
-    if let Some(rules) = rules(format) {
-        return rules.accept(a);
-    }
-    (format == "pypi" && a.kind == CacheKind::Meta).then_some("application/vnd.pypi.simple.v1+json")
-}
-
-/// `rel` as a URL against the document at `doc` (`../../files/x`).
-pub fn resolve(doc: &str, rel: &str) -> Option<String> {
-    if rel.starts_with("https://") || rel.starts_with("http://") {
-        return Some(rel.to_string());
-    }
-    let (scheme, rest) = doc.split_once("://")?;
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let mut segs: Vec<&str> = if rel.starts_with('/') {
-        Vec::new()
-    } else {
-        let mut v: Vec<&str> = path.split('/').collect();
-        v.pop();
-        v
-    };
-    for s in rel.trim_start_matches('/').split('/') {
-        match s {
-            ".." => {
-                segs.pop();
-            }
-            "." => {}
-            s => segs.push(s),
-        }
-    }
-    Some(format!("{scheme}://{host}/{}", segs.join("/")))
+    rules(format).and_then(|rules| rules.accept(a))
 }
 
 fn joined(rel: &[String]) -> String {
@@ -214,61 +186,6 @@ fn maven(rel: &[String]) -> Option<Asked> {
     })
 }
 
-/// PyPI's simple API: a project's page (metadata, asked for upstream in
-/// PEP 691 JSON; served as JSON or HTML, its files through here) and its
-/// files (`files/<project>/<file>`, with PEP 658 `.metadata`). A name
-/// that normalizes to nothing (`-`) names no project: it is not asked
-/// for (its page would be the upstream index's `simple//`).
-fn pypi(rel: &[String]) -> Option<Asked> {
-    let a = |path: String, kind, name: String, version: String, count| Asked {
-        path,
-        kind,
-        name,
-        version,
-        count,
-        url: None,
-        expect: None,
-    };
-    match rel {
-        [s, p] if s == "simple" => {
-            let n = pkgpod_pypi::dist::normalize(p);
-            if n.is_empty() {
-                return None;
-            }
-            Some(a(
-                format!("simple/{}/", percent_encode(&n)),
-                CacheKind::Meta,
-                n,
-                String::new(),
-                false,
-            ))
-        }
-        [f, p, file] if f == "files" => {
-            let n = pkgpod_pypi::dist::normalize(p);
-            if n.is_empty() {
-                return None;
-            }
-            let meta = file.ends_with(".metadata");
-            let stem = file.trim_end_matches(".metadata");
-            let version = stem
-                .strip_suffix(".tar.gz")
-                .or_else(|| stem.strip_suffix(".zip"))
-                .and_then(|x| x.rsplit_once('-').map(|y| y.1))
-                .or_else(|| stem.strip_suffix(".whl").and_then(|x| x.split('-').nth(1)))
-                .unwrap_or("")
-                .to_string();
-            Some(a(
-                format!("files/{}/{}", percent_encode(&n), percent_encode(file)),
-                CacheKind::File,
-                n,
-                version,
-                !meta,
-            ))
-        }
-        _ => None,
-    }
-}
-
 /// Cargo's sparse index: a crate's index file (metadata, at the
 /// upstream index's path) and its .crate (a file, from where the
 /// upstream's config.json says, checked against the index's cksum).
@@ -327,7 +244,6 @@ pub fn classify(format: &str, rel: &[String]) -> Option<Asked> {
     match format {
         "go" => go(rel),
         "maven" => maven(rel),
-        "pypi" => pypi(rel),
         "cargo" => cargo(rel),
         "files" => files(rel),
         _ => None,
@@ -373,11 +289,6 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
         }
         let cx = Cx { app, r, up };
         return rules.prepare(&cx, a).await.map_err(Error::Invalid);
-    }
-    if r.format == "pypi" && a.kind == CacheKind::Meta {
-        // The upstream is an index (…/simple/): its project page.
-        a.url = Some(format!("{}{}/", up.base, percent_encode(&a.name)));
-        return Ok(true);
     }
     if r.format == "cargo" && a.kind == CacheKind::Meta {
         // The upstream is a sparse index: the file under it.
@@ -484,63 +395,6 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
             }
             a.url = Some(url);
             Ok(true)
-        }
-        "pypi" => {
-            let have = {
-                let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
-                tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
-                    .await
-                    .map_err(|e| Error::Invalid(e.to_string()))??
-            };
-            if have.is_some_and(|h| h.kind == CacheKind::File) {
-                return Ok(true);
-            }
-            let project = percent_encode(&a.name);
-            let doc_url = format!("{}{project}/", up.base);
-            let doc = Asked {
-                path: format!("simple/{project}/"),
-                kind: CacheKind::Meta,
-                name: a.name.clone(),
-                version: String::new(),
-                count: false,
-                url: Some(doc_url.clone()),
-                expect: None,
-            };
-            let Got::Row(row) = get(app, r, up, &doc).await? else {
-                return Ok(false);
-            };
-            let Some(v) = read_json(r, &row).await else {
-                return Ok(false);
-            };
-            let file = a.path.rsplit('/').next().unwrap_or("").to_string();
-            let file = String::from_utf8_lossy(&crate::serving::percent_decode(&file)).into_owned();
-            let (want, meta) = match file.strip_suffix(".metadata") {
-                Some(f) => (f.to_string(), true),
-                None => (file.clone(), false),
-            };
-            for f in v["files"].as_array().into_iter().flatten() {
-                if f["filename"].as_str() != Some(want.as_str()) {
-                    continue;
-                }
-                let Some(u) = f["url"]
-                    .as_str()
-                    .and_then(|u| resolve(&doc_url, u.split('#').next().unwrap_or(u)))
-                else {
-                    return Ok(false);
-                };
-                let hashes = if meta {
-                    f.get("core-metadata")
-                        .or_else(|| f.get("dist-info-metadata"))
-                } else {
-                    f.get("hashes")
-                };
-                a.expect = hashes
-                    .and_then(|h| h["sha256"].as_str())
-                    .map(|h| Expect::Sha256(h.to_ascii_lowercase()));
-                a.url = Some(if meta { format!("{u}.metadata") } else { u });
-                return Ok(true);
-            }
-            Ok(false)
         }
         _ => Ok(true),
     }
@@ -673,9 +527,6 @@ fn name_doc(format: &str, name: &str) -> Option<String> {
         }
         // Groups name a Maven artifact by its directory.
         "maven" => Some(format!("{}/maven-metadata.xml", encoded(name))),
-        // A name that normalizes to nothing names no project (its
-        // page would be the upstream index's `simple//`).
-        "pypi" => (!name.is_empty()).then(|| format!("simple/{}/", percent_encode(name))),
         // A name that is not a crate name has no index file to ask for.
         "cargo" => pkgpod_cargo::index_file(name).map(|f| format!("index/{}", encoded(&f))),
         _ => None,
@@ -1276,12 +1127,10 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             method == Method::HEAD,
         );
     }
-    // A pypi project's page asked for by a name not normalized: there,
-    // as at a hosted repository (PEP 503), before its upstream is asked
-    // (it is asked for the normalized name alone).
-    if r.format == "pypi"
-        && let Some(to) = pkgpod_pypi::protocol::redirect(&at.rel, &at.raw_path)
-    {
+    // A request the format answers before its upstream is asked (pypi's
+    // project page by a name not normalized: there, as at a hosted
+    // repository, PEP 503).
+    if let Some(to) = rules(&r.format).and_then(|x| x.redirect(&at.rel, &at.raw_path)) {
         return to.map(Body::new);
     }
     // A request read from another path's document, as the format says
@@ -1336,28 +1185,6 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             Made::Reply(res) => res.map(Body::new),
             _ => lost().await,
         };
-    }
-    if r.format == "pypi" && a.kind == CacheKind::Meta {
-        let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
-        let Some(v) = read_json(&r, &row).await else {
-            return text(
-                StatusCode::BAD_GATEWAY,
-                "the upstream's project page is not PEP 691 JSON".into(),
-            );
-        };
-        used(&app, &r.name, &a.path);
-        // JSON or HTML as Accept weighs them, the HTML named as asked:
-        // as at a hosted repository.
-        let accept = crate::serving::accept_of(req.headers());
-        let form = pkgpod_pypi::protocol::Form::of(accept.as_deref().unwrap_or(""));
-        return pypi_page(
-            req.headers(),
-            &v,
-            &base,
-            &a.name,
-            form,
-            method == Method::HEAD,
-        );
     }
     let counts = crate::serving::stats::counts(req.method(), req.headers());
     let file = r.store().path(&sha);
@@ -1441,75 +1268,6 @@ pub async fn prefetch(app: &Arc<App>, r: &RepoInfo, paths: &[String]) -> Result<
         out.push(json!({"path": a.path, "state": state}));
     }
     Ok(out)
-}
-
-/// A project's page from its PEP 691 JSON, its files through here (the
-/// project's name encoded in their links, as a path is), in the `form`
-/// asked for, as a hosted repository's page is answered to a request
-/// with headers `h`: asked for again each time, with an ETag of the
-/// bytes sent (an If-None-Match that names it is answered 304), a HEAD
-/// having the GET's headers; HTML or JSON at one URL, so it says it
-/// varies by Accept, its 304 too.
-fn pypi_page(
-    h: &axum::http::HeaderMap,
-    v: &Value,
-    base: &str,
-    project: &str,
-    form: pkgpod_pypi::protocol::Form,
-    head: bool,
-) -> Response {
-    let html = crate::serving::html;
-    let mut files = Vec::new();
-    let mut links = String::new();
-    for f in v["files"].as_array().into_iter().flatten() {
-        let Some(name) = f["filename"].as_str() else {
-            continue;
-        };
-        let url = format!(
-            "{base}files/{}/{}",
-            percent_encode(project),
-            percent_encode(name)
-        );
-        let mut g = f.clone();
-        g["url"] = json!(url);
-        let sha = f["hashes"]["sha256"].as_str().unwrap_or("");
-        let mut a = format!("<a href=\"{}#sha256={}\"", html(&url), html(sha));
-        if let Some(r) = f["requires-python"].as_str() {
-            a.push_str(&format!(" data-requires-python=\"{}\"", html(r)));
-        }
-        match &f["yanked"] {
-            Value::String(y) => a.push_str(&format!(" data-yanked=\"{}\"", html(y))),
-            Value::Bool(true) => a.push_str(" data-yanked=\"\""),
-            _ => {}
-        }
-        if let Some(m) = f
-            .get("core-metadata")
-            .or_else(|| f.get("dist-info-metadata"))
-            .and_then(|m| m["sha256"].as_str())
-        {
-            a.push_str(&format!(
-                " data-core-metadata=\"sha256={0}\" data-dist-info-metadata=\"sha256={0}\"",
-                html(m)
-            ));
-        }
-        a.push_str(&format!(">{}</a><br/>\n", html(name)));
-        links.push_str(&a);
-        files.push(g);
-    }
-    let body = if form.is_json() {
-        let mut out = v.clone();
-        out["files"] = json!(files);
-        out.to_string()
-    } else {
-        format!(
-            "<!DOCTYPE html>\n<html>\n<head><meta name=\"pypi:repository-version\" content=\"1.0\"><title>Links for {0}</title></head>\n<body>\n<h1>Links for {0}</h1>\n{links}</body>\n</html>\n",
-            html(project)
-        )
-    };
-    let mut r = pkgpod_proto::reply::document(h, head, form.content_type(), body).map(Body::new);
-    r.headers_mut()
-        .insert(header::VARY, HeaderValue::from_static("Accept"));
-    r
 }
 
 fn text(st: StatusCode, m: String) -> Response {
@@ -2334,18 +2092,6 @@ pub(crate) mod tests {
 
     #[test]
     fn urls_and_pypi() {
-        assert_eq!(
-            resolve("http://h/py/simple/foo/", "../../files/foo/foo-1.0.whl").as_deref(),
-            Some("http://h/py/files/foo/foo-1.0.whl")
-        );
-        assert_eq!(
-            resolve("http://h/a/b", "/x/y").as_deref(),
-            Some("http://h/x/y")
-        );
-        assert_eq!(
-            resolve("http://h/a/", "https://o/z").as_deref(),
-            Some("https://o/z")
-        );
         let a = classify("pypi", &v(&["simple", "Foo.Bar"])).unwrap();
         assert_eq!(
             (a.kind, a.name.as_str(), a.path.as_str()),
@@ -2368,6 +2114,39 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!a.count);
+    }
+
+    /// A pypi proxy's project page from its upstream's PEP 691 JSON
+    /// `page`, as its rules make it for a request with headers `h` whose
+    /// Accept asks for `form` (the type it is then sent as), at `base`.
+    fn pypi_page(
+        h: &axum::http::HeaderMap,
+        page: &Value,
+        base: &str,
+        project: &str,
+        form: pkgpod_pypi::protocol::Form,
+        head: bool,
+    ) -> Response {
+        let rules = crate::registry::get().proxy_rules("pypi").unwrap();
+        let a = classify("pypi", &v(&["simple", project])).unwrap();
+        let mut h = h.clone();
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static(form.content_type()),
+        );
+        let bytes = page.to_string();
+        let doc = Doc {
+            bytes: bytes.as_bytes(),
+            view: false,
+            base,
+            headers: &h,
+            head,
+        };
+        let Made::Reply(r) = rules.make(&a, doc) else {
+            panic!("no page");
+        };
+        assert_eq!(r.headers()[header::CONTENT_TYPE], form.content_type());
+        r.map(Body::new)
     }
 
     /// A proxy's pypi project page, HTML or JSON as asked, says that it
@@ -2527,6 +2306,149 @@ pub(crate) mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What each request is, as a pypi proxy asks its upstream for it:
+    /// its kind, project (normalized), cache path, version and whether
+    /// it counts; the project and the file encoded in the path, a
+    /// `.metadata` (PEP 658) not counted. A name that normalizes to
+    /// nothing, the project list, a label's path and any other are
+    /// nothing to ask. A project's page is asked for in PEP 691 JSON.
+    #[test]
+    fn pypi_what_a_proxy_asks() {
+        let file = CacheKind::File;
+        let meta = CacheKind::Meta;
+        // Kind, project, cache path, version, counted.
+        type Is = (CacheKind, &'static str, &'static str, &'static str, bool);
+        let rows: &[(&[&str], Option<Is>)] = &[
+            (
+                &["simple", "hello"],
+                Some((meta, "hello", "simple/hello/", "", false)),
+            ),
+            (
+                &["simple", "Up_Pkg"],
+                Some((meta, "up-pkg", "simple/up-pkg/", "", false)),
+            ),
+            (
+                &["simple", "Foo..Bar"],
+                Some((meta, "foo-bar", "simple/foo-bar/", "", false)),
+            ),
+            (
+                &["simple", "a b"],
+                Some((meta, "a b", "simple/a%20b/", "", false)),
+            ),
+            (
+                &["simple", "h%llo"],
+                Some((meta, "h%llo", "simple/h%25llo/", "", false)),
+            ),
+            (
+                &["simple", "a?b"],
+                Some((meta, "a?b", "simple/a%3Fb/", "", false)),
+            ),
+            (
+                &["simple", "-acme-"],
+                Some((meta, "acme", "simple/acme/", "", false)),
+            ),
+            (&["simple", "-"], None),
+            (&["simple", "_."], None),
+            (&["simple", ""], None),
+            (&["simple"], None),
+            (&["simple", "hello", ""], None),
+            (&["simple", "hello", "index.json"], None),
+            (
+                &["files", "Hello_World", "Hello_World-1.0.0.tar.gz"],
+                Some((
+                    file,
+                    "hello-world",
+                    "files/hello-world/Hello_World-1.0.0.tar.gz",
+                    "1.0.0",
+                    true,
+                )),
+            ),
+            (
+                &["files", "up-pkg", "up_pkg-1.0.0-py3-none-any.whl"],
+                Some((
+                    file,
+                    "up-pkg",
+                    "files/up-pkg/up_pkg-1.0.0-py3-none-any.whl",
+                    "1.0.0",
+                    true,
+                )),
+            ),
+            (
+                &["files", "up-pkg", "up_pkg-1.0.0-py3-none-any.whl.metadata"],
+                Some((
+                    file,
+                    "up-pkg",
+                    "files/up-pkg/up_pkg-1.0.0-py3-none-any.whl.metadata",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                &["files", "acme", "acme-1.0.whl.metadata.metadata"],
+                Some((
+                    file,
+                    "acme",
+                    "files/acme/acme-1.0.whl.metadata.metadata",
+                    "1.0",
+                    false,
+                )),
+            ),
+            (
+                &["files", "hello", "hello-1.0.zip"],
+                Some((file, "hello", "files/hello/hello-1.0.zip", "1.0", true)),
+            ),
+            (
+                &["files", "hello", "nope.whl"],
+                Some((file, "hello", "files/hello/nope.whl", "", true)),
+            ),
+            (
+                &["files", "hello", "hello 1.0.tar.gz"],
+                Some((file, "hello", "files/hello/hello%201.0.tar.gz", "", true)),
+            ),
+            (
+                &["files", "a#b", "a#b-1.0.tar.gz"],
+                Some((file, "a#b", "files/a%23b/a%23b-1.0.tar.gz", "1.0", true)),
+            ),
+            (
+                &["files", "hello", ""],
+                Some((file, "hello", "files/hello/", "", true)),
+            ),
+            (&["files", "-", "x-1.0.tar.gz"], None),
+            (&["files", "", "x-1.0.tar.gz"], None),
+            (&["files", "hello"], None),
+            (&["files"], None),
+            (&["files", "hello", "x", "hello-1.0.tar.gz"], None),
+            (&["@x", "simple"], None),
+            (&["@first", "simple", "hello"], None),
+            (&["legacy"], None),
+            (&[""], None),
+            (&[], None),
+        ];
+        for (rel, want) in rows {
+            let got = classify("pypi", &v(rel)).map(|a| {
+                assert_eq!((&a.url, &a.expect), (&None, &None), "{rel:?}");
+                (a.kind, a.name, a.path, a.version, a.count)
+            });
+            let want = want.map(|(k, n, p, ver, c)| (k, n.into(), p.into(), ver.into(), c));
+            assert_eq!(got, want, "{rel:?}");
+        }
+        for (name, doc) in [
+            ("hello", Some("simple/hello/")),
+            ("a b", Some("simple/a%20b/")),
+            ("a?b", Some("simple/a%3Fb/")),
+            ("", None),
+        ] {
+            assert_eq!(name_doc("pypi", name).as_deref(), doc, "{name}");
+        }
+        let page = classify("pypi", &v(&["simple", "hello"])).unwrap();
+        assert_eq!(
+            accept("pypi", &page),
+            Some("application/vnd.pypi.simple.v1+json")
+        );
+        let f = classify("pypi", &v(&["files", "hello", "hello-1.0.zip"])).unwrap();
+        assert_eq!(accept("pypi", &f), None);
     }
 
     /// A pypi project name that normalizes to nothing (`-`, `_.`) names

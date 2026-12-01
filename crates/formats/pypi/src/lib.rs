@@ -24,6 +24,7 @@
 
 pub mod dist;
 pub mod protocol;
+pub mod rules;
 
 use std::collections::BTreeMap;
 

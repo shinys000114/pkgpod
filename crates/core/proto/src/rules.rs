@@ -96,6 +96,13 @@ pub trait ProxyRules: Send + Sync {
     fn view<'r>(&self, _rel: &'r [String]) -> Option<&'r [String]> {
         None
     }
+    /// The answer to a request at `rel` (its path as asked, `raw_path`)
+    /// before anything is classified or asked of the upstream, where
+    /// the format has one: a redirect to where the format names what is
+    /// asked (pypi's project page by its name normalized).
+    fn redirect(&self, _rel: &[String], _raw_path: &str) -> Option<Response> {
+        None
+    }
     /// What to ask the upstream for `a` in (an Accept header).
     fn accept(&self, _a: &Asked) -> Option<&'static str> {
         None
@@ -142,6 +149,11 @@ pub enum GroupAsk {
     Note,
     /// A directory listing: the entries of the members it asks.
     Listing,
+    /// The format's list of packages: the names of the directories the
+    /// members it asks have there, merged, as the format answers them
+    /// ([`GroupRules::packages`]); without its slash, the redirect to
+    /// it.
+    Packages,
     /// The address without its slash: the redirect to the listing.
     Slash,
     /// A search: the hits of the members it asks, merged.
@@ -163,6 +175,19 @@ pub trait GroupRules: Send + Sync {
     /// The answer to a write at `rel` in the format's words, where the
     /// format has one (else the group's own refusal).
     fn own_write(&self, _rel: &[String]) -> Option<Response> {
+        None
+    }
+    /// The list of packages `names` (sorted, each once) as the format
+    /// answers it to a request with headers `h` (a HEAD if `head`);
+    /// `incomplete`, words that say what it may lack, where some member
+    /// could not be read. None where the format has no such list.
+    fn packages(
+        &self,
+        _names: &[String],
+        _h: &HeaderMap,
+        _head: bool,
+        _incomplete: Option<&str>,
+    ) -> Option<Response> {
         None
     }
     /// The query a member's search is asked with, of the caller's
