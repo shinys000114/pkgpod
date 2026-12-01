@@ -428,6 +428,17 @@ mod tests {
             ids(|r| r.group_rules.is_some()),
             set(&["npm", "pypi", "cargo", "go", "maven", "files"])
         );
+        // And the other way: every format with proxies or groups has
+        // the rules the proxy and group serving ask (it has no format
+        // names of its own), but oci.
+        assert_eq!(
+            ids(|r| r.format.proxy() && r.proxy_rules.is_none()),
+            set(&["oci"])
+        );
+        assert_eq!(
+            ids(|r| r.format.groups() && r.group_rules.is_none()),
+            set(&["oci"])
+        );
         for row in r.rows() {
             let id = row.format.id();
             assert!(row.proxy_rules.is_none() || row.format.proxy(), "{id}");

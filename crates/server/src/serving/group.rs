@@ -86,11 +86,6 @@ fn rules(format: &str) -> Option<&'static dyn GroupRules> {
     crate::registry::get().group_rules(format)
 }
 
-/// What a request is, for a format, as its rules say.
-fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
-    rules(format).map_or(Ask::Nothing, |rules| rules.ask(rel, dir_url).into())
-}
-
 /// The members a caller reads through the group, in order.
 fn members(app: &App, at: &At) -> Vec<Served> {
     let g = &at.served.repo;
@@ -217,33 +212,14 @@ fn note(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
     ))
 }
 
-/// The query a member's search is asked with, as the format's rules
-/// say: the caller's without its paging, from the first hit, as many as
-/// the member answers at once.
-fn member_query(format: &str, query: &str) -> String {
-    rules(format).map_or_else(|| query.to_string(), |rules| rules.member_query(query))
-}
-
-/// The search's answer: `hits` merged from the members, `total` of
-/// them, cut to the caller's page; revalidated, as a hosted search's
-/// is (a publish to a member changes it).
-fn search_answer(format: &str, hits: Vec<Value>, query: &str) -> Response {
-    let body = rules(format).map_or(Value::Null, |rules| rules.search_answer(hits, query));
+/// The search's answer `body`, the members' hits merged and cut to the
+/// caller's page as the format's rules say; revalidated, as a hosted
+/// search's is (a publish to a member changes it).
+fn search_answer(body: Value) -> Response {
     let mut r = axum::Json(body).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     r
-}
-
-/// The hits of a member's answer `v` to a search.
-fn search_hits<'v>(format: &str, v: &'v Value) -> &'v [Value] {
-    rules(format).map_or(&[], |rules| rules.hits(v))
-}
-
-/// What names a search's hit `h`: of two with the same, the first
-/// member's is kept.
-fn hit_name<'v>(format: &str, h: &'v Value) -> &'v Value {
-    rules(format).map_or(h, |rules| rules.hit_name(h))
 }
 
 fn text(st: StatusCode, m: String) -> Response {
@@ -443,7 +419,12 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         return refusal(r).await;
     }
     let query = req.uri().query().unwrap_or("").to_string();
-    let a = ask(&g.format, &at.rel, at.raw_path.ends_with('/'));
+    // What the request is, as the format's rules say (a format with
+    // none: nothing through a group).
+    let own = rules(&g.format);
+    let a = own.map_or(Ask::Nothing, |x| {
+        x.ask(&at.rel, at.raw_path.ends_with('/')).into()
+    });
     let (app2, at2) = (app.clone(), at.clone());
     let ms = tokio::task::spawn_blocking(move || members(&app2, &at2))
         .await
@@ -478,7 +459,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 headers: req.headers(),
                 head,
             };
-            match rules(&g.format).and_then(|x| x.own(&at.rel, o)) {
+            match own.and_then(|x| x.own(&at.rel, o)) {
                 Some(r) => r.map(Body::new),
                 None => refusal(crate::serving::status(StatusCode::NOT_FOUND)).await,
             }
@@ -607,8 +588,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             names.sort();
             names.dedup();
             let line = unread.line();
-            let list = rules(&g.format)
-                .and_then(|x| x.packages(&names, req.headers(), head, line.as_deref()));
+            let list = own.and_then(|x| x.packages(&names, req.headers(), head, line.as_deref()));
             unread.mark(match list {
                 Some(r) => r.map(Body::new),
                 None => crate::serving::status(StatusCode::NOT_FOUND),
@@ -617,9 +597,12 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         Ask::Search => {
             // Each member for its hits from the first, by GET (its
             // body is read, a HEAD's too): the caller's page is cut
-            // from the merge, whose count is the total.
+            // from the merge, whose count is the total. The query
+            // each is asked with, as the format's rules say: the
+            // caller's without its paging, from the first hit, as many
+            // as the member answers at once.
             let mut parts = again.uri.clone().into_parts();
-            let q = member_query(&g.format, &query);
+            let q = own.map_or_else(|| query.clone(), |x| x.member_query(&query));
             parts.path_and_query = format!("{}?{q}", again.uri.path()).parse().ok();
             let asked = Again {
                 method: Method::GET,
@@ -644,14 +627,19 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                         continue;
                     }
                 };
-                for h in search_hits(&g.format, &v) {
-                    let name = |h| hit_name(&g.format, h);
+                // Its hits, as the format's rules read them; of two
+                // that the rules name the same, the first member's is
+                // kept.
+                let found = own.map_or(&[][..], |x| x.hits(&v));
+                for h in found {
+                    let name = |h| own.map_or(h, |x| x.hit_name(h));
                     if !hits.iter().any(|o| name(o) == name(h)) {
                         hits.push(h.clone());
                     }
                 }
             }
-            unread.mark(search_answer(&g.format, hits, &query))
+            let body = own.map_or(Value::Null, |x| x.search_answer(hits, &query));
+            unread.mark(search_answer(body))
         }
     }
 }
@@ -781,6 +769,25 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// What a request is, for a format, as its rules in the registry
+    /// say (a format with none: nothing through a group).
+    fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
+        rules(format).map_or(Ask::Nothing, |rules| rules.ask(rel, dir_url).into())
+    }
+
+    /// The query a member's search is asked with, as the format's rules
+    /// in the registry say.
+    fn member_query(format: &str, query: &str) -> String {
+        rules(format).map_or_else(|| query.to_string(), |rules| rules.member_query(query))
+    }
+
+    /// The search's answer to `query` of the merged `hits`, as the
+    /// format's rules in the registry cut it, as the group sends it.
+    fn search_answer(format: &str, hits: Vec<Value>, query: &str) -> Response {
+        let body = rules(format).map_or(Value::Null, |rules| rules.search_answer(hits, query));
+        super::search_answer(body)
     }
 
     #[test]

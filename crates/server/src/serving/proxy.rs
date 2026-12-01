@@ -33,10 +33,10 @@ use serde_json::{Value, json};
 use crate::serving::{At, percent_encode, status};
 use crate::{App, Error, Result, Served};
 
-/// Formats whose proxies are served, in the order a refusal names them:
-/// which they are is the registry's (`Format::proxy`), and a test holds
-/// the two the same.
-pub const LISTED: &[&str] = &["go", "maven", "npm", "pypi", "cargo", "oci", "files"];
+/// The order a refusal names the formats with proxies in, which is not
+/// the registry's: which formats they are is the registry's
+/// (`Format::proxy`), and a test holds the two sets the same.
+pub(crate) const LISTED: &[&str] = &["go", "maven", "npm", "pypi", "cargo", "oci", "files"];
 
 /// Largest file fetched.
 pub const MAX_FILE: u64 = 4 << 30;
@@ -56,22 +56,11 @@ pub(crate) fn file_server(format: &str) -> bool {
     rules(format).is_some_and(|rules| rules.file_server())
 }
 
-/// What to ask the upstream for a document in, as the format's rules
-/// say (pypi's JSON).
-fn accept(format: &str, a: &Asked) -> Option<&'static str> {
-    rules(format).and_then(|rules| rules.accept(a))
-}
-
 fn joined(rel: &[String]) -> String {
     rel.iter()
         .map(|s| percent_encode(s))
         .collect::<Vec<_>>()
         .join("/")
-}
-
-/// What a request is, for a format, as its rules say.
-pub fn classify(format: &str, rel: &[String]) -> Option<Asked> {
-    rules(format)?.classify(rel)
 }
 
 /// Before a file is fetched: where it is and what it must hash to, as
@@ -191,11 +180,6 @@ fn hash_file(p: &std::path::Path, e: &Expect) -> std::io::Result<bool> {
             Ok(h.finalize().as_slice() == want.as_slice())
         }
     }
-}
-
-/// The metadata that says whether the upstream has package `name`.
-fn name_doc(format: &str, name: &str) -> Option<String> {
-    rules(format)?.name_doc(name)
 }
 
 /// A proxy's settings.
@@ -522,7 +506,9 @@ async fn get(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &Asked) -> Result<G
         .clone()
         .unwrap_or_else(|| format!("{}{}", up.base, a.path));
     let mut req = client().get(&url);
-    if let Some(a) = accept(&r.format, a) {
+    // What to ask the upstream for a document in, as the format's
+    // rules say (pypi's JSON).
+    if let Some(a) = rules(&r.format).and_then(|x| x.accept(a)) {
         req = req.header(header::ACCEPT, a);
     }
     if let Some(row) = &stale {
@@ -698,12 +684,15 @@ pub async fn has_name(app: &Arc<App>, m: &Served, name: &str) -> Has {
         Ok(u) => u,
         Err(e) => return Has::Failed(e.to_string()),
     };
-    let Some(path) = name_doc(&m.repo.format, name) else {
+    // The metadata that says whether the upstream has it, as the
+    // format's rules say.
+    let own = rules(&m.repo.format);
+    let Some(path) = own.and_then(|x| x.name_doc(name)) else {
         return Has::No;
     };
     // The name the proxy (and its exclude list) knows it by, as its
     // format's rules say (Maven's groupId:artifactId of a directory).
-    let Some(name) = rules(&m.repo.format).and_then(|x| x.proxy_name(name)) else {
+    let Some(name) = own.and_then(|x| x.proxy_name(name)) else {
         return Has::No;
     };
     if up.excluded(&name) {
@@ -806,7 +795,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     // that is (kept, renewed, never asked for an excluded name).
     let own = rules(&r.format);
     let view = own.and_then(|own| own.view(&at.rel));
-    let Some(mut a) = classify(&r.format, view.unwrap_or(&at.rel)) else {
+    let Some(mut a) = own.and_then(|own| own.classify(view.unwrap_or(&at.rel))) else {
         return lost().await;
     };
     let up = match Upstream::of(&r) {
@@ -908,7 +897,7 @@ pub async fn prefetch(app: &Arc<App>, r: &RepoInfo, paths: &[String]) -> Result<
             out.push(json!({"path": p, "state": REFUSED_PATH}));
             continue;
         };
-        let Some(mut a) = classify(&r.format, &rel) else {
+        let Some(mut a) = rules(&r.format).and_then(|x| x.classify(&rel)) else {
             out.push(json!({"path": p, "state": "not a file or document of this format"}));
             continue;
         };
@@ -976,7 +965,7 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         let query = req.uri().query().unwrap_or("");
         return files_listing(&app, &r, &up, &at, query, head).await;
     }
-    let Some(a) = classify(&r.format, &at.rel) else {
+    let Some(a) = rules(&r.format).and_then(|x| x.classify(&at.rel)) else {
         return status(StatusCode::NOT_FOUND);
     };
     if up.excluded(&a.name) {
@@ -1756,6 +1745,24 @@ pub(crate) mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// What a request is, for a format, as its rules in the registry
+    /// say.
+    fn classify(format: &str, rel: &[String]) -> Option<Asked> {
+        rules(format)?.classify(rel)
+    }
+
+    /// What the upstream is asked for a document in, as the format's
+    /// rules in the registry say.
+    fn accept(format: &str, a: &Asked) -> Option<&'static str> {
+        rules(format).and_then(|rules| rules.accept(a))
+    }
+
+    /// The metadata that says whether the upstream has package `name`,
+    /// as the format's rules in the registry say.
+    fn name_doc(format: &str, name: &str) -> Option<String> {
+        rules(format)?.name_doc(name)
     }
 
     #[test]
