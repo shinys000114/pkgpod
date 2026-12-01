@@ -107,7 +107,7 @@ CREATE TABLE format_state (
     value BLOB NOT NULL,
     created INTEGER NOT NULL,
     expires INTEGER,
-    PRIMARY KEY (format, repo, key)
+    PRIMARY KEY (repo, format, key)
 ) WITHOUT ROWID;
 -- Downloads by repository, day (days since 1970), package and version.
 CREATE TABLE downloads (
