@@ -339,7 +339,7 @@ forgetting the cache for a new upstream holds too. A path the
 classifier makes nothing of (a go module path with an `@` segment, a
 lone npm `@scope`) is answered 404, and the upstream is not asked. A
 cargo proxy's `index/config.json` is its own, made as a cargo group's
-is (`group::cargo_config`).
+is (`pkgpod_cargo::rules::config`).
 `pkgpod cache` lists, pins, unpins, evicts and prefetches. Proxies take
 no uploads, refusing a write in their own words, which name no
 upstream, and have no versions.
@@ -378,8 +378,9 @@ the search and its query), but once a while per group and member
 were read, the answer says how many could not be
 (`Pkgpod-Incomplete`). What a group makes itself names no member: its
 note at the address of an npm, pypi, cargo or go group
-(`group::note`), cargo's `config.json` (`group::cargo_config`), and
-its listings and pypi's project list; all but the note have an ETag of
+(`GroupRules::note`), cargo's `config.json`
+(`pkgpod_cargo::rules::config`), and its listings and pypi's project
+list; all but the note have an ETag of
 what they send (`union_listing`, and `pkgpod_proto::reply::document`,
 which answers a proxy's npm packument and pypi project page and a
 hosted npm packument too).
