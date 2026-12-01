@@ -106,6 +106,10 @@ pub struct Row {
     /// What it says of its trees' files, which the tree serving asks
     /// (its Cache-Control rows, …).
     pub tree: TreeRules,
+    /// The most an upload by PUT to its trees takes, in bytes: its own
+    /// limit on a file it takes in where it has one (it refuses more),
+    /// else any upload's. The body is refused as it passes it.
+    pub put_max: u64,
     /// What it answers itself in its trees, if anything.
     pub(crate) tree_hooks: Option<&'static dyn TreeHooks>,
     /// What it says of its proxies' requests, if its proxies are the
@@ -128,6 +132,7 @@ impl Row {
             browsable: true,
             claim: None,
             tree: TreeRules::DEFAULT,
+            put_max: pkgpod_proto::body::MAX_UPLOAD,
             tree_hooks: None,
             proxy_rules: None,
             group_rules: None,
@@ -137,6 +142,10 @@ impl Row {
 
     fn tree(self, tree: TreeRules) -> Row {
         Row { tree, ..self }
+    }
+
+    fn put_max(self, put_max: u64) -> Row {
+        Row { put_max, ..self }
     }
 
     fn hooks(self, hooks: &'static dyn TreeHooks) -> Row {
@@ -228,15 +237,20 @@ impl Registry {
                     .protocol(&p::go::Serving)
                     .proxy_rules(&pkgpod_go::rules::Rules)
                     .group_rules(&pkgpod_go::rules::Rules)
-                    .unlisted(),
-                Row::of(pkgpod_apk::Apk).tree(pkgpod_apk::TREE),
+                    .unlisted()
+                    .put_max(pkgpod_go::MAX_ZIP),
+                Row::of(pkgpod_apk::Apk)
+                    .tree(pkgpod_apk::TREE)
+                    .put_max(pkgpod_apk::MAX_APK),
                 Row::of(pkgpod_rpm::Rpm)
                     .protocol(&p::rpm::Serving)
-                    .tree(pkgpod_rpm::TREE),
+                    .tree(pkgpod_rpm::TREE)
+                    .put_max(pkgpod_rpm::MAX_RPM),
                 Row::of(pkgpod_helm::Helm)
                     .protocol(&p::helm::Serving)
                     .refusals(&pkgpod_helm::protocol::Refusals)
-                    .tree(pkgpod_helm::TREE),
+                    .tree(pkgpod_helm::TREE)
+                    .put_max(pkgpod_helm::MAX_CHART),
                 Row::of(pkgpod_maven::Maven)
                     .tree(pkgpod_maven::TREE)
                     .proxy_rules(&pkgpod_maven::rules::Rules)
@@ -244,25 +258,36 @@ impl Registry {
                 Row::of(pkgpod_gems::Gems)
                     .protocol(&p::gems::Serving)
                     .refusals(&pkgpod_gems::protocol::Refusals)
-                    .tree(pkgpod_gems::TREE),
-                Row::of(pkgpod_arch::Arch).tree(pkgpod_arch::TREE),
+                    .tree(pkgpod_gems::TREE)
+                    .put_max(pkgpod_gems::MAX_GEM),
+                Row::of(pkgpod_arch::Arch)
+                    .tree(pkgpod_arch::TREE)
+                    .put_max(pkgpod_arch::MAX_PKG),
                 Row::of(pkgpod_nuget::Nuget)
                     .protocol(&p::nuget::Serving)
                     .unlisted(),
                 Row::of(pkgpod_composer::Composer)
                     .protocol(&p::composer::Serving)
-                    .unlisted(),
-                Row::of(pkgpod_conda::Conda).tree(pkgpod_conda::TREE),
-                Row::of(pkgpod_cran::Cran).tree(pkgpod_cran::TREE),
+                    .unlisted()
+                    .put_max(pkgpod_composer::MAX_ZIP),
+                Row::of(pkgpod_conda::Conda)
+                    .tree(pkgpod_conda::TREE)
+                    .put_max(pkgpod_conda::MAX_PKG),
+                Row::of(pkgpod_cran::Cran)
+                    .tree(pkgpod_cran::TREE)
+                    .put_max(pkgpod_cran::MAX_PKG),
                 Row::of(pkgpod_pub::Pub)
                     .protocol(&p::pub_api::Serving)
                     .refusals(&pkgpod_pub::protocol::Refusals)
                     .unlisted(),
-                Row::of(pkgpod_ipk::Ipk).tree(pkgpod_ipk::TREE),
+                Row::of(pkgpod_ipk::Ipk)
+                    .tree(pkgpod_ipk::TREE)
+                    .put_max(pkgpod_ipk::MAX_PKG),
                 Row::of(pkgpod_terraform::Terraform)
                     .protocol(&p::terraform::Serving)
                     .unlisted()
-                    .host(HostClaim::TerraformDiscovery),
+                    .host(HostClaim::TerraformDiscovery)
+                    .put_max(pkgpod_terraform::MAX_PKG),
                 Row::of(pkgpod_galaxy::Galaxy)
                     .protocol(&p::galaxy::Serving)
                     .refusals(&pkgpod_galaxy::protocol::Refusals)
@@ -311,6 +336,13 @@ impl Registry {
     /// nothing).
     pub fn tree(&self, id: &str) -> &TreeRules {
         self.row(id).map_or(&TreeRules::DEFAULT, |r| &r.tree)
+    }
+
+    /// The most an upload by PUT to `id`'s trees takes ([`Row::put_max`];
+    /// a format not compiled in: any upload's).
+    pub fn put_max(&self, id: &str) -> u64 {
+        self.row(id)
+            .map_or(pkgpod_proto::body::MAX_UPLOAD, |r| r.put_max)
     }
 
     /// What `id`'s format answers itself in its trees, if anything.
@@ -699,6 +731,53 @@ mod tests {
             let row = get().row(&name).unwrap();
             assert_eq!(says(&row.tree), declared, "{name}");
         }
+    }
+
+    /// A format whose ingest refuses a file past a size of its own
+    /// (`if up.size > MAX_X`) has that size as the most a PUT to its
+    /// trees takes, so that such a body is refused as it comes, not
+    /// stored whole first; where its protocol answers every PUT, its
+    /// trees take none and the row says any upload's.
+    #[test]
+    fn put_max_is_the_formats_own_limit() {
+        for (name, dir) in crates() {
+            let lib = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+            let own = lib
+                .split("if up.size > ")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+                .map(|c| {
+                    let decl = format!("const {c}: u64 = ");
+                    let v = lib.split(&decl).nth(1).unwrap().split(';').next().unwrap();
+                    let (a, b) = v.split_once(" << ").unwrap();
+                    a.trim().parse::<u64>().unwrap() << b.trim().parse::<u32>().unwrap()
+                });
+            let row = get().row(&name).unwrap();
+            let tree_puts = row
+                .serving
+                .is_none_or(|p| !p.claims(&Method::PUT, &["x.bin".to_string()]));
+            let want = match own {
+                Some(n) if tree_puts => n,
+                _ => pkgpod_proto::body::MAX_UPLOAD,
+            };
+            assert_eq!(row.put_max, want, "{name}");
+        }
+        assert_eq!(
+            ids(|r| r.put_max < pkgpod_proto::body::MAX_UPLOAD),
+            set(&[
+                "go",
+                "apk",
+                "rpm",
+                "helm",
+                "gems",
+                "arch",
+                "composer",
+                "conda",
+                "cran",
+                "ipk",
+                "terraform",
+            ])
+        );
     }
 
     /// Each row holds its own crate's rules, not another format's: the

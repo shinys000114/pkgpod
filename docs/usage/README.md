@@ -267,7 +267,9 @@ moves an existing label; `pkgpod unlabel ppa release-1`). A labelled
 version is kept whatever `keep_versions` says, and is served as it was
 at its own address: `<address>@<label>/`, for example
 `https://pkg.example.org/ppa/@release-1/`. A version number works there
-too (`@12/`). Mirrors, groups and proxies have no versions, so no such
+too (`@12/`). Such an address is read only: an upload to it is refused
+before its body is read (405; 404 where the label is not there).
+Mirrors, groups and proxies have no versions, so no such
 addresses; OCI registries have versions and labels but no snapshot
 addresses (image names cannot carry them).
 

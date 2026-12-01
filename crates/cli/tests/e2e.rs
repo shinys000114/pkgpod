@@ -25277,6 +25277,283 @@ fn composer_one_version_however_spelt() {
     assert_eq!(beta[0]["version"], "1.0.0-beta1", "{p2}");
 }
 
+/// The files of `s`'s stores (blobs, and uploads being written), with
+/// their sizes: what a refused upload leaves as it was.
+fn store_files(s: &Server) -> Vec<(PathBuf, u64)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![s.dir.path().join("data")];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.components().any(|c| c.as_os_str() == "store") {
+                out.push((p, e.metadata().map(|m| m.len()).unwrap_or(0)));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A PUT under a label's path is refused before its body is read: a
+/// labelled version is read only (405, an anonymous caller asked to log
+/// in first), a label not there is not found (404, as a read of it
+/// is). Nothing of the body is stored and no version gets a package;
+/// the repository's own address takes uploads as before.
+#[test]
+fn tree_gate_label_puts_are_refused_before_their_body() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "php",
+        "-f",
+        "composer",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&["repo", "create", "f", "-f", "files", "-s", "public=true"])
+        .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "php,f", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let rtok = s
+        .cli(&["token", "create", "ro", "--repos", "php,f"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let work = s.dir.path().join("treegate");
+    let zip = |name: &str| {
+        let d = work.join(name).join("pkg");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("composer.json"),
+            format!(r#"{{"name": "acme/{name}"}}"#),
+        )
+        .unwrap();
+        let zip = work.join(format!("{name}.zip"));
+        let ok = Command::new("zip")
+            .arg("-qr")
+            .arg(&zip)
+            .arg("pkg")
+            .current_dir(work.join(name))
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        std::fs::read(zip).unwrap()
+    };
+    let c = reqwest::blocking::Client::new();
+    let put = |path: &str, token: Option<&str>, body: Vec<u8>| {
+        let mut b = c.put(s.url(path)).body(body);
+        if let Some(t) = token {
+            b = b.basic_auth("token", Some(t));
+        }
+        let r = b.send().unwrap();
+        let challenge = r.headers().contains_key("www-authenticate");
+        (r.status().as_u16(), challenge, r.text().unwrap())
+    };
+    let (st, _, out) = put("/php/upload?version=1.0.0", Some(&tok), zip("hello"));
+    assert_eq!(st, 201, "{out}");
+    let (st, _, out) = put("/f/a.txt", Some(&tok), b"a".to_vec());
+    assert_eq!(st, 201, "{out}");
+    s.cli(&["label", "php", "first"]).unwrap();
+    s.cli(&["label", "f", "first"]).unwrap();
+    let before = store_files(&s);
+    let l = zip("l");
+    // (path, a writer's, a reader's, an anonymous caller's)
+    for (path, writer, reader, anon) in [
+        ("/php/@first/l.zip?version=1.0.0", 405, 405, 401),
+        ("/php/@nope/l.zip?version=1.0.0", 404, 404, 404),
+        ("/php/@1/l.zip?version=1.0.0", 405, 405, 401),
+        ("/f/@first/b.txt", 405, 405, 401),
+        ("/f/@nope/b.txt", 404, 404, 404),
+    ] {
+        for (who, token, want) in [
+            ("writer", Some(tok.as_str()), writer),
+            ("reader", Some(rtok.as_str()), reader),
+            ("anonymous", None, anon),
+        ] {
+            let (st, challenge, out) = put(path, token, l.clone());
+            assert_eq!((st, challenge), (want, want == 401), "{path} {who}: {out}");
+        }
+    }
+    assert_eq!(store_files(&s), before, "a refused PUT kept its body");
+    // No version has the package, nor the file.
+    for p in ["/php/packages.json", "/php/@first/packages.json"] {
+        let v: Value = c.get(s.url(p)).send().unwrap().json().unwrap();
+        assert_eq!(v["available-packages"], json!(["acme/hello"]), "{p}: {v}");
+    }
+    for p in ["/f/b.txt", "/f/@first/b.txt", "/f/@nope/b.txt"] {
+        let st = c.get(s.url(p)).send().unwrap().status().as_u16();
+        assert_eq!(st, 404, "{p}");
+    }
+    // The repository's address still takes an upload.
+    let (st, _, out) = put("/php/upload?version=1.0.0", Some(&tok), l);
+    assert_eq!(st, 201, "{out}");
+}
+
+/// An upload by PUT larger than its format takes (a Helm chart over its
+/// 256 MiB) is refused as the body passes the limit, and nothing of it
+/// is kept: not stored, not left half written.
+#[test]
+fn tree_gate_upload_over_the_formats_limit_keeps_nothing() {
+    use std::io::Read;
+    let s = Server::start();
+    s.cli(&["repo", "create", "charts", "-f", "helm"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "charts", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let before = store_files(&s);
+    let limit: u64 = 256 << 20;
+    let n = limit + 1;
+    let r = reqwest::blocking::Client::new()
+        .put(s.url("/charts/huge-0.1.0.tgz"))
+        .basic_auth("token", Some(&tok))
+        .body(reqwest::blocking::Body::sized(
+            std::io::repeat(0).take(n),
+            n,
+        ))
+        .send()
+        .unwrap();
+    let st = r.status().as_u16();
+    let out = r.text().unwrap();
+    assert_eq!(store_files(&s), before, "{st} {out}");
+    assert_eq!(st, 400, "{out}");
+    assert!(out.contains(&format!("larger than {limit} bytes")), "{out}");
+}
+
+/// What a 405 allows: a host's index is read only whatever the method
+/// (GET, HEAD); /v2/ where no registry answers takes only what a
+/// repository there might (GET, HEAD, PUT). A Conan remote at a host's
+/// root answers its own API under /v2/, a DELETE too.
+#[test]
+fn tree_gate_405s_say_what_they_allow() {
+    let s = Server::start();
+    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "cpp",
+        "-f",
+        "conan",
+        "-s",
+        "urls=http://conan.test/",
+    ])
+    .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "cpp", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    let ask = |m: &str, p: &str| {
+        let m = reqwest::Method::from_bytes(m.as_bytes()).unwrap();
+        let r = c.request(m, s.url(p)).send().unwrap();
+        let allow = r
+            .headers()
+            .get("allow")
+            .map(|v| v.to_str().unwrap().to_string());
+        (r.status().as_u16(), allow)
+    };
+    for m in ["PATCH", "OPTIONS", "PUT", "POST", "DELETE"] {
+        assert_eq!(ask(m, "/"), (405, Some("GET, HEAD".into())), "{m} /");
+    }
+    for m in ["PATCH", "OPTIONS", "POST", "DELETE"] {
+        assert_eq!(
+            ask(m, "/v2/img/blobs/x"),
+            (405, Some("GET, HEAD, PUT".into())),
+            "{m} /v2/img/blobs/x"
+        );
+    }
+    // A revision put at the Conan root, removed, not there any more.
+    let rev = "/v2/conans/hello/1.0/_/_/revisions/0123abcd";
+    let at_root = |m: reqwest::Method, p: &str, body: &str| {
+        let r = c
+            .request(m, s.url(p))
+            .header("host", "conan.test")
+            .bearer_auth(&tok)
+            .body(body.to_string())
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    for (f, body) in [
+        ("conanfile.py", "from conan import ConanFile\n"),
+        ("conanmanifest.txt", "1\n"),
+    ] {
+        let (st, out) = at_root(reqwest::Method::PUT, &format!("{rev}/files/{f}"), body);
+        assert_eq!(st, 201, "{f}: {out}");
+    }
+    let (st, out) = at_root(reqwest::Method::DELETE, rev, "");
+    assert!((200..300).contains(&st), "DELETE {rev}: {st} {out}");
+    let (st, out) = at_root(
+        reqwest::Method::GET,
+        "/v2/conans/hello/1.0/_/_/revisions",
+        "",
+    );
+    assert_eq!(st, 404, "{out}");
+}
+
+/// A Conan remote at a host's root, where the OCI registry's path /v2/
+/// is Conan's API: conan uploads a recipe there and removes it (a
+/// DELETE under /v2/), and the remote has it no more.
+#[test]
+fn tree_gate_conan_remove_at_a_host_root() {
+    if !conan_images().contains(&CONAN_NEW) {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "cpp",
+        "-f",
+        "conan",
+        "-s",
+        "urls=http://localhost/",
+    ])
+    .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "cpp", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let work = s.dir.path().join("conanroot");
+    std::fs::create_dir_all(&work).unwrap();
+    let url = format!("http://localhost:{}/", s.serve_port);
+    let (ok, out) = docker_sh_in(
+        CONAN_NEW,
+        Some(&work),
+        &format!(
+            "set -e; export CONAN_HOME=/work/home; mkdir -p $CONAN_HOME/profiles; \
+             printf '[settings]\\nos=Linux\\narch=x86_64\\n' > $CONAN_HOME/profiles/default; \
+             conan remote remove conancenter >/dev/null 2>&1 || true; \
+             conan remote add pk {url} >/dev/null; conan remote login pk token -p {tok} >/dev/null; \
+             mkdir -p /work/src && cd /work/src && \
+             printf 'from conan import ConanFile\\nclass H(ConanFile):\\n    name = \"hello\"\\n    version = \"1.0\"\\n    package_type = \"header-library\"\\n' > conanfile.py && \
+             conan create . >/dev/null && conan upload 'hello/1.0' -r pk -c >/dev/null && \
+             conan list 'hello/1.0#*' -r pk && conan remove 'hello/1.0' -r pk -c"
+        ),
+    );
+    assert!(ok && out.contains("hello/1.0"), "{out}");
+    let r = reqwest::blocking::Client::new()
+        .get(s.url("/v2/conans/hello/1.0/_/_/revisions"))
+        .header("host", "localhost")
+        .bearer_auth(&tok)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 404, "{}", r.text().unwrap());
+}
+
 const MINIFORGE_IMAGE: &str = "condaforge/miniforge3:latest";
 const MICROMAMBA_IMAGE: &str = "mambaorg/micromamba:2.3.3";
 

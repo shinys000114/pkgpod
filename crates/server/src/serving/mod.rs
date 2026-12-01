@@ -8,7 +8,10 @@
 //! - `GET <repo address>/@<label or version>/<path>`: from that version.
 //! - `PUT <repo address>/<anything>/<file>?<params>`: an upload (write
 //!   right), taken in by the repository's format; params as the format's
-//!   upload takes them (`dists=noble,jammy&component=main`).
+//!   upload takes them (`dists=noble,jammy&component=main`). Under
+//!   `@<label or version>/` it is refused before its body is read: a
+//!   labelled version is read only (405), a label not there is not found
+//!   (404); a body past the format's own limit is refused as it comes.
 
 pub mod badge;
 pub mod group;
@@ -333,18 +336,23 @@ pub(crate) fn sees_upstream(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo) 
     app.auth.role(c, &r.name, r.setting_bool("public")) >= Some(Role::Write)
 }
 
+/// A 405 that says what is allowed there.
+fn not_allowed(allow: &'static str) -> Response {
+    let mut r = status(StatusCode::METHOD_NOT_ALLOWED);
+    r.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static(allow));
+    r
+}
+
+/// Whether `host`'s root is the address of a repository of another
+/// format than OCI's: `/v2/` there is that repository's (a Conan
+/// remote's API is under `/v2/` too), not the OCI registry's.
+fn other_root(table: &crate::routes::Table, host: &str) -> bool {
+    matches!(table.route(host, &[]), Hit::Repo { repo, .. } if !table.is_oci(&repo))
+}
+
 async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     let method = req.method().clone();
-    let registry = req.uri().path() == "/v2" || req.uri().path().starts_with("/v2/");
-    if method != Method::GET
-        && method != Method::HEAD
-        && method != Method::PUT
-        && method != Method::POST
-        && method != Method::DELETE
-        && !registry
-    {
-        return status(StatusCode::METHOD_NOT_ALLOWED);
-    }
     let host = req
         .headers()
         .get(header::HOST)
@@ -355,6 +363,25 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     // One leading slash: redirects built from the path (a directory's
     // trailing slash) are then never to //<another host>/.
     let raw_path = format!("/{}", req.uri().path().trim_start_matches('/'));
+    let table = match app.routes() {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    let registry = (req.uri().path() == "/v2" || req.uri().path().starts_with("/v2/"))
+        && !other_root(&table, &host);
+    if method != Method::GET
+        && method != Method::HEAD
+        && method != Method::PUT
+        && method != Method::POST
+        && method != Method::DELETE
+        && !registry
+    {
+        // A host's index is read only, whatever the method.
+        if segments(&raw_path).is_some_and(|p| matches!(table.route(&host, &p), Hit::Index(_))) {
+            return not_allowed("GET, HEAD");
+        }
+        return status(StatusCode::METHOD_NOT_ALLOWED);
+    }
     let Some(path) = segments(&raw_path) else {
         return status(StatusCode::BAD_REQUEST);
     };
@@ -374,10 +401,6 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         }
     } else {
         Caller::anonymous()
-    };
-    let table = match app.routes() {
-        Ok(t) => t,
-        Err(e) => return e.into_response(),
     };
     // Terraform's and OpenTofu's service discovery, at the host's root.
     if path.len() == 2
@@ -454,17 +477,16 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         return r;
     }
     if registry && method != Method::GET && method != Method::HEAD && method != Method::PUT {
-        return status(StatusCode::METHOD_NOT_ALLOWED);
+        // Not the registry's: what a repository whose address covers
+        // the path might take.
+        return not_allowed("GET, HEAD, PUT");
     }
     match table.route(&host, &path) {
         Hit::None => status(StatusCode::NOT_FOUND),
         Hit::Index(list) => {
             if method != Method::GET && method != Method::HEAD {
                 // Read only, as a group or a proxy is: it says so.
-                let mut r = status(StatusCode::METHOD_NOT_ALLOWED);
-                r.headers_mut()
-                    .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-                return r;
+                return not_allowed("GET, HEAD");
             }
             // The repositories here, whatever their format, with what they
             // are and how to use them; a host's root has its page's notes.
@@ -699,24 +721,34 @@ pub(crate) fn routed(
 
 /// What a request to a repository's tree declares, in the server's
 /// words (the tree's clients read none of a format's): a read needs
-/// read, its version a leading label's (a mirror's tree has no labels:
-/// `@x` is a name there); an upload (a PUT, pypi's POST) writes, and
-/// takes no label; another DELETE or POST is a 405, told only to a
-/// caller with a role, as a read's rights are.
+/// read; an upload (a PUT, pypi's POST) writes; each takes a leading
+/// label (a mirror's tree has none: `@x` is a name there), so that an
+/// upload under one is refused before its body is read, as a labelled
+/// version is read only and a label not there is not found. Another
+/// DELETE or POST is a 405, told only to a caller with a role, as a
+/// read's rights are.
 fn tree_route(
     repo: &pkgpod_engine::RepoInfo,
     method: &Method,
     rel: &[String],
 ) -> pkgpod_proto::Route {
     use pkgpod_proto::{Need, Route, route::Words};
+    let label = if repo.kind == Kind::Mirror {
+        Label::None
+    } else {
+        Label::Leading
+    };
+    let unlabelled = match rel.split_first() {
+        Some((first, rest)) if label == Label::Leading && first.starts_with('@') => rest,
+        _ => rel,
+    };
     let route = match *method {
         Method::PUT => Route::new(Need::WRITE),
-        Method::POST if pypi_upload(repo, rel) => Route::new(Need::WRITE),
-        Method::POST | Method::DELETE => Route::new(Need::READ),
-        _ if repo.kind == Kind::Mirror => Route::new(Need::READ),
-        _ => Route::new(Need::READ).label(Label::Leading),
+        Method::POST if pypi_upload(repo, unlabelled) => Route::new(Need::WRITE),
+        Method::POST | Method::DELETE => return Route::new(Need::READ).words(Words::Server),
+        _ => Route::new(Need::READ),
     };
-    route.words(Words::Server)
+    route.label(label).words(Words::Server)
 }
 
 /// Whether a POST to `rel` is twine's upload: at a pypi repository's
@@ -1793,7 +1825,10 @@ async fn put(
         }
         params["path"] = json!(path);
     }
-    let (sha256, size) = match body_to_store(repo.store(), req.into_body(), MAX_UPLOAD).await {
+    // At most what the format takes in: refused as the body passes it,
+    // with nothing of it kept, not after it is stored whole.
+    let limit = app.registry.put_max(&repo.format);
+    let (sha256, size) = match body_to_store(repo.store(), req.into_body(), limit).await {
         Ok(x) => x,
         Err(e) => return e.into_response(),
     };
@@ -2121,9 +2156,9 @@ mod tests {
     }
 
     /// What answers a request, and what its route declares: the tree's
-    /// reads need read and take a leading label (but at a mirror,
-    /// whose tree has none), its uploads write and take none, its 405s
-    /// need a read's rights first; a proxy's and a group's reads need
+    /// reads need read and its uploads write, each taking a leading
+    /// label (but at a mirror, whose tree has none), its 405s need a
+    /// read's rights first; a proxy's and a group's reads need
     /// read and their writes write, npm's own endpoints too (whose
     /// refusal is its 404 to who logged in); a format's protocol
     /// declares its own (legacy where it still refuses by itself). The
@@ -2192,6 +2227,16 @@ mod tests {
                 "@first/a",
                 "tree",
                 write,
+                Label::Leading,
+                server,
+            ),
+            (
+                "deb",
+                Mirror,
+                &put,
+                "@x/a",
+                "tree",
+                write,
                 Label::None,
                 server,
             ),
@@ -2213,7 +2258,7 @@ mod tests {
                 "",
                 "tree",
                 write,
-                Label::None,
+                Label::Leading,
                 server,
             ),
             (
@@ -2223,6 +2268,26 @@ mod tests {
                 "legacy",
                 "tree",
                 write,
+                Label::Leading,
+                server,
+            ),
+            (
+                "pypi",
+                Hosted,
+                &post,
+                "@first/legacy",
+                "tree",
+                write,
+                Label::Leading,
+                server,
+            ),
+            (
+                "pypi",
+                Hosted,
+                &post,
+                "@first/simple",
+                "tree",
+                read,
                 Label::None,
                 server,
             ),
@@ -2405,7 +2470,8 @@ mod tests {
             cargo PUT /api/v1/crates/a/owners protocol read leading format -
             composer GET / protocol read leading server -
             composer GET /@first/p2/acme/hello.json protocol read leading server -
-            composer PUT /x.zip tree write none server -
+            composer PUT /x.zip tree write leading server -
+            composer PUT /@first/x.zip tree write leading server -
             conan GET / protocol read none server -
             conan GET /@first protocol read leading format token
             conan GET /v1/ping protocol read leading format token
@@ -2428,7 +2494,7 @@ mod tests {
             go HEAD /@latest protocol read none server -
             go GET /@latest/x protocol read none server -
             go GET /@first protocol read none server -
-            go PUT /x tree write none server -
+            go PUT /x tree write leading server -
             helm GET /api/charts protocol read none format -
             helm HEAD /api/charts/web protocol read none format -
             helm POST /api/charts protocol write none format -
@@ -2482,7 +2548,7 @@ mod tests {
             terraform GET / protocol read leading server signed
             terraform GET /@first/v1/modules/t/n/s/versions protocol read leading server signed
             terraform GET /v1/modules/t/n/s/1.0.0/download protocol read leading server signed
-            terraform PUT /x tree write none server -
+            terraform PUT /x tree write leading server -
         ";
         let reg = crate::registry::get();
         let mut formats = std::collections::BTreeSet::new();
