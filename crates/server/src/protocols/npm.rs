@@ -53,7 +53,6 @@ impl Serving {
     async fn answer(app: Arc<App>, at: At, req: Request) -> Response {
         let At {
             served,
-            role,
             caller,
             rel,
             base,
@@ -79,7 +78,6 @@ impl Serving {
             rel,
             base: base_url,
             caller: crate::protocols::who(&app, &caller),
-            role: role.map(Into::into),
         };
         crate::protocols::npm::handle(app, ask, req.map(pkgpod_proto::body::boxed))
             .await

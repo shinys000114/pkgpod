@@ -310,8 +310,8 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   role (`serving::take_label`; a label's version is read-only), and
   hands `serve` the version and the label in `At`. Most pass an `Ask`
   (repository, version, `rel`, `base`, caller, and the caller's role
-  where an answer depends on it: cargo's owners, npm's legacy
-  unpublish) to the format's `pub async fn handle(app, ask, req)`.
+  where an answer depends on it: cargo's owners) to the format's
+  `pub async fn handle(app, ask, req)`.
 - `serving::client_base` gives the repository's URL as the request
   reached it, for absolute URLs in answers (`serving::labelled_base`,
   with the label the dispatch took).

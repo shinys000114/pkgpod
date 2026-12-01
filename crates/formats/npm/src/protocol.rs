@@ -21,7 +21,7 @@ use pkgpod_proto::body::{self, Request, Response};
 use pkgpod_proto::route::Route;
 use serde_json::{Value, json};
 
-use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused};
 
 fn reply(st: StatusCode, v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(st, &v);
@@ -180,7 +180,6 @@ pub struct Ask {
     /// The repository's URL as the request reached it, ending in `/`.
     pub base: String,
     pub caller: Caller,
-    pub role: Option<Role>,
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
