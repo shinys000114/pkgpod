@@ -214,66 +214,6 @@ fn maven(rel: &[String]) -> Option<Asked> {
     })
 }
 
-/// An npm package name as a path segment (`@scope%2fname`).
-fn npm_path(pkg: &str) -> String {
-    percent_encode(pkg)
-}
-
-/// npm's registry: a package's document (metadata, its tarball URLs
-/// made ours when served) and its tarballs (files, fetched from where
-/// the document says). A lone scope (`@first`) names no package, nor
-/// does npm's own `-`: nothing to ask the upstream for.
-fn npm(rel: &[String]) -> Option<Asked> {
-    let (pkg, rest) = match rel {
-        [s, n, rest @ ..] if s.starts_with('@') => (format!("{s}/{n}"), rest),
-        [n, rest @ ..] if !n.starts_with(['-', '@']) => (n.clone(), rest),
-        _ => return None,
-    };
-    match rest {
-        [] => Some(Asked {
-            path: npm_path(&pkg),
-            kind: CacheKind::Meta,
-            name: pkg,
-            version: String::new(),
-            count: false,
-            url: None,
-            expect: None,
-        }),
-        [d, file] if d == "-" && file.ends_with(".tgz") => {
-            let short = pkg.rsplit('/').next().unwrap_or(&pkg).to_string();
-            let version = file
-                .strip_prefix(&format!("{short}-"))
-                .and_then(|v| v.strip_suffix(".tgz"))
-                .unwrap_or("")
-                .to_string();
-            Some(Asked {
-                path: format!("{}/-/{}", npm_path(&pkg), percent_encode(file)),
-                kind: CacheKind::File,
-                name: pkg,
-                version,
-                count: true,
-                url: None,
-                expect: None,
-            })
-        }
-        _ => None,
-    }
-}
-
-/// npm's `-/package/<name>/dist-tags` (a scoped name as `@scope/name`,
-/// or `@scope%2fname`, which comes split the same): the segments of the
-/// name, whose packument holds the tags.
-fn npm_dist_tags(rel: &[String]) -> Option<&[String]> {
-    match rel {
-        [d, p, name @ .., t] if d == "-" && p == "package" && t == "dist-tags" => match name {
-            [_] => Some(name),
-            [s, _] if s.starts_with('@') => Some(name),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// PyPI's simple API: a project's page (metadata, asked for upstream in
 /// PEP 691 JSON; served as JSON or HTML, its files through here) and its
 /// files (`files/<project>/<file>`, with PEP 658 `.metadata`). A name
@@ -387,7 +327,6 @@ pub fn classify(format: &str, rel: &[String]) -> Option<Asked> {
     match format {
         "go" => go(rel),
         "maven" => maven(rel),
-        "npm" => npm(rel),
         "pypi" => pypi(rel),
         "cargo" => cargo(rel),
         "files" => files(rel),
@@ -478,62 +417,6 @@ async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> 
                 a.expect = Some(Expect::Sha1(hex.to_ascii_lowercase()));
             }
             Ok(true)
-        }
-        "npm" => {
-            // The cache key, not yet cached: what the document says.
-            let have = {
-                let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
-                tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
-                    .await
-                    .map_err(|e| Error::Invalid(e.to_string()))??
-            };
-            if have.is_some_and(|h| h.kind == CacheKind::File) {
-                return Ok(true);
-            }
-            let doc = Asked {
-                path: npm_path(&a.name),
-                kind: CacheKind::Meta,
-                name: a.name.clone(),
-                version: String::new(),
-                count: false,
-                url: None,
-                expect: None,
-            };
-            let Got::Row(row) = get(app, r, up, &doc).await? else {
-                return Ok(false);
-            };
-            let Some(v) = read_json(r, &row).await else {
-                return Ok(false);
-            };
-            let file = a.path.rsplit('/').next().unwrap_or("").to_string();
-            let file = String::from_utf8_lossy(&crate::serving::percent_decode(&file)).into_owned();
-            for (ver, m) in v["versions"].as_object().into_iter().flatten() {
-                let Some(t) = m["dist"]["tarball"].as_str() else {
-                    continue;
-                };
-                if t.rsplit('/').next() != Some(file.as_str())
-                    || !(t.starts_with("https://") || t.starts_with("http://"))
-                {
-                    continue;
-                }
-                a.url = Some(t.to_string());
-                a.version = ver.clone();
-                a.expect = m["dist"]["integrity"]
-                    .as_str()
-                    .and_then(|i| i.strip_prefix("sha512-"))
-                    .and_then(|b| {
-                        use base64::Engine;
-                        base64::engine::general_purpose::STANDARD.decode(b).ok()
-                    })
-                    .map(Expect::Sha512)
-                    .or_else(|| {
-                        m["dist"]["shasum"]
-                            .as_str()
-                            .map(|h| Expect::Sha1(h.to_ascii_lowercase()))
-                    });
-                return Ok(true);
-            }
-            Ok(false)
         }
         "cargo" => {
             let have = {
@@ -790,7 +673,6 @@ fn name_doc(format: &str, name: &str) -> Option<String> {
         }
         // Groups name a Maven artifact by its directory.
         "maven" => Some(format!("{}/maven-metadata.xml", encoded(name))),
-        "npm" => Some(npm_path(name)),
         // A name that normalizes to nothing names no project (its
         // page would be the upstream index's `simple//`).
         "pypi" => (!name.is_empty()).then(|| format!("simple/{}/", percent_encode(name))),
@@ -1360,12 +1242,6 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         if let Some(res) = rules(&r.format).and_then(|x| x.own_write(&at.rel)) {
             return res.map(Body::new);
         }
-        // A write to npm's own endpoints is the hosted registry's 404:
-        // audit's as a hosted registry's is, dist-tag add and rm because
-        // a proxy takes none.
-        if r.format == "npm" && at.rel.first().map(String::as_str) == Some("-") {
-            return crate::protocols::npm::not_found();
-        }
         // The proxy's own words, the same to every caller, as a group's:
         // its upstream's address is not told to all who may read it.
         let mut res = text(
@@ -1408,18 +1284,12 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     {
         return to.map(Body::new);
     }
-    // npm's dist-tags of a package are its packument's, read as that is
-    // (kept, renewed, never asked for an excluded name).
+    // A request read from another path's document, as the format says
+    // (npm's dist-tags of a package are its packument's), is read as
+    // that is (kept, renewed, never asked for an excluded name).
     let own = rules(&r.format);
-    let tags = match own {
-        // A request read from another path's document (npm's
-        // dist-tags, as above).
-        Some(own) => own.view(&at.rel),
-        None => (r.format == "npm")
-            .then(|| npm_dist_tags(&at.rel))
-            .flatten(),
-    };
-    let Some(mut a) = classify(&r.format, tags.unwrap_or(&at.rel)) else {
+    let view = own.and_then(|own| own.view(&at.rel));
+    let Some(mut a) = classify(&r.format, view.unwrap_or(&at.rel)) else {
         return lost().await;
     };
     let up = match Upstream::of(&r) {
@@ -1451,7 +1321,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             .unwrap_or_default();
         let doc = Doc {
             bytes: &bytes,
-            view: tags.is_some(),
+            view: view.is_some(),
             base: &base,
             headers: req.headers(),
             head: method == Method::HEAD,
@@ -1466,45 +1336,6 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             Made::Reply(res) => res.map(Body::new),
             _ => lost().await,
         };
-    }
-    if r.format == "npm" && a.kind == CacheKind::Meta {
-        // Its tarballs through here.
-        let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
-        let Some(mut v) = read_json(&r, &row).await else {
-            return text(
-                StatusCode::BAD_GATEWAY,
-                "the upstream's document is not JSON".into(),
-            );
-        };
-        // Read, as a file served from here is.
-        used(&app, &r.name, &a.path);
-        if tags.is_some() {
-            return match v.get("dist-tags").filter(|t| t.is_object()) {
-                Some(t) => npm_tags_reply(t),
-                None => lost().await,
-            };
-        }
-        if let Some(vs) = v["versions"].as_object_mut() {
-            for m in vs.values_mut() {
-                let file = m["dist"]["tarball"]
-                    .as_str()
-                    .and_then(|t| t.rsplit('/').next())
-                    .map(String::from);
-                if let Some(f) = file {
-                    m["dist"]["tarball"] = json!(format!("{base}{}/-/{f}", npm_path(&a.name)));
-                }
-            }
-        }
-        // As the hosted registry answers its own: revalidated by an
-        // ETag of the body sent.
-        let head = method == Method::HEAD;
-        return pkgpod_proto::reply::document(
-            req.headers(),
-            head,
-            "application/json",
-            v.to_string(),
-        )
-        .map(Body::new);
     }
     if r.format == "pypi" && a.kind == CacheKind::Meta {
         let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
@@ -1678,19 +1509,6 @@ fn pypi_page(
     let mut r = pkgpod_proto::reply::document(h, head, form.content_type(), body).map(Body::new);
     r.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept"));
-    r
-}
-
-/// A package's dist-tags, as the hosted registry answers them: JSON,
-/// asked for again each time, a HEAD saying its length.
-fn npm_tags_reply(t: &Value) -> Response {
-    let mut r = Response::new(Body::from(t.to_string()));
-    let h = r.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     r
 }
 
@@ -3001,7 +2819,9 @@ pub(crate) mod tests {
     fn npm_dist_tags_are_a_packuments() {
         let packument = |rel: &[&str]| {
             let rel = v(rel);
-            npm_dist_tags(&rel)
+            crate::registry::get()
+                .proxy_rules("npm")
+                .and_then(|rules| rules.view(&rel))
                 .and_then(|n| classify("npm", n))
                 .map(|a| (a.kind, a.name, a.path))
         };

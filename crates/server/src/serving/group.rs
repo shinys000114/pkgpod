@@ -20,7 +20,6 @@
 //! (anonymous readers of a public group only its public members), and
 //! downloads count on the member. Publishing goes to a member.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -117,25 +116,6 @@ fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
         "maven" if dir_url => Ask::Listing,
         "maven" if rel.is_empty() => Ask::Slash,
         "maven" => maven_key(rel).map_or(Ask::First, Ask::Name),
-        "npm" => match rel {
-            [] => Ask::Note,
-            [d, v1, s] if d == "-" && v1 == "v1" && s == "search" => Ask::Search,
-            [d, l, ..] if d == "-" && l == "label" => Ask::Nothing,
-            // A package's dist-tags are the member's that has it, as its
-            // packument is (`-/package/<name>` or `<@scope>/<name>`).
-            [d, p, rest @ ..] if d == "-" && p == "package" => match rest {
-                [scope, name, ..] if scope.starts_with('@') => Ask::Name(format!("{scope}/{name}")),
-                [name, ..] if !name.starts_with('@') => Ask::Name(name.clone()),
-                _ => Ask::Nothing,
-            },
-            [d, ..] if d == "-" => Ask::First,
-            [scope, name, ..] if scope.starts_with('@') => Ask::Name(format!("{scope}/{name}")),
-            // A lone scope (`@first`) names no package, as the hosted
-            // registry says: no member, nor a proxy's upstream, is
-            // asked for it.
-            [name, ..] if !name.starts_with('@') => Ask::Name(name.clone()),
-            _ => Ask::Nothing,
-        },
         "pypi" => match rel {
             [] => Ask::Note,
             [s] if s == "simple" => Ask::PypiRoot,
@@ -312,7 +292,6 @@ fn note(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
 /// client how to read through it, for a format whose rules do not say.
 fn note_lines(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
     let lines = match g.format.as_str() {
-        "npm" => format!("  npm install --registry {base} <package>\n"),
         "pypi" => format!("  pip install --index-url {base}simple/ <project>\n"),
         "cargo" => format!(
             "  # .cargo/config.toml\n  [registries.{}]\n  index = \"sparse+{base}index/\"\n",
@@ -343,85 +322,59 @@ pub(crate) fn cargo_config(base: &str, auth: bool, h: &HeaderMap, head: bool) ->
 }
 
 /// The most hits a group asks each member of its search for: the
-/// largest page the hosted search answers (npm's size, cargo's
-/// per_page), so one request a member, and at most this many of its
-/// hits in the merge.
-const NPM_SEARCH_MAX: usize = 250;
+/// largest page the hosted search answers (cargo's per_page), so one
+/// request a member, and at most this many of its hits in the merge.
 const CARGO_SEARCH_MAX: usize = 100;
 
-/// A query's value as the formats decode it (`+` a space).
+/// A query's value as cargo's search decodes it (`+` a space).
 fn decoded(s: &str) -> String {
     String::from_utf8_lossy(&pkgpod_base::percent::percent_decode(&s.replace('+', " ")))
         .into_owned()
 }
 
-/// Part `p` of a search's query as the format's hosted search reads it:
-/// its key and its value (not decoded), if it reads one. npm's search
-/// reads its query as params ([`pkgpod_proto::query::params`]: the key
-/// percent-decoded, a part without `=` a key of `true`); cargo's
-/// matches a key as given, of a part with `=` alone. The caller's page
-/// and the parts not asked of the members are read by this one rule,
-/// so that a part is the caller's paging to both or to neither.
-fn search_part<'a>(format: &str, p: &'a str) -> Option<(Cow<'a, str>, &'a str)> {
+/// Part `p` of a search's query as cargo's hosted search reads it: its
+/// key and its value (not decoded), if it reads one: it matches a key as
+/// given, of a part with `=` alone. The caller's page and the parts not
+/// asked of the members are read by this one rule, so that a part is
+/// the caller's paging to both or to neither.
+fn search_part(p: &str) -> Option<(&str, &str)> {
     if p.is_empty() {
         return None;
     }
-    if format == "npm" {
-        let (k, v) = p.split_once('=').unwrap_or((p, "true"));
-        Some((Cow::Owned(decoded(k)), v))
-    } else {
-        p.split_once('=').map(|(k, v)| (Cow::Borrowed(k), v))
-    }
+    p.split_once('=')
 }
 
-/// The page of a search the caller asks for, as (first hit, hits),
-/// read as the hosted search reads it (see [`search_part`]), with its
-/// defaults and limits: npm's from (0) and size (20, 1 to 250); cargo's
-/// per_page (10, 1 to 100) and page (from 1, as crates.io counts). Of a
-/// repeated key, the last.
-fn search_page(format: &str, query: &str) -> (usize, usize) {
-    let npm = format == "npm";
-    let (mut from, mut page) = (0usize, 1usize);
-    let mut size: usize = if npm { 20 } else { 10 };
-    for (k, v) in query.split('&').filter_map(|p| search_part(format, p)) {
+/// The page of a cargo search the caller asks for, as (first hit,
+/// hits), read as the hosted search reads it (see [`search_part`]),
+/// with its defaults and limits: per_page (10, 1 to 100) and page (from
+/// 1, as crates.io counts). Of a repeated key, the last.
+fn search_page(query: &str) -> (usize, usize) {
+    let mut page = 1usize;
+    let mut size: usize = 10;
+    for (k, v) in query.split('&').filter_map(search_part) {
         let v = decoded(v);
-        match (npm, k.as_ref()) {
-            (true, "from") => from = v.parse().unwrap_or(0),
-            (true, "size") => size = v.parse().unwrap_or(20).clamp(1, NPM_SEARCH_MAX),
-            (false, "page") => page = v.parse().unwrap_or(1).max(1),
-            (false, "per_page") => size = v.parse().unwrap_or(10).clamp(1, CARGO_SEARCH_MAX),
+        match k {
+            "page" => page = v.parse().unwrap_or(1).max(1),
+            "per_page" => size = v.parse().unwrap_or(10).clamp(1, CARGO_SEARCH_MAX),
             _ => {}
         }
     }
-    if npm {
-        (from, size)
-    } else {
-        ((page - 1).saturating_mul(size), size)
-    }
+    ((page - 1).saturating_mul(size), size)
 }
 
 /// The query a member's search is asked with: the caller's without its
-/// paging (the parts [`search_part`] reads as it), from the first hit,
-/// as many as the member answers at once. Ours come last, as a repeated
-/// key's last value is the one read.
+/// paging (for cargo, the parts [`search_part`] reads as it), from the
+/// first hit, as many as the member answers at once. Ours come last, as
+/// a repeated key's last value is the one read.
 fn member_query(format: &str, query: &str) -> String {
     if let Some(rules) = rules(format) {
         return rules.member_query(query);
     }
-    let (paging, ours): (&[&str], String) = if format == "npm" {
-        (&["from", "size"], format!("from=0&size={NPM_SEARCH_MAX}"))
-    } else {
-        (
-            &["page", "per_page"],
-            format!("per_page={CARGO_SEARCH_MAX}"),
-        )
-    };
+    let paging = ["page", "per_page"];
+    let ours = format!("per_page={CARGO_SEARCH_MAX}");
     let mut kept: Vec<&str> = query
         .split('&')
-        .filter(|p| {
-            !p.is_empty()
-                && !search_part(format, p).is_some_and(|(k, _)| paging.contains(&k.as_ref()))
-        })
+        .filter(|p| !p.is_empty() && !search_part(p).is_some_and(|(k, _)| paging.contains(&k)))
         .collect();
     kept.push(&ours);
     kept.join("&")
@@ -433,7 +386,12 @@ fn member_query(format: &str, query: &str) -> String {
 fn search_answer(format: &str, hits: Vec<Value>, query: &str) -> Response {
     let body = match rules(format) {
         Some(rules) => rules.search_answer(hits, query),
-        None => search_body(format, hits, query),
+        None => {
+            let total = hits.len();
+            let (from, size) = search_page(query);
+            let page: Vec<Value> = hits.into_iter().skip(from).take(size).collect();
+            json!({"crates": page, "meta": {"total": total}})
+        }
     };
     let mut r = axum::Json(body).into_response();
     r.headers_mut()
@@ -441,39 +399,20 @@ fn search_answer(format: &str, hits: Vec<Value>, query: &str) -> Response {
     r
 }
 
-/// [`search_answer`]'s body, for a format whose rules do not say.
-fn search_body(format: &str, hits: Vec<Value>, query: &str) -> Value {
-    let total = hits.len();
-    let (from, size) = search_page(format, query);
-    let page: Vec<Value> = hits.into_iter().skip(from).take(size).collect();
-    if format == "npm" {
-        // When it was made, in whole seconds as a hosted search says.
-        let time = pkgpod_npm::iso_time(pkgpod_base::now());
-        json!({"objects": page, "total": total, "time": time})
-    } else {
-        json!({"crates": page, "meta": {"total": total}})
-    }
-}
-
 /// The hits of a member's answer `v` to a search.
 fn search_hits<'v>(format: &str, v: &'v Value) -> &'v [Value] {
-    if let Some(rules) = rules(format) {
-        return rules.hits(v);
+    match rules(format) {
+        Some(rules) => rules.hits(v),
+        None => v["crates"].as_array().map_or(&[], Vec::as_slice),
     }
-    let key = if format == "npm" { "objects" } else { "crates" };
-    v[key].as_array().map_or(&[], Vec::as_slice)
 }
 
 /// What names a search's hit `h`: of two with the same, the first
 /// member's is kept.
 fn hit_name<'v>(format: &str, h: &'v Value) -> &'v Value {
-    if let Some(rules) = rules(format) {
-        return rules.hit_name(h);
-    }
-    if format == "npm" {
-        &h["package"]["name"]
-    } else {
-        &h["name"]
+    match rules(format) {
+        Some(rules) => rules.hit_name(h),
+        None => &h["name"],
     }
 }
 
@@ -654,14 +593,10 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         // Its body read first, whatever the answer: else the connection
         // is closed under a client still sending it.
         crate::serving::drain(req).await;
-        // A write to npm's own endpoints is the hosted registry's 404:
-        // audit's as a hosted registry's is, dist-tag add and rm because
-        // a group takes none.
+        // A write the format answers in its own words (npm's own
+        // endpoints: the hosted registry's 404).
         if let Some(res) = rules(&g.format).and_then(|x| x.own_write(&at.rel)) {
             return res.map(Body::new);
-        }
-        if g.format == "npm" && at.rel.first().map(String::as_str) == Some("-") {
-            return crate::protocols::npm::not_found();
         }
         // The group's own words, the same to every caller: a member's
         // name would tell an anonymous writer at a public group of a
@@ -1380,17 +1315,15 @@ mod tests {
         ] {
             assert_eq!(member_query(f, q), want, "{f} {q}");
         }
-        for (f, q, want) in [
-            ("npm", "", (0, 20)),
-            ("npm", "size=0&from=3", (3, 1)),
-            ("npm", "size=999&from=-1", (0, 250)),
-            ("cargo", "q=x", (0, 10)),
-            ("cargo", "per_page=0", (0, 1)),
-            ("cargo", "per_page=2&page=3", (4, 2)),
-            ("cargo", "page=0&per_page=x", (0, 10)),
-            ("cargo", "per_page=500&page=2", (100, 100)),
+        // npm's pages are its rules' (pkgpod-npm's tests).
+        for (q, want) in [
+            ("q=x", (0, 10)),
+            ("per_page=0", (0, 1)),
+            ("per_page=2&page=3", (4, 2)),
+            ("page=0&per_page=x", (0, 10)),
+            ("per_page=500&page=2", (100, 100)),
         ] {
-            assert_eq!(search_page(f, q), want, "{f} {q}");
+            assert_eq!(search_page(q), want, "cargo {q}");
         }
         let hits = |k: &str| -> Vec<Value> {
             ["a", "b", "c", "d"]
@@ -1439,13 +1372,11 @@ mod tests {
         ] {
             assert_eq!(member_query(f, q), want, "{f} {q}");
         }
-        for (f, q, want) in [
-            ("cargo", "pa%67e=2&per_pag%65=5", (0, 10)),
-            ("cargo", "page&per_page=3", (0, 3)),
-            ("npm", "fro%6D=5&si%7Ae=3", (5, 3)),
-            ("npm", "from=4&size=3&size", (4, 20)),
+        for (q, want) in [
+            ("pa%67e=2&per_pag%65=5", (0, 10)),
+            ("page&per_page=3", (0, 3)),
         ] {
-            assert_eq!(search_page(f, q), want, "{f} {q}");
+            assert_eq!(search_page(q), want, "cargo {q}");
         }
     }
 

@@ -31,6 +31,7 @@ use pkgpod_engine::{Cx, Error, Format, Item, Kind, Result, Upload};
 use serde_json::{Map, Value, json};
 
 pub mod protocol;
+pub mod rules;
 
 pub struct Npm;
 

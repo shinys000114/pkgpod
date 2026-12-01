@@ -132,6 +132,20 @@ impl Row {
         }
     }
 
+    fn proxy_rules(self, rules: &'static dyn ProxyRules) -> Row {
+        Row {
+            proxy_rules: Some(rules),
+            ..self
+        }
+    }
+
+    fn group_rules(self, rules: &'static dyn GroupRules) -> Row {
+        Row {
+            group_rules: Some(rules),
+            ..self
+        }
+    }
+
     fn unlisted(self) -> Row {
         Row {
             browsable: false,
@@ -169,6 +183,8 @@ impl Registry {
                 Row::of(pkgpod_pypi::Pypi).hooks(&p::pypi::Hooks),
                 Row::of(pkgpod_npm::Npm)
                     .protocol(&p::npm::Serving)
+                    .proxy_rules(&pkgpod_npm::rules::Rules)
+                    .group_rules(&pkgpod_npm::rules::Rules)
                     .unlisted(),
                 Row::of(pkgpod_cargo::Cargo)
                     .protocol(&p::cargo::Serving)
@@ -387,8 +403,8 @@ mod tests {
     #[test]
     fn formats_with_proxy_or_group_rules_have_proxies_or_groups() {
         let r = get();
-        assert_eq!(ids(|r| r.proxy_rules.is_some()), set(&[]));
-        assert_eq!(ids(|r| r.group_rules.is_some()), set(&[]));
+        assert_eq!(ids(|r| r.proxy_rules.is_some()), set(&["npm"]));
+        assert_eq!(ids(|r| r.group_rules.is_some()), set(&["npm"]));
         for row in r.rows() {
             let id = row.format.id();
             assert!(row.proxy_rules.is_none() || row.format.proxy(), "{id}");
