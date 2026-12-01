@@ -345,8 +345,8 @@ fn not_allowed(allow: &'static str) -> Response {
 }
 
 /// Whether `host`'s root is the address of a repository of another
-/// format than OCI's: `/v2/` there is that repository's (a Conan
-/// remote's API is under `/v2/` too), not the OCI registry's.
+/// format than OCI's: what of `/v2/` the registry does not claim there
+/// is that repository's (a Conan remote's API is under `/v2/` too).
 fn other_root(table: &crate::routes::Table, host: &str) -> bool {
     matches!(table.route(host, &[]), Hit::Repo { repo, .. } if !table.is_oci(&repo))
 }
@@ -367,8 +367,15 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
-    let registry = (req.uri().path() == "/v2" || req.uri().path().starts_with("/v2/"))
-        && !other_root(&table, &host);
+    // `/v2/<name>` the OCI registry claims is its, whatever the host's
+    // root; the rest of `/v2/` is the registry's path (refused there but
+    // for what a repository there might take) only where the host's root
+    // is no other format's repository, else that repository's.
+    let v2 = req.uri().path() == "/v2" || req.uri().path().starts_with("/v2/");
+    let claimed = v2
+        && segments(&raw_path)
+            .is_some_and(|p| crate::protocols::oci::claims(&table, &host, &p[1..]));
+    let registry = claimed || (v2 && !other_root(&table, &host));
     if method != Method::GET
         && method != Method::HEAD
         && method != Method::PUT
@@ -432,7 +439,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         .await
         .unwrap_or_else(|_| status(StatusCode::INTERNAL_SERVER_ERROR));
     }
-    if registry && crate::protocols::oci::claims(&table, &host, &path[1..]) {
+    if claimed {
         let rest = path[1..].to_vec();
         let reading = matches!(method, Method::GET | Method::HEAD);
         // Whether the repository the name goes to answers alike to every
