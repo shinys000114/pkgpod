@@ -635,7 +635,8 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
 }
 
 /// `/-/package/<name>/dist-tags[/<tag>]`: list, set (the body is the
-/// version as a JSON string), remove.
+/// version as a JSON string), remove; a set or a removal is audited
+/// (`dist-tag`).
 async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) -> Response {
     let Some((name, tail)) = split_name(rest) else {
         return not_found();
@@ -672,18 +673,26 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
             } else {
                 None
             };
-            let (op, params) = match &version {
+            let (op, params, detail) = match &version {
                 Some(v) => (
                     "dist-tag",
                     json!({"package": name, "tag": tag, "version": v}),
+                    format!("{name} {tag} -> {v}"),
                 ),
-                None => ("dist-tag-rm", json!({"package": name, "tag": tag})),
+                None => (
+                    "dist-tag-rm",
+                    json!({"package": name, "tag": tag}),
+                    format!("{name} {tag} removed"),
+                ),
             };
             let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
             let res = tokio::task::spawn_blocking(move || {
                 let f = app2.engine().format(&r.format)?.clone();
+                // Audited as a change of the repository the request
+                // found, as a publish is.
                 app2.engine()
                     .change(&r, &actor, |cx, e| f.op(cx, op, &params, e))
+                    .inspect(|_| app2.audit_in(&actor, "dist-tag", &r, &detail))
             })
             .await;
             match res {

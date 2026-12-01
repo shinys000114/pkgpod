@@ -25661,6 +25661,136 @@ fn npm_stale_rev_is_told_only_to_a_writer() {
     assert_eq!(read(), before);
 }
 
+/// A dist-tag set or removed (`npm dist-tag add`, `npm dist-tag rm`) is
+/// recorded in the audit log as a change to its repository by who made
+/// it, as a publish is: `dist-tag`, `<pkg> <tag> -> <version>` or
+/// `<pkg> <tag> removed`. One refused (an anonymous caller, a reader)
+/// or that fails (a version or a tag not there, latest removed, a body
+/// that is not a version) records none.
+#[test]
+fn npm_dist_tag_audit_rows_name_the_change() {
+    use reqwest::Method as M;
+    let s = Server::start();
+    s.cli(&["repo", "create", "js", "-f", "npm", "-s", "public=true"])
+        .unwrap();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    s.cli(&["grant", "set", "js", "user:dev", "write"]).unwrap();
+    let r = s
+        .cli(&["token", "create", "r", "--repos", "js"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    for (name, at, file) in [
+        ("hello", "hello", "hello-1.0.0.tgz"),
+        ("@team/lib", "@team%2flib", "lib-1.0.0.tgz"),
+    ] {
+        let tgz = format!("{name} 1.0.0").into_bytes();
+        let doc = json!({
+            "name": name,
+            "versions": {"1.0.0": {"name": name, "version": "1.0.0"}},
+            "dist-tags": {"latest": "1.0.0"},
+            "_attachments": {file: {"data": b64(&tgz), "length": tgz.len()}},
+        });
+        let put = c
+            .put(s.url(&format!("/js/{at}")))
+            .basic_auth("dev", Some("dev-password"))
+            .json(&doc)
+            .send()
+            .unwrap();
+        assert_eq!(
+            put.status().as_u16(),
+            201,
+            "{name}: {}",
+            put.text().unwrap()
+        );
+    }
+    // (status, body) of a dist-tag request at `/js/-/package/<at>`.
+    let ask = |m: &M, at: &str, body: Option<&str>, who: &str| {
+        let mut b = c.request(m.clone(), s.url(&format!("/js/-/package/{at}")));
+        if let Some(body) = body {
+            b = b
+                .header("content-type", "application/json")
+                .body(body.to_string());
+        }
+        b = match who {
+            "dev" => b.basic_auth("dev", Some("dev-password")),
+            "reader" => b.bearer_auth(&r),
+            _ => b,
+        };
+        let res = b.send().unwrap();
+        (res.status().as_u16(), res.text().unwrap())
+    };
+    let one = Some("\"1.0.0\"");
+    for (m, at, body, who, st) in [
+        (M::PUT, "hello/dist-tags/beta", one, "anon", 401),
+        (M::PUT, "hello/dist-tags/beta", one, "reader", 403),
+        (
+            M::PUT,
+            "hello/dist-tags/beta",
+            Some("\"7.7.7\""),
+            "dev",
+            404,
+        ),
+        (M::PUT, "hello/dist-tags/beta", Some("1.0.0"), "dev", 400),
+        (M::DELETE, "hello/dist-tags/never", None, "dev", 404),
+        (M::DELETE, "hello/dist-tags/latest", None, "dev", 400),
+        (M::PUT, "hello/dist-tags/beta", one, "dev", 200),
+        (M::PUT, "@team%2flib/dist-tags/next", one, "dev", 200),
+        (M::DELETE, "hello/dist-tags/beta", None, "reader", 403),
+        (M::DELETE, "hello/dist-tags/beta", None, "anon", 401),
+        (M::DELETE, "hello/dist-tags/beta", None, "dev", 200),
+    ] {
+        let (got, text) = ask(&m, at, body, who);
+        assert_eq!(got, st, "{m} {at} {who}: {text}");
+    }
+    let tags = |at: &str| -> Value {
+        c.get(s.url(&format!("/js/-/package/{at}/dist-tags")))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    assert_eq!(tags("hello"), json!({"latest": "1.0.0"}));
+    assert_eq!(
+        tags("@team%2flib"),
+        json!({"latest": "1.0.0", "next": "1.0.0"})
+    );
+    let pw = admin_password(&s);
+    let (st, log, _) = call(
+        &s,
+        M::GET,
+        "/api/v1/audit",
+        As::User("admin", &pw),
+        Value::Null,
+    );
+    assert_eq!(st, 200, "{log}");
+    // Newest first.
+    let rows: Vec<[&str; 3]> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["action"] == "dist-tag")
+        .map(|a| {
+            [
+                a["actor"].as_str().unwrap(),
+                a["target"].as_str().unwrap(),
+                a["detail"].as_str().unwrap(),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ["dev", "js", "hello beta removed"],
+            ["dev", "js", "@team/lib next -> 1.0.0"],
+            ["dev", "js", "hello beta -> 1.0.0"],
+        ],
+        "{log}"
+    );
+}
+
 #[test]
 fn addresses_with_a_path_prefix() {
     let s = Server::start();
