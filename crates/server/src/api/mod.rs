@@ -249,12 +249,57 @@ pub fn outcome_json(o: &Outcome) -> Value {
     })
 }
 
-/// A repository as caller `c` is shown it. A group's members are those
-/// the caller may see ([`crate::serving::group::sees_member`]), in order;
-/// `hidden` says how many of them its settings leave out. A proxy's
-/// upstream and a mirror's source are in its settings only for who sees
-/// them ([`crate::serving::sees_upstream`]); `hidden` says whether they
-/// were left out.
+/// What [`shown_settings`] left out: how many members, and whether an
+/// upstream or a source.
+#[derive(Default)]
+struct Hidden {
+    members: usize,
+    address: bool,
+}
+
+/// Settings `s` of repository `r`, all of them or a change to them, as
+/// caller `c` is shown them: of the members they name, as a list or as
+/// text the engine splits, those the caller may see
+/// ([`crate::serving::group::sees_member`]), in order, as a list; a
+/// proxy's upstream and a mirror's source only for who sees them
+/// ([`crate::serving::sees_upstream`]). A repository's settings and the
+/// audit rows of a change to them are shown alike.
+fn shown_settings(app: &App, c: &Caller, r: &RepoInfo, s: &mut Value) -> Hidden {
+    let mut h = Hidden::default();
+    let Some(s) = s.as_object_mut() else {
+        return h;
+    };
+    let names: Option<Vec<String>> = match s.get("members") {
+        Some(Value::Array(a)) => Some(a.iter().filter_map(Value::as_str).map(Into::into).collect()),
+        Some(Value::String(t)) => Some(
+            pkgpod_engine::settings::list_items(t)
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        ),
+        _ => None,
+    };
+    if let Some(names) = names {
+        let (shown, hidden) = crate::serving::group::shown_of(app, c, r, names);
+        if hidden > 0 {
+            s.insert("members".into(), json!(shown));
+        }
+        h.members = hidden;
+    }
+    if !crate::serving::sees_upstream(app, c, r) {
+        for key in [Kind::Proxy, Kind::Mirror]
+            .into_iter()
+            .filter_map(crate::serving::address_setting)
+        {
+            h.address |= s.remove(key).is_some();
+        }
+    }
+    h
+}
+
+/// A repository as caller `c` is shown it ([`shown_settings`]). A
+/// group's `hidden` says how many members its settings leave out; a
+/// proxy's or a mirror's, whether they leave out its upstream or source.
 fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
     let cur = app.engine.current(r).ok().flatten();
     let mut v = json!({
@@ -268,19 +313,69 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
         "updated": cur.as_ref().map(|v| v.created),
         "role": app.auth.role(c, &r.name, r.setting_bool("public")),
     });
+    let h = shown_settings(app, c, r, &mut v["settings"]);
     if r.kind == Kind::Group {
-        let (shown, hidden) = crate::serving::group::shown_members(app, c, r);
-        v["settings"]["members"] = json!(shown);
-        v["hidden"] = json!({ "members": hidden });
+        v["hidden"] = json!({ "members": h.members });
     }
     if let Some(key) = crate::serving::address_setting(r.kind) {
-        let hide = !crate::serving::sees_upstream(app, c, r);
-        if hide && let Some(settings) = v["settings"].as_object_mut() {
-            settings.remove(key);
-        }
-        v["hidden"] = json!({ key: hide });
+        v["hidden"] = json!({ key: h.address });
     }
     v
+}
+
+/// What was done to repository `r`, newest first, at most `limit` rows,
+/// as caller `c` is shown it. A row of a change of its settings names
+/// members and addresses as [`shown_settings`] shows them: rows are
+/// kept by the repository's name and may name a group's members,
+/// whatever `r` is now. A member taken out as it was deleted is named
+/// only to those who see it; a settings row that reads as neither says
+/// nothing.
+pub(crate) fn repo_audit(app: &App, c: &Caller, r: &RepoInfo, limit: usize) -> Result<Vec<Value>> {
+    let mut rows = app.auth.audit_for(&r.name, limit)?;
+    for a in &mut rows {
+        if a["action"] == "repo settings" {
+            let d = settings_detail(app, c, r, a["detail"].as_str().unwrap_or_default());
+            a["detail"] = json!(d);
+        }
+    }
+    Ok(rows)
+}
+
+/// Detail `d` of a "repo settings" row of repository `r` as caller `c`
+/// is shown it ([`repo_audit`]): the change as it was sent
+/// ([`repo_patch`]) and what it did besides, or a member taken out as
+/// it was deleted ([`crate::deleted_member`]).
+fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
+    if let Some(m) = crate::deleted_member(d) {
+        return if crate::serving::group::sees_member(app, c, r, m) {
+            d.to_string()
+        } else {
+            "a member deleted".to_string()
+        };
+    }
+    let mut sent = serde_json::Deserializer::from_str(d).into_iter::<Value>();
+    let mut s = match sent.next() {
+        Some(Ok(s)) if s.is_object() => s,
+        _ => return String::new(),
+    };
+    let besides = &d[sent.byte_offset()..];
+    let h = shown_settings(app, c, r, &mut s);
+    if h.members == 0 && !h.address {
+        return d.to_string();
+    }
+    let mut out = s.to_string();
+    if h.members > 0 {
+        let n = h.members;
+        out.push_str(&format!(
+            "; {n} other member{} not shown",
+            if n == 1 { "" } else { "s" }
+        ));
+    }
+    if h.address {
+        out.push_str("; where it fetches from not shown");
+    }
+    out.push_str(besides);
+    out
 }
 
 #[derive(Deserialize, Default)]

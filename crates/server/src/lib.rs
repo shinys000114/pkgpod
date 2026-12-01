@@ -309,12 +309,8 @@ impl App {
                 let left: Vec<String> = ms.into_iter().filter(|m| m != repo).collect();
                 self.engine
                     .update_settings(&g.name, &serde_json::json!({"members": left}))?;
-                self.auth.audit(
-                    actor,
-                    "repo settings",
-                    &g.name,
-                    &format!("member {repo} deleted"),
-                );
+                self.auth
+                    .audit(actor, "repo settings", &g.name, &member_deleted(repo));
             }
         }
         Ok(())
@@ -370,6 +366,17 @@ impl App {
             ))),
         }
     }
+}
+
+/// The detail of a group's "repo settings" audit row that says member
+/// `repo` was taken out as it was deleted.
+fn member_deleted(repo: &str) -> String {
+    format!("member {repo} deleted")
+}
+
+/// The member a [`member_deleted`] detail names.
+pub(crate) fn deleted_member(detail: &str) -> Option<&str> {
+    detail.strip_prefix("member ")?.strip_suffix(" deleted")
 }
 
 /// Runs the server until SIGINT or SIGTERM: the management listener, the

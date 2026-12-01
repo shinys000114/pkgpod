@@ -121,7 +121,11 @@ other member` (or `group of 2 members` when it names none), and so do
 the console's group pages (its header, Members tab and How to use). The
 API's repository (`GET /api/v1/repos/<group>`, the list too) gives
 the members the caller sees, in order, in `settings.members`, and how
-many it leaves out in `hidden`, `{"members": 1}`.
+many it leaves out in `hidden`, `{"members": 1}`. The group's Activity
+tab, for those who may write it, shows a change of its settings with
+the members the viewer sees and how many others it named (`; 1 other
+member not shown`); a member it does not see, taken out as it was
+deleted, is `a member deleted`.
 
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless

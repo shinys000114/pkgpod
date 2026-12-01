@@ -103,8 +103,9 @@ fn members(app: &App, at: &At) -> Vec<Served> {
 /// group's admins may (they change the list, which a save sends whole),
 /// and so may whoever may read `m` by itself. Anyone else is told only
 /// how many members there are. Every place that names a group's
-/// members to a caller asks this (see [`shown_members`]): the host
-/// index, the API's repository, the console's group pages.
+/// members to a caller asks this (see [`shown_members`], [`shown_of`]):
+/// the host index, the API's repository, the console's group pages and
+/// the group's Activity tab.
 pub(crate) fn sees_member(
     app: &App,
     c: &crate::auth::Caller,
@@ -124,9 +125,20 @@ pub(crate) fn shown_members(
     c: &crate::auth::Caller,
     g: &pkgpod_engine::RepoInfo,
 ) -> (Vec<String>, usize) {
-    let all = g.setting_list("members");
-    let n = all.len();
-    let shown: Vec<String> = all
+    shown_of(app, c, g, g.setting_list("members"))
+}
+
+/// Of `names`, members of group `g` as its settings or a change to them
+/// name them, those caller `c` sees ([`sees_member`]), in order, and
+/// how many others there are.
+pub(crate) fn shown_of(
+    app: &App,
+    c: &crate::auth::Caller,
+    g: &pkgpod_engine::RepoInfo,
+    names: Vec<String>,
+) -> (Vec<String>, usize) {
+    let n = names.len();
+    let shown: Vec<String> = names
         .into_iter()
         .filter(|m| sees_member(app, c, g, m))
         .collect();

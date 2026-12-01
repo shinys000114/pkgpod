@@ -8028,6 +8028,110 @@ fn group_member_names_in_the_console() {
     }
 }
 
+/// A group's Activity tab, open to those who may write it, names its
+/// members as the rest of the console does: a change of its settings
+/// (sent by the API as a list, by the CLI and the console as text) and
+/// a member taken out as it was deleted name only the members the
+/// viewer sees, and count the others. The group's admin sees them all.
+/// No row of a group says where a member fetches from, and the server's
+/// audit log is its admins' alone.
+#[test]
+fn group_member_names_in_the_activity_tab() {
+    use reqwest::Method;
+    let s = member_names_server();
+    let up = format!("http://127.0.0.1:{}/files/", dead_port());
+    s.cli(&["repo", "create", "gone", "-f", "files"]).unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "fp",
+        "-f",
+        "files",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream={up}"),
+    ])
+    .unwrap();
+    for u in ["gw", "gm"] {
+        s.cli_in(
+            &["user", "add", u, "--password-stdin"],
+            &format!("{u}-password"),
+        )
+        .unwrap();
+        s.cli(&["grant", "set", "pkgs", &format!("user:{u}"), "write"])
+            .unwrap();
+    }
+    s.cli(&["grant", "set", "acme", "user:gm", "read"]).unwrap();
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let (st, v, _) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/repos/pkgs",
+        As::User("admin", pw.trim()),
+        json!({"settings": {"members": ["hello", "acme", "gone", "fp"]}}),
+    );
+    assert_eq!(st, 200, "{v}");
+    s.cli(&["repo", "set", "pkgs", "members=fp,gone,acme,hello"])
+        .unwrap();
+    let (c, sid, csrf) = console_login(&s, "ga", "ga-password");
+    let saved = c
+        .post(format!("{}/c/r/pkgs/settings", s.api))
+        .header("cookie", format!("pkgpod_session={sid}"))
+        .header("x-csrf-token", &csrf)
+        .form(&[
+            ("members", "hello\nacme\ngone\nfp"),
+            ("public", "true"),
+            ("description", "all of them"),
+        ])
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert!(saved.contains("Saved."), "{saved}");
+    s.cli(&["repo", "delete", "gone", "-y"]).unwrap();
+    let activity = |who: &str| {
+        let (c, sid, _) = console_login(&s, who, &format!("{who}-password"));
+        let r = c
+            .get(format!("{}/r/pkgs/activity", s.api))
+            .header("cookie", format!("pkgpod_session={sid}"))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{who}");
+        r.text().unwrap()
+    };
+    // Four changes of its settings: three sent, one a member deleted.
+    for (who, seen, unseen) in [
+        ("gw", &["hello"][..], &["acme", "gone", "fp"][..]),
+        ("gm", &["hello", "acme"][..], &["gone", "fp"][..]),
+        ("ga", &["hello", "acme", "gone", "fp"][..], &[][..]),
+    ] {
+        let page = activity(who);
+        assert_eq!(page.matches("repo settings").count(), 4, "{who}: {page}");
+        assert!(page.contains("all of them"), "{who}: {page}");
+        for m in seen {
+            assert!(page.contains(m), "{who} sees {m}: {page}");
+        }
+        for m in unseen {
+            assert!(!page.contains(m), "{who} does not see {m}: {page}");
+        }
+        assert!(!page.contains("127.0.0.1"), "{who}: {page}");
+        if unseen.contains(&"gone") {
+            assert!(page.contains("a member deleted"), "{who}: {page}");
+        } else {
+            assert!(page.contains("member gone deleted"), "{who}: {page}");
+        }
+    }
+    let (st, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/audit",
+        As::User("gw", "gw-password"),
+        Value::Null,
+    );
+    assert_eq!(st, 403, "{v}");
+}
+
 /// The console's settings save answers what the API answers, the
 /// caller's right checked first: a repository there is not and one the
 /// caller may not see alike, but for the name; one it may only read (a

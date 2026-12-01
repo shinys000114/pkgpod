@@ -84,14 +84,14 @@ pub(crate) struct ActivityPart {
 }
 
 /// What was done to a repository (uploads, changes, settings, labels,
-/// rights), for those who may change it.
+/// rights), for those who may change it, as they are shown it
+/// ([`api::repo_audit`]).
 pub(crate) async fn activity_part(State(app): St, v: Viewer, Path(repo): Path<String>) -> Response {
-    if let Err(e) = app.repo_for(&v.caller, &repo, Role::Write) {
-        return err_part(e);
-    }
-    let rows = app
-        .auth
-        .audit_for(&repo, 300)
+    let r = match app.repo_for(&v.caller, &repo, Role::Write) {
+        Ok(r) => r,
+        Err(e) => return err_part(e),
+    };
+    let rows = api::repo_audit(&app, &v.caller, &r, 300)
         .unwrap_or_default()
         .iter()
         .map(audit_row)
