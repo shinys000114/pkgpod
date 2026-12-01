@@ -6,7 +6,8 @@
 //! (the current one, or a label's at `<repo>/@<label>/`, read-only);
 //! push (PUT api/v2/package) and delete, which unlists. What it needs
 //! of the server it runs in comes through [`Host`]; the server hands
-//! requests to [`handle`], as their routes declare ([`ROUTE`]).
+//! requests to [`handle`], as their routes declare ([`ROUTE`]), with
+//! the caller of their key ([`KEY`]) where they send one.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Upload, Version};
 use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::form::Form;
+use pkgpod_proto::host::Host;
 use pkgpod_proto::reply::text;
 use pkgpod_proto::route::{Credential, Label, Route};
 use pkgpod_proto::{Caller, Need, Role};
@@ -42,24 +44,19 @@ fn unauthorized() -> Response {
     r
 }
 
-/// What the feed's requests declare to the server's rights gate:
-/// legacy, every one. [`handle`] reads the key (X-NuGet-ApiKey), which
-/// changes who asks after the gate looked, and refuses by itself, in
-/// the rule's order (an anonymous reader's write is asked to log in);
-/// the label is taken with the role from before the key (R8). The next
-/// change flips them: the key first, then the label and the rule.
-pub const ROUTE: Route = Route::new(Need::OWN)
-    .label(Label::Leading)
-    .credential(Credential::ApiKey("x-nuget-apikey"));
+/// The key nuget push and delete send, a token in X-NuGet-ApiKey, in
+/// place of the caller's credentials: every route of a feed declares
+/// it (the note at its address too), and the server reads it first,
+/// before it takes the label: its caller asks from then on, with its
+/// role. One that is no one's is refused 403 (a failed login).
+pub const KEY: Credential = Credential::ApiKey("x-nuget-apikey");
 
-/// What a NuGet feed asks of the server it runs in, besides what every
-/// format does.
-pub trait Host: pkgpod_proto::host::Host {
-    /// The caller whose token `key` is (nuget push and delete send it in
-    /// X-NuGet-ApiKey); a key refused is counted as a failed login.
-    /// Blocks.
-    fn key(self: Arc<Self>, key: &str) -> Option<Caller>;
-}
+/// What the feed's requests declare to the server's rights gate:
+/// legacy, every one. [`handle`] refuses by itself, in the rule's order
+/// (an anonymous reader's write is asked to log in), in its own words;
+/// the key is read before ([`KEY`]), and the label taken with its
+/// role. A later change declares them by the rule.
+pub const ROUTE: Route = Route::new(Need::OWN).label(Label::Leading).credential(KEY);
 
 pub struct Ask {
     pub repo: RepoInfo,
@@ -68,27 +65,13 @@ pub struct Ask {
     pub rel: Vec<String>,
     /// The feed's URL as the request reached it, ending in `/`.
     pub base: String,
+    /// Who asks: the caller of the request's key ([`KEY`]) where it
+    /// sends one, and its role.
     pub caller: Caller,
     pub role: Option<Role>,
 }
 
-pub async fn handle(app: Arc<dyn Host>, mut a: Ask, req: Request) -> Response {
-    // nuget push and delete send the key in X-NuGet-ApiKey.
-    let key = req
-        .headers()
-        .get("x-nuget-apikey")
-        .and_then(|v| v.to_str().ok())
-        .map(|k| k.trim().to_string());
-    if let Some(k) = key {
-        // A refusal is counted in the audit log: off the async threads.
-        let app2 = app.clone();
-        let c = tokio::task::spawn_blocking(move || app2.key(&k)).await;
-        let Ok(Some(c)) = c else {
-            return text(StatusCode::FORBIDDEN, "the API key is not valid");
-        };
-        a.role = c.role(&a.repo.name, a.repo.setting_bool("public"));
-        a.caller = c;
-    }
+pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     if a.role.is_none() {
         return if a.caller.anonymous() {
             unauthorized()

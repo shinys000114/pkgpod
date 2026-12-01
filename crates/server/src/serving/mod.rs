@@ -901,6 +901,8 @@ fn read_through(
 /// Answers a request to a repository, as the caller's `role` allows
 /// (a group's readers read its members with read: see
 /// [`group::serve`]): through its route's declaration ([`routed`]). A
+/// route that takes a key of its format's own has it read first: its
+/// caller asks from then on ([`pkgpod_proto::Credential::ApiKey`]). A
 /// route that takes a signed URL lets a caller without a role read
 /// what a good one signs ([`crate::registry::Serve::signed`]). A route
 /// whose rule takes a leading label has it taken off `rel`, for a
@@ -914,6 +916,29 @@ fn read_through(
 pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Response {
     let method = req.method().clone();
     let (handler, route) = routed(app.registry, &at.served.repo, &method, &at.rel);
+    // A key of the format's own (NuGet's) is who asks from here on, read
+    // first: the label is taken and the rule looks with its role. One
+    // that is no one's is refused (a failed login, off the async
+    // threads); one that is no header text is not read.
+    if let Some(pkgpod_proto::Credential::ApiKey(name)) = route.credential
+        && let Some(key) = req.headers().get(name).and_then(|v| v.to_str().ok())
+    {
+        let (app2, key) = (app.clone(), key.trim().to_string());
+        let (repo, public) = (
+            at.served.repo.name.clone(),
+            at.served.repo.setting_bool("public"),
+        );
+        let keyed = tokio::task::spawn_blocking(move || {
+            let c = app2.auth.token_at(&key, "serving")?;
+            let role = app2.auth.role(&c, &repo, public);
+            Some((c, role))
+        })
+        .await;
+        let Ok(Some((caller, role))) = keyed else {
+            return pkgpod_proto::refuse::bad_key().map(Body::new);
+        };
+        (at.caller, at.role) = (caller, role);
+    }
     // A signed URL, checked only for a caller without a role, over the
     // path with its label: a good one is read for the label and the
     // rule alone (the handler is handed the caller's own role).
@@ -2522,11 +2547,12 @@ mod tests {
     /// today, matched as its handler matches them (method guards too),
     /// past a leading label where it takes one: what needs read, what
     /// writes, a login; the routes whose handler still refuses by itself
-    /// (R3, R8: legacy, which the next changes flip); where a label
+    /// (R3, NuGet's: legacy, which later changes flip); where a label
     /// is taken (Go's and RPM's where they took one, R10), and whose
     /// words a refusal is in (the server's at the notes the server
     /// writes at a repository's address, and at the formats whose
-    /// handlers were refused in them); and a credential of the format's.
+    /// handlers were refused in them); and a credential of the format's
+    /// (NuGet's key at every route of a feed, its note too: R8).
     #[test]
     fn rights_every_format_declares_its_routes() {
         use pkgpod_proto::Need;
@@ -2598,7 +2624,8 @@ mod tests {
             npm DELETE /-/package/@acme/lib/dist-tags/beta protocol write none format -
             npm GET /-/package/hello/dist-tags/beta protocol read none format -
             npm POST /-/npm/v1/security/audits/quick protocol read none format -
-            nuget GET / protocol read none server -
+            nuget GET / protocol read none server key
+            nuget HEAD / protocol read none server key
             nuget GET /@first protocol own leading format key
             nuget GET /index.json protocol own leading format key
             nuget PUT /api/v2/package protocol own leading format key
@@ -2679,11 +2706,14 @@ mod tests {
                 (need, label, words, credential),
                 "{line}"
             );
-            // A key read by the handler changes who asks after the
-            // dispatch looked: only a route whose handler refuses by
-            // itself may say it has one (R8).
-            if matches!(r.credential, Some(Credential::ApiKey(_))) {
-                assert!(r.need.own(), "{line}: a key on a gated route");
+            // A key is read at every route of a format that takes one
+            // (before the label and the rule: R8).
+            if format == "nuget" && handler == "protocol" {
+                assert_eq!(
+                    r.credential,
+                    Some(Credential::ApiKey("x-nuget-apikey")),
+                    "{line}"
+                );
             }
             if handler == "protocol" {
                 formats.insert(format);

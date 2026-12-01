@@ -31,7 +31,7 @@ pub enum Label {
     /// Legacy: the handler reads the label itself. No format's route
     /// does any more: Terraform's, Composer's, Go's and RPM's labels
     /// are [`Label::Leading`]'s where they took one (R10), NuGet's too,
-    /// with the role from before its key (R8).
+    /// taken with its key's role (R8).
     Own,
 }
 
@@ -59,13 +59,18 @@ impl Label {
 }
 
 /// A credential a format's clients send of their own, besides the
-/// server's Authorization. The dispatch checks a signed URL; the
-/// others are still read by the format (a key by its handler, at its
-/// legacy routes only: who asks changes after the dispatch looked).
+/// server's Authorization. The dispatch reads a key and checks a
+/// signed URL, before it takes the label and the rule looks; a token
+/// given as a password is read by the server's glue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Credential {
     /// A token in this header, whose caller is the request's from then
-    /// on (NuGet's `X-NuGet-ApiKey`), read by the handler (R8).
+    /// on (NuGet's `X-NuGet-ApiKey`): read by the dispatch first, so
+    /// that the label is taken and the rule looks with its role (R8,
+    /// done); one that is no one's is refused
+    /// ([`crate::refuse::bad_key`]), one that is no header text is not
+    /// read. A format that takes one declares it at every route (the
+    /// note at a NuGet feed's address too).
     ApiKey(&'static str),
     /// A signed URL (`?sig=`), which lets a caller without a role read
     /// what it names (Terraform's module archives): checked by the
@@ -332,9 +337,9 @@ mod tests {
         // R1 (done): pub's, Swift's, Galaxy's and Conan's writes are the
         // rule's (their routes declare write): an anonymous reader is
         // asked to log in, with the format's challenge, where one who
-        // logged in is refused 403. NuGet's handler, legacy for its key
-        // (R8), asks the same of it. Pinned by the server's declared
-        // routes and the e2e test
+        // logged in is refused 403. NuGet's handler, legacy, asks the
+        // same of it. Pinned by the server's declared routes and the
+        // e2e test
         // anon_reader_write_is_asked_to_log_in_in_the_format_s_words.
         for (case, route) in [
             (
@@ -431,21 +436,26 @@ mod tests {
             "R5 npm npriv/-/package/hello/dist-tags anon"
         );
 
-        // R8: NuGet's routes are legacy (its handler reads its key),
-        // and the dispatch takes their label with the role from before
-        // the key: whose role is the key's alone does not reach the
-        // label (404 today); flipped, the key first, then the label.
+        // R8 (done): the dispatch reads NuGet's key (its every route
+        // declares it, the note at its address too) before it takes the
+        // label, which is then taken with the key's role: whose role is
+        // the key's alone reads the label (it was 404, the label left on
+        // for the role from before the key), and a key of no role there
+        // leaves it on, as for any caller without one. Its routes stay
+        // legacy, refused by its handler. Pinned by the server's
+        // declared routes and the e2e test
+        // nuget_key_label_is_taken_with_the_key_s_role.
         let p = rel("@first/index.json");
         let nuget = own
             .label(Label::Leading)
             .credential(Credential::ApiKey("x-nuget-apikey"));
         assert!(nuget.need.own(), "R8");
         assert_eq!(
-            nuget.label.of(&p, None),
-            None,
+            nuget.label.of(&p, r),
+            Some("first"),
             "R8 nuget key rtoken /nupriv/@first/index.json noone"
         );
-        assert_eq!(nuget.label.of(&p, r), Some("first"), "R8 flipped");
+        assert_eq!(nuget.label.of(&p, None), None, "R8 a key of no role");
 
         // R9: a refused request's body is read first at a proxy and a
         // group only.

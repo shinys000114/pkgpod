@@ -24975,6 +24975,133 @@ fn nuget_key_cache_keeps_a_key_holders_answer_private() {
     }
 }
 
+/// NuGet's key (X-NuGet-ApiKey), which dotnet sends alone in place of
+/// credentials, is who asks at every route of a feed, read before the
+/// label is taken: a key that may read a private feed reads its label,
+/// as the same token sent as a password does, and is told a push there
+/// is to a read-only version; the feed's address answers the key's
+/// caller (its note, or a 404 to one without a role there); a key that
+/// is no one's is refused 403 there as at the feed's other routes.
+#[test]
+fn nuget_key_label_is_taken_with_the_key_s_role() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&["repo", "create", "feed", "-f", "nuget"]).unwrap();
+    s.cli(&["repo", "create", "open", "-f", "nuget", "-s", "public=true"])
+        .unwrap();
+    let token = |name: &str, repo: &str, write: bool| {
+        let mut args = vec!["token", "create", name, "--repos", repo];
+        if write {
+            args.push("--write");
+        }
+        s.cli(&args).unwrap().trim().to_string()
+    };
+    let write = token("ci", "feed", true);
+    let read = token("ro", "feed", false);
+    let elsewhere = token("other", "open", false);
+    // Hello.Key 1.0.0, zipped by hand, pushed with the key; labelled.
+    let d = s.dir.path().join("nugetkey");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("Hello.Key.nuspec"),
+        "<?xml version=\"1.0\"?><package><metadata><id>Hello.Key</id><version>1.0.0</version>\
+         <authors>t</authors><description>test</description></metadata></package>",
+    )
+    .unwrap();
+    let zip = s.dir.path().join("hello.key.zip");
+    let ok = Command::new("zip")
+        .arg("-qr")
+        .arg(&zip)
+        .arg(".")
+        .current_dir(&d)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let nupkg = std::fs::read(zip).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let push = |path: &str, key: &str| {
+        let form = reqwest::blocking::multipart::Form::new().part(
+            "package",
+            reqwest::blocking::multipart::Part::bytes(nupkg.clone()).file_name("p.nupkg"),
+        );
+        let r = c
+            .put(s.url(path))
+            .header("x-nuget-apikey", key)
+            .multipart(form)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let get = |path: &str, key: Option<&str>| {
+        let mut r = c.get(s.url(path));
+        if let Some(k) = key {
+            r = r.header("x-nuget-apikey", k);
+        }
+        let r = r.send().unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let (st, out) = push("/feed/api/v2/package", &write);
+    assert_eq!(st, 201, "{out}");
+    s.cli(&["label", "feed", "first"]).unwrap();
+
+    // The label with the key alone: its own feed.
+    let (st, index) = get("/feed/@first/index.json", Some(&read));
+    assert_eq!(st, 200, "{index}");
+    assert!(
+        index.contains(&s.url("/feed/@first/v3-flatcontainer/")),
+        "{index}"
+    );
+    let (st, out) = get(
+        "/feed/@first/v3-flatcontainer/hello.key/index.json",
+        Some(&read),
+    );
+    assert_eq!(st, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["versions"], json!(["1.0.0"]), "{out}");
+    // A push there: the label is read-only, to whoever's key takes it.
+    for key in [&write, &read] {
+        assert_eq!(
+            push("/feed/@first/api/v2/package", key),
+            (405, "a labelled version is read-only".to_string())
+        );
+    }
+    // No key, or one that may not read the feed: as before.
+    assert_eq!(
+        get("/feed/@first/index.json", None),
+        (401, "authentication required".to_string())
+    );
+    assert_eq!(
+        get("/feed/@first/index.json", Some(&elsewhere)),
+        (404, "not found".to_string())
+    );
+
+    // The feed's address: the key's caller.
+    let (st, note) = get("/feed/", Some(&read));
+    assert_eq!(st, 200, "{note}");
+    assert!(note.starts_with("feed: a NuGet feed."), "{note}");
+    assert_eq!(
+        get("/feed/", Some(&elsewhere)),
+        (404, "Not Found".to_string())
+    );
+    assert_eq!(get("/feed/", None).0, 401);
+    // A key that is no one's: refused, at the address too.
+    for path in [
+        "/feed/",
+        "/open/",
+        "/feed/index.json",
+        "/open/index.json",
+        "/feed/@first/index.json",
+    ] {
+        assert_eq!(
+            get(path, Some("no-such-key")),
+            (403, "the API key is not valid".to_string()),
+            "{path}"
+        );
+    }
+}
+
 #[test]
 fn a_key_from_gpg_is_imported_and_signs() {
     if !have("gpg") || !have("gpgv") || !have("dpkg-deb") {

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! NuGet's feed in the server: its protocol is pkgpod-nuget's
-//! ([`pkgpod_nuget::protocol`]); here is what the server lends it, the
-//! App as its [`Host`].
+//! ([`pkgpod_nuget::protocol`]), the App its host as every protocol's;
+//! its key the dispatch reads, as its routes declare
+//! ([`pkgpod_nuget::protocol::KEY`]).
 
 use std::sync::Arc;
 
@@ -11,20 +12,12 @@ use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use futures_util::future::BoxFuture;
 use pkgpod_engine::Kind;
-use pkgpod_proto::{Caller, Route};
+use pkgpod_proto::Route;
 
 use crate::App;
 use crate::serving::{At, client_note, is_note, labelled_base, note_route};
 
-pub use pkgpod_nuget::protocol::{Ask, Host, handle};
-
-impl Host for crate::App {
-    fn key(self: Arc<Self>, key: &str) -> Option<Caller> {
-        self.auth
-            .token_at(key, "serving")
-            .map(|c| crate::protocols::who(&self, &c))
-    }
-}
+pub use pkgpod_nuget::protocol::{Ask, handle};
 
 /// The feed on a NuGet repository's address: every request there
 /// is its.
@@ -35,11 +28,12 @@ impl crate::registry::Serve for Serving {
         true
     }
 
-    /// The note at the feed's address, gated on the role from before
-    /// the key, which it does not read; the rest legacy (R8).
+    /// Every route reads the feed's key first (the dispatch does), the
+    /// note at its address too, gated on the key's role; the rest
+    /// legacy, refused by the handler.
     fn route(&self, method: &Method, rel: &[String], _: Kind) -> Route {
         if is_note(method, rel) {
-            return note_route();
+            return note_route().credential(pkgpod_nuget::protocol::KEY);
         }
         pkgpod_nuget::protocol::ROUTE
     }

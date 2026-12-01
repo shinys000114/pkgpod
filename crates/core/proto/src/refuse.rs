@@ -134,6 +134,14 @@ pub fn status(why: Refusal) -> StatusCode {
     StatusCode::from_u16(why.status()).expect("a refusal's status is a status")
 }
 
+/// The answer to a key of a format's own
+/// ([`crate::route::Credential::ApiKey`]) that is no one's token,
+/// before the rule looks at anything: 403, in NuGet's words (the one
+/// format whose clients send one), which name no caller.
+pub fn bad_key() -> Response {
+    text(StatusCode::FORBIDDEN, "the API key is not valid")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +298,16 @@ mod tests {
                 "{case}"
             );
         }
+        // A key that is no one's, as NuGet's handler answered it.
+        assert_eq!(
+            seen(bad_key()),
+            (
+                403,
+                hdrs(&[("content-length", "24"), ("content-type", plain)]),
+                "the API key is not valid".to_string()
+            ),
+            "nuget key bad /nupub/index.json anon"
+        );
     }
 
     /// Words of a format's own: a 401 in JSON with its challenge, a 404
