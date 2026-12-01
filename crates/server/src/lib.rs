@@ -231,7 +231,9 @@ impl App {
     /// outside the engine is an earlier repository's of that name: what
     /// a delete of one left (a drop of it failed) is dropped first, or
     /// the repository is not made. Repositories are made and deleted one
-    /// at a time, so no delete of the name comes between the two.
+    /// at a time, so no delete of the name comes between the two, and
+    /// its "repo create" audit row comes after every row of a deleted
+    /// one's delete: its Activity begins there ([`auth::Auth::audit_for`]).
     pub fn create_repo(&self, n: pkgpod_engine::NewRepo, actor: &str) -> Result<RepoInfo> {
         // Before anything is dropped by it: `*` names every repository
         // in grants.
@@ -243,7 +245,14 @@ impl App {
             Err(pkgpod_engine::Error::NotFound(_)) => self.forget_name(&n.name, actor)?,
             Err(e) => return Err(e.into()),
         }
-        Ok(self.engine.create_repo(n, actor)?)
+        let r = self.engine.create_repo(n, actor)?;
+        self.auth.audit(
+            actor,
+            "repo create",
+            &r.name,
+            &format!("{} {}", r.format, r.kind.as_str()),
+        );
+        Ok(r)
     }
 
     /// One repository made or deleted at a time.
@@ -253,9 +262,11 @@ impl App {
 
     /// Deletes repository `repo` (the API's delete) and drops what is
     /// kept by its name; `remove_tree`: a mirror's received tree too.
-    /// Says what became of that tree. Once the repository is gone, a
-    /// drop that fails is logged: the next making of the name does it.
-    pub fn delete_repo(&self, repo: &str, actor: &str, remove_tree: bool) -> Result<String> {
+    /// Its "repo delete" audit row says what became of that tree, written
+    /// before another repository of the name is made. Once the repository
+    /// is gone, a drop that fails is logged: the next making of the name
+    /// does it.
+    pub fn delete_repo(&self, repo: &str, actor: &str, remove_tree: bool) -> Result<()> {
         let _one = self.names();
         let r = self.engine.repo(repo)?;
         self.engine.delete_repo(repo)?;
@@ -265,22 +276,24 @@ impl App {
         }
         // A mirror's received tree (perhaps an adopted multi-TB one) stays
         // unless asked for.
-        if r.kind != Kind::Mirror {
-            return Ok(String::new());
-        }
         let tree = r.tree_dir();
-        if !remove_tree {
-            return Ok(format!("kept {}", tree.display()));
-        }
-        std::fs::remove_dir_all(&tree).map_err(|e| {
-            Error::Invalid(format!("deleted, but removing {}: {e}", tree.display()))
-        })?;
-        Ok(format!("removed {}", tree.display()))
+        let detail = match (r.kind, remove_tree) {
+            (Kind::Mirror, false) => format!("kept {}", tree.display()),
+            (Kind::Mirror, true) => {
+                std::fs::remove_dir_all(&tree).map_err(|e| {
+                    Error::Invalid(format!("deleted, but removing {}: {e}", tree.display()))
+                })?;
+                format!("removed {}", tree.display())
+            }
+            _ => String::new(),
+        };
+        self.auth.audit(actor, "repo delete", repo, &detail);
+        Ok(())
     }
 
     /// Drops what is kept by repository name `repo` outside the engine:
     /// the formats' state, its grants, its place in publisher trust
-    /// rules and in groups, its downloads and badge token. Each is
+    /// rules and in groups, its downloads, badge token and jobs. Each is
     /// tried, a failure logged; the first is returned.
     fn forget_name(&self, repo: &str, actor: &str) -> Result<()> {
         let dropped = [
@@ -290,6 +303,7 @@ impl App {
             ("downloads", self.stats.forget(self, repo)),
             ("badge token", crate::serving::badge::drop_token(self, repo)),
             ("place in groups", self.leave_groups(repo, actor)),
+            ("jobs", jobs::forget(self, repo)),
         ];
         let mut first = None;
         for (what, r) in dropped {
@@ -652,8 +666,8 @@ mod tests {
     }
 
     /// `hello`, and all that is kept by its name: dev's grant, the group
-    /// `all` listing it, a publisher trust rule, a badge token, downloads
-    /// and a format's state.
+    /// `all` listing it, a publisher trust rule, a badge token, downloads,
+    /// a format's state and a job.
     fn hello_and_its_own(app: &App) -> RepoInfo {
         let r = app
             .create_repo(new("hello", Kind::Hosted, json!({})), "test")
@@ -677,19 +691,21 @@ mod tests {
                        VALUES ('rel', 'http://127.0.0.1:1', 'pkgpod',
                          '{\"repository\":\"acme/hello\"}', NULL, '[\"hello\"]', 1, 30, 0);
                      INSERT INTO downloads (repo, day, name, version, n)
-                       VALUES ('hello', 1, 'hello', '1.0.0', 3);",
+                       VALUES ('hello', 1, 'hello', '1.0.0', 3);
+                     INSERT INTO jobs (repo, kind, state, actor, created)
+                       VALUES ('hello', 'import', 'ok', 'test', 0);",
                 )
             })
             .unwrap();
-        assert_eq!(kept(app), [1; 6]);
+        assert_eq!(kept(app), [1; 7]);
         r
     }
 
     /// What is kept by `hello`'s name: its grants, the trust rules naming
     /// it, its badge token, downloads and formats' state, the groups
-    /// listing it.
-    fn kept(app: &App) -> [i64; 6] {
-        let [a, b, c, d, e] = app
+    /// listing it, its jobs.
+    fn kept(app: &App) -> [i64; 7] {
+        let [a, b, c, d, e, f] = app
             .db
             .read(|c| {
                 c.query_row(
@@ -697,9 +713,19 @@ mod tests {
                        (SELECT count(*) FROM trust_rules WHERE repos LIKE '%\"hello\"%'),
                        (SELECT count(*) FROM badge_tokens WHERE repo = 'hello'),
                        (SELECT count(*) FROM downloads WHERE repo = 'hello'),
-                       (SELECT count(*) FROM format_state WHERE repo = 'hello')",
+                       (SELECT count(*) FROM format_state WHERE repo = 'hello'),
+                       (SELECT count(*) FROM jobs WHERE repo = 'hello')",
                     [],
-                    |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+                    |r| {
+                        Ok([
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ])
+                    },
                 )
             })
             .unwrap();
@@ -710,7 +736,7 @@ mod tests {
             .iter()
             .filter(|g| g.setting_list("members").iter().any(|m| m == "hello"))
             .count() as i64;
-        [a, b, c, d, e, groups]
+        [a, b, c, d, e, groups, f]
     }
 
     /// A create of a name whose delete is under way (its repository is
@@ -735,7 +761,7 @@ mod tests {
         drop(delete);
         let made = rx.recv().unwrap().unwrap();
         t.join().unwrap();
-        assert_eq!(kept(&app), [0; 6], "the deleted hello's");
+        assert_eq!(kept(&app), [0; 7], "the deleted hello's");
         assert!(!app.kv("files", &made).has("hello"));
     }
 
@@ -765,7 +791,7 @@ mod tests {
         rx.recv().unwrap().unwrap();
         t.join().unwrap();
         assert!(app.engine.repo("hello").is_err());
-        assert_eq!(kept(&app), [0; 6]);
+        assert_eq!(kept(&app), [0; 7]);
     }
 
     /// A delete tries every drop, though one fails (here its grants'):
@@ -796,12 +822,12 @@ mod tests {
             "hello made again with the deleted one's grant"
         );
         assert!(app.engine.repo("hello").is_err());
-        assert_eq!(kept(&app), [1, 0, 0, 0, 0, 0], "the rest dropped");
+        assert_eq!(kept(&app), [1, 0, 0, 0, 0, 0, 0], "the rest dropped");
         keep_grants(false);
         let made = app
             .create_repo(new("hello", Kind::Hosted, json!({})), "test")
             .unwrap();
-        assert_eq!(kept(&app), [0; 6], "the deleted hello's");
+        assert_eq!(kept(&app), [0; 7], "the deleted hello's");
         assert!(!app.kv("files", &made).has("hello"));
         assert!(deleted.is_ok(), "{deleted:?}: hello is deleted");
     }
@@ -820,7 +846,7 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(kept(&app), [1; 6], "hello's own");
+        assert_eq!(kept(&app), [1; 7], "hello's own");
         assert_eq!(app.auth.grants(Some("*")).unwrap().len(), 1);
     }
 }

@@ -558,7 +558,7 @@ your role):
 | Browse | The repository's tree, by directory. |
 | Versions | Versions and labels: compare two versions, label one, see its changes, roll back to it. |
 | How to use | The client commands for this repository with its address (for deb, per dist; rpm, per group; apk, per branch/repository; ipk, per feed); Make a token puts a token for this repository in them. |
-| Activity | What was done to the repository and by whom (writers). |
+| Activity | What was done to the repository since it was made, and by whom (writers): not what was done to a deleted repository of its name, nor to a user, team, webhook or trust rule of that name (those stay in the server's audit log). |
 | Upload & change | Upload files first (all in one version, with the format's upload fields; not for OCI and npm, whose clients publish); then Change, the format's operations (each previewed as a plan before it is applied); then Import (deb, files, oci) and Promote into another repository of the format. |
 | Sync | Mirrors: the source (to those who may write it), the next scheduled run, Sync now, recent jobs and their logs (a sync's summary and log to those who may write it). A job that found files gone upstream lists them and can allow them to be missing. |
 | Members | Groups: the repositories it reads, in order. |
@@ -649,7 +649,7 @@ pkgpod login --url https://pkg.example.org:8090 -u admin   # asks for the passwo
 | `repo list`, `repo show <name>` | Repositories you may read; one with its settings. |
 | `repo create <name> -f <format> -k <kind> -s key=value ...` | Make a repository (server admins); `--storage` picks a storage. |
 | `repo set <name> key=value ...` | Change settings. |
-| `repo delete <name>` | Delete it with all its versions (`--remove-tree`: a mirror's received files too). |
+| `repo delete <name>` | Delete it with all its versions and its jobs (`--remove-tree`: a mirror's received files too). |
 | `repo republish <name>`, `repo packages <name> [query]`, `repo formats` | Publish again; list packages; every format's kinds, settings by kind and operations. |
 | `upload <repo> <files>... -s key=value` | Upload; several files go in one version. |
 | `op <repo> <op> key=value ...` | A format operation (lists comma-separated); shows the plan first. |

@@ -19432,6 +19432,213 @@ fn a_write_to_a_deleted_repository_lands_in_no_new_one() {
     }
 }
 
+/// A repository's console Activity tab, as its admin sees it: its
+/// own rows' actions, newest first, and the page.
+fn activity_actions(s: &Server, repo: &str) -> (Vec<String>, String) {
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let (c, sid, _) = console_login(s, "admin", pw.trim());
+    let r = c
+        .get(format!("{}/r/{repo}/activity", s.api))
+        .header("cookie", format!("pkgpod_session={sid}"))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{repo}");
+    let page = r.text().unwrap();
+    // <tr><td class="nowrap">when</td><td>who</td><td class="nowrap">what</td>
+    let actions = page
+        .split("<tr><td class=\"nowrap\">")
+        .skip(1)
+        .map(|row| {
+            let what = row
+                .split("<td class=\"nowrap\">")
+                .nth(1)
+                .unwrap_or_default();
+            what.split("</td>").next().unwrap_or_default().to_string()
+        })
+        .collect();
+    (actions, page)
+}
+
+/// A repository's Activity lists what was done to it, not what the
+/// audit log keeps by the same name for anything else: a repository of
+/// the name deleted before it was made (an upload, its settings, its
+/// delete), nor a user, a team, a webhook (its address), a trust rule
+/// (its claims) or a storage (its path) of the name. The server's audit
+/// log keeps them all.
+#[test]
+fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
+    use reqwest::Method;
+    let s = Server::start();
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let admin = As::User("admin", pw.trim());
+    let upload = |name: &str| {
+        let f = s.dir.path().join(name);
+        std::fs::write(&f, "hello, acme 1.0.0\n").unwrap();
+        s.cli(&[
+            "upload",
+            "hello",
+            f.to_str().unwrap(),
+            "-s",
+            &format!("path={name}"),
+        ])
+        .unwrap();
+    };
+    s.cli(&["repo", "create", "hello", "-f", "files"]).unwrap();
+    upload("gone.txt");
+    s.cli(&["repo", "set", "hello", "description=the deleted one"])
+        .unwrap();
+    s.cli(&["repo", "delete", "hello", "-y"]).unwrap();
+    s.cli(&["repo", "create", "hello", "-f", "files"]).unwrap();
+
+    // Other things named hello, and what is done to them.
+    s.cli_in(
+        &["user", "add", "hello", "--password-stdin"],
+        "hello-password",
+    )
+    .unwrap();
+    let (st, v, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/tokens",
+        As::User("hello", "hello-password"),
+        json!({"name": "ci"}),
+    );
+    assert_eq!(st, 201, "{v}");
+    let (st, _, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos",
+        As::User("hello", "not-the-password"),
+        Value::Null,
+    );
+    assert_eq!(st, 401);
+    console_login(&s, "hello", "hello-password");
+    s.cli(&["team", "add", "hello"]).unwrap();
+    s.cli(&["team", "join", "hello", "hello"]).unwrap();
+    let hook = format!("http://127.0.0.1:{}/hook-of-hello", dead_port());
+    s.cli(&["webhook", "add", "hello", &hook, "--events", "label"])
+        .unwrap();
+    s.cli(&[
+        "trust",
+        "add",
+        "hello",
+        "--github",
+        "acme/hello-ci",
+        "--repos",
+        "hello",
+    ])
+    .unwrap();
+    let extra = s.dir.path().join("storage-of-hello");
+    s.cli(&["storage", "set", "hello", extra.to_str().unwrap()])
+        .unwrap();
+
+    // What is done to the new hello.
+    upload("new.txt");
+    s.cli(&["grant", "set", "hello", "user:hello", "read"])
+        .unwrap();
+
+    let (actions, page) = activity_actions(&s, "hello");
+    assert_eq!(
+        actions,
+        ["grant", "upload", "repo create"],
+        "hello's Activity: {page}"
+    );
+    for old in [
+        "gone.txt",
+        "the deleted one",
+        "hook-of-hello",
+        "acme/hello-ci",
+        "storage-of-hello",
+    ] {
+        assert!(!page.contains(old), "{old}: {page}");
+    }
+    // The audit log keeps all that was done by the name.
+    let (st, log, _) = call(&s, Method::GET, "/api/v1/audit", admin, Value::Null);
+    assert_eq!(st, 200, "{log}");
+    let kept: Vec<&str> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["target"] == "hello")
+        .map(|a| a["action"].as_str().unwrap())
+        .collect();
+    for a in [
+        "repo delete",
+        "repo settings",
+        "user create",
+        "token create",
+        "login failed",
+        "login",
+        "team create",
+        "team member",
+        "webhook",
+        "trust rule",
+        "storage",
+    ] {
+        assert!(kept.contains(&a), "{a}: {kept:?}");
+    }
+}
+
+/// A mirror deleted and made again under its name at once (in the same
+/// second, as like as not) has none of the deleted one's history: its
+/// jobs are none, the deleted one's sync and its log are not found (nor
+/// kept in the data directory), its status says it never synced (not
+/// the deleted one's failure naming its source), and its Activity lists
+/// neither the deleted one's syncs nor its delete (which names the tree
+/// it kept on the server).
+#[test]
+fn a_deleted_repositorys_jobs_status_and_activity_are_not_a_new_ones() {
+    use reqwest::Method;
+    let s = Server::start();
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let admin = As::User("admin", pw.trim());
+    let mirror = |source: &str| {
+        s.cli(&[
+            "repo",
+            "create",
+            "mir",
+            "-k",
+            "mirror",
+            "-s",
+            &format!("source=http://127.0.0.1:{}/{source}/", dead_port()),
+            "-s",
+            "dists=x",
+        ])
+        .unwrap();
+    };
+    mirror("old-source");
+    assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
+    let jobs = s.json(&["jobs", "mir"]);
+    assert_eq!(jobs[0]["state"], "failed", "{jobs}");
+    let id = jobs[0]["id"].as_i64().unwrap();
+    let log = s.dir.path().join(format!("data/jobs/{id}.log"));
+    assert!(log.exists(), "{}", log.display());
+    let st = s.json(&["status", "mir"]);
+    assert_eq!(st["sync"]["state"], "failed", "{st}");
+
+    s.cli(&["repo", "delete", "mir", "-y"]).unwrap();
+    mirror("new-source");
+
+    assert_eq!(s.json(&["jobs", "mir"]), json!([]), "mir's jobs");
+    let st = s.json(&["status", "mir"]);
+    assert_eq!(
+        (&st["sync"]["state"], &st["sync"]["summary"]),
+        (&Value::Null, &Value::Null),
+        "mir's status: {st}"
+    );
+    for path in [
+        format!("/api/v1/jobs/{id}"),
+        format!("/api/v1/jobs/{id}/log"),
+    ] {
+        let (code, v, _) = call(&s, Method::GET, &path, admin, Value::Null);
+        assert_eq!(code, 404, "{path}: {v}");
+    }
+    assert!(!log.exists(), "the deleted mir's job log is kept");
+    let (actions, page) = activity_actions(&s, "mir");
+    assert_eq!(actions, ["repo create"], "mir's Activity: {page}");
+    assert!(!page.contains("old-source"), "{page}");
+}
+
 #[test]
 fn oci_upload_sessions_referrers_and_index_children() {
     let s = Server::start();

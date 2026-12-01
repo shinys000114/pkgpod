@@ -331,7 +331,7 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
 /// only to those who see it; a settings row that reads as neither says
 /// nothing.
 pub(crate) fn repo_audit(app: &App, c: &Caller, r: &RepoInfo, limit: usize) -> Result<Vec<Value>> {
-    let mut rows = app.auth.audit_for(&r.name, limit)?;
+    let mut rows = app.auth.audit_for(&r.name, r.created, limit)?;
     for a in &mut rows {
         if a["action"] == "repo settings" {
             let d = settings_detail(app, c, r, a["detail"].as_str().unwrap_or_default());
@@ -598,12 +598,6 @@ pub(crate) async fn repo_create(
             },
             c.name(),
         )?;
-        app.auth.audit(
-            c.name(),
-            "repo create",
-            &r.name,
-            &format!("{} {}", r.format, r.kind.as_str()),
-        );
         Ok((StatusCode::CREATED, Json(repo_json(app, &r, &c))))
     })
     .await
@@ -1071,8 +1065,7 @@ pub(crate) async fn repo_delete(
     }
     let remove_tree = matches!(q.remove_tree.as_deref(), Some("1" | "true" | "yes"));
     blocking(&app, move |app| {
-        let detail = app.delete_repo(&repo, c.name(), remove_tree)?;
-        app.auth.audit(c.name(), "repo delete", &repo, &detail);
+        app.delete_repo(&repo, c.name(), remove_tree)?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await

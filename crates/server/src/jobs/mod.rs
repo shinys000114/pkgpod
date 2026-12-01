@@ -242,6 +242,31 @@ pub fn prune(app: &App) -> Result<(usize, u64)> {
     Ok((gone.len(), bytes))
 }
 
+/// Drops the jobs kept by repository name `repo`, with their logs (one
+/// not removed now goes with the daily [`prune`]): a deleted
+/// repository's syncs and imports (a sync names its source) are not
+/// those of one made again under its name, nor its status and schedule
+/// (which go by the last sync). The audit log keeps that they ran.
+pub(crate) fn forget(app: &App, repo: &str) -> Result<()> {
+    let ids = app.db.write(|tx| {
+        let ids = tx
+            .prepare("SELECT id FROM jobs WHERE repo = ?1")?
+            .query_map([repo], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        tx.execute("DELETE FROM jobs WHERE repo = ?1", [repo])?;
+        Ok::<_, rusqlite::Error>(ids)
+    })?;
+    for id in ids {
+        let log = log_path(app, id);
+        if let Err(e) = std::fs::remove_file(&log)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("{repo}: removing {}: {e}", log.display());
+        }
+    }
+    Ok(())
+}
+
 /// Most of a job's log one request reads: a log can be gigabytes (rsync
 /// names every file), so it is read in parts.
 pub const LOG_PART: u64 = 256 << 10;

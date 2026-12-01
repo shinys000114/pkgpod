@@ -1039,23 +1039,47 @@ impl Auth {
         });
     }
 
+    /// The server's audit log, newest first.
     pub fn audit_log(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
-        self.audit_where(None, limit)
+        self.audit_rows(
+            "SELECT time, actor, action, target, detail FROM audit ORDER BY id DESC LIMIT ?1",
+            rusqlite::params![limit as i64],
+        )
     }
 
-    /// What was done to `target` (a repository), newest first.
-    pub fn audit_for(&self, target: &str, limit: usize) -> Result<Vec<serde_json::Value>> {
-        self.audit_where(Some(target), limit)
+    /// What was done to repository `repo`, made at `created` (its
+    /// `repos.created`), newest first. Rows are kept by name, whatever
+    /// the name is of, and outlive what they name: the repository's are
+    /// neither those of an action on anything else of its name (a user,
+    /// a webhook: [`NOT_A_REPOSITORYS`]) nor those from before it was
+    /// made (a deleted repository's of its name). It was made in second
+    /// `created`, at its "repo create" row, written while no repository
+    /// is made or deleted: rows of that second before the row are a
+    /// deleted one's. One made without that row (by an import) has the
+    /// rows from its second on.
+    pub fn audit_for(
+        &self,
+        repo: &str,
+        created: i64,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        let others = serde_json::to_string(NOT_A_REPOSITORYS).expect("list");
+        self.audit_rows(
+            "SELECT time, actor, action, target, detail FROM audit
+             WHERE target = ?2 AND time >= ?3
+               AND action NOT IN (SELECT value FROM json_each(?4))
+               AND id >= ifnull((SELECT max(id) FROM audit
+                                 WHERE target = ?2 AND action = 'repo create'), 0)
+             ORDER BY id DESC LIMIT ?1",
+            rusqlite::params![limit as i64, repo, created, others],
+        )
     }
 
-    fn audit_where(&self, target: Option<&str>, limit: usize) -> Result<Vec<serde_json::Value>> {
+    fn audit_rows(&self, q: &str, p: impl rusqlite::Params) -> Result<Vec<serde_json::Value>> {
         Ok(self.db.read(|c| {
-            let mut st = c.prepare(
-                "SELECT time, actor, action, target, detail FROM audit \
-                 WHERE ?2 IS NULL OR target = ?2 ORDER BY id DESC LIMIT ?1",
-            )?;
+            let mut st = c.prepare(q)?;
             let v = st
-                .query_map(rusqlite::params![limit as i64, target], |r| {
+                .query_map(p, |r| {
                     Ok(serde_json::json!({
                         "time": r.get::<_, i64>(0)?,
                         "actor": r.get::<_, String>(1)?,
@@ -1069,6 +1093,54 @@ impl Auth {
         })?)
     }
 }
+
+/// The audit actions done to something other than a repository: a user
+/// (its target is the user's name), a team, a host's page, a webhook, a
+/// trust rule, a listener, a key, a storage, or the server (target "").
+/// Every other action, a format's included, is done to the repository
+/// its target names. The audit log keeps no kind, and names are shared
+/// across kinds: an action on anything else than a repository is listed
+/// here, or a repository of its target's name shows it in its Activity
+/// ([`Auth::audit_for`]).
+pub(crate) const NOT_A_REPOSITORYS: &[&str] = &[
+    // Users.
+    "user create",
+    "user change",
+    "user delete",
+    "password",
+    "login",
+    "login failed",
+    "logout",
+    "token create",
+    "token delete",
+    // Teams.
+    "team create",
+    "team delete",
+    "team member",
+    // Hosts.
+    "host page",
+    "host page remove",
+    // Webhooks.
+    "webhook",
+    "webhook remove",
+    // Trust rules (a token given by one names the rule).
+    "trust rule",
+    "trust rule remove",
+    "trust token",
+    // Listeners, keys, storages.
+    "listener",
+    "listener delete",
+    "key import",
+    "key generate",
+    "key default",
+    "key delete",
+    "storage",
+    "storage delete",
+    // The server.
+    "settings",
+    "gc",
+    "jobs pruned",
+];
 
 /// Makes a token of user `user` in `tx`; returns it (shown once) and
 /// its id.

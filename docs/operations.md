@@ -638,8 +638,10 @@ in backups. A log can be large, so the job's page, `pkgpod job` and
 
 Ended jobs older than `jobs_days` (default 90) go with their logs in
 the daily run, except each repository's newest ten; a log whose job is
-gone goes too. A full rsync mirror's log lists every file it moved and
-can be large: fewer days keep the data directory small.
+gone goes too. A repository's jobs and their logs go when it is
+deleted: one made again under its name starts with none (the audit log
+keeps that they ran). A full rsync mirror's log lists every file it
+moved and can be large: fewer days keep the data directory small.
 
 ```sh
 pkgpod settings --jobs-days 30   # 0: keep all
