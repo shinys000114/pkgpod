@@ -280,16 +280,24 @@ fn referenced(app: &dyn Host, r: &RepoInfo) -> Arc<HashSet<Digest>> {
     set
 }
 
-/// The registry's state of a repository, which the server keeps: the
+/// The registry's state of repository `r`, which the server keeps: the
 /// blobs uploaded to it (it may serve them before a manifest names
 /// them), by their digest's hex.
-fn uploaded(app: &dyn Host) -> Box<dyn pkgpod_proto::host::Kv + '_> {
-    app.kv("oci")
+fn uploaded<'a>(app: &'a dyn Host, r: &RepoInfo) -> Box<dyn pkgpod_proto::host::Kv + 'a> {
+    app.kv("oci", r)
 }
 
-/// Records that blob `d` was uploaded to `repo`. Blocks.
-fn record_upload(app: &dyn Host, repo: &str, d: &Digest) {
-    uploaded(app).put(repo, &d.hex(), b"");
+/// Records that blob `d` was uploaded to `r`; if that fails (`r` was
+/// deleted meanwhile, say), the reply: the client is not told the blob
+/// is there. Blocks.
+fn record_upload(app: &dyn Host, r: &RepoInfo, d: &Digest) -> Result<(), Response> {
+    uploaded(app, r).put(&d.hex(), b"").map_err(|e| {
+        oci_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "UNKNOWN",
+            format!("recording the upload: {e}"),
+        )
+    })
 }
 
 /// May `r` serve blob `d`: referenced by its manifests or uploaded to
@@ -298,7 +306,7 @@ fn has_blob(app: &dyn Host, r: &RepoInfo, d: &Digest) -> bool {
     if !r.store().has(d) {
         return false;
     }
-    referenced(app, r).contains(d) || uploaded(app).has(&r.name, &d.hex())
+    referenced(app, r).contains(d) || uploaded(app, r).has(&d.hex())
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {

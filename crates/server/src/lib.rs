@@ -221,6 +221,14 @@ impl App {
         Ok(t)
     }
 
+    /// Makes a repository (the API's create, an import's), with no
+    /// state of the formats: what a deleted one of its name left (its
+    /// drop failed) is dropped first, or it is not made.
+    pub fn create_repo(&self, n: pkgpod_engine::NewRepo, actor: &str) -> Result<RepoInfo> {
+        crate::protocols::kv::forget(self, &n.name)?;
+        Ok(self.engine.create_repo(n, actor)?)
+    }
+
     pub fn served(&self, repo: &str) -> Result<Served> {
         if let Some(s) = self.cache().repos.get(repo) {
             return Ok(s.clone());

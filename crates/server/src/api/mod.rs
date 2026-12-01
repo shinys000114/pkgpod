@@ -474,7 +474,7 @@ pub(crate) async fn repo_create(
                 crate::serving::proxy::check_settings(&req.format, &json!({"upstream": ""}))?;
             }
         }
-        let r = app.engine.create_repo(
+        let r = app.create_repo(
             NewRepo {
                 name: req.name,
                 format: req.format,
@@ -954,7 +954,12 @@ pub(crate) async fn repo_delete(
         let r = app.engine.repo(&repo)?;
         app.engine.delete_repo(&repo)?;
         crate::jobs::import::remove_staging(app, &r);
-        crate::protocols::kv::forget(app, &repo);
+        // Gone with it; if this fails, what is left under its name is
+        // not counted (the formats' state is of one repository) and is
+        // dropped before one of that name is made.
+        if let Err(e) = crate::protocols::kv::forget(app, &repo) {
+            tracing::warn!("{repo} deleted, but dropping its formats' state: {e}");
+        }
         app.auth.forget_repo(&repo)?;
         crate::auth::oidc::forget_repo(app, &repo)?;
         app.stats.forget(app, &repo)?;

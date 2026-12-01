@@ -55,19 +55,24 @@ pub trait Host: Send + Sync {
         body: Body,
         limit: u64,
     ) -> BoxFuture<'static, Result<(Digest, u64), String>>;
-    /// Format `format`'s state of its repositories.
-    fn kv(&self, format: &'static str) -> Box<dyn Kv + '_>;
+    /// Format `format`'s state of repository `repo`, the one the request
+    /// found (not another made later under its name).
+    fn kv(&self, format: &'static str, repo: &pkgpod_engine::RepoInfo) -> Box<dyn Kv + '_>;
 }
 
-/// A format's own state of its repositories, which the server keeps:
-/// values by key, each repository's apart, with the time each was put.
-/// The server drops a repository's when the repository is deleted, so
-/// no format needs to. `pkgpod admin export` does not carry it: keep
-/// there only what may be lost.
+/// A format's own state of one repository, which the server keeps:
+/// values by key, with the time each was put. It is that repository's
+/// only while it lives: once it is deleted, the state is gone, a put
+/// fails and nothing is held, even if a repository of the same name is
+/// made meanwhile (that one starts with none). So no format drops
+/// anything itself. `pkgpod admin export` does not carry it: keep there
+/// only what may be lost.
 pub trait Kv {
-    /// Whether `repo` holds `key` (not if it cannot be read). Blocks.
-    fn has(&self, repo: &str, key: &str) -> bool;
-    /// Holds `value` at `key` for `repo` as of now, in place of what was
-    /// there; a failure is not reported. Blocks.
-    fn put(&self, repo: &str, key: &str, value: &[u8]);
+    /// Whether the repository holds `key` (not if it cannot be read, or
+    /// the repository is deleted). Blocks.
+    fn has(&self, key: &str) -> bool;
+    /// Holds `value` at `key` as of now, in place of what was there; an
+    /// error if it could not be written or the repository is deleted.
+    /// Blocks.
+    fn put(&self, key: &str, value: &[u8]) -> Result<(), String>;
 }

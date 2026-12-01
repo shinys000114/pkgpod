@@ -520,7 +520,7 @@ fn import_repo(
     warnings: &mut Vec<String>,
 ) -> Result<RepoReport> {
     let kind = Kind::parse(text(r, "kind")?)?;
-    let info = app.engine.create_repo(
+    let info = app.create_repo(
         NewRepo {
             name: name.into(),
             format: text(r, "format")?.into(),

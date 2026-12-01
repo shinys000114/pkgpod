@@ -18235,6 +18235,78 @@ fn oci_uploads_are_their_repositorys_until_it_is_deleted() {
     assert!(body.contains("MANIFEST_BLOB_UNKNOWN"), "{body}");
 }
 
+/// What a deleted repository's format state left under its name (its
+/// forget failed, or an upload begun before the delete was recorded
+/// after it) is not the state of one made again under that name: the
+/// registry neither serves nor mounts a blob never uploaded to it,
+/// though its bytes are in the store. What is uploaded to the new one
+/// is its.
+#[test]
+fn oci_format_state_left_by_a_deleted_repository_is_not_a_new_ones() {
+    let s = Server::start();
+    for name in ["img", "other"] {
+        s.cli(&["repo", "create", name, "-f", "oci"]).unwrap();
+    }
+    let token = |name: &str| {
+        s.cli(&["token", "create", name, "--repos", "img,other", "--write"])
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let tok = token("ci");
+    let reg = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&tok),
+        host: None,
+    };
+    // The bytes are in the store, uploaded to other.
+    let layer = reg.blob("other/app", b"hello, a layer of acme 1.0.0");
+    let hex = layer.trim_start_matches("sha256:").to_string();
+    s.cli(&["repo", "delete", "img", "-y"]).unwrap();
+    // The row such a delete leaves behind.
+    sql(
+        &s,
+        &format!(
+            "INSERT INTO format_state (format, repo, key, value, created)
+             VALUES ('oci', 'img', '{hex}', x'', 0)"
+        ),
+    );
+    s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
+    let tok2 = token("ci2");
+    let reg2 = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&tok2),
+        host: None,
+    };
+    let status =
+        |m: reqwest::Method, path: &str| reg2.req(m, path).send().unwrap().status().as_u16();
+    let at = format!("/v2/img/app/blobs/{layer}");
+    let r = reg2.req(reqwest::Method::GET, &at).send().unwrap();
+    assert_eq!(r.status().as_u16(), 404, "a blob never uploaded to img");
+    assert!(r.text().unwrap().contains("BLOB_UNKNOWN"));
+    assert_eq!(status(reqwest::Method::HEAD, &at), 404);
+    let mount = format!("/v2/other/copy/blobs/uploads/?mount={layer}&from=img/app");
+    assert_eq!(
+        status(reqwest::Method::POST, &mount),
+        202,
+        "no mount from img: a new upload instead"
+    );
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    let left: i64 = c
+        .query_row(
+            "SELECT count(*) FROM format_state WHERE repo = 'img'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0, "making img dropped what was left under its name");
+    // Uploaded to the new img: its.
+    assert_eq!(reg2.blob("img/app", b"hello, a layer of acme 1.0.0"), layer);
+    assert_eq!(status(reqwest::Method::HEAD, &at), 200);
+}
+
 #[test]
 fn oci_upload_sessions_referrers_and_index_children() {
     let s = Server::start();
