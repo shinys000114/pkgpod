@@ -18832,6 +18832,111 @@ fn oci_uploads_are_their_repositorys_until_it_is_deleted() {
     assert!(body.contains("MANIFEST_BLOB_UNKNOWN"), "{body}");
 }
 
+/// What a deleted repository left kept by its name, a step of its
+/// delete having failed (here dropping its grants), is not that of one
+/// made again under the name: dev, granted write on the deleted one,
+/// does not see the new one; the group that listed the deleted one does
+/// not list the new one; the deleted one's publisher trust rule, badge
+/// token, downloads and formats' state are gone. While what it left
+/// cannot be dropped, the name is not made again.
+#[test]
+fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    s.cli(&["repo", "create", "hello", "-f", "files"]).unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "all",
+        "-f",
+        "files",
+        "-k",
+        "group",
+        "-s",
+        "members=hello",
+    ])
+    .unwrap();
+    s.cli(&["grant", "set", "hello", "user:dev", "write"])
+        .unwrap();
+    // The rest of what is kept by its name, as the server keeps it.
+    sql(
+        &s,
+        "INSERT INTO trust_rules (name, issuer, audience, claims, user, repos, write,
+           minutes, created)
+           VALUES ('rel', 'http://127.0.0.1:1', 'pkgpod', '{\"repository\":\"acme/hello\"}',
+             NULL, '[\"hello\"]', 1, 30, 0);
+         INSERT INTO badge_tokens (repo, token, created) VALUES ('hello', 'acme', 0);
+         INSERT INTO downloads (repo, day, name, version, n)
+           VALUES ('hello', 1, 'hello', '1.0.0', 3);
+         INSERT INTO format_state (format, repo, key, value, created)
+           VALUES ('files', 'hello', 'hello', x'', 0);",
+    );
+    let kept = || -> (i64, i64, i64, i64, i64) {
+        let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+        c.query_row(
+            "SELECT (SELECT count(*) FROM grants WHERE repo = 'hello'),
+               (SELECT count(*) FROM trust_rules WHERE repos LIKE '%\"hello\"%'),
+               (SELECT count(*) FROM badge_tokens WHERE repo = 'hello'),
+               (SELECT count(*) FROM downloads WHERE repo = 'hello'),
+               (SELECT count(*) FROM format_state WHERE repo = 'hello')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(kept(), (1, 1, 1, 1, 1));
+    let dev = |path: &str| {
+        reqwest::blocking::Client::new()
+            .get(format!("{}{path}", s.api))
+            .basic_auth("dev", Some("dev-password"))
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(dev("/api/v1/repos/hello"), 200);
+
+    // Dropping its grants fails.
+    sql(
+        &s,
+        "CREATE TRIGGER keep_grants BEFORE DELETE ON grants
+         BEGIN SELECT RAISE(ABORT, 'grants kept'); END;",
+    );
+    let deleted = s.cli(&["repo", "delete", "hello", "-y"]);
+    assert!(
+        s.cli(&["repo", "show", "hello"]).is_err(),
+        "hello is deleted"
+    );
+    let made = s.cli(&["repo", "create", "hello", "-f", "files"]);
+    assert!(
+        made.is_err(),
+        "hello made again while the deleted one's grants are there"
+    );
+    assert!(s.cli(&["repo", "show", "hello"]).is_err(), "{made:?}");
+    sql(&s, "DROP TRIGGER keep_grants");
+    s.cli(&["repo", "create", "hello", "-f", "files"]).unwrap();
+    assert_eq!(
+        dev("/api/v1/repos/hello"),
+        404,
+        "dev's grant was the deleted hello's"
+    );
+    assert_eq!(
+        kept(),
+        (0, 0, 0, 0, 0),
+        "grants, trust rule, badge token, downloads, formats' state"
+    );
+    assert_eq!(
+        s.json(&["repo", "show", "all"])["settings"]["members"],
+        json!([]),
+        "all listed the deleted hello"
+    );
+    assert!(
+        deleted.is_ok(),
+        "hello is deleted; what failed of the rest is logged: {deleted:?}"
+    );
+}
+
 /// What a deleted repository's format state left under its name (its
 /// forget failed, or an upload begun before the delete was recorded
 /// after it) is not the state of one made again under that name: the

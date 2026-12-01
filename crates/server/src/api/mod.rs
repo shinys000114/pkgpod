@@ -970,48 +970,7 @@ pub(crate) async fn repo_delete(
     }
     let remove_tree = matches!(q.remove_tree.as_deref(), Some("1" | "true" | "yes"));
     blocking(&app, move |app| {
-        let r = app.engine.repo(&repo)?;
-        app.engine.delete_repo(&repo)?;
-        crate::jobs::import::remove_staging(app, &r);
-        // Gone with it; if this fails, what is left under its name is
-        // not counted (the formats' state is of one repository) and is
-        // dropped before one of that name is made.
-        if let Err(e) = crate::protocols::kv::forget(app, &repo) {
-            tracing::warn!("{repo} deleted, but dropping its formats' state: {e}");
-        }
-        app.auth.forget_repo(&repo)?;
-        crate::auth::oidc::forget_repo(app, &repo)?;
-        app.stats.forget(app, &repo)?;
-        crate::serving::badge::drop_token(app, &repo)?;
-        // Groups read it no more.
-        for g in app.engine.repos()? {
-            let ms = g.setting_list("members");
-            if g.kind == Kind::Group && ms.contains(&repo) {
-                let left: Vec<String> = ms.into_iter().filter(|m| *m != repo).collect();
-                app.engine
-                    .update_settings(&g.name, &json!({"members": left}))?;
-                app.auth.audit(
-                    c.name(),
-                    "repo settings",
-                    &g.name,
-                    &format!("member {repo} deleted"),
-                );
-            }
-        }
-        // A mirror's received tree (perhaps an adopted multi-TB one) stays
-        // unless asked for.
-        let mut detail = String::new();
-        if r.kind == Kind::Mirror {
-            let tree = r.tree_dir();
-            if remove_tree {
-                std::fs::remove_dir_all(&tree).map_err(|e| {
-                    Error::Invalid(format!("deleted, but removing {}: {e}", tree.display()))
-                })?;
-                detail = format!("removed {}", tree.display());
-            } else {
-                detail = format!("kept {}", tree.display());
-            }
-        }
+        let detail = app.delete_repo(&repo, c.name(), remove_tree)?;
         app.auth.audit(c.name(), "repo delete", &repo, &detail);
         Ok(StatusCode::NO_CONTENT)
     })

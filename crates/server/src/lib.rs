@@ -25,7 +25,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use pkgpod_base::db::Db;
-use pkgpod_engine::{Engine, Plan, RepoInfo, Version};
+use pkgpod_engine::{Engine, Kind, Plan, RepoInfo, Version};
 
 use crate::auth::keys::Keys;
 use crate::auth::{Auth, oidc};
@@ -128,6 +128,9 @@ pub struct App {
     pub oidc: oidc::Verifier,
     /// When this process opened the data (seconds).
     pub started: i64,
+    /// Held while a repository is made or deleted, with what is dropped
+    /// by its name (see `create_repo`).
+    names: Mutex<()>,
     cache: Mutex<Cache>,
 }
 
@@ -196,6 +199,7 @@ impl App {
             stats: stats::Stats::default(),
             oidc: oidc::Verifier::default(),
             started: pkgpod_base::now(),
+            names: Mutex::new(()),
             cache: Mutex::new(Cache::default()),
         }))
     }
@@ -221,12 +225,97 @@ impl App {
         Ok(t)
     }
 
-    /// Makes a repository (the API's create, an import's), with no
-    /// state of the formats: what a deleted one of its name left (its
-    /// drop failed) is dropped first, or it is not made.
+    /// Makes a repository (the API's create). Nothing kept by its name
+    /// outside the engine is an earlier repository's of that name: what
+    /// a delete of one left (a drop of it failed) is dropped first, or
+    /// the repository is not made. Repositories are made and deleted one
+    /// at a time, so no delete of the name comes between the two.
     pub fn create_repo(&self, n: pkgpod_engine::NewRepo, actor: &str) -> Result<RepoInfo> {
-        crate::protocols::kv::forget(self, &n.name)?;
+        // Before anything is dropped by it: `*` names every repository
+        // in grants.
+        pkgpod_engine::check_name("repository", &n.name)?;
+        let _one = self.names();
+        match self.engine.repo(&n.name) {
+            // Taken: what is kept is that one's, and the engine refuses.
+            Ok(_) => {}
+            Err(pkgpod_engine::Error::NotFound(_)) => self.forget_name(&n.name, actor)?,
+            Err(e) => return Err(e.into()),
+        }
         Ok(self.engine.create_repo(n, actor)?)
+    }
+
+    /// One repository made or deleted at a time.
+    fn names(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.names.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Deletes repository `repo` (the API's delete) and drops what is
+    /// kept by its name; `remove_tree`: a mirror's received tree too.
+    /// Says what became of that tree. Once the repository is gone, a
+    /// drop that fails is logged: the next making of the name does it.
+    pub fn delete_repo(&self, repo: &str, actor: &str, remove_tree: bool) -> Result<String> {
+        let _one = self.names();
+        let r = self.engine.repo(repo)?;
+        self.engine.delete_repo(repo)?;
+        crate::jobs::import::remove_staging(self, &r);
+        if let Err(e) = self.forget_name(repo, actor) {
+            tracing::warn!("{repo} deleted, but not all kept by its name was dropped: {e}");
+        }
+        // A mirror's received tree (perhaps an adopted multi-TB one) stays
+        // unless asked for.
+        if r.kind != Kind::Mirror {
+            return Ok(String::new());
+        }
+        let tree = r.tree_dir();
+        if !remove_tree {
+            return Ok(format!("kept {}", tree.display()));
+        }
+        std::fs::remove_dir_all(&tree).map_err(|e| {
+            Error::Invalid(format!("deleted, but removing {}: {e}", tree.display()))
+        })?;
+        Ok(format!("removed {}", tree.display()))
+    }
+
+    /// Drops what is kept by repository name `repo` outside the engine:
+    /// the formats' state, its grants, its place in publisher trust
+    /// rules and in groups, its downloads and badge token. Each is
+    /// tried, a failure logged; the first is returned.
+    fn forget_name(&self, repo: &str, actor: &str) -> Result<()> {
+        let dropped = [
+            ("formats' state", crate::protocols::kv::forget(self, repo)),
+            ("grants", self.auth.forget_repo(repo)),
+            ("place in trust rules", oidc::forget_repo(self, repo)),
+            ("downloads", self.stats.forget(self, repo)),
+            ("badge token", crate::serving::badge::drop_token(self, repo)),
+            ("place in groups", self.leave_groups(repo, actor)),
+        ];
+        let mut first = None;
+        for (what, r) in dropped {
+            if let Err(e) = r {
+                tracing::warn!("{repo}: dropping its {what}: {e}");
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Takes `repo` out of every group that lists it.
+    fn leave_groups(&self, repo: &str, actor: &str) -> Result<()> {
+        for g in self.engine.repos()? {
+            let ms = g.setting_list("members");
+            if g.kind == Kind::Group && ms.iter().any(|m| m == repo) {
+                let left: Vec<String> = ms.into_iter().filter(|m| m != repo).collect();
+                self.engine
+                    .update_settings(&g.name, &serde_json::json!({"members": left}))?;
+                self.auth.audit(
+                    actor,
+                    "repo settings",
+                    &g.name,
+                    &format!("member {repo} deleted"),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn served(&self, repo: &str) -> Result<Served> {
@@ -485,6 +574,11 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    use pkgpod_engine::NewRepo;
+    use pkgpod_proto::host::Host;
+    use serde_json::json;
 
     use super::*;
 
@@ -536,5 +630,188 @@ mod tests {
         while !app.jobs.idle() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    fn new(name: &str, kind: Kind, settings: serde_json::Value) -> NewRepo {
+        NewRepo {
+            name: name.into(),
+            format: "files".into(),
+            kind,
+            storage: None,
+            settings,
+        }
+    }
+
+    /// `hello`, and all that is kept by its name: dev's grant, the group
+    /// `all` listing it, a publisher trust rule, a badge token, downloads
+    /// and a format's state.
+    fn hello_and_its_own(app: &App) -> RepoInfo {
+        let r = app
+            .create_repo(new("hello", Kind::Hosted, json!({})), "test")
+            .unwrap();
+        app.create_repo(
+            new("all", Kind::Group, json!({"members": ["hello"]})),
+            "test",
+        )
+        .unwrap();
+        app.auth.create_user("dev", "dev-password", false).unwrap();
+        app.auth
+            .grant("hello", "user:dev", auth::Role::Write)
+            .unwrap();
+        app.kv("files", &r).put("hello", b"").unwrap();
+        crate::serving::badge::new_token(app, "hello").unwrap();
+        app.db
+            .write(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO trust_rules (name, issuer, audience, claims, user, repos,
+                       write, minutes, created)
+                       VALUES ('rel', 'http://127.0.0.1:1', 'pkgpod',
+                         '{\"repository\":\"acme/hello\"}', NULL, '[\"hello\"]', 1, 30, 0);
+                     INSERT INTO downloads (repo, day, name, version, n)
+                       VALUES ('hello', 1, 'hello', '1.0.0', 3);",
+                )
+            })
+            .unwrap();
+        assert_eq!(kept(app), [1; 6]);
+        r
+    }
+
+    /// What is kept by `hello`'s name: its grants, the trust rules naming
+    /// it, its badge token, downloads and formats' state, the groups
+    /// listing it.
+    fn kept(app: &App) -> [i64; 6] {
+        let [a, b, c, d, e] = app
+            .db
+            .read(|c| {
+                c.query_row(
+                    "SELECT (SELECT count(*) FROM grants WHERE repo = 'hello'),
+                       (SELECT count(*) FROM trust_rules WHERE repos LIKE '%\"hello\"%'),
+                       (SELECT count(*) FROM badge_tokens WHERE repo = 'hello'),
+                       (SELECT count(*) FROM downloads WHERE repo = 'hello'),
+                       (SELECT count(*) FROM format_state WHERE repo = 'hello')",
+                    [],
+                    |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+                )
+            })
+            .unwrap();
+        let groups = app
+            .engine
+            .repos()
+            .unwrap()
+            .iter()
+            .filter(|g| g.setting_list("members").iter().any(|m| m == "hello"))
+            .count() as i64;
+        [a, b, c, d, e, groups]
+    }
+
+    /// A create of a name whose delete is under way (its repository is
+    /// gone, nothing kept by its name dropped yet) waits for that delete:
+    /// it then drops what the delete could not, here all of it.
+    #[test]
+    fn a_create_waits_for_a_deleted_repositorys_delete() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        hello_and_its_own(&app);
+        let delete = app.names();
+        app.engine.delete_repo("hello").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let a = app.clone();
+        let t = std::thread::spawn(move || {
+            tx.send(a.create_repo(new("hello", Kind::Hosted, json!({})), "test"))
+                .unwrap()
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "hello made again during its delete"
+        );
+        drop(delete);
+        let made = rx.recv().unwrap().unwrap();
+        t.join().unwrap();
+        assert_eq!(kept(&app), [0; 6], "the deleted hello's");
+        assert!(!app.kv("files", &made).has("hello"));
+    }
+
+    /// A delete waits for a create of its name under way: one that found
+    /// the name taken, and so dropped nothing, would otherwise make its
+    /// repository after the delete, with what the deleted one left. Here
+    /// the create is refused (hello is there), then the delete drops all.
+    #[test]
+    fn a_delete_waits_for_a_create_under_way_of_a_deleted_repositorys_name() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        hello_and_its_own(&app);
+        let create = app.names();
+        let (tx, rx) = mpsc::channel();
+        let a = app.clone();
+        let t = std::thread::spawn(move || tx.send(a.delete_repo("hello", "test", false)).unwrap());
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "hello deleted during a create of its name"
+        );
+        assert!(
+            app.engine
+                .create_repo(new("hello", Kind::Hosted, json!({})), "test")
+                .is_err(),
+            "hello is there"
+        );
+        drop(create);
+        rx.recv().unwrap().unwrap();
+        t.join().unwrap();
+        assert!(app.engine.repo("hello").is_err());
+        assert_eq!(kept(&app), [0; 6]);
+    }
+
+    /// A delete tries every drop, though one fails (here its grants'):
+    /// the repository is deleted, and what it left is dropped before one
+    /// of its name is made, which is refused while that cannot be done.
+    #[test]
+    fn what_a_deleted_repository_left_failing_to_drop_is_not_a_new_ones() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        hello_and_its_own(&app);
+        let keep_grants = |on: bool| {
+            app.db
+                .write(|tx| {
+                    tx.execute_batch(if on {
+                        "CREATE TRIGGER keep_grants BEFORE DELETE ON grants
+                         BEGIN SELECT RAISE(ABORT, 'grants kept'); END;"
+                    } else {
+                        "DROP TRIGGER keep_grants"
+                    })
+                })
+                .unwrap()
+        };
+        keep_grants(true);
+        let deleted = app.delete_repo("hello", "test", false);
+        assert!(app.engine.repo("hello").is_err(), "hello is deleted");
+        assert!(
+            app.create_repo(new("hello", Kind::Hosted, json!({})), "test")
+                .is_err(),
+            "hello made again with the deleted one's grant"
+        );
+        assert!(app.engine.repo("hello").is_err());
+        assert_eq!(kept(&app), [1, 0, 0, 0, 0, 0], "the rest dropped");
+        keep_grants(false);
+        let made = app
+            .create_repo(new("hello", Kind::Hosted, json!({})), "test")
+            .unwrap();
+        assert_eq!(kept(&app), [0; 6], "the deleted hello's");
+        assert!(!app.kv("files", &made).has("hello"));
+        assert!(deleted.is_ok(), "{deleted:?}: hello is deleted");
+    }
+
+    /// Making a name that is taken, or that is no repository's (`*` is
+    /// every repository's grant), drops nothing.
+    #[test]
+    fn a_create_refused_drops_nothing_of_a_live_repository() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        hello_and_its_own(&app);
+        app.auth.grant("*", "user:dev", auth::Role::Read).unwrap();
+        for name in ["hello", "*"] {
+            assert!(
+                app.create_repo(new(name, Kind::Hosted, json!({})), "test")
+                    .is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(kept(&app), [1; 6], "hello's own");
+        assert_eq!(app.auth.grants(Some("*")).unwrap().len(), 1);
     }
 }

@@ -520,7 +520,11 @@ fn import_repo(
     warnings: &mut Vec<String>,
 ) -> Result<RepoReport> {
     let kind = Kind::parse(text(r, "kind")?)?;
-    let info = app.create_repo(
+    // As the engine makes it, not as the API does (which drops what is
+    // kept by the name first): the data is new, and what the dump keeps
+    // by this name, taken in above (grants, a badge token, downloads),
+    // is this repository's.
+    let info = app.engine.create_repo(
         NewRepo {
             name: name.into(),
             format: text(r, "format")?.into(),

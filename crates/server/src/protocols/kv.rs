@@ -80,7 +80,9 @@ impl Kv for FormatState<'_> {
 /// Drops every format's state kept under `repo`'s name, unless a
 /// repository of that name is there: when it is deleted, and again
 /// before one of that name is made (what a delete whose drop failed
-/// left is not the new one's).
+/// left is not the new one's). The server makes and deletes
+/// repositories one at a time ([`App::create_repo`]), so neither comes
+/// between the other's steps.
 pub(crate) fn forget(app: &App, repo: &str) -> crate::Result<()> {
     app.db.write(|tx| {
         tx.execute(
