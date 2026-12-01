@@ -73,7 +73,7 @@ impl Fx {
             size,
             filename: None,
         };
-        Ok(self.e.upload("ppa", &up, &p, "t")?.version.map(|v| v.seq))
+        Ok(self.e.upload(&r, &up, &p, "t")?.version.map(|v| v.seq))
     }
 
     fn upload_bytes(
@@ -89,7 +89,7 @@ impl Fx {
             size,
             filename: filename.map(String::from),
         };
-        Ok(self.e.upload("ppa", &up, &p, "t")?.version.map(|v| v.seq))
+        Ok(self.e.upload(&r, &up, &p, "t")?.version.map(|v| v.seq))
     }
 
     fn served(&self, path: &str) -> Option<Vec<u8>> {

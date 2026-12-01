@@ -580,7 +580,7 @@ fn import_repo(
                 let seq = r["current"]["seq"].as_i64().unwrap_or(0);
                 // The same tree as the empty one made with the repository
                 // is no new version, and no failure.
-                app.engine.change(name, "import", |_, e| {
+                app.engine.change(&info, "import", |_, e| {
                     for (p, entry) in entries {
                         e.put(&p, entry)?;
                     }

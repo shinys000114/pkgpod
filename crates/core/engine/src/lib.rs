@@ -37,6 +37,11 @@ pub enum Error {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// The repository a write is for, as its caller found it, is
+    /// deleted, though one may have been made again under its name since
+    /// (which the write is not for): answered as a repository not there.
+    #[error("{0}")]
+    Deleted(String),
     #[error("corrupt data: {0}")]
     Corrupt(String),
 }

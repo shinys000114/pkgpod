@@ -1670,12 +1670,14 @@ async fn put(
         size,
         filename,
     };
-    let name = repo.name.clone();
+    // Into the repository the request found, not one made again under
+    // its name since.
+    let r = repo.clone();
     let actor = caller.name().to_string();
     let e = app.engine.clone();
     let res = tokio::task::spawn_blocking(move || {
-        e.check_upload(&name, &params)?;
-        e.upload(&name, &up, &params, &actor)
+        e.check_upload(&r, &params)?;
+        e.upload(&r, &up, &params, &actor)
     })
     .await;
     match res {

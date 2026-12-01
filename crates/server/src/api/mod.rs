@@ -1495,9 +1495,10 @@ pub(crate) async fn upload(
         return Err(Error::Invalid("no file in the upload".into()));
     }
     // The files of one request are one upload: a source package comes
-    // with its parts, and several packages make one version.
+    // with its parts, and several packages make one version, of the
+    // repository found above, not one made again under its name since.
     blocking(&app, move |app| {
-        let out = app.engine.upload_batch(&repo, &files, &params, c.name())?;
+        let out = app.engine.upload_batch(&r, &files, &params, c.name())?;
         app.auth.audit(c.name(), "upload", &repo, &out.summary);
         Ok(Json(
             json!([{"summary": out.summary, "version": out.version.map(|v| v.seq)}]),

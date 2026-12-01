@@ -153,23 +153,19 @@ pub async fn handle(app: Arc<dyn Host>, mut a: Ask, req: Request) -> Response {
         (["api", "v2", "package"], &Method::PUT) => push(&app, &a, req, false).await,
         (["api", "v2", "symbolpackage"], &Method::PUT) => push(&app, &a, req, true).await,
         (["api", "v2", "package", id, ver], &Method::DELETE) => {
-            let (app2, name, actor) = (
-                app.clone(),
-                a.repo.name.clone(),
-                a.caller.name().to_string(),
-            );
+            let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
             let (id, ver) = (id.to_string(), ver.to_string());
             let res = tokio::task::spawn_blocking(move || {
                 app2.engine()
-                    .change(&name, &actor, |_, e| {
-                        crate::Nuget::list(e, &id, &ver, false)
-                    })
-                    .inspect(|o| app2.audit(&actor, "unlist", &name, &o.summary))
+                    .change(&r, &actor, |_, e| crate::Nuget::list(e, &id, &ver, false))
+                    .inspect(|o| app2.audit(&actor, "unlist", &r.name, &o.summary))
             })
             .await;
             match res {
                 Ok(Ok(_)) => pkgpod_proto::reply::status(StatusCode::NO_CONTENT),
-                Ok(Err(pkgpod_engine::Error::NotFound(m))) => text(StatusCode::NOT_FOUND, m),
+                Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
+                    text(StatusCode::NOT_FOUND, m)
+                }
                 Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e.to_string()),
                 Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
@@ -378,21 +374,20 @@ async fn push(app: &Arc<dyn Host>, a: &Ask, req: Request, symbols: bool) -> Resp
         },
         Err(e) => return text(StatusCode::BAD_REQUEST, e),
     };
-    let (app2, name, actor) = (
-        app.clone(),
-        a.repo.name.clone(),
-        a.caller.name().to_string(),
-    );
+    // Into the repository the request found, not one made again under
+    // its name since.
+    let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
-            .upload(&name, &up, &json!({"symbols": symbols}), &actor)
-            .inspect(|o| app2.audit(&actor, "push", &name, &o.summary))
+            .upload(&r, &up, &json!({"symbols": symbols}), &actor)
+            .inspect(|o| app2.audit(&actor, "push", &r.name, &o.summary))
     })
     .await;
     match res {
         Ok(Ok(o)) if o.version.is_some() => text(StatusCode::CREATED, o.summary),
         Ok(Ok(o)) => text(StatusCode::ACCEPTED, o.summary),
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::CONFLICT, m),
+        Ok(Err(pkgpod_engine::Error::Deleted(m))) => text(StatusCode::NOT_FOUND, m),
         Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

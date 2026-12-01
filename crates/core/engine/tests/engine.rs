@@ -140,7 +140,7 @@ fn upload(e: &Engine, repo: &str, path: &str, content: &str) -> Option<i64> {
         size,
         filename: None,
     };
-    e.upload(repo, &up, &json!({"path": path}), "test")
+    e.upload(&r, &up, &json!({"path": path}), "test")
         .unwrap()
         .version
         .map(|v| v.seq)
@@ -561,6 +561,64 @@ fn a_plan_does_not_apply_to_a_repository_made_again() {
     assert!(matches!(err, Error::Conflict(_)), "{err}");
 }
 
+/// A write is of the repository its caller found (a request that found
+/// it, then read the upload's body): once that one is deleted, a change,
+/// an upload and an upload of several files are refused, alike whether
+/// or not one was made again under its name meanwhile, which gets
+/// nothing of them.
+#[test]
+fn a_write_to_a_deleted_repository_lands_in_no_new_one() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    let old = e.repo("r").unwrap();
+    let (sha256, size) = old.store().put_bytes(b"hello 1.0.0").unwrap();
+    let up = Upload {
+        sha256,
+        size,
+        filename: Some("hello_1.0.0".into()),
+    };
+    e.delete_repo("r").unwrap();
+    let p = json!({"path": "f/hello_1.0.0"});
+    let refused = |what: &str, res: pkgpod_engine::Result<pkgpod_engine::Outcome>| match res {
+        Ok(o) => panic!(
+            "{what} for the deleted r landed in the new one: {}",
+            o.summary
+        ),
+        Err(err) => {
+            assert!(matches!(err, Error::Deleted(_)), "{what}: {err}");
+            assert_eq!(err.to_string(), "r was deleted", "{what}");
+        }
+    };
+    for again in [false, true] {
+        if again {
+            hosted(&e, "r");
+        }
+        refused(
+            "a change",
+            e.change(&old, "t", |_, ed| {
+                ed.put("f/hello_1.0.0", Entry::blob(sha256, size, Value::Null))?;
+                Ok("put hello".into())
+            }),
+        );
+        refused("an upload", e.upload(&old, &up, &p, "t"));
+        refused(
+            "an upload of several files",
+            e.upload_batch(&old, std::slice::from_ref(&up), &p, "t"),
+        );
+    }
+    let v = e.versions("r").unwrap();
+    assert_eq!(v.len(), 1, "the new r has its first version alone");
+    assert!(e.objects().walk(&v[0].root, "f").unwrap().is_empty());
+    // While it lives, writes with the repository as found once (before
+    // others' writes) each go onto its current version.
+    let new = e.repo("r").unwrap();
+    assert!(e.upload(&new, &up, &p, "t").unwrap().version.is_some());
+    let p2 = json!({"path": "f/acme_1.0.0"});
+    let v = e.upload(&new, &up, &p2, "t").unwrap().version.unwrap();
+    assert_eq!(v.seq, 3);
+    assert_eq!(e.objects().walk(&v.root, "f").unwrap().len(), 2);
+}
+
 /// An id names one repository while the engine runs: one made after
 /// the repository with the largest id was deleted does not get its id
 /// (SQLite would give it again), so what holds an id it looked up
@@ -625,12 +683,12 @@ fn unknown_parameters_are_refused() {
         size,
         filename: Some("x_1".into()),
     }];
-    let up = |p: Value| e.upload_batch("r", &ups, &p, "t").map(|_| ());
+    let up = |p: Value| e.upload_batch(&r, &ups, &p, "t").map(|_| ());
     up(json!({"path": "u/x_1", "filename": "x_1"})).unwrap();
     let err = up(json!({"dist": "u/y_1"})).unwrap_err().to_string();
     assert!(err.contains("\"dist\"") && err.contains("path"), "{err}");
-    assert!(e.check_upload("r", &json!({"pth": "z"})).is_err());
-    e.check_upload("r", &json!({"path": "z"})).unwrap();
+    assert!(e.check_upload(&r, &json!({"pth": "z"})).is_err());
+    e.check_upload(&r, &json!({"path": "z"})).unwrap();
 }
 
 #[test]

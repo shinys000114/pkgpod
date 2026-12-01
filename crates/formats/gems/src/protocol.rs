@@ -68,18 +68,21 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             size,
             filename: None,
         };
-        let (app2, name) = (app.clone(), a.repo.name.clone());
+        // Into the repository the request found, not one made again
+        // under its name since.
+        let (app2, r) = (app.clone(), a.repo.clone());
         let res = tokio::task::spawn_blocking(move || {
             app2.engine()
-                .upload(&name, &up, &serde_json::json!({}), &actor)
+                .upload(&r, &up, &serde_json::json!({}), &actor)
                 .inspect(|o| {
-                    app2.audit(&actor, "push", &name, &o.summary);
+                    app2.audit(&actor, "push", &r.name, &o.summary);
                 })
         })
         .await;
         return match res {
             Ok(Ok(o)) => text(StatusCode::OK, o.summary),
             Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::CONFLICT, m),
+            Ok(Err(pkgpod_engine::Error::Deleted(m))) => text(StatusCode::NOT_FOUND, m),
             Ok(Err(e)) => text(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
             Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
@@ -102,12 +105,12 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     } else {
         format!("{version}-{platform}")
     };
-    let (app2, name) = (app.clone(), a.repo.name.clone());
+    let (app2, r) = (app.clone(), a.repo.clone());
     let (g, f) = (gem.clone(), full.clone());
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
-            .change(&name, &actor, |_, e| crate::Gems::yank(e, &g, &f, true))
-            .inspect(|o| app2.audit(&actor, "yank", &name, &o.summary))
+            .change(&r, &actor, |_, e| crate::Gems::yank(e, &g, &f, true))
+            .inspect(|o| app2.audit(&actor, "yank", &r.name, &o.summary))
     })
     .await;
     match res {
@@ -115,7 +118,9 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             StatusCode::OK,
             format!("Successfully yanked gem: {gem} ({full})"),
         ),
-        Ok(Err(pkgpod_engine::Error::NotFound(m))) => text(StatusCode::NOT_FOUND, m),
+        Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
+            text(StatusCode::NOT_FOUND, m)
+        }
         Ok(Err(e)) => text(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

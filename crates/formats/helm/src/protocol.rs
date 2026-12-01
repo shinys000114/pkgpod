@@ -138,7 +138,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         }
         (&Method::DELETE, [name, version]) => {
             let path = format!("{name}/{name}-{version}.tgz");
-            let (app2, r, actor) = (app.clone(), repo.name.clone(), caller.name().to_string());
+            let (app2, r, actor) = (app.clone(), repo.clone(), caller.name().to_string());
             let res = tokio::task::spawn_blocking(move || {
                 app2.engine().change(&r, &actor, |_, e| {
                     if e.remove(&path)? {
@@ -156,7 +156,9 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                     app.audit(caller.name(), "delete", &repo.name, &o.summary);
                     reply(StatusCode::OK, json!({"deleted": true}))
                 }
-                Ok(Err(pkgpod_engine::Error::NotFound(m))) => error(StatusCode::NOT_FOUND, m),
+                Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
+                    error(StatusCode::NOT_FOUND, m)
+                }
                 Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
                 Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
@@ -214,11 +216,13 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
         size,
         filename: None,
     };
-    let (app2, name, actor) = (app.clone(), repo.name.clone(), caller.name().to_string());
+    // Into the repository the request found, not one made again under
+    // its name since.
+    let (app2, r, actor) = (app.clone(), repo.clone(), caller.name().to_string());
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
-            .upload(&name, &up, &json!({"replace": force}), &actor)
-            .inspect(|o| app2.audit(&actor, "upload", &name, &o.summary))
+            .upload(&r, &up, &json!({"replace": force}), &actor)
+            .inspect(|o| app2.audit(&actor, "upload", &r.name, &o.summary))
     })
     .await;
     match res {
@@ -226,6 +230,7 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
         Ok(Err(pkgpod_engine::Error::Conflict(_))) => {
             error(StatusCode::CONFLICT, "file already exists")
         }
+        Ok(Err(pkgpod_engine::Error::Deleted(m))) => error(StatusCode::NOT_FOUND, m),
         Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

@@ -360,15 +360,13 @@ async fn publish(
         filename: None,
     };
     let params = json!({"scope": scope, "name": name, "version": ver, "metadata": metadata});
-    let (app2, repo, actor) = (
-        app.clone(),
-        a.repo.name.clone(),
-        a.caller.name().to_string(),
-    );
+    // Into the repository the request found, not one made again under
+    // its name since.
+    let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
-            .upload(&repo, &up, &params, &actor)
-            .inspect(|o| app2.audit(&actor, "publish", &repo, &o.summary))
+            .upload(&r, &up, &params, &actor)
+            .inspect(|o| app2.audit(&actor, "publish", &r.name, &o.summary))
     })
     .await;
     match res {
@@ -380,6 +378,7 @@ async fn publish(
             r
         }
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => problem(StatusCode::CONFLICT, m),
+        Ok(Err(pkgpod_engine::Error::Deleted(m))) => problem(StatusCode::NOT_FOUND, m),
         Ok(Err(e)) => problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

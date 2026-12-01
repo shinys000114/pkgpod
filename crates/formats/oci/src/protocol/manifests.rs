@@ -189,7 +189,9 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
             Some(t) => format!("push {image}:{t} (sha256:{short})"),
             None => format!("push {image}@sha256:{short}"),
         };
-        let out = app.engine().change(&r.name, &actor, |_, e| {
+        // Into the repository the request found, not one made again
+        // under its name since.
+        let out = app.engine().change(&r, &actor, |_, e| {
             for c in &parsed.children {
                 if e.get(&manifest_path(&image, c))?.is_none() {
                     return Err(pkgpod_engine::Error::NotFound(format!(
@@ -223,6 +225,9 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
                     "MANIFEST_UNKNOWN",
                     m.trim_start_matches("MANIFEST_UNKNOWN: "),
                 ))
+            }
+            Err(pkgpod_engine::Error::Deleted(m)) => {
+                Err(oci_err(StatusCode::NOT_FOUND, "NAME_UNKNOWN", m))
             }
             Err(e) => Err(oci_err(
                 StatusCode::BAD_REQUEST,
@@ -272,7 +277,7 @@ pub(super) async fn delete_manifest(cx: &Ctx, re: &str) -> Response {
         re.to_string(),
     );
     let res = blocking(move || {
-        app.engine().change(&r.name, &actor, |_, e| {
+        app.engine().change(&r, &actor, |_, e| {
             if re2.starts_with("sha256:") {
                 let d = parse_digest(&re2)?;
                 let path = manifest_path(&image, &d);
@@ -302,6 +307,9 @@ pub(super) async fn delete_manifest(cx: &Ctx, re: &str) -> Response {
             "MANIFEST_UNKNOWN",
             format!("{m} is not here"),
         ),
+        Some(Err(pkgpod_engine::Error::Deleted(m))) => {
+            oci_err(StatusCode::NOT_FOUND, "NAME_UNKNOWN", m)
+        }
         // The repository would not be whole without it (an index lists
         // it): a conflict, not a denial.
         Some(Err(pkgpod_engine::Error::Invalid(m))) => {

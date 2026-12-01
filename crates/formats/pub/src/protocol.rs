@@ -202,15 +202,13 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
         size,
         filename: None,
     };
-    let (app2, name, actor) = (
-        app.clone(),
-        a.repo.name.clone(),
-        a.caller.name().to_string(),
-    );
+    // Into the repository the request found, not one made again under
+    // its name since.
+    let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
-            .upload(&name, &up, &json!({}), &actor)
-            .inspect(|o| app2.audit(&actor, "publish", &name, &o.summary))
+            .upload(&r, &up, &json!({}), &actor)
+            .inspect(|o| app2.audit(&actor, "publish", &r.name, &o.summary))
     })
     .await;
     // Errors too are told at the finalizing URL, where dart pub reads
@@ -231,6 +229,9 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
         Ok(Err(pkgpod_engine::Error::Conflict(m) | pkgpod_engine::Error::Invalid(m))) => {
             ("error", m)
         }
+        // Not at the finalizing URL, an address of the repository now
+        // of that name.
+        Ok(Err(pkgpod_engine::Error::Deleted(m))) => return error(StatusCode::NOT_FOUND, m),
         Ok(Err(e)) => ("error", e.to_string()),
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };

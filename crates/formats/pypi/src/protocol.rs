@@ -407,9 +407,11 @@ pub async fn upload(app: Arc<dyn Host>, repo: RepoInfo, caller: Caller, req: Req
             "sha256_digest does not match the file",
         );
     }
-    let (app2, name, actor) = (app.clone(), repo.name.clone(), caller.name().to_string());
+    // Into the repository the request found, not one made again under
+    // its name since.
+    let (app2, r, actor) = (app.clone(), repo.clone(), caller.name().to_string());
     let res =
-        tokio::task::spawn_blocking(move || app2.engine().upload(&name, &up, &json!({}), &actor))
+        tokio::task::spawn_blocking(move || app2.engine().upload(&r, &up, &json!({}), &actor))
             .await;
     match res {
         Ok(Ok(out)) => {
@@ -418,6 +420,7 @@ pub async fn upload(app: Arc<dyn Host>, repo: RepoInfo, caller: Caller, req: Req
         }
         // twine --skip-existing looks for "already exists".
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::BAD_REQUEST, m),
+        Ok(Err(pkgpod_engine::Error::Deleted(m))) => text(StatusCode::NOT_FOUND, m),
         Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

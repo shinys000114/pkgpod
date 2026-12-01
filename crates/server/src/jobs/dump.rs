@@ -878,10 +878,10 @@ pub(super) mod tests {
             storage: Some("slow".into()),
             settings: json!({"public": true}),
         };
-        app.engine.create_repo(n, "test").unwrap();
+        let r = app.engine.create_repo(n, "test").unwrap();
         let put = |path: &'static str, body: &'static [u8]| {
             app.engine
-                .change("tree", "test", |cx, e| {
+                .change(&r, "test", |cx, e| {
                     let (sha, size) = cx.store.put_bytes(body)?;
                     e.put(
                         path,
@@ -1130,7 +1130,7 @@ pub(super) mod tests {
         };
         let r = app.engine.create_repo(n, "test").unwrap();
         app.engine
-            .change("tree", "test", |cx, e| {
+            .change(&r, "test", |cx, e| {
                 let (sha, size) = cx.store.put_bytes(b"one")?;
                 e.put("one", Entry::blob(sha, size, Value::Null))?;
                 Ok("one".into())

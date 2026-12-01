@@ -664,6 +664,19 @@ impl Engine {
         }
         let changes = self.objects.diff(&prev_root, &root)?;
         let id = self.db.write(|tx| {
+            // With the writer held, so no delete comes between (one by
+            // another process included): the repository is still the
+            // one read, by name and id.
+            let there = tx
+                .query_row(
+                    "SELECT 1 FROM repos WHERE id = ?1 AND name = ?2",
+                    params![r.id, r.name],
+                    |_| Ok(()),
+                )
+                .optional()?;
+            if there.is_none() {
+                return Err(deleted(&r.name));
+            }
             tx.execute(
                 "INSERT INTO versions (repo, seq, root, view, parent, created, actor, summary)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -702,7 +715,7 @@ impl Engine {
                     ])?;
                 }
             }
-            Ok::<_, rusqlite::Error>(id)
+            Ok::<_, Error>(id)
         })?;
         Ok(self.versions_where(r.id, "v.id = ?2", id)?.pop())
     }
@@ -715,19 +728,29 @@ impl Engine {
         actor: &str,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
     ) -> Result<Plan> {
-        let r = self.repo(name)?;
+        self.preview_of(&self.repo(name)?, actor, f)
+    }
+
+    /// [`Engine::preview`] of repository `r` as read.
+    fn preview_of(
+        &self,
+        r: &RepoInfo,
+        actor: &str,
+        f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
+    ) -> Result<Plan> {
         if !r.kind.versioned() {
             return Err(Error::Invalid(format!(
-                "{name} is a {}: it cannot be changed",
+                "{} is a {}: it cannot be changed",
+                r.name,
                 r.kind.as_str()
             )));
         }
-        let (base, root) = self.current_root(&r)?;
+        let (base, root) = self.current_root(r)?;
         let store = r.store();
         let mut edit = Edit::new(&self.objects, root);
         let summary = f(
             &Cx {
-                repo: &r,
+                repo: r,
                 store: &store,
                 actor,
             },
@@ -740,8 +763,22 @@ impl Engine {
             root: new,
             summary,
             changes: self.objects.diff(&root, &new)?,
-            origin: origin(&r),
+            origin: origin(r),
         })
+    }
+
+    /// Repository `r` as it is now (its current version and settings),
+    /// while it is the one its caller found: the repository of its name
+    /// with its id, which the engine gives no other while it runs. Once
+    /// that one is deleted, [`Error::Deleted`], though one was made
+    /// again under the name: the caller's right was to the deleted one,
+    /// and of the new one it learns nothing.
+    fn still(&self, r: &RepoInfo) -> Result<RepoInfo> {
+        match self.repo(&r.name) {
+            Ok(now) if now.id == r.id => Ok(now),
+            Ok(_) | Err(Error::NotFound(_)) => Err(deleted(&r.name)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Applies a plan, if the repository has not changed since.
@@ -763,29 +800,35 @@ impl Engine {
 
     /// Computes and applies a change at once, holding the repository's
     /// lock throughout, so concurrent changes (parallel uploads) queue
-    /// instead of conflicting.
+    /// instead of conflicting. `r` is the repository as its caller found
+    /// it (a request, before it read an upload's body): once that one is
+    /// deleted, the change is refused ([`Error::Deleted`]), and lands in
+    /// no other made again under its name meanwhile.
     pub fn change(
         &self,
-        name: &str,
+        r: &RepoInfo,
         actor: &str,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
     ) -> Result<Outcome> {
-        let r = self.repo(name)?;
         if !r.kind.versioned() {
             return Err(Error::Invalid(format!(
-                "{name} is a {}: it cannot be changed",
+                "{} is a {}: it cannot be changed",
+                r.name,
                 r.kind.as_str()
             )));
         }
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
-        let p = self.preview(name, actor, f)?;
-        let v = self.commit_locked(&r, p.base, p.root, &p.summary, actor, false)?;
+        // Read again under the lock, which a delete takes: its current
+        // version, the changes queued before this one made.
+        let r = &self.still(r)?;
+        let p = self.preview_of(r, actor, f)?;
+        let v = self.commit_locked(r, p.base, p.root, &p.summary, actor, false)?;
         drop(g);
         if v.is_some() {
             self.bump();
-            self.prune(&r)?;
+            self.prune(r)?;
         }
         Ok(Outcome {
             version: v,
@@ -809,7 +852,7 @@ impl Engine {
             settings::check_params(&format!("the operation {op}"), &spec.params, &[], params)?;
         }
         if apply {
-            let out = self.change(name, actor, |cx, e| f.op(cx, op, params, e))?;
+            let out = self.change(&r, actor, |cx, e| f.op(cx, op, params, e))?;
             let plan = Plan {
                 repo: name.to_string(),
                 base: None,
@@ -828,32 +871,38 @@ impl Engine {
         Ok((plan, None))
     }
 
-    /// Takes in a file already in the repository's store.
-    pub fn upload(&self, name: &str, up: &Upload, params: &Value, actor: &str) -> Result<Outcome> {
-        let r = self.repo(name)?;
+    /// Takes in a file already in the store of repository `r`, as its
+    /// caller found it (see [`Engine::change`]).
+    pub fn upload(
+        &self,
+        r: &RepoInfo,
+        up: &Upload,
+        params: &Value,
+        actor: &str,
+    ) -> Result<Outcome> {
         let f = self.format(&r.format)?.clone();
-        self.change(name, actor, |cx, e| f.ingest(cx, up, params, e))
+        self.change(r, actor, |cx, e| f.ingest(cx, up, params, e))
     }
 
     /// Takes in several files as one upload and one version; `params`
     /// are a client's, checked by [`Engine::check_upload`].
     pub fn upload_batch(
         &self,
-        name: &str,
+        r: &RepoInfo,
         ups: &[Upload],
         params: &Value,
         actor: &str,
     ) -> Result<Outcome> {
-        self.check_upload(name, params)?;
-        let r = self.repo(name)?;
+        self.check_upload(r, params)?;
         let f = self.format(&r.format)?.clone();
-        self.change(name, actor, |cx, e| f.ingest_batch(cx, ups, params, e))
+        self.change(r, actor, |cx, e| f.ingest_batch(cx, ups, params, e))
     }
 
-    /// Checks a client's upload parameters: the format's upload fields
-    /// and the file's name. (Its own protocols pass it others.)
-    pub fn check_upload(&self, name: &str, params: &Value) -> Result<()> {
-        let r = self.repo(name)?;
+    /// Checks a client's upload parameters to repository `r`, as its
+    /// caller found it: the format's upload fields and the file's name.
+    /// (Its own protocols pass it others.)
+    pub fn check_upload(&self, r: &RepoInfo, params: &Value) -> Result<()> {
+        let r = self.still(r)?;
         let f = self.format(&r.format)?;
         let (_, root) = self.current_root(&r)?;
         settings::check_params(
@@ -1241,6 +1290,12 @@ impl Engine {
 /// Which repository `r` is, beyond its name: see [`Plan`].
 fn origin(r: &RepoInfo) -> (i64, i64, String) {
     (r.id, r.created, r.format.clone())
+}
+
+/// A write refused: repository `name`, as its caller found it, is
+/// deleted (the same whether or not one was made again under the name).
+fn deleted(name: &str) -> Error {
+    Error::Deleted(format!("{name} was deleted"))
 }
 
 /// Versions of repository ?1 that retention does not keep, made before

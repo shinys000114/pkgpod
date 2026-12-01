@@ -536,15 +536,17 @@ async fn file_op(
         );
     }
     staged.insert(file.into(), (sha, size));
-    let (app2, repo, actor, dir2) = (
+    // Into the repository the request found, not one made again under
+    // its name since.
+    let (app2, r, actor, dir2) = (
         app.clone(),
-        a.repo.name.clone(),
+        a.repo.clone(),
         a.caller.name().to_string(),
         dir.to_string(),
     );
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
-            .change(&repo, &actor, |_cx, e| {
+            .change(&r, &actor, |_cx, e| {
                 let mut put = 0;
                 for (name, (d, n)) in &staged {
                     let p = format!("{dir2}/{name}");
@@ -567,12 +569,13 @@ async fn file_op(
                 }
                 Ok(format!("uploaded {dir2} ({put} files)"))
             })
-            .inspect(|o| app2.audit(&actor, "upload", &repo, &o.summary))
+            .inspect(|o| app2.audit(&actor, "upload", &r.name, &o.summary))
     })
     .await;
     match res {
         Ok(Ok(_)) => text(StatusCode::CREATED, ""),
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::CONFLICT, m),
+        Ok(Err(pkgpod_engine::Error::Deleted(m))) => text(StatusCode::NOT_FOUND, m),
         Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -580,27 +583,29 @@ async fn file_op(
 
 /// Removes a revision (or a package, or all packages), as a version.
 async fn remove(app: &Arc<dyn Host>, a: &Ask, dir: &str, what: &str) -> Response {
-    let (app2, repo, actor, dir2, what2) = (
+    let (app2, r, actor, dir2, what2) = (
         app.clone(),
-        a.repo.name.clone(),
+        a.repo.clone(),
         a.caller.name().to_string(),
         dir.to_string(),
         what.to_string(),
     );
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
-            .change(&repo, &actor, |_cx, e| {
+            .change(&r, &actor, |_cx, e| {
                 if !e.remove(&dir2)? {
                     return Err(pkgpod_engine::Error::NotFound(format!("{what2} not found")));
                 }
                 Ok(format!("removed {what2}"))
             })
-            .inspect(|o| app2.audit(&actor, "remove", &repo, &o.summary))
+            .inspect(|o| app2.audit(&actor, "remove", &r.name, &o.summary))
     })
     .await;
     match res {
         Ok(Ok(_)) => pkgpod_proto::reply::status(StatusCode::OK),
-        Ok(Err(pkgpod_engine::Error::NotFound(m))) => text(StatusCode::NOT_FOUND, m),
+        Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
+            text(StatusCode::NOT_FOUND, m)
+        }
         Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

@@ -19112,6 +19112,98 @@ fn oci_uploads_begun_in_a_deleted_repository_are_unknown_in_a_new_one() {
     );
 }
 
+/// A write is of the repository its request found: one whose body comes
+/// after that repository was deleted and another made under its name is
+/// refused, as a write to a repository not there, and the new one gets
+/// nothing of it (dev could write the deleted one, not the new one).
+/// Through the tree (a file's PUT) and a format's own protocol (Conan's
+/// manifest, which makes a revision of the files put before it).
+#[test]
+fn a_write_to_a_deleted_repository_lands_in_no_new_one() {
+    use std::io::{Read, Write};
+
+    use base64::Engine as _;
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    let auth = base64::engine::general_purpose::STANDARD.encode("dev:dev-password");
+    let make = |repo: &str, format: &str| {
+        s.cli(&["repo", "create", repo, "-f", format]).unwrap();
+    };
+    // A PUT of `path` in `repo` whose body is sent once the server has
+    // found the repository and asks for the body (100 Continue): by
+    // then the repository is deleted and made again. Its answer.
+    let late_put = |repo: &str, format: &str, path: &str, body: &str| {
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c.write_all(
+            format!(
+                "PUT /{repo}/{path} HTTP/1.1\r\nHost: t\r\nAuthorization: Basic {auth}\r\n\
+                 Content-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let n = c.read(&mut b).unwrap();
+            assert_eq!(n, 1, "closed after {:?}", String::from_utf8_lossy(&head));
+            head.push(b[0]);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        assert!(head.starts_with("HTTP/1.1 100 "), "{repo}: {head}");
+        s.cli(&["repo", "delete", repo, "-y"]).unwrap();
+        make(repo, format);
+        c.write_all(body.as_bytes()).unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        out
+    };
+    make("hello", "files");
+    make("cpp", "conan");
+    for repo in ["hello", "cpp"] {
+        s.cli(&["grant", "set", repo, "user:dev", "write"]).unwrap();
+    }
+    let dir = "v2/conans/hello/1.0.0/_/_/revisions/0123abcd/files";
+    let r = reqwest::blocking::Client::new()
+        .put(s.url(&format!("/cpp/{dir}/conanfile.py")))
+        .basic_auth("dev", Some("dev-password"))
+        .body("from conan import ConanFile\n# hello 1.0.0\n")
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+
+    let answers = [
+        (
+            "hello",
+            late_put("hello", "files", "acme/hello.txt", "hello, acme 1.0.0\n"),
+        ),
+        (
+            "cpp",
+            late_put("cpp", "conan", &format!("{dir}/conanmanifest.txt"), "1\n"),
+        ),
+    ];
+    let landed: Vec<&(&str, String)> = answers
+        .iter()
+        .filter(|(_, out)| !out.starts_with("HTTP/1.1 404 "))
+        .collect();
+    assert!(
+        landed.is_empty(),
+        "writes for the deleted one that landed in the new one: {landed:#?}"
+    );
+    for (repo, out) in answers {
+        assert!(out.contains(&format!("{repo} was deleted")), "{out}");
+        let v = s.json(&["versions", repo]);
+        assert_eq!(
+            v.as_array().map(Vec::len),
+            Some(1),
+            "{repo}: its first version alone: {v}"
+        );
+    }
+}
+
 #[test]
 fn oci_upload_sessions_referrers_and_index_children() {
     let s = Server::start();

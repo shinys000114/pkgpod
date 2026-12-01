@@ -487,7 +487,7 @@ pub(crate) async fn repo_create(
                 let made = tokio::task::spawn_blocking(move || {
                     let r = app2.engine.repo(&name2)?;
                     let f = app2.engine.format(&r.format)?.clone();
-                    app2.engine.change(&name2, &actor, |cx, e| {
+                    app2.engine.change(&r, &actor, |cx, e| {
                         let mut done = Vec::new();
                         for (d, comps) in &dists {
                             let p = json!({"name": d, "components": comps});
@@ -562,7 +562,8 @@ pub(crate) async fn repo_copy(
         let (app2, name2, actor) = (app.clone(), name.clone(), v.caller.name().to_string());
         let made = tokio::task::spawn_blocking(move || {
             let f = app2.engine.format("deb")?.clone();
-            app2.engine.change(&name2, &actor, |cx, e| {
+            let r = app2.engine.repo(&name2)?;
+            app2.engine.change(&r, &actor, |cx, e| {
                 let mut done = Vec::new();
                 for (d, def) in &dists {
                     let mut p = serde_json::to_value(def).expect("dist encodes");

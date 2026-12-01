@@ -62,7 +62,9 @@ impl Error {
         use pkgpod_engine::Error as E;
         match self {
             Error::Invalid(_) | Error::Engine(E::Invalid(_)) => StatusCode::BAD_REQUEST,
-            Error::NotFound(_) | Error::Engine(E::NotFound(_)) => StatusCode::NOT_FOUND,
+            Error::NotFound(_) | Error::Engine(E::NotFound(_) | E::Deleted(_)) => {
+                StatusCode::NOT_FOUND
+            }
             Error::Conflict(_) | Error::Engine(E::Conflict(_)) => StatusCode::CONFLICT,
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
             Error::Unauthorized => StatusCode::UNAUTHORIZED,

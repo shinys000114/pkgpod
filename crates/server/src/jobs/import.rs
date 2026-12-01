@@ -473,7 +473,7 @@ fn fetch_and_take_in(
     let n = uploads.len();
     let out = app
         .engine
-        .change(&r.name, actor, |cx, e| {
+        .change(r, actor, |cx, e| {
             let have: BTreeSet<String> = pkgpod_deb::format::dists(e)?.into_keys().collect();
             for d in &plan {
                 // The dist as upstream has it (adding to what it has here).
@@ -690,7 +690,7 @@ fn take_in_tree(
     let source = req.source.trim().to_string();
     let out = app
         .engine
-        .change(&r.name, actor, |cx, e| {
+        .change(r, actor, |cx, e| {
             for (path, mtime, up) in &ups {
                 f.ingest(
                     cx,
@@ -899,7 +899,7 @@ fn run_oci(
     let source = req.source.trim().to_string();
     let out = app
         .engine
-        .change(&r.name, actor, |_, e| {
+        .change(r, actor, |_, e| {
             for m in &manifests {
                 e.put(
                     &pkgpod_oci::manifest_path(&m.image, &m.digest),

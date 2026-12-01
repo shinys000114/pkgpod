@@ -313,8 +313,12 @@ composer, terraform, whose uploads are PUTs), and share a shape:
 - Uploads go to the store with `Host::store_body` (with a size limit),
   then into a version with `engine().upload`, `upload_batch` or
   `change`, inside `tokio::task::spawn_blocking`, and are recorded with
-  `Host::audit`. Keep the parsing and the tree changes apart from the
-  protocol (as `pkgpod_cargo::Cargo::add`).
+  `Host::audit`. Each takes the repository the request found (its
+  `RepoInfo`), not its name: once that one is deleted, the write is
+  refused with `Error::Deleted`, though one was made again under its
+  name meanwhile (answer 404, as for a repository not there). Keep the
+  parsing and the tree changes apart from the protocol (as
+  `pkgpod_cargo::Cargo::add`).
 - What a format keeps of a repository between requests, outside its
   versions (OCI's blobs uploaded before a manifest names them), goes
   through `Host::kv(format, repo)`, for the repository the request
@@ -846,7 +850,7 @@ mod tests {
             size,
             filename: Some("hello-1.0.0.widget".into()),
         };
-        let v = e.upload("w", &up, &json!({}), "test").unwrap().version.unwrap();
+        let v = e.upload(&r, &up, &json!({}), "test").unwrap().version.unwrap();
         let index = e.objects().resolve(&v.served(), "files/hello/index.json");
         assert!(matches!(index, Ok(Some(Entry::Blob { .. }))));
         assert_eq!(e.catalog_rows("w").unwrap()[0].name, "hello");
@@ -856,7 +860,7 @@ mod tests {
         let (other, n) = r.store().put_bytes(b"other bytes").unwrap();
         let again = Upload { sha256: other, size: n, ..up };
         assert!(matches!(
-            e.upload("w", &again, &json!({}), "test"),
+            e.upload(&r, &again, &json!({}), "test"),
             Err(Error::Conflict(_))
         ));
     }

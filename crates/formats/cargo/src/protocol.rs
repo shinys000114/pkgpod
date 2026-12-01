@@ -180,21 +180,19 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             if let Some(r) = gate(&a, Need::WRITE) {
                 return r;
             }
-            let (app2, r, actor) = (
-                app.clone(),
-                a.repo.name.clone(),
-                a.caller.name().to_string(),
-            );
+            let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
             let (name, vers, yank) = (name.to_string(), vers.to_string(), *op == "yank");
             let res = tokio::task::spawn_blocking(move || {
                 app2.engine()
                     .change(&r, &actor, |_, e| crate::Cargo::yank(e, &name, &vers, yank))
-                    .inspect(|o| app2.audit(&actor, "yank", &r, &o.summary))
+                    .inspect(|o| app2.audit(&actor, "yank", &r.name, &o.summary))
             })
             .await;
             match res {
                 Ok(Ok(_)) => reply(StatusCode::OK, json!({"ok": true})),
-                Ok(Err(pkgpod_engine::Error::NotFound(m))) => err(StatusCode::NOT_FOUND, m),
+                Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
+                    err(StatusCode::NOT_FOUND, m)
+                }
                 Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
                 Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
@@ -285,15 +283,18 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
             .put_bytes(&body[p.krate.clone()])
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         drop(body);
+        // Into the repository the request found, not one made again
+        // under its name since.
         match app2
             .engine()
-            .change(&r.name, &actor, |_, e| crate::Cargo::add(e, &p, sha, size))
+            .change(&r, &actor, |_, e| crate::Cargo::add(e, &p, sha, size))
         {
             Ok(o) => {
                 app2.audit(&actor, "publish", &r.name, &o.summary);
                 Ok(o.summary)
             }
             Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::CONFLICT, m)),
+            Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
             Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
         }
     })

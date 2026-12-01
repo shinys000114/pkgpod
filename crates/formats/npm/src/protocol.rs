@@ -402,7 +402,7 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
     };
     let (app2, r, actor, name2) = (
         app.clone(),
-        a.repo.name.clone(),
+        a.repo.clone(),
         a.caller.name().to_string(),
         name.to_string(),
     );
@@ -445,13 +445,15 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
             }
             Ok(said.join("; "))
         })?;
-        app2.audit(&actor, "npm", &r, &out.summary);
+        app2.audit(&actor, "npm", &r.name, &out.summary);
         Ok(Some(out.summary))
     })
     .await;
     match res {
         Ok(Ok(s)) => reply(StatusCode::OK, json!({"ok": true, "summary": s})),
-        Ok(Err(pkgpod_engine::Error::NotFound(m))) => err(StatusCode::NOT_FOUND, m),
+        Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
+            err(StatusCode::NOT_FOUND, m)
+        }
         Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -463,7 +465,7 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
 async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String>) -> Response {
     let (app2, r, actor, name2) = (
         app.clone(),
-        a.repo.name.clone(),
+        a.repo.clone(),
         a.caller.name().to_string(),
         name.to_string(),
     );
@@ -475,7 +477,7 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String
             .change(&r, &actor, |cx, e| f.op(cx, "unpublish", &p, e))
         {
             Ok(out) => {
-                app2.audit(&actor, "unpublish", &r, &out.summary);
+                app2.audit(&actor, "unpublish", &r.name, &out.summary);
                 Ok(())
             }
             Err(pkgpod_engine::Error::NotFound(_)) if version.is_some() => Ok(()),
@@ -485,7 +487,9 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String
     .await;
     match res {
         Ok(Ok(())) => reply(StatusCode::OK, json!({"ok": true})),
-        Ok(Err(pkgpod_engine::Error::NotFound(m))) => err(StatusCode::NOT_FOUND, m),
+        Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
+            err(StatusCode::NOT_FOUND, m)
+        }
         Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -512,7 +516,9 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
             integrity: p.integrity.clone(),
             time: pkgpod_base::now(),
         };
-        let out = app2.engine().change(&r.name, &actor, |_, e| {
+        // Into the repository the request found, not one made again
+        // under its name since.
+        let out = app2.engine().change(&r, &actor, |_, e| {
             let at = version_path(&p.name, &p.version);
             if e.get(&at)?.is_some() {
                 return Err(pkgpod_engine::Error::Conflict(format!(
@@ -543,6 +549,7 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
                 Ok(o.summary)
             }
             Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::FORBIDDEN, m)),
+            Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
             Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
         }
     })
@@ -605,21 +612,18 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
                 ),
                 None => ("dist-tag-rm", json!({"package": name, "tag": tag})),
             };
-            let (app2, repo, actor) = (
-                app.clone(),
-                a.repo.name.clone(),
-                a.caller.name().to_string(),
-            );
+            let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
             let res = tokio::task::spawn_blocking(move || {
-                let r = app2.engine().repo(&repo)?;
                 let f = app2.engine().format(&r.format)?.clone();
                 app2.engine()
-                    .change(&repo, &actor, |cx, e| f.op(cx, op, &params, e))
+                    .change(&r, &actor, |cx, e| f.op(cx, op, &params, e))
             })
             .await;
             match res {
                 Ok(Ok(_)) => reply(StatusCode::OK, json!({"ok": true})),
-                Ok(Err(pkgpod_engine::Error::NotFound(m))) => err(StatusCode::NOT_FOUND, m),
+                Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
+                    err(StatusCode::NOT_FOUND, m)
+                }
                 Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
                 Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
