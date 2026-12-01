@@ -174,6 +174,21 @@ pub trait ProxyRules: Send + Sync {
     fn own_write(&self, _rel: &[String]) -> Option<Response> {
         None
     }
+    /// Whether a proxy's settings, as they are set, are the format's:
+    /// else the words of the refusal. (Whether its upstream is an
+    /// address the proxy reads is the server's, asked after.)
+    fn check_settings(&self, _settings: &Value) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether the upstream is a file server, whose directories are
+    /// listings and whose files may be replaced under the same name: a
+    /// directory is then read as its listing (followed where the
+    /// upstream moves it), a file streamed to the client as it arrives
+    /// while it is kept, and asked for again, as a document is, once
+    /// old.
+    fn file_server(&self) -> bool {
+        false
+    }
 }
 
 /// What a request through a group asks of its members.

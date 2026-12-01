@@ -17,6 +17,8 @@ use pkgpod_engine::{Cx, Error, FormHints, Format, Item, Kind, Result, Upload};
 use pkgpod_proto::tree::TreeRules;
 use serde_json::{Value, json};
 
+pub mod rules;
+
 pub struct Files;
 
 /// What the server serves of a files tree beside its files: an upload

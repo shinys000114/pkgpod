@@ -80,25 +80,15 @@ impl From<GroupAsk> for Ask {
     }
 }
 
-/// The rules format `format` gives for its groups, if it gives them
-/// itself: else this module's own for it answer.
+/// The rules format `format` gives for its groups: none where this
+/// module serves none of its groups.
 fn rules(format: &str) -> Option<&'static dyn GroupRules> {
     crate::registry::get().group_rules(format)
 }
 
+/// What a request is, for a format, as its rules say.
 fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
-    if let Some(rules) = rules(format) {
-        return rules.ask(rel, dir_url).into();
-    }
-    let first = rel.first().map(String::as_str);
-    let label = first.is_some_and(|f| f.starts_with('@'));
-    match format {
-        "files" if label => Ask::Nothing,
-        "files" if dir_url => Ask::Listing,
-        "files" if rel.is_empty() => Ask::Slash,
-        "files" => Ask::First,
-        _ => Ask::Nothing,
-    }
+    rules(format).map_or(Ask::Nothing, |rules| rules.ask(rel, dir_url).into())
 }
 
 /// The members a caller reads through the group, in order.
@@ -313,7 +303,10 @@ impl Unread {
 fn unioned(a: &Ask, ms: Vec<Served>) -> (Vec<Served>, Unread) {
     let ms: Vec<Served> = ms
         .into_iter()
-        .filter(|m| m.repo.kind != Kind::Proxy || (*a == Ask::Listing && m.repo.format == "files"))
+        .filter(|m| {
+            m.repo.kind != Kind::Proxy
+                || (*a == Ask::Listing && crate::serving::proxy::file_server(&m.repo.format))
+        })
         .collect();
     let n = ms.len();
     (ms, Unread::of(n))
@@ -537,7 +530,9 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             let dir = format!("{}/", at.rel.join("/"));
             let (ms, mut unread) = unioned(&Ask::Listing, ms);
             for m in &ms {
-                let es = if m.repo.kind == Kind::Proxy && m.repo.format == "files" {
+                let es = if m.repo.kind == Kind::Proxy
+                    && crate::serving::proxy::file_server(&m.repo.format)
+                {
                     crate::serving::proxy::group_entries(&app, m, &at.rel).await
                 } else {
                     let (app2, m2, rel) = (app.clone(), m.clone(), at.rel.clone());
@@ -886,6 +881,43 @@ mod tests {
             assert_eq!(ask(f, &[], false), Ask::Slash, "{f}");
         }
         assert_eq!(ask("files", &v(&["@first", "b"]), false), Ask::Nothing);
+    }
+
+    /// What a files group asks: a label (a first segment starting with
+    /// '@', only the first) is nothing, a directory (its URL ending in
+    /// '/') the members' listing, the address without its slash the
+    /// redirect to it, any other path the first member's that has it:
+    /// empty segments and encoded names as any.
+    #[test]
+    fn files_group_asks_table() {
+        let rows: &[(&[&str], bool, Ask)] = &[
+            (&[], true, Ask::Listing),
+            (&[], false, Ask::Slash),
+            (&["a"], false, Ask::First),
+            (&["a"], true, Ask::Listing),
+            (&["dir", "b.img"], false, Ask::First),
+            (&["a", "b"], true, Ask::Listing),
+            (&["a", ""], false, Ask::First),
+            (&["a", ""], true, Ask::Listing),
+            (&["", "a"], false, Ask::First),
+            (&[""], false, Ask::First),
+            (&[""], true, Ask::Listing),
+            (&["a b"], false, Ask::First),
+            (&["a#b"], false, Ask::First),
+            (&["%"], false, Ask::First),
+            (&["a@b"], false, Ask::First),
+            (&["dir", "@x"], false, Ask::First),
+            (&["dir", "@x"], true, Ask::Listing),
+            (&["@stable", "a.txt"], false, Ask::Nothing),
+            (&["@stable"], true, Ask::Nothing),
+            (&["@stable"], false, Ask::Nothing),
+            (&["@"], false, Ask::Nothing),
+            (&["-", "v1", "search"], false, Ask::First),
+            (&["simple"], true, Ask::Listing),
+        ];
+        for (rel, dir_url, want) in rows {
+            assert_eq!(ask("files", &v(rel), *dir_url), *want, "{rel:?} {dir_url}");
+        }
     }
 
     /// A cargo name that is not a crate name (one not ASCII, a '?', a

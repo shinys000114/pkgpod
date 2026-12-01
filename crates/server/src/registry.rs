@@ -92,11 +92,12 @@ pub struct Row {
     pub tree: TreeRules,
     /// What it answers itself in its trees, if anything.
     pub(crate) tree_hooks: Option<&'static dyn TreeHooks>,
-    /// What it says of its proxies' requests, if it says it itself
-    /// (else the proxy serving's own rules for it answer).
+    /// What it says of its proxies' requests, if its proxies are the
+    /// proxy serving's (else that serving has no request to ask of an
+    /// upstream for it).
     pub(crate) proxy_rules: Option<&'static dyn ProxyRules>,
-    /// What it says of its groups' requests, if it says it itself (else
-    /// the group serving's own rules for it answer).
+    /// What it says of its groups' requests, if its groups are the
+    /// group serving's (else that serving asks no member for it).
     pub(crate) group_rules: Option<&'static dyn GroupRules>,
 }
 
@@ -175,7 +176,10 @@ impl Registry {
                 Row::of(pkgpod_deb::Deb)
                     .tree(pkgpod_deb::TREE)
                     .hooks(&p::deb::Hooks),
-                Row::of(pkgpod_files::Files).tree(pkgpod_files::TREE),
+                Row::of(pkgpod_files::Files)
+                    .tree(pkgpod_files::TREE)
+                    .proxy_rules(&pkgpod_files::rules::Rules)
+                    .group_rules(&pkgpod_files::rules::Rules),
                 Row::of(pkgpod_oci::Oci)
                     .protocol(&p::oci::Serving)
                     .unlisted()
@@ -411,17 +415,18 @@ mod tests {
     }
 
     /// A format says what its proxies' and groups' requests are where
-    /// it has them; the others are the serving's own rules' still.
+    /// the proxy and group serving serve them: every format with
+    /// proxies or groups but oci, whose protocol serves its own.
     #[test]
     fn formats_with_proxy_or_group_rules_have_proxies_or_groups() {
         let r = get();
         assert_eq!(
             ids(|r| r.proxy_rules.is_some()),
-            set(&["npm", "pypi", "cargo", "go", "maven"])
+            set(&["npm", "pypi", "cargo", "go", "maven", "files"])
         );
         assert_eq!(
             ids(|r| r.group_rules.is_some()),
-            set(&["npm", "pypi", "cargo", "go", "maven"])
+            set(&["npm", "pypi", "cargo", "go", "maven", "files"])
         );
         for row in r.rows() {
             let id = row.format.id();

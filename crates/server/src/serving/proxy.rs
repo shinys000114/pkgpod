@@ -43,10 +43,17 @@ pub const MAX_FILE: u64 = 4 << 30;
 
 pub use pkgpod_proto::rules::{Asked, Expect};
 
-/// The rules format `format` gives for its proxies, if it gives them
-/// itself: else this module's own for it answer.
+/// The rules format `format` gives for its proxies: none where this
+/// module serves none of its proxies.
 fn rules(format: &str) -> Option<&'static dyn ProxyRules> {
     crate::registry::get().proxy_rules(format)
+}
+
+/// Whether a proxy of format `format` reads a file server, as its rules
+/// say: a directory is the upstream's listing, a file is streamed as it
+/// arrives while it is kept, and asked for again once old.
+pub(crate) fn file_server(format: &str) -> bool {
+    rules(format).is_some_and(|rules| rules.file_server())
 }
 
 /// What to ask the upstream for a document in, as the format's rules
@@ -62,34 +69,9 @@ fn joined(rel: &[String]) -> String {
         .join("/")
 }
 
-/// What a request is, for a format.
+/// What a request is, for a format, as its rules say.
 pub fn classify(format: &str, rel: &[String]) -> Option<Asked> {
-    if let Some(rules) = rules(format) {
-        return rules.classify(rel);
-    }
-    match format {
-        "files" => files(rel),
-        _ => None,
-    }
-}
-
-/// A file server's file: kept, but asked for again (with its
-/// validators) once older than `metadata_minutes`, as a file there may
-/// be replaced under the same name (`latest/`).
-fn files(rel: &[String]) -> Option<Asked> {
-    if rel.is_empty() {
-        return None;
-    }
-    let path = joined(rel);
-    Some(Asked {
-        name: path.clone(),
-        path,
-        kind: CacheKind::File,
-        version: String::new(),
-        count: true,
-        url: None,
-        expect: None,
-    })
+    rules(format)?.classify(rel)
 }
 
 /// Before a file is fetched: where it is and what it must hash to, as
@@ -269,14 +251,13 @@ pub fn check_settings(format: &str, settings: &Value) -> Result<()> {
             LISTED.join(", ")
         )));
     }
+    // What the format refuses itself (a files proxy's upstream left
+    // empty: no public default).
+    if let Some(rules) = rules(format) {
+        rules.check_settings(settings).map_err(Error::Invalid)?;
+    }
     if let Some(u) = settings.get("upstream").and_then(Value::as_str) {
         let u = u.trim();
-        if format == "files" && u.is_empty() {
-            // No public default: the file server is the user's choice.
-            return Err(Error::Invalid(
-                "a files proxy needs upstream: the file server's base URL (https://…/)".into(),
-            ));
-        }
         // A registry may be named by its host (docker.io, ghcr.io/team).
         if !u.is_empty() && !(format == "oci" && !u.contains("://")) {
             crate::routes::parse_upstream(u).map_err(Error::Invalid)?;
@@ -508,7 +489,7 @@ fn answered(sent: &reqwest::Result<reqwest::Response>) -> bool {
 /// What is asked for again when old: metadata, and a file server's
 /// files.
 fn renews(r: &RepoInfo, row: &CacheRow) -> bool {
-    row.kind == CacheKind::Meta || (r.format == "files" && row.kind == CacheKind::File)
+    row.kind == CacheKind::Meta || (file_server(&r.format) && row.kind == CacheKind::File)
 }
 
 /// The cache row for `a`, fetched from the upstream when it is not
@@ -598,7 +579,7 @@ async fn got(
         }
     };
     let st = resp.status();
-    if r.format == "files" && a.kind == CacheKind::Meta && resp.url().as_str() != url {
+    if file_server(&r.format) && a.kind == CacheKind::Meta && resp.url().as_str() != url {
         return Ok(Got::Moved(resp.url().to_string()));
     }
     // A row of the second the fetch began in was kept since too, unless
@@ -782,7 +763,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
         return refusal(res).await;
     }
-    if r.format == "files" {
+    if file_server(&r.format) {
         return files_serve(app, at, req).await;
     }
     if at.rel.is_empty() {
@@ -995,7 +976,7 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         let query = req.uri().query().unwrap_or("");
         return files_listing(&app, &r, &up, &at, query, head).await;
     }
-    let Some(a) = files(&at.rel) else {
+    let Some(a) = classify(&r.format, &at.rel) else {
         return status(StatusCode::NOT_FOUND);
     };
     if up.excluded(&a.name) {
@@ -2418,6 +2399,92 @@ pub(crate) mod tests {
             accept("npm", &classify("npm", &v(&["hello"])).unwrap()),
             None
         );
+    }
+
+    /// A files proxy's request is the file server's path as asked, each
+    /// segment encoded (a '#', a '%', a space; a label's '@' is as it
+    /// is), empty segments kept: a file, the same as its package,
+    /// counted, of no version. Its address is no file; no document
+    /// names a package.
+    #[test]
+    fn files_requests_table() {
+        let rows: &[(&[&str], Option<&str>)] = &[
+            (&["a"], Some("a")),
+            (&["dir", "b.img"], Some("dir/b.img")),
+            (&["a", ""], Some("a/")),
+            (&["", "a"], Some("/a")),
+            (&[""], Some("")),
+            (&["@stable", "a.txt"], Some("@stable/a.txt")),
+            (&["a b"], Some("a%20b")),
+            (&["a#b"], Some("a%23b")),
+            (&["%"], Some("%25")),
+            (&["v2", "x.txt"], Some("v2/x.txt")),
+            (&[], None),
+        ];
+        for (rel, want) in rows {
+            let got = classify("files", &v(rel)).map(|a| {
+                assert_eq!((&a.url, &a.expect), (&None, &None), "{rel:?}");
+                assert_eq!(
+                    (a.kind, &a.name, a.version.as_str(), a.count),
+                    (CacheKind::File, &a.path, "", true),
+                    "{rel:?}"
+                );
+                a.path
+            });
+            assert_eq!(got.as_deref(), *want, "{rel:?}");
+        }
+        for name in ["hello", "dir/a.txt", ""] {
+            assert_eq!(name_doc("files", name), None, "{name}");
+        }
+        let a = classify("files", &v(&["a"])).unwrap();
+        assert_eq!(accept("files", &a), None);
+    }
+
+    /// A file server's file is asked for again once old, as any proxy's
+    /// document is; another format's file is kept as it is. A files
+    /// proxy needs its upstream: it has no public default.
+    #[test]
+    fn a_file_server_s_files_are_renewed() {
+        let (_d, app) = app();
+        let row = |kind| CacheRow {
+            path: "a".into(),
+            kind,
+            sha256: None,
+            size: 0,
+            content_type: String::new(),
+            etag: String::new(),
+            last_modified: String::new(),
+            fetched: 0,
+            used: 0,
+            pinned: false,
+            name: "a".into(),
+            version: String::new(),
+        };
+        for (format, files) in [
+            ("files", true),
+            ("npm", false),
+            ("pypi", false),
+            ("cargo", false),
+            ("go", false),
+            ("maven", false),
+        ] {
+            let name = format!("renew-{format}");
+            let r = proxy_repo(&app, &name, format, "http://127.0.0.1:9/");
+            assert_eq!(renews(&r, &row(CacheKind::File)), files, "{format}");
+            assert!(renews(&r, &row(CacheKind::Meta)), "{format}");
+            assert!(!renews(&r, &row(CacheKind::Miss)), "{format}");
+        }
+        let refused = check_settings("files", &json!({"upstream": " "})).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "a files proxy needs upstream: the file server's base URL (https://…/)"
+        );
+        assert!(check_settings("files", &json!({})).is_ok());
+        assert!(check_settings("files", &json!({"upstream": 1})).is_ok());
+        assert!(check_settings("files", &json!({"upstream": "http://127.0.0.1:9/"})).is_ok());
+        for f in ["npm", "pypi", "cargo", "go", "maven"] {
+            assert!(check_settings(f, &json!({"upstream": " "})).is_ok(), "{f}");
+        }
     }
 
     /// npm's dist-tags of a package are asked for as its packument is (a
