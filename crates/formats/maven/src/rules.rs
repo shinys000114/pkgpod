@@ -1,0 +1,797 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Maven's rules for proxies and groups, which the server's proxy and
+//! group serving ask: an artifact's `maven-metadata.xml` and what a
+//! SNAPSHOT directory holds (documents, which change), a release's files
+//! (which do not), the `.sha1` beside a file that it must hash to; what
+//! a group asks its members for, and which file says that a hosted
+//! member has an artifact.
+
+use pkgpod_base::percent::percent_encode;
+use pkgpod_engine::cache::CacheKind;
+use pkgpod_proto::rules::{Asked, BoxFuture, Expect, GroupAsk, GroupRules, ProxyCx, ProxyRules};
+
+/// Maven's rules, for its proxies and its groups.
+pub struct Rules;
+
+/// The checksums and signature beside a file: none has one of its own.
+const CHECKSUMS: &[&str] = &[".sha1", ".md5", ".sha256", ".sha512", ".asc"];
+
+/// `rel`'s segments each encoded, joined by `/`.
+fn joined(rel: &[String]) -> String {
+    rel.iter()
+        .map(|s| percent_encode(s))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `path` (a name's, decoded, as a group puts it together) with each
+/// segment encoded as [`joined`] encodes a request's: the same cache
+/// path as the request for it, and no byte of the name raw in the
+/// upstream's URL (a newline the URL would drop, a '?' or '#' that
+/// would cut it, a '%' read again).
+fn encoded(path: &str) -> String {
+    path.split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Maven's layout: `<group>/<artifact>/maven-metadata.xml` and what a
+/// SNAPSHOT directory holds change (metadata); a release's files do not.
+/// The name is `groupId:artifactId`.
+fn classify(rel: &[String]) -> Option<Asked> {
+    let (file, dirs) = rel.split_last()?;
+    if dirs.len() < 2 || file.starts_with('.') {
+        return None;
+    }
+    let path = joined(rel);
+    let bare = CHECKSUMS
+        .iter()
+        .find_map(|c| file.strip_suffix(c))
+        .unwrap_or(file);
+    if bare == "maven-metadata.xml" {
+        let mut d = dirs.to_vec();
+        if d.last().is_some_and(|v| v.ends_with("-SNAPSHOT")) {
+            d.pop();
+        }
+        let (artifact, group) = d.split_last()?;
+        return Some(Asked {
+            path,
+            kind: CacheKind::Meta,
+            name: format!("{}:{artifact}", group.join(".")),
+            version: String::new(),
+            count: false,
+            url: None,
+            expect: None,
+        });
+    }
+    let [group @ .., artifact, version] = dirs else {
+        return None;
+    };
+    if group.is_empty() || !bare.starts_with(&format!("{artifact}-")) {
+        return None;
+    }
+    let main = bare == format!("{artifact}-{version}.jar")
+        || [".war", ".aar", ".ear"]
+            .iter()
+            .any(|e| bare == format!("{artifact}-{version}{e}"));
+    Some(Asked {
+        path,
+        // A SNAPSHOT's files are replaced by later builds.
+        kind: if version.ends_with("-SNAPSHOT") {
+            CacheKind::Meta
+        } else {
+            CacheKind::File
+        },
+        name: format!("{}:{artifact}", group.join(".")),
+        version: version.clone(),
+        count: main && bare == file.as_str(),
+        url: None,
+        expect: None,
+    })
+}
+
+/// The hex digest a `.sha1` file's text gives (its first word, of 40
+/// hex digits), in lower case.
+fn sha1_of(text: &str) -> Option<String> {
+    let hex = text.split_whitespace().next()?;
+    (hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
+impl ProxyRules for Rules {
+    fn classify(&self, rel: &[String]) -> Option<Asked> {
+        classify(rel)
+    }
+
+    /// A release's file not kept yet must hash to what the `.sha1`
+    /// beside it says, where the upstream has one that says it; a
+    /// checksum, a document (metadata, a SNAPSHOT's file) needs nothing
+    /// from the upstream first.
+    fn prepare<'a>(
+        &'a self,
+        cx: &'a dyn ProxyCx,
+        a: &'a mut Asked,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            if a.kind != CacheKind::File || CHECKSUMS.iter().any(|c| a.path.ends_with(c)) {
+                return Ok(true);
+            }
+            if let Some(hex) = cx
+                .peek(&format!("{}.sha1", a.path))
+                .await
+                .as_deref()
+                .and_then(sha1_of)
+            {
+                a.expect = Some(Expect::Sha1(hex));
+            }
+            Ok(true)
+        })
+    }
+
+    /// Groups name a Maven artifact by its directory: its metadata says
+    /// whether the upstream has it.
+    fn name_doc(&self, name: &str) -> Option<String> {
+        Some(format!("{}/maven-metadata.xml", encoded(name)))
+    }
+
+    /// The proxy (and its exclude list) names an artifact by
+    /// groupId:artifactId; a directory with no group is none.
+    fn proxy_name(&self, name: &str) -> Option<String> {
+        let (group, artifact) = name.rsplit_once('/')?;
+        Some(format!("{}:{artifact}", group.replace('/', ".")))
+    }
+}
+
+/// The state-tree directory of a Maven path's artifact
+/// (`<group>/<artifact>/<version>/<file>`, `<group>/<artifact>/maven-metadata.xml`).
+fn maven_key(rel: &[String]) -> Option<String> {
+    let (file, dirs) = rel.split_last()?;
+    if file.starts_with("maven-metadata.xml") {
+        let mut d = dirs.to_vec();
+        if d.last().is_some_and(|v| v.ends_with("-SNAPSHOT")) {
+            d.pop();
+        }
+        return (!d.is_empty()).then(|| d.join("/"));
+    }
+    let [.., artifact, version] = dirs else {
+        return None;
+    };
+    file.starts_with(&format!("{artifact}-"))
+        .then(|| dirs[..dirs.len() - 1].join("/"))
+        .filter(|_| !version.is_empty())
+}
+
+impl GroupRules for Rules {
+    /// A member's label is nothing through a group; a directory is the
+    /// members' listing (the address without its slash, the redirect to
+    /// it); an artifact's paths are the first member's that has it, any
+    /// other the first member's that answers it.
+    fn ask(&self, rel: &[String], dir_url: bool) -> GroupAsk {
+        let label = rel.first().is_some_and(|f| f.starts_with('@'));
+        if label {
+            GroupAsk::Nothing
+        } else if dir_url {
+            GroupAsk::Listing
+        } else if rel.is_empty() {
+            GroupAsk::Slash
+        } else {
+            maven_key(rel).map_or(GroupAsk::First, GroupAsk::Name)
+        }
+    }
+
+    /// An artifact is a directory with its metadata (com/acme/tools may
+    /// be only the way to com.acme.tools:x).
+    fn name_file(&self, key: &str) -> Option<String> {
+        Some(format!("{key}/maven-metadata.xml"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+
+    fn v(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn rel(p: &str) -> Vec<String> {
+        p.split('/').map(str::to_string).collect()
+    }
+
+    /// What each request is, as a proxy asks its upstream for it: its
+    /// kind, name, cache path, version and whether it counts. The paths
+    /// are those the replay asks (an artifact's metadata, a SNAPSHOT's,
+    /// a group's, a release's files and their checksums and signature,
+    /// a SNAPSHOT build, a file of another artifact, a hidden file, too
+    /// few directories, a label) and edge cases: an empty segment, a
+    /// checksum of a checksum, a segment that is encoded in the path
+    /// and kept raw in the name.
+    #[test]
+    fn what_a_proxy_asks() {
+        let file = CacheKind::File;
+        let meta = CacheKind::Meta;
+        // Kind, name, cache path, version, counted.
+        type Is = (CacheKind, &'static str, &'static str, &'static str, bool);
+        let rows: &[(&str, Option<Is>)] = &[
+            (
+                "org/acme/up/maven-metadata.xml",
+                Some((
+                    meta,
+                    "org.acme:up",
+                    "org/acme/up/maven-metadata.xml",
+                    "",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/maven-metadata.xml.sha1",
+                Some((
+                    meta,
+                    "org.acme:up",
+                    "org/acme/up/maven-metadata.xml.sha1",
+                    "",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.1.0-SNAPSHOT/maven-metadata.xml",
+                Some((
+                    meta,
+                    "org.acme:up",
+                    "org/acme/up/1.1.0-SNAPSHOT/maven-metadata.xml",
+                    "",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.1.0-SNAPSHOT/up-1.1.0-20260101.100000-1.jar",
+                Some((
+                    meta,
+                    "org.acme:up",
+                    "org/acme/up/1.1.0-SNAPSHOT/up-1.1.0-20260101.100000-1.jar",
+                    "1.1.0-SNAPSHOT",
+                    false,
+                )),
+            ),
+            // A group's directory's metadata names its last directory
+            // as an artifact of what is before it.
+            (
+                "org/acme/maven-metadata.xml",
+                Some((meta, "org:acme", "org/acme/maven-metadata.xml", "", false)),
+            ),
+            ("org/maven-metadata.xml", None),
+            ("maven-metadata.xml", None),
+            // A SNAPSHOT directory's alone, without a group, names the
+            // group's last directory with an empty group.
+            (
+                "x/1.0-SNAPSHOT/maven-metadata.xml",
+                Some((meta, ":x", "x/1.0-SNAPSHOT/maven-metadata.xml", "", false)),
+            ),
+            (
+                "1.0-SNAPSHOT/x/maven-metadata.xml",
+                Some((
+                    meta,
+                    "1.0-SNAPSHOT:x",
+                    "1.0-SNAPSHOT/x/maven-metadata.xml",
+                    "",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.jar",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.jar",
+                    "1.0.0",
+                    true,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.war",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.war",
+                    "1.0.0",
+                    true,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.aar",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.aar",
+                    "1.0.0",
+                    true,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.ear",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.ear",
+                    "1.0.0",
+                    true,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.pom",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.pom",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.module",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.module",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0-sources.jar",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0-sources.jar",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0-nope.jar",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0-nope.jar",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.jar.sha1",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.jar.sha1",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.jar.md5",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.jar.md5",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.jar.sha256",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.jar.sha256",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.jar.sha512",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.jar.sha512",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.jar.asc",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.jar.asc",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            // One checksum's suffix is taken off, not two.
+            (
+                "org/acme/up/1.0.0/up-1.0.0.jar.asc.sha1",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.jar.asc.sha1",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "org/acme/up/1.0.0/up-1.0.0.pom.sha1",
+                Some((
+                    file,
+                    "org.acme:up",
+                    "org/acme/up/1.0.0/up-1.0.0.pom.sha1",
+                    "1.0.0",
+                    false,
+                )),
+            ),
+            (
+                "com/example/deep/lib/lib/2.0.0/lib-2.0.0.jar",
+                Some((
+                    file,
+                    "com.example.deep.lib:lib",
+                    "com/example/deep/lib/lib/2.0.0/lib-2.0.0.jar",
+                    "2.0.0",
+                    true,
+                )),
+            ),
+            (
+                "org/acme/odd~name/1.0+build/odd~name-1.0+build.jar",
+                Some((
+                    file,
+                    "org.acme:odd~name",
+                    "org/acme/odd~name/1.0+build/odd~name-1.0+build.jar",
+                    "1.0+build",
+                    true,
+                )),
+            ),
+            ("org/acme/up/1.0.0/other-1.0.0.jar", None),
+            ("org/acme/up/1.0.0/.up-1.0.0.jar", None),
+            ("org/acme/up/1.0.0/.sha1", None),
+            ("up/1.0.0/up-1.0.0.jar", None),
+            ("org/up.jar", None),
+            ("up.jar", None),
+            ("", None),
+            // A label is a directory as any: the proxy asks for it.
+            (
+                "@first/org/acme/up/1.0.0/up-1.0.0.jar",
+                Some((
+                    file,
+                    "@first.org.acme:up",
+                    "@first/org/acme/up/1.0.0/up-1.0.0.jar",
+                    "1.0.0",
+                    true,
+                )),
+            ),
+            // An empty segment is a directory as any.
+            (
+                "org//up/1.0.0/up-1.0.0.jar",
+                Some((file, "org.:up", "org//up/1.0.0/up-1.0.0.jar", "1.0.0", true)),
+            ),
+            (
+                "org/acme/up//up-.jar",
+                Some((file, "org.acme:up", "org/acme/up//up-.jar", "", true)),
+            ),
+            (
+                "org/acme//maven-metadata.xml",
+                Some((meta, "org.acme:", "org/acme//maven-metadata.xml", "", false)),
+            ),
+        ];
+        for (p, want) in rows {
+            let got = Rules.classify(&rel(p));
+            let got = got.as_ref().map(|a| {
+                assert_eq!((&a.url, &a.expect), (&None, &None), "{p}");
+                (
+                    a.kind,
+                    a.name.as_str(),
+                    a.path.as_str(),
+                    a.version.as_str(),
+                    a.count,
+                )
+            });
+            assert_eq!(got, *want, "{p}");
+        }
+        // A segment with what a URL cannot hold raw (a space, a '?'
+        // decoded from the request) is encoded in the path asked, and
+        // raw in the name.
+        let a = Rules
+            .classify(&v(&["org", "a b?", "hello", "maven-metadata.xml"]))
+            .unwrap();
+        assert_eq!(a.path, "org/a%20b%3F/hello/maven-metadata.xml");
+        assert_eq!(a.name, "org.a b?:hello");
+    }
+
+    /// A group looks an artifact up by its metadata, each directory
+    /// encoded, as the proxy keeps its own request for it; the proxy's
+    /// exclude list reads it as groupId:artifactId, and a directory
+    /// with no group names nothing.
+    #[test]
+    fn the_document_that_names_an_artifact() {
+        let rows: &[(&str, &str, Option<&str>)] = &[
+            (
+                "org/acme/hello",
+                "org/acme/hello/maven-metadata.xml",
+                Some("org.acme:hello"),
+            ),
+            (
+                "org/a?b/hello",
+                "org/a%3Fb/hello/maven-metadata.xml",
+                Some("org.a?b:hello"),
+            ),
+            (
+                "com/example/deep/lib/lib",
+                "com/example/deep/lib/lib/maven-metadata.xml",
+                Some("com.example.deep.lib:lib"),
+            ),
+            ("org//x", "org//x/maven-metadata.xml", Some("org.:x")),
+            ("x", "x/maven-metadata.xml", None),
+            ("", "/maven-metadata.xml", None),
+        ];
+        for (name, doc, proxied) in rows {
+            assert_eq!(Rules.name_doc(name).as_deref(), Some(*doc), "{name:?}");
+            assert_eq!(Rules.proxy_name(name).as_deref(), *proxied, "{name:?}");
+            // The proxy's own request for that document is kept at the
+            // same path.
+            if !name.is_empty()
+                && let Some(a) = Rules.classify(&rel(&format!("{name}/maven-metadata.xml")))
+            {
+                assert_eq!(a.path, *doc, "{name:?}");
+            }
+        }
+        assert_eq!(
+            Rules
+                .classify(&v(&["org", "a?b", "hello", "maven-metadata.xml"]))
+                .map(|a| a.path),
+            Rules.name_doc("org/a?b/hello")
+        );
+    }
+
+    /// What a group asks its members for each request: a label
+    /// nothing, a directory the listing (its address without the slash
+    /// the redirect to it), an artifact's metadata, a SNAPSHOT's and a
+    /// version's files the first member that has the artifact, any
+    /// other path the first member that answers it.
+    #[test]
+    fn what_a_group_asks() {
+        let name = |s: &str| GroupAsk::Name(s.into());
+        let rows: &[(&str, GroupAsk)] = &[
+            ("org/acme/hello/maven-metadata.xml", name("org/acme/hello")),
+            (
+                "org/acme/hello/maven-metadata.xml.sha1",
+                name("org/acme/hello"),
+            ),
+            (
+                "org/acme/hello/maven-metadata.xml.md5",
+                name("org/acme/hello"),
+            ),
+            (
+                "org/acme/hello/1.2.0-SNAPSHOT/maven-metadata.xml",
+                name("org/acme/hello"),
+            ),
+            (
+                "org/acme/hello/1.2.0-SNAPSHOT/hello-1.2.0-20260102.100000-2.jar",
+                name("org/acme/hello"),
+            ),
+            (
+                "org/acme/hello/1.0.0/hello-1.0.0.jar",
+                name("org/acme/hello"),
+            ),
+            (
+                "org/acme/hello/1.0.0/hello-1.0.0.jar.sha1",
+                name("org/acme/hello"),
+            ),
+            (
+                "org/acme/hello/1.0.0/hello-1.0.0.pom",
+                name("org/acme/hello"),
+            ),
+            (
+                "org/acme/plugins/maven-metadata.xml",
+                name("org/acme/plugins"),
+            ),
+            ("org/acme/maven-metadata.xml", name("org/acme")),
+            ("x/maven-metadata.xml", name("x")),
+            ("hello/1.0/hello-1.0.jar", name("hello")),
+            // A name the metadata's begins with is the metadata's.
+            ("org/acme/hello/maven-metadata.xmlx", name("org/acme/hello")),
+            ("maven-metadata.xml", GroupAsk::First),
+            ("1.0-SNAPSHOT/maven-metadata.xml", GroupAsk::First),
+            ("org/acme/hello/1.0.0/other-1.0.0.jar", GroupAsk::First),
+            ("org/acme/hello", GroupAsk::First),
+            ("org/acme", GroupAsk::First),
+            ("hello-1.0.jar", GroupAsk::First),
+            // An empty version is none.
+            ("org/acme/hello//hello-.jar", GroupAsk::First),
+            // An empty directory is a directory as any.
+            ("org//hello/1.0/hello-1.0.jar", name("org//hello")),
+            (
+                "@first/org/acme/hello/maven-metadata.xml",
+                GroupAsk::Nothing,
+            ),
+            (
+                "@first/org/acme/hello/1.0.0/hello-1.0.0.jar",
+                GroupAsk::Nothing,
+            ),
+            ("@first", GroupAsk::Nothing),
+            // A label further in is a directory as any.
+            (
+                "org/@first/hello/maven-metadata.xml",
+                name("org/@first/hello"),
+            ),
+        ];
+        for (p, want) in rows {
+            assert_eq!(&Rules.ask(&rel(p), false), want, "{p}");
+        }
+        // With its slash, a directory is the members' listing; the
+        // address without it, the redirect to it.
+        for p in [
+            "org/acme/hello",
+            "org/acme",
+            "missing",
+            "org/acme/hello/1.0.0",
+        ] {
+            assert_eq!(Rules.ask(&rel(p), true), GroupAsk::Listing, "{p}");
+        }
+        assert_eq!(Rules.ask(&[], true), GroupAsk::Listing);
+        assert_eq!(Rules.ask(&[], false), GroupAsk::Slash);
+        assert_eq!(Rules.ask(&rel("@first"), true), GroupAsk::Nothing);
+        // A group of maven has no note: its address is the listing.
+        assert_eq!(Rules.note("g", "http://127.0.0.1:1/g/"), None);
+    }
+
+    /// A hosted member has an artifact where its metadata is.
+    #[test]
+    fn a_hosted_member_has_an_artifact_by_its_metadata() {
+        assert_eq!(
+            Rules.name_file("org/acme/hello").as_deref(),
+            Some("org/acme/hello/maven-metadata.xml")
+        );
+    }
+
+    /// The proxy a test's rules prepare for: the `.sha1` texts its
+    /// upstream answers, by path, and the paths it was asked.
+    struct Fake {
+        sums: Vec<(&'static str, String)>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl ProxyCx for Fake {
+        fn base(&self) -> &str {
+            "https://up.example/maven/"
+        }
+
+        fn doc<'a>(&'a self, a: &'a Asked) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
+            panic!("no document is read for {}", a.path)
+        }
+
+        fn peek<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Option<String>> {
+            self.asked.lock().unwrap().push(path.to_string());
+            let t = self
+                .sums
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, t)| t.clone());
+            Box::pin(async move { t })
+        }
+    }
+
+    /// `f`'s answer: the fake proxy's futures are ready at once.
+    fn now<T>(f: impl Future<Output = T>) -> T {
+        let mut f = std::pin::pin!(f);
+        match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(t) => t,
+            Poll::Pending => panic!("not ready"),
+        }
+    }
+
+    /// A release's file not kept yet must hash to what the `.sha1`
+    /// beside it says (its first word, of 40 hex digits, in lower case):
+    /// one the upstream has not, or that says no such digest, leaves it
+    /// to be fetched as it is. A checksum, a signature, a SNAPSHOT's
+    /// file and metadata ask the upstream nothing first. The file is
+    /// there all the same.
+    #[test]
+    fn a_release_s_file_hashes_to_its_sha1() {
+        let up = "org/acme/up/1.0.0/up-1.0.0";
+        let sum = "AB".repeat(20);
+        let fake = || Fake {
+            sums: vec![
+                (
+                    "org/acme/up/1.0.0/up-1.0.0.jar.sha1",
+                    format!("{sum}  up-1.0.0.jar\n"),
+                ),
+                ("org/acme/up/1.0.0/up-1.0.0.pom.sha1", "abc\n".into()),
+                ("org/acme/up/1.0.0/up-1.0.0.war.sha1", "g".repeat(40)),
+                ("org/acme/up/1.0.0/up-1.0.0-sources.jar.sha1", String::new()),
+            ],
+            asked: Mutex::new(Vec::new()),
+        };
+        let rows: &[(String, Option<Expect>, &[&str])] = &[
+            (
+                format!("{up}.jar"),
+                Some(Expect::Sha1(sum.to_ascii_lowercase())),
+                &["org/acme/up/1.0.0/up-1.0.0.jar.sha1"],
+            ),
+            (
+                format!("{up}.pom"),
+                None,
+                &["org/acme/up/1.0.0/up-1.0.0.pom.sha1"],
+            ),
+            (
+                format!("{up}.war"),
+                None,
+                &["org/acme/up/1.0.0/up-1.0.0.war.sha1"],
+            ),
+            (
+                format!("{up}-sources.jar"),
+                None,
+                &["org/acme/up/1.0.0/up-1.0.0-sources.jar.sha1"],
+            ),
+            (
+                format!("{up}.ear"),
+                None,
+                &["org/acme/up/1.0.0/up-1.0.0.ear.sha1"],
+            ),
+            (format!("{up}.jar.sha1"), None, &[]),
+            (format!("{up}.jar.md5"), None, &[]),
+            (format!("{up}.jar.sha256"), None, &[]),
+            (format!("{up}.jar.sha512"), None, &[]),
+            (format!("{up}.jar.asc"), None, &[]),
+            ("org/acme/up/maven-metadata.xml".into(), None, &[]),
+            (
+                "org/acme/up/1.1.0-SNAPSHOT/up-1.1.0-20260101.100000-1.jar".into(),
+                None,
+                &[],
+            ),
+        ];
+        for (p, want, asked) in rows {
+            let cx = fake();
+            let mut a = Rules.classify(&rel(p)).unwrap();
+            let r = now(Rules.prepare(&cx, &mut a));
+            assert_eq!(r, Ok(true), "{p}");
+            assert_eq!(&a.expect, want, "{p}");
+            assert_eq!(*cx.asked.lock().unwrap(), *asked, "{p}");
+            assert_eq!(a.url, None, "{p}");
+        }
+        // An encoded name is asked for as the cache path has it.
+        let cx = fake();
+        let mut a = Rules
+            .classify(&v(&["org", "a?b", "up", "1.0.0", "up-1.0.0.jar"]))
+            .unwrap();
+        assert_eq!(now(Rules.prepare(&cx, &mut a)), Ok(true));
+        assert_eq!(
+            *cx.asked.lock().unwrap(),
+            ["org/a%3Fb/up/1.0.0/up-1.0.0.jar.sha1"]
+        );
+    }
+
+    /// The digest of a `.sha1`'s text: its first word, of 40 hex
+    /// digits, in lower case.
+    #[test]
+    fn a_sha1_file_s_digest() {
+        let ab = "ab".repeat(20);
+        let rows: &[(String, Option<String>)] = &[
+            (ab.clone(), Some(ab.clone())),
+            ("AB".repeat(20), Some(ab.clone())),
+            (format!("  {ab}  hello-1.0.0.jar\n"), Some(ab.clone())),
+            (format!("{ab}\r\n"), Some(ab.clone())),
+            ("ab".repeat(21), None),
+            ("ab".repeat(19), None),
+            ("g".repeat(40), None),
+            (format!("hello-1.0.0.jar {ab}"), None),
+            (String::new(), None),
+            ("\n".into(), None),
+        ];
+        for (t, want) in rows {
+            assert_eq!(sha1_of(t), *want, "{t:?}");
+        }
+    }
+}

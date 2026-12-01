@@ -62,82 +62,12 @@ fn joined(rel: &[String]) -> String {
         .join("/")
 }
 
-/// `path` (a name's, decoded, as `index_file` or a group puts it
-/// together) with each segment encoded as [`joined`] encodes a
-/// request's: the same cache path as the request for it, and no byte of
-/// the name raw in the upstream's URL (a newline the URL would drop, a
-/// '?' or '#' that would cut it, a '%' read again).
-fn encoded(path: &str) -> String {
-    path.split('/')
-        .map(percent_encode)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-const CHECKSUMS: &[&str] = &[".sha1", ".md5", ".sha256", ".sha512", ".asc"];
-
-/// Maven's layout: `<group>/<artifact>/maven-metadata.xml` and what a
-/// SNAPSHOT directory holds change (metadata); a release's files do not.
-/// The name is `groupId:artifactId`.
-fn maven(rel: &[String]) -> Option<Asked> {
-    let (file, dirs) = rel.split_last()?;
-    if dirs.len() < 2 || file.starts_with('.') {
-        return None;
-    }
-    let path = joined(rel);
-    let bare = CHECKSUMS
-        .iter()
-        .find_map(|c| file.strip_suffix(c))
-        .unwrap_or(file);
-    if bare == "maven-metadata.xml" {
-        let mut d = dirs.to_vec();
-        if d.last().is_some_and(|v| v.ends_with("-SNAPSHOT")) {
-            d.pop();
-        }
-        let (artifact, group) = d.split_last()?;
-        return Some(Asked {
-            path,
-            kind: CacheKind::Meta,
-            name: format!("{}:{artifact}", group.join(".")),
-            version: String::new(),
-            count: false,
-            url: None,
-            expect: None,
-        });
-    }
-    let [group @ .., artifact, version] = dirs else {
-        return None;
-    };
-    if group.is_empty() || !bare.starts_with(&format!("{artifact}-")) {
-        return None;
-    }
-    let main = bare == format!("{artifact}-{version}.jar")
-        || [".war", ".aar", ".ear"]
-            .iter()
-            .any(|e| bare == format!("{artifact}-{version}{e}"));
-    Some(Asked {
-        path,
-        // A SNAPSHOT's files are replaced by later builds.
-        kind: if version.ends_with("-SNAPSHOT") {
-            CacheKind::Meta
-        } else {
-            CacheKind::File
-        },
-        name: format!("{}:{artifact}", group.join(".")),
-        version: version.clone(),
-        count: main && bare == file.as_str(),
-        url: None,
-        expect: None,
-    })
-}
-
 /// What a request is, for a format.
 pub fn classify(format: &str, rel: &[String]) -> Option<Asked> {
     if let Some(rules) = rules(format) {
         return rules.classify(rel);
     }
     match format {
-        "maven" => maven(rel),
         "files" => files(rel),
         _ => None,
     }
@@ -163,57 +93,28 @@ fn files(rel: &[String]) -> Option<Asked> {
 }
 
 /// Before a file is fetched: where it is and what it must hash to, as
-/// the upstream says (Maven: the `.sha1` beside it; npm: its package
-/// document's tarball URL and integrity). False if the upstream has no
-/// such file.
+/// the upstream says (as the format's rules say: Maven's `.sha1` beside
+/// it, npm's package document's tarball URL and integrity). False if
+/// the upstream has no such file.
 async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> Result<bool> {
-    if let Some(rules) = rules(&r.format) {
-        // A file there already needs nothing from the upstream.
-        if a.kind == CacheKind::File {
-            let have = {
-                let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
-                tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
-                    .await
-                    .map_err(|e| Error::Invalid(e.to_string()))??
-            };
-            if have.is_some_and(|h| h.kind == CacheKind::File) {
-                return Ok(true);
-            }
-        }
-        let cx = Cx { app, r, up };
-        return rules.prepare(&cx, a).await.map_err(Error::Invalid);
-    }
-    if a.kind != CacheKind::File {
-        return Ok(true);
-    }
     // A file there already needs nothing from the upstream.
-    let have = {
-        let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
-        tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
-            .await
-            .map_err(|e| Error::Invalid(e.to_string()))??
-    };
-    if have.is_some_and(|h| h.kind == CacheKind::File) {
-        return Ok(true);
-    }
-    match r.format.as_str() {
-        "maven" if !CHECKSUMS.iter().any(|c| a.path.ends_with(c)) => {
-            let resp = client()
-                .get(format!("{}{}.sha1", up.base, a.path))
-                .send()
-                .await;
-            if let Ok(resp) = resp
-                && resp.status().is_success()
-                && let Ok(t) = resp.text().await
-                && let Some(hex) = t.split_whitespace().next()
-                && hex.len() == 40
-                && hex.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                a.expect = Some(Expect::Sha1(hex.to_ascii_lowercase()));
-            }
-            Ok(true)
+    if a.kind == CacheKind::File {
+        let have = {
+            let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
+            tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
+                .await
+                .map_err(|e| Error::Invalid(e.to_string()))??
+        };
+        if have.is_some_and(|h| h.kind == CacheKind::File) {
+            return Ok(true);
         }
-        _ => Ok(true),
+    }
+    match rules(&r.format) {
+        Some(rules) => {
+            let cx = Cx { app, r, up };
+            rules.prepare(&cx, a).await.map_err(Error::Invalid)
+        }
+        None => Ok(true),
     }
 }
 
@@ -242,6 +143,20 @@ impl ProxyCx for Cx<'_> {
                 return Ok(None);
             };
             Ok(Some(read_bytes(self.r, &row).await.unwrap_or_default()))
+        })
+    }
+
+    fn peek<'b>(&'b self, path: &'b str) -> futures_util::future::BoxFuture<'b, Option<String>> {
+        Box::pin(async move {
+            let resp = client()
+                .get(format!("{}{path}", self.up.base))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.text().await.ok()
         })
     }
 }
@@ -298,14 +213,7 @@ fn hash_file(p: &std::path::Path, e: &Expect) -> std::io::Result<bool> {
 
 /// The metadata that says whether the upstream has package `name`.
 fn name_doc(format: &str, name: &str) -> Option<String> {
-    if let Some(rules) = rules(format) {
-        return rules.name_doc(name);
-    }
-    match format {
-        // Groups name a Maven artifact by its directory.
-        "maven" => Some(format!("{}/maven-metadata.xml", encoded(name))),
-        _ => None,
-    }
+    rules(format)?.name_doc(name)
 }
 
 /// A proxy's settings.
@@ -812,14 +720,10 @@ pub async fn has_name(app: &Arc<App>, m: &Served, name: &str) -> Has {
     let Some(path) = name_doc(&m.repo.format, name) else {
         return Has::No;
     };
-    // Groups name a Maven artifact by its directory; the proxy (and its
-    // exclude list) by groupId:artifactId.
-    let name = match m.repo.format.as_str() {
-        "maven" => match name.rsplit_once('/') {
-            Some((group, artifact)) => format!("{}:{artifact}", group.replace('/', ".")),
-            None => return Has::No,
-        },
-        _ => name.to_string(),
+    // The name the proxy (and its exclude list) knows it by, as its
+    // format's rules say (Maven's groupId:artifactId of a directory).
+    let Some(name) = rules(&m.repo.format).and_then(|x| x.proxy_name(name)) else {
+        return Has::No;
     };
     if up.excluded(&name) {
         return Has::No;

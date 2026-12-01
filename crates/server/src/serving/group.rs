@@ -86,25 +86,6 @@ fn rules(format: &str) -> Option<&'static dyn GroupRules> {
     crate::registry::get().group_rules(format)
 }
 
-/// The state-tree directory of a Maven path's artifact
-/// (`<group>/<artifact>/<version>/<file>`, `<group>/<artifact>/maven-metadata.xml`).
-fn maven_key(rel: &[String]) -> Option<String> {
-    let (file, dirs) = rel.split_last()?;
-    if file.starts_with("maven-metadata.xml") {
-        let mut d = dirs.to_vec();
-        if d.last().is_some_and(|v| v.ends_with("-SNAPSHOT")) {
-            d.pop();
-        }
-        return (!d.is_empty()).then(|| d.join("/"));
-    }
-    let [.., artifact, version] = dirs else {
-        return None;
-    };
-    file.starts_with(&format!("{artifact}-"))
-        .then(|| dirs[..dirs.len() - 1].join("/"))
-        .filter(|_| !version.is_empty())
-}
-
 fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
     if let Some(rules) = rules(format) {
         return rules.ask(rel, dir_url).into();
@@ -116,10 +97,6 @@ fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
         "files" if dir_url => Ask::Listing,
         "files" if rel.is_empty() => Ask::Slash,
         "files" => Ask::First,
-        "maven" if label => Ask::Nothing,
-        "maven" if dir_url => Ask::Listing,
-        "maven" if rel.is_empty() => Ask::Slash,
-        "maven" => maven_key(rel).map_or(Ask::First, Ask::Name),
         _ => Ask::Nothing,
     }
 }
@@ -150,14 +127,13 @@ fn has(app: &App, m: &Served, key: &str) -> bool {
     if m.repo.kind == Kind::Mirror {
         return m.repo.tree_dir().join(key).is_dir();
     }
-    if m.repo.format == "maven" {
-        // An artifact is a directory with its metadata (com/acme/tools
-        // may be only the way to com.acme.tools:x).
+    // Where the directory alone does not say it, the file its format's
+    // rules name does (Maven's metadata: com/acme/tools may be only the
+    // way to com.acme.tools:x).
+    if let Some(file) = rules(&m.repo.format).and_then(|x| x.name_file(key)) {
         return m.current.as_ref().is_some_and(|v| {
             matches!(
-                app.engine
-                    .objects()
-                    .resolve(&v.served(), &format!("{key}/maven-metadata.xml")),
+                app.engine.objects().resolve(&v.served(), &file),
                 Ok(Some(pkgpod_engine::Entry::Blob { .. }))
             )
         });

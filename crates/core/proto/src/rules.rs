@@ -56,6 +56,13 @@ pub trait ProxyCx: Send + Sync {
     /// the upstream has none. An error is the upstream's or the
     /// server's, in words the proxy's answer gives.
     fn doc<'a>(&'a self, a: &'a Asked) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>>;
+    /// The text the upstream answers a GET of `path` under its base
+    /// with, where it answers 2xx (maven's `.sha1` beside a file): asked
+    /// once, kept nowhere, any failure `None`. A proxy that has no
+    /// upstream to ask (a test's) answers `None`.
+    fn peek<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
 }
 
 /// The document a proxy keeps for a request, as [`ProxyRules::make`]
@@ -155,6 +162,13 @@ pub trait ProxyRules: Send + Sync {
     /// The path of the document that says whether the upstream has
     /// package `name`, as a group names it, if it can have one.
     fn name_doc(&self, name: &str) -> Option<String>;
+    /// The name the proxy knows package `name` by, as a group names it
+    /// (its `exclude` list reads that name): maven's directory is
+    /// `groupId:artifactId` to its proxy. `None`: no package the
+    /// upstream can have.
+    fn proxy_name(&self, name: &str) -> Option<String> {
+        Some(name.to_string())
+    }
     /// The answer to a write at `rel` in the format's words, where the
     /// format has one (else the proxy's own refusal).
     fn own_write(&self, _rel: &[String]) -> Option<Response> {
@@ -199,6 +213,13 @@ pub trait GroupRules: Send + Sync {
     /// The lines of a group's note that tell a client how to read
     /// through group `group` at its address `base`.
     fn note(&self, _group: &str, _base: &str) -> Option<String> {
+        None
+    }
+    /// The file whose being in a hosted member's tree says that it has
+    /// the package at state-tree directory `key`, where the directory
+    /// alone does not say it (maven's metadata: `com/acme` may be only
+    /// the way to `com.acme.tools:x`). `None`: the directory says it.
+    fn name_file(&self, _key: &str) -> Option<String> {
         None
     }
     /// The group's own document at `rel` (see [`Own`]); `None`: the

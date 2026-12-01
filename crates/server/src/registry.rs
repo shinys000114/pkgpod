@@ -206,7 +206,10 @@ impl Registry {
                 Row::of(pkgpod_helm::Helm)
                     .protocol(&p::helm::Serving)
                     .tree(pkgpod_helm::TREE),
-                Row::of(pkgpod_maven::Maven).tree(pkgpod_maven::TREE),
+                Row::of(pkgpod_maven::Maven)
+                    .tree(pkgpod_maven::TREE)
+                    .proxy_rules(&pkgpod_maven::rules::Rules)
+                    .group_rules(&pkgpod_maven::rules::Rules),
                 Row::of(pkgpod_gems::Gems)
                     .protocol(&p::gems::Serving)
                     .tree(pkgpod_gems::TREE),
@@ -414,11 +417,11 @@ mod tests {
         let r = get();
         assert_eq!(
             ids(|r| r.proxy_rules.is_some()),
-            set(&["npm", "pypi", "cargo", "go"])
+            set(&["npm", "pypi", "cargo", "go", "maven"])
         );
         assert_eq!(
             ids(|r| r.group_rules.is_some()),
-            set(&["npm", "pypi", "cargo", "go"])
+            set(&["npm", "pypi", "cargo", "go", "maven"])
         );
         for row in r.rows() {
             let id = row.format.id();

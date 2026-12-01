@@ -36,6 +36,8 @@ use pkgpod_proto::tree::TreeRules;
 use serde_json::{Value, json};
 use sha1::Digest as _;
 
+pub mod rules;
+
 pub struct Maven;
 
 /// What the server serves of a Maven tree beside its files: an upload
