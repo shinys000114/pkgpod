@@ -38,7 +38,8 @@ pub trait Host: Send + Sync {
     /// found, while it is there: its delete waits for the row, which so
     /// comes before the delete's and is never one of a repository made
     /// again under its name. Once `repo` is deleted, with what was done
-    /// in it, nothing is recorded. Blocks.
+    /// in it, the row is not written: this default drops it, and an
+    /// implementation may log it elsewhere instead. Blocks.
     fn audit_in(&self, actor: &str, action: &str, repo: &pkgpod_engine::RepoInfo, detail: &str) {
         let _ = self
             .engine()
