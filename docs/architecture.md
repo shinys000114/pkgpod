@@ -286,13 +286,14 @@ hosts and paths. Only `Dir` and `Blob` entries are served; names the
 formats keep for themselves (`_inputs`) are `Value` entries and answer
 404.
 
-Writes from a browser on another origin are refused. A request refused
-before anything takes its body in (by its rights, its method, a label,
-no repository) has the body read off and dropped first, up to 16 MiB,
-so that a client still sending it gets the refusal rather than a reset
-and keeps its connection (`serving::drained`); a larger body, or one
-whose client waits to be asked for it (`Expect: 100-continue`), is not
-read, and the refusal says `Connection: close`. Downloads served
+Writes from a browser on another origin are refused. A request the
+serving dispatch refuses before anything takes its body in (by its
+rights, its method, a label, no repository) has the body read off and
+dropped first, up to 16 MiB, so that a client still sending it gets
+the refusal rather than a reset and keeps its connection
+(`serving::drained`); a larger body, or one whose client waits to be
+asked for it (`Expect: 100-continue`), is not read, and the refusal
+says `Connection: close`. Downloads served
 whole are counted by package, version and day (`serving/stats.rs`).
 `serving::cache_control` gives each served path its `Cache-Control`:
 indexes and pool files `no-cache` (revalidated by their ETag; a

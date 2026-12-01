@@ -415,9 +415,10 @@ mod tests {
         // R9 (done): a refused request's body is read off before the
         // refusal at every kind of repository, no longer at a proxy and
         // a group only, so a client still uploading gets the refusal on
-        // a connection it may keep. The server does it for every refusal
-        // (its serving::drained), pinned by the e2e test
-        // drain_refused_bodies_and_keep_the_connection.
+        // a connection it may keep. The server does it for every
+        // refusal its dispatch answers (its serving::drained), pinned by
+        // the e2e test drain_refused_bodies_and_keep_the_connection; the
+        // OCI registry's own refusals and the API listener's do not yet.
 
         // R10 (done): Terraform, Composer, Go and RPM read their label
         // themselves, after the rights; now the dispatch does

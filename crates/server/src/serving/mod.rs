@@ -944,7 +944,7 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         })
         .await;
         let Ok(Some((caller, role))) = keyed else {
-            return pkgpod_proto::refuse::bad_key().map(Body::new);
+            return drained(req, pkgpod_proto::refuse::bad_key().map(Body::new)).await;
         };
         (at.caller, at.role) = (caller, role);
     }

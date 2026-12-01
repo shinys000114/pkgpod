@@ -26595,6 +26595,7 @@ fn drain_refused_bodies_and_keep_the_connection() {
     }
     s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
     s.cli(&["repo", "create", "gm", "-f", "gems"]).unwrap();
+    s.cli(&["repo", "create", "nu", "-f", "nuget"]).unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -26631,6 +26632,7 @@ fn drain_refused_bodies_and_keep_the_connection() {
         "nobody" => basic("nobody", "nobody-password"),
         "wrong" => basic("dev", "not-the-password"),
         "elsewhere" => format!("{dev}Origin: http://elsewhere.example\r\n"),
+        "badkey" => "X-NuGet-ApiKey: no-such-key\r\n".to_string(),
         _ => unreachable!(),
     };
     let body = vec![b'x'; 1 << 20];
@@ -26641,6 +26643,7 @@ fn drain_refused_bodies_and_keep_the_connection() {
         ("PUT", "/f/@first/b.bin", "dev", 405),
         ("PUT", "/f/@nope/b.bin", "dev", 404),
         ("POST", "/gm/api/v1/gems", "anon", 401),
+        ("PUT", "/nu/api/v2/package", "badkey", 403),
         ("PUT", "/fp/b.bin", "dev", 405),
         ("DELETE", "/f/a.txt", "dev", 405),
         ("POST", "/f/b.bin", "dev", 405),
