@@ -508,7 +508,14 @@ def end_state(data, seed_time, counts, times):
                 r[2] = "*"
                 counts[f"{r[7]} times"] += 1
     out["versions"] = v
-    out["oci_uploads"] = rows("SELECT repo, digest FROM oci_uploads ORDER BY 1, 2")
+    # The blobs uploaded to an OCI repository: OCI's rows of the formats'
+    # shared table (a digest's hex as the key), or, in a build before it,
+    # the registry's own table; the same rows either way.
+    if rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'format_state'"):
+        out["oci_uploads"] = rows(
+            "SELECT repo, key FROM format_state WHERE format = 'oci' ORDER BY 1, 2")
+    else:
+        out["oci_uploads"] = rows("SELECT repo, digest FROM oci_uploads ORDER BY 1, 2")
     return out
 
 
