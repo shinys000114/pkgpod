@@ -33,6 +33,10 @@ impl Host for App {
         proxy::QUIET_SECS
     }
 
+    fn upstream_failed(&self, repo: &str, why: &str) {
+        proxy::log_failed(repo, why);
+    }
+
     fn waited(
         &self,
         repo: &str,

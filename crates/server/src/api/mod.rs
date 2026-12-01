@@ -251,7 +251,10 @@ pub fn outcome_json(o: &Outcome) -> Value {
 
 /// A repository as caller `c` is shown it. A group's members are those
 /// the caller may see ([`crate::serving::group::sees_member`]), in order;
-/// `hidden` says how many of them its settings leave out.
+/// `hidden` says how many of them its settings leave out. A proxy's
+/// upstream and a mirror's source are in its settings only for who sees
+/// them ([`crate::serving::sees_upstream`]); `hidden` says whether they
+/// were left out.
 fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
     let cur = app.engine.current(r).ok().flatten();
     let mut v = json!({
@@ -269,6 +272,13 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
         let (shown, hidden) = crate::serving::group::shown_members(app, c, r);
         v["settings"]["members"] = json!(shown);
         v["hidden"] = json!({ "members": hidden });
+    }
+    if let Some(key) = crate::serving::address_setting(r.kind) {
+        let hide = !crate::serving::sees_upstream(app, c, r);
+        if hide && let Some(settings) = v["settings"].as_object_mut() {
+            settings.remove(key);
+        }
+        v["hidden"] = json!({ key: hide });
     }
     v
 }

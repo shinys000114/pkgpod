@@ -343,7 +343,17 @@ cargo proxy's `index/config.json` is its own, made as a cargo group's
 is (`pkgpod_cargo::rules::config`).
 `pkgpod cache` lists, pins, unpins, evicts and prefetches. Proxies take
 no uploads, refusing a write in their own words, which name no
-upstream, and have no versions.
+upstream, and have no versions. Every 502 of a proxy is its own, one
+text for every failure and caller (`proxy::upstream_failed`,
+`<proxy>: its upstream could not be asked`; an OCI proxy's
+`UPSTREAM_FAILED` in its registry error), and its note names no
+upstream either: why it failed, with the address, is logged in a
+warning once a while per proxy (`proxy::log_failed`, which an OCI proxy
+reaches through its `Host`). The errors inside, which a group's log
+and a writer's prefetch report, keep the address. Where a proxy or a
+mirror fetches from is shown only to callers who may write it
+(`serving::sees_upstream`): the host index, the API's repository
+(`hidden`) and the console's pages ask it.
 
 ## Group repositories
 

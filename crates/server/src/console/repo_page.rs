@@ -67,6 +67,8 @@ pub(crate) struct ActionsPart {
     pub(crate) can_write: bool,
     pub(crate) can_sync: bool,
     pub(crate) next_run: String,
+    /// Where a mirror syncs from; empty to who may not see it
+    /// ([`crate::serving::sees_upstream`]).
     pub(crate) source: String,
     pub(crate) upload: Vec<FormField>,
     pub(crate) ops: Vec<OpForm>,
@@ -255,7 +257,10 @@ async fn repo_page_of(
             }),
             "",
         ));
-        stats.push(stat("Upstream", r.setting_str("source").to_string(), ""));
+        // Where it syncs from, to who may write it.
+        if crate::serving::sees_upstream(&app, &v.caller, &r) {
+            stats.push(stat("Upstream", r.setting_str("source").to_string(), ""));
+        }
     } else if r.kind == Kind::Group {
         // As far as the viewer may see them, the rest counted.
         let (shown, hidden) = crate::serving::group::shown_members(&app, &v.caller, &r);
@@ -265,7 +270,10 @@ async fn repo_page_of(
             "",
         ));
     } else if r.kind == Kind::Proxy {
-        stats.push(stat("Upstream", r.setting_str("upstream").to_string(), ""));
+        // Where it fetches from, to who may write it.
+        if crate::serving::sees_upstream(&app, &v.caller, &r) {
+            stats.push(stat("Upstream", r.setting_str("upstream").to_string(), ""));
+        }
         let (files, _) = app.engine.cache_size(&r.name).unwrap_or_default();
         stats.push(stat("Cached", crate::serving::human(files), ""));
     } else {
@@ -366,7 +374,12 @@ pub(crate) async fn actions_part(State(app): St, v: Viewer, Path(repo): Path<Str
         can_write,
         can_sync: mirror && role >= Some(Role::Write),
         next_run: crate::jobs::next_run(&app, &r).unwrap_or_default(),
-        source: r.setting_str("source").to_string(),
+        // Where it syncs from, to who may write it.
+        source: if crate::serving::sees_upstream(&app, &v.caller, &r) {
+            r.setting_str("source").to_string()
+        } else {
+            String::new()
+        },
         upload: if can_write {
             form_fields(
                 &f.upload_fields(app.engine.objects(), &root),

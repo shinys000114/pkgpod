@@ -3,7 +3,7 @@
 {% import "macros.html" as m %}
 {% if mirror %}
 <div class="card">
-  <div class="card-head"><h2>Sync</h2><span class="hint">from <span class="mono">{{ source }}</span>{% if !next_run.is_empty() %} · next {{ next_run }}{% endif %}</span>
+  <div class="card-head"><h2>Sync</h2><span class="hint">{% if !source.is_empty() %}from <span class="mono">{{ source }}</span>{% if !next_run.is_empty() %} · {% endif %}{% endif %}{% if !next_run.is_empty() %}next {{ next_run }}{% endif %}</span>
     {% if can_sync %}<button hx-post="/c/r/{{ name }}/sync" hx-target="#sync-result">Sync now</button>{% endif %}</div>
   <div id="sync-result" class="card-body results"></div>
   <div hx-get="/r/{{ name }}/jobs" hx-trigger="load, every 5s"></div>

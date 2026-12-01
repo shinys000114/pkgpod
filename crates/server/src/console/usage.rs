@@ -1334,7 +1334,9 @@ pub(crate) fn with_token(text: &str, token: &str) -> String {
 /// How to use a repository, as its How to use tab says it to `caller`,
 /// from these addresses (the first is shown) and for this place (a deb
 /// dist; empty: the default). A group's note names its members as far
-/// as the caller may see them ([`crate::serving::group::sees_member`]).
+/// as the caller may see them ([`crate::serving::group::sees_member`]),
+/// a proxy's its upstream only to who sees it
+/// ([`crate::serving::sees_upstream`]).
 pub(crate) fn use_lines(
     app: &App,
     caller: &Caller,
@@ -1358,11 +1360,13 @@ pub(crate) fn use_lines(
         usage.retain(|l| !for_publishing(&l.label));
         usage.push(UseLine {
             label: "Note".into(),
-            text: if r.kind == Kind::Proxy {
+            text: if r.kind == Kind::Proxy && crate::serving::sees_upstream(app, caller, r) {
                 format!(
                     "A proxy of {}: what is not here yet is fetched from it when first asked for, then kept.\nPublish to a hosted repository; this proxy's Cache tab lists, pins and evicts what is kept.",
                     r.setting_str("upstream")
                 )
+            } else if r.kind == Kind::Proxy {
+                "A proxy: what is not here yet is fetched from its upstream when first asked for, then kept.\nPublish to a hosted repository; this proxy's Cache tab lists, pins and evicts what is kept.".to_string()
             } else {
                 let (shown, hidden) = crate::serving::group::shown_members(app, caller, r);
                 format!(

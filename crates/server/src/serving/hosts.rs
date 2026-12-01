@@ -248,7 +248,9 @@ struct Row {
 
 /// What a repository is now, in a few words, to `caller`: (words, good
 /// or not). A group's members are named as far as the caller may see
-/// them ([`crate::serving::group::sees_member`]), the rest counted.
+/// them ([`crate::serving::group::sees_member`]), the rest counted; a
+/// proxy's upstream only to who sees it
+/// ([`crate::serving::sees_upstream`]).
 fn state(app: &App, caller: &Caller, r: &RepoInfo) -> (String, Option<bool>) {
     let when = |t: Option<i64>| crate::console::when(t);
     match r.kind {
@@ -268,7 +270,10 @@ fn state(app: &App, caller: &Caller, r: &RepoInfo) -> (String, Option<bool>) {
             };
             (words, ok)
         }
-        Kind::Proxy => (format!("proxy of {}", r.setting_str("upstream")), None),
+        Kind::Proxy if crate::serving::sees_upstream(app, caller, r) => {
+            (format!("proxy of {}", r.setting_str("upstream")), None)
+        }
+        Kind::Proxy => ("proxy".to_string(), None),
         Kind::Group => {
             let (shown, hidden) = crate::serving::group::shown_members(app, caller, r);
             let words = crate::serving::group::members_words(&shown, hidden);

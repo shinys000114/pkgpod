@@ -400,12 +400,13 @@ pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<St
         let (shown, _) = crate::serving::group::shown_members(&app, &v.caller, &r);
         settings["members"] = json!(shown);
     }
-    let fields = form_fields(
-        &app.engine.fields(&r.format, r.kind).unwrap_or_default(),
-        &settings,
-        "settings",
-        &settings_hints(&app),
-    );
+    // Where a proxy or a mirror fetches from, only to who sees it (its
+    // admins, who save the form, do): for the others no such field.
+    let hidden = crate::serving::address_setting(r.kind)
+        .filter(|_| !crate::serving::sees_upstream(&app, &v.caller, &r));
+    let mut all = app.engine.fields(&r.format, r.kind).unwrap_or_default();
+    all.retain(|f| Some(f.name) != hidden);
+    let fields = form_fields(&all, &settings, "settings", &settings_hints(&app));
     let title = app
         .engine
         .format(&r.format)

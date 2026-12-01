@@ -127,6 +127,13 @@ pub(super) fn shared(
     f
 }
 
+/// What a proxy says where its upstream could not be asked, whatever
+/// failed: one text for every caller, which names no address (only
+/// those who may write the proxy are shown where it fetches from, and
+/// a group relays the answer of its proxy member). Why is logged
+/// ([`Host::upstream_failed`]).
+const UPSTREAM_FAILED: &str = "the proxy's upstream could not be asked";
+
 /// A proxy's answer: manifests by tag (metadata) and by digest, and
 /// blobs (files), each checked against its digest.
 pub(super) async fn proxy(
@@ -172,7 +179,10 @@ pub(super) async fn proxy(
     let reg = blocking(move || app2.state().upstream.ready(&name)).await;
     match reg {
         Some(Ok(())) => {}
-        Some(Err(e)) => return oci_err(StatusCode::BAD_GATEWAY, "UNKNOWN", e),
+        Some(Err(e)) => {
+            app.upstream_failed(&r.name, &e);
+            return oci_err(StatusCode::BAD_GATEWAY, "UNKNOWN", UPSTREAM_FAILED);
+        }
         None => {
             return oci_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -372,7 +382,10 @@ pub(super) async fn proxy(
                         .await;
                         shrink(app, r).await;
                     }
-                    Some(Err(e)) => return oci_err(StatusCode::BAD_GATEWAY, "BLOB_UNKNOWN", e),
+                    Some(Err(e)) => {
+                        app.upstream_failed(&r.name, &e);
+                        return oci_err(StatusCode::BAD_GATEWAY, "BLOB_UNKNOWN", UPSTREAM_FAILED);
+                    }
                     None => {
                         return oci_err(
                             StatusCode::INTERNAL_SERVER_ERROR,

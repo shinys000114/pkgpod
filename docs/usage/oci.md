@@ -128,7 +128,10 @@ Tags are asked for again when older than `metadata_minutes`; while
 the upstream is not there, what a tag named is served (an upstream
 that does not answer is waited for 5 seconds, and then not asked again
 for what is kept for a minute). A pinned tag keeps its manifests and
-layers over the size limit. Nothing is pushed to a proxy.
+layers over the size limit. Nothing is pushed to a proxy. A blob the
+upstream could not give is answered 502 `BLOB_UNKNOWN`, `the proxy's
+upstream could not be asked`, which names no registry address (the
+server's log has it and why).
 
 ## Groups
 

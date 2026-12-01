@@ -309,6 +309,28 @@ pub(crate) fn deny(c: &Caller) -> Response {
     }
 }
 
+/// The setting that says where a repository of kind `kind` fetches
+/// from: a proxy's `upstream`, a mirror's `source` (none for others).
+pub(crate) fn address_setting(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Proxy => Some("upstream"),
+        Kind::Mirror => Some("source"),
+        _ => None,
+    }
+}
+
+/// Whether caller `c` may see where `r` fetches from (its
+/// [`address_setting`]): those who may write it may, who manage a
+/// proxy's cache and sync a mirror. Anyone else, a reader of a public
+/// one too, is not told the address, which may be a host of an inside
+/// network. Every place that shows it to a caller asks this: the host
+/// index, the API's repository, the console's pages. What a proxy
+/// answers its clients names no upstream at all, the same to everyone
+/// (see [`proxy::upstream_failed`]).
+pub(crate) fn sees_upstream(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo) -> bool {
+    app.auth.role(c, &r.name, r.setting_bool("public")) >= Some(Role::Write)
+}
+
 /// A group's or a proxy's own refusal `r`, made in plain text ([`deny`]'s,
 /// a [`status`], or in its own words), as the clients of its format
 /// read one. At an npm group or proxy, it is the hosted registry's error

@@ -8951,6 +8951,241 @@ fn proxy_refusals_name_no_upstream() {
     assert_eq!(st, 404);
 }
 
+/// A proxy's 502 is one text, the same to every caller, which names no
+/// upstream, whatever failed (its upstream not there, a document it
+/// sent that could not be read): `<proxy>: its upstream could not be
+/// asked`, and a HEAD has its length. An OCI proxy's blob error says it
+/// in the registry's JSON, as `the proxy's upstream could not be
+/// asked`, its code and status as before. The note at a proxy's
+/// address names no upstream either. What failed, and where, is the
+/// server log's.
+#[test]
+fn proxy_502s_and_note_upstream_hidden() {
+    use reqwest::Method;
+    let s = Server::start();
+    let port = dead_port();
+    let dead = format!("http://127.0.0.1:{port}");
+    let live = stub_upstream_on(0, vec![("/npm/bad".into(), b"not json".to_vec())]);
+    let live = format!("http://127.0.0.1:{live}");
+    for (name, format, up) in [
+        ("np", "npm", format!("{dead}/npm/")),
+        ("nbad", "npm", format!("{live}/npm/")),
+        ("pp", "pypi", format!("{dead}/simple/")),
+        ("mp", "maven", format!("{dead}/maven2")),
+        ("fp", "files", format!("{dead}/files/")),
+        ("op", "oci", dead.clone()),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            format,
+            "-k",
+            "proxy",
+            "-s",
+            &format!("upstream={up}"),
+            "-s",
+            "public=true",
+        ])
+        .unwrap();
+    }
+    let c = reqwest::blocking::Client::new();
+    let ask = |m: Method, p: &str| {
+        let r = c.request(m, s.url(p)).send().unwrap();
+        let st = r.status().as_u16();
+        let len = r
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        (st, len, r.text().unwrap())
+    };
+    for p in [
+        "/np/hello",
+        "/nbad/bad",
+        "/pp/simple/hello/",
+        "/mp/org/acme/hello/1.0.0/hello-1.0.0.jar",
+        "/fp/a.txt",
+        "/fp/dir/",
+    ] {
+        let repo = p.split('/').nth(1).unwrap();
+        let want = format!("{repo}: its upstream could not be asked\n");
+        let (st, _, body) = ask(Method::GET, p);
+        assert_eq!((st, body.as_str()), (502, want.as_str()), "GET {p}");
+        let (st, len, body) = ask(Method::HEAD, p);
+        assert_eq!(
+            (st, len, body.as_str()),
+            (502, Some(want.len().to_string()), ""),
+            "HEAD {p}"
+        );
+    }
+    let blob = format!("/v2/op/hello/blobs/sha256:{}", "0".repeat(64));
+    let (st, _, body) = ask(Method::GET, &blob);
+    assert_eq!(st, 502, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["errors"][0]["code"], "BLOB_UNKNOWN", "{body}");
+    assert_eq!(
+        v["errors"][0]["message"], "the proxy's upstream could not be asked",
+        "{body}"
+    );
+    for repo in ["np", "pp", "mp"] {
+        let (st, _, body) = ask(Method::GET, &format!("/{repo}/"));
+        assert_eq!(
+            (st, body),
+            (
+                200,
+                format!(
+                    "{repo}: a proxy: what is not here yet is fetched from its upstream when \
+                     first asked for, then kept.\n\nIts cache is listed in pkgpod's console.\n"
+                )
+            ),
+            "{repo}"
+        );
+    }
+}
+
+/// Where a proxy or a mirror fetches from, a proxy's upstream or a
+/// mirror's source, is shown only to those who may write it: on the
+/// host index a proxy's row says "proxy of <upstream>" to them and
+/// "proxy" to the others; the API's repository leaves the setting out
+/// of its settings for the others, and says so in `hidden`; the
+/// console's repository page, How to use, Settings and Sync tabs name
+/// it to them alone. A writer who is not an admin sees it, as an admin
+/// does.
+#[test]
+fn upstream_hidden_from_callers_below_write() {
+    let s = Server::start();
+    let (up_port, src_port) = (dead_port(), dead_port());
+    let up = format!("http://127.0.0.1:{up_port}/npm/");
+    let src = format!("http://127.0.0.1:{src_port}/files/");
+    s.cli(&[
+        "repo",
+        "create",
+        "np",
+        "-f",
+        "npm",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream={up}"),
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "fm",
+        "-f",
+        "files",
+        "-k",
+        "mirror",
+        "-s",
+        &format!("source={src}"),
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    for u in ["rd", "wr"] {
+        s.cli_in(
+            &["user", "add", u, "--password-stdin"],
+            &format!("{u}-password"),
+        )
+        .unwrap();
+    }
+    for r in ["np", "fm"] {
+        s.cli(&["grant", "set", r, "user:rd", "read"]).unwrap();
+        s.cli(&["grant", "set", r, "user:wr", "write"]).unwrap();
+    }
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let pw = pw.trim().to_string();
+    // The addresses as any page has them, escaped or not.
+    let (up_at, src_at) = (
+        format!("127.0.0.1:{up_port}"),
+        format!("127.0.0.1:{src_port}"),
+    );
+    let c = reqwest::blocking::Client::new();
+    let who: [(&str, Option<(&str, &str)>); 4] = [
+        ("anonymous", None),
+        ("rd", Some(("rd", "rd-password"))),
+        ("wr", Some(("wr", "wr-password"))),
+        ("admin", Some(("admin", pw.as_str()))),
+    ];
+    for (name, auth) in who {
+        let sees = matches!(name, "wr" | "admin");
+        let ask = |url: String| {
+            let mut r = c.get(url);
+            if let Some((u, p)) = auth {
+                r = r.basic_auth(u, Some(p));
+            }
+            let r = r.send().unwrap();
+            let st = r.status().as_u16();
+            let body = r.text().unwrap();
+            assert_eq!(st, 200, "{name}: {body}");
+            body
+        };
+        let index = ask(s.url("/"));
+        assert_eq!(
+            index.contains(&format!("proxy of {up}")),
+            sees,
+            "{name}: {index}"
+        );
+        assert_eq!(index.contains(&up_at), sees, "{name}: {index}");
+        assert!(!index.contains(&src_at), "{name}: {index}");
+        let np: Value = serde_json::from_str(&ask(format!("{}/api/v1/repos/np", s.api))).unwrap();
+        let fm: Value = serde_json::from_str(&ask(format!("{}/api/v1/repos/fm", s.api))).unwrap();
+        let all = ask(format!("{}/api/v1/repos", s.api));
+        if sees {
+            assert_eq!(np["settings"]["upstream"], json!(up), "{name}: {np}");
+            assert_eq!(np["hidden"], json!({"upstream": false}), "{name}: {np}");
+            assert_eq!(fm["settings"]["source"], json!(src), "{name}: {fm}");
+            assert_eq!(fm["hidden"], json!({"source": false}), "{name}: {fm}");
+        } else {
+            assert_eq!(np["settings"].get("upstream"), None, "{name}: {np}");
+            assert_eq!(np["hidden"], json!({"upstream": true}), "{name}: {np}");
+            assert_eq!(fm["settings"].get("source"), None, "{name}: {fm}");
+            assert_eq!(fm["hidden"], json!({"source": true}), "{name}: {fm}");
+        }
+        assert_eq!(all.contains(&up_at), sees, "{name}: {all}");
+        assert_eq!(all.contains(&src_at), sees, "{name}: {all}");
+        // The console, as each user (anonymous callers have none).
+        let Some((user, password)) = auth else {
+            continue;
+        };
+        let (cc, sid, _) = console_login(&s, user, password);
+        let page = |p: &str| {
+            let r = cc
+                .get(format!("{}{p}", s.api))
+                .header("cookie", format!("pkgpod_session={sid}"))
+                .send()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200, "{name} {p}");
+            r.text().unwrap()
+        };
+        for (p, at) in [
+            ("/r/np", &up_at),
+            ("/r/np/use", &up_at),
+            ("/r/np/settings", &up_at),
+            ("/r/fm", &src_at),
+            ("/r/fm/actions", &src_at),
+            ("/r/fm/settings", &src_at),
+        ] {
+            let body = page(p);
+            assert_eq!(body.contains(at.as_str()), sees, "{name} {p}: {body}");
+        }
+        if !sees {
+            let usage = page("/r/fm/use");
+            assert!(!usage.contains(&src_at), "{name}: {usage}");
+            let usage = page("/r/np/use");
+            assert!(
+                usage.contains("A proxy: what is not here yet is fetched from its upstream"),
+                "{name}: {usage}"
+            );
+        }
+    }
+}
+
 /// An npm group or proxy is not asked for a lone scope ("@first"),
 /// which names no package: it answers the hosted registry's 404, asking
 /// no member and no upstream (a hosted member holding the scope's
@@ -12264,7 +12499,8 @@ fn maven_proxy_cache() {
         .send()
         .unwrap();
     assert_eq!(r.status().as_u16(), 502);
-    assert!(r.text().unwrap().contains("SHA-1"));
+    // The proxy's one 502, naming no upstream (the mismatch is logged).
+    assert_eq!(r.text().unwrap(), "bad: its upstream could not be asked\n");
     assert_eq!(s.json(&["cache", "bad"])["rows"], serde_json::json!([]));
     // Without a checksum upstream, as it came.
     let r = c

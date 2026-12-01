@@ -172,7 +172,7 @@ fn schemas() -> Value {
                     ("storage", string()),
                     (
                         "settings",
-                        json!({"type": "object", "description": "Settings with defaults filled in; a group's members only those the caller may see (it is the group's admin, or may read the member), in order."}),
+                        json!({"type": "object", "description": "Settings with defaults filled in; a group's members only those the caller may see (it is the group's admin, or may read the member), in order; a proxy's upstream and a mirror's source only for a caller who may write it."}),
                     ),
                     ("created", integer()),
                     (
@@ -197,7 +197,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "hidden",
-                        json!({"type": "object", "description": "Groups only: how many members settings.members leaves out, as the caller may not see them.", "properties": {"members": integer()}, "required": ["members"]}),
+                        json!({"type": "object", "description": "What settings leave out, as the caller may not see it: a group's members (how many settings.members leaves out), a proxy's upstream, a mirror's source (whether left out, for a caller who may not write it).", "properties": {"members": integer(), "upstream": boolean(), "source": boolean()}}),
                     ),
                 ],
                 &[

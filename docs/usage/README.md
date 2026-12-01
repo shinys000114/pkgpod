@@ -146,6 +146,22 @@ headers, `Content-Length` too.
 `pkgpod cache <repo> [list|pin|unpin|evict|prefetch] [paths]` and the
 console's Cache tab manage what is kept.
 
+A proxy's upstream, and a mirror's source, are shown only to those who
+may write the repository (and its admins): to anyone else, a reader of
+a public one too, a proxy's row on a host page says `proxy` (not
+`proxy of <upstream>`), the API's repository leaves the setting out of
+`settings` and says so in `hidden` (`{"upstream": true}`, a mirror's
+`{"source": true}`), and the console's repository page, How to use,
+Settings and Sync tabs leave it out. What a proxy answers its clients
+names no upstream, the same to everyone: the note at its address (npm,
+pypi, cargo, go and maven proxies) says what it is and where its cache
+is listed, and when its upstream could not be asked (not there, an
+error, or what it sent could not be used) it answers 502
+`<proxy>: its upstream could not be asked` as plain text, an OCI proxy
+its blob or registry error with `the proxy's upstream could not be
+asked`. Why is in the server's log, in a warning once a while per
+proxy, with the address.
+
 ### Common settings
 
 Every repository has these, whatever its format; the format pages list
@@ -161,7 +177,7 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `keep_versions` | Versions to keep | 50 | hosted | Versions kept besides labelled ones and the current one. |
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
 | `members` | Members | none | group | The repositories it reads, in order. |
-| `upstream` | Upstream | the format's public registry | proxy | Where it fetches from (its base URL, as clients would use it; no user or password in it). |
+| `upstream` | Upstream | the format's public registry | proxy | Where it fetches from (its base URL, as clients would use it; no user or password in it). Shown to those who may write the proxy. |
 | `metadata_minutes` | Metadata kept (minutes) | 30 | proxy | How long a changing document is used before it is asked for again. |
 | `max_mib` | Size limit (MiB) | 0 (none) | proxy | Files kept at most; the least recently used unpinned ones go first. |
 | `exclude` | Never asked upstream | none | proxy | Names never asked for upstream (a `*` at the end matches the rest). |
@@ -526,7 +542,7 @@ your role):
 | How to use | The client commands for this repository with its address (for deb, per dist; rpm, per group; apk, per branch/repository; ipk, per feed); Make a token puts a token for this repository in them. |
 | Activity | What was done to the repository and by whom (writers). |
 | Upload & change | Upload files first (all in one version, with the format's upload fields; not for OCI and npm, whose clients publish); then Change, the format's operations (each previewed as a plan before it is applied); then Import (deb, files, oci) and Promote into another repository of the format. |
-| Sync | Mirrors: the source, the next scheduled run, Sync now, recent jobs and their logs. A job that found files gone upstream lists them and can allow them to be missing. |
+| Sync | Mirrors: the source (to those who may write it), the next scheduled run, Sync now, recent jobs and their logs. A job that found files gone upstream lists them and can allow them to be missing. |
 | Members | Groups: the repositories it reads, in order. |
 | Cache | Proxies: what is kept, with pin, unpin, evict, and fetching paths now. |
 | Settings | The settings in one form, by what they are about (the repository, versions and cleanup, a proxy's cache, the format's own; changed by repository admins, the addresses by server admins), Republish (indexes made and signed again, contents as they are), Cleanup preview, Badges, Make a repository like this one, Delete. |

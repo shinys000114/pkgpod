@@ -290,6 +290,41 @@ pub(crate) fn once_a_while(marks: &Mutex<HashMap<String, i64>>, name: &str, now:
     m.insert(name.to_string(), now + QUIET_SECS).is_none()
 }
 
+/// Proxies whose upstream could not be asked a moment ago, and until
+/// when (see [`log_failed`]).
+fn failing() -> &'static Mutex<HashMap<String, i64>> {
+    static F: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    F.get_or_init(Default::default)
+}
+
+/// Logs that proxy `repo`'s upstream could not be asked, and why (`e`,
+/// which may name its address), control characters escaped: the
+/// operator's, once a while per proxy ([`once_a_while`]), as any caller
+/// who may read it can make it fail again. An OCI proxy's are logged
+/// here too.
+pub(crate) fn log_failed(repo: &str, e: &str) {
+    if once_a_while(failing(), repo, pkgpod_base::now()) {
+        tracing::warn!(
+            "{repo}: its upstream could not be asked: {}",
+            e.escape_debug()
+        );
+    }
+}
+
+/// Proxy `repo`'s answer where its upstream could not be asked (not
+/// there, an error, or what it sent could not be used: `e`): its own
+/// 502, `<proxy>: its upstream could not be asked`, one text for every
+/// failure and every caller, as a group's is. It names no address,
+/// which only those who may write the proxy are shown
+/// ([`crate::serving::sees_upstream`]); why is logged ([`log_failed`]).
+pub(crate) fn upstream_failed(repo: &str, e: &str) -> Response {
+    log_failed(repo, e);
+    text(
+        StatusCode::BAD_GATEWAY,
+        format!("{repo}: its upstream could not be asked"),
+    )
+}
+
 /// What proxies asked their upstream again for and still wait for,
 /// after [`STALE_WAIT`]: by repository and path.
 fn late() -> &'static Mutex<HashSet<(String, String)>> {
@@ -756,12 +791,13 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         return files_serve(app, at, req).await;
     }
     if at.rel.is_empty() {
+        // The same to every caller: it names no upstream, which only
+        // those who may write the proxy are shown.
         return crate::serving::client_note(
             StatusCode::OK,
             format!(
-                "{}: a proxy of {}.\n\nIts cache is listed in pkgpod's console.\n",
-                r.name,
-                r.setting_str("upstream")
+                "{}: a proxy: what is not here yet is fetched from its upstream when first asked for, then kept.\n\nIts cache is listed in pkgpod's console.\n",
+                r.name
             ),
         );
     }
@@ -800,7 +836,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     };
     let up = match Upstream::of(&r) {
         Ok(u) => u,
-        Err(e) => return text(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(e) => return upstream_failed(&r.name, &e.to_string()),
     };
     if up.excluded(&a.name) {
         return lost().await;
@@ -808,12 +844,12 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     match prepare(&app, &r, &up, &mut a).await {
         Ok(true) => {}
         Ok(false) => return lost().await,
-        Err(e) => return text(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(e) => return upstream_failed(&r.name, &e.to_string()),
     }
     let row = match get(&app, &r, &up, &a).await {
         Ok(Got::Row(row)) => row,
         Ok(Got::Missing | Got::Moved(_)) => return lost().await,
-        Err(e) => return text(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(e) => return upstream_failed(&r.name, &e.to_string()),
     };
     let Some(sha) = row.sha256 else {
         return lost().await;
@@ -833,7 +869,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             head: method == Method::HEAD,
         };
         let made = match own.make(&a, doc) {
-            Made::Unreadable(words) => return text(StatusCode::BAD_GATEWAY, words.into()),
+            Made::Unreadable(words) => return upstream_failed(&r.name, words),
             made => made,
         };
         // Read, as a file served from here is.
@@ -958,7 +994,7 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
     let r = at.served.repo.clone();
     let up = match Upstream::of(&r) {
         Ok(u) => u,
-        Err(e) => return text(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(e) => return upstream_failed(&r.name, &e.to_string()),
     };
     let head = req.method() == Method::HEAD;
     if at.rel.is_empty() || at.raw_path.ends_with('/') {
@@ -1023,11 +1059,11 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
             Ok(resp) if matches!(resp.status().as_u16(), 404 | 410) => {
                 status(StatusCode::NOT_FOUND)
             }
-            Ok(resp) => text(
-                StatusCode::BAD_GATEWAY,
-                format!("the upstream answered {} for {url}", resp.status()),
+            Ok(resp) => upstream_failed(
+                &r.name,
+                &format!("the upstream answered {} for {url}", resp.status()),
             ),
-            Err(e) => text(StatusCode::BAD_GATEWAY, format!("the upstream: {e}")),
+            Err(e) => upstream_failed(&r.name, &format!("the upstream: {e}")),
         };
     }
     // While the upstream did not answer in time: what is kept, without
@@ -1075,7 +1111,7 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         Ok(resp) => resp,
         // Not there: what is kept, as it was.
         Err(_) if have.is_some() => return files_kept(&app, &r, &a, have, req).await,
-        Err(e) => return text(StatusCode::BAD_GATEWAY, format!("the upstream: {e}")),
+        Err(e) => return upstream_failed(&r.name, &format!("the upstream: {e}")),
     };
     let st = resp.status();
     if st == reqwest::StatusCode::NOT_MODIFIED && have.is_some() {
@@ -1092,10 +1128,7 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         if have.is_some() {
             return files_kept(&app, &r, &a, have, req).await;
         }
-        return text(
-            StatusCode::BAD_GATEWAY,
-            format!("the upstream answered {st} for {url}"),
-        );
+        return upstream_failed(&r.name, &format!("the upstream answered {st} for {url}"));
     }
     if ranged {
         // Changed upstream, and a part asked for: fetched whole first.
@@ -1382,7 +1415,7 @@ async fn files_cached(
     let row = match get(app, r, up, a).await {
         Ok(Got::Row(row)) => Some(*row),
         Ok(Got::Missing | Got::Moved(_)) => return status(StatusCode::NOT_FOUND),
-        Err(e) => return text(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(e) => return upstream_failed(&r.name, &e.to_string()),
     };
     files_kept(app, r, a, row, req).await
 }
@@ -1627,13 +1660,13 @@ async fn files_listing(
                 Some(rest) if mount.ends_with('/') => {
                     axum::response::Redirect::temporary(&format!("{mount}{rest}")).into_response()
                 }
-                _ => text(
-                    StatusCode::BAD_GATEWAY,
-                    format!("the upstream moves {}{dir} out of itself, to {to}", up.base),
+                _ => upstream_failed(
+                    &r.name,
+                    &format!("the upstream moves {}{dir} out of itself, to {to}", up.base),
                 ),
             }
         }
-        Err(Listed::Failed(e)) => text(StatusCode::BAD_GATEWAY, e),
+        Err(Listed::Failed(e)) => upstream_failed(&r.name, &e),
     }
 }
 
