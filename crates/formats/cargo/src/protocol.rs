@@ -5,18 +5,21 @@
 //! the current version), downloads, `cargo publish`, yank and unyank, and
 //! search. A labelled version is a read-only registry of its own at
 //! `<repo>/@<label>/`. What it needs of the server it runs in comes
-//! through [`Host`]; the server hands requests to [`handle`].
+//! through [`Host`]; the server hands requests to [`handle`], once the
+//! rights its routes declare ([`route`]) let them on, and words its
+//! refusals in cargo's ([`Refusals`]).
 
 use std::sync::Arc;
 
 use crate::{VersionMeta, index_file, version_path};
 use http::{HeaderValue, Method, StatusCode, header};
 use pkgpod_engine::tree::Entry;
-use pkgpod_engine::{RepoInfo, Version};
+use pkgpod_engine::{Kind, RepoInfo, Version};
 use pkgpod_proto::body::{self, Request, Response};
+use pkgpod_proto::route::{Label, Route, unlabelled};
 use serde_json::{Value, json};
 
-use pkgpod_proto::{Caller, Gate, Need, Refusal, Role};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
 
 fn reply(st: StatusCode, v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(st, &v);
@@ -34,12 +37,48 @@ fn not_found() -> Response {
     err(StatusCode::NOT_FOUND, "not found")
 }
 
-/// Cargo retries with its token after a 401.
-fn unauthorized() -> Response {
-    let mut r = err(StatusCode::UNAUTHORIZED, "authentication required");
-    r.headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Cargo"));
-    r
+/// What a request declares to the server's rights gate, by its method
+/// and its path (past a label, which every route takes): a change of
+/// the registry (a publish, a yank or an unyank) writes, the rest
+/// reads (an owners change is refused as not offered, to a reader too).
+pub fn route(method: &Method, rel: &[String]) -> Route {
+    let r: Vec<&str> = unlabelled(rel).iter().map(String::as_str).collect();
+    let need = match (r.as_slice(), method) {
+        (["api", "v1", "crates", "new"], &Method::PUT)
+        | (["api", "v1", "crates", _, _, "yank"], &Method::DELETE)
+        | (["api", "v1", "crates", _, _, "unyank"], &Method::PUT) => Need::WRITE,
+        _ => Need::READ,
+    };
+    Route::new(need).label(Label::Leading)
+}
+
+/// cargo's words for the gate's refusals: its errors, a 401 with its
+/// own challenge (cargo retries with its token after one). Its proxies
+/// and groups are refused in the server's words, as they were.
+pub struct Refusals;
+
+impl Refuse for Refusals {
+    fn challenge(&self, repo: &RepoInfo) -> Option<&'static str> {
+        Some(if matches!(repo.kind, Kind::Proxy | Kind::Group) {
+            pkgpod_proto::refuse::BASIC
+        } else {
+            "Cargo"
+        })
+    }
+
+    fn refusal(&self, r: &Refused<'_>) -> Response {
+        if matches!(r.repo.kind, Kind::Proxy | Kind::Group) {
+            return pkgpod_proto::refuse::server(r);
+        }
+        let st = pkgpod_proto::refuse::status(r.why);
+        match r.why {
+            Refusal::Unauthenticated => err(st, "authentication required"),
+            Refusal::Hidden => not_found(),
+            Refusal::Forbidden => err(st, format!("no write access to {}", r.repo.name)),
+            Refusal::LabelReadOnly => err(st, "a labelled version is read-only"),
+            Refusal::ReadThrough => err(st, format!("{} is read only", r.repo.name)),
+        }
+    }
 }
 
 /// What cargo's registry asks of the server it runs in, besides what
@@ -54,8 +93,6 @@ pub struct Ask {
     pub repo: RepoInfo,
     /// The version read: the current one, or a label's.
     pub version: Option<Version>,
-    /// A label's version: read-only.
-    pub labelled: bool,
     pub rel: Vec<String>,
     /// The registry's URL as the request reached it, ending in `/`.
     pub base: String,
@@ -64,9 +101,6 @@ pub struct Ask {
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
-    if let Some(r) = gate(&a, Need::READ) {
-        return r;
-    }
     let method = req.method().clone();
     let rel: Vec<&str> = a.rel.iter().map(String::as_str).collect();
     let reading = method == Method::GET || method == Method::HEAD;
@@ -168,18 +202,12 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             search(&app, &a, req.uri().query().unwrap_or("").to_string()).await
         }
         (["api", "v1", "crates", "new"], false) if method == Method::PUT => {
-            if let Some(r) = gate(&a, Need::WRITE) {
-                return r;
-            }
             publish(&app, &a, req).await
         }
         (["api", "v1", "crates", name, vers, op @ ("yank" | "unyank")], false)
             if (method == Method::DELETE && *op == "yank")
                 || (method == Method::PUT && *op == "unyank") =>
         {
-            if let Some(r) = gate(&a, Need::WRITE) {
-                return r;
-            }
             let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
             let (name, vers, yank) = (name.to_string(), vers.to_string(), *op == "yank");
             let res = tokio::task::spawn_blocking(move || {
@@ -200,36 +228,6 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         // Owners and the rest: not offered.
         _ => not_found(),
     }
-}
-
-/// The answer to a request that needs `need` by a caller the rights
-/// rule refuses, if so: a change is only made to the current version,
-/// by a writer.
-fn gate(a: &Ask, need: Need) -> Option<Response> {
-    let g = Gate {
-        role: a.role,
-        anonymous: a.caller.anonymous(),
-        need,
-        kind: a.repo.kind,
-        labelled: a.labelled,
-    };
-    let refused = pkgpod_proto::decide(&g).err()?;
-    Some(match refused {
-        Refusal::Unauthenticated => unauthorized(),
-        Refusal::Hidden => not_found(),
-        Refusal::Forbidden => err(
-            StatusCode::FORBIDDEN,
-            format!("no write access to {}", a.repo.name),
-        ),
-        Refusal::LabelReadOnly => err(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "a labelled version is read-only",
-        ),
-        Refusal::ReadThrough => err(
-            StatusCode::METHOD_NOT_ALLOWED,
-            format!("{} is read only", a.repo.name),
-        ),
-    })
 }
 
 /// A generated text with an ETag of its content, revalidated: a 304 to

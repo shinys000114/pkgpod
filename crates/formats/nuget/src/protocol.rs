@@ -6,7 +6,7 @@
 //! (the current one, or a label's at `<repo>/@<label>/`, read-only);
 //! push (PUT api/v2/package) and delete, which unlists. What it needs
 //! of the server it runs in comes through [`Host`]; the server hands
-//! requests to [`handle`].
+//! requests to [`handle`], as their routes declare ([`ROUTE`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,7 +18,8 @@ use pkgpod_engine::{RepoInfo, Upload, Version};
 use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::form::Form;
 use pkgpod_proto::reply::text;
-use pkgpod_proto::{Caller, Role};
+use pkgpod_proto::route::{Credential, Label, Route};
+use pkgpod_proto::{Caller, Need, Role};
 use serde_json::{Value, json};
 
 fn reply(st: StatusCode, v: Value) -> Response {
@@ -40,6 +41,16 @@ fn unauthorized() -> Response {
     );
     r
 }
+
+/// What the feed's requests declare to the server's rights gate:
+/// legacy, every one. [`handle`] reads the key (X-NuGet-ApiKey), which
+/// changes who asks after the gate looked, and refuses by itself, an
+/// anonymous reader's write 403 (R1); the label is taken with the role
+/// from before the key (R8). The next change flips them: the key
+/// first, then the label and the rule.
+pub const ROUTE: Route = Route::new(Need::OWN)
+    .label(Label::Leading)
+    .credential(Credential::ApiKey("x-nuget-apikey"));
 
 /// What a NuGet feed asks of the server it runs in, besides what every
 /// format does.

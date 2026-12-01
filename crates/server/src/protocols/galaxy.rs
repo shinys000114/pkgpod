@@ -7,12 +7,14 @@
 use std::sync::Arc;
 
 use axum::extract::Request;
-use axum::http::{Method, StatusCode};
+use axum::http::Method;
 use axum::response::Response;
 use futures_util::future::BoxFuture;
+use pkgpod_engine::Kind;
+use pkgpod_proto::Route;
 
 use crate::App;
-use crate::serving::{At, client_base, status, take_label};
+use crate::serving::{At, labelled_base};
 
 pub use pkgpod_galaxy::protocol::{Ask, handle};
 
@@ -25,6 +27,10 @@ impl crate::registry::Serve for Serving {
         true
     }
 
+    fn route(&self, method: &Method, rel: &[String], _: Kind) -> Route {
+        pkgpod_galaxy::protocol::route(method, rel)
+    }
+
     fn serve(&self, app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response> {
         Box::pin(Serving::answer(app, at, req))
     }
@@ -32,26 +38,15 @@ impl crate::registry::Serve for Serving {
 
 impl Serving {
     async fn answer(app: Arc<App>, at: At, req: Request) -> Response {
+        let (base_url, labelled) = (labelled_base(&at, &req), at.label.is_some());
         let At {
             served,
             role,
             caller,
             rel,
-            base,
-            route,
-            host,
+            version,
             ..
         } = at;
-        if role.is_none() && caller.user.is_some() {
-            return status(StatusCode::NOT_FOUND);
-        }
-        let mut base_url = client_base(route.as_ref(), &host, &base, &req);
-        let mut rel = rel;
-        let Some((version, labelled)) =
-            take_label(&app, &served, role, &mut rel, Some(&mut base_url))
-        else {
-            return status(StatusCode::NOT_FOUND);
-        };
         let ask = crate::protocols::galaxy::Ask {
             repo: served.repo,
             version,

@@ -7,7 +7,9 @@
 //! Every request of a hosted npm repository comes here; a leading `@`
 //! is always a scope, so labelled versions are at
 //! `<repo>/-/label/<label>/`. What it needs of the server it runs in
-//! comes through [`Host`]; the server hands requests to [`handle`].
+//! comes through [`Host`]; the server hands requests to [`handle`] once
+//! the rights their routes declare ([`route`]) let them on, and words
+//! its refusals in the registry's ([`Refusals`]).
 
 use std::sync::Arc;
 
@@ -16,6 +18,7 @@ use http::{HeaderValue, Method, StatusCode, header};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{Kind, RepoInfo, Version};
 use pkgpod_proto::body::{self, Request, Response};
+use pkgpod_proto::route::Route;
 use serde_json::{Value, json};
 
 use pkgpod_proto::{Caller, Gate, Need, Refusal, Refuse, Refused, Role};
@@ -105,6 +108,47 @@ fn split_name(rel: &[String]) -> Option<(String, &[String])> {
     }
 }
 
+/// What a request declares to the server's rights gate, by its method
+/// and path, as [`handle`] matches them: a change (a publish, a
+/// tarball's removal, a dist-tag set or removed) writes, who am I needs
+/// a login, the rest reads (what is not offered is not found, to a
+/// reader too). Unpublishing at `-rev/<rev>` is legacy: its handler
+/// tells a stale revision before the rights (R3, which the next change
+/// flips to [`Need::WRITE`]). A leading `@` is a scope, not a label:
+/// labels are under `-/label/`, which the handler reads.
+pub fn route(method: &Method, rel: &[String]) -> Route {
+    let need = if rel.first().map(String::as_str) == Some("-") {
+        match (&rel[1..], method) {
+            ([w], _) if w == "whoami" => Need::READ.logged_in(),
+            ([p, rest @ ..], m) if p == "package" => match split_name(rest) {
+                Some((_, [d, _]))
+                    if d == "dist-tags" && (*m == Method::PUT || *m == Method::DELETE) =>
+                {
+                    Need::WRITE
+                }
+                _ => Need::READ,
+            },
+            _ => Need::READ,
+        }
+    } else if *method == Method::GET || *method == Method::HEAD {
+        Need::READ
+    } else {
+        match split_name(rel) {
+            None => Need::READ,
+            Some((_, rest)) => {
+                let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+                match (method, rest.as_slice()) {
+                    (&Method::PUT, []) => Need::WRITE,
+                    (&Method::PUT | &Method::DELETE, ["-rev", _]) => Need::OWN,
+                    (&Method::DELETE, ["-", _, "-rev", _]) => Need::WRITE,
+                    _ => Need::READ,
+                }
+            }
+        }
+    };
+    Route::new(need)
+}
+
 /// What npm's registry asks of the server it runs in, besides what
 /// every format does.
 pub trait Host: pkgpod_proto::host::Host {
@@ -125,7 +169,9 @@ pub struct Ask {
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     let method = req.method().clone();
     let reading = method == Method::GET || method == Method::HEAD;
-    // Reading first; what changes the repository asks for write itself.
+    // The gate refused any other route's requests first: these are
+    // for the legacy unpublish (R3), which is read first, its
+    // revision told, then refused as a change.
     if let Some(r) = gate(&a, Need::READ) {
         return r;
     }
@@ -134,10 +180,9 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     if rel.first().map(String::as_str) == Some("-") {
         return match (&rel[1..], &method) {
             ([p], _) if p == "ping" => reply(StatusCode::OK, json!({})),
-            ([w], _) if w == "whoami" => match gate(&a, Need::READ.logged_in()) {
-                Some(r) => r,
-                None => reply(StatusCode::OK, json!({"username": a.caller.name()})),
-            },
+            ([w], _) if w == "whoami" => {
+                reply(StatusCode::OK, json!({"username": a.caller.name()}))
+            }
             ([l, label, rest @ ..], m)
                 if l == "label" && (*m == Method::GET || *m == Method::HEAD) =>
             {
@@ -191,6 +236,9 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                         format!("{name} changed since it was read (revision {r}): read it again"),
                     );
                 }
+                if let Some(r) = gate(&a, Need::WRITE) {
+                    return r;
+                }
                 Some(if method == Method::PUT {
                     Change::Put { unpublish: true }
                 } else {
@@ -203,9 +251,6 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             _ => None,
         };
         if let Some(change) = change {
-            if let Some(r) = gate(&a, Need::WRITE) {
-                return r;
-            }
             return match change {
                 Change::Put { unpublish } => {
                     let body = match body::to_bytes(req.into_body(), crate::MAX_PUBLISH).await {
@@ -255,7 +300,8 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
 }
 
 /// The answer to a request that needs `need` by a caller the rights
-/// rule refuses, if so.
+/// rule refuses, if so: the gate's, by the handler of the legacy
+/// unpublish (R3).
 fn gate(a: &Ask, need: Need) -> Option<Response> {
     let g = Gate {
         role: a.role,
@@ -618,9 +664,6 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
             }
         }
         ([d, tag], m) if d == "dist-tags" && (*m == Method::PUT || *m == Method::DELETE) => {
-            if let Some(r) = gate(a, Need::WRITE) {
-                return r;
-            }
             let version = if *m == Method::PUT {
                 let Ok(b) = body::to_bytes(req.into_body(), 4096).await else {
                     return err(StatusCode::BAD_REQUEST, "the body is the version, as JSON");

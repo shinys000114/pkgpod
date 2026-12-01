@@ -6,17 +6,35 @@
 //! come escaped, as the tree keeps them. What is not here is a 404, so
 //! go moves on to the next proxy in GOPROXY.
 //!
-//! The server finds the label, checks who may read, and hands the
-//! request here; what it needs of it comes through pkgpod-proto's
-//! [`Host`].
+//! The server checks who may read and takes the label, as the
+//! module's routes declare ([`route`]), and hands the request here;
+//! what it needs of it comes through pkgpod-proto's [`Host`].
 
 use std::sync::Arc;
 
 use http::{HeaderValue, Method, StatusCode, header};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
+use pkgpod_proto::Need;
 use pkgpod_proto::body::{self, Request, Response};
 use pkgpod_proto::host::Host;
+use pkgpod_proto::route::{Label, Route, Words};
+
+/// What a read declares to the server's rights gate: read, refused in
+/// the server's words. A leading `@<label>` names the version only
+/// with more after it, and but the protocol's own `@v` and `@latest`
+/// (a module path is not empty): elsewhere the route takes no label,
+/// where the gate's would take one (R10).
+pub fn route(rel: &[String]) -> Route {
+    let labelled =
+        rel.len() > 1 && rel[0].starts_with('@') && rel[0] != "@v" && rel[0] != "@latest";
+    let label = if labelled {
+        Label::Leading
+    } else {
+        Label::None
+    };
+    Route::new(Need::READ).label(label).words(Words::Server)
+}
 
 fn not_found() -> Response {
     pkgpod_proto::reply::text(StatusCode::NOT_FOUND, "not found\n")

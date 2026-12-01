@@ -10,10 +10,11 @@ use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use futures_util::future::BoxFuture;
-use pkgpod_engine::Version;
+use pkgpod_engine::{Kind, Version};
+use pkgpod_proto::Route;
 
 use crate::App;
-use crate::serving::{At, client_base, client_note, deny};
+use crate::serving::{At, client_base, client_note, is_note, note_route};
 
 pub use pkgpod_npm::protocol::{Ask, Host, handle};
 
@@ -30,6 +31,13 @@ pub(crate) struct Serving;
 impl crate::registry::Serve for Serving {
     fn claims(&self, _: &Method, _: &[String]) -> bool {
         true
+    }
+
+    fn route(&self, method: &Method, rel: &[String], _: Kind) -> Route {
+        if is_note(method, rel) {
+            return note_route();
+        }
+        pkgpod_npm::protocol::route(method, rel)
     }
 
     fn serve(&self, app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response> {
@@ -49,14 +57,10 @@ impl Serving {
             host,
             ..
         } = at;
-        let method = req.method().clone();
         // Tarball URLs are absolute: the address the request
         // came in on (behind a proxy, its scheme).
         let base_url = client_base(route.as_ref(), &host, &base, &req);
-        if rel.is_empty() && matches!(method, Method::GET | Method::HEAD) {
-            if role.is_none() {
-                return deny(&caller);
-            }
+        if is_note(req.method(), &rel) {
             let r = &served.repo.name;
             return client_note(
                 StatusCode::OK,

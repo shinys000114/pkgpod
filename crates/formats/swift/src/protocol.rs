@@ -6,7 +6,9 @@
 //! PUT), logging in. Every answer says `Content-Version: 1`. A label is
 //! a read-only registry at `<repo>/@<label>/`. What it needs of the
 //! server it runs in comes through pkgpod-proto's [`Host`]; the server
-//! hands requests to [`handle`].
+//! hands requests to [`handle`] once the rights their routes declare
+//! ([`route`]) let them on, and words its refusals in the registry's
+//! ([`Refusals`]).
 
 use std::sync::Arc;
 
@@ -17,7 +19,8 @@ use pkgpod_engine::{RepoInfo, Upload, Version};
 use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::form::Form;
 use pkgpod_proto::host::Host;
-use pkgpod_proto::{Caller, Role};
+use pkgpod_proto::route::{Label, Route, unlabelled};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
 use serde_json::{Value, json};
 
 fn versioned(mut r: Response) -> Response {
@@ -40,6 +43,54 @@ fn problem(st: StatusCode, m: impl Into<String>) -> Response {
         HeaderValue::from_static("application/problem+json"),
     );
     versioned(r)
+}
+
+/// What a request declares to the server's rights gate, by its method
+/// and its path (past a label, which every route takes): reads, but a
+/// publish, legacy: its handler refuses an anonymous reader 403 by
+/// itself, and a caller without a role as the gate would (R1, which
+/// the next change flips to [`Need::WRITE`]).
+pub fn route(method: &Method, rel: &[String]) -> Route {
+    let need = if *method == Method::PUT && unlabelled(rel).len() == 3 {
+        Need::OWN
+    } else {
+        Need::READ
+    };
+    Route::new(need).label(Label::Leading)
+}
+
+/// The registry's words for the gate's refusals: problem details, a
+/// 401 with its Bearer challenge; but a logged-in caller without a role
+/// is told the server's plain 404 (R2).
+pub struct Refusals;
+
+impl Refuse for Refusals {
+    fn challenge(&self, _repo: &RepoInfo) -> Option<&'static str> {
+        Some("Bearer realm=\"pkgpod\"")
+    }
+
+    fn refusal(&self, r: &Refused<'_>) -> Response {
+        let st = pkgpod_proto::refuse::status(r.why);
+        match r.why {
+            Refusal::Unauthenticated => problem(st, "authentication required"),
+            Refusal::Forbidden => problem(st, format!("no write access to {}", r.repo.name)),
+            Refusal::LabelReadOnly => problem(st, "a labelled version is read-only"),
+            Refusal::Hidden | Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
+        }
+    }
+}
+
+/// The refusal `why` of a request of `a`, in the registry's words, by
+/// its handler (at its legacy route).
+fn refused(a: &Ask, why: Refusal) -> Response {
+    pkgpod_proto::refuse::refuse(
+        &Refusals,
+        &Refused {
+            why,
+            repo: &a.repo,
+            name: &a.repo.name,
+        },
+    )
 }
 
 pub struct Ask {
@@ -92,13 +143,17 @@ async fn releases(
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     let method = req.method().clone();
+    // A caller without a role reaches here at the legacy publish only
+    // (R1): the gate refused them any other request first.
     if a.role.is_none() {
-        let mut r = problem(StatusCode::UNAUTHORIZED, "authentication required");
-        r.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Bearer realm=\"pkgpod\""),
+        return refused(
+            &a,
+            if a.caller.anonymous() {
+                Refusal::Unauthenticated
+            } else {
+                Refusal::Hidden
+            },
         );
-        return r;
     }
     // Scope and name match in any case; a release version (the third
     // segment) is compared as it is spelt, as semver orders it.
@@ -283,16 +338,11 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         }
         (&Method::PUT, [_, _, ver]) => {
             if a.labelled {
-                return problem(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "a labelled version is read-only",
-                );
+                return refused(&a, Refusal::LabelReadOnly);
             }
+            // An anonymous reader too (R1).
             if a.role < Some(Role::Write) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    format!("no write access to {}", a.repo.name),
-                );
+                return refused(&a, Refusal::Forbidden);
             }
             // As published: the scope and name in their own case.
             let (scope, name) = (a.rel[0].clone(), a.rel[1].clone());

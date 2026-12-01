@@ -10,8 +10,10 @@
 //! read-only remote at `<repo>/@<label>/`.
 //!
 //! The server hands [`handle`] the requests below a Conan repository's
-//! address ([`Ask`]); what the remote needs of the server comes through
-//! [`Host`]: pkgpod-proto's, and the one [`Staged`] the server holds.
+//! address ([`Ask`]) once the rights their routes declare ([`route`])
+//! let them on, and words its refusals in the remote's ([`Refusals`]);
+//! what the remote needs of the server comes through [`Host`]:
+//! pkgpod-proto's, and the one [`Staged`] the server holds.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -21,7 +23,8 @@ use pkgpod_base::Digest;
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
 use pkgpod_proto::body::{Request, Response};
-use pkgpod_proto::{Caller, Role};
+use pkgpod_proto::route::{Credential, Label, Route};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
 use serde_json::{Value, json};
 
 /// Files put before their revision's manifest: by repository (its name)
@@ -86,6 +89,62 @@ fn text(st: StatusCode, m: impl Into<String>) -> Response {
     r.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
     r
+}
+
+/// What a request declares to the server's rights gate, by its method
+/// (past a label, which every route takes; its token, given as the
+/// Basic password, is read by the server for every route): reads, but
+/// a write (a PUT or a DELETE), legacy: its handler refuses an
+/// anonymous reader 403 by itself, and a caller without a role as the
+/// gate would (R1, which the next change flips to [`Need::WRITE`]).
+pub fn route(method: &Method) -> Route {
+    let need = if matches!(*method, Method::PUT | Method::DELETE) {
+        Need::OWN
+    } else {
+        Need::READ
+    };
+    Route::new(need)
+        .label(Label::Leading)
+        .credential(Credential::PresentedToken)
+}
+
+/// The remote's words for the gate's refusals, in plain text; a 401
+/// says how to log in and has no challenge (conan logs in when told
+/// so). A caller without a right is not told the remote is there,
+/// pinging and logging in too (they would tell a private repository
+/// from one that is not there).
+pub struct Refusals;
+
+impl Refuse for Refusals {
+    fn challenge(&self, _repo: &RepoInfo) -> Option<&'static str> {
+        None
+    }
+
+    fn refusal(&self, r: &Refused<'_>) -> Response {
+        let st = pkgpod_proto::refuse::status(r.why);
+        match r.why {
+            Refusal::Unauthenticated => {
+                text(st, "log in: conan remote login <remote> token -p <token>")
+            }
+            Refusal::Hidden => text(st, "not found"),
+            Refusal::Forbidden => text(st, format!("no write access to {}", r.repo.name)),
+            Refusal::LabelReadOnly => text(st, "a labelled version is read-only"),
+            Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
+        }
+    }
+}
+
+/// The refusal `why` of a request of `a`, in the remote's words, by its
+/// handler (at its legacy routes).
+fn refused(a: &Ask, why: Refusal) -> Response {
+    pkgpod_proto::refuse::refuse(
+        &Refusals,
+        &Refused {
+            why,
+            repo: &a.repo,
+            name: &a.repo.name,
+        },
+    )
 }
 
 fn reply(v: Value) -> Response {
@@ -197,19 +256,18 @@ fn glob(pattern: &str, name: &str) -> bool {
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     let method = req.method().clone();
     let r: Vec<&str> = a.rel.iter().map(String::as_str).collect();
+    // A caller without a role reaches here at the legacy writes only
+    // (R1): the gate refused them any other request first. Logging in,
+    // conan pings with the credentials it logs in with, or not at all.
     if a.role.is_none() {
-        // Logged in without a right: as if it were not there, pinging
-        // and logging in too (they would tell a private repository from
-        // one that is not there). Logging in, conan pings with the
-        // credentials it logs in with, or not at all.
-        return if a.caller.anonymous() {
-            text(
-                StatusCode::UNAUTHORIZED,
-                "log in: conan remote login <remote> token -p <token>",
-            )
-        } else {
-            text(StatusCode::NOT_FOUND, "not found")
-        };
+        return refused(
+            &a,
+            if a.caller.anonymous() {
+                Refusal::Unauthenticated
+            } else {
+                Refusal::Hidden
+            },
+        );
     }
     // Pinging and logging in come before the rest.
     match (&method, r.as_slice()) {
@@ -243,16 +301,11 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     let writing = matches!(method, Method::PUT | Method::DELETE);
     if writing {
         if a.labelled {
-            return text(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "a labelled version is read-only",
-            );
+            return refused(&a, Refusal::LabelReadOnly);
         }
+        // An anonymous reader too (R1).
         if a.role < Some(Role::Write) {
-            return text(
-                StatusCode::FORBIDDEN,
-                format!("no write access to {}", a.repo.name),
-            );
+            return refused(&a, Refusal::Forbidden);
         }
     }
     let Some(v) = a.version.clone() else {

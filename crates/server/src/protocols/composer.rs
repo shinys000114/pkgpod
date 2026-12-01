@@ -10,9 +10,11 @@ use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use futures_util::future::BoxFuture;
+use pkgpod_engine::Kind;
+use pkgpod_proto::Route;
 
 use crate::App;
-use crate::serving::{At, client_base, client_note, deny, percent_encode, status};
+use crate::serving::{At, client_note, labelled_base};
 
 pub use pkgpod_composer::protocol::read;
 
@@ -25,6 +27,10 @@ impl crate::registry::Serve for Serving {
         matches!(*method, Method::GET | Method::HEAD)
     }
 
+    fn route(&self, _: &Method, _: &[String], _: Kind) -> Route {
+        pkgpod_composer::protocol::ROUTE
+    }
+
     fn serve(&self, app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response> {
         Box::pin(Serving::answer(app, at, req))
     }
@@ -32,30 +38,13 @@ impl crate::registry::Serve for Serving {
 
 impl Serving {
     async fn answer(app: Arc<App>, at: At, req: Request) -> Response {
+        let base_url = labelled_base(&at, &req);
         let At {
             served,
-            role,
-            caller,
             rel,
-            base,
-            route,
-            host,
+            version,
             ..
         } = at;
-        if role.is_none() {
-            return deny(&caller);
-        }
-        let mut base_url = client_base(route.as_ref(), &host, &base, &req);
-        let mut rel = rel;
-        let mut version = served.current.clone();
-        if let Some(label) = rel.first().and_then(|f| f.strip_prefix('@')) {
-            let Ok(v) = app.labelled(&served.repo.name, label) else {
-                return status(StatusCode::NOT_FOUND);
-            };
-            base_url.push_str(&format!("{}/", percent_encode(&rel[0])));
-            version = Some(v);
-            rel.remove(0);
-        }
         if rel.is_empty() {
             return client_note(
                 StatusCode::OK,

@@ -8,7 +8,8 @@
 //! a finalizing URL that says how it went. A label is a read-only
 //! repository at `<repo>/@<label>/`. What it needs of the server it runs
 //! in comes through pkgpod-proto's [`Host`]; the server hands requests
-//! to [`handle`].
+//! to [`handle`] once the rights their routes declare ([`route`]) let
+//! them on, and words its refusals in the API's ([`Refusals`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,7 +20,8 @@ use pkgpod_engine::{RepoInfo, Upload, Version};
 use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::form::Form;
 use pkgpod_proto::host::Host;
-use pkgpod_proto::{Caller, Role};
+use pkgpod_proto::route::{Label, Route, unlabelled};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
 use serde_json::{Value, json};
 
 const V2: &str = "application/vnd.pub.v2+json";
@@ -39,6 +41,56 @@ fn error(st: StatusCode, m: impl Into<String>) -> Response {
     )
 }
 
+/// What a request declares to the server's rights gate, by its method
+/// and its path (past a label, which every route takes): reads, but
+/// publishing (its upload URL asked for, the archive posted), legacy:
+/// its handler refuses an anonymous reader 403 by itself, and a caller
+/// without a role as the gate would (R1, which the next change flips
+/// to [`Need::WRITE`]).
+pub fn route(method: &Method, rel: &[String]) -> Route {
+    let r: Vec<&str> = unlabelled(rel).iter().map(String::as_str).collect();
+    let need = match (method, r.as_slice()) {
+        (&Method::GET, ["api", "packages", "versions", "new"])
+        | (&Method::POST, ["api", "packages", "versions", "upload"]) => Need::OWN,
+        _ => Need::READ,
+    };
+    Route::new(need).label(Label::Leading)
+}
+
+/// The API's words for the gate's refusals: its errors, a 401 with its
+/// challenge, which tells dart how to give it a token.
+pub struct Refusals;
+
+impl Refuse for Refusals {
+    fn challenge(&self, _repo: &RepoInfo) -> Option<&'static str> {
+        Some("Bearer realm=\"pub\", message=\"use a pkgpod token: dart pub token add <url>\"")
+    }
+
+    fn refusal(&self, r: &Refused<'_>) -> Response {
+        let st = pkgpod_proto::refuse::status(r.why);
+        match r.why {
+            Refusal::Unauthenticated => error(st, "authentication required"),
+            Refusal::Hidden => error(st, "not found"),
+            Refusal::Forbidden => error(st, format!("no write access to {}", r.repo.name)),
+            Refusal::LabelReadOnly => error(st, "a labelled version is read-only"),
+            Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
+        }
+    }
+}
+
+/// The refusal `why` of a request of `a`, in the API's words, by its
+/// handler (at its legacy routes).
+fn refused(a: &Ask, why: Refusal) -> Response {
+    pkgpod_proto::refuse::refuse(
+        &Refusals,
+        &Refused {
+            why,
+            repo: &a.repo,
+            name: &a.repo.name,
+        },
+    )
+}
+
 pub struct Ask {
     pub repo: RepoInfo,
     pub version: Option<Version>,
@@ -50,32 +102,26 @@ pub struct Ask {
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
+    // A caller without a role reaches here at the legacy publishing
+    // routes only (R1): the gate refused them any other request first.
     if a.role.is_none() {
-        if a.caller.anonymous() {
-            let mut r = error(StatusCode::UNAUTHORIZED, "authentication required");
-            r.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"pub\", message=\"use a pkgpod token: dart pub token add <url>\""),
-            );
-            return r;
-        }
-        return error(StatusCode::NOT_FOUND, "not found");
+        return refused(
+            &a,
+            if a.caller.anonymous() {
+                Refusal::Unauthenticated
+            } else {
+                Refusal::Hidden
+            },
+        );
     }
     let method = req.method().clone();
     let r: Vec<&str> = a.rel.iter().map(String::as_str).collect();
+    // Publishing: an anonymous reader is refused 403 too (R1).
     let writer = || -> Option<Response> {
         if a.labelled {
-            return Some(error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "a labelled version is read-only",
-            ));
+            return Some(refused(&a, Refusal::LabelReadOnly));
         }
-        (a.role < Some(Role::Write)).then(|| {
-            error(
-                StatusCode::FORBIDDEN,
-                format!("no write access to {}", a.repo.name),
-            )
-        })
+        (a.role < Some(Role::Write)).then(|| refused(&a, Refusal::Forbidden))
     };
     let base = a.base.clone();
     match (&method, r.as_slice()) {

@@ -9,16 +9,27 @@
 //!
 //! The server finds the registry a host's service discovery names
 //! ([`discovery`] is its document), checks who may read (a role, or a
-//! signed URL: [`signed_ok`]), finds the label, and hands the request to
-//! [`read`]; what it needs of the server comes through [`Host`].
+//! signed URL: [`signed_ok`]) and takes the label, as the registry's
+//! routes declare ([`ROUTE`]), and hands the request to [`read`]; what
+//! it needs of the server comes through [`Host`].
 
 use std::sync::Arc;
 
 use http::{HeaderValue, StatusCode, header};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
+use pkgpod_proto::Need;
 use pkgpod_proto::body::{Request, Response};
+use pkgpod_proto::route::{Credential, Label, Route, Words};
 use serde_json::{Value, json};
+
+/// What a read declares to the server's rights gate: read, or a signed
+/// URL ([`signed_ok`], over the path with its label), a leading
+/// `@<label>` naming the version, refused in the server's words.
+pub const ROUTE: Route = Route::new(Need::READ)
+    .label(Label::Leading)
+    .credential(Credential::Signed)
+    .words(Words::Server);
 
 /// What Terraform's registry asks of the server it runs in, besides what
 /// every format does.

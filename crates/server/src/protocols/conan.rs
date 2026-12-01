@@ -10,9 +10,11 @@ use axum::extract::Request;
 use axum::http::{Method, StatusCode, header};
 use axum::response::Response;
 use futures_util::future::BoxFuture;
+use pkgpod_engine::Kind;
+use pkgpod_proto::Route;
 
 use crate::App;
-use crate::serving::{At, client_base, client_note, deny, status, take_label};
+use crate::serving::{At, client_base, client_note, is_note, note_route};
 
 pub use pkgpod_conan::protocol::{Ask, Host, Staged, handle};
 
@@ -31,6 +33,13 @@ impl crate::registry::Serve for Serving {
         true
     }
 
+    fn route(&self, method: &Method, rel: &[String], _: Kind) -> Route {
+        if is_note(method, rel) {
+            return note_route();
+        }
+        pkgpod_conan::protocol::route(method)
+    }
+
     fn serve(&self, app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response> {
         Box::pin(Serving::answer(app, at, req))
     }
@@ -38,6 +47,7 @@ impl crate::registry::Serve for Serving {
 
 impl Serving {
     async fn answer(app: Arc<App>, at: At, req: Request) -> Response {
+        let labelled = at.label.is_some();
         let At {
             served,
             role,
@@ -46,17 +56,10 @@ impl Serving {
             base,
             route,
             host,
+            version,
             ..
         } = at;
-        let method = req.method().clone();
-        let mut rel = rel;
-        let Some((version, labelled)) = take_label(&app, &served, role, &mut rel, None) else {
-            return status(StatusCode::NOT_FOUND);
-        };
-        if rel.is_empty() && matches!(method, Method::GET | Method::HEAD) {
-            if role.is_none() {
-                return deny(&caller);
-            }
+        if is_note(req.method(), &rel) {
             return client_note(
                 StatusCode::OK,
                 format!(

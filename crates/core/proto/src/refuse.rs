@@ -107,7 +107,9 @@ pub fn drains(kind: Kind) -> bool {
     matches!(kind, Kind::Proxy | Kind::Group)
 }
 
-fn status(why: Refusal) -> StatusCode {
+/// A refusal's status, which a format's words may say in their body
+/// (the gate sets it on the answer whatever they say).
+pub fn status(why: Refusal) -> StatusCode {
     StatusCode::from_u16(why.status()).expect("a refusal's status is a status")
 }
 

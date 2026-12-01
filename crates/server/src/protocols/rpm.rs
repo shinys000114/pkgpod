@@ -10,10 +10,13 @@ use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use futures_util::future::BoxFuture;
+use pkgpod_engine::Kind;
 use pkgpod_engine::tree::Entry;
+use pkgpod_proto::route::{Label, Words};
+use pkgpod_proto::{Need, Route};
 
 use crate::App;
-use crate::serving::{At, client_base, client_note, deny, percent_encode, rpm_repo_file, status};
+use crate::serving::{At, client_note, labelled_base, rpm_repo_file, status};
 
 /// A group's dnf repository file on an RPM repository's address:
 /// `<address><group>.repo`; the rest is the tree's.
@@ -24,6 +27,19 @@ impl crate::registry::Serve for Serving {
         matches!(*method, Method::GET | Method::HEAD) && repo_file_group(rel).is_some()
     }
 
+    /// A read, refused in the server's words; a leading `@<label>`
+    /// names the version only before the group's file (a lone
+    /// `@<group>.repo` is a group's), where the gate's label would take
+    /// either (R10).
+    fn route(&self, _: &Method, rel: &[String], _: Kind) -> Route {
+        let label = if rel.len() == 2 {
+            Label::Leading
+        } else {
+            Label::None
+        };
+        Route::new(Need::READ).label(label).words(Words::Server)
+    }
+
     fn serve(&self, app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response> {
         Box::pin(Serving::answer(app, at, req))
     }
@@ -31,34 +47,16 @@ impl crate::registry::Serve for Serving {
 
 impl Serving {
     async fn answer(app: Arc<App>, at: At, req: Request) -> Response {
+        let base_url = labelled_base(&at, &req);
         let At {
             served,
-            role,
-            caller,
             rel,
-            base,
-            route,
-            host,
+            version,
             ..
         } = at;
-        if role.is_none() {
-            return deny(&caller);
-        }
-        // The group claims() found.
+        // The group claims() found (its label taken off).
         let Some(group) = repo_file_group(&rel) else {
             return status(StatusCode::NOT_FOUND);
-        };
-        let mut base_url = client_base(route.as_ref(), &host, &base, &req);
-        let version = match rel
-            .first()
-            .and_then(|f| f.strip_prefix('@'))
-            .filter(|_| rel.len() == 2)
-        {
-            Some(label) => {
-                base_url.push_str(&format!("{}/", percent_encode(&rel[0])));
-                app.labelled(&served.repo.name, label).ok()
-            }
-            None => served.current.clone(),
         };
         let there = version.is_some_and(|v| {
             matches!(

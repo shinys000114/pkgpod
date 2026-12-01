@@ -585,28 +585,48 @@ fn list_of(h: &HeaderMap, name: header::HeaderName) -> Option<String> {
 
 pub(crate) use pkgpod_proto::cache::inm_matches;
 
-/// Takes a leading `@<label>` segment off `rel` (and onto `base_url`):
-/// the version to answer from, and whether a label named it; `None` for
-/// a label that is not there. Only for a caller with a role: for others
-/// the segment stays, and the protocol refuses them as it refuses any of
-/// their requests, so whether a label is there is not told to them.
+/// Takes a leading `@<label>` segment off `rel`: the version to answer
+/// from, and whether a label named it; `None` for a label that is not
+/// there. Only for a caller with a role: for others the segment stays,
+/// and they are refused as for any of their requests, so whether a
+/// label is there is not told to them.
 pub(crate) fn take_label(
     app: &App,
     served: &crate::Served,
     role: Option<Role>,
     rel: &mut Vec<String>,
-    base_url: Option<&mut String>,
 ) -> Option<(Option<pkgpod_engine::Version>, bool)> {
     let label = rel.first().and_then(|f| f.strip_prefix('@'));
     let (Some(label), Some(_)) = (label, role) else {
         return Some((served.current.clone(), false));
     };
     let v = app.labelled(&served.repo.name, label).ok()?;
-    if let Some(b) = base_url {
-        b.push_str(&format!("{}/", percent_encode(&rel[0])));
-    }
     rel.remove(0);
     Some((Some(v), true))
+}
+
+/// The repository's URL as the request reached it, ending in `/`, with
+/// the label the dispatch took (`@<label>/`): where a client of a
+/// labelled version reads it.
+pub(crate) fn labelled_base(at: &At, req: &Request) -> String {
+    let mut u = client_base(at.route.as_ref(), &at.host, &at.base, req);
+    if let Some(l) = &at.label {
+        u.push_str(&format!("{}/", percent_encode(l)));
+    }
+    u
+}
+
+/// What the note the server writes at a repository's address (a GET
+/// or a HEAD of nothing under it) declares: a read, refused in the
+/// server's words, as the tree's are.
+pub(crate) fn note_route() -> pkgpod_proto::Route {
+    pkgpod_proto::Route::new(pkgpod_proto::Need::READ).words(pkgpod_proto::route::Words::Server)
+}
+
+/// Whether `method` at `rel` is the note the server writes at a
+/// repository's address ([`note_route`]).
+pub(crate) fn is_note(method: &Method, rel: &[String]) -> bool {
+    rel.is_empty() && matches!(*method, Method::GET | Method::HEAD)
 }
 
 /// A repository's request, once its route is found.
@@ -766,7 +786,9 @@ pub(crate) fn read_through_in(app: &App, repo: &pkgpod_engine::RepoInfo) -> Resp
 /// Answers a request to a repository, as the caller's `role` allows
 /// (a group's readers read its members with read: see
 /// [`group::serve`]): through its route's declaration ([`routed`]). A
-/// route whose rule takes a leading label has it taken off `rel`, for a
+/// route that takes a signed URL lets a caller without a role read
+/// what a good one signs ([`crate::registry::Serve::signed`]). A route
+/// whose rule takes a leading label has it taken off `rel`, for a
 /// caller with a role ([`take_label`]); then the rights gate decides
 /// ([`pkgpod_proto::decide`]), and refuses in the route's words, a
 /// refused write's body read first at a proxy or a group
@@ -776,10 +798,25 @@ pub(crate) fn read_through_in(app: &App, repo: &pkgpod_engine::RepoInfo) -> Resp
 pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Response {
     let method = req.method().clone();
     let (handler, route) = routed(app.registry, &at.served.repo, &method, &at.rel);
+    // A signed URL, checked only for a caller without a role, over the
+    // path with its label: a good one is read for the label and the
+    // rule alone (the handler is handed the caller's own role).
+    let mut role = at.role;
+    if role.is_none()
+        && route.credential == Some(pkgpod_proto::Credential::Signed)
+        && let Handler::Protocol(p) = handler
+        && p.signed(
+            &app,
+            &at.served.repo,
+            &at.rel,
+            req.uri().query().unwrap_or(""),
+        )
+    {
+        role = Some(Role::Read);
+    }
     if route.label == Label::Leading {
         let segment = at.rel.first().cloned();
-        let Some((version, labelled)) = take_label(&app, &at.served, at.role, &mut at.rel, None)
-        else {
+        let Some((version, labelled)) = take_label(&app, &at.served, role, &mut at.rel) else {
             return status(StatusCode::NOT_FOUND);
         };
         at.version = version;
@@ -787,7 +824,7 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     }
     let kind = at.served.repo.kind;
     let gate = route.gate(
-        at.role.map(Into::into),
+        role.map(Into::into),
         at.caller.user.is_none(),
         kind,
         at.label.is_some(),
@@ -2194,31 +2231,11 @@ mod tests {
                 "rpm",
                 Hosted,
                 &get,
-                "el9.repo",
-                "protocol",
-                own,
-                Label::Own,
-                fmt,
-            ),
-            (
-                "rpm",
-                Hosted,
-                &get,
                 "el9/repodata/repomd.xml",
                 "tree",
                 read,
                 Label::Leading,
                 server,
-            ),
-            (
-                "helm",
-                Hosted,
-                &get,
-                "api/charts",
-                "protocol",
-                own,
-                Label::Own,
-                fmt,
             ),
             (
                 "helm",
@@ -2230,17 +2247,6 @@ mod tests {
                 Label::Leading,
                 server,
             ),
-            (
-                "cargo",
-                Hosted,
-                &put,
-                "api/v1/crates/new",
-                "protocol",
-                own,
-                Label::Own,
-                fmt,
-            ),
-            ("oci", Hosted, &get, "", "protocol", own, Label::Own, fmt),
             ("npm", Group, &get, "hello", "group", read, Label::None, fmt),
             (
                 "npm",
@@ -2359,12 +2365,345 @@ mod tests {
         }
     }
 
+    /// Every format's protocol declares its routes as they are answered
+    /// today, matched as its handler matches them (method guards too),
+    /// past a leading label where it takes one: what needs read, what
+    /// writes, a login; the routes whose handler still refuses by itself
+    /// (R1, R3, R8: legacy, which the next changes flip); where a label
+    /// is taken (Go's and RPM's where they took one, R10), and whose
+    /// words a refusal is in (the server's at the notes the server
+    /// writes at a repository's address, and at the formats whose
+    /// handlers were refused in them); and a credential of the format's.
+    #[test]
+    fn rights_every_format_declares_its_routes() {
+        use pkgpod_proto::Need;
+        use pkgpod_proto::route::{Credential, Words};
+        // A hosted repository's `method path`: what answers it, what it
+        // needs, its label, its words and its credential (`-`: none).
+        const ROUTES: &str = "
+            cargo GET / protocol read none server -
+            cargo HEAD / protocol read none server -
+            cargo GET /@first protocol read leading format -
+            cargo GET /index/config.json protocol read leading format -
+            cargo GET /@first/index/he/ll/hello protocol read leading format -
+            cargo PUT /api/v1/crates/new protocol write leading format -
+            cargo PUT /@first/api/v1/crates/new protocol write leading format -
+            cargo POST /api/v1/crates/new protocol read leading format -
+            cargo DELETE /api/v1/crates/a/1.0.0/yank protocol write leading format -
+            cargo PUT /api/v1/crates/a/1.0.0/unyank protocol write leading format -
+            cargo PUT /api/v1/crates/a/1.0.0/yank protocol read leading format -
+            cargo DELETE /api/v1/crates/a/1.0.0/unyank protocol read leading format -
+            cargo PUT /api/v1/crates/a/owners protocol read leading format -
+            composer GET / protocol read leading server -
+            composer GET /@first/p2/acme/hello.json protocol read leading server -
+            composer PUT /x.zip tree write none server -
+            conan GET / protocol read none server -
+            conan GET /@first protocol read leading format token
+            conan GET /v1/ping protocol read leading format token
+            conan GET /v2/users/authenticate protocol read leading format token
+            conan POST /v2/conans/a protocol read leading format token
+            conan PUT /v2/conans/a/1.0/_/_/revisions/r/files/f protocol own leading format token
+            conan DELETE /@first/v2/conans/a/1.0/_/_ protocol own leading format token
+            galaxy GET / protocol read leading format -
+            galaxy GET /@first/api/v3/collections/t/h/ protocol read leading format -
+            galaxy POST /api/v3/artifacts/collections/ protocol own leading format -
+            galaxy POST /@first/api/v3/artifacts/collections protocol own leading format -
+            galaxy PUT /api/v3/artifacts/collections protocol read leading format -
+            gems POST /api/v1/gems protocol write none format -
+            gems DELETE /api/v1/gems/yank protocol write none format -
+            gems GET /api/v1/gems tree read leading server -
+            go GET / protocol read none server -
+            go GET /@first/example.com/m/@v/list protocol read leading server -
+            go GET /example.com/m/@v/list protocol read none server -
+            go GET /@v/list protocol read none server -
+            go HEAD /@latest protocol read none server -
+            go GET /@latest/x protocol read none server -
+            go GET /@first protocol read none server -
+            go PUT /x tree write none server -
+            helm GET /api/charts protocol read none format -
+            helm HEAD /api/charts/web protocol read none format -
+            helm POST /api/charts protocol write none format -
+            helm PUT /api/charts protocol write none format -
+            helm DELETE /api/charts/web/0.1.0 protocol write none format -
+            npm GET / protocol read none server -
+            npm GET /hello protocol read none format -
+            npm GET /@acme/lib protocol read none format -
+            npm PUT /hello protocol write none format -
+            npm PUT /@acme/lib protocol write none format -
+            npm PUT /hello/-rev/1-abc protocol own none format -
+            npm DELETE /@acme/lib/-rev/1-abc protocol own none format -
+            npm DELETE /hello/-/hello-1.0.0.tgz/-rev/1-abc protocol write none format -
+            npm DELETE /hello protocol read none format -
+            npm POST /hello protocol read none format -
+            npm GET /-/whoami protocol login none format -
+            npm PUT /-/whoami protocol login none format -
+            npm GET /-/ping protocol read none format -
+            npm GET /-/label/first/hello protocol read none format -
+            npm GET /-/package/hello/dist-tags protocol read none format -
+            npm PUT /-/package/hello/dist-tags/beta protocol write none format -
+            npm DELETE /-/package/@acme/lib/dist-tags/beta protocol write none format -
+            npm GET /-/package/hello/dist-tags/beta protocol read none format -
+            npm POST /-/npm/v1/security/audits/quick protocol read none format -
+            nuget GET / protocol read none server -
+            nuget GET /@first protocol own leading format key
+            nuget GET /index.json protocol own leading format key
+            nuget PUT /api/v2/package protocol own leading format key
+            nuget DELETE /@first/api/v2/package/a/1.0.0 protocol own leading format key
+            oci GET / protocol read none server -
+            oci PUT /x protocol read none server -
+            pub GET / protocol read none server -
+            pub GET /@first protocol read leading format -
+            pub GET /api/packages/hello protocol read leading format -
+            pub GET /api/packages/versions/new protocol own leading format -
+            pub GET /@first/api/packages/versions/new protocol own leading format -
+            pub HEAD /api/packages/versions/new protocol read leading format -
+            pub POST /api/packages/versions/upload protocol own leading format -
+            pub GET /api/packages/versions/finalize protocol read leading format -
+            rpm GET /el9.repo protocol read none server -
+            rpm HEAD /@first/el9.repo protocol read leading server -
+            rpm GET /@el9.repo protocol read none server -
+            swift GET / protocol read none server -
+            swift GET /@first protocol read leading format -
+            swift POST / protocol read leading format -
+            swift POST /login protocol read leading format -
+            swift GET /team/hello protocol read leading format -
+            swift PUT /team/hello/1.0.0 protocol own leading format -
+            swift PUT /@first/team/hello/1.0.0 protocol own leading format -
+            swift PUT /team/hello protocol read leading format -
+            terraform GET / protocol read leading server signed
+            terraform GET /@first/v1/modules/t/n/s/versions protocol read leading server signed
+            terraform GET /v1/modules/t/n/s/1.0.0/download protocol read leading server signed
+            terraform PUT /x tree write none server -
+        ";
+        let reg = crate::registry::get();
+        let mut formats = std::collections::BTreeSet::new();
+        for line in ROUTES.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let [
+                format,
+                method,
+                path,
+                handler,
+                need,
+                label,
+                words,
+                credential,
+            ] = f[..]
+            else {
+                panic!("{line}");
+            };
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let rel = segments(path).unwrap();
+            let (h, r) = routed(reg, &repo_of("r", format, Kind::Hosted), &method, &rel);
+            let need = match need {
+                "read" => Need::READ,
+                "write" => Need::WRITE,
+                "own" => Need::OWN,
+                "login" => Need::READ.logged_in(),
+                _ => panic!("{line}"),
+            };
+            let label = match label {
+                "none" => Label::None,
+                "leading" => Label::Leading,
+                _ => panic!("{line}"),
+            };
+            let words = match words {
+                "format" => Words::Format,
+                "server" => Words::Server,
+                _ => panic!("{line}"),
+            };
+            let credential = match credential {
+                "-" => None,
+                "signed" => Some(Credential::Signed),
+                "key" => Some(Credential::ApiKey("x-nuget-apikey")),
+                "token" => Some(Credential::PresentedToken),
+                _ => panic!("{line}"),
+            };
+            assert_eq!(which(h), handler, "{line}");
+            assert_eq!(
+                (r.need, r.label, r.words, r.credential),
+                (need, label, words, credential),
+                "{line}"
+            );
+            // A key read by the handler changes who asks after the
+            // dispatch looked: only a route whose handler refuses by
+            // itself may say it has one (R8).
+            if matches!(r.credential, Some(Credential::ApiKey(_))) {
+                assert!(r.need.own(), "{line}: a key on a gated route");
+            }
+            if handler == "protocol" {
+                formats.insert(format);
+            }
+        }
+        // Every format with a protocol is here.
+        let served: std::collections::BTreeSet<&str> = reg
+            .rows()
+            .iter()
+            .map(|r| r.format.id())
+            .filter(|f| *f != crate::registry::probe::ID && reg.serving(f).is_some())
+            .collect();
+        assert_eq!(formats, served);
+        // The formats whose refusals the gate words in their own: the
+        // registry holds their words.
+        let seen = |r: pkgpod_proto::body::Response| {
+            let ct = r.headers().get(header::CONTENT_TYPE).cloned();
+            let b = futures_util::FutureExt::now_or_never(pkgpod_proto::body::to_bytes(
+                r.into_body(),
+                1 << 16,
+            ))
+            .expect("ready")
+            .unwrap();
+            (ct, b)
+        };
+        for format in [
+            "cargo", "conan", "galaxy", "gems", "helm", "npm", "pub", "swift",
+        ] {
+            let at = repo_of("r", format, Kind::Hosted);
+            let refused = pkgpod_proto::Refused {
+                why: pkgpod_proto::Refusal::Unauthenticated,
+                repo: &at,
+                name: "r",
+            };
+            assert_ne!(
+                seen(reg.refusals(format).refusal(&refused)),
+                seen(pkgpod_proto::refuse::server(&refused)),
+                "{format}: its refusals in the server's words"
+            );
+        }
+    }
+
+    /// The protocols' glue refuses nothing and takes no label by
+    /// itself: the dispatch does, from the routes' declarations.
+    #[test]
+    fn rights_the_glue_neither_refuses_nor_takes_labels() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/protocols");
+        let mut files = Vec::new();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+            } else {
+                files.push(p);
+            }
+        }
+        assert!(files.len() > 10, "{files:?}");
+        for f in files {
+            let s = std::fs::read_to_string(&f).unwrap();
+            for call in ["deny(", "take_label(", "strip_prefix('@')"] {
+                assert!(!s.contains(call), "{}: {call}", f.display());
+            }
+        }
+    }
+
+    /// The words the formats' handlers refused in are their refusal
+    /// hooks' now, the answers of today as the corpus (tools/replay)
+    /// records them, but the headers the server adds (the date; Vary
+    /// and a private Cache-Control where the answer may not be shared):
+    /// a 401 with the format's challenge or none (helm's, conan's: R5),
+    /// a logged-in caller without a role told the server's plain 404 at
+    /// Galaxy and Swift (R2), cargo's proxies and groups the server's
+    /// words.
+    #[test]
+    fn rights_formats_word_their_refusals_as_today() {
+        use pkgpod_proto::Refusal::*;
+        // request | refusal | repository | kind | status | headers but
+        // the length | body (`\n` a newline)
+        const ROWS: &str = r#"
+            cargo cpriv/index/config.json anon | Unauthenticated | cpriv | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Cargo | {"errors":[{"detail":"authentication required"}]}
+            cargo cpriv HEAD noone | Hidden | cpriv | hosted | 404 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"not found"}]}
+            cargo publish cpub noone | Forbidden | cpub | hosted | 403 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"no write access to cpub"}]}
+            cargo publishes refused anon | LabelReadOnly | cpub | hosted | 405 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"a labelled version is read-only"}]}
+            cargo publish cproxy anon | ReadThrough | cproxy | proxy | 405 | allow: GET, HEAD; content-type: text/plain; charset=utf-8 | cproxy is a proxy: it is read only\n
+            cargo group cgroup HEAD index anon | Unauthenticated | cgroup | group | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | Unauthorized
+            cargo group cgroup HEAD index noone | Hidden | cgroup | group | 404 | content-type: text/plain; charset=utf-8 | Not Found
+            conan kpriv/@first anon | Unauthenticated | kpriv | hosted | 401 | content-type: text/plain | log in: conan remote login <remote> token -p <token>
+            conan upload kpub noone | Forbidden | kpub | hosted | 403 | content-type: text/plain | no write access to kpub
+            galaxy galpriv anon | Unauthenticated | galpriv | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Token realm="pkgpod" | {"errors":[{"status":"401","code":"invalid","title":"authentication required"}]}
+            galaxy galpriv HEAD root noone | Hidden | galpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
+            galaxy publish galpub noone | Forbidden | galpub | hosted | 403 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"403","code":"invalid","title":"no write access to galpub"}]}
+            galaxy labelled noone | LabelReadOnly | galpub | hosted | 405 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"405","code":"invalid","title":"a labelled version is read-only"}]}
+            gems push gempub anon | Unauthenticated | gempub | hosted | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | authentication required
+            gems push gempriv noone | Hidden | gempriv | hosted | 404 | content-type: text/plain; charset=utf-8 | not found
+            gems push gempub noone | Forbidden | gempub | hosted | 403 | content-type: text/plain; charset=utf-8 | no write access to gempub
+            helm hpriv/api/charts anon | Unauthenticated | hpriv | hosted | 401 | content-type: application/json | {"error":"not allowed"}
+            helm hpriv/api/charts noone | Hidden | hpriv | hosted | 404 | content-type: application/json | {"error":"not allowed"}
+            helm push hpub noone | Forbidden | hpub | hosted | 403 | content-type: application/json | {"error":"not allowed"}
+            pub dartpriv/api/packages/hello_pk anon | Unauthenticated | dartpriv | hosted | 401 | cache-control: no-cache; content-type: application/vnd.pub.v2+json; www-authenticate: Bearer realm="pub", message="use a pkgpod token: dart pub token add <url>" | {"error":{"code":"401","message":"authentication required"}}
+            pub dartpriv/api/packages/hello_pk noone | Hidden | dartpriv | hosted | 404 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"404","message":"not found"}}
+            pub dartpub/api/packages/versions/new noone | Forbidden | dartpub | hosted | 403 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"403","message":"no write access to dartpub"}}
+            pub dartpub/@first/api/packages/versions/new noone | LabelReadOnly | dartpub | hosted | 405 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"405","message":"a labelled version is read-only"}}
+            swift swpriv/@first/ anon | Unauthenticated | swpriv | hosted | 401 | content-type: application/problem+json; content-version: 1; www-authenticate: Bearer realm="pkgpod" | {"detail":"authentication required"}
+            swift swpriv HEAD root noone | Hidden | swpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
+            swift publish swpub noone | Forbidden | swpub | hosted | 403 | content-type: application/problem+json; content-version: 1 | {"detail":"no write access to swpub"}
+            swift publish labelled swpub anon | LabelReadOnly | swpub | hosted | 405 | content-type: application/problem+json; content-version: 1 | {"detail":"a labelled version is read-only"}
+        "#;
+        let reg = crate::registry::get();
+        for line in ROWS.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let f: Vec<&str> = line.split(" | ").collect();
+            let [case, why, name, kind, status, headers, body] = f[..] else {
+                panic!("{line}");
+            };
+            let format = case.split(' ').next().unwrap();
+            let why = match why {
+                "Unauthenticated" => Unauthenticated,
+                "Hidden" => Hidden,
+                "Forbidden" => Forbidden,
+                "LabelReadOnly" => LabelReadOnly,
+                "ReadThrough" => ReadThrough,
+                _ => panic!("{line}"),
+            };
+            let at = repo_of(name, format, Kind::parse(kind).unwrap());
+            let r = pkgpod_proto::refuse::refuse(
+                reg.refusals(format),
+                &pkgpod_proto::Refused {
+                    why,
+                    repo: &at,
+                    name,
+                },
+            );
+            let st = r.status().as_u16();
+            let mut got: Vec<(String, String)> = r
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+                .collect();
+            let b = futures_util::FutureExt::now_or_never(pkgpod_proto::body::to_bytes(
+                r.into_body(),
+                1 << 16,
+            ))
+            .expect("ready")
+            .unwrap();
+            let b = String::from_utf8(b.to_vec()).unwrap();
+            got.push(("content-length".into(), b.len().to_string()));
+            got.sort();
+            // A header's value may hold "; " (charset=), never ": ".
+            let mut want: Vec<(String, String)> = Vec::new();
+            for h in headers.split("; ") {
+                match h.split_once(": ") {
+                    Some((k, v)) => want.push((k.into(), v.into())),
+                    None => want.last_mut().unwrap().1.push_str(&format!("; {h}")),
+                }
+            }
+            let body = body.replace("\\n", "\n");
+            want.push(("content-length".into(), body.len().to_string()));
+            want.sort();
+            assert_eq!(
+                (st, got, b),
+                (status.parse::<u16>().unwrap(), want, body),
+                "{case}"
+            );
+        }
+    }
+
     /// A declared route of a format's protocol, through the dispatch:
     /// the gate refuses in the format's words, with its challenge, but
     /// where the route says the server's; a label is taken for a caller
     /// with a role, its version handed on, and one not there is not
     /// found; a write to a label is refused before the role; a legacy
-    /// route reaches its handler whoever asks.
+    /// route reaches its handler whoever asks. A signed URL lets a
+    /// caller without a role read what it signs, its label taken (the
+    /// path signed is the one asked, label and all); a caller with a
+    /// role has no signature looked at.
     #[tokio::test(flavor = "multi_thread")]
     async fn rights_dispatch_gates_a_declared_protocol_route() {
         let d = tempfile::tempdir().unwrap();
@@ -2554,24 +2893,108 @@ mod tests {
                 Some(pkgpod_proto::refuse::BASIC),
                 "Unauthorized",
             ),
+            (
+                "signed, no role, anonymous",
+                None,
+                false,
+                Method::GET,
+                "signed/a?sig=signed/a",
+                200,
+                None,
+                "GET /signed/a label None version Some(1)",
+            ),
+            (
+                "signed, no role, logged in",
+                None,
+                true,
+                Method::GET,
+                "signed/a?sig=signed/a",
+                200,
+                None,
+                "GET /signed/a label None version Some(1)",
+            ),
+            (
+                "signed badly",
+                None,
+                false,
+                Method::GET,
+                "signed/a?sig=signed/b",
+                401,
+                Some(probe),
+                "probe Unauthenticated",
+            ),
+            (
+                "signed badly, logged in",
+                None,
+                true,
+                Method::GET,
+                "signed/a?sig=",
+                404,
+                None,
+                "probe Hidden",
+            ),
+            (
+                "signed at a label",
+                None,
+                false,
+                Method::GET,
+                "@first/signed/a?sig=@first/signed/a",
+                200,
+                None,
+                "GET /signed/a label Some(\"@first\") version Some(1)",
+            ),
+            (
+                "signed without the label",
+                None,
+                false,
+                Method::GET,
+                "@first/signed/a?sig=signed/a",
+                401,
+                Some(probe),
+                "probe Unauthenticated",
+            ),
+            (
+                "signed at a label not there",
+                None,
+                false,
+                Method::GET,
+                "@nope/signed/a?sig=@nope/signed/a",
+                404,
+                None,
+                "Not Found",
+            ),
+            (
+                "a reader's signature, not looked at",
+                r,
+                false,
+                Method::GET,
+                "@first/signed/a?sig=x",
+                200,
+                None,
+                "GET /signed/a label Some(\"@first\") version Some(1)",
+            ),
         ];
+        use std::sync::atomic::Ordering::SeqCst;
+        let checked = &crate::registry::probe::SIGNED;
         for (case, role, logged_in, method, path, status, challenge, body) in rows {
+            let before = checked.load(SeqCst);
             let caller = if *logged_in {
                 ann.clone()
             } else {
                 Caller::anonymous()
             };
+            let (p, _) = path.split_once('?').unwrap_or((path, ""));
             let at = At {
                 version: served.current.clone(),
                 label: None,
                 served: served.clone(),
                 role: *role,
                 caller,
-                rel: segments(path).unwrap(),
+                rel: segments(p).unwrap(),
                 base: vec!["pr".into()],
                 route: None,
                 host: "h".into(),
-                raw_path: format!("/pr/{path}"),
+                raw_path: format!("/pr/{p}"),
             };
             let req = Request::builder()
                 .method(method.clone())
@@ -2595,6 +3018,13 @@ mod tests {
                 ),
                 (*status, *challenge, *body),
                 "{case}: {method} /{path}"
+            );
+            let looked = checked.load(SeqCst) > before;
+            let signed = p.split('/').any(|s| s == "signed");
+            assert_eq!(
+                looked,
+                signed && role.is_none(),
+                "{case}: signature looked at"
             );
         }
     }

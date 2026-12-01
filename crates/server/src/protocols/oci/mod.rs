@@ -14,9 +14,11 @@ use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use futures_util::future::BoxFuture;
+use pkgpod_engine::Kind;
+use pkgpod_proto::Route;
 
 use crate::App;
-use crate::serving::{At, client_note, deny};
+use crate::serving::{At, client_note, note_route};
 
 pub use pkgpod_oci::protocol::{Fetch, Fetched, Host, Names, State, Upstream, handle, pin_closure};
 pub(crate) use upstream::Registries;
@@ -56,6 +58,12 @@ impl crate::registry::Serve for Serving {
         true
     }
 
+    /// Whatever the method, the note (a 404 below the address): a
+    /// read, refused in the server's words.
+    fn route(&self, _: &Method, _: &[String], _: Kind) -> Route {
+        note_route()
+    }
+
     fn serve(&self, app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response> {
         Box::pin(Serving::answer(app, at, req))
     }
@@ -65,17 +73,12 @@ impl Serving {
     async fn answer(_app: Arc<App>, at: At, _req: Request) -> Response {
         let At {
             served,
-            role,
-            caller,
             rel,
             base,
             host,
             ..
         } = at;
         // Images go by /v2/; the stored tree is not for browsing.
-        if role.is_none() {
-            return deny(&caller);
-        }
         let at = if base.is_empty() {
             host.clone()
         } else {

@@ -7,10 +7,11 @@
 //! done by the time the upload answers). A label is a read-only server
 //! at `<repo>/@<label>/`.
 //!
-//! The server answers a logged-in caller with no role and an unknown
-//! label itself, finds the label and the address the client reads the
-//! repository at, and hands the request here; what it needs of the
-//! server comes through pkgpod-proto's [`Host`].
+//! The server takes the label and finds the address the client reads
+//! the repository at, refuses what the rights its routes declare
+//! ([`route`]) do not let on, in the API's words ([`Refusals`]), and
+//! hands the request here; what it needs of the server comes through
+//! pkgpod-proto's [`Host`].
 
 use std::sync::Arc;
 
@@ -22,7 +23,8 @@ use pkgpod_engine::{RepoInfo, Upload, Version};
 use pkgpod_proto::body::{self, Body, Request, Response};
 use pkgpod_proto::form::{Field, Form};
 use pkgpod_proto::host::Host;
-use pkgpod_proto::{Caller, Role};
+use pkgpod_proto::route::{Label, Route, unlabelled};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
 use serde_json::{Value, json};
 
 fn reply(st: StatusCode, v: Value) -> Response {
@@ -41,6 +43,54 @@ fn error(st: StatusCode, m: impl Into<String>) -> Response {
     reply(
         st,
         json!({"errors": [{"status": st.as_str(), "code": code, "title": m.into()}]}),
+    )
+}
+
+/// What a request declares to the server's rights gate, by its method
+/// and its path (past a label, which every route takes): reads, but a
+/// publish, legacy: its handler refuses an anonymous reader 403 by
+/// itself, and a caller without a role as the gate would (R1, which
+/// the next change flips to [`Need::WRITE`]).
+pub fn route(method: &Method, rel: &[String]) -> Route {
+    let r: Vec<&str> = unlabelled(rel).iter().map(String::as_str).collect();
+    let need = match (method, r.as_slice()) {
+        (&Method::POST, ["api", "v3", "artifacts", "collections"]) => Need::OWN,
+        _ => Need::READ,
+    };
+    Route::new(need).label(Label::Leading)
+}
+
+/// The API's words for the gate's refusals: its errors, a 401 with its
+/// Token challenge; but a logged-in caller without a role is told the
+/// server's plain 404 (R2).
+pub struct Refusals;
+
+impl Refuse for Refusals {
+    fn challenge(&self, _repo: &RepoInfo) -> Option<&'static str> {
+        Some("Token realm=\"pkgpod\"")
+    }
+
+    fn refusal(&self, r: &Refused<'_>) -> Response {
+        let st = pkgpod_proto::refuse::status(r.why);
+        match r.why {
+            Refusal::Unauthenticated => error(st, "authentication required"),
+            Refusal::Forbidden => error(st, format!("no write access to {}", r.repo.name)),
+            Refusal::LabelReadOnly => error(st, "a labelled version is read-only"),
+            Refusal::Hidden | Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
+        }
+    }
+}
+
+/// The refusal `why` of a request of `a`, in the API's words, by its
+/// handler (at its legacy route).
+fn refused(a: &Ask, why: Refusal) -> Response {
+    pkgpod_proto::refuse::refuse(
+        &Refusals,
+        &Refused {
+            why,
+            repo: &a.repo,
+            name: &a.repo.name,
+        },
     )
 }
 
@@ -90,15 +140,17 @@ async fn versions(
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
+    // A caller without a role reaches here at the legacy publish only
+    // (R1): the gate refused them any other request first.
     if a.role.is_none() {
-        let mut r = error(StatusCode::UNAUTHORIZED, "authentication required");
-        if a.caller.anonymous() {
-            r.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Token realm=\"pkgpod\""),
-            );
-        }
-        return r;
+        return refused(
+            &a,
+            if a.caller.anonymous() {
+                Refusal::Unauthenticated
+            } else {
+                Refusal::Hidden
+            },
+        );
     }
     let method = req.method().clone();
     let r: Vec<&str> = a.rel.iter().map(String::as_str).collect();
@@ -231,16 +283,11 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         }
         (&Method::POST, ["api", "v3", "artifacts", "collections"]) => {
             if a.labelled {
-                return error(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "a labelled version is read-only",
-                );
+                return refused(&a, Refusal::LabelReadOnly);
             }
+            // An anonymous reader too (R1).
             if a.role < Some(Role::Write) {
-                return error(
-                    StatusCode::FORBIDDEN,
-                    format!("no write access to {}", a.repo.name),
-                );
+                return refused(&a, Refusal::Forbidden);
             }
             upload(&app, &a, req).await
         }

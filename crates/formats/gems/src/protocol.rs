@@ -5,19 +5,21 @@
 //! bundler read (the compact index, gems, quick gemspecs) is the served
 //! tree.
 //!
-//! The server finds who asks and their role, asks [`is_api`] of the
-//! path as it came (a labelled one is not the API), and hands the
-//! request here; what it needs of the server comes through
+//! The server asks [`is_api`] of the path as it came (a labelled one is
+//! not the API), and hands the request here once the rights its route
+//! declares ([`API`]) let it on, its refusals in the API's words
+//! ([`Refusals`]); what it needs of the server comes through
 //! pkgpod-proto's [`Host`].
 
 use std::sync::Arc;
 
-use http::{HeaderValue, Method, StatusCode, header};
+use http::{Method, StatusCode};
 use pkgpod_engine::{RepoInfo, Upload};
 use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::host::Host;
 use pkgpod_proto::reply::text;
-use pkgpod_proto::{Caller, Role};
+use pkgpod_proto::route::Route;
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused};
 
 /// Whether `rel` (with `method`) is the API's.
 pub fn is_api(method: &Method, rel: &[String]) -> bool {
@@ -28,32 +30,34 @@ pub fn is_api(method: &Method, rel: &[String]) -> bool {
     )
 }
 
-/// A request to the API: the repository, who asks and their role on it.
+/// What the API's requests declare to the server's rights gate: each
+/// writes. Its paths take no label.
+pub const API: Route = Route::new(Need::WRITE);
+
+/// The API's words for the gate's refusals, in plain text, a 401 with
+/// the server's challenge.
+pub struct Refusals;
+
+impl Refuse for Refusals {
+    fn refusal(&self, r: &Refused<'_>) -> Response {
+        let st = pkgpod_proto::refuse::status(r.why);
+        match r.why {
+            Refusal::Unauthenticated => text(st, "authentication required"),
+            // Without a right: as if it were not there.
+            Refusal::Hidden => text(st, "not found"),
+            Refusal::Forbidden => text(st, format!("no write access to {}", r.repo.name)),
+            Refusal::ReadThrough | Refusal::LabelReadOnly => pkgpod_proto::refuse::server(r),
+        }
+    }
+}
+
+/// A request to the API: the repository and who asks.
 pub struct Ask {
     pub repo: RepoInfo,
     pub caller: Caller,
-    pub role: Option<Role>,
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
-    if a.role < Some(Role::Write) {
-        if a.caller.anonymous() {
-            let mut r = text(StatusCode::UNAUTHORIZED, "authentication required");
-            r.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Basic realm=\"pkgpod\""),
-            );
-            return r;
-        }
-        // Without a right: as if it were not there.
-        if a.role.is_none() {
-            return text(StatusCode::NOT_FOUND, "not found");
-        }
-        return text(
-            StatusCode::FORBIDDEN,
-            format!("no write access to {}", a.repo.name),
-        );
-    }
     let actor = a.caller.name().to_string();
     if req.method() == Method::POST {
         let (sha256, size) = match app

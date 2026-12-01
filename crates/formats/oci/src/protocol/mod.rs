@@ -367,6 +367,9 @@ pub async fn handle(
             )
         });
     };
+    // A name that is not an image's, before the rights (R7): it tells
+    // an outsider the repository is there, which the next change
+    // refuses first.
     if crate::check_name(&image).is_err() {
         return Some(oci_err(
             StatusCode::BAD_REQUEST,

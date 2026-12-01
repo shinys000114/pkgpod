@@ -6,11 +6,12 @@
 //! ([`Credential`]) and whose words its refusals are in ([`Words`]).
 //!
 //! Some declarations keep an answer of today that the rule would give
-//! otherwise: a handler that refuses by itself ([`Need::OWN`]) or reads
-//! its label itself ([`Label::Own`]), the server's words where the
-//! format has its own ([`Words::Server`]). Each is a named row of the
-//! rights tests below (R1 to R10), which a later change flips to the
-//! rule on purpose.
+//! otherwise: a handler that refuses by itself ([`Need::OWN`]), the
+//! server's words where the format has its own ([`Words::Server`]), a
+//! format's words that are the server's for one refusal
+//! ([`crate::refuse::Refuse`]). Each is a named row of the rights tests
+//! below (R1 to R10), which a later change flips to the rule on
+//! purpose.
 
 use crate::gate::{Gate, Need, Role};
 use crate::refuse::{Refuse, Server};
@@ -27,10 +28,23 @@ pub enum Label {
     /// request of theirs, so whether a label is there is not told to
     /// them. A label that is not there: the route is not there (404).
     Leading,
-    /// Legacy: the handler reads the label itself, after the rights
-    /// (Terraform, Composer, Go and RPM's repository files, R10; NuGet,
-    /// with the role before its key, R8).
+    /// Legacy: the handler reads the label itself. No format's route
+    /// does any more: Terraform's, Composer's, Go's and RPM's labels
+    /// are [`Label::Leading`]'s where they took one (R10), NuGet's too,
+    /// with the role from before its key (R8).
     Own,
+}
+
+/// The path a request names past a leading `@<label>` segment, as
+/// [`Label::Leading`] answers it to a caller with a role: a format
+/// matches its routes on it, as its handler matches what it is handed.
+/// To a caller without one the label stays, but any route refuses them
+/// alike (or its handler does, at a legacy one).
+pub fn unlabelled(rel: &[String]) -> &[String] {
+    match rel.first() {
+        Some(f) if f.starts_with('@') => &rel[1..],
+        _ => rel,
+    }
 }
 
 impl Label {
@@ -45,17 +59,22 @@ impl Label {
 }
 
 /// A credential a format's clients send of their own, besides the
-/// server's Authorization.
+/// server's Authorization. The dispatch checks a signed URL; the
+/// others are still read by the format (a key by its handler, at its
+/// legacy routes only: who asks changes after the dispatch looked).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Credential {
     /// A token in this header, whose caller is the request's from then
-    /// on (NuGet's `X-NuGet-ApiKey`).
+    /// on (NuGet's `X-NuGet-ApiKey`), read by the handler (R8).
     ApiKey(&'static str),
     /// A signed URL (`?sig=`), which lets a caller without a role read
-    /// what it names (Terraform's module archives).
+    /// what it names (Terraform's module archives): checked by the
+    /// dispatch, over the path with its label, before the label is
+    /// taken; a good one is read for the label and the rule, and for
+    /// nothing else.
     Signed,
     /// A token given as the Basic password, which logging in gives back
-    /// (Conan).
+    /// (Conan), read by the server's glue.
     PresentedToken,
 }
 
@@ -293,7 +312,7 @@ mod tests {
             (
                 "R1",
                 "nuget push nupub anon",
-                own.label(Label::Own)
+                own.label(Label::Leading)
                     .credential(Credential::ApiKey("x-nuget-apikey")),
                 r,
                 true,
@@ -484,42 +503,40 @@ mod tests {
             "R5 npm npriv/-/package/hello/dist-tags anon"
         );
 
-        // R8: NuGet reads a label with the role before its key: whose
-        // role is the key's alone does not reach the label (404
-        // today); flipped, the key first, then the label.
+        // R8: NuGet's routes are legacy (its handler reads its key),
+        // and the dispatch takes their label with the role from before
+        // the key: whose role is the key's alone does not reach the
+        // label (404 today); flipped, the key first, then the label.
         let p = rel("@first/index.json");
         let nuget = own
-            .label(Label::Own)
+            .label(Label::Leading)
             .credential(Credential::ApiKey("x-nuget-apikey"));
-        assert_eq!(nuget.label.of(&p, r), None, "R8");
+        assert!(nuget.need.own(), "R8");
         assert_eq!(
-            Label::Leading.of(&p, None),
+            nuget.label.of(&p, None),
             None,
             "R8 nuget key rtoken /nupriv/@first/index.json noone"
         );
-        assert_eq!(Label::Leading.of(&p, r), Some("first"), "R8 flipped");
+        assert_eq!(nuget.label.of(&p, r), Some("first"), "R8 flipped");
 
         // R9: a refused request's body is read first at a proxy and a
         // group only.
         assert!(!drains(Hosted) && !drains(Mirror), "R9");
         assert!(drains(Proxy) && drains(Group), "R9");
 
-        // R10: Terraform, Composer, Go and RPM read their label
-        // themselves, after the rights, where the gate reads none.
-        // Terraform's and Composer's read is Leading's: flipped, the
-        // gate's, the same.
-        for f in ["terraform", "composer", "go", "rpm"] {
-            let p = rel("@first/x");
-            assert_eq!(Label::Own.of(&p, w), None, "R10 {f}");
-        }
+        // R10 (done): Terraform, Composer, Go and RPM read their label
+        // themselves, after the rights; now the dispatch does
+        // (Leading), with the same answers: the label of a caller with
+        // a role, others refused first as before.
         for f in ["terraform", "composer"] {
             let p = rel("@first/x");
-            assert_eq!(Label::Leading.of(&p, w), Some("first"), "R10 {f} flipped");
+            assert_eq!(Label::Leading.of(&p, w), Some("first"), "R10 {f}");
+            assert_eq!(Label::Leading.of(&p, None), None, "R10 {f}");
         }
-        // Go's takes a leading `@x` only with more after it and but its
+        // Go's took a leading `@x` only with more after it and but its
         // protocol's `@v` and `@latest`; RPM's only before the group's
-        // `<group>.repo`. Leading, as it is, takes these too: their flip
-        // needs it to leave them.
+        // `<group>.repo`. Leading, as it is, takes these too: their
+        // routes there take none (Label::None), the others Leading's.
         for (f, p) in [
             ("go", "@v/list"),
             ("go", "@latest"),
@@ -530,6 +547,7 @@ mod tests {
                 Label::Leading.of(&rel(p), w).is_some(),
                 "R10 {f} {p}: Leading takes what {f} leaves"
             );
+            assert_eq!(Label::None.of(&rel(p), w), None, "R10 {f} {p}");
         }
         for (f, p) in [("go", "@first/m/@v/list"), ("rpm", "@first/el9.repo")] {
             assert_eq!(Label::Leading.of(&rel(p), w), Some("first"), "R10 {f} {p}");
@@ -546,6 +564,11 @@ mod tests {
         assert_eq!(Label::Leading.of(&rel("a/@stable"), r), None);
         assert_eq!(Label::Leading.of(&[], r), None);
         assert_eq!(Label::None.of(&rel("@stable/a"), r), None);
+        // What a route is matched on: the rest, past the label.
+        assert_eq!(unlabelled(&rel("@stable/a/b")), rel("a/b"));
+        assert_eq!(unlabelled(&rel("a/@b")), rel("a/@b"));
+        assert_eq!(unlabelled(&rel("@")), Vec::<String>::new());
+        assert_eq!(unlabelled(&[]), Vec::<String>::new());
     }
 
     #[test]

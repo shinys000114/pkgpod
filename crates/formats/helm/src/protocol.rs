@@ -7,8 +7,10 @@
 //! api/charts/<name>/<version>`. What helm reads (index.yaml, charts) is
 //! the served tree.
 //!
-//! The server hands here the requests [`is_api`] says are the API's;
-//! what it needs of the server comes through pkgpod-proto's [`Host`].
+//! The server hands here the requests [`is_api`] says are the API's,
+//! once the rights their routes declare ([`route`]) let them on, and
+//! words its refusals in the API's ([`Refusals`]); what it needs of
+//! the server comes through pkgpod-proto's [`Host`].
 
 use std::sync::Arc;
 
@@ -19,7 +21,8 @@ use pkgpod_engine::{RepoInfo, Upload, Version};
 use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::form::Form;
 use pkgpod_proto::host::Host;
-use pkgpod_proto::{Caller, Role};
+use pkgpod_proto::route::Route;
+use pkgpod_proto::{Caller, Need, Refuse, Refused};
 use serde_json::{Map, Value, json};
 
 fn reply(st: StatusCode, v: Value) -> Response {
@@ -33,6 +36,31 @@ fn error(st: StatusCode, m: impl Into<String>) -> Response {
 /// Whether `rel` is the API's.
 pub fn is_api(rel: &[String]) -> bool {
     rel.len() >= 2 && rel[0] == "api" && rel[1] == "charts"
+}
+
+/// What a request of the API declares to the server's rights gate: a
+/// read needs read, anything else writes. Its path takes no label (a
+/// labelled one is not the API's).
+pub fn route(method: &Method) -> Route {
+    Route::new(if matches!(*method, Method::GET | Method::HEAD) {
+        Need::READ
+    } else {
+        Need::WRITE
+    })
+}
+
+/// The API's words for the gate's refusals: one for all, and a 401
+/// without a challenge (R5).
+pub struct Refusals;
+
+impl Refuse for Refusals {
+    fn challenge(&self, _repo: &RepoInfo) -> Option<&'static str> {
+        None
+    }
+
+    fn refusal(&self, r: &Refused<'_>) -> Response {
+        error(pkgpod_proto::refuse::status(r.why), "not allowed")
+    }
 }
 
 /// A chart version as ChartMuseum lists it: Chart.yaml, created, digest
@@ -66,7 +94,6 @@ pub struct Ask {
     /// The path below the repository, `api/charts` first.
     pub rel: Vec<String>,
     pub caller: Caller,
-    pub role: Option<Role>,
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
@@ -75,22 +102,8 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         current,
         rel,
         caller,
-        role,
     } = a;
     let method = req.method().clone();
-    let reading = method == Method::GET || method == Method::HEAD;
-    if role.is_none() || (!reading && role < Some(Role::Write)) {
-        // Logged in without a right: as if it were not there; a reader
-        // who may not write is refused.
-        let st = if caller.anonymous() {
-            StatusCode::UNAUTHORIZED
-        } else if role.is_none() {
-            StatusCode::NOT_FOUND
-        } else {
-            StatusCode::FORBIDDEN
-        };
-        return error(st, "not allowed");
-    }
     let r: Vec<&str> = rel[2..].iter().map(String::as_str).collect();
     match (&method, r.as_slice()) {
         (&Method::POST, []) => push(&app, &repo, &caller, req).await,

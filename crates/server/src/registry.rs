@@ -12,9 +12,8 @@ use axum::response::Response;
 use futures_util::future::BoxFuture;
 use pkgpod_engine::tree::Tree;
 use pkgpod_engine::{Format, Kind, RepoInfo};
-use pkgpod_proto::Need;
 use pkgpod_proto::refuse::{Refuse, Server};
-use pkgpod_proto::route::{Label, Route};
+use pkgpod_proto::route::Route;
 use pkgpod_proto::rules::{GroupRules, ProxyRules};
 use pkgpod_proto::tree::TreeRules;
 
@@ -30,11 +29,15 @@ pub(crate) trait Serve: Send + Sync {
     /// What a request it claims declares to the rights gate, which the
     /// dispatch reads before [`Serve::serve`] (see
     /// [`crate::serving::serve_repo`]), by its method and path in a
-    /// repository of kind `kind`. Unless the protocol says otherwise,
-    /// legacy: its handler refuses and reads its label itself, as it
-    /// does today ([`Need::OWN`], [`Label::Own`]).
-    fn route(&self, _method: &Method, _rel: &[String], _kind: Kind) -> Route {
-        Route::new(Need::OWN).label(Label::Own)
+    /// repository of kind `kind` (its label still on). Every protocol
+    /// says it: a route whose handler still refuses by itself says so
+    /// ([`pkgpod_proto::Need::OWN`]).
+    fn route(&self, method: &Method, rel: &[String], kind: Kind) -> Route;
+    /// Whether the query of a request whose route takes a signed URL
+    /// ([`pkgpod_proto::Credential::Signed`]) signs its path `rel` (its
+    /// label on) in `repo`: then a caller without a role may read it.
+    fn signed(&self, _app: &App, _repo: &RepoInfo, _rel: &[String], _query: &str) -> bool {
+        false
     }
     /// Answers a request it claims, which its route's declaration let
     /// on.
@@ -219,6 +222,7 @@ impl Registry {
                     .protocol(&p::cargo::Serving)
                     .proxy_rules(&pkgpod_cargo::rules::Rules)
                     .group_rules(&pkgpod_cargo::rules::Rules)
+                    .refusals(&pkgpod_cargo::protocol::Refusals)
                     .unlisted(),
                 Row::of(pkgpod_go::Go)
                     .protocol(&p::go::Serving)
@@ -231,6 +235,7 @@ impl Registry {
                     .tree(pkgpod_rpm::TREE),
                 Row::of(pkgpod_helm::Helm)
                     .protocol(&p::helm::Serving)
+                    .refusals(&pkgpod_helm::protocol::Refusals)
                     .tree(pkgpod_helm::TREE),
                 Row::of(pkgpod_maven::Maven)
                     .tree(pkgpod_maven::TREE)
@@ -238,6 +243,7 @@ impl Registry {
                     .group_rules(&pkgpod_maven::rules::Rules),
                 Row::of(pkgpod_gems::Gems)
                     .protocol(&p::gems::Serving)
+                    .refusals(&pkgpod_gems::protocol::Refusals)
                     .tree(pkgpod_gems::TREE),
                 Row::of(pkgpod_arch::Arch).tree(pkgpod_arch::TREE),
                 Row::of(pkgpod_nuget::Nuget)
@@ -250,6 +256,7 @@ impl Registry {
                 Row::of(pkgpod_cran::Cran).tree(pkgpod_cran::TREE),
                 Row::of(pkgpod_pub::Pub)
                     .protocol(&p::pub_api::Serving)
+                    .refusals(&pkgpod_pub::protocol::Refusals)
                     .unlisted(),
                 Row::of(pkgpod_ipk::Ipk).tree(pkgpod_ipk::TREE),
                 Row::of(pkgpod_terraform::Terraform)
@@ -258,12 +265,15 @@ impl Registry {
                     .host(HostClaim::TerraformDiscovery),
                 Row::of(pkgpod_galaxy::Galaxy)
                     .protocol(&p::galaxy::Serving)
+                    .refusals(&pkgpod_galaxy::protocol::Refusals)
                     .unlisted(),
                 Row::of(pkgpod_conan::Conan)
                     .protocol(&p::conan::Serving)
+                    .refusals(&pkgpod_conan::protocol::Refusals)
                     .unlisted(),
                 Row::of(pkgpod_swift::Swift)
                     .protocol(&p::swift::Serving)
+                    .refusals(&pkgpod_swift::protocol::Refusals)
                     .unlisted(),
             ],
         };
@@ -372,7 +382,7 @@ pub(crate) mod probe {
     use pkgpod_engine::{Format, Kind, RepoInfo};
     use pkgpod_proto::Need;
     use pkgpod_proto::refuse::{Refuse, Refused};
-    use pkgpod_proto::route::{Label, Route, Words};
+    use pkgpod_proto::route::{Credential, Label, Route, Words};
 
     use crate::App;
     use crate::serving::At;
@@ -405,8 +415,13 @@ pub(crate) mod probe {
     /// leading label names its version; a PUT writes, at a label too;
     /// a POST needs a login; a DELETE is legacy (its handler would
     /// refuse by itself); under `plain/`, a read refused in the
-    /// server's words.
+    /// server's words; a read with a `signed` segment may be signed,
+    /// its query `sig=<its path>` (how many were checked: [`SIGNED`]).
     pub(crate) struct Serving;
+
+    /// How many signatures the probe was asked to check.
+    pub(crate) static SIGNED: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
 
     impl crate::registry::Serve for Serving {
         fn claims(&self, _: &Method, _: &[String]) -> bool {
@@ -421,8 +436,16 @@ pub(crate) mod probe {
                 _ if rel.first().is_some_and(|f| f == "plain") => {
                     Route::new(Need::READ).words(Words::Server)
                 }
+                _ if rel.iter().any(|s| s == "signed") => Route::new(Need::READ)
+                    .label(Label::Leading)
+                    .credential(Credential::Signed),
                 _ => Route::new(Need::READ).label(Label::Leading),
             }
+        }
+
+        fn signed(&self, _app: &App, _repo: &RepoInfo, rel: &[String], query: &str) -> bool {
+            SIGNED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            query == format!("sig={}", rel.join("/"))
         }
 
         /// What it was handed: the method, the path left, the label

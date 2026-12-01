@@ -6,9 +6,10 @@
 //! the zips at `files/<vendor>/<package>/<version>.zip`, from the version
 //! asked (the current one, or a label's at `<repo>/@<label>/`).
 //!
-//! The server finds the label, checks who may read, says what the
-//! repository is at its address, takes uploads, and hands the request
-//! here; what it needs of it comes through pkgpod-proto's [`Host`].
+//! The server checks who may read and takes the label, as the
+//! repository's routes declare ([`ROUTE`]), says what the repository is
+//! at its address, takes uploads, and hands the request here; what it
+//! needs of it comes through pkgpod-proto's [`Host`].
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,9 +17,17 @@ use std::sync::Arc;
 use http::{HeaderValue, StatusCode, header};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
+use pkgpod_proto::Need;
 use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::host::Host;
+use pkgpod_proto::route::{Label, Route, Words};
 use serde_json::{Value, json};
+
+/// What a read declares to the server's rights gate: read, a leading
+/// `@<label>` naming the version, refused in the server's words.
+pub const ROUTE: Route = Route::new(Need::READ)
+    .label(Label::Leading)
+    .words(Words::Server);
 
 fn reply(v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(StatusCode::OK, &v);
