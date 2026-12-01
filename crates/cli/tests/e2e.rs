@@ -14089,11 +14089,11 @@ fn files_hosted() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 206, "the same content: the range");
     assert_eq!(r.bytes().unwrap().as_ref(), b"one, changed");
-    // Never over a directory, nor at a label's address, nor elsewhere
-    // than the URL says.
+    // Never over a directory, nor at a label's address (one not there:
+    // not found), nor elsewhere than the URL says.
     assert_eq!(put("tools", b"x").0, 409);
     assert_eq!(put("tools/v1/tool.tar.gz/inner", b"x").0, 409);
-    assert_eq!(put("@first/x", b"x").0, 400);
+    assert_eq!(put("@first/x", b"x").0, 404);
     assert_eq!(put("a/b?path=c/d", b"x").0, 400);
     // A write from a page of another site (a browser sends the credentials
     // it has, and where the page came from) is refused.
