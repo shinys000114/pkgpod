@@ -957,8 +957,12 @@ PARTS = [
     # holds each package's upload time (filelists.xml and other.xml hold
     # none: their entries stay). The primary's size is of its gzipped
     # bytes, which the run's times change by a few: masked to the same
-    # length, alike while its digits are as many (the sizes the corpus
-    # reads are 600 to 3700, none within 90 of a power of ten).
+    # length, alike while its digits are as many. The sizes the corpus
+    # reads are 633 to 3683, none within 90 of a power of ten (909 and
+    # 1119 are the nearest); versions of the run it does not read have
+    # primaries of 1004 to 1009 bytes (and 949 to 952, 1029 to 1036),
+    # whose digits a few bytes may change: a corpus that read one would
+    # find this repomd.xml's length to vary from run to run.
     ("rule", 190, ("rpm repodata of the run", "in a repomd.xml of an RPM group written in the "
                                               "run (its revision at or after the seed): the "
                                               "revision and timestamps (same length); the "
