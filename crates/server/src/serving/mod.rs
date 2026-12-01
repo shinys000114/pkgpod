@@ -471,7 +471,11 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         Hit::None => status(StatusCode::NOT_FOUND),
         Hit::Index(list) => {
             if method != Method::GET && method != Method::HEAD {
-                return status(StatusCode::METHOD_NOT_ALLOWED);
+                // Read only, as a group or a proxy is: it says so.
+                let mut r = status(StatusCode::METHOD_NOT_ALLOWED);
+                r.headers_mut()
+                    .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                return r;
             }
             // The repositories here, whatever their format, with what they
             // are and how to use them; a host's root has its page's notes.

@@ -14357,6 +14357,116 @@ fn host_pages() {
     );
 }
 
+/// A host's index lists the repositories its caller may read: another
+/// list to another caller at the same URL. A cache in between keeps it
+/// for no one else, whoever asked (a listener's root, a host's shared
+/// prefix), its HEAD as its GET.
+#[test]
+fn host_index_is_private_to_each_caller() {
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "hello",
+        "-f",
+        "files",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "acme",
+        "-f",
+        "files",
+        "-s",
+        "public=false",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "el9",
+        "-f",
+        "files",
+        "-s",
+        "public=true",
+        "-s",
+        "urls=http://pkgs.test/dnf/el9/",
+    ])
+    .unwrap();
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let ask = |m: reqwest::Method, host: Option<&str>, path: &str, login: bool| {
+        let mut r = c.request(m, s.url(path));
+        if let Some(h) = host {
+            r = r.header("host", h);
+        }
+        if login {
+            r = r.basic_auth("admin", Some(pw.trim()));
+        }
+        seen(r.send().unwrap())
+    };
+    // The list is the caller's.
+    let anon = ask(reqwest::Method::GET, None, "/", false);
+    let admin = ask(reqwest::Method::GET, None, "/", true);
+    assert!(
+        !anon.body.contains("acme") && admin.body.contains("acme"),
+        "anonymous: {}\nadmin: {}",
+        anon.body,
+        admin.body
+    );
+    for (host, path) in [(None, "/"), (Some("pkgs.test"), "/dnf/")] {
+        for m in [reqwest::Method::GET, reqwest::Method::HEAD] {
+            for login in [false, true] {
+                let r = ask(m.clone(), host, path, login);
+                let what = format!("{m} {host:?} {path} login {login}");
+                assert_eq!(r.status, 200, "{what}: {}", r.body);
+                assert_eq!(r.cache, "private, no-cache", "{what}");
+                assert!(
+                    r.vary.split(',').any(|v| v.trim() == "Authorization"),
+                    "{what}: Vary {:?}",
+                    r.vary
+                );
+            }
+        }
+    }
+}
+
+/// A host's index is read only: a write to it is refused saying what
+/// it answers.
+#[test]
+fn host_index_refuses_writes_with_allow() {
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "hello",
+        "-f",
+        "files",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    let c = reqwest::blocking::Client::new();
+    for m in [
+        reqwest::Method::POST,
+        reqwest::Method::PUT,
+        reqwest::Method::DELETE,
+    ] {
+        let r = c.request(m.clone(), s.url("/")).send().unwrap();
+        assert_eq!(r.status().as_u16(), 405, "{m}");
+        assert_eq!(
+            r.headers()
+                .get("allow")
+                .map(|v| v.to_str().unwrap().to_string()),
+            Some("GET, HEAD".to_string()),
+            "{m}: Allow"
+        );
+    }
+}
+
 /// Ended jobs past jobs_days go with their logs (each repository's
 /// newest ten stay); logs are in backups.
 #[test]

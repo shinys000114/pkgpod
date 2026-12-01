@@ -391,6 +391,10 @@ pub async fn index(
         .into_response();
     r.headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    // The list is of what the caller may read: another caller asking
+    // for the same URL gets another one, so a cache in between keeps
+    // it for no one else, whoever asked.
+    crate::serving::private(&mut r);
     r
 }
 
