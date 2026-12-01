@@ -59,6 +59,22 @@ impl Host for App {
         self.auth.audit(actor, action, target, detail);
     }
 
+    /// As [`Host::audit_in`] says, and a row not written (its repository
+    /// was deleted meanwhile, with what was done in it) is in the server's
+    /// log instead: no write goes unrecorded.
+    fn audit_in(&self, actor: &str, action: &str, repo: &pkgpod_engine::RepoInfo, detail: &str) {
+        let wrote = self
+            .engine
+            .while_there(repo, || self.audit(actor, action, &repo.name, detail));
+        if let Err(e) = wrote {
+            tracing::warn!(
+                "not in the audit log: {actor} {action} in {} (id {}): {detail} ({e})",
+                repo.name,
+                repo.id
+            );
+        }
+    }
+
     fn engine(&self) -> &pkgpod_engine::Engine {
         &self.engine
     }

@@ -141,6 +141,10 @@ pub struct App {
     /// it are found enough ([`App::repo_for`]), before what they allow.
     #[cfg(test)]
     checked: Mutex<Option<Checked>>,
+    /// Tests: called with a repository's name once a request's change of
+    /// it is made, before its row is written ([`App::after_change`]).
+    #[cfg(test)]
+    changed: Mutex<Option<Checked>>,
 }
 
 #[cfg(test)]
@@ -222,6 +226,8 @@ impl App {
             cache: Mutex::new(Cache::default()),
             #[cfg(test)]
             checked: Mutex::new(None),
+            #[cfg(test)]
+            changed: Mutex::new(None),
         }))
     }
 
@@ -313,6 +319,20 @@ impl App {
     pub(crate) fn after_check(&self, repo: &str) {
         let f = self
             .checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = f {
+            f(repo)
+        }
+    }
+
+    /// Tests: what runs once a request's change of `repo` is made, before
+    /// its row is written.
+    #[cfg(test)]
+    pub(crate) fn after_change(&self, repo: &str) {
+        let f = self
+            .changed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -1293,6 +1313,41 @@ mod tests {
             [json!("ann")],
             "the deleted hello's upload is in the new hello's Activity"
         );
+    }
+
+    /// A format's row of a change in hello, not written as hello was
+    /// deleted and made again before it, is in the server's log: who did
+    /// what, in which repository, and the change.
+    #[test]
+    fn a_deleted_repositorys_write_without_its_row_is_logged() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let old = app
+            .create_repo(new("hello", Kind::Hosted, json!({})), "test")
+            .unwrap();
+        app.delete_repo("hello", "test", false).unwrap();
+        app.create_repo(new("hello", Kind::Hosted, json!({})), "test")
+            .unwrap();
+        let w = crate::serving::proxy::tests::Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        // Tracing keeps a callsite's interest from its first use: one first
+        // used on another test's thread (other tests log this line too)
+        // while this subscriber is the only one is kept as never logged.
+        // Used once, then its interest made again here, it is logged.
+        Host::audit_in(&*app, "dev", "upload", &old, "hello-1.0.0.txt");
+        tracing::callsite::rebuild_interest_cache();
+        w.0.lock().unwrap().clear();
+        Host::audit_in(&*app, "dev", "upload", &old, "hello-1.0.0.txt");
+        let said = format!(
+            "not in the audit log: dev upload in hello (id {}): hello-1.0.0.txt (hello was deleted)",
+            old.id
+        );
+        let warned = w.0.lock().unwrap().clone();
+        let dropped: Vec<_> = warned
+            .iter()
+            .filter(|l| l.starts_with("not in the audit log:"))
+            .collect();
+        assert_eq!(dropped, [&said], "{warned:?}");
     }
 
     /// What a delete set aside and did not remove (the server stopped) is

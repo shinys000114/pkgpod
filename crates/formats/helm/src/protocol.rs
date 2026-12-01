@@ -153,22 +153,21 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             let path = format!("{name}/{name}-{version}.tgz");
             let (app2, r, actor) = (app.clone(), repo.clone(), caller.name().to_string());
             let res = tokio::task::spawn_blocking(move || {
-                app2.engine().change(&r, &actor, |_, e| {
-                    if e.remove(&path)? {
-                        Ok(format!("removed {path}"))
-                    } else {
-                        Err(pkgpod_engine::Error::NotFound(
-                            "chart version not found".into(),
-                        ))
-                    }
-                })
+                app2.engine()
+                    .change(&r, &actor, |_, e| {
+                        if e.remove(&path)? {
+                            Ok(format!("removed {path}"))
+                        } else {
+                            Err(pkgpod_engine::Error::NotFound(
+                                "chart version not found".into(),
+                            ))
+                        }
+                    })
+                    .inspect(|o| app2.audit_in(&actor, "delete", &r, &o.summary))
             })
             .await;
             match res {
-                Ok(Ok(o)) => {
-                    app.audit_in(caller.name(), "delete", &repo, &o.summary);
-                    reply(StatusCode::OK, json!({"deleted": true}))
-                }
+                Ok(Ok(_)) => reply(StatusCode::OK, json!({"deleted": true})),
                 Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
                     error(StatusCode::NOT_FOUND, m)
                 }

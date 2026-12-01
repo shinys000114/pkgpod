@@ -410,14 +410,14 @@ pub async fn upload(app: Arc<dyn Host>, repo: RepoInfo, caller: Caller, req: Req
     // Into the repository the request found, not one made again under
     // its name since.
     let (app2, r, actor) = (app.clone(), repo.clone(), caller.name().to_string());
-    let res =
-        tokio::task::spawn_blocking(move || app2.engine().upload(&r, &up, &json!({}), &actor))
-            .await;
+    let res = tokio::task::spawn_blocking(move || {
+        app2.engine()
+            .upload(&r, &up, &json!({}), &actor)
+            .inspect(|o| app2.audit_in(&actor, "upload", &r, &o.summary))
+    })
+    .await;
     match res {
-        Ok(Ok(out)) => {
-            app.audit_in(caller.name(), "upload", &repo, &out.summary);
-            text(StatusCode::OK, out.summary)
-        }
+        Ok(Ok(out)) => text(StatusCode::OK, out.summary),
         // twine --skip-existing looks for "already exists".
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::BAD_REQUEST, m),
         Ok(Err(pkgpod_engine::Error::Deleted(m))) => text(StatusCode::NOT_FOUND, m),

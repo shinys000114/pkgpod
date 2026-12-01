@@ -1904,28 +1904,29 @@ async fn put(
         filename,
     };
     // Into the repository the request found, not one made again under
-    // its name since.
+    // its name since, and so its row: written while that one is there,
+    // never in the Activity of one made again.
     let r = repo.clone();
     let actor = caller.name().to_string();
-    let e = app.engine.clone();
+    let app2 = app.clone();
     let res = tokio::task::spawn_blocking(move || {
-        e.check_upload(&r, &params)?;
-        e.upload(&r, &up, &params, &actor)
+        app2.engine.check_upload(&r, &params)?;
+        let out = app2.engine.upload(&r, &up, &params, &actor)?;
+        #[cfg(test)]
+        app2.after_change(&r.name);
+        pkgpod_proto::host::Host::audit_in(&*app2, &actor, "upload", &r, &out.summary);
+        Ok::<_, pkgpod_engine::Error>(out)
     })
     .await;
     match res {
-        Ok(Ok(out)) => {
-            app.auth
-                .audit(caller.name(), "upload", &repo.name, &out.summary);
-            (
-                StatusCode::CREATED,
-                axum::Json(json!({
-                    "summary": out.summary,
-                    "version": out.version.map(|v| v.seq),
-                })),
-            )
-                .into_response()
-        }
+        Ok(Ok(out)) => (
+            StatusCode::CREATED,
+            axum::Json(json!({
+                "summary": out.summary,
+                "version": out.version.map(|v| v.seq),
+            })),
+        )
+            .into_response(),
         Ok(Err(e)) => Error::from(e).into_response(),
         Err(e) => Error::Invalid(e.to_string()).into_response(),
     }
@@ -3619,5 +3620,77 @@ mod tests {
             let body = axum::body::to_bytes(r.into_body(), 64).await.unwrap();
             assert!(body.is_empty(), "{body:?}");
         }
+    }
+
+    /// A tree upload into hello whose row is written once hello was
+    /// deleted and made again: the row is not the new hello's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_repositorys_tree_upload_is_not_in_a_new_ones_activity() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let hello = || pkgpod_engine::NewRepo {
+            name: "hello".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let old = app.create_repo(hello(), "test").unwrap();
+        let made = Arc::new(std::sync::Mutex::new(None));
+        let (a, m) = (app.clone(), made.clone());
+        *app.changed.lock().unwrap() = Some(Arc::new(move |repo: &str| {
+            a.delete_repo(repo, "test", false).unwrap();
+            *m.lock().unwrap() = Some(a.create_repo(hello(), "test").unwrap());
+        }));
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri("/hello/hello-1.0.0.txt")
+            .body(Body::from("hello"))
+            .unwrap();
+        let rel = vec!["hello-1.0.0.txt".to_string()];
+        let res = put(app.clone(), old, rel, Caller::anonymous(), req).await;
+        *app.changed.lock().unwrap() = None;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let made = made.lock().unwrap().clone().expect("hello made again");
+        let shown = app.auth.audit_for("hello", made.created, 50).unwrap();
+        assert!(
+            shown.iter().all(|r| r["action"] != "upload"),
+            "the deleted hello's upload is in the new hello's Activity: {shown:?}"
+        );
+    }
+
+    /// The formats record what is done in a repository bound to the one
+    /// the request found ([`pkgpod_proto::host::Host::audit_in`]), never
+    /// by its name, which may be another's by the time the row is
+    /// written.
+    #[test]
+    fn formats_record_rows_bound_to_the_repository_found() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats");
+        let mut files = Vec::new();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let src = e.unwrap().path().join("src");
+            if src.is_dir() {
+                walk(&src, &mut files);
+            }
+        }
+        assert!(files.len() > 40, "{files:?}");
+        let mut bound = 0;
+        for f in files {
+            let s = std::fs::read_to_string(&f).unwrap();
+            bound += s.matches("audit_in(").count();
+            for call in [".audit(", "::audit("] {
+                assert!(!s.contains(call), "{}: {call}", f.display());
+            }
+        }
+        assert!(bound > 10, "{bound} rows recorded through audit_in");
     }
 }

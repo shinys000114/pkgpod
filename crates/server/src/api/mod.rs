@@ -2951,18 +2951,17 @@ pub(crate) async fn job_cancel(
     Who(c): Who,
     Path(id): Path<i64>,
 ) -> Result<StatusCode> {
-    let app2 = app.clone();
-    let c2 = c.clone();
-    let j = blocking(&app, move |_| {
-        let j = crate::jobs::get(&app2.db, id)?;
-        app2.repo_for(&c2, &j.repo, Role::Write)?;
-        Ok(j)
+    blocking(&app, move |app| {
+        let j = crate::jobs::get(&app.db, id)?;
+        let r = app.repo_for(&c, &j.repo, Role::Write)?;
+        // Only a job of the repository checked, and its row that
+        // repository's: written while it is there, never in the Activity
+        // of one made again under its name.
+        let ran = app.jobs.cancel(id, &r)?;
+        pkgpod_proto::host::Host::audit_in(app, c.name(), "sync cancel", &ran, &id.to_string());
+        Ok(StatusCode::ACCEPTED)
     })
-    .await?;
-    app.jobs.cancel(id)?;
-    app.auth
-        .audit(c.name(), "sync cancel", &j.repo, &id.to_string());
-    Ok(StatusCode::ACCEPTED)
+    .await
 }
 
 pub(crate) async fn import(

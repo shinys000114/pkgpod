@@ -33,7 +33,8 @@ use crate::{App, Error, Names, Result};
 
 #[derive(Default)]
 pub struct Jobs {
-    running: Mutex<HashMap<String, (i64, Arc<AtomicBool>)>>,
+    /// The jobs running here, by their repositories' names.
+    running: Mutex<HashMap<String, Running>>,
     slots: Slots,
     /// The server is stopping: no job starts, and those running are
     /// cancelled and recorded as stopped by the server.
@@ -42,6 +43,19 @@ pub struct Jobs {
     /// entry is removed.
     #[cfg(test)]
     ended: Mutex<Option<crate::Checked>>,
+    /// Tests: called with a repository's name once its job is asked to
+    /// stop, before the cancel's row is written.
+    #[cfg(test)]
+    cancelled: Mutex<Option<crate::Checked>>,
+}
+
+/// A job running here: its id, its cancel, and its repository as the
+/// job's start found it (that one, not another made again under its
+/// name).
+struct Running {
+    id: i64,
+    cancel: Arc<AtomicBool>,
+    repo: RepoInfo,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -421,32 +435,49 @@ impl Jobs {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(repo)
-            .map(|(id, _)| *id)
+            .map(|j| j.id)
     }
 
-    /// Asks a running job to stop.
-    pub fn cancel(&self, id: i64) -> Result<()> {
-        let r = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        match r.values().find(|(j, _)| *j == id) {
-            Some((_, flag)) => {
-                flag.store(true, Ordering::Relaxed);
-                Ok(())
+    /// Asks job `id`, running in repository `repo` as its caller found
+    /// it, to stop: not a job of another repository, made again under
+    /// its name, which has that id again (a deleted repository's jobs
+    /// are dropped with it). Returns the job's repository.
+    pub fn cancel(&self, id: i64, repo: &RepoInfo) -> Result<RepoInfo> {
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(j) = running
+            .values()
+            .find(|j| j.id == id && j.repo.id == repo.id)
+        else {
+            return Err(Error::Conflict(format!("job {id} is not running")));
+        };
+        j.cancel.store(true, Ordering::Relaxed);
+        let r = j.repo.clone();
+        drop(running);
+        #[cfg(test)]
+        {
+            let f = self
+                .cancelled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(f) = f {
+                f(&r.name)
             }
-            None => Err(Error::Conflict(format!("job {id} is not running"))),
         }
+        Ok(r)
     }
 
     /// The server stops: no job starts from now on, and the running ones
     /// are asked to stop.
     pub fn cancel_all(&self) {
         self.stopping.store(true, Ordering::Relaxed);
-        for (_, flag) in self
+        for j in self
             .running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
         {
-            flag.store(true, Ordering::Relaxed);
+            j.cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -458,12 +489,20 @@ impl Jobs {
             .is_empty()
     }
 
-    /// Tests: what runs once a job of `repo` no longer runs here.
-    #[cfg(test)]
-    fn after_end(&self, repo: &str) {
-        let f = self.ended.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(f) = f {
-            f(repo)
+    /// The job of `repo` no longer runs here, the last of what it does:
+    /// a delete of its repository, refused until then, may come next
+    /// (and in tests the hook of its end runs, as such a delete would).
+    fn end(&self, repo: &str) {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(repo);
+        #[cfg(test)]
+        {
+            let f = self.ended.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(f) = f {
+                f(repo)
+            }
         }
     }
 }
@@ -477,7 +516,7 @@ pub fn stopped(app: &App) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
-        .map(|(id, _)| *id)
+        .map(|j| j.id)
         .collect();
     for id in ids {
         tracing::warn!("job {id} did not stop in time: cut");
@@ -634,9 +673,10 @@ pub fn start(
         if app.jobs.stopping.load(Ordering::Relaxed) {
             return Err(Error::Conflict("the server is stopping".into()));
         }
-        if let Some((id, _)) = running.get(&repo) {
+        if let Some(j) = running.get(&repo) {
             return Err(Error::Conflict(format!(
-                "{repo} has a job running (job {id})"
+                "{repo} has a job running (job {})",
+                j.id
             )));
         }
         // In one statement, only while `r` is there.
@@ -652,7 +692,14 @@ pub fn start(
         let Some(id) = id else {
             return Err(Error::NotFound(format!("{repo} was deleted")));
         };
-        running.insert(repo.clone(), (id, cancel.clone()));
+        running.insert(
+            repo.clone(),
+            Running {
+                id,
+                cancel: cancel.clone(),
+                repo: r.clone(),
+            },
+        );
         id
     };
     let app2 = app.clone();
@@ -754,9 +801,7 @@ pub fn start(
             // Its row too, while it runs here: its repository's delete,
             // refused until it ends, comes after it.
             app2.auth.audit(&actor2, &kind2, &r.name, state);
-            app2.jobs.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&r.name);
-            #[cfg(test)]
-            app2.jobs.after_end(&r.name);
+            app2.jobs.end(&r.name);
         })
         .map_err(|e| Error::Invalid(format!("starting the job: {e}")))?;
     Ok(id)
@@ -1350,6 +1395,150 @@ mod tests {
         assert!(
             shown.iter().all(|r| r["action"] != "test"),
             "the deleted m's job end is in the new m's Activity: {shown:?}"
+        );
+    }
+
+    /// A job started with names held, with a repository as it was found
+    /// before it was deleted and one made again under its name: refused,
+    /// and no job is the new one's.
+    #[test]
+    fn a_deleted_repositorys_job_is_not_started_as_a_new_ones() {
+        let (_d, app) = app();
+        let old = made(&app, "m", Kind::Hosted, json!({}));
+        app.delete_repo("m", "test", false).unwrap();
+        made(&app, "m", Kind::Hosted, json!({}));
+        let started = start(
+            &app,
+            &app.hold_names(),
+            old,
+            "test",
+            "ann",
+            Box::new(|_, _, _, _| Ok((true, "done".into(), Value::Null))),
+        );
+        all_ended(&app);
+        assert!(matches!(started, Err(Error::NotFound(_))), "{started:?}");
+        assert!(
+            list(&app.db, Some("m"), 10).unwrap().is_empty(),
+            "the deleted m's job is the new m's"
+        );
+    }
+
+    /// A job of `r` that runs until it is cancelled or `done` is set.
+    fn waiting(app: &Arc<App>, r: RepoInfo, done: Arc<AtomicBool>) -> i64 {
+        start(
+            app,
+            &app.hold_names(),
+            r,
+            "sync",
+            "ann",
+            Box::new(move |_, _, cancel, _| {
+                while !cancel.load(Ordering::Relaxed) {
+                    if done.load(Ordering::Relaxed) {
+                        return Ok((true, "done".into(), Value::Null));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err("interrupted".into())
+            }),
+        )
+        .unwrap()
+    }
+
+    /// Waits for the job of repository `repo` to end here.
+    fn not_running(app: &App, repo: &str) {
+        let t = std::time::Instant::now();
+        while app.jobs.running(repo).is_some() {
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "{repo}'s job runs on"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// dev, a writer of `repo`.
+    fn writer(app: &App, repo: &str) -> Caller {
+        let dev = app.auth.create_user("dev", "dev-password", false).unwrap();
+        app.auth
+            .grant(repo, "user:dev", crate::auth::Role::Write)
+            .unwrap();
+        Caller {
+            user: Some(dev),
+            scope: None,
+        }
+    }
+
+    /// A cancel of m's job whose row is written once the job ended and m
+    /// was deleted and made again: the row is not the new m's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_repositorys_job_cancel_is_not_in_a_new_ones_activity() {
+        let (_d, app) = app();
+        let m = made(&app, "m", Kind::Hosted, json!({}));
+        let dev = writer(&app, "m");
+        let id = waiting(&app, m, Arc::default());
+        let again = Arc::new(Mutex::new(None));
+        let (a, g) = (app.clone(), again.clone());
+        *app.jobs.cancelled.lock().unwrap() = Some(Arc::new(move |repo: &str| {
+            not_running(&a, repo);
+            a.delete_repo(repo, "test", false).unwrap();
+            *g.lock().unwrap() = Some(made(&a, repo, Kind::Hosted, json!({})));
+        }));
+        let res = crate::api::job_cancel(
+            axum::extract::State(app.clone()),
+            crate::api::Who(dev),
+            axum::extract::Path(id),
+        )
+        .await;
+        *app.jobs.cancelled.lock().unwrap() = None;
+        assert!(res.is_ok(), "{res:?}");
+        let again = again.lock().unwrap().clone().expect("m made again");
+        let shown = app.auth.audit_for("m", again.created, 50).unwrap();
+        assert!(
+            shown.iter().all(|r| r["action"] != "sync cancel"),
+            "the deleted m's job cancel is in the new m's Activity: {shown:?}"
+        );
+    }
+
+    /// A writer of m checked, whose cancel of m's job comes once the job
+    /// ended, m was deleted and made again, and the new m's job started
+    /// with the old one's id (a deleted repository's jobs are dropped
+    /// with it): the new m's job is not cancelled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_repositorys_writer_cancels_no_job_of_a_new_one() {
+        let (_d, app) = app();
+        let m = made(&app, "m", Kind::Hosted, json!({}));
+        let dev = writer(&app, "m");
+        let done = Arc::new(AtomicBool::new(false));
+        let id = waiting(&app, m, done.clone());
+        let again = Arc::new(AtomicBool::new(false));
+        let other = Arc::new(Mutex::new(None));
+        let once = Mutex::new(Some(()));
+        let (a, g, o) = (app.clone(), again.clone(), other.clone());
+        *app.checked.lock().unwrap() = Some(Arc::new(move |repo: &str| {
+            if once.lock().unwrap().take().is_none() {
+                return;
+            }
+            done.store(true, Ordering::Relaxed);
+            not_running(&a, repo);
+            a.delete_repo(repo, "test", false).unwrap();
+            let r = made(&a, repo, Kind::Hosted, json!({}));
+            *o.lock().unwrap() = Some(waiting(&a, r, g.clone()));
+        }));
+        let res = crate::api::job_cancel(
+            axum::extract::State(app.clone()),
+            crate::api::Who(dev),
+            axum::extract::Path(id),
+        )
+        .await;
+        *app.checked.lock().unwrap() = None;
+        let other = other.lock().unwrap().expect("the new m's job started");
+        assert_eq!(other, id, "the new m's job has the deleted m's job's id");
+        again.store(true, Ordering::Relaxed);
+        all_ended(&app);
+        let j = get(&app.db, other).unwrap();
+        assert_eq!(
+            j.state, "ok",
+            "the deleted m's writer cancelled the new m's job ({res:?})"
         );
     }
 
