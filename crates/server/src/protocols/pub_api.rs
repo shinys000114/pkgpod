@@ -41,10 +41,9 @@ impl crate::registry::Serve for Serving {
 
 impl Serving {
     async fn answer(app: Arc<App>, at: At, req: Request) -> Response {
-        let (base_url, labelled) = (labelled_base(&at, &req), at.label.is_some());
+        let base_url = labelled_base(&at, &req);
         let At {
             served,
-            role,
             caller,
             rel,
             version,
@@ -62,11 +61,9 @@ impl Serving {
         let ask = crate::protocols::pub_api::Ask {
             repo: served.repo,
             version,
-            labelled,
             rel,
             base: base_url,
             caller: crate::protocols::who(&app, &caller),
-            role: role.map(Into::into),
         };
         crate::protocols::pub_api::handle(app, ask, req.map(pkgpod_proto::body::boxed))
             .await

@@ -47,10 +47,8 @@ impl crate::registry::Serve for Serving {
 
 impl Serving {
     async fn answer(app: Arc<App>, at: At, req: Request) -> Response {
-        let labelled = at.label.is_some();
         let At {
             served,
-            role,
             caller,
             rel,
             base,
@@ -89,10 +87,8 @@ impl Serving {
         let ask = crate::protocols::conan::Ask {
             repo: served.repo,
             version,
-            labelled,
             rel,
             caller: crate::protocols::who(&app, &caller),
-            role: role.map(Into::into),
             token,
         };
         crate::protocols::conan::handle(app, ask, req.map(pkgpod_proto::body::boxed))

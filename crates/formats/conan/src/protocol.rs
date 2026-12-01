@@ -24,7 +24,7 @@ use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
 use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::route::{Credential, Label, Route};
-use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused};
 use serde_json::{Value, json};
 
 /// Files put before their revision's manifest: by repository (its name)
@@ -152,12 +152,9 @@ pub struct Ask {
     pub repo: RepoInfo,
     /// The version read: the current one, or a label's.
     pub version: Option<Version>,
-    /// A label's version: read-only.
-    pub labelled: bool,
     /// The path below the remote's address (a label's taken off).
     pub rel: Vec<String>,
     pub caller: Caller,
-    pub role: Option<Role>,
     /// The password of a Basic login, when it was a token.
     pub token: Option<String>,
 }
@@ -241,7 +238,9 @@ fn glob(pattern: &str, name: &str) -> bool {
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     let method = req.method().clone();
     let r: Vec<&str> = a.rel.iter().map(String::as_str).collect();
-    // Pinging and logging in come before the rest.
+    // Pinging and logging in come before the rest. Logging in answers
+    // who asks (a token given back, or why not) in the remote's own
+    // words: a read the gate let on, not a refusal of its rule's.
     match (&method, r.as_slice()) {
         (&Method::GET, ["v1", "ping"]) => {
             let mut resp = pkgpod_proto::reply::status(StatusCode::OK);

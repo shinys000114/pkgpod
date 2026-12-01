@@ -21,7 +21,7 @@ use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::form::Form;
 use pkgpod_proto::host::Host;
 use pkgpod_proto::route::{Label, Route, unlabelled};
-use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused};
 use serde_json::{Value, json};
 
 const V2: &str = "application/vnd.pub.v2+json";
@@ -96,11 +96,9 @@ impl Refuse for Refusals {
 pub struct Ask {
     pub repo: RepoInfo,
     pub version: Option<Version>,
-    pub labelled: bool,
     pub rel: Vec<String>,
     pub base: String,
     pub caller: Caller,
-    pub role: Option<Role>,
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {

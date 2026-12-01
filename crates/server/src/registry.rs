@@ -265,6 +265,7 @@ impl Registry {
                     .put_max(pkgpod_arch::MAX_PKG),
                 Row::of(pkgpod_nuget::Nuget)
                     .protocol(&p::nuget::Serving)
+                    .refusals(&pkgpod_nuget::protocol::Refusals)
                     .unlisted(),
                 Row::of(pkgpod_composer::Composer)
                     .protocol(&p::composer::Serving)
@@ -446,9 +447,10 @@ pub(crate) mod probe {
     /// Its protocol: every request is its. A read needs read and a
     /// leading label names its version; a PUT writes, at a label too;
     /// a POST needs a login; a DELETE is legacy (its handler would
-    /// refuse by itself); under `plain/`, a read refused in the
-    /// server's words; a read with a `signed` segment may be signed,
-    /// its query `sig=<its path>` (how many were checked: [`SIGNED`]).
+    /// refuse by itself), its label not taken; under `plain/`, a read
+    /// refused in the server's words; a read with a `signed` segment
+    /// may be signed, its query `sig=<its path>` (how many were
+    /// checked: [`SIGNED`]).
     pub(crate) struct Serving;
 
     /// How many signatures the probe was asked to check.
@@ -464,7 +466,7 @@ pub(crate) mod probe {
             match *method {
                 Method::PUT => Route::new(Need::WRITE).label(Label::Leading),
                 Method::POST => Route::new(Need::READ.logged_in()),
-                Method::DELETE => Route::new(Need::OWN).label(Label::Own),
+                Method::DELETE => Route::new(Need::OWN),
                 _ if rel.first().is_some_and(|f| f == "plain") => {
                     Route::new(Need::READ).words(Words::Server)
                 }

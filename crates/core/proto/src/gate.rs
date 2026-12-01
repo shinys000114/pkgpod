@@ -20,9 +20,11 @@
 //! other, and is refused as any caller who logged in (404 where it may
 //! not read, 405 or 403 where it may not write).
 //!
-//! A route whose handler still refuses by itself, in its own order,
-//! declares [`Need::OWN`]: the rule lets its requests go on, and the
-//! handler answers them as it does today (see [`crate::route`]).
+//! Every route a format declares is the rule's, but one whose handler
+//! still refuses by itself, in its own order: npm's unpublish at a
+//! revision (R3), which declares [`Need::OWN`]; the rule lets its
+//! requests go on, and the handler answers them as it does today (see
+//! [`crate::route`]).
 
 use pkgpod_engine::Kind;
 
@@ -60,9 +62,9 @@ impl Need {
     };
     /// Legacy: the route's handler refuses by itself, in its own order
     /// and words, as it does today; the rule lets its requests go on.
-    /// Each route declared so is a named row of the rights tests (npm's
-    /// stale revision before the rights, NuGet's handler and its words),
-    /// which a later change declares by the rule. OCI's registry
+    /// Only npm's unpublish at a revision is declared so, a named row of
+    /// the rights tests (its stale revision told before the rights,
+    /// R3), which a later change declares by the rule. OCI's registry
     /// declares no routes: pkgpod-oci asks the rule itself, its own gate
     /// (its names first, R7).
     pub const OWN: Need = Need {
@@ -159,22 +161,6 @@ pub fn decide(g: &Gate) -> Result<(), Refusal> {
         return Err(Refusal::Forbidden);
     }
     Ok(())
-}
-
-/// The rule's refusal of a write to a labelled version of a hosted
-/// repository by a caller of role `role`: for the legacy handlers that
-/// refuse those writes themselves (NuGet's), in the rule's order. An
-/// anonymous caller who may not write is asked to log in; any other is
-/// told the label is read only.
-pub fn labelled_write(role: Option<Role>, anonymous: bool) -> Refusal {
-    let g = Gate {
-        role,
-        anonymous,
-        need: Need::WRITE,
-        kind: Kind::Hosted,
-        labelled: true,
-    };
-    decide(&g).err().unwrap_or(Refusal::LabelReadOnly)
 }
 
 #[cfg(test)]
@@ -655,8 +641,7 @@ mod tests {
     /// A write to a proxy, a group or a label: an anonymous caller who
     /// may not write is asked to log in before it is told what is read
     /// only, which is told to one who logged in (a trust rule's token
-    /// too), whatever its role, and to any that may write; the legacy
-    /// handlers' label refusal is the same.
+    /// too), whatever its role, and to any that may write.
     #[test]
     fn rights_an_anonymous_writer_is_asked_to_log_in_first() {
         use Kind::*;
@@ -681,13 +666,8 @@ mod tests {
                     labelled,
                 };
                 assert_eq!(decide(&g), Err(want), "{g:?}");
-                if kind == Hosted {
-                    assert_eq!(labelled_write(role, anonymous), want, "{g:?}");
-                }
             }
         }
-        assert_eq!(labelled_write(None, true), Refusal::Unauthenticated);
-        assert_eq!(labelled_write(None, false), Refusal::Hidden);
     }
 
     /// Rule `n` alone: its refusal of `g`, if it refuses it.

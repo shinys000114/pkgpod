@@ -20,7 +20,7 @@ use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::form::Form;
 use pkgpod_proto::host::Host;
 use pkgpod_proto::route::{Label, Route, unlabelled};
-use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused};
 use serde_json::{Value, json};
 
 fn versioned(mut r: Response) -> Response {
@@ -82,11 +82,9 @@ impl Refuse for Refusals {
 pub struct Ask {
     pub repo: RepoInfo,
     pub version: Option<Version>,
-    pub labelled: bool,
     pub rel: Vec<String>,
     pub base: String,
     pub caller: Caller,
-    pub role: Option<Role>,
 }
 
 /// The releases of `scope/name` (lower case): (version, sha256, size,

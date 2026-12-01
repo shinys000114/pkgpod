@@ -2512,10 +2512,10 @@ mod tests {
                 "probe",
                 Hosted,
                 &delete,
-                "a",
+                "@first/a",
                 "protocol",
                 own,
-                Label::Own,
+                Label::None,
                 fmt,
             ),
             (
@@ -2546,8 +2546,9 @@ mod tests {
     /// Every format's protocol declares its routes as they are answered
     /// today, matched as its handler matches them (method guards too),
     /// past a leading label where it takes one: what needs read, what
-    /// writes, a login; the routes whose handler still refuses by itself
-    /// (R3, NuGet's: legacy, which later changes flip); where a label
+    /// writes, a login (NuGet's every method but a read writes, as its
+    /// handler refused them); the routes whose handler still refuses by
+    /// itself (R3: legacy, which a later change flips); where a label
     /// is taken (Go's and RPM's where they took one, R10), and whose
     /// words a refusal is in (the server's at the notes the server
     /// writes at a repository's address, and at the formats whose
@@ -2626,10 +2627,14 @@ mod tests {
             npm POST /-/npm/v1/security/audits/quick protocol read none format -
             nuget GET / protocol read none server key
             nuget HEAD / protocol read none server key
-            nuget GET /@first protocol own leading format key
-            nuget GET /index.json protocol own leading format key
-            nuget PUT /api/v2/package protocol own leading format key
-            nuget DELETE /@first/api/v2/package/a/1.0.0 protocol own leading format key
+            nuget GET /@first protocol read leading format key
+            nuget GET /index.json protocol read leading format key
+            nuget HEAD /@first/v3-flatcontainer/a/index.json protocol read leading format key
+            nuget PUT /api/v2/package protocol write leading format key
+            nuget PUT /@first/api/v2/symbolpackage protocol write leading format key
+            nuget DELETE /@first/api/v2/package/a/1.0.0 protocol write leading format key
+            nuget POST /index.json protocol write leading format key
+            nuget DELETE /nope protocol write leading format key
             oci GET / protocol read none server -
             oci PUT /x protocol read none server -
             pub GET / protocol read none server -
@@ -2740,7 +2745,7 @@ mod tests {
             (ct, b)
         };
         for format in [
-            "cargo", "conan", "galaxy", "gems", "helm", "npm", "pub", "swift",
+            "cargo", "conan", "galaxy", "gems", "helm", "npm", "nuget", "pub", "swift",
         ] {
             let at = repo_of("r", format, Kind::Hosted);
             let refused = pkgpod_proto::Refused {
@@ -2817,6 +2822,10 @@ mod tests {
             helm hpriv/api/charts anon | Unauthenticated | hpriv | hosted | 401 | content-type: application/json; www-authenticate: Basic realm="pkgpod" | {"error":"not allowed"}
             helm hpriv/api/charts noone | Hidden | hpriv | hosted | 404 | content-type: application/json | {"error":"not allowed"}
             helm push hpub noone | Forbidden | hpub | hosted | 403 | content-type: application/json | {"error":"not allowed"}
+            nuget nupriv/index.json anon | Unauthenticated | nupriv | hosted | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | authentication required
+            nuget nupriv/index.json noone | Hidden | nupriv | hosted | 404 | content-type: text/plain; charset=utf-8 | not found
+            nuget push nupub noone | Forbidden | nupub | hosted | 403 | content-type: text/plain; charset=utf-8 | no write access to nupub
+            nuget labelled push nupub noone | LabelReadOnly | nupub | hosted | 405 | content-type: text/plain; charset=utf-8 | a labelled version is read-only
             pub dartpriv/api/packages/hello_pk anon | Unauthenticated | dartpriv | hosted | 401 | cache-control: no-cache; content-type: application/vnd.pub.v2+json; www-authenticate: Bearer realm="pub", message="use a pkgpod token: dart pub token add http://127.0.0.1/dartpriv/" | {"error":{"code":"401","message":"authentication required"}}
             pub dartpriv/api/packages/hello_pk noone | Hidden | dartpriv | hosted | 404 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"404","message":"not found"}}
             pub dartpub/api/packages/versions/new noone | Forbidden | dartpub | hosted | 403 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"403","message":"no write access to dartpub"}}

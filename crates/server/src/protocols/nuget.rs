@@ -29,13 +29,13 @@ impl crate::registry::Serve for Serving {
     }
 
     /// Every route reads the feed's key first (the dispatch does), the
-    /// note at its address too, gated on the key's role; the rest
-    /// legacy, refused by the handler.
+    /// note at its address too, gated on the key's role; the rest as
+    /// the feed declares them.
     fn route(&self, method: &Method, rel: &[String], _: Kind) -> Route {
         if is_note(method, rel) {
             return note_route().credential(pkgpod_nuget::protocol::KEY);
         }
-        pkgpod_nuget::protocol::ROUTE
+        pkgpod_nuget::protocol::route(method)
     }
 
     fn serve(&self, app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response> {
@@ -45,10 +45,9 @@ impl crate::registry::Serve for Serving {
 
 impl Serving {
     async fn answer(app: Arc<App>, at: At, req: Request) -> Response {
-        let (base_url, labelled) = (labelled_base(&at, &req), at.label.is_some());
+        let base_url = labelled_base(&at, &req);
         let At {
             served,
-            role,
             caller,
             rel,
             version,
@@ -66,11 +65,9 @@ impl Serving {
         let ask = crate::protocols::nuget::Ask {
             repo: served.repo,
             version,
-            labelled,
             rel,
             base: base_url,
             caller: crate::protocols::who(&app, &caller),
-            role: role.map(Into::into),
         };
         crate::protocols::nuget::handle(app, ask, req.map(pkgpod_proto::body::boxed))
             .await

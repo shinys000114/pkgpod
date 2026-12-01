@@ -24,7 +24,7 @@ use pkgpod_proto::body::{self, Body, Request, Response};
 use pkgpod_proto::form::{Field, Form};
 use pkgpod_proto::host::Host;
 use pkgpod_proto::route::{Label, Route, unlabelled};
-use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused};
 use serde_json::{Value, json};
 
 fn reply(st: StatusCode, v: Value) -> Response {
@@ -83,11 +83,9 @@ impl Refuse for Refusals {
 pub struct Ask {
     pub repo: RepoInfo,
     pub version: Option<Version>,
-    pub labelled: bool,
     pub rel: Vec<String>,
     pub base: String,
     pub caller: Caller,
-    pub role: Option<Role>,
 }
 
 /// The versions of `ns.name`: (version, sha256, size, metadata).

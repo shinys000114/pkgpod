@@ -6,8 +6,10 @@
 //! (the current one, or a label's at `<repo>/@<label>/`, read-only);
 //! push (PUT api/v2/package) and delete, which unlists. What it needs
 //! of the server it runs in comes through [`Host`]; the server hands
-//! requests to [`handle`], as their routes declare ([`ROUTE`]), with
-//! the caller of their key ([`KEY`]) where they send one.
+//! requests to [`handle`] once the rights their routes declare
+//! ([`route`]) let them on, with the caller of their key ([`KEY`])
+//! where they send one, and words its refusals in the feed's
+//! ([`Refusals`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use pkgpod_proto::form::Form;
 use pkgpod_proto::host::Host;
 use pkgpod_proto::reply::text;
 use pkgpod_proto::route::{Credential, Label, Route};
-use pkgpod_proto::{Caller, Need, Role};
+use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused};
 use serde_json::{Value, json};
 
 fn reply(st: StatusCode, v: Value) -> Response {
@@ -35,15 +37,6 @@ fn not_found() -> Response {
     text(StatusCode::NOT_FOUND, "not found")
 }
 
-fn unauthorized() -> Response {
-    let mut r = text(StatusCode::UNAUTHORIZED, "authentication required");
-    r.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Basic realm=\"pkgpod\""),
-    );
-    r
-}
-
 /// The key nuget push and delete send, a token in X-NuGet-ApiKey, in
 /// place of the caller's credentials: every route of a feed declares
 /// it (the note at its address too), and the server reads it first,
@@ -51,63 +44,53 @@ fn unauthorized() -> Response {
 /// role. One that is no one's is refused 403 (a failed login).
 pub const KEY: Credential = Credential::ApiKey("x-nuget-apikey");
 
-/// What the feed's requests declare to the server's rights gate:
-/// legacy, every one. [`handle`] refuses by itself, in the rule's order
-/// (an anonymous reader's write is asked to log in), in its own words;
-/// the key is read before ([`KEY`]), and the label taken with its
-/// role. A later change declares them by the rule.
-pub const ROUTE: Route = Route::new(Need::OWN).label(Label::Leading).credential(KEY);
+/// What a request declares to the server's rights gate, by its method
+/// (past a label, which every route takes; the key read first,
+/// [`KEY`]): a read (GET, HEAD) needs read, and any other method
+/// writes (a push, an unlist; another is not found, to who may write).
+pub fn route(method: &Method) -> Route {
+    let need = if matches!(*method, Method::GET | Method::HEAD) {
+        Need::READ
+    } else {
+        Need::WRITE
+    };
+    Route::new(need).label(Label::Leading).credential(KEY)
+}
+
+/// The feed's words for the gate's refusals, in plain text; a 401 with
+/// the server's Basic challenge (dotnet sends its key or credentials
+/// after it).
+pub struct Refusals;
+
+impl Refuse for Refusals {
+    fn refusal(&self, r: &Refused<'_>) -> Response {
+        let st = pkgpod_proto::refuse::status(r.why);
+        match r.why {
+            Refusal::Unauthenticated => text(st, "authentication required"),
+            Refusal::Hidden => text(st, "not found"),
+            Refusal::Forbidden => text(st, format!("no write access to {}", r.repo.name)),
+            Refusal::LabelReadOnly => text(st, "a labelled version is read-only"),
+            Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
+        }
+    }
+}
 
 pub struct Ask {
     pub repo: RepoInfo,
     pub version: Option<Version>,
-    pub labelled: bool,
     pub rel: Vec<String>,
     /// The feed's URL as the request reached it, ending in `/`.
     pub base: String,
     /// Who asks: the caller of the request's key ([`KEY`]) where it
-    /// sends one, and its role.
+    /// sends one.
     pub caller: Caller,
-    pub role: Option<Role>,
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
-    if a.role.is_none() {
-        return if a.caller.anonymous() {
-            unauthorized()
-        } else {
-            not_found()
-        };
-    }
     let method = req.method().clone();
     let rel: Vec<String> = a.rel.clone();
     let r: Vec<&str> = rel.iter().map(String::as_str).collect();
     let reading = method == Method::GET || method == Method::HEAD;
-    if !reading {
-        // At a label, an anonymous caller is asked to log in first, as
-        // the rule asks.
-        if a.labelled {
-            let why = pkgpod_proto::gate::labelled_write(a.role, a.caller.anonymous());
-            return match why {
-                pkgpod_proto::Refusal::Unauthenticated => unauthorized(),
-                _ => text(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "a labelled version is read-only",
-                ),
-            };
-        }
-        // An anonymous reader is asked to log in first, as the rule
-        // asks (clients send their credentials after a 401).
-        if a.role < Some(Role::Write) {
-            if a.caller.anonymous() {
-                return unauthorized();
-            }
-            return text(
-                StatusCode::FORBIDDEN,
-                format!("no write access to {}", a.repo.name),
-            );
-        }
-    }
     let base = a.base.clone();
     match (r.as_slice(), &method) {
         (["index.json"], _) if reading => reply(StatusCode::OK, service_index(&base)),

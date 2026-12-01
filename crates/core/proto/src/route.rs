@@ -6,12 +6,12 @@
 //! ([`Credential`]) and whose words its refusals are in ([`Words`]).
 //!
 //! Some declarations keep an answer of today that the rule would give
-//! otherwise: a handler that refuses by itself ([`Need::OWN`]), the
-//! server's words where the format has its own ([`Words::Server`]), a
-//! format's words that are the server's for one refusal
-//! ([`crate::refuse::Refuse`]). Each is a named row of the rights tests
-//! below (R1 to R10), which a later change flips to the rule on
-//! purpose.
+//! otherwise: a handler that refuses by itself ([`Need::OWN`], npm's
+//! stale revision, R3), the server's words where the format has its
+//! own ([`Words::Server`]), a format's words that are the server's for
+//! one refusal ([`crate::refuse::Refuse`]). Each is a named row of the
+//! rights tests below (R1 to R10), which a later change flips to the
+//! rule on purpose.
 
 use crate::gate::{Gate, Need, Role};
 use crate::refuse::{Refuse, Server};
@@ -27,19 +27,17 @@ pub enum Label {
     /// a role; for others it stays, and they are refused as for any
     /// request of theirs, so whether a label is there is not told to
     /// them. A label that is not there: the route is not there (404).
+    /// Every format's label is taken so where it takes one:
+    /// Terraform's, Composer's, Go's and RPM's too (R10), and NuGet's
+    /// with its key's role (R8).
     Leading,
-    /// Legacy: the handler reads the label itself. No format's route
-    /// does any more: Terraform's, Composer's, Go's and RPM's labels
-    /// are [`Label::Leading`]'s where they took one (R10), NuGet's too,
-    /// taken with its key's role (R8).
-    Own,
 }
 
 /// The path a request names past a leading `@<label>` segment, as
 /// [`Label::Leading`] answers it to a caller with a role: a format
 /// matches its routes on it, as its handler matches what it is handed.
 /// To a caller without one the label stays, but any route refuses them
-/// alike (or its handler does, at a legacy one).
+/// alike.
 pub fn unlabelled(rel: &[String]) -> &[String] {
     match rel.first() {
         Some(f) if f.starts_with('@') => &rel[1..],
@@ -53,7 +51,7 @@ impl Label {
     pub fn of(self, rel: &[String], role: Option<Role>) -> Option<&str> {
         match self {
             Label::Leading => role.and(rel.first()?.strip_prefix('@')),
-            Label::None | Label::Own => None,
+            Label::None => None,
         }
     }
 }
@@ -334,13 +332,13 @@ mod tests {
             );
         }
 
-        // R1 (done): pub's, Swift's, Galaxy's and Conan's writes are the
-        // rule's (their routes declare write): an anonymous reader is
-        // asked to log in, with the format's challenge, where one who
-        // logged in is refused 403. NuGet's handler, legacy, asks the
-        // same of it. Pinned by the server's declared routes and the
-        // e2e test
+        // R1 (done): pub's, Swift's, Galaxy's, Conan's and NuGet's
+        // writes are the rule's (their routes declare write): an
+        // anonymous reader is asked to log in, with the format's
+        // challenge, where one who logged in is refused 403. Pinned by
+        // the server's declared routes and the e2e test
         // anon_reader_write_is_asked_to_log_in_in_the_format_s_words.
+        let key = Credential::ApiKey("x-nuget-apikey");
         for (case, route) in [
             (
                 "pub dartpub/api/packages/versions/new anon",
@@ -353,6 +351,10 @@ mod tests {
                 write
                     .label(Label::Leading)
                     .credential(Credential::PresentedToken),
+            ),
+            (
+                "nuget push nupub anon",
+                write.label(Label::Leading).credential(key),
             ),
         ] {
             assert!(!route.need.own(), "R1 {case}");
@@ -441,15 +443,13 @@ mod tests {
         // label, which is then taken with the key's role: whose role is
         // the key's alone reads the label (it was 404, the label left on
         // for the role from before the key), and a key of no role there
-        // leaves it on, as for any caller without one. Its routes stay
-        // legacy, refused by its handler. Pinned by the server's
-        // declared routes and the e2e test
-        // nuget_key_label_is_taken_with_the_key_s_role.
+        // leaves it on, as for any caller without one. Its routes are
+        // the rule's (a read needs read, any other method writes),
+        // refused in its words. Pinned by the server's declared routes
+        // and the e2e test nuget_key_label_is_taken_with_the_key_s_role.
         let p = rel("@first/index.json");
-        let nuget = own
-            .label(Label::Leading)
-            .credential(Credential::ApiKey("x-nuget-apikey"));
-        assert!(nuget.need.own(), "R8");
+        let nuget = read.label(Label::Leading).credential(key);
+        assert!(!nuget.need.own(), "R8");
         assert_eq!(
             nuget.label.of(&p, r),
             Some("first"),
