@@ -29,6 +29,7 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_engine::Kind;
+use pkgpod_proto::rules::{GroupAsk, GroupRules};
 use serde_json::{Value, json};
 
 use crate::auth::Role;
@@ -62,6 +63,26 @@ enum Ask {
     Nothing,
 }
 
+impl From<GroupAsk> for Ask {
+    fn from(a: GroupAsk) -> Ask {
+        match a {
+            GroupAsk::Name(key) => Ask::Name(key),
+            GroupAsk::First => Ask::First,
+            GroupAsk::Note => Ask::Note,
+            GroupAsk::Listing => Ask::Listing,
+            GroupAsk::Slash => Ask::Slash,
+            GroupAsk::Search => Ask::Search,
+            GroupAsk::Nothing => Ask::Nothing,
+        }
+    }
+}
+
+/// The rules format `format` gives for its groups, if it gives them
+/// itself: else this module's own for it answer.
+fn rules(format: &str) -> Option<&'static dyn GroupRules> {
+    crate::registry::get().group_rules(format)
+}
+
 /// The state-tree directory of a Maven path's artifact
 /// (`<group>/<artifact>/<version>/<file>`, `<group>/<artifact>/maven-metadata.xml`).
 fn maven_key(rel: &[String]) -> Option<String> {
@@ -82,6 +103,9 @@ fn maven_key(rel: &[String]) -> Option<String> {
 }
 
 fn ask(format: &str, rel: &[String], dir_url: bool) -> Ask {
+    if let Some(rules) = rules(format) {
+        return rules.ask(rel, dir_url).into();
+    }
     let first = rel.first().map(String::as_str);
     let label = first.is_some_and(|f| f.starts_with('@'));
     match format {
@@ -273,6 +297,20 @@ fn revalidated(mut r: Response) -> Response {
 /// a redirect to its own project list, which the group's is not.
 fn note(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
     let n = g.setting_list("members").len();
+    let lines = match rules(&g.format) {
+        Some(rules) => rules.note(&g.name, base)?,
+        None => note_lines(g, base)?,
+    };
+    let what = if n == 1 { "repository" } else { "repositories" };
+    Some(format!(
+        "{}: a group of {n} {} {what}, read through: for each package the first of them that has it answers.\n\n{lines}\nPublish to a hosted repository.\n",
+        g.name, g.format
+    ))
+}
+
+/// The lines of group `g`'s note at its address `base` that tell a
+/// client how to read through it, for a format whose rules do not say.
+fn note_lines(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
     let lines = match g.format.as_str() {
         "npm" => format!("  npm install --registry {base} <package>\n"),
         "pypi" => format!("  pip install --index-url {base}simple/ <project>\n"),
@@ -283,11 +321,7 @@ fn note(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
         "go" => format!("  GOPROXY={base}\n  GONOSUMDB=<your module prefix>\n"),
         _ => return None,
     };
-    let what = if n == 1 { "repository" } else { "repositories" };
-    Some(format!(
-        "{}: a group of {n} {} {what}, read through: for each package the first of them that has it answers.\n\n{lines}\nPublish to a hosted repository.\n",
-        g.name, g.format
-    ))
+    Some(lines)
 }
 
 /// cargo's index/config.json of a group or a proxy at its address
@@ -371,6 +405,9 @@ fn search_page(format: &str, query: &str) -> (usize, usize) {
 /// as many as the member answers at once. Ours come last, as a repeated
 /// key's last value is the one read.
 fn member_query(format: &str, query: &str) -> String {
+    if let Some(rules) = rules(format) {
+        return rules.member_query(query);
+    }
     let (paging, ours): (&[&str], String) = if format == "npm" {
         (&["from", "size"], format!("from=0&size={NPM_SEARCH_MAX}"))
     } else {
@@ -394,20 +431,50 @@ fn member_query(format: &str, query: &str) -> String {
 /// them, cut to the caller's page; revalidated, as a hosted search's
 /// is (a publish to a member changes it).
 fn search_answer(format: &str, hits: Vec<Value>, query: &str) -> Response {
-    let total = hits.len();
-    let (from, size) = search_page(format, query);
-    let page: Vec<Value> = hits.into_iter().skip(from).take(size).collect();
-    let body = if format == "npm" {
-        // When it was made, in whole seconds as a hosted search says.
-        let time = pkgpod_npm::iso_time(pkgpod_base::now());
-        json!({"objects": page, "total": total, "time": time})
-    } else {
-        json!({"crates": page, "meta": {"total": total}})
+    let body = match rules(format) {
+        Some(rules) => rules.search_answer(hits, query),
+        None => search_body(format, hits, query),
     };
     let mut r = axum::Json(body).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     r
+}
+
+/// [`search_answer`]'s body, for a format whose rules do not say.
+fn search_body(format: &str, hits: Vec<Value>, query: &str) -> Value {
+    let total = hits.len();
+    let (from, size) = search_page(format, query);
+    let page: Vec<Value> = hits.into_iter().skip(from).take(size).collect();
+    if format == "npm" {
+        // When it was made, in whole seconds as a hosted search says.
+        let time = pkgpod_npm::iso_time(pkgpod_base::now());
+        json!({"objects": page, "total": total, "time": time})
+    } else {
+        json!({"crates": page, "meta": {"total": total}})
+    }
+}
+
+/// The hits of a member's answer `v` to a search.
+fn search_hits<'v>(format: &str, v: &'v Value) -> &'v [Value] {
+    if let Some(rules) = rules(format) {
+        return rules.hits(v);
+    }
+    let key = if format == "npm" { "objects" } else { "crates" };
+    v[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// What names a search's hit `h`: of two with the same, the first
+/// member's is kept.
+fn hit_name<'v>(format: &str, h: &'v Value) -> &'v Value {
+    if let Some(rules) = rules(format) {
+        return rules.hit_name(h);
+    }
+    if format == "npm" {
+        &h["package"]["name"]
+    } else {
+        &h["name"]
+    }
 }
 
 fn text(st: StatusCode, m: String) -> Response {
@@ -590,6 +657,9 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         // A write to npm's own endpoints is the hosted registry's 404:
         // audit's as a hosted registry's is, dist-tag add and rm because
         // a group takes none.
+        if let Some(res) = rules(&g.format).and_then(|x| x.own_write(&at.rel)) {
+            return res.map(Body::new);
+        }
         if g.format == "npm" && at.rel.first().map(String::as_str) == Some("-") {
             return crate::protocols::npm::not_found();
         }
@@ -760,11 +830,6 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             unread.mark(pypi_root(&names, req.headers(), head, line.as_deref()))
         }
         Ask::Search => {
-            let (key, list) = if g.format == "npm" {
-                ("objects", "package")
-            } else {
-                ("crates", "")
-            };
             // Each member for its hits from the first, by GET (its
             // body is read, a HEAD's too): the caller's page is cut
             // from the merge, whose count is the total.
@@ -794,14 +859,8 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                         continue;
                     }
                 };
-                for h in v[key].as_array().into_iter().flatten() {
-                    let name = |h: &Value| {
-                        if list.is_empty() {
-                            h["name"].clone()
-                        } else {
-                            h[list]["name"].clone()
-                        }
-                    };
+                for h in search_hits(&g.format, &v) {
+                    let name = |h| hit_name(&g.format, h);
                     if !hits.iter().any(|o| name(o) == name(h)) {
                         hits.push(h.clone());
                     }
@@ -1088,6 +1147,62 @@ mod tests {
                 &["api", "v1", "crates", name, "owners"][..],
             ] {
                 assert_eq!(ask("cargo", &v(rel), false), Ask::Nothing, "{rel:?}");
+            }
+        }
+    }
+
+    /// What each npm request through a group asks: a package's
+    /// packument and tarballs, and its dist-tags, of the first member
+    /// that has the package (a scoped one's by `@scope/name`); npm's own
+    /// endpoints of the first that answers, but its search, the union's,
+    /// and a label's, no member's; the address the group's note. A lone
+    /// scope names no package. Whether the URL ends in `/` says nothing.
+    #[test]
+    fn npm_asks_table() {
+        let name = |n: &str| Ask::Name(n.into());
+        let rows: &[(&[&str], Ask)] = &[
+            (&[], Ask::Note),
+            (&["hello"], name("hello")),
+            (&["hello", "-", "hello-1.0.0.tgz"], name("hello")),
+            (&["hello", "1.0.0"], name("hello")),
+            (&["@team", "lib"], name("@team/lib")),
+            (&["@team", "lib", "-", "lib-1.0.0.tgz"], name("@team/lib")),
+            (&["a b"], name("a b")),
+            (&[""], name("")),
+            (&["@", ""], name("@/")),
+            (&["@"], Ask::Nothing),
+            (&["@first"], Ask::Nothing),
+            (&["-", "v1", "search"], Ask::Search),
+            (&["-", "v1", "search", "x"], Ask::First),
+            (&["-", "v1"], Ask::First),
+            (&["-"], Ask::First),
+            (&["-", "ping"], Ask::First),
+            (&["-", "whoami"], Ask::First),
+            (
+                &["-", "npm", "v1", "security", "audits", "quick"],
+                Ask::First,
+            ),
+            (&["-", "label"], Ask::Nothing),
+            (&["-", "label", "first"], Ask::Nothing),
+            (&["-", "label", "first", "hello"], Ask::Nothing),
+            (&["-", "package"], Ask::Nothing),
+            (&["-", "package", "hello"], name("hello")),
+            (&["-", "package", "hello", "dist-tags"], name("hello")),
+            (
+                &["-", "package", "hello", "dist-tags", "latest"],
+                name("hello"),
+            ),
+            (
+                &["-", "package", "@team", "lib", "dist-tags"],
+                name("@team/lib"),
+            ),
+            (&["-", "package", "@team"], Ask::Nothing),
+            (&["-", "package", "-"], name("-")),
+            (&["-hello"], name("-hello")),
+        ];
+        for (rel, want) in rows {
+            for dir_url in [false, true] {
+                assert_eq!(&ask("npm", &v(rel), dir_url), want, "{rel:?} {dir_url}");
             }
         }
     }

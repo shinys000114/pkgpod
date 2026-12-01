@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a format says of its proxies and its groups, which the server
+//! serves alike for every format: which request is which document or
+//! file of the upstream ([`ProxyRules`]), and which a group asks of its
+//! members, and how it merges their answers ([`GroupRules`]). The
+//! server keeps what is the same for all (fetching, keeping and
+//! renewing what is kept, rights, listings, the members' order); a
+//! format says only what is its own, and its own tests can ask it.
+
+use http::HeaderMap;
+use pkgpod_engine::cache::CacheKind;
+use serde_json::Value;
+
+use crate::body::Response;
+
+/// A future the rules give the server, which it may send between
+/// threads.
+pub use futures_util::future::BoxFuture;
+
+/// What a request through a proxy is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asked {
+    /// The path under the upstream's base, and in the cache.
+    pub path: String,
+    pub kind: CacheKind,
+    /// The package (for `exclude`, groups and statistics).
+    pub name: String,
+    /// A file's version (pins go by it).
+    pub version: String,
+    /// Served whole, it is a download.
+    pub count: bool,
+    /// Where upstream it is, when not at the path under the base (a URL
+    /// the cached metadata named).
+    pub url: Option<String>,
+    /// What it must hash to, as the upstream's metadata says.
+    pub expect: Option<Expect>,
+}
+
+/// A digest a file must have.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expect {
+    Sha1(String),
+    Sha256(String),
+    Sha512(Vec<u8>),
+}
+
+/// What a format's rules may ask of the proxy they prepare a request
+/// for.
+pub trait ProxyCx: Send + Sync {
+    /// The upstream's base URL, ending in `/`.
+    fn base(&self) -> &str;
+    /// The document `a` names, as the proxy reads it for a request
+    /// (from what it keeps, or fetched, kept and renewed as any): its
+    /// bytes, or `None` where the upstream has none (or what is kept
+    /// cannot be read). An error is the upstream's or the server's, in
+    /// words the proxy's answer gives.
+    fn doc<'a>(&'a self, a: &'a Asked) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>>;
+}
+
+/// The document a proxy keeps for a request, as [`ProxyRules::make`]
+/// is given it with the request's parts it needs.
+pub struct Doc<'a> {
+    /// The document's bytes as kept (none where they could not be read).
+    pub bytes: &'a [u8],
+    /// Whether the request is another path's read from this document
+    /// (see [`ProxyRules::view`]).
+    pub view: bool,
+    /// The proxy's address as the request reached it, ending in `/`.
+    pub base: &'a str,
+    /// The request's headers.
+    pub headers: &'a HeaderMap,
+    /// Whether it is a HEAD.
+    pub head: bool,
+}
+
+/// The answer [`ProxyRules::make`] makes of a kept document.
+pub enum Made {
+    /// This answer.
+    Reply(Response),
+    /// None: the proxy answers that it has nothing there.
+    Lost,
+    /// The document is not what the format reads: the proxy answers
+    /// 502 with these words.
+    Unreadable(&'static str),
+}
+
+/// A format's rules for its proxies.
+pub trait ProxyRules: Send + Sync {
+    /// What a request is (its path in the repository), or `None` where
+    /// nothing is to be asked of the upstream.
+    fn classify(&self, rel: &[String]) -> Option<Asked>;
+    /// The path of the document a request is read from where it is not
+    /// its own (npm's dist-tags of a package, from its packument): then
+    /// that path is classified, and [`ProxyRules::make`] told so.
+    fn view<'r>(&self, _rel: &'r [String]) -> Option<&'r [String]> {
+        None
+    }
+    /// What to ask the upstream for `a` in (an Accept header).
+    fn accept(&self, _a: &Asked) -> Option<&'static str> {
+        None
+    }
+    /// Before `a` is fetched (a file not kept yet; any document): where
+    /// it is and what it must hash to, as the upstream says. False if
+    /// the upstream has no such thing.
+    fn prepare<'a>(
+        &'a self,
+        _cx: &'a dyn ProxyCx,
+        _a: &'a mut Asked,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
+    }
+    /// Whether the answer to `a` is made from the document kept for it
+    /// by [`ProxyRules::make`] (else what is kept is served as it is).
+    fn makes(&self, _a: &Asked) -> bool {
+        false
+    }
+    /// The answer to `a` made from the document kept for it.
+    fn make(&self, _a: &Asked, _doc: Doc<'_>) -> Made {
+        Made::Lost
+    }
+    /// The path of the document that says whether the upstream has
+    /// package `name`, as a group names it, if it can have one.
+    fn name_doc(&self, name: &str) -> Option<String>;
+    /// The answer to a write at `rel` in the format's words, where the
+    /// format has one (else the proxy's own refusal).
+    fn own_write(&self, _rel: &[String]) -> Option<Response> {
+        None
+    }
+}
+
+/// What a request through a group asks of its members.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupAsk {
+    /// Answered by the first member that has this state-tree directory
+    /// (a proxy: whose upstream has this package).
+    Name(String),
+    /// By the first member that answers it (not with 404).
+    First,
+    /// The group's own note, which tells a client how to read through
+    /// it ([`GroupRules::note`]).
+    Note,
+    /// A directory listing: the entries of the members it asks.
+    Listing,
+    /// The address without its slash: the redirect to the listing.
+    Slash,
+    /// A search: the hits of the members it asks, merged.
+    Search,
+    /// Not through a group (a member's label).
+    Nothing,
+}
+
+/// A format's rules for its groups.
+pub trait GroupRules: Send + Sync {
+    /// What a request is (its path in the repository; `dir_url`: its
+    /// URL ends in `/`).
+    fn ask(&self, rel: &[String], dir_url: bool) -> GroupAsk;
+    /// The lines of a group's note that tell a client how to read
+    /// through group `group` at its address `base`.
+    fn note(&self, _group: &str, _base: &str) -> Option<String> {
+        None
+    }
+    /// The answer to a write at `rel` in the format's words, where the
+    /// format has one (else the group's own refusal).
+    fn own_write(&self, _rel: &[String]) -> Option<Response> {
+        None
+    }
+    /// The query a member's search is asked with, of the caller's
+    /// `query`. A format that asks no search is never asked this.
+    fn member_query(&self, query: &str) -> String {
+        query.to_string()
+    }
+    /// The hits of a member's answer to a search.
+    fn hits<'v>(&self, _answer: &'v Value) -> &'v [Value] {
+        &[]
+    }
+    /// What names a hit: of two with the same, the first member's is
+    /// kept.
+    fn hit_name<'v>(&self, hit: &'v Value) -> &'v Value {
+        hit
+    }
+    /// The search's answer: the merged `hits`, cut to the page the
+    /// caller's `query` asks for.
+    fn search_answer(&self, _hits: Vec<Value>, _query: &str) -> Value {
+        Value::Null
+    }
+}

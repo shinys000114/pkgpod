@@ -12,6 +12,7 @@ use axum::response::Response;
 use futures_util::future::BoxFuture;
 use pkgpod_engine::tree::Tree;
 use pkgpod_engine::{Format, RepoInfo};
+use pkgpod_proto::rules::{GroupRules, ProxyRules};
 use pkgpod_proto::tree::TreeRules;
 
 use crate::App;
@@ -91,6 +92,12 @@ pub struct Row {
     pub tree: TreeRules,
     /// What it answers itself in its trees, if anything.
     pub(crate) tree_hooks: Option<&'static dyn TreeHooks>,
+    /// What it says of its proxies' requests, if it says it itself
+    /// (else the proxy serving's own rules for it answer).
+    pub(crate) proxy_rules: Option<&'static dyn ProxyRules>,
+    /// What it says of its groups' requests, if it says it itself (else
+    /// the group serving's own rules for it answer).
+    pub(crate) group_rules: Option<&'static dyn GroupRules>,
 }
 
 impl Row {
@@ -102,6 +109,8 @@ impl Row {
             claim: None,
             tree: TreeRules::DEFAULT,
             tree_hooks: None,
+            proxy_rules: None,
+            group_rules: None,
         }
     }
 
@@ -232,6 +241,18 @@ impl Registry {
         self.row(id).and_then(|r| r.tree_hooks)
     }
 
+    /// What `id`'s format says of its proxies' requests, if it says it
+    /// itself.
+    pub(crate) fn proxy_rules(&self, id: &str) -> Option<&'static dyn ProxyRules> {
+        self.row(id).and_then(|r| r.proxy_rules)
+    }
+
+    /// What `id`'s format says of its groups' requests, if it says it
+    /// itself.
+    pub(crate) fn group_rules(&self, id: &str) -> Option<&'static dyn GroupRules> {
+        self.row(id).and_then(|r| r.group_rules)
+    }
+
     /// Whether repositories of `id` are trees to browse (a format not
     /// compiled in: as a tree).
     pub fn browsable(&self, id: &str) -> bool {
@@ -359,6 +380,23 @@ mod tests {
         assert!(r.claim("nope").is_none() && r.serving("nope").is_none());
         assert!(r.tree_hooks("nope").is_none());
         assert!(!r.tree("nope").plain && !r.tree("nope").put_path);
+    }
+
+    /// A format says what its proxies' and groups' requests are where
+    /// it has them; the others are the serving's own rules' still.
+    #[test]
+    fn formats_with_proxy_or_group_rules_have_proxies_or_groups() {
+        let r = get();
+        assert_eq!(ids(|r| r.proxy_rules.is_some()), set(&[]));
+        assert_eq!(ids(|r| r.group_rules.is_some()), set(&[]));
+        for row in r.rows() {
+            let id = row.format.id();
+            assert!(row.proxy_rules.is_none() || row.format.proxy(), "{id}");
+            assert!(row.group_rules.is_none() || row.format.groups(), "{id}");
+            assert_eq!(r.proxy_rules(id).is_some(), row.proxy_rules.is_some());
+            assert_eq!(r.group_rules(id).is_some(), row.group_rules.is_some());
+        }
+        assert!(r.proxy_rules("nope").is_none() && r.group_rules("nope").is_none());
     }
 
     #[test]

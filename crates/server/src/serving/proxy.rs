@@ -27,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use pkgpod_base::Digest;
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
+use pkgpod_proto::rules::{Doc, Made, ProxyCx, ProxyRules};
 use serde_json::{Value, json};
 
 use crate::serving::{At, percent_encode, status};
@@ -40,27 +41,19 @@ pub const LISTED: &[&str] = &["go", "maven", "npm", "pypi", "cargo", "oci", "fil
 /// Largest file fetched.
 pub const MAX_FILE: u64 = 4 << 30;
 
-/// What a request through a proxy is.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Asked {
-    /// The path under the upstream's base, and in the cache.
-    pub path: String,
-    pub kind: CacheKind,
-    /// The package (for `exclude`, groups and statistics).
-    pub name: String,
-    /// A file's version (pins go by it).
-    pub version: String,
-    /// Served whole, it is a download.
-    pub count: bool,
-    /// Where upstream it is, when not at the path under the base (a URL
-    /// the cached metadata named).
-    pub url: Option<String>,
-    /// What it must hash to, as the upstream's metadata says.
-    pub expect: Option<Expect>,
+pub use pkgpod_proto::rules::{Asked, Expect};
+
+/// The rules format `format` gives for its proxies, if it gives them
+/// itself: else this module's own for it answer.
+fn rules(format: &str) -> Option<&'static dyn ProxyRules> {
+    crate::registry::get().proxy_rules(format)
 }
 
 /// What to ask the upstream for a document in (pypi's JSON).
 fn accept(format: &str, a: &Asked) -> Option<&'static str> {
+    if let Some(rules) = rules(format) {
+        return rules.accept(a);
+    }
     (format == "pypi" && a.kind == CacheKind::Meta).then_some("application/vnd.pypi.simple.v1+json")
 }
 
@@ -88,14 +81,6 @@ pub fn resolve(doc: &str, rel: &str) -> Option<String> {
         }
     }
     Some(format!("{scheme}://{host}/{}", segs.join("/")))
-}
-
-/// A digest a file must have.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Expect {
-    Sha1(String),
-    Sha256(String),
-    Sha512(Vec<u8>),
 }
 
 fn joined(rel: &[String]) -> String {
@@ -396,6 +381,9 @@ fn cargo(rel: &[String]) -> Option<Asked> {
 
 /// What a request is, for a format.
 pub fn classify(format: &str, rel: &[String]) -> Option<Asked> {
+    if let Some(rules) = rules(format) {
+        return rules.classify(rel);
+    }
     match format {
         "go" => go(rel),
         "maven" => maven(rel),
@@ -431,6 +419,22 @@ fn files(rel: &[String]) -> Option<Asked> {
 /// document's tarball URL and integrity). False if the upstream has no
 /// such file.
 async fn prepare(app: &Arc<App>, r: &RepoInfo, up: &Upstream, a: &mut Asked) -> Result<bool> {
+    if let Some(rules) = rules(&r.format) {
+        // A file there already needs nothing from the upstream.
+        if a.kind == CacheKind::File {
+            let have = {
+                let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
+                tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
+                    .await
+                    .map_err(|e| Error::Invalid(e.to_string()))??
+            };
+            if have.is_some_and(|h| h.kind == CacheKind::File) {
+                return Ok(true);
+            }
+        }
+        let cx = Cx { app, r, up };
+        return rules.prepare(&cx, a).await.map_err(Error::Invalid);
+    }
     if r.format == "pypi" && a.kind == CacheKind::Meta {
         // The upstream is an index (…/simple/): its project page.
         a.url = Some(format!("{}{}/", up.base, percent_encode(&a.name)));
@@ -685,6 +689,41 @@ fn cargo_dl(dl: &str, file: &str, name: &str, version: &str, cksum: &str) -> Str
     }
 }
 
+/// What the rules of a proxy's format may ask of it: its upstream, and
+/// the documents it keeps, read as for a request.
+struct Cx<'a> {
+    app: &'a Arc<App>,
+    r: &'a RepoInfo,
+    up: &'a Upstream,
+}
+
+impl ProxyCx for Cx<'_> {
+    fn base(&self) -> &str {
+        &self.up.base
+    }
+
+    fn doc<'b>(
+        &'b self,
+        a: &'b Asked,
+    ) -> futures_util::future::BoxFuture<'b, std::result::Result<Option<Vec<u8>>, String>> {
+        Box::pin(async move {
+            let Got::Row(row) = get(self.app, self.r, self.up, a)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(None);
+            };
+            Ok(read_bytes(self.r, &row).await)
+        })
+    }
+}
+
+/// A cached document's bytes.
+async fn read_bytes(r: &RepoInfo, row: &CacheRow) -> Option<Vec<u8>> {
+    let p = r.store().path(row.sha256.as_ref()?);
+    tokio::fs::read(p).await.ok()
+}
+
 /// A cached document, read as JSON.
 async fn read_json(r: &RepoInfo, row: &CacheRow) -> Option<Value> {
     let p = r.store().path(row.sha256.as_ref()?);
@@ -738,6 +777,9 @@ fn hash_file(p: &std::path::Path, e: &Expect) -> std::io::Result<bool> {
 
 /// The metadata that says whether the upstream has package `name`.
 fn name_doc(format: &str, name: &str) -> Option<String> {
+    if let Some(rules) = rules(format) {
+        return rules.name_doc(name);
+    }
     match format {
         "go" => {
             let segs: Vec<&str> = name.split('/').collect();
@@ -1314,6 +1356,10 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         // Its body read first, whatever the answer: else the connection
         // is closed under a client still sending it.
         crate::serving::drain(req).await;
+        // A write the format answers in its own words.
+        if let Some(res) = rules(&r.format).and_then(|x| x.own_write(&at.rel)) {
+            return res.map(Body::new);
+        }
         // A write to npm's own endpoints is the hosted registry's 404:
         // audit's as a hosted registry's is, dist-tag add and rm because
         // a proxy takes none.
@@ -1364,9 +1410,15 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     }
     // npm's dist-tags of a package are its packument's, read as that is
     // (kept, renewed, never asked for an excluded name).
-    let tags = (r.format == "npm")
-        .then(|| npm_dist_tags(&at.rel))
-        .flatten();
+    let own = rules(&r.format);
+    let tags = match own {
+        // A request read from another path's document (npm's
+        // dist-tags, as above).
+        Some(own) => own.view(&at.rel),
+        None => (r.format == "npm")
+            .then(|| npm_dist_tags(&at.rel))
+            .flatten(),
+    };
     let Some(mut a) = classify(&r.format, tags.unwrap_or(&at.rel)) else {
         return lost().await;
     };
@@ -1390,6 +1442,31 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let Some(sha) = row.sha256 else {
         return lost().await;
     };
+    if let Some(own) = own
+        && own.makes(&a)
+    {
+        let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
+        let bytes = tokio::fs::read(r.store().path(&sha))
+            .await
+            .unwrap_or_default();
+        let doc = Doc {
+            bytes: &bytes,
+            view: tags.is_some(),
+            base: &base,
+            headers: req.headers(),
+            head: method == Method::HEAD,
+        };
+        let made = match own.make(&a, doc) {
+            Made::Unreadable(words) => return text(StatusCode::BAD_GATEWAY, words.into()),
+            made => made,
+        };
+        // Read, as a file served from here is.
+        used(&app, &r.name, &a.path);
+        return match made {
+            Made::Reply(res) => res.map(Body::new),
+            _ => lost().await,
+        };
+    }
     if r.format == "npm" && a.kind == CacheKind::Meta {
         // Its tarballs through here.
         let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
@@ -2829,6 +2906,91 @@ pub(crate) mod tests {
         for rel in [&["@first"][..], &["@"], &["-", "ping"]] {
             assert!(classify("npm", &v(rel)).is_none(), "{rel:?}");
         }
+    }
+
+    /// What each npm request is, as a proxy asks its upstream for it:
+    /// its kind, package, cache path, version and whether it counts; the
+    /// names encoded in the path (a scope's slash too), a tarball's
+    /// version where its file is named after the package, and an empty
+    /// segment a name as any other. The proxy's own (`-`), a lone scope
+    /// and what is under a package but its tarballs are nothing to ask.
+    /// A group's name of a package is its packument's path.
+    #[test]
+    fn npm_requests_table() {
+        let file = CacheKind::File;
+        let meta = CacheKind::Meta;
+        // Kind, package, cache path, version, counted.
+        type Is = (CacheKind, &'static str, &'static str, &'static str, bool);
+        let rows: &[(&[&str], Option<Is>)] = &[
+            (&["hello"], Some((meta, "hello", "hello", "", false))),
+            (
+                &["@team", "lib"],
+                Some((meta, "@team/lib", "@team%2Flib", "", false)),
+            ),
+            (&["a b"], Some((meta, "a b", "a%20b", "", false))),
+            (&["h%llo"], Some((meta, "h%llo", "h%25llo", "", false))),
+            (&[""], Some((meta, "", "", "", false))),
+            (&["@", ""], Some((meta, "@/", "@%2F", "", false))),
+            (
+                &["hello", "-", "hello-1.0.0.tgz"],
+                Some((file, "hello", "hello/-/hello-1.0.0.tgz", "1.0.0", true)),
+            ),
+            (
+                &["@team", "lib", "-", "lib-1.0.0.tgz"],
+                Some((
+                    file,
+                    "@team/lib",
+                    "@team%2Flib/-/lib-1.0.0.tgz",
+                    "1.0.0",
+                    true,
+                )),
+            ),
+            (
+                &["hello", "-", "other-1.0.0.tgz"],
+                Some((file, "hello", "hello/-/other-1.0.0.tgz", "", true)),
+            ),
+            (
+                &["hello", "-", "hello 1.tgz"],
+                Some((file, "hello", "hello/-/hello%201.tgz", "", true)),
+            ),
+            (
+                &["hello", "-", ".tgz"],
+                Some((file, "hello", "hello/-/.tgz", "", true)),
+            ),
+            (&["hello", "-", "hello-1.0.0.tar"], None),
+            (&["hello", "-", "hello-1.0.0.tgz", "x"], None),
+            (&["hello", "1.0.0"], None),
+            (&["hello", "-"], None),
+            (&["@team", "lib", "1.0.0"], None),
+            (&[], None),
+            (&["-"], None),
+            (&["-", "ping"], None),
+            (&["-", "v1", "search"], None),
+            (&["-", "package", "hello", "dist-tags"], None),
+            (&["@"], None),
+            (&["@first"], None),
+            (&["-hello"], None),
+        ];
+        for (rel, want) in rows {
+            let got = classify("npm", &v(rel)).map(|a| {
+                assert_eq!((&a.url, &a.expect), (&None, &None), "{rel:?}");
+                (a.kind, a.name, a.path, a.version, a.count)
+            });
+            let want = want.map(|(k, n, p, ver, c)| (k, n.into(), p.into(), ver.into(), c));
+            assert_eq!(got, want, "{rel:?}");
+        }
+        for (name, doc) in [
+            ("hello", "hello"),
+            ("@team/lib", "@team%2Flib"),
+            ("a b", "a%20b"),
+            ("", ""),
+        ] {
+            assert_eq!(name_doc("npm", name).as_deref(), Some(doc), "{name}");
+        }
+        assert_eq!(
+            accept("npm", &classify("npm", &v(&["hello"])).unwrap()),
+            None
+        );
     }
 
     /// npm's dist-tags of a package are asked for as its packument is (a

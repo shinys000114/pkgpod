@@ -9,7 +9,8 @@
 //! replies every format gives ([`reply`]), how its query and its upload
 //! forms are read ([`query`], [`form`]); what it asks of the server and
 //! of its caller ([`host`]); what it says of the files of its
-//! repositories' trees, which the server serves ([`tree`]).
+//! repositories' trees, which the server serves ([`tree`]), and of its
+//! proxies and groups ([`rules`]).
 
 pub mod body;
 pub mod cache;
@@ -18,6 +19,7 @@ pub mod gate;
 pub mod host;
 pub mod query;
 pub mod reply;
+pub mod rules;
 pub mod tree;
 
 pub use gate::{Gate, Need, Refusal, Role, decide};
