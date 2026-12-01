@@ -27,8 +27,12 @@ pub(crate) use upstream::Registries;
 /// OCI repository, or the bare `/v2/` (the version check clients make
 /// first)? That is the registry's where an OCI repository has an address
 /// on the host, or where one without addresses is reachable and no other
-/// repository's address covers `/v2`. Otherwise the request is routed as
-/// any other (a file tree may have a `v2/`).
+/// repository's address covers `/v2`. So is a name no repository holds,
+/// where `/v2/` is the registry's and no other repository's address
+/// covers the path: the registry answers it as a private repository's to
+/// who has no role on it (the rights rule: as if it were not there),
+/// where the server's own 404 would tell the two apart. Otherwise the
+/// request is routed as any other (a file tree may have a `v2/`).
 pub fn claims(table: &crate::routes::Table, host: &str, rest: &[String]) -> bool {
     if rest.is_empty() {
         if table.has_addressed_registry(host) {
@@ -40,7 +44,16 @@ pub fn claims(table: &crate::routes::Table, host: &str, rest: &[String]) -> bool
                 crate::routes::Hit::Repo { repo, .. } if !table.is_oci(&repo)
             );
     }
-    claimed(table, host, rest).is_some()
+    if claimed(table, host, rest).is_some() {
+        return true;
+    }
+    if pkgpod_oci::protocol::parse_target(rest).is_none() || !claims(table, host, &[]) {
+        return false;
+    }
+    let path: Vec<String> = std::iter::once("v2".to_string())
+        .chain(rest.iter().cloned())
+        .collect();
+    matches!(table.route(host, &path), crate::routes::Hit::None)
 }
 
 /// The repository `/v2/<rest>` on `host` goes to, if any.
@@ -108,6 +121,77 @@ mod tests {
     use pkgpod_engine::RepoInfo;
 
     use super::*;
+
+    fn segs(s: &str) -> Vec<String> {
+        s.split('/').map(String::from).collect()
+    }
+
+    /// A table of `routes` (address, repository) and repositories
+    /// without addresses, of which `oci` are OCI's.
+    fn table(routes: &[(&str, &str)], unrouted: &[&str], oci: &[&str]) -> crate::routes::Table {
+        let mut t = crate::routes::Table::default();
+        for (u, repo) in routes {
+            let (scheme, host, prefix) = crate::routes::parse_url(u).unwrap();
+            t.routes.push(crate::routes::Route {
+                scheme,
+                host,
+                prefix,
+                repo: repo.to_string(),
+            });
+        }
+        t.unrouted = unrouted.iter().map(|s| s.to_string()).collect();
+        t.oci = oci.iter().map(|s| s.to_string()).collect();
+        t
+    }
+
+    /// A name no repository holds is the registry's wherever its `/v2/`
+    /// is and no other repository's address covers the path: answered
+    /// as a private repository's, not by the server's own 404 that
+    /// told the two apart. Where the host's root is another format's
+    /// repository, or another's address covers the path, it is still
+    /// that repository's; where no registry is reached, no one's.
+    #[test]
+    fn oci_unknown_names_are_the_registry_s_where_its_v2_is() {
+        let t = table(
+            &[
+                ("http://reg.test/", "rootreg"),
+                ("http://both.test/", "site"),
+                ("http://both.test/team/", "imgs"),
+                ("http://sub.test/v2/x/", "tree"),
+            ],
+            &["opriv", "f"],
+            &["rootreg", "imgs", "opriv"],
+        );
+        let at = |host: &str, rest: &str| claims(&t, host, &segs(rest));
+        for rest in [
+            "onone/app/manifests/1",
+            "onone/app/blobs/sha256:x",
+            "onone/app/tags/list",
+            "onone/app/referrers/sha256:x",
+            "onone/app/blobs/uploads",
+            "onone/app/blobs/uploads/x",
+            "opriv/manifests/1",
+            "f/app/manifests/1",
+            "opriv/app/manifests/1",
+        ] {
+            assert!(at("any.test", rest), "{rest}");
+            assert!(at("reg.test", rest), "reg.test {rest}");
+            assert!(at("sub.test", rest), "sub.test {rest}");
+        }
+        // Not a registry's path: as before, whoever's it is.
+        for rest in ["_catalog", "onone/app/other", "opriv/app/other"] {
+            assert!(!at("any.test", rest), "{rest}");
+        }
+        // Another format's root, a registry under a path of its host.
+        assert!(at("both.test", "team/app/manifests/1"));
+        assert!(!at("both.test", "onone/app/manifests/1"));
+        // Another format's address under /v2/.
+        assert!(!at("sub.test", "x/app/manifests/1"));
+        // No registry reached.
+        let none = table(&[("http://reg.test/", "rootreg")], &["f"], &["rootreg"]);
+        assert!(!claims(&none, "any.test", &segs("onone/app/manifests/1")));
+        assert!(claims(&none, "reg.test", &segs("onone/app/manifests/1")));
+    }
 
     /// An image manifest whose config names `c`.
     fn manifest(c: char) -> Vec<u8> {

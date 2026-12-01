@@ -356,15 +356,14 @@ pub async fn handle(
         ));
     };
     let name = name_segs.join("/");
+    // A name no repository holds, as a private repository is to who has
+    // no role on it (the rule's first two): anything else would tell the
+    // two apart, and so that the private one is there.
     let Some((repo, image)) = names.registry(host, &name_segs) else {
         return Some(if caller.anonymous() {
             unauthorized()
         } else {
-            oci_err(
-                StatusCode::NOT_FOUND,
-                "NAME_UNKNOWN",
-                format!("no repository holds {name}"),
-            )
+            hidden(&name)
         });
     };
     let r = app.repo(&repo)?;
@@ -441,13 +440,20 @@ fn refused(
             "DENIED",
             format!("no write access to {}", r.name),
         ),
-        Refusal::Hidden => oci_err(
-            StatusCode::NOT_FOUND,
-            "NAME_UNKNOWN",
-            format!("no repository holds {name}"),
-        ),
+        Refusal::Hidden => hidden(name),
         Refusal::ReadThrough | Refusal::LabelReadOnly => read_only(&r.name),
     })
+}
+
+/// What one who logged in is told at image `name` of a repository it
+/// has no role on, and at a name no repository holds: the same, whatever
+/// the request asks of the image.
+fn hidden(name: &str) -> Response {
+    oci_err(
+        StatusCode::NOT_FOUND,
+        "NAME_UNKNOWN",
+        format!("no repository holds {name}"),
+    )
 }
 
 /// What a request needs: a GET or HEAD reads, anything else writes.

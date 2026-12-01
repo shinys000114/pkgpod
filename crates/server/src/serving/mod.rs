@@ -491,8 +491,9 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         let rest = path[1..].to_vec();
         let reading = matches!(method, Method::GET | Method::HEAD);
         // Whether the repository the name goes to answers alike to every
-        // caller (none: the version check, a name of none), off the
-        // async threads.
+        // caller, off the async threads. None: the version check does; a
+        // name of none is answered as a private repository's, which its
+        // headers too must not tell apart.
         let shared = match crate::protocols::oci::claimed(&table, &host, &rest) {
             Some(repo) => {
                 let app2 = app.clone();
@@ -504,7 +505,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 .await
                 .unwrap_or(false)
             }
-            None => true,
+            None => rest.is_empty(),
         };
         let mut r = match crate::protocols::oci::handle(
             app.clone(),

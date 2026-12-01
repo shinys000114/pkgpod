@@ -10494,6 +10494,129 @@ fn oci_name_invalid_only_after_the_rights() {
     }
 }
 
+/// A name no repository holds is answered as a private repository is to
+/// who has no role on it (the rule: as if it were not there), byte for
+/// byte but the name, at every kind of request, a read or a write: an
+/// anonymous caller is asked to log in, one who logged in is told no
+/// repository holds the name. The server's own 404 at a name of none
+/// told the two apart, and so that the private one is there. Where the
+/// host's root is another format's repository, /v2/ that no registry
+/// claims is still that repository's.
+#[test]
+fn oci_unknown_name_is_answered_as_a_private_repository() {
+    use reqwest::Method;
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    s.cli(&["repo", "create", "opriv", "-f", "oci", "-s", "public=false"])
+        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "site",
+        "-f",
+        "files",
+        "-s",
+        "public=true",
+        "-s",
+        "urls=http://files.test/",
+    ])
+    .unwrap();
+    let c = reqwest::blocking::Client::new();
+    // (status, the headers but Date, the body)
+    type Seen = (u16, Vec<(String, String)>, String);
+    let ask = |m: &Method, p: &str, who: Option<&str>, body: &str, host: Option<&str>| -> Seen {
+        let mut b = c.request(m.clone(), s.url(p));
+        if !body.is_empty() {
+            b = b.body(body.to_string());
+        }
+        if let Some(h) = host {
+            b = b.header("host", h);
+        }
+        if let Some(u) = who {
+            b = b.basic_auth(u, Some(format!("{u}-password")));
+        }
+        let r = b.send().unwrap();
+        let st = r.status().as_u16();
+        let mut hd: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| k.as_str() != "date")
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        hd.sort();
+        (st, hd, r.text().unwrap())
+    };
+    // The same answer, the private repository's name put in its place.
+    let named = |(st, hd, body): Seen| -> Seen {
+        let n = |v: String| v.replace("opriv", "onone");
+        (
+            st,
+            hd.into_iter().map(|(k, v)| (k, n(v))).collect(),
+            n(body),
+        )
+    };
+    let zero = format!("sha256:{}", "0".repeat(64));
+    let kinds = [
+        (Method::GET, "app/manifests/1".to_string(), ""),
+        (Method::HEAD, "app/manifests/1".to_string(), ""),
+        (Method::GET, format!("app/blobs/{zero}"), ""),
+        (Method::HEAD, format!("app/blobs/{zero}"), ""),
+        (Method::GET, "app/tags/list".to_string(), ""),
+        (Method::GET, format!("app/referrers/{zero}"), ""),
+        (Method::POST, "app/blobs/uploads/".to_string(), "layer"),
+        (Method::PATCH, "app/blobs/uploads/x".to_string(), "layer"),
+        (Method::PUT, "app/manifests/1".to_string(), "{}"),
+        (Method::DELETE, "app/manifests/1".to_string(), ""),
+    ];
+    for (m, rel, body) in &kinds {
+        for who in [None, Some("dev")] {
+            let private = ask(m, &format!("/v2/opriv/{rel}"), who, body, None);
+            let unknown = ask(m, &format!("/v2/onone/{rel}"), who, body, None);
+            assert_eq!(unknown, named(private), "{m} {rel} {who:?}");
+        }
+    }
+    // What they are: the registry's challenge, and its NAME_UNKNOWN.
+    let (st, hd, _) = ask(&Method::GET, "/v2/onone/app/manifests/1", None, "", None);
+    assert_eq!(st, 401);
+    assert!(hd.contains(&("www-authenticate".into(), "Basic realm=\"pkgpod\"".into())));
+    assert!(hd.contains(&("vary".into(), "Authorization".into())));
+    let (st, hd, body) = ask(
+        &Method::GET,
+        "/v2/onone/app/manifests/1",
+        Some("dev"),
+        "",
+        None,
+    );
+    assert_eq!(st, 404, "{body}");
+    assert!(hd.contains(&(
+        "docker-distribution-api-version".into(),
+        "registry/2.0".into()
+    )));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["errors"][0]["code"], "NAME_UNKNOWN", "{body}");
+    assert_eq!(
+        v["errors"][0]["message"], "no repository holds onone/app",
+        "{body}"
+    );
+    // A file tree at a host's root keeps the /v2/ no registry claims.
+    for who in [None, Some("dev")] {
+        let (st, hd, body) = ask(
+            &Method::GET,
+            "/v2/onone/app/manifests/1",
+            who,
+            "",
+            Some("files.test"),
+        );
+        assert_eq!(st, 404, "{who:?}: {body}");
+        assert!(
+            !hd.iter()
+                .any(|(k, _)| k == "docker-distribution-api-version"),
+            "{who:?}: {hd:?}"
+        );
+    }
+}
+
 /// A proxy's 502 is one text, the same to every caller, which names no
 /// upstream, whatever failed (its upstream not there, a document it
 /// sent that could not be read): `<proxy>: its upstream could not be
