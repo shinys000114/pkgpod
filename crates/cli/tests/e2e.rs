@@ -13599,6 +13599,70 @@ fn hosted_package_files_are_revalidated() {
     assert_eq!(r.status().as_u16(), 304);
 }
 
+/// Conan files put before their revision's manifest wait in their
+/// repository only while it lives: one made again under its name does
+/// not take what was put to the deleted one, whether its manifest comes
+/// alone (refused, as when the files were lost) or after files of its
+/// own (those alone are the revision's), and the old ones do not keep
+/// its own from being taken.
+#[test]
+fn conan_files_staged_in_a_deleted_repository_are_not_a_new_ones() {
+    let s = Server::start();
+    let make = || {
+        s.cli(&["repo", "create", "cpp", "-f", "conan", "-s", "public=true"])
+            .unwrap()
+    };
+    let token = |name: &str| {
+        s.cli(&["token", "create", name, "--repos", "cpp", "--write"])
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let c = reqwest::blocking::Client::new();
+    let file =
+        |name: &str, f: &str| format!("/cpp/v2/conans/{name}/1.0/_/_/revisions/0123abcd/files/{f}");
+    let put = |tok: &str, at: String, body: &str| {
+        c.put(s.url(&at))
+            .bearer_auth(tok)
+            .body(body.to_string())
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    make();
+    let tok = token("ci");
+    for name in ["hello", "acme", "world"] {
+        let old = "from conan import ConanFile\n# put before the delete\n";
+        assert_eq!(put(&tok, file(name, "conanfile.py"), old), 201, "{name}");
+    }
+    let old_export = file("world", "conan_export.tgz");
+    assert_eq!(put(&tok, old_export.clone(), "old"), 201);
+    s.cli(&["repo", "delete", "cpp", "-y"]).unwrap();
+    make();
+    let tok2 = token("ci2");
+    // A manifest alone: refused, as if nothing had been put.
+    let manifest = |name: &str| put(&tok2, file(name, "conanmanifest.txt"), "1\n");
+    assert_eq!(manifest("hello"), 409, "hello's manifest alone");
+    // After a file of the new one's: that alone is put, no conanfile.py.
+    assert_eq!(put(&tok2, file("acme", "conan_export.tgz"), "acme"), 201);
+    assert_eq!(manifest("acme"), 409, "acme's manifest after its export");
+    for name in ["hello", "acme"] {
+        let (st, body) = get(&s.url(&file(name, "conanfile.py")), None);
+        assert_eq!(st, 404, "{name}: {body}");
+    }
+    // Put whole to the new one where the old files wait: its revision,
+    // of its files alone.
+    let new = "from conan import ConanFile\n# world 1.0.0\n";
+    assert_eq!(put(&tok2, file("world", "conanfile.py"), new), 201);
+    assert_eq!(manifest("world"), 201, "world put whole");
+    assert_eq!(
+        get(&s.url(&file("world", "conanfile.py")), None),
+        (200, new.into())
+    );
+    assert_eq!(get(&s.url(&old_export), None).0, 404, "the old export");
+}
+
 /// Search looks only through what the caller may read: neither what it
 /// lists nor whether the list was cut tells of a private repository's
 /// packages, and a private repository is answered as one not there.
@@ -18305,6 +18369,109 @@ fn oci_format_state_left_by_a_deleted_repository_is_not_a_new_ones() {
     // Uploaded to the new img: its.
     assert_eq!(reg2.blob("img/app", b"hello, a layer of acme 1.0.0"), layer);
     assert_eq!(status(reqwest::Method::HEAD, &at), 200);
+}
+
+/// An upload begun in a repository since deleted is unknown to one made
+/// again under its name, to a writer of that one who holds the old
+/// upload's address: neither finished (the new repository would serve
+/// a blob never uploaded to it), continued, read nor cancelled there.
+/// It is dropped, and does not count against the new one's uploads.
+#[test]
+fn oci_uploads_begun_in_a_deleted_repository_are_unknown_in_a_new_one() {
+    use reqwest::Method;
+    let s = Server::start();
+    s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
+    let token = |name: &str| {
+        s.cli(&["token", "create", name, "--repos", "img", "--write"])
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let tok = token("ci");
+    let reg = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&tok),
+        host: None,
+    };
+    let data: &[u8] = b"hello, a layer of acme 1.0.0";
+    let d = format!("sha256:{}", pkgpod_deb::hash::hash_bytes(data).sha256);
+    let start = |reg: &Reg| {
+        reg.req(Method::POST, "/v2/img/app/blobs/uploads/")
+            .send()
+            .unwrap()
+    };
+    // Four begun with a first chunk, and as many more as a repository
+    // may have open.
+    let begun: Vec<String> = (0..4)
+        .map(|_| {
+            let r = start(&reg);
+            assert_eq!(r.status().as_u16(), 202);
+            let loc = r.headers()["location"].to_str().unwrap().to_string();
+            let r = reg
+                .req(Method::PATCH, &loc)
+                .header("content-range", "0-4")
+                .body(data[..5].to_vec())
+                .send()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 202);
+            loc
+        })
+        .collect();
+    for _ in 4..64 {
+        assert_eq!(start(&reg).status().as_u16(), 202);
+    }
+    assert_eq!(
+        start(&reg).status().as_u16(),
+        429,
+        "img's uploads at the bound"
+    );
+
+    s.cli(&["repo", "delete", "img", "-y"]).unwrap();
+    s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
+    let tok2 = token("ci2");
+    let reg2 = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&tok2),
+        host: None,
+    };
+    // The old uploads, none used yet, do not count against the new
+    // img's: it may begin its own.
+    assert_eq!(
+        start(&reg2).status().as_u16(),
+        202,
+        "the old uploads are not img's"
+    );
+    let unknown = |r: reqwest::blocking::Response, what: &str| {
+        assert_eq!(r.status().as_u16(), 404, "{what} of an old upload");
+        let body = r.text().unwrap();
+        assert!(body.contains("BLOB_UPLOAD_UNKNOWN"), "{what}: {body}");
+    };
+    let finish = format!("{}?digest={d}", begun[0]);
+    let rest = |m: Method, at: &str| reg2.req(m, at).body(data[5..].to_vec()).send().unwrap();
+    unknown(rest(Method::PUT, &finish), "PUT");
+    unknown(rest(Method::PATCH, &begun[1]), "PATCH");
+    unknown(reg2.req(Method::GET, &begun[2]).send().unwrap(), "GET");
+    unknown(
+        reg2.req(Method::DELETE, &begun[3]).send().unwrap(),
+        "DELETE",
+    );
+    // Dropped: asked again, still unknown.
+    unknown(rest(Method::PUT, &finish), "PUT again");
+    let at = format!("/v2/img/app/blobs/{d}");
+    let r = reg2.req(Method::HEAD, &at).send().unwrap();
+    assert_eq!(r.status().as_u16(), 404, "a blob never uploaded to img");
+    // Its own uploads are its.
+    assert_eq!(reg2.blob("img/app", data), d);
+    assert_eq!(
+        reg2.req(Method::HEAD, &at)
+            .send()
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
 }
 
 #[test]

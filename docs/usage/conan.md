@@ -6,7 +6,10 @@ recipes and binary packages by revision, as `conan upload`,
 
 A revision's files are uploaded one by one, its `conanmanifest.txt`
 last; the manifest brings them all in as one version, so no version
-holds half a revision.
+holds half a revision. The files before it wait in the server's memory
+for a day, for the repository they were uploaded to: a restart, or the
+repository's deletion (one made again under its name does not take
+them), loses them: upload the revision again.
 
 Repositories, versions, labels, tokens and rights are the same for every
 format: see [the common part](README.md). On this page the repository

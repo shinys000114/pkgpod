@@ -15,7 +15,8 @@
 //! which the server keeps in `format_state` and drops with it), never
 //! another repository's by digest. Every manifest pushed is a version.
 //! Upload sessions are kept in memory: a restart loses them, and
-//! clients start the upload again.
+//! clients start the upload again. A session is its repository's while
+//! that lives: one made again under the name does not know it.
 //!
 //! What it needs of the server it runs in comes through [`Host`] (and a
 //! caller's [`Who`], the [`Names`] of the routes); the server decides
@@ -461,7 +462,7 @@ async fn answer(cx: Ctx, target: Target, req: Request) -> Response {
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if s.get(&id).is_some_and(|x| x.repo == cx.r.name) {
+            if session(&mut s, &id, &cx.r).is_some() {
                 s.remove(&id);
                 reply(StatusCode::NO_CONTENT)
             } else {

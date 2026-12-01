@@ -12,7 +12,10 @@ Every manifest pushed is a version of the repository, so labels,
 `pkgpod diff` and `pkgpod rollback` work on images as on packages.
 There are no snapshot addresses (`@<label>/`): image names cannot carry
 them. A repository serves a blob only when one of its manifests
-references it or it was uploaded to it.
+references it or it was uploaded to it. An upload in progress is kept
+in the server's memory for a day, for the repository it began in: a
+restart, or the repository's deletion (one made again under its name
+does not know it), loses it, and the client starts it again.
 
 ## Addresses
 

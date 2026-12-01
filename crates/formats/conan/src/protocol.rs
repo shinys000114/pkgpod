@@ -24,33 +24,60 @@ use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::{Caller, Role};
 use serde_json::{Value, json};
 
-/// Files put before their revision's manifest: by repository and
-/// revision directory, each file's digest and size, and when the first
-/// came (left over after a day, they go).
+/// Files put before their revision's manifest: by repository (its name)
+/// and revision directory, with the id of the repository they were put
+/// to, each file's digest and size, and when the first came (left over
+/// after a day, they go). They are that repository's while it lives:
+/// one made again under its name (with a larger id, as the engine
+/// gives) does not take them, and drops them.
 #[derive(Default)]
-pub struct Staged(Mutex<HashMap<(String, String), (i64, StagedFiles)>>);
+pub struct Staged(Mutex<HashMap<(String, String), Staging>>);
+
+/// A revision's files so far, put to repository `repo` (its id) since
+/// `since`.
+struct Staging {
+    repo: i64,
+    since: i64,
+    files: StagedFiles,
+}
 
 /// A revision's files so far: name, digest, size.
 type StagedFiles = BTreeMap<String, (Digest, u64)>;
 
 impl Staged {
-    fn put(&self, repo: &str, dir: &str, file: &str, d: Digest, n: u64) {
+    /// Puts `file` to `repo` under `dir`, to wait for the manifest.
+    /// What a deleted repository of its name left is dropped first;
+    /// where a later one's wait (`repo` is deleted), nothing is put.
+    fn put(&self, repo: &RepoInfo, dir: &str, file: &str, d: Digest, n: u64) {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = pkgpod_base::now();
-        m.retain(|_, (t, _)| now - *t < 86400);
-        m.entry((repo.into(), dir.into()))
-            .or_insert_with(|| (now, BTreeMap::new()))
-            .1
-            .insert(file.into(), (d, n));
+        m.retain(|(name, _), s| now - s.since < 86400 && !(*name == repo.name && s.repo < repo.id));
+        let s = m
+            .entry((repo.name.clone(), dir.into()))
+            .or_insert_with(|| Staging {
+                repo: repo.id,
+                since: now,
+                files: BTreeMap::new(),
+            });
+        if s.repo == repo.id {
+            s.files.insert(file.into(), (d, n));
+        }
     }
 
-    fn take(&self, repo: &str, dir: &str) -> BTreeMap<String, (Digest, u64)> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(repo.into(), dir.into()))
-            .map(|x| x.1)
-            .unwrap_or_default()
+    /// The files put to `repo` under `dir`, taken. What a deleted
+    /// repository of its name left there is dropped, and not taken;
+    /// what a later one put (`repo` is deleted) is left to it.
+    fn take(&self, repo: &RepoInfo, dir: &str) -> StagedFiles {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (repo.name.clone(), dir.to_string());
+        match m.remove(&key) {
+            Some(s) if s.repo == repo.id => s.files,
+            Some(s) if s.repo > repo.id => {
+                m.insert(key, s);
+                StagedFiles::new()
+            }
+            _ => StagedFiles::new(),
+        }
     }
 }
 
@@ -476,13 +503,13 @@ async fn file_op(
         Err(e) => return text(StatusCode::BAD_REQUEST, e),
     };
     if file != crate::MANIFEST {
-        app.staged().put(&a.repo.name, dir, file, sha, size);
+        app.staged().put(&a.repo, dir, file, sha, size);
         return text(StatusCode::CREATED, "");
     }
     // The manifest: the revision, in one version, with its recipe or
     // package info (a manifest alone, say after a restart lost the
     // files before it, is refused).
-    let mut staged = app.staged().take(&a.repo.name, dir);
+    let mut staged = app.staged().take(&a.repo, dir);
     let main = if dir.contains("/packages/") {
         "conaninfo.txt"
     } else {
@@ -588,5 +615,42 @@ mod tests {
         assert!(super::glob("hello/1.0", "hello/1.0"));
         assert!(!super::glob("zlib*", "hello/1.0"));
         assert!(super::glob("h*/1.*", "hello/1.0"));
+    }
+
+    fn repo(id: i64) -> super::RepoInfo {
+        super::RepoInfo {
+            id,
+            name: "cpp".into(),
+            format: "conan".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: "default".into(),
+            storage_path: Default::default(),
+            settings: serde_json::json!({}),
+            current: None,
+            created: 0,
+        }
+    }
+
+    /// Files wait for the repository they were put to while it lives:
+    /// one made again under its name (a larger id) neither takes nor
+    /// adds to what the deleted one left, and a late put or take for
+    /// the deleted one (a request that found it before the delete)
+    /// leaves the new one's alone.
+    #[test]
+    fn staged_files_are_one_repositorys() {
+        let s = super::Staged::default();
+        let (old, new) = (repo(1), repo(2));
+        let (a, b) = (super::Digest::of(b"hello"), super::Digest::of(b"acme"));
+        let names = |f: super::StagedFiles| f.into_keys().collect::<Vec<_>>();
+        s.put(&old, "r", "conanfile.py", a, 5);
+        s.put(&old, "r2", "conanfile.py", a, 5);
+        assert_eq!(names(s.take(&new, "r")), Vec::<String>::new());
+        assert_eq!(names(s.take(&old, "r")), Vec::<String>::new(), "dropped");
+        s.put(&new, "r2", "conan_export.tgz", b, 4);
+        s.put(&old, "r2", "conanfile.py", a, 5);
+        assert_eq!(names(s.take(&old, "r2")), Vec::<String>::new());
+        assert_eq!(names(s.take(&new, "r2")), ["conan_export.tgz"]);
+        s.put(&new, "r", "conanfile.py", b, 4);
+        assert_eq!(s.take(&new, "r").get("conanfile.py"), Some(&(b, 4)));
     }
 }

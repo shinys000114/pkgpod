@@ -4,12 +4,43 @@
 
 use super::*;
 
-/// An upload in progress.
+/// An upload in progress, of the repository it began in while that
+/// lives: one made again under its name (with a larger id, as the
+/// engine gives) does not know it.
 pub(super) struct Session {
-    pub(super) repo: String,
+    /// The repository's name, and its id.
+    repo: String,
+    repo_id: i64,
     incoming: Incoming,
     size: u64,
     created: i64,
+}
+
+impl Session {
+    /// Whether it is repository `r`'s.
+    fn of(&self, r: &RepoInfo) -> bool {
+        self.repo == r.name && self.repo_id == r.id
+    }
+
+    /// Whether it began in a repository of `r`'s name deleted before
+    /// `r` was made: no repository's now.
+    fn stale(&self, r: &RepoInfo) -> bool {
+        self.repo == r.name && self.repo_id < r.id
+    }
+}
+
+/// Session `id` of `sessions`, if it is repository `r`'s. One begun in
+/// a deleted repository of r's name is dropped, as unknown as one never
+/// begun; another repository's is left alone.
+pub(super) fn session<'a>(
+    sessions: &'a mut HashMap<String, Session>,
+    id: &str,
+    r: &RepoInfo,
+) -> Option<&'a mut Session> {
+    if sessions.get(id).is_some_and(|s| s.stale(r)) {
+        sessions.remove(id);
+    }
+    sessions.get_mut(id).filter(|s| s.of(r))
 }
 
 pub(super) async fn get_blob(cx: &Ctx, d: &str, req: Request) -> Response {
@@ -108,11 +139,11 @@ pub(super) async fn start_upload(cx: &Ctx, req: Request) -> Response {
         .sessions
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    s.retain(|_, x| now - x.created < SESSION_TTL);
+    // Dropped: the expired, and those begun in a deleted repository of
+    // this one's name.
+    s.retain(|_, x| now - x.created < SESSION_TTL && !x.stale(&cx.r));
     // Each open upload holds a file: bounded per repository and in all.
-    if s.len() >= MAX_SESSIONS
-        || s.values().filter(|x| x.repo == cx.r.name).count() >= MAX_SESSIONS_REPO
-    {
+    if s.len() >= MAX_SESSIONS || s.values().filter(|x| x.of(&cx.r)).count() >= MAX_SESSIONS_REPO {
         return oci_err(
             StatusCode::TOO_MANY_REQUESTS,
             "TOOMANYREQUESTS",
@@ -123,6 +154,7 @@ pub(super) async fn start_upload(cx: &Ctx, req: Request) -> Response {
         id.clone(),
         Session {
             repo: cx.r.name.clone(),
+            repo_id: cx.r.id,
             incoming: inc,
             size: 0,
             created: now,
@@ -168,6 +200,7 @@ pub(super) async fn append(cx: &Ctx, id: &str, req: Request) -> Result<u64, Resp
                 .parse::<u64>()
                 .ok()
         });
+    // Taken out while the body comes, put back after.
     let mut s = {
         let mut map = cx
             .app
@@ -175,12 +208,9 @@ pub(super) async fn append(cx: &Ctx, id: &str, req: Request) -> Result<u64, Resp
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match map.remove(id) {
-            Some(s) if s.repo == cx.r.name => s,
-            Some(s) => {
-                map.insert(id.to_string(), s);
-                return Err(oci_err(StatusCode::NOT_FOUND, "BLOB_UPLOAD_UNKNOWN", id));
-            }
+        let its = session(&mut map, id, &cx.r).is_some();
+        match its.then(|| map.remove(id)).flatten() {
+            Some(s) => s,
             None => return Err(oci_err(StatusCode::NOT_FOUND, "BLOB_UPLOAD_UNKNOWN", id)),
         }
     };
@@ -274,17 +304,69 @@ pub(super) async fn finish_upload(cx: &Ctx, id: &str, req: Request) -> Response 
 }
 
 pub(super) fn upload_status(cx: &Ctx, id: &str) -> Response {
-    match cx
+    let mut map = cx
         .app
         .state()
         .sessions
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(id)
-    {
-        Some(s) if s.repo == cx.r.name => {
-            upload_reply(StatusCode::NO_CONTENT, &cx.name, id, s.size)
+        .unwrap_or_else(|e| e.into_inner());
+    match session(&mut map, id, &cx.r) {
+        Some(s) => upload_reply(StatusCode::NO_CONTENT, &cx.name, id, s.size),
+        None => oci_err(StatusCode::NOT_FOUND, "BLOB_UPLOAD_UNKNOWN", id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(id: i64, name: &str) -> RepoInfo {
+        RepoInfo {
+            id,
+            name: name.into(),
+            format: "oci".into(),
+            kind: Kind::Hosted,
+            storage: "default".into(),
+            storage_path: Default::default(),
+            settings: json!({}),
+            current: None,
+            created: 0,
         }
-        _ => oci_err(StatusCode::NOT_FOUND, "BLOB_UPLOAD_UNKNOWN", id),
+    }
+
+    /// A session is the repository's it began in: one begun in a
+    /// deleted repository of the name is dropped when the one made
+    /// again asks for it; one of the new one is left alone when a
+    /// request that found the deleted one (before the delete) asks, and
+    /// so is another repository's.
+    #[test]
+    fn a_session_is_one_repositorys() {
+        let dir = std::env::temp_dir().join(format!("pkgpod-oci-sessions-{}", std::process::id()));
+        let store = pkgpod_base::store::Store::new(dir.clone());
+        let (old, new, other) = (repo(1, "img"), repo(2, "img"), repo(3, "other"));
+        let begun = |r: &RepoInfo| Session {
+            repo: r.name.clone(),
+            repo_id: r.id,
+            incoming: store.incoming().unwrap(),
+            size: 0,
+            created: 0,
+        };
+        let mut m = HashMap::from([
+            ("a".to_string(), begun(&old)),
+            ("b".to_string(), begun(&new)),
+        ]);
+        assert!(
+            session(&mut m, "a", &other).is_none(),
+            "another repository's"
+        );
+        assert!(session(&mut m, "b", &old).is_none(), "the new one's");
+        assert_eq!(m.len(), 2, "both left");
+        assert!(session(&mut m, "a", &old).is_some());
+        assert!(session(&mut m, "a", &new).is_none());
+        assert!(!m.contains_key("a"), "dropped");
+        assert!(session(&mut m, "a", &old).is_none(), "gone");
+        assert!(session(&mut m, "b", &new).is_some());
+        drop(m);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
