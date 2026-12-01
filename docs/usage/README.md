@@ -100,10 +100,12 @@ and a HEAD has the GET's headers, `Content-Length` too. Nothing is
 uploaded to a group: a caller who has not logged in is asked to (401,
 with the format's challenge, as at a hosted repository), and one who
 has and may read the group is answered 405, which names no member,
-`<group> is a group: it is read only` as plain text, and at an npm
-group as the registry's JSON error, `{"error":"<group> is a group: it
-is read only"}`, which npm prints after the status. A write to npm's
-own endpoints, under `-/`, `npm dist-tag add` and `rm` (a `PUT` or
+`<group> is a group: it is read only` as plain text, at an npm group
+as the registry's JSON error, `{"error":"<group> is a group: it is
+read only"}`, which npm prints after the status, and at a cargo group
+in cargo's JSON errors, `{"errors":[{"detail":"<group> is a group: it
+is read only"}]}`, which cargo prints. A write to npm's own
+endpoints, under `-/`, `npm dist-tag add` and `rm` (a `PUT` or
 `DELETE` of `-/package/<name>/dist-tags/<tag>`), which a hosted
 registry takes, is answered to one who logged in the hosted registry's
 404, `{"error":"Not found"}` as JSON. `npm audit`'s POSTs (which `npm
@@ -144,9 +146,10 @@ usable as the last member of a group. Nothing is uploaded to a proxy:
 as at a group, a caller who has not logged in is asked to (401), and
 one who has and may read the proxy is answered 405, `<proxy> is a
 proxy: it is read only`, which names no upstream, plain text as at a
-group, and at an npm proxy the same JSON, `{"error":"<proxy> is a
-proxy: it is read only"}`; a write to npm's own endpoints, under `-/`
-(`npm dist-tag add` and `rm`), is answered 404 to one who logged in,
+group, and at an npm or a cargo proxy that format's JSON as at a
+group, `{"error":"<proxy> is a proxy: it is read only"}` at npm; a
+write to npm's own endpoints, under `-/` (`npm dist-tag add` and
+`rm`), is answered 404 to one who logged in,
 and `npm audit`'s POSTs 404 to every caller who may read the proxy, as
 at a group. An OCI proxy refuses a write as an OCI group does: 401 to
 an anonymous caller, 405 `<proxy> is read through: push to a hosted
@@ -271,7 +274,8 @@ version is kept whatever `keep_versions` says, and is served as it was
 at its own address: `<address>@<label>/`, for example
 `https://pkg.example.org/ppa/@release-1/`. A version number works there
 too (`@12/`). Such an address is read only: an upload to it is refused
-before its body is read (405; 404 where the label is not there).
+before its body is taken in (405; 404 where the label is not there;
+401 first to a caller who has not logged in).
 Mirrors, groups and proxies have no versions, so no such
 addresses; OCI registries have versions and labels but no snapshot
 addresses (image names cannot carry them).

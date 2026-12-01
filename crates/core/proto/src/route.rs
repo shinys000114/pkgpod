@@ -20,7 +20,7 @@ use pkgpod_engine::Kind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Label {
     /// Labels are not the route's: a leading `@x` is a segment as
-    /// another (a tree's upload, OCI, helm's and gems' API).
+    /// another (a mirror's tree, OCI, helm's and gems' API).
     None,
     /// A leading `@<label>` segment names the version, for a caller with
     /// a role; for others it stays, and they are refused as for any

@@ -263,8 +263,9 @@ mod tests {
                 ],
                 "fgall is a group: it is read only\n",
             ),
-            // No request is refused so today (the tree takes no label on
-            // a write): the status's reason, as the server's other 405s.
+            // A writer's upload under a labelled version of a tree
+            // (PUT /f/@first/x): the status's reason, as the server's
+            // other 405s.
             (
                 "composer OPTIONS anon",
                 Refusal::LabelReadOnly,
