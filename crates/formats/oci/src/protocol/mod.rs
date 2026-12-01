@@ -367,20 +367,21 @@ pub async fn handle(
             )
         });
     };
-    // A name that is not an image's, before the rights (R7): it tells
-    // an outsider the repository is there, which the next change
-    // refuses first.
+    let r = app.repo(&repo)?;
+    let role = role_of(&caller, &repo, r.setting_bool("public")).await;
+    if let Some(refusal) = refused(role, caller.anonymous(), &method, &r, &name) {
+        return Some(refusal);
+    }
+    // A name that is not an image's, only once the rights let the
+    // caller through: told before them, it told one without a role that
+    // the repository is there, and one who may not write that a write
+    // would only be refused for its name.
     if crate::check_name(&image).is_err() {
         return Some(oci_err(
             StatusCode::BAD_REQUEST,
             "NAME_INVALID",
             format!("{image:?} is not an image name"),
         ));
-    }
-    let r = app.repo(&repo)?;
-    let role = role_of(&caller, &repo, r.setting_bool("public")).await;
-    if let Some(refusal) = refused(role, caller.anonymous(), &method, &r, &name) {
-        return Some(refusal);
     }
     // The rule refused every write to a proxy or a group: none goes on
     // to be answered as a read.
@@ -412,6 +413,7 @@ pub async fn handle(
 /// The rule is given `r`'s kind: a write to a proxy or a group is read
 /// through (405) for any who logged in, after an anonymous caller is
 /// asked to log in (docker sends its credentials only after a 401).
+/// It is asked before the image's name is looked at.
 fn refused(
     role: Option<Role>,
     anonymous: bool,

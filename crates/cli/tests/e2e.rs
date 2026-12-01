@@ -9870,6 +9870,145 @@ fn oci_anon_write_to_a_proxy_or_group_and_a_reader_s() {
     );
 }
 
+/// An image name that is not one (400 NAME_INVALID) is told only to a
+/// caller the rights let through. One they refuse is answered as at a
+/// valid name: who has no role on a private repository is not told it
+/// is there by its name check (asked to log in when anonymous, else
+/// told no repository holds the name), and a write by one who may not
+/// write is refused first (401, 403, or 405 at a proxy or a group).
+#[test]
+fn oci_name_invalid_only_after_the_rights() {
+    use reqwest::Method;
+    let s = Server::start();
+    for u in ["dev", "rd"] {
+        s.cli_in(
+            &["user", "add", u, "--password-stdin"],
+            &format!("{u}-password"),
+        )
+        .unwrap();
+    }
+    s.cli(&["repo", "create", "opub", "-f", "oci", "-s", "public=true"])
+        .unwrap();
+    s.cli(&["repo", "create", "opriv", "-f", "oci", "-s", "public=false"])
+        .unwrap();
+    let up = format!("upstream=http://127.0.0.1:{}/img", dead_port());
+    for (name, kind, set) in [
+        ("op", "proxy", up.as_str()),
+        ("og", "group", "members=opub,op"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            "oci",
+            "-k",
+            kind,
+            "-s",
+            set,
+            "-s",
+            "public=true",
+        ])
+        .unwrap();
+    }
+    s.cli(&["grant", "set", "opriv", "user:rd", "read"])
+        .unwrap();
+    let admin = s
+        .cli(&["token", "create", "a", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    // (status, challenge, the error's code)
+    let ask = |m: Method, p: &str, who: Option<&str>| {
+        let mut b = c.request(m, s.url(p)).body("{}");
+        b = match who {
+            Some(u @ ("dev" | "rd")) => b.basic_auth(u, Some(format!("{u}-password"))),
+            Some(t) => b.basic_auth("token", Some(t)),
+            None => b,
+        };
+        let r = b.send().unwrap();
+        let challenge = r
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let st = r.status().as_u16();
+        let v: Value = r.json().unwrap();
+        let code = v["errors"][0]["code"].as_str().map(String::from);
+        (st, challenge, code)
+    };
+    let basic = Some("Basic realm=\"pkgpod\"".to_string());
+    let unauthorized = (401, basic, Some("UNAUTHORIZED".to_string()));
+    let hidden = (404, None, Some("NAME_UNKNOWN".to_string()));
+    let invalid = (400, None, Some("NAME_INVALID".to_string()));
+    let denied = (403, None, Some("DENIED".to_string()));
+    let read_through = (405, None, Some("UNSUPPORTED".to_string()));
+    // A private repository, to who has no role on it: as at a valid
+    // name, a read and a write alike.
+    let at = "/v2/opriv/App/manifests/1";
+    assert_eq!(
+        ask(Method::GET, at, None),
+        unauthorized,
+        "GET {at} anonymous"
+    );
+    assert_eq!(ask(Method::GET, at, Some("dev")), hidden, "GET {at} dev");
+    let up_at = "/v2/opriv/App/blobs/uploads/x";
+    assert_eq!(
+        ask(Method::PATCH, up_at, Some("dev")),
+        hidden,
+        "PATCH {up_at}"
+    );
+    for who in [None, Some("dev")] {
+        for (m, p) in [(Method::GET, at), (Method::PATCH, up_at)] {
+            let valid = p.replace("/App/", "/app/");
+            assert_eq!(
+                ask(m.clone(), p, who),
+                ask(m.clone(), &valid, who),
+                "{m} {p} {who:?}"
+            );
+        }
+    }
+    // Who may read it is told the name is not an image's.
+    for who in ["rd", admin.as_str()] {
+        assert_eq!(ask(Method::GET, at, Some(who)), invalid, "GET {at} {who}");
+    }
+    // A write: refused first to who may not write.
+    let at = "/v2/opub/App/manifests/1";
+    assert_eq!(
+        ask(Method::PUT, at, None),
+        unauthorized,
+        "PUT {at} anonymous"
+    );
+    for who in ["dev", "rd"] {
+        assert_eq!(ask(Method::PUT, at, Some(who)), denied, "PUT {at} {who}");
+    }
+    assert_eq!(
+        ask(Method::PUT, at, Some(&admin)),
+        invalid,
+        "PUT {at} admin"
+    );
+    assert_eq!(ask(Method::GET, at, None), invalid, "GET {at} anonymous");
+    // A proxy and a group are read through, whatever the name; a read
+    // is told it is not an image's, without asking an upstream.
+    for repo in ["op", "og"] {
+        let at = format!("/v2/{repo}/App/manifests/1");
+        assert_eq!(
+            ask(Method::PUT, &at, None),
+            unauthorized,
+            "PUT {at} anonymous"
+        );
+        for who in ["dev", admin.as_str()] {
+            assert_eq!(
+                ask(Method::PUT, &at, Some(who)),
+                read_through,
+                "PUT {at} {who}"
+            );
+        }
+        assert_eq!(ask(Method::GET, &at, None), invalid, "GET {at} anonymous");
+    }
+}
+
 /// A proxy's 502 is one text, the same to every caller, which names no
 /// upstream, whatever failed (its upstream not there, a document it
 /// sent that could not be read): `<proxy>: its upstream could not be
