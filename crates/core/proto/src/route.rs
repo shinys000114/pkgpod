@@ -27,9 +27,8 @@ pub enum Label {
     /// a role; for others it stays, and they are refused as for any
     /// request of theirs, so whether a label is there is not told to
     /// them. A label that is not there: the route is not there (404).
-    /// Every format's label is taken so where it takes one:
-    /// Terraform's, Composer's, Go's and RPM's too (R10), and NuGet's
-    /// with its key's role (R8).
+    /// Terraform's, Composer's, Go's and RPM's labels are taken so too
+    /// where they took one (R10), and NuGet's with its key's role (R8).
     Leading,
 }
 
