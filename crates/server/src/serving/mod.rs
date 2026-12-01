@@ -36,6 +36,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
+use pkgpod_proto::route::Label;
+
 use crate::auth::{Caller, Role};
 use crate::routes::{Hit, Route};
 use crate::{App, Error};
@@ -331,45 +333,6 @@ pub(crate) fn sees_upstream(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo) 
     app.auth.role(c, &r.name, r.setting_bool("public")) >= Some(Role::Write)
 }
 
-/// A group's or a proxy's own refusal `r`, made in plain text ([`deny`]'s,
-/// a [`status`], or in its own words), as the clients of its format
-/// read one. At an npm group or proxy, it is the hosted registry's error
-/// (see [`pkgpod_npm::protocol::err`]), which npm prints after the
-/// status as the registry's reason: its 401 and 404 in the hosted
-/// registry's words, another (a write's 405) in `r`'s. Its status and
-/// its other headers are `r`'s: deny's Basic challenge in place of the
-/// hosted registry's own, a 405's Allow. At a group or proxy of another
-/// format, `r` as it is.
-pub(crate) async fn refusal(format: &str, r: Response) -> Response {
-    if format != "npm" {
-        return r;
-    }
-    let (parts, body) = r.into_parts();
-    let npm = match parts.status {
-        StatusCode::UNAUTHORIZED => pkgpod_npm::protocol::unauthorized(),
-        StatusCode::NOT_FOUND => pkgpod_npm::protocol::not_found(),
-        st => {
-            let words = axum::body::to_bytes(body, 1 << 16)
-                .await
-                .unwrap_or_default();
-            let words = String::from_utf8_lossy(&words);
-            pkgpod_npm::protocol::err(st, words.trim_end())
-        }
-    };
-    let mut out = npm.map(Body::new);
-    let h = out.headers_mut();
-    for k in parts.headers.keys() {
-        if *k == header::CONTENT_TYPE || *k == header::CONTENT_LENGTH {
-            continue;
-        }
-        h.remove(k);
-        for v in parts.headers.get_all(k) {
-            h.append(k.clone(), v.clone());
-        }
-    }
-    out
-}
-
 async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     let method = req.method().clone();
     let registry = req.uri().path() == "/v2" || req.uri().path().starts_with("/v2/");
@@ -449,6 +412,22 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     if registry && crate::protocols::oci::claims(&table, &host, &path[1..]) {
         let rest = path[1..].to_vec();
         let reading = matches!(method, Method::GET | Method::HEAD);
+        // Whether the repository the name goes to answers alike to every
+        // caller (none: the version check, a name of none), off the
+        // async threads.
+        let shared = match crate::protocols::oci::claimed(&table, &host, &rest) {
+            Some(repo) => {
+                let app2 = app.clone();
+                tokio::task::spawn_blocking(move || {
+                    app2.served(&repo)
+                        .ok()
+                        .is_none_or(|s| shared(&app2, &s.repo))
+                })
+                .await
+                .unwrap_or(false)
+            }
+            None => true,
+        };
         let mut r = match crate::protocols::oci::handle(
             app.clone(),
             crate::protocols::who(&app, &caller),
@@ -469,19 +448,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             r.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         }
-        // Without credentials only a public repository answers; a group
-        // with a member that is not public answers those from its public
-        // members only, as other groups do (below).
-        let shared = || {
-            crate::protocols::oci::claimed(&table, &host, &rest)
-                .and_then(|repo| app.served(&repo).ok())
-                .is_none_or(|s| {
-                    s.repo.setting_bool("public")
-                        && (s.repo.kind != Kind::Group
-                            || crate::serving::group::all_public(&app, &s.repo))
-                })
-        };
-        if authorized || !shared() {
+        if authorized || !shared {
             private(&mut r);
         }
         return r;
@@ -517,20 +484,26 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             base,
             route,
         } => {
-            let served = match app.served(&repo) {
-                Ok(s) => s,
-                Err(_) => return status(StatusCode::NOT_FOUND),
+            // The repository, the caller's role on it and whether its
+            // answers are the same to every caller, once, off the async
+            // threads (the role is a query).
+            let (app2, c) = (app.clone(), caller.clone());
+            let found = tokio::task::spawn_blocking(move || {
+                let served = app2.served(&repo).ok()?;
+                let public = served.repo.setting_bool("public");
+                let role = app2.auth.role(&c, &repo, public);
+                let shared = shared(&app2, &served.repo);
+                Some((served, role, shared))
+            })
+            .await;
+            let (served, role, shared) = match found {
+                Ok(Some(found)) => found,
+                Ok(None) => return status(StatusCode::NOT_FOUND),
+                Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
             };
-            let public = served.repo.setting_bool("public");
-            let role = app.auth.role(&caller, &repo, public);
-            // A group with a member that is not public answers callers
-            // without a role on it from its public members only, others
-            // from all: the same URL, other files. Kept out of shared
-            // caches, as a private repository's answers are.
-            let shared = public
-                && (served.repo.kind != Kind::Group
-                    || crate::serving::group::all_public(&app, &served.repo));
             let at = At {
+                version: served.current.clone(),
+                label: None,
                 served,
                 role,
                 caller,
@@ -547,6 +520,16 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             r
         }
     }
+}
+
+/// Whether `repo`'s answers are the same to every caller, so that a
+/// shared cache may keep them: a public repository's, but a group's
+/// with a member that is not public, which answers callers without a
+/// role on it from its public members only, others from all (the same
+/// URL, other files).
+pub(crate) fn shared(app: &App, repo: &pkgpod_engine::RepoInfo) -> bool {
+    repo.setting_bool("public")
+        && (repo.kind != Kind::Group || crate::serving::group::all_public(app, repo))
 }
 
 /// Keeps an answer out of shared caches: one of a repository that is
@@ -639,107 +622,220 @@ pub(crate) struct At {
     pub route: Option<Route>,
     pub host: String,
     pub raw_path: String,
+    /// The version the request is answered from: the current one, or
+    /// the one a label names where its route's rule took the label off
+    /// `rel` ([`Label::Leading`]).
+    pub version: Option<pkgpod_engine::Version>,
+    /// The `@<label>` segment its route's rule took off `rel`, which
+    /// the answer's URLs keep; none where it took none.
+    pub label: Option<String>,
 }
 
-/// Answers a request to a repository, as the caller's `role` allows.
-pub(crate) async fn serve_repo(app: Arc<App>, at: At, req: Request) -> Response {
-    let At {
-        served,
-        role,
-        caller,
-        rel,
-        base,
-        route,
-        host,
-        raw_path,
-    } = at;
+/// What answers a repository's request, as the dispatch finds it.
+#[derive(Clone, Copy)]
+pub(crate) enum Handler {
+    /// The group serving, whatever the format.
+    Group,
+    /// The proxy serving, whatever the format.
+    Proxy,
+    /// The format's protocol, which claims the request.
+    Protocol(&'static dyn crate::registry::Serve),
+    /// The repository's tree: a file, a listing, an upload, a 405.
+    Tree,
+}
+
+/// What answers `method` at `rel` in `repo`, and what its route
+/// declares to the rights gate, in today's order: a group or a proxy
+/// is its serving's whatever the format, then a request its format's
+/// protocol claims is the protocol's, the rest its tree's.
+pub(crate) fn routed(
+    registry: &crate::registry::Registry,
+    repo: &pkgpod_engine::RepoInfo,
+    method: &Method,
+    rel: &[String],
+) -> (Handler, pkgpod_proto::Route) {
+    use pkgpod_proto::{Need, Route};
+    let reads = matches!(*method, Method::GET | Method::HEAD);
+    // A write the format answers itself at a proxy or a group (npm's own
+    // endpoints: the hosted registry's 404) is refused only as a read
+    // is, to a caller without a role; any other write is read through.
+    let read_through = |own_write: Option<_>| {
+        let need = if reads || own_write.is_some() {
+            Need::READ
+        } else {
+            Need::WRITE
+        };
+        Route::new(need)
+    };
+    match repo.kind {
+        Kind::Group => (
+            Handler::Group,
+            read_through(
+                (!reads)
+                    .then(|| registry.group_rules(&repo.format))
+                    .flatten()
+                    .and_then(|x| x.own_write(rel)),
+            ),
+        ),
+        Kind::Proxy => (
+            Handler::Proxy,
+            read_through(
+                (!reads)
+                    .then(|| registry.proxy_rules(&repo.format))
+                    .flatten()
+                    .and_then(|x| x.own_write(rel)),
+            ),
+        ),
+        Kind::Hosted | Kind::Mirror => match registry
+            .serving(&repo.format)
+            .filter(|p| p.claims(method, rel))
+        {
+            Some(p) => (Handler::Protocol(p), p.route(method, rel, repo.kind)),
+            None => (Handler::Tree, tree_route(repo, method, rel)),
+        },
+    }
+}
+
+/// What a request to a repository's tree declares, in the server's
+/// words (the tree's clients read none of a format's): a read needs
+/// read, its version a leading label's (a mirror's tree has no labels:
+/// `@x` is a name there); an upload (a PUT, pypi's POST) writes, and
+/// takes no label; another DELETE or POST is a 405, told only to a
+/// caller with a role, as a read's rights are.
+fn tree_route(
+    repo: &pkgpod_engine::RepoInfo,
+    method: &Method,
+    rel: &[String],
+) -> pkgpod_proto::Route {
+    use pkgpod_proto::{Need, Route, route::Words};
+    let route = match *method {
+        Method::PUT => Route::new(Need::WRITE),
+        Method::POST if pypi_upload(repo, rel) => Route::new(Need::WRITE),
+        Method::POST | Method::DELETE => Route::new(Need::READ),
+        _ if repo.kind == Kind::Mirror => Route::new(Need::READ),
+        _ => Route::new(Need::READ).label(Label::Leading),
+    };
+    route.words(Words::Server)
+}
+
+/// Whether a POST to `rel` is twine's upload: at a pypi repository's
+/// address, or its legacy/.
+fn pypi_upload(repo: &pkgpod_engine::RepoInfo, rel: &[String]) -> bool {
+    repo.format == "pypi" && (rel.is_empty() || rel == ["legacy"])
+}
+
+/// The gate's refusal `why` of a request to `repo` in `words`: the
+/// format's ([`crate::registry::Registry::refusals`]) or the server's.
+fn refused(
+    app: &App,
+    repo: &pkgpod_engine::RepoInfo,
+    words: pkgpod_proto::route::Words,
+    why: pkgpod_proto::Refusal,
+) -> Response {
+    let r = pkgpod_proto::Refused {
+        why,
+        repo,
+        name: &repo.name,
+    };
+    pkgpod_proto::refuse::refuse(words.of(app.registry.refusals(&repo.format)), &r).map(Body::new)
+}
+
+/// A proxy's or a group's 404 of what it has not, in its format's
+/// words: the same as its gate's to a caller it hides it from (npm's
+/// JSON at an npm proxy or group).
+pub(crate) fn not_found_in(app: &App, repo: &pkgpod_engine::RepoInfo) -> Response {
+    refused(
+        app,
+        repo,
+        pkgpod_proto::route::Words::Format,
+        pkgpod_proto::Refusal::Hidden,
+    )
+}
+
+/// A refusal of a write that proxy or group `repo` reads through, in
+/// its format's words, as its gate's.
+pub(crate) fn read_through_in(app: &App, repo: &pkgpod_engine::RepoInfo) -> Response {
+    refused(
+        app,
+        repo,
+        pkgpod_proto::route::Words::Format,
+        pkgpod_proto::Refusal::ReadThrough,
+    )
+}
+
+/// Answers a request to a repository, as the caller's `role` allows
+/// (a group's readers read its members with read: see
+/// [`group::serve`]): through its route's declaration ([`routed`]). A
+/// route whose rule takes a leading label has it taken off `rel`, for a
+/// caller with a role ([`take_label`]); then the rights gate decides
+/// ([`pkgpod_proto::decide`]), and refuses in the route's words, a
+/// refused write's body read first at a proxy or a group
+/// ([`pkgpod_proto::refuse::drains`]). A legacy route
+/// ([`pkgpod_proto::Need::OWN`]) goes on to its handler, which refuses
+/// by itself as it does today.
+pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Response {
     let method = req.method().clone();
-    if served.repo.kind == Kind::Group {
-        let at = At {
-            served,
-            role,
-            caller,
-            rel,
-            base,
-            route,
-            host,
-            raw_path,
+    let (handler, route) = routed(app.registry, &at.served.repo, &method, &at.rel);
+    if route.label == Label::Leading {
+        let segment = at.rel.first().cloned();
+        let Some((version, labelled)) = take_label(&app, &at.served, at.role, &mut at.rel, None)
+        else {
+            return status(StatusCode::NOT_FOUND);
         };
-        return Box::pin(crate::serving::group::serve(app, at, req)).await;
+        at.version = version;
+        at.label = segment.filter(|_| labelled);
     }
-    if served.repo.kind == Kind::Proxy {
-        let at = At {
-            served,
-            role,
-            caller,
-            rel,
-            base,
-            route,
-            host,
-            raw_path,
-        };
-        return crate::serving::proxy::serve(app, at, req).await;
+    let kind = at.served.repo.kind;
+    let gate = route.gate(
+        at.role.map(Into::into),
+        at.caller.user.is_none(),
+        kind,
+        at.label.is_some(),
+    );
+    if let Err(why) = pkgpod_proto::decide(&gate) {
+        if pkgpod_proto::refuse::drains(kind) && !matches!(method, Method::GET | Method::HEAD) {
+            drain(req).await;
+        }
+        return refused(&app, &at.served.repo, route.words, why);
     }
-    // The format's client protocol, for the requests that are its.
-    if let Some(protocol) = app.registry.serving(&served.repo.format)
-        && protocol.claims(&method, &rel)
-    {
-        let at = At {
-            served,
-            role,
-            caller,
-            rel,
-            base,
-            route,
-            host,
-            raw_path,
-        };
-        return protocol.serve(app, at, req).await;
+    match handler {
+        Handler::Group => Box::pin(crate::serving::group::serve(app, at, req)).await,
+        Handler::Proxy => crate::serving::proxy::serve(app, at, req).await,
+        Handler::Protocol(p) => p.serve(app, at, req).await,
+        Handler::Tree => tree(app, at, req).await,
     }
-    // Without a right, refused whatever the method (a logged-in caller
-    // as if it were not there), before what the method may do is told.
-    if role.is_none() {
-        return deny(&caller);
-    }
+}
+
+/// A request to a repository's tree, which its route's rights let on:
+/// a read (from the version its label named), an upload, or a 405.
+async fn tree(app: Arc<App>, at: At, req: Request) -> Response {
+    let method = req.method().clone();
     if method == Method::DELETE {
         return status(StatusCode::METHOD_NOT_ALLOWED);
     }
     if method == Method::POST {
-        // twine's upload: the repository's address, or legacy/.
-        if served.repo.format != "pypi" || !(rel.is_empty() || rel == ["legacy"]) {
+        if !pypi_upload(&at.served.repo, &at.rel) {
             return status(StatusCode::METHOD_NOT_ALLOWED);
         }
-        if role < Some(Role::Write) {
-            return if role.is_some() && caller.user.is_some() {
-                status(StatusCode::FORBIDDEN)
-            } else {
-                deny(&caller)
-            };
-        }
-        let who = crate::protocols::who(&app, &caller);
+        let who = crate::protocols::who(&app, &at.caller);
         let req = req.map(pkgpod_proto::body::boxed);
-        return crate::protocols::pypi::upload(app, served.repo, who, req)
+        return crate::protocols::pypi::upload(app, at.served.repo, who, req)
             .await
             .map(axum::body::Body::new);
     }
     if method == Method::PUT {
-        if role < Some(Role::Write) {
-            // Clients send credentials only after a 401.
-            return if role.is_some() && caller.user.is_some() {
-                status(StatusCode::FORBIDDEN)
-            } else {
-                deny(&caller)
-            };
-        }
-        return put(app, served.repo, rel, caller, req).await;
+        return put(app, at.served.repo, at.rel, at.caller, req).await;
     }
-    get(&app, served, rel, &raw_path, req).await
+    get(&app, at.served, at.version, at.rel, &at.raw_path, req).await
 }
 
+/// A read of a repository's tree: a mirror's received tree, or
+/// `version` of another's (none: nothing to read).
 async fn get(
     app: &Arc<App>,
     s: crate::Served,
-    mut rel: Vec<String>,
+    version: Option<pkgpod_engine::Version>,
+    rel: Vec<String>,
     raw_path: &str,
     req: Request,
 ) -> Response {
@@ -772,18 +868,8 @@ async fn get(
         }
         return r;
     }
-    let version = match rel.first().and_then(|f| f.strip_prefix('@')) {
-        Some(label) => match app.labelled(&s.repo.name, label) {
-            Ok(v) => {
-                rel.remove(0);
-                v
-            }
-            Err(_) => return status(StatusCode::NOT_FOUND),
-        },
-        None => match s.current {
-            Some(v) => v,
-            None => return status(StatusCode::NOT_FOUND),
-        },
+    let Some(version) = version else {
+        return status(StatusCode::NOT_FOUND);
     };
     let hooks = app.registry.tree_hooks(&s.repo.format);
     if let Some(h) = hooks
@@ -1963,6 +2049,555 @@ th, td {{ text-align:left; padding:.45rem .6rem; border-bottom:1px solid var(--l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which handler, by name.
+    fn which(h: Handler) -> &'static str {
+        match h {
+            Handler::Group => "group",
+            Handler::Proxy => "proxy",
+            Handler::Protocol(_) => "protocol",
+            Handler::Tree => "tree",
+        }
+    }
+
+    fn repo_of(name: &str, format: &str, kind: Kind) -> pkgpod_engine::RepoInfo {
+        pkgpod_engine::RepoInfo {
+            id: 1,
+            name: name.into(),
+            format: format.into(),
+            kind,
+            storage: String::new(),
+            storage_path: Default::default(),
+            settings: json!({}),
+            current: None,
+            created: 0,
+        }
+    }
+
+    /// What answers a request, and what its route declares: the tree's
+    /// reads need read and take a leading label (but at a mirror,
+    /// whose tree has none), its uploads write and take none, its 405s
+    /// need a read's rights first; a proxy's and a group's reads need
+    /// read and their writes write, but a write the format answers
+    /// itself there (npm's own endpoints, its 404), which needs a
+    /// read's; a format's protocol declares its own (legacy where it
+    /// still refuses by itself). The tree's refusals are in the
+    /// server's words, a proxy's and a group's in the format's.
+    #[test]
+    fn rights_dispatch_picks_the_declared_route() {
+        use Kind::*;
+        use pkgpod_proto::Need;
+        use pkgpod_proto::route::Words;
+        let (get, head, put, post, delete) = (
+            Method::GET,
+            Method::HEAD,
+            Method::PUT,
+            Method::POST,
+            Method::DELETE,
+        );
+        let (read, write, own) = (Need::READ, Need::WRITE, Need::OWN);
+        let (fmt, server) = (Words::Format, Words::Server);
+        // (format, kind, method, path, handler, need, label, words)
+        type Row<'a> = (
+            &'a str,
+            Kind,
+            &'a Method,
+            &'a str,
+            &'a str,
+            Need,
+            Label,
+            Words,
+        );
+        let rows: &[Row] = &[
+            (
+                "files",
+                Hosted,
+                &get,
+                "a/b.txt",
+                "tree",
+                read,
+                Label::Leading,
+                server,
+            ),
+            (
+                "files",
+                Hosted,
+                &head,
+                "@first/a",
+                "tree",
+                read,
+                Label::Leading,
+                server,
+            ),
+            (
+                "deb",
+                Mirror,
+                &get,
+                "@x/dists",
+                "tree",
+                read,
+                Label::None,
+                server,
+            ),
+            (
+                "files",
+                Hosted,
+                &put,
+                "@first/a",
+                "tree",
+                write,
+                Label::None,
+                server,
+            ),
+            (
+                "deb",
+                Hosted,
+                &delete,
+                "a",
+                "tree",
+                read,
+                Label::None,
+                server,
+            ),
+            ("deb", Hosted, &post, "", "tree", read, Label::None, server),
+            (
+                "pypi",
+                Hosted,
+                &post,
+                "",
+                "tree",
+                write,
+                Label::None,
+                server,
+            ),
+            (
+                "pypi",
+                Hosted,
+                &post,
+                "legacy",
+                "tree",
+                write,
+                Label::None,
+                server,
+            ),
+            (
+                "pypi",
+                Hosted,
+                &post,
+                "simple",
+                "tree",
+                read,
+                Label::None,
+                server,
+            ),
+            (
+                "rpm",
+                Hosted,
+                &get,
+                "el9.repo",
+                "protocol",
+                own,
+                Label::Own,
+                fmt,
+            ),
+            (
+                "rpm",
+                Hosted,
+                &get,
+                "el9/repodata/repomd.xml",
+                "tree",
+                read,
+                Label::Leading,
+                server,
+            ),
+            (
+                "helm",
+                Hosted,
+                &get,
+                "api/charts",
+                "protocol",
+                own,
+                Label::Own,
+                fmt,
+            ),
+            (
+                "helm",
+                Hosted,
+                &get,
+                "index.yaml",
+                "tree",
+                read,
+                Label::Leading,
+                server,
+            ),
+            (
+                "cargo",
+                Hosted,
+                &put,
+                "api/v1/crates/new",
+                "protocol",
+                own,
+                Label::Own,
+                fmt,
+            ),
+            ("oci", Hosted, &get, "", "protocol", own, Label::Own, fmt),
+            ("npm", Group, &get, "hello", "group", read, Label::None, fmt),
+            (
+                "npm",
+                Group,
+                &put,
+                "hello",
+                "group",
+                write,
+                Label::None,
+                fmt,
+            ),
+            (
+                "npm",
+                Group,
+                &post,
+                "-/npm/v1/security/audits/quick",
+                "group",
+                read,
+                Label::None,
+                fmt,
+            ),
+            (
+                "npm",
+                Proxy,
+                &head,
+                "hello",
+                "proxy",
+                read,
+                Label::None,
+                fmt,
+            ),
+            (
+                "npm",
+                Proxy,
+                &put,
+                "hello",
+                "proxy",
+                write,
+                Label::None,
+                fmt,
+            ),
+            (
+                "npm",
+                Proxy,
+                &delete,
+                "-/package/hello/dist-tags/beta",
+                "proxy",
+                read,
+                Label::None,
+                fmt,
+            ),
+            ("files", Proxy, &put, "a", "proxy", write, Label::None, fmt),
+            ("oci", Group, &put, "x", "group", write, Label::None, fmt),
+            (
+                "probe",
+                Hosted,
+                &get,
+                "@first/a",
+                "protocol",
+                read,
+                Label::Leading,
+                fmt,
+            ),
+            (
+                "probe",
+                Hosted,
+                &put,
+                "a",
+                "protocol",
+                write,
+                Label::Leading,
+                fmt,
+            ),
+            (
+                "probe",
+                Hosted,
+                &post,
+                "",
+                "protocol",
+                Need::READ.logged_in(),
+                Label::None,
+                fmt,
+            ),
+            (
+                "probe",
+                Hosted,
+                &delete,
+                "a",
+                "protocol",
+                own,
+                Label::Own,
+                fmt,
+            ),
+            (
+                "probe",
+                Hosted,
+                &get,
+                "plain/a",
+                "protocol",
+                read,
+                Label::None,
+                server,
+            ),
+        ];
+        let reg = crate::registry::get();
+        for &(format, kind, method, path, handler, need, label, words) in rows {
+            let case = format!("{format} {} {method} /{path}", kind.as_str());
+            let rel = segments(path).unwrap();
+            let (h, route) = routed(reg, &repo_of("r", format, kind), method, &rel);
+            assert_eq!(which(h), handler, "{case}");
+            assert_eq!(
+                (route.need, route.label, route.words),
+                (need, label, words),
+                "{case}"
+            );
+        }
+    }
+
+    /// A declared route of a format's protocol, through the dispatch:
+    /// the gate refuses in the format's words, with its challenge, but
+    /// where the route says the server's; a label is taken for a caller
+    /// with a role, its version handed on, and one not there is not
+    /// found; a write to a label is refused before the role; a legacy
+    /// route reaches its handler whoever asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rights_dispatch_gates_a_declared_protocol_route() {
+        let d = tempfile::tempdir().unwrap();
+        let app = App::open(crate::config::Config {
+            data_dir: d.path().join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        app.engine
+            .create_repo(
+                pkgpod_engine::NewRepo {
+                    name: "pr".into(),
+                    format: crate::registry::probe::ID.into(),
+                    kind: Kind::Hosted,
+                    storage: None,
+                    settings: json!({}),
+                },
+                "test",
+            )
+            .unwrap();
+        app.engine.republish("pr", "test").unwrap();
+        app.engine
+            .label("pr", "first", None, "", false, "test")
+            .unwrap();
+        let served = app.served("pr").unwrap();
+        let ann = Caller {
+            user: Some(crate::auth::User {
+                id: 1,
+                name: "ann".into(),
+                admin: false,
+                disabled: false,
+                created: 0,
+            }),
+            scope: None,
+        };
+        let probe = "Probe realm=\"pkgpod\"";
+        let (r, w) = (Some(Role::Read), Some(Role::Write));
+        // (case, role, logged in, method, path, status, challenge, body)
+        type Row<'a> = (
+            &'a str,
+            Option<Role>,
+            bool,
+            Method,
+            &'a str,
+            u16,
+            Option<&'a str>,
+            &'a str,
+        );
+        let rows: &[Row] = &[
+            (
+                "no role, anonymous",
+                None,
+                false,
+                Method::GET,
+                "a",
+                401,
+                Some(probe),
+                "probe Unauthenticated",
+            ),
+            (
+                "no role, logged in",
+                None,
+                true,
+                Method::GET,
+                "a",
+                404,
+                None,
+                "probe Hidden",
+            ),
+            (
+                "no role: the label stays, unread",
+                None,
+                false,
+                Method::GET,
+                "@nope/a",
+                401,
+                Some(probe),
+                "probe Unauthenticated",
+            ),
+            (
+                "a reader, at a label",
+                r,
+                true,
+                Method::GET,
+                "@first/a",
+                200,
+                None,
+                "GET /a label Some(\"@first\") version Some(1)",
+            ),
+            (
+                "a reader",
+                r,
+                false,
+                Method::GET,
+                "a",
+                200,
+                None,
+                "GET /a label None version Some(1)",
+            ),
+            (
+                "a label not there",
+                r,
+                true,
+                Method::GET,
+                "@nope/a",
+                404,
+                None,
+                "Not Found",
+            ),
+            (
+                "a reader's write, anonymous",
+                r,
+                false,
+                Method::PUT,
+                "a",
+                401,
+                Some(probe),
+                "probe Unauthenticated",
+            ),
+            (
+                "a reader's write",
+                r,
+                true,
+                Method::PUT,
+                "a",
+                403,
+                None,
+                "probe Forbidden",
+            ),
+            (
+                "a write at a label",
+                w,
+                true,
+                Method::PUT,
+                "@first/a",
+                405,
+                None,
+                "probe LabelReadOnly",
+            ),
+            (
+                "a writer's write",
+                w,
+                true,
+                Method::PUT,
+                "a",
+                200,
+                None,
+                "PUT /a label None version Some(1)",
+            ),
+            (
+                "a login, anonymous",
+                r,
+                false,
+                Method::POST,
+                "",
+                401,
+                Some(probe),
+                "probe Unauthenticated",
+            ),
+            (
+                "a login",
+                r,
+                true,
+                Method::POST,
+                "",
+                200,
+                None,
+                "POST / label None version Some(1)",
+            ),
+            (
+                "legacy, no role",
+                None,
+                false,
+                Method::DELETE,
+                "@first/a",
+                200,
+                None,
+                "DELETE /@first/a label None version Some(1)",
+            ),
+            (
+                "in the server's words",
+                None,
+                false,
+                Method::GET,
+                "plain/a",
+                401,
+                Some(pkgpod_proto::refuse::BASIC),
+                "Unauthorized",
+            ),
+        ];
+        for (case, role, logged_in, method, path, status, challenge, body) in rows {
+            let caller = if *logged_in {
+                ann.clone()
+            } else {
+                Caller::anonymous()
+            };
+            let at = At {
+                version: served.current.clone(),
+                label: None,
+                served: served.clone(),
+                role: *role,
+                caller,
+                rel: segments(path).unwrap(),
+                base: vec!["pr".into()],
+                route: None,
+                host: "h".into(),
+                raw_path: format!("/pr/{path}"),
+            };
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(format!("/pr/{path}"))
+                .body(Body::empty())
+                .unwrap();
+            let res = serve_repo(app.clone(), at, req).await;
+            let got_challenge = res
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .map(|v| v.to_str().unwrap().to_string());
+            let st = res.status().as_u16();
+            let b = axum::body::to_bytes(res.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            assert_eq!(
+                (
+                    st,
+                    got_challenge.as_deref(),
+                    std::str::from_utf8(&b).unwrap()
+                ),
+                (*status, *challenge, *body),
+                "{case}: {method} /{path}"
+            );
+        }
+    }
 
     /// axum's Multipart, as the API reads forms, and
     /// pkgpod-proto's, as the moved formats do, refuse a field in the

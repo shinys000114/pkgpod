@@ -14,11 +14,11 @@ use std::sync::Arc;
 use crate::{Packages, VersionMeta, tag_path, tarball_name, version_path};
 use http::{HeaderValue, Method, StatusCode, header};
 use pkgpod_engine::tree::Entry;
-use pkgpod_engine::{RepoInfo, Version};
+use pkgpod_engine::{Kind, RepoInfo, Version};
 use pkgpod_proto::body::{self, Request, Response};
 use serde_json::{Value, json};
 
-use pkgpod_proto::{Caller, Gate, Need, Refusal, Role};
+use pkgpod_proto::{Caller, Gate, Need, Refusal, Refuse, Refused, Role};
 
 fn reply(st: StatusCode, v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(st, &v);
@@ -50,6 +50,48 @@ pub fn unauthorized() -> Response {
         HeaderValue::from_static("Bearer realm=\"pkgpod\""),
     );
     r
+}
+
+/// npm's words for the rights gate's refusals: the hosted registry's
+/// errors, `{"error": ...}`, which npm prints after the status as the
+/// registry's reason, at its groups and proxies too, where a write's
+/// 405 says the server's words in them (and what they allow). Its
+/// challenge is its own Bearer, but at a group or a proxy the server's
+/// (R5).
+pub struct Refusals;
+
+impl Refuse for Refusals {
+    fn challenge(&self, repo: &RepoInfo) -> Option<&'static str> {
+        Some(if matches!(repo.kind, Kind::Proxy | Kind::Group) {
+            pkgpod_proto::refuse::BASIC
+        } else {
+            "Bearer realm=\"pkgpod\""
+        })
+    }
+
+    fn refusal(&self, r: &Refused<'_>) -> Response {
+        match r.why {
+            Refusal::Unauthenticated => unauthorized(),
+            Refusal::Hidden => not_found(),
+            Refusal::Forbidden => err(
+                StatusCode::FORBIDDEN,
+                format!("no write access to {}", r.repo.name),
+            ),
+            Refusal::ReadThrough | Refusal::LabelReadOnly => {
+                match pkgpod_proto::refuse::read_through(r) {
+                    Some(words) => {
+                        let mut res = err(StatusCode::METHOD_NOT_ALLOWED, words);
+                        pkgpod_proto::refuse::allow_reads(&mut res);
+                        res
+                    }
+                    None => err(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        format!("{} is read only", r.repo.name),
+                    ),
+                }
+            }
+        }
+    }
 }
 
 /// The package name at the start of `rel` and what follows it.
@@ -224,19 +266,15 @@ fn gate(a: &Ask, need: Need) -> Option<Response> {
         // refused as a label's.
         labelled: false,
     };
-    let refused = pkgpod_proto::decide(&g).err()?;
-    Some(match refused {
-        Refusal::Unauthenticated => unauthorized(),
-        Refusal::Hidden => not_found(),
-        Refusal::Forbidden => err(
-            StatusCode::FORBIDDEN,
-            format!("no write access to {}", a.repo.name),
-        ),
-        Refusal::ReadThrough | Refusal::LabelReadOnly => err(
-            StatusCode::METHOD_NOT_ALLOWED,
-            format!("{} is read only", a.repo.name),
-        ),
-    })
+    let why = pkgpod_proto::decide(&g).err()?;
+    Some(pkgpod_proto::refuse::refuse(
+        &Refusals,
+        &Refused {
+            why,
+            repo: &a.repo,
+            name: &a.repo.name,
+        },
+    ))
 }
 
 /// The packages of the version (one package's subtree only).
@@ -623,5 +661,180 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
             }
         }
         _ => not_found(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pkgpod_proto::refuse::refuse;
+
+    fn repo(name: &str, kind: Kind) -> RepoInfo {
+        RepoInfo {
+            id: 1,
+            name: name.into(),
+            format: "npm".into(),
+            kind,
+            storage: String::new(),
+            storage_path: Default::default(),
+            settings: json!({}),
+            current: None,
+            created: 0,
+        }
+    }
+
+    /// An answer's status, its headers (sorted, but the date) and its
+    /// body.
+    async fn seen(r: Response) -> (u16, Vec<(String, String)>, String) {
+        let st = r.status().as_u16();
+        let mut h: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        let b = body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+        let b = String::from_utf8(b.to_vec()).unwrap();
+        h.push(("content-length".into(), b.len().to_string()));
+        h.sort();
+        (st, h, b)
+    }
+
+    /// npm's words for the gate's refusals are the answers of today, as
+    /// the corpus (tools/replay) records them but the headers the server
+    /// adds (the date; Vary and a private Cache-Control where the answer
+    /// may not be shared): at a group and a proxy, the hosted
+    /// registry's errors with the server's challenge and its words of a
+    /// write; at a hosted repository, its own gate's.
+    #[tokio::test]
+    async fn rights_npm_words_are_today_s() {
+        let json = "application/json";
+        let basic = "Basic realm=\"pkgpod\"";
+        let bearer = "Bearer realm=\"pkgpod\"";
+        // (request, refusal, repository, kind, status, headers, body)
+        type Row<'a> = (
+            &'a str,
+            Refusal,
+            &'a str,
+            Kind,
+            u16,
+            &'a [(&'a str, &'a str)],
+            &'a str,
+        );
+        let auth = r#"{"error":"authentication required"}"#;
+        let rows: &[Row] = &[
+            (
+                "npm group ngroup anon",
+                Refusal::Unauthenticated,
+                "ngroup",
+                Kind::Group,
+                401,
+                &[
+                    ("cache-control", "no-cache"),
+                    ("content-length", "35"),
+                    ("content-type", json),
+                    ("www-authenticate", basic),
+                ],
+                auth,
+            ),
+            (
+                "npm proxy nproxy anon",
+                Refusal::Unauthenticated,
+                "nproxy",
+                Kind::Proxy,
+                401,
+                &[
+                    ("cache-control", "no-cache"),
+                    ("content-length", "35"),
+                    ("content-type", json),
+                    ("www-authenticate", basic),
+                ],
+                auth,
+            ),
+            (
+                "npm ngroup HEAD /-/v1/search/ noone",
+                Refusal::Hidden,
+                "ngroup",
+                Kind::Group,
+                404,
+                &[
+                    ("cache-control", "no-cache"),
+                    ("content-length", "21"),
+                    ("content-type", json),
+                ],
+                r#"{"error":"Not found"}"#,
+            ),
+            (
+                "npm publish nproxy anon",
+                Refusal::ReadThrough,
+                "nproxy",
+                Kind::Proxy,
+                405,
+                &[
+                    ("allow", "GET, HEAD"),
+                    ("cache-control", "no-cache"),
+                    ("content-length", "46"),
+                    ("content-type", json),
+                ],
+                r#"{"error":"nproxy is a proxy: it is read only"}"#,
+            ),
+            (
+                "npm group ngall writes anon",
+                Refusal::ReadThrough,
+                "ngall",
+                Kind::Group,
+                405,
+                &[
+                    ("allow", "GET, HEAD"),
+                    ("cache-control", "no-cache"),
+                    ("content-length", "45"),
+                    ("content-type", json),
+                ],
+                r#"{"error":"ngall is a group: it is read only"}"#,
+            ),
+            (
+                "npm npub/-/whoami anon",
+                Refusal::Unauthenticated,
+                "npub",
+                Kind::Hosted,
+                401,
+                &[
+                    ("cache-control", "no-cache"),
+                    ("content-length", "35"),
+                    ("content-type", json),
+                    ("www-authenticate", bearer),
+                ],
+                auth,
+            ),
+            (
+                "npm publish npub noone",
+                Refusal::Forbidden,
+                "npub",
+                Kind::Hosted,
+                403,
+                &[
+                    ("cache-control", "no-cache"),
+                    ("content-length", "35"),
+                    ("content-type", json),
+                ],
+                r#"{"error":"no write access to npub"}"#,
+            ),
+        ];
+        for &(case, why, name, kind, status, headers, body) in rows {
+            let at = repo(name, kind);
+            let r = Refused {
+                why,
+                repo: &at,
+                name,
+            };
+            let want: Vec<(String, String)> = headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(
+                seen(refuse(&Refusals, &r)).await,
+                (status, want, body.to_string()),
+                "{case}"
+            );
+        }
     }
 }

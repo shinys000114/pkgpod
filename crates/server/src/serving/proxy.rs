@@ -878,36 +878,27 @@ pub async fn has_name(app: &Arc<App>, m: &Served, name: &str) -> Has {
     }
 }
 
+/// A request to proxy `at`, which its route's rights let on (see
+/// [`crate::serving::serve_repo`]): a caller with a role, and a write
+/// only where its format answers it itself. Any other write is refused
+/// before, read through, in the proxy's own words, the same to every
+/// caller, as a group's: its upstream's address is not told to all who
+/// may read it.
 pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let r = at.served.repo.clone();
-    // Its own refusals in its format's words (npm's JSON at an npm
-    // proxy): to who may not read it, a write, what it has not.
-    let refusal = |res| crate::serving::refusal(&r.format, res);
-    let lost = || refusal(status(StatusCode::NOT_FOUND));
-    if at.role.is_none() {
-        if !matches!(*req.method(), Method::GET | Method::HEAD) {
-            crate::serving::drain(req).await;
-        }
-        return refusal(crate::serving::deny(&at.caller)).await;
-    }
+    // What it has not, in its format's words (npm's JSON at an npm
+    // proxy).
+    let lost = || crate::serving::not_found_in(&app, &r);
     let method = req.method().clone();
     if method != Method::GET && method != Method::HEAD {
         // Its body read first, whatever the answer: else the connection
         // is closed under a client still sending it.
         crate::serving::drain(req).await;
         // A write the format answers in its own words.
-        if let Some(res) = rules(&r.format).and_then(|x| x.own_write(&at.rel)) {
-            return res.map(Body::new);
-        }
-        // The proxy's own words, the same to every caller, as a group's:
-        // its upstream's address is not told to all who may read it.
-        let mut res = text(
-            StatusCode::METHOD_NOT_ALLOWED,
-            format!("{} is a proxy: it is read only", r.name),
-        );
-        res.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-        return refusal(res).await;
+        return match rules(&r.format).and_then(|x| x.own_write(&at.rel)) {
+            Some(res) => res.map(Body::new),
+            None => crate::serving::read_through_in(&app, &r),
+        };
     }
     if file_server(&r.format) {
         return files_serve(app, at, req).await;
@@ -939,7 +930,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         };
         return match own.own(&at.rel, o) {
             Some(res) => res.map(Body::new),
-            None => lost().await,
+            None => lost(),
         };
     }
     // A request the format answers before its upstream is asked (pypi's
@@ -954,27 +945,27 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let own = rules(&r.format);
     let view = own.and_then(|own| own.view(&at.rel));
     let Some(mut a) = own.and_then(|own| own.classify(view.unwrap_or(&at.rel))) else {
-        return lost().await;
+        return lost();
     };
     let up = match Upstream::of(&r) {
         Ok(u) => u,
         Err(e) => return upstream_failed(&r.name, Failure::Nowhere, &e.to_string()),
     };
     if up.excluded(&a.name) {
-        return lost().await;
+        return lost();
     }
     match prepare(&app, &r, &up, &mut a).await {
         Ok(true) => {}
-        Ok(false) => return lost().await,
+        Ok(false) => return lost(),
         Err(e) => return e.answer(&r.name),
     }
     let row = match get(&app, &r, &up, &a).await {
         Ok(Got::Row(row)) => row,
-        Ok(Got::Missing | Got::Moved(_)) => return lost().await,
+        Ok(Got::Missing | Got::Moved(_)) => return lost(),
         Err(e) => return e.answer(&r.name),
     };
     let Some(sha) = row.sha256 else {
-        return lost().await;
+        return lost();
     };
     if let Some(own) = own
         && own.makes(&a)
@@ -998,7 +989,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         used(&app, &r.name, &a.path);
         return match made {
             Made::Reply(res) => res.map(Body::new),
-            _ => lost().await,
+            _ => lost(),
         };
     }
     let counts = crate::serving::stats::counts(req.method(), req.headers());

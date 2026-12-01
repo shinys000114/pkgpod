@@ -43,7 +43,7 @@ use pkgpod_proto::rules::Failure;
 use serde_json::{Value, json};
 
 pub use pkgpod_proto::{Caller, Who};
-use pkgpod_proto::{Gate, Need, Refusal};
+use pkgpod_proto::{Gate, Need, Refusal, Role};
 
 mod group;
 mod lists;
@@ -320,6 +320,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
+/// The caller's role on `repo` (public or not), looked up off the async
+/// threads (the server's lookup is a query); none if it could not be.
+async fn role_of(caller: &Caller, repo: &str, public: bool) -> Option<Role> {
+    let (c, repo) = (caller.clone(), repo.to_string());
+    blocking(move || c.role(&repo, public)).await.flatten()
+}
+
 /// Handles `/v2/<rest>`, which the server's `claims` said is the
 /// registry's.
 pub async fn handle(
@@ -371,7 +378,7 @@ pub async fn handle(
     let need = need(&method);
     let writing = need.writes();
     let gate = Gate {
-        role: caller.role(&repo, r.setting_bool("public")),
+        role: role_of(&caller, &repo, r.setting_bool("public")).await,
         anonymous: caller.anonymous(),
         need,
         // A write to a proxy or a group is answered after the rights, as

@@ -221,6 +221,8 @@ impl Again {
 /// Asks member `m` as the group's reader.
 async fn from(app: &Arc<App>, at: &At, m: Served, again: &Again) -> Response {
     let sub = At {
+        version: m.current.clone(),
+        label: None,
         served: m,
         role: Some(Role::Read),
         caller: at.caller.clone(),
@@ -446,16 +448,16 @@ fn relayed(g: &str, member: &str, asked: &str, r: Response) -> Response {
     revalidated(r)
 }
 
+/// A request to group `at`, which its route's rights let on (see
+/// [`crate::serving::serve_repo`]): a caller with a role, and a write
+/// only where its format answers it itself. Any other write is refused
+/// before, read through, in the group's own words, the same to every
+/// caller: a member's name would tell an anonymous writer at a public
+/// group of a member it may not read.
 pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let g = at.served.repo.clone();
-    // Its own refusals in its format's words (npm's JSON at an npm group).
-    let refusal = |r| crate::serving::refusal(&g.format, r);
-    if at.role.is_none() {
-        if !matches!(*req.method(), Method::GET | Method::HEAD) {
-            crate::serving::drain(req).await;
-        }
-        return refusal(crate::serving::deny(&at.caller)).await;
-    }
+    // What it has not, in its format's words (npm's JSON at an npm group).
+    let not_found = || crate::serving::not_found_in(&app, &g);
     let method = req.method().clone();
     if method != Method::GET && method != Method::HEAD {
         // Its body read first, whatever the answer: else the connection
@@ -463,19 +465,10 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         crate::serving::drain(req).await;
         // A write the format answers in its own words (npm's own
         // endpoints: the hosted registry's 404).
-        if let Some(res) = rules(&g.format).and_then(|x| x.own_write(&at.rel)) {
-            return res.map(Body::new);
-        }
-        // The group's own words, the same to every caller: a member's
-        // name would tell an anonymous writer at a public group of a
-        // member it may not read.
-        let mut r = text(
-            StatusCode::METHOD_NOT_ALLOWED,
-            format!("{} is a group: it is read only", g.name),
-        );
-        r.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-        return refusal(r).await;
+        return match rules(&g.format).and_then(|x| x.own_write(&at.rel)) {
+            Some(res) => res.map(Body::new),
+            None => crate::serving::read_through_in(&app, &g),
+        };
     }
     let query = req.uri().query().unwrap_or("").to_string();
     // What the request is, as the format's rules say (a format with
@@ -491,7 +484,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let again = Again::of(&req);
     let head = method == Method::HEAD;
     match a {
-        Ask::Nothing => refusal(crate::serving::status(StatusCode::NOT_FOUND)).await,
+        Ask::Nothing => not_found(),
         // As a hosted repository answers there; a proxy member would
         // answer its own note, naming its upstream (maven's), or its
         // upstream's listing or failure (files').
@@ -520,7 +513,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             };
             match own.and_then(|x| x.own(&at.rel, o)) {
                 Some(r) => r.map(Body::new),
-                None => refusal(crate::serving::status(StatusCode::NOT_FOUND)).await,
+                None => not_found(),
             }
         }
         Ask::Name(key) => {
@@ -549,7 +542,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                     return relayed(&g.name, &member, &at.rel.join("/"), r);
                 }
             }
-            refusal(crate::serving::status(StatusCode::NOT_FOUND)).await
+            not_found()
         }
         Ask::First => {
             for m in ms {
@@ -560,7 +553,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 }
                 return relayed(&g.name, &member, &at.rel.join("/"), r);
             }
-            refusal(crate::serving::status(StatusCode::NOT_FOUND)).await
+            not_found()
         }
         Ask::Listing => {
             // The entries of the members asked, in order; a files

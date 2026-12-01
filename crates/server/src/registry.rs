@@ -11,7 +11,10 @@ use axum::http::Method;
 use axum::response::Response;
 use futures_util::future::BoxFuture;
 use pkgpod_engine::tree::Tree;
-use pkgpod_engine::{Format, RepoInfo};
+use pkgpod_engine::{Format, Kind, RepoInfo};
+use pkgpod_proto::Need;
+use pkgpod_proto::refuse::{Refuse, Server};
+use pkgpod_proto::route::{Label, Route};
 use pkgpod_proto::rules::{GroupRules, ProxyRules};
 use pkgpod_proto::tree::TreeRules;
 
@@ -24,7 +27,17 @@ pub(crate) trait Serve: Send + Sync {
     /// Whether the request is the protocol's (if not, the repository's
     /// tree answers it), by its method and path in the repository alone.
     fn claims(&self, method: &Method, rel: &[String]) -> bool;
-    /// Answers a request it claims.
+    /// What a request it claims declares to the rights gate, which the
+    /// dispatch reads before [`Serve::serve`] (see
+    /// [`crate::serving::serve_repo`]), by its method and path in a
+    /// repository of kind `kind`. Unless the protocol says otherwise,
+    /// legacy: its handler refuses and reads its label itself, as it
+    /// does today ([`Need::OWN`], [`Label::Own`]).
+    fn route(&self, _method: &Method, _rel: &[String], _kind: Kind) -> Route {
+        Route::new(Need::OWN).label(Label::Own)
+    }
+    /// Answers a request it claims, which its route's declaration let
+    /// on.
     fn serve(&self, app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response>;
 }
 
@@ -99,6 +112,9 @@ pub struct Row {
     /// What it says of its groups' requests, if its groups are the
     /// group serving's (else that serving asks no member for it).
     pub(crate) group_rules: Option<&'static dyn GroupRules>,
+    /// Its words for the rights gate's refusals (and its proxies' and
+    /// groups' 404s): the server's, but where it has its own.
+    pub(crate) refusals: &'static dyn Refuse,
 }
 
 impl Row {
@@ -112,6 +128,7 @@ impl Row {
             tree_hooks: None,
             proxy_rules: None,
             group_rules: None,
+            refusals: &Server,
         }
     }
 
@@ -145,6 +162,10 @@ impl Row {
             group_rules: Some(rules),
             ..self
         }
+    }
+
+    fn refusals(self, refusals: &'static dyn Refuse) -> Row {
+        Row { refusals, ..self }
     }
 
     fn unlisted(self) -> Row {
@@ -192,6 +213,7 @@ impl Registry {
                     .protocol(&p::npm::Serving)
                     .proxy_rules(&pkgpod_npm::rules::Rules)
                     .group_rules(&pkgpod_npm::rules::Rules)
+                    .refusals(&pkgpod_npm::protocol::Refusals)
                     .unlisted(),
                 Row::of(pkgpod_cargo::Cargo)
                     .protocol(&p::cargo::Serving)
@@ -250,7 +272,11 @@ impl Registry {
         #[cfg(test)]
         let registry = {
             let mut registry = registry;
-            registry.rows.push(Row::of(probe::Probe));
+            registry.rows.push(
+                Row::of(probe::Probe)
+                    .protocol(&probe::Serving)
+                    .refusals(&probe::Serving),
+            );
             registry
         };
         registry
@@ -294,6 +320,12 @@ impl Registry {
         self.row(id).and_then(|r| r.group_rules)
     }
 
+    /// `id`'s words for the rights gate's refusals (a format not
+    /// compiled in: the server's).
+    pub(crate) fn refusals(&self, id: &str) -> &'static dyn Refuse {
+        self.row(id).map_or(&Server, |r| r.refusals)
+    }
+
     /// Whether repositories of `id` are trees to browse (a format not
     /// compiled in: as a tree).
     pub fn browsable(&self, id: &str) -> bool {
@@ -325,11 +357,25 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 
 /// A format in the server's own tests only, to show what the server does
 /// with what no shipped format has: a setting of the JSON kind, the one
-/// kind whose form value can fail to parse.
+/// kind whose form value can fail to parse; a protocol whose routes
+/// declare what they need and where their label is, refused in its own
+/// words.
 #[cfg(test)]
 pub(crate) mod probe {
+    use std::sync::Arc;
+
+    use axum::extract::Request;
+    use axum::http::{HeaderValue, Method, StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use futures_util::future::BoxFuture;
     use pkgpod_engine::settings::Field;
-    use pkgpod_engine::{Format, Kind};
+    use pkgpod_engine::{Format, Kind, RepoInfo};
+    use pkgpod_proto::Need;
+    use pkgpod_proto::refuse::{Refuse, Refused};
+    use pkgpod_proto::route::{Label, Route, Words};
+
+    use crate::App;
+    use crate::serving::At;
 
     /// Its id.
     pub(crate) const ID: &str = "probe";
@@ -352,6 +398,61 @@ pub(crate) mod probe {
                 serde_json::json!({}),
                 "Any JSON value (a format of the server's tests only).",
             )]
+        }
+    }
+
+    /// Its protocol: every request is its. A read needs read and a
+    /// leading label names its version; a PUT writes, at a label too;
+    /// a POST needs a login; a DELETE is legacy (its handler would
+    /// refuse by itself); under `plain/`, a read refused in the
+    /// server's words.
+    pub(crate) struct Serving;
+
+    impl crate::registry::Serve for Serving {
+        fn claims(&self, _: &Method, _: &[String]) -> bool {
+            true
+        }
+
+        fn route(&self, method: &Method, rel: &[String], _kind: Kind) -> Route {
+            match *method {
+                Method::PUT => Route::new(Need::WRITE).label(Label::Leading),
+                Method::POST => Route::new(Need::READ.logged_in()),
+                Method::DELETE => Route::new(Need::OWN).label(Label::Own),
+                _ if rel.first().is_some_and(|f| f == "plain") => {
+                    Route::new(Need::READ).words(Words::Server)
+                }
+                _ => Route::new(Need::READ).label(Label::Leading),
+            }
+        }
+
+        /// What it was handed: the method, the path left, the label
+        /// the dispatch took and the version it found.
+        fn serve(&self, _app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response> {
+            let said = format!(
+                "{} /{} label {:?} version {:?}",
+                req.method(),
+                at.rel.join("/"),
+                at.label,
+                at.version.map(|v| v.seq)
+            );
+            Box::pin(async move { (StatusCode::OK, said).into_response() })
+        }
+    }
+
+    impl Refuse for Serving {
+        fn challenge(&self, _repo: &RepoInfo) -> Option<&'static str> {
+            Some("Probe realm=\"pkgpod\"")
+        }
+
+        /// Its words: the refusal's name, said to be a 200, with a
+        /// challenge it should not have.
+        fn refusal(&self, r: &Refused<'_>) -> pkgpod_proto::body::Response {
+            let mut res = pkgpod_proto::reply::text(StatusCode::OK, format!("probe {:?}", r.why));
+            res.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"x\""),
+            );
+            res
         }
     }
 }

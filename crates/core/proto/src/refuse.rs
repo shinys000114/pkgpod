@@ -54,23 +54,33 @@ impl Refuse for Server {}
 /// words, which say what they allow.
 pub fn server(r: &Refused<'_>) -> Response {
     let st = status(r.why);
-    let through = match r.repo.kind {
-        Kind::Proxy => Some("proxy"),
-        Kind::Group => Some("group"),
-        Kind::Hosted | Kind::Mirror => None,
-    };
-    match (r.why, through) {
-        (Refusal::ReadThrough, Some(what)) => {
-            let mut res = text(
-                st,
-                format!("{} is a {what}: it is read only\n", r.repo.name),
-            );
-            res.headers_mut()
-                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+    match read_through(r) {
+        Some(words) => {
+            let mut res = text(st, format!("{words}\n"));
+            allow_reads(&mut res);
             res
         }
-        _ => text(st, st.canonical_reason().unwrap_or("")),
+        None => text(st, st.canonical_reason().unwrap_or("")),
     }
+}
+
+/// What a proxy or a group says of a write it refuses as read through
+/// (its 405), in the server's words, which a format may give in its
+/// own shape (npm's JSON) with [`allow_reads`]; none for another
+/// refusal.
+pub fn read_through(r: &Refused<'_>) -> Option<String> {
+    let what = match r.repo.kind {
+        Kind::Proxy => "proxy",
+        Kind::Group => "group",
+        Kind::Hosted | Kind::Mirror => return None,
+    };
+    (r.why == Refusal::ReadThrough).then(|| format!("{} is a {what}: it is read only", r.repo.name))
+}
+
+/// Says on `res` what a repository read through allows (its Allow).
+pub fn allow_reads(res: &mut Response) {
+    res.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
 }
 
 /// The answer to `r` in `words`: their body and headers, with `r`'s

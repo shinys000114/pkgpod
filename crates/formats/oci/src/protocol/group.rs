@@ -18,7 +18,7 @@ pub(super) async fn group(
     target: Target,
     req: Request,
 ) -> Response {
-    let public_only = caller.role(&g.name, false).is_none();
+    let public_only = role_of(&caller, &g.name, false).await.is_none();
     let members: Vec<RepoInfo> = g
         .setting_list("members")
         .iter()
