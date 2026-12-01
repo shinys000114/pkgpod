@@ -171,7 +171,7 @@ pub struct Registry {
 impl Registry {
     fn new() -> Registry {
         use crate::protocols as p;
-        Registry {
+        let registry = Registry {
             rows: vec![
                 Row::of(pkgpod_deb::Deb)
                     .tree(pkgpod_deb::TREE)
@@ -244,7 +244,16 @@ impl Registry {
                     .protocol(&p::swift::Serving)
                     .unlisted(),
             ],
-        }
+        };
+        // The server's own tests have one format more, which no build of
+        // the server has.
+        #[cfg(test)]
+        let registry = {
+            let mut registry = registry;
+            registry.rows.push(Row::of(probe::Probe));
+            registry
+        };
+        registry
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -314,6 +323,39 @@ impl Registry {
 
 static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 
+/// A format in the server's own tests only, to show what the server does
+/// with what no shipped format has: a setting of the JSON kind, the one
+/// kind whose form value can fail to parse.
+#[cfg(test)]
+pub(crate) mod probe {
+    use pkgpod_engine::settings::Field;
+    use pkgpod_engine::{Format, Kind};
+
+    /// Its id.
+    pub(crate) const ID: &str = "probe";
+
+    pub(crate) struct Probe;
+
+    impl Format for Probe {
+        fn id(&self) -> &'static str {
+            ID
+        }
+        fn title(&self) -> &'static str {
+            "Probe (tests only)"
+        }
+        fn kinds(&self) -> &'static [Kind] {
+            &[Kind::Hosted]
+        }
+        fn settings(&self, _kind: Kind) -> Vec<Field> {
+            vec![Field::json(
+                "layout",
+                serde_json::json!({}),
+                "Any JSON value (a format of the server's tests only).",
+            )]
+        }
+    }
+}
+
 /// The registry: one for the process, as the formats compiled in are.
 pub fn get() -> &'static Registry {
     &REGISTRY
@@ -326,12 +368,12 @@ mod tests {
 
     use super::*;
 
-    /// The ids of the rows `pick` picks.
+    /// The ids of the rows `pick` picks, the tests' own format left out.
     fn ids(pick: impl Fn(&Row) -> bool) -> BTreeSet<&'static str> {
         get()
             .rows()
             .iter()
-            .filter(|r| pick(r))
+            .filter(|r| r.format.id() != probe::ID && pick(r))
             .map(|r| r.format.id())
             .collect()
     }
@@ -355,7 +397,13 @@ mod tests {
 
     #[test]
     fn every_format_crate_has_one_row() {
-        let mut rows: Vec<&str> = get().rows().iter().map(|r| r.format.id()).collect();
+        // But the tests' own format, which has no crate.
+        let mut rows: Vec<&str> = get()
+            .rows()
+            .iter()
+            .map(|r| r.format.id())
+            .filter(|id| *id != probe::ID)
+            .collect();
         rows.sort();
         let unique: BTreeSet<&str> = rows.iter().copied().collect();
         assert_eq!(unique.len(), rows.len(), "two rows share an id: {rows:?}");

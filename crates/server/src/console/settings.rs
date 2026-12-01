@@ -699,3 +699,96 @@ pub(crate) async fn repo_delete(
         Err(e) => err_part(e),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::registry::probe;
+
+    /// What the console answers to a settings save of `repo` with the
+    /// urlencoded `form`, in the session `sid` (whose CSRF token is
+    /// `csrf`).
+    async fn save(app: &Arc<App>, sid: &str, csrf: &str, repo: &str, form: &str) -> String {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/c/r/{repo}/settings"))
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, format!("{}={sid}", api::SESSION_COOKIE))
+            .header("x-csrf-token", csrf)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form.to_string()))
+            .unwrap();
+        let resp = crate::web::router(app.clone()).oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+        String::from_utf8(body.unwrap().to_vec()).unwrap()
+    }
+
+    /// The console's settings save checks the caller's right before it
+    /// reads the form, as the API's change does: a caller who may not
+    /// administer a repository, or may not see it, is answered with the
+    /// API's refusal even when a JSON setting does not parse; only its
+    /// admin is told the value is not JSON.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn console_settings_save_checks_the_right_before_the_form() {
+        let d = tempfile::tempdir().unwrap();
+        let app = App::open(crate::Config {
+            data_dir: d.path().join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        for name in ["hidden", "seen", "mine"] {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: probe::ID.into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings: json!({}),
+            };
+            app.engine.create_repo(n, "test").unwrap();
+        }
+        let u = app.auth.create_user("u", "u-password", false).unwrap();
+        app.auth.grant("seen", "user:u", Role::Read).unwrap();
+        app.auth.grant("mine", "user:u", Role::Admin).unwrap();
+        let (sid, csrf) = app.auth.create_session(&u).unwrap();
+        // The API's answer to u's change of `repo`'s settings.
+        let patch = |repo: &str| {
+            let caller = Caller {
+                user: Some(u.clone()),
+                scope: None,
+            };
+            api::repo_patch(
+                State(app.clone()),
+                Who(caller),
+                Path(repo.to_string()),
+                Json(api::PatchReq {
+                    settings: json!({"layout": {}}),
+                }),
+            )
+        };
+        // layout={"hello": (cut short: not JSON).
+        let bad = "layout=%7B%22hello%22%3A";
+        for (repo, refusal) in [
+            ("seen", "u may not do that on seen (admin needed)"),
+            ("hidden", "no repository hidden"),
+        ] {
+            let e = patch(repo).await.unwrap_err().to_string();
+            assert_eq!(e, refusal);
+            let saved = save(&app, &sid, &csrf, repo, bad).await;
+            assert!(
+                saved.contains(&e) && !saved.contains("not JSON"),
+                "{repo}: {saved}"
+            );
+        }
+        // Its admin is told what is wrong with the form.
+        let saved = save(&app, &sid, &csrf, "mine", bad).await;
+        assert!(saved.contains("layout: not JSON"), "{saved}");
+        assert!(!saved.contains("Saved."), "{saved}");
+        assert_eq!(
+            app.engine.repo("mine").unwrap().settings["layout"],
+            json!({})
+        );
+    }
+}
