@@ -561,6 +561,10 @@ def kept(st, headers, body):
 
 def host_index(c, who):
     c.add(f"host index {who}", who, "GET", "/")
+    # The host's root by the methods that write: its index answers GET
+    # and HEAD alone (sent with no body).
+    for method in ("POST", "PUT", "DELETE"):
+        c.add(f"host index {method} {who}", who, method, "/")
 
 
 PARTS = [
