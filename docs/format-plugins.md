@@ -287,7 +287,8 @@ terraform and OCI do; `pkgpod_proto::host::Host` is implemented for
 the `App` once, for every protocol, in `protocols/host.rs`), and a
 `Serving` that implements `registry::Serve`: `claims` says which
 requests of a repository's address are the protocol's, by
-method and path, and `serve` answers them; the format's row has
+method and path, `route` what each of them declares to the rights
+gate, and `serve` answers them; the format's row has
 `.protocol(&p::<id>::Serving)`. A module may also only add to a static
 served tree: helm (ChartMuseum's push), gems (`gem push` and yank),
 pypi (twine's upload, which `serving::serve_repo` hands it, and its
@@ -299,17 +300,31 @@ composer, terraform, whose uploads are PUTs), and share a shape:
 
 - `serving::serve_repo` hands a request its format's `Serving` claims
   to `serve` (a group's and a proxy's go to `group::serve` and
-  `proxy::serve` first), which usually takes a leading `@<label>` off
-  `rel` and resolves it (`serving::take_label`; a label's version is
-  read-only). Most pass an `Ask` (repository, version, `labelled`,
-  `rel`, `base`, caller, role) to the format's
-  `pub async fn handle(app, ask, req)`.
+  `proxy::serve` first) once its route lets it on. `Serve::route`
+  declares, by method and path (its label still on), a
+  `pkgpod_proto::Route`: what the request needs (read, write, a
+  login), where its version's label is, whose words its refusals are
+  in and a credential of the format's own (a signed URL is checked by
+  the dispatch, `Serve::signed`). The dispatch takes a leading
+  `@<label>` off `rel` where the route says so, for a caller with a
+  role (`serving::take_label`; a label's version is read-only), and
+  hands `serve` the version and the label in `At`. Most pass an `Ask`
+  (repository, version, `labelled`, `rel`, `base`, caller, role) to
+  the format's `pub async fn handle(app, ask, req)`.
 - `serving::client_base` gives the repository's URL as the request
-  reached it, for absolute URLs in answers.
-- Reads need a role, writes `Role::Write`; `serving::deny` answers 401
-  to anonymous callers (so clients send credentials) and 404 to
-  others. `pkgpod_proto::gate::decide` is the one rule of who may, in
-  its order (npm, cargo and OCI ask it).
+  reached it, for absolute URLs in answers (`serving::labelled_base`,
+  with the label the dispatch took).
+- `pkgpod_proto::gate::decide` is the one rule of who may, in its
+  order: 401 to an anonymous caller without the right (so clients
+  send credentials), 404 to a logged-in one without a role, 405 to a
+  write to a proxy, a group or a label, 403 to other writes without
+  the right. The dispatch asks it before `serve`, and refuses in the
+  format's words (its `pkgpod_proto::Refuse`, the row's
+  `.refusals(...)`) or the server's, as the route says. A route whose
+  handler still refuses by itself, in its own order, is legacy
+  (`Need::OWN`): each is a named row of the rights tests, which a
+  later change moves to the rule. OCI's registry (`/v2/`) asks the
+  rule itself.
 - Uploads go to the store with `Host::store_body` (with a size limit),
   then into a version with `engine().upload`, `upload_batch` or
   `change`, inside `tokio::task::spawn_blocking`, and are recorded with
