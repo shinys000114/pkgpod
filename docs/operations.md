@@ -442,8 +442,10 @@ taken first) and goes into a directory that is not there or is empty
   log; `DUMP.json`, written last, says what the dump holds.
 
 Left out on purpose: sessions, jobs and their logs, versions before the
-current one and labels on them (listed as warnings), uploads under way,
-webhook deliveries. A mirror's received tree stays in its storage.
+current one and labels on them (listed as warnings), uploads under way
+and what formats keep of their repositories outside their versions
+(OCI's record of blobs uploaded before a manifest names them), webhook
+deliveries. A mirror's received tree stays in its storage.
 
 `--blobs none` (the default) writes no blob: they stay in the stores.
 `--blobs link` hard-links them in (refused across filesystems, never a

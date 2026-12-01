@@ -62,7 +62,8 @@ pub trait Host: Send + Sync {
 /// A format's own state of its repositories, which the server keeps:
 /// values by key, each repository's apart, with the time each was put.
 /// The server drops a repository's when the repository is deleted, so
-/// no format needs to.
+/// no format needs to. `pkgpod admin export` does not carry it: keep
+/// there only what may be lost.
 pub trait Kv {
     /// Whether `repo` holds `key` (not if it cannot be read). Blocks.
     fn has(&self, repo: &str, key: &str) -> bool;

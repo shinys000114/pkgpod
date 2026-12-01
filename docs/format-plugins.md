@@ -319,7 +319,8 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   versions (OCI's blobs uploaded before a manifest names them), goes
   through `Host::kv(format)`: `has` and `put` by key, each
   repository's apart. The server drops a repository's when it is
-  deleted, so a format has nothing to do then.
+  deleted, so a format has nothing to do then. `admin export` does
+  not carry it: keep there only what may be lost.
 - The repository's bare address, opened in a browser, answers a short
   text saying how clients use it (`serving::client_note`, in the
   server's module).
