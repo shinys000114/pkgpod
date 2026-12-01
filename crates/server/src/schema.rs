@@ -99,11 +99,15 @@ CREATE TABLE jobs (
 );
 CREATE INDEX jobs_repo ON jobs(repo, id);
 CREATE INDEX jobs_active ON jobs(state) WHERE state IN ('queued', 'running');
-CREATE TABLE oci_uploads (
+-- What a format keeps of a repository (Host::kv): bytes by key.
+CREATE TABLE format_state (
+    format TEXT NOT NULL,
     repo TEXT NOT NULL,
-    digest TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value BLOB NOT NULL,
     created INTEGER NOT NULL,
-    PRIMARY KEY (repo, digest)
+    expires INTEGER,
+    PRIMARY KEY (format, repo, key)
 ) WITHOUT ROWID;
 -- Downloads by repository, day (days since 1970), package and version.
 CREATE TABLE downloads (

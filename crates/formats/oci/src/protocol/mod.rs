@@ -12,10 +12,10 @@
 //!
 //! A repository serves a blob only if one of its manifests references
 //! it or it was uploaded to it (the registry's state of the repository,
-//! which the server keeps and drops with it), never another
-//! repository's by digest. Every manifest pushed is a version. Upload
-//! sessions are kept in memory: a restart loses them, and clients start
-//! the upload again.
+//! which the server keeps in `format_state` and drops with it), never
+//! another repository's by digest. Every manifest pushed is a version.
+//! Upload sessions are kept in memory: a restart loses them, and
+//! clients start the upload again.
 //!
 //! What it needs of the server it runs in comes through [`Host`] (and a
 //! caller's [`Who`], the [`Names`] of the routes); the server decides

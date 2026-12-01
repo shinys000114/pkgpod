@@ -8,9 +8,10 @@
 //! pages, settings and listeners, its signing keys' files, each hosted
 //! repository's current state tree (a line per entry, with when its
 //! catalog row came in), each proxy's cache rows. Not in a dump, on
-//! purpose: sessions, jobs and their logs, uploads under way, webhook
-//! deliveries, publish tokens, versions before the current one and the
-//! labels on them; tokens, downloads and the audit log only when asked.
+//! purpose: sessions, jobs and their logs, formats' state of their
+//! repositories (as OCI's uploads), webhook deliveries, publish tokens,
+//! versions before the current one and the labels on them; tokens,
+//! downloads and the audit log only when asked.
 //! A mirror's received tree stays where it is: a repository of the same
 //! name on the same storage serves it again.
 //!
@@ -308,7 +309,7 @@ pub const LEFT_OUT: &[&str] = &[
     "schema",
     "sessions",
     "jobs",
-    "oci_uploads",
+    "format_state",
     "webhook_deliveries",
     "publish_tokens",
 ];

@@ -123,7 +123,8 @@ place; the release freezes it, and later steps are only appended.
   objects), `catalog`, `cache` (proxy caches).
 - Server: `users`, `teams`, `team_members`, `grants`, `tokens`,
   `sessions`, `listeners`, `keys`, `settings` (server-wide), `audit`,
-  `jobs`, `oci_uploads`, `downloads`, `badge_tokens`.
+  `jobs`, `format_state` (formats' own state of their repositories),
+  `downloads`, `badge_tokens`.
 
 ## Repositories
 
