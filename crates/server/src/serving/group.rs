@@ -6,12 +6,17 @@
 //! For each package, the first member that has it answers alone: its
 //! versions are not merged with a later member's, so a package of the
 //! same name further down (a public registry's, through a proxy cache)
-//! never adds to or outranks it. What names no package (a file of a
-//! files repository) comes from the first member that has it; directory
+//! never adds to or outranks it. Which member that is, is one rule
+//! ([`pkgpod_proto::group`]): a name the group blocks answers nothing,
+//! and one it holds (a hosted member has held it, or a member that left
+//! it did) or reserves never comes from a proxy unless it releases it;
+//! then no proxy is asked, so its upstream is not either. What names no
+//! package (a file of a files repository) comes from the first member
+//! that has it, a files group's patterns read of its path; directory
 //! listings, pypi's project list and npm's and cargo's search show the
 //! entries of the members they ask (hosted and mirror members, and a
-//! files proxy's upstream listing), the first one's for a name, and say
-//! how many of those could not be read. Where the member asked could
+//! files proxy's upstream listing), the first one's for a name and
+//! none for a blocked one, and say how many of those could not be read. Where the member asked could
 //! not answer (a proxy whose upstream fails, a member answering 5xx),
 //! the group answers 502 in its own words, which name neither the
 //! member nor its upstream.
@@ -30,9 +35,10 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header};
 use axum::response::{IntoResponse, Response};
-use pkgpod_engine::Kind;
+use pkgpod_engine::{Format, Kind};
 use pkgpod_proto::Visibility;
 use pkgpod_proto::cache::{self, Class};
+use pkgpod_proto::group::{Choice, Member, Policy, Probe, Sought, Step, choose};
 use pkgpod_proto::rules::{GroupAsk, GroupRules, Own};
 use serde_json::Value;
 
@@ -441,6 +447,92 @@ fn relayed(g: &str, member: &str, asked: &str, r: Response) -> Response {
     revalidated(r)
 }
 
+/// What group `g` says of names, and its members (`ms`, as it reads
+/// them) as [`choose`] asks them, each in its format's key of a name.
+struct Chooser {
+    policy: Policy,
+    members: Vec<Member>,
+    format: Option<Arc<dyn Format>>,
+}
+
+impl Chooser {
+    fn of(app: &App, g: &pkgpod_engine::RepoInfo, ms: &[Served]) -> Chooser {
+        let format = app.engine.format(&g.format).ok().cloned();
+        let key = |n: &str| format.as_ref().and_then(|f| f.name_key(n));
+        Chooser {
+            policy: Policy::of(g, &key),
+            members: ms.iter().map(|m| Member::of(&m.repo, &key)).collect(),
+            format,
+        }
+    }
+
+    /// Whether package `name` (as a catalog or a search names it) is
+    /// blocked.
+    fn blocked(&self, name: &str) -> bool {
+        let key = self.format.as_ref().and_then(|f| f.name_key(name));
+        self.policy.blocked(key.as_deref().unwrap_or(name))
+    }
+}
+
+/// Whether group `g`, reading members `ms`, holds one of `keys`: a
+/// hosted member it lists has held it, or a member that left it did
+/// ([`pkgpod_engine::Engine::held`]). Where that cannot be read, it is
+/// taken as held, so no proxy is asked for what may be the group's own.
+async fn held(
+    app: &Arc<App>,
+    g: &pkgpod_engine::RepoInfo,
+    ms: &[Served],
+    keys: Vec<String>,
+) -> bool {
+    let mut ids = vec![g.id];
+    ids.extend(
+        ms.iter()
+            .filter(|m| m.repo.kind == Kind::Hosted)
+            .map(|m| m.repo.id),
+    );
+    let app2 = app.clone();
+    let got = tokio::task::spawn_blocking(move || app2.engine.held(&ids, &keys))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    got.unwrap_or_else(|e| {
+        tracing::warn!("{}: what it holds could not be read: {e}", g.name);
+        true
+    })
+}
+
+/// Group `g`'s answer where its policy refuses `name` (`c`, blocked or
+/// kept for its own members), in its format's shape where it has one
+/// ([`GroupRules::refused`]: go's 403), revalidated: a change of its
+/// settings changes it. Its words name no member.
+fn refused(own: Option<&dyn GroupRules>, g: &str, name: &str, c: Choice) -> Response {
+    let words = match c {
+        Choice::Blocked => format!("{g}: {name}: blocked in this group"),
+        _ => format!("{g}: {name}: kept for this group's own members; not looked up upstream"),
+    };
+    let mut r = match own {
+        Some(x) => x.refused(&words).map(Body::new),
+        None => text(StatusCode::NOT_FOUND, words),
+    };
+    let st = r.status();
+    cache::set(r.headers_mut(), Class::Error, st);
+    r
+}
+
+/// The path of a directory `rel` of a group whose patterns are paths
+/// ([`GroupRules::by_path`]), ending in `/` (the top's is empty), and of
+/// an entry `e` in it.
+fn dir_key(rel: &[String]) -> String {
+    match rel {
+        [] => String::new(),
+        _ => format!("{}/", rel.join("/")),
+    }
+}
+
+fn entry_key(dir: &str, e: &ListEntry) -> String {
+    format!("{dir}{}{}", e.name, if e.dir { "/" } else { "" })
+}
+
 /// A request to group `at`, which its route's rights let on (see
 /// [`crate::serving::serve_repo`]): a read by a caller with a role.
 /// Every write is refused before, read through, in the group's own
@@ -505,44 +597,96 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 None => not_found(),
             }
         }
-        Ask::Name(key) => {
-            for m in ms {
-                let found = if m.repo.kind == Kind::Proxy {
-                    // A proxy has what its upstream has (and is not
-                    // asked for an excluded name). An upstream that
-                    // cannot say ends the search: a later member's
-                    // package of the same name is not served instead.
-                    match crate::serving::proxy::has_name(&app, &m, &key).await {
-                        Has::Yes => true,
-                        Has::No => false,
-                        Has::Failed(e) => return member_failed(&g.name, &m.repo.name, &key, &e),
+        Ask::Name(exact) => {
+            let Some(rules) = own else {
+                return not_found();
+            };
+            // Which member answers, as the group's one rule says: each
+            // asked in turn, a hosted one whether it has the package's
+            // directory, a proxy whether its upstream has the name (not
+            // asked for one it does not include, or excludes).
+            let canon = rules.canon(&exact);
+            let c = Chooser::of(&app, &g, &ms);
+            let held = held(&app, &g, &ms, rules.held_keys(&canon)).await;
+            let sought = Sought {
+                key: Some(&canon),
+                held,
+                pinned: false,
+            };
+            let mut probed = vec![None; ms.len()];
+            let mut why = String::new();
+            loop {
+                match choose(&c.policy, &c.members, &sought, &probed) {
+                    Step::Ask(i) => {
+                        let m = &ms[i];
+                        let said = if m.repo.kind == Kind::Proxy {
+                            // An upstream that cannot say ends the
+                            // search: a later member's package of the
+                            // same name is not served instead.
+                            match crate::serving::proxy::has_name(&app, m, &exact).await {
+                                Has::Yes => Probe::Has,
+                                Has::No => Probe::Not,
+                                Has::Failed(e) => {
+                                    why = e;
+                                    Probe::Failed
+                                }
+                            }
+                        } else {
+                            let (app2, m2, key2) = (app.clone(), m.clone(), exact.clone());
+                            let has = tokio::task::spawn_blocking(move || has(&app2, &m2, &key2))
+                                .await
+                                .unwrap_or(false);
+                            if has { Probe::Has } else { Probe::Not }
+                        };
+                        probed[i] = Some(said);
                     }
-                } else {
-                    let (app2, m2, key2) = (app.clone(), m.clone(), key.clone());
-                    tokio::task::spawn_blocking(move || has(&app2, &m2, &key2))
-                        .await
-                        .unwrap_or(false)
-                };
-                if found {
-                    // Its answer alone, a failure too: a later member's
-                    // package of the same name is not served instead.
-                    let member = m.repo.name.clone();
-                    let r = from(&app, &at, m, &again).await;
-                    return relayed(&g.name, &member, &at.rel.join("/"), r);
+                    Step::Done(Choice::Member(i)) => {
+                        // Its answer alone, a failure too: a later
+                        // member's package of the same name is not
+                        // served instead.
+                        let m = ms[i].clone();
+                        let member = m.repo.name.clone();
+                        let r = from(&app, &at, m, &again).await;
+                        return relayed(&g.name, &member, &at.rel.join("/"), r);
+                    }
+                    Step::Done(Choice::Failed(i)) => {
+                        return member_failed(&g.name, &ms[i].repo.name, &exact, &why);
+                    }
+                    Step::Done(Choice::NotFound) => return not_found(),
+                    Step::Done(no) => return refused(own, &g.name, &canon, no),
                 }
             }
-            not_found()
         }
         Ask::First => {
-            for m in ms {
-                let member = m.repo.name.clone();
-                let r = from(&app, &at, m, &again).await;
-                if r.status() == StatusCode::NOT_FOUND {
-                    continue;
+            // The first member that answers, in the group's order; where
+            // the group's patterns are paths (files'), as its rule says
+            // of the path: blocked, none; reserved, no proxy.
+            let path = own.filter(|x| x.by_path()).map(|_| at.rel.join("/"));
+            let c = Chooser::of(&app, &g, &ms);
+            let sought = Sought {
+                key: path.as_deref(),
+                held: false,
+                pinned: false,
+            };
+            let mut probed = vec![None; ms.len()];
+            loop {
+                match choose(&c.policy, &c.members, &sought, &probed) {
+                    Step::Ask(i) => {
+                        let m = ms[i].clone();
+                        let member = m.repo.name.clone();
+                        let r = from(&app, &at, m, &again).await;
+                        if r.status() == StatusCode::NOT_FOUND {
+                            probed[i] = Some(Probe::Not);
+                            continue;
+                        }
+                        return relayed(&g.name, &member, &at.rel.join("/"), r);
+                    }
+                    Step::Done(no @ (Choice::Blocked | Choice::Kept(_))) => {
+                        return refused(own, &g.name, path.as_deref().unwrap_or(""), no);
+                    }
+                    Step::Done(_) => return not_found(),
                 }
-                return relayed(&g.name, &member, &at.rel.join("/"), r);
             }
-            not_found()
         }
         Ask::Listing => {
             // The entries of the members asked, in order; a files
@@ -550,6 +694,22 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             let mut out: Vec<ListEntry> = Vec::new();
             let mut any = false;
             let dir = format!("{}/", at.rel.join("/"));
+            // Where the group's patterns are paths (files'): a blocked
+            // directory is none, a reserved one is listed from no proxy,
+            // and a blocked entry is left out.
+            let by_path = own.is_some_and(|x| x.by_path());
+            let c = Chooser::of(&app, &g, &ms);
+            let here = dir_key(&at.rel);
+            if by_path && c.policy.blocked(&here) {
+                return refused(own, &g.name, &here, Choice::Blocked);
+            }
+            let reserved = by_path
+                && !c.policy.released(&here)
+                && pkgpod_proto::group::matches(&c.policy.reserve, &here);
+            let ms: Vec<Served> = ms
+                .into_iter()
+                .filter(|m| !reserved || m.repo.kind != Kind::Proxy)
+                .collect();
             let (ms, mut unread) = unioned(&Ask::Listing, ms);
             for m in &ms {
                 let es = if m.repo.kind == Kind::Proxy
@@ -568,6 +728,9 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                     Ok(Some(es)) => {
                         any = true;
                         for e in es {
+                            if by_path && c.policy.blocked(&entry_key(&here, &e)) {
+                                continue;
+                            }
                             if !out.iter().any(|o| o.name == e.name) {
                                 out.push(e);
                             }
@@ -626,6 +789,12 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                     }
                 }
             }
+            // A blocked name is left out, as the group answers nothing
+            // for it.
+            if let Some(rules) = own {
+                let c = Chooser::of(&app, &g, &[]);
+                names.retain(|n| !c.policy.blocked(&rules.canon(n)));
+            }
             names.sort();
             names.dedup();
             let line = unread.line();
@@ -656,6 +825,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 p if query.is_empty() => p,
                 p => format!("{p}?{query}"),
             };
+            let c = Chooser::of(&app, &g, &[]);
             let (ms, mut unread) = unioned(&Ask::Search, ms);
             for m in ms {
                 let member = m.repo.name.clone();
@@ -674,6 +844,11 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 let found = own.map_or(&[][..], |x| x.hits(&v));
                 for h in found {
                     let name = |h| own.map_or(h, |x| x.hit_name(h));
+                    // A blocked name is left out, as the group answers
+                    // nothing for it.
+                    if name(h).as_str().is_some_and(|n| c.blocked(n)) {
+                        continue;
+                    }
                     if !hits.iter().any(|o| name(o) == name(h)) {
                         hits.push(h.clone());
                     }
@@ -2470,6 +2645,80 @@ mod tests {
                 held("com.acme.tools.hello", "hello"),
             ],
         );
+    }
+
+    /// A group's policy refusal, in each format's shape: go's 403, which
+    /// stops a GOPROXY list where a 404 goes on to the next entry (or the
+    /// source), npm's JSON error, plain text elsewhere; revalidated, its
+    /// words the group's. A go module nested in one the group holds is
+    /// held, by any shorter module path of it.
+    #[tokio::test]
+    async fn choose_refusals_and_held_keys_by_format() {
+        let kept = "g: hello: kept for this group's own members; not looked up upstream";
+        for (f, st, ct, body) in [
+            ("go", 403, "text/plain; charset=utf-8", format!("{kept}\n")),
+            (
+                "npm",
+                404,
+                "application/json",
+                json!({ "error": kept }).to_string(),
+            ),
+            (
+                "pypi",
+                404,
+                "text/plain; charset=utf-8",
+                format!("{kept}\n"),
+            ),
+            (
+                "cargo",
+                404,
+                "text/plain; charset=utf-8",
+                format!("{kept}\n"),
+            ),
+            (
+                "maven",
+                404,
+                "text/plain; charset=utf-8",
+                format!("{kept}\n"),
+            ),
+            (
+                "files",
+                404,
+                "text/plain; charset=utf-8",
+                format!("{kept}\n"),
+            ),
+        ] {
+            let c = Choice::Kept(pkgpod_proto::group::Why::Held);
+            let r = refused(rules(f), "g", "hello", c);
+            let h = |k| r.headers().get(k).unwrap().to_str().unwrap().to_string();
+            let got = (
+                r.status().as_u16(),
+                h(header::CONTENT_TYPE),
+                h(header::CACHE_CONTROL),
+            );
+            assert_eq!(got, (st, ct.to_string(), "no-cache".to_string()), "{f}");
+            let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&b), body, "{f}");
+        }
+        let r = refused(rules("go"), "g", "example.com/evil", Choice::Blocked);
+        let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+        assert_eq!(b, "g: example.com/evil: blocked in this group\n");
+        let go = rules("go").unwrap();
+        assert_eq!(
+            go.held_keys("example.com/!acme/hello/sub"),
+            [
+                "example.com",
+                "example.com/!acme",
+                "example.com/!acme/hello",
+                "example.com/!acme/hello/sub"
+            ]
+        );
+        for f in ["npm", "pypi", "cargo", "maven"] {
+            let x = rules(f).unwrap();
+            assert_eq!(x.held_keys("a/b"), ["a/b"], "{f}");
+            assert!(!x.by_path(), "{f}");
+        }
+        assert!(rules("files").unwrap().by_path());
     }
 
     /// The formats a group asks by package name keep names; files, whose

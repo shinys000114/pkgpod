@@ -6,8 +6,10 @@
 //! (files, the .zip a download); what a group asks its members for, and
 //! the lines of its note that set GOPROXY.
 
+use http::StatusCode;
 use pkgpod_base::percent::percent_encode;
 use pkgpod_engine::cache::CacheKind;
+use pkgpod_proto::body::Response;
 use pkgpod_proto::rules::{Asked, GroupAsk, GroupRules, ProxyRules};
 
 /// go's rules, for its proxies and its groups.
@@ -113,6 +115,20 @@ impl GroupRules for Rules {
     /// letter a client sent as it is is escaped.
     fn canon(&self, exact: &str) -> String {
         crate::escape(exact)
+    }
+
+    /// A module path and every one a segment shorter: a module nested
+    /// in one the group holds is the group's too.
+    fn held_keys(&self, canon: &str) -> Vec<String> {
+        let segs: Vec<&str> = canon.split('/').collect();
+        (1..=segs.len()).map(|n| segs[..n].join("/")).collect()
+    }
+
+    /// 403: go goes on to the next entry of a GOPROXY list (`,direct`)
+    /// on 404 and 410 alone, so a name the group keeps or blocks is not
+    /// looked up elsewhere.
+    fn refused(&self, words: &str) -> Response {
+        pkgpod_proto::reply::text(StatusCode::FORBIDDEN, format!("{words}\n"))
     }
 
     fn note(&self, _group: &str, base: &str) -> Option<String> {

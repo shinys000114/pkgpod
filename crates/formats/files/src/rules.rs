@@ -90,6 +90,12 @@ impl GroupRules for Rules {
             GroupAsk::First
         }
     }
+
+    /// A files group's patterns are paths and their prefixes: it holds
+    /// no package names.
+    fn by_path(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

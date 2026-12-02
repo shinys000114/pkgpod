@@ -13,8 +13,11 @@
 //! metadata says (npm's tarball URLs, cargo's `dl`, pypi's file links),
 //! checked against the digest it gives. Names in `exclude` are never
 //! asked for, so the names of your own packages are not looked up in a
-//! public registry. Downloads count by package and version, as for
-//! hosted repositories.
+//! public registry, and where `include` has any, only the names it
+//! matches (a vendor's registry asked for its own scope alone), each
+//! compared in its format's key of a name
+//! ([`pkgpod_proto::group::Names`]), as its groups compare them.
+//! Downloads count by package and version, as for hosted repositories.
 //!
 //! What a proxy asks its upstream goes through the server's fetch
 //! coordinator (one fetch of a path at a time, which the requests that
@@ -37,6 +40,7 @@ use pkgpod_base::addr::{Address, HttpAddr, Use};
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
 use pkgpod_proto::fetch::{self, Answer, Fault, Follower, Key, Want};
+use pkgpod_proto::group::Names;
 use pkgpod_proto::rules::{Doc, Failure, Made, Own, ProxyCx, ProxyRules};
 use serde_json::{Value, json};
 
@@ -189,7 +193,11 @@ struct Upstream {
     /// for it alone.
     generation: i64,
     ttl: i64,
-    exclude: Vec<String>,
+    /// Which names it asks for, in its format's keys.
+    names: Names,
+    /// Its format, whose key of a name its `names` compare (none: a
+    /// name as it is).
+    format: Option<Arc<dyn pkgpod_engine::Format>>,
 }
 
 impl Upstream {
@@ -213,6 +221,7 @@ impl Upstream {
                 format!("{}: its upstream is not an http(s) address", r.name),
             ));
         };
+        let format = app.engine.format(&r.format).ok().cloned();
         let n = |k: &str, d: i64| {
             r.settings
                 .get(k)
@@ -225,15 +234,16 @@ impl Upstream {
             fallbacks: now.fallbacks,
             generation: now.generation,
             ttl: n("metadata_minutes", 30) * 60,
-            exclude: r.setting_list("exclude"),
+            names: Names::of(r, &|n| format.as_ref().and_then(|f| f.name_key(n))),
+            format,
         })
     }
 
+    /// Whether package `name` is not asked for: excluded, or not
+    /// included where it includes some.
     fn excluded(&self, name: &str) -> bool {
-        self.exclude.iter().any(|p| match p.strip_suffix('*') {
-            Some(pre) => name.starts_with(pre),
-            None => name == p,
-        })
+        let key = self.format.as_ref().and_then(|f| f.name_key(name));
+        !self.names.asks(key.as_deref().unwrap_or(name))
     }
 }
 
@@ -1768,7 +1778,8 @@ pub(crate) mod tests {
             fallbacks: Vec::new(),
             generation: 0,
             ttl: 60,
-            exclude: Vec::new(),
+            names: Names::default(),
+            format: None,
         };
         let r = proxy_repo(&app, "snap", "maven", "http://127.0.0.1:9/");
         let snap = "org/acme/up/1.0-SNAPSHOT";
@@ -1945,7 +1956,8 @@ pub(crate) mod tests {
             fallbacks: Vec::new(),
             generation: 0,
             ttl: 60,
-            exclude: Vec::new(),
+            names: Names::default(),
+            format: None,
         };
         let asked = |kind| Asked {
             path: "a".into(),
@@ -2050,10 +2062,47 @@ pub(crate) mod tests {
             fallbacks: Vec::new(),
             generation: 0,
             ttl: 0,
-            exclude: v(&["example.com/internal/*", "corp.example/x"]),
+            names: Names {
+                include: Vec::new(),
+                exclude: v(&["example.com/internal/*", "corp.example/x"]),
+            },
+            format: None,
         };
         assert!(up.excluded("example.com/internal/tool") && up.excluded("corp.example/x"));
         assert!(!up.excluded("corp.example/xy") && !up.excluded("example.com/greet"));
+    }
+
+    /// A proxy with an include list asks its upstream only for the
+    /// names it matches, and never one its exclude list matches, each
+    /// read in its format's key of a name: pip asks for a project by
+    /// any spelling of it, as a group does.
+    #[test]
+    fn choose_a_proxy_asks_what_include_takes_and_exclude_leaves() {
+        let (_d, app) = app();
+        proxy_repo(&app, "pyup", "pypi", "http://127.0.0.1:9/simple/");
+        let set = json!({"include": "Acme_*", "exclude": "acme-secret"});
+        let r = app.engine.update_settings("pyup", &set).unwrap();
+        let format = app.engine.format("pypi").ok().cloned();
+        let names = Names::of(&r, &|n| format.as_ref().and_then(|f| f.name_key(n)));
+        assert_eq!(names.include, ["acme-*"]);
+        let up = Upstream {
+            base: String::new(),
+            fallbacks: Vec::new(),
+            generation: 0,
+            ttl: 0,
+            names,
+            format,
+        };
+        for (name, asked) in [
+            ("acme-tools", true),
+            ("Acme.Tools", true),
+            ("acme_secret", false),
+            ("ACME-Secret", false),
+            ("acmetools", false),
+            ("hello", false),
+        ] {
+            assert_eq!(!up.excluded(name), asked, "{name}");
+        }
     }
 
     /// A module path holds no '@': a go proxy takes a label before @v or

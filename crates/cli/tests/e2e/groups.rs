@@ -1642,3 +1642,214 @@ fn names_a_members_admin_may_not_release_them() {
         json!(["hello", "secret", "tools"])
     );
 }
+
+/// A packument of npm package `name` 9.9.9, as a public registry has it.
+fn upstream_packument(name: &str) -> Vec<u8> {
+    let tarball = format!("http://upstream.invalid/{name}/-/x-9.9.9.tgz");
+    json!({
+        "name": name,
+        "versions": {"9.9.9": {"name": name, "version": "9.9.9", "dist": {"tarball": tarball}}},
+        "dist-tags": {"latest": "9.9.9"},
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// An anonymous GET of `p`: its status and body.
+fn anon_get(s: &Server, p: &str) -> (u16, String) {
+    let r = send_as(Method::GET, &s.url(p), Who::Anon, "");
+    (r.status, r.body)
+}
+
+/// npm's JSON error of group `g` for `name`, `why`.
+fn npm_refusal(g: &str, name: &str, why: &str) -> String {
+    json!({ "error": format!("{g}: {name}: {why}") }).to_string()
+}
+
+const KEPT: &str = "kept for this group's own members; not looked up upstream";
+
+/// A name a hosted member of a group has held never comes from the
+/// group's proxy: removed from the member, or the member deleted, it
+/// answers 404 in the group's words, and the proxy's upstream is not
+/// asked. Released (the group's `release`), that name alone comes from
+/// the proxy again.
+#[test]
+fn choose_a_held_name_comes_from_no_proxy_until_released() {
+    let s = Server::start();
+    let (port, log) = stub_upstream_log(
+        0,
+        vec![
+            ("/hello".into(), upstream_packument("hello")),
+            ("/acme".into(), upstream_packument("acme")),
+        ],
+    );
+    cli_each(
+        &s,
+        &format!(
+            "repo create js -f npm -s visibility=public
+             repo create js2 -f npm -s visibility=public
+             repo create up -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
+             repo create g -f npm -k group -s members=js,js2,up -s visibility=public"
+        ),
+    );
+    let w = cli_token(&s, "w --repos js,js2 --write");
+    npm_publish(&s, &w, "js", "hello");
+    npm_publish(&s, &w, "js2", "acme");
+    let (st, body) = anon_get(&s, "/g/hello");
+    assert!(st == 200 && body.contains("1.0.0"), "{st} {body}");
+    cli_ok(&s, "rm js hello -y");
+    assert_eq!(
+        anon_get(&s, "/g/hello"),
+        (404, npm_refusal("g", "hello", KEPT))
+    );
+    cli_ok(&s, "repo delete js2 -y");
+    assert_eq!(
+        anon_get(&s, "/g/acme"),
+        (404, npm_refusal("g", "acme", KEPT))
+    );
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+    cli_ok(&s, "repo set g release=hello");
+    let (st, body) = anon_get(&s, "/g/hello");
+    assert!(st == 200 && body.contains("9.9.9"), "{st} {body}");
+    assert_eq!(*log.lock().unwrap(), ["/hello"]);
+    assert_eq!(
+        anon_get(&s, "/g/acme"),
+        (404, npm_refusal("g", "acme", KEPT))
+    );
+    assert_eq!(*log.lock().unwrap(), ["/hello"]);
+}
+
+/// A group's reserved names (`reserve`) come from no proxy, published
+/// yet or not; its blocked names (`block`) from no member, and its
+/// search leaves them out; a proxy is asked for no name its `exclude`
+/// lists, and with an `include` list only for those it lists, as a
+/// member and by itself. None of these asks the upstream. A pattern
+/// with a `*` anywhere but at its end, and a release with one, are
+/// refused.
+#[test]
+fn choose_reserved_blocked_and_excluded_names_ask_no_upstream() {
+    let s = Server::start();
+    let (port, log) = stub_upstream_log(
+        0,
+        vec![
+            ("/hello".into(), upstream_packument("hello")),
+            ("/@vendor%2Fkit".into(), upstream_packument("@vendor/kit")),
+        ],
+    );
+    let up = format!("http://127.0.0.1:{port}/");
+    cli_each(
+        &s,
+        &format!(
+            "repo create js -f npm -s visibility=public
+             repo create up -f npm -k proxy -s upstream={up} -s visibility=public -s exclude=internal-*
+             repo create vend -f npm -k proxy -s upstream={up} -s visibility=public -s include=@vendor/*
+             repo create g -f npm -k group -s members=js,up -s visibility=public -s reserve=@acme/* -s block=evil*
+             repo create gv -f npm -k group -s members=js,vend -s visibility=public"
+        ),
+    );
+    let w = cli_token(&s, "w --repos js --write");
+    npm_publish(&s, &w, "js", "evil-pkg");
+    npm_publish(&s, &w, "js", "@acme/hello");
+    npm_publish(&s, &w, "js", "kind-pkg");
+    let blocked = "blocked in this group";
+    let (st, body) = anon_get(&s, "/g/@acme%2fhello");
+    assert!(st == 200 && body.contains("1.0.0"), "{st} {body}");
+    for (p, name, why) in [
+        ("/g/@acme%2fnew", "@acme/new", KEPT),
+        ("/g/evil-pkg", "evil-pkg", blocked),
+        ("/g/evil-other", "evil-other", blocked),
+    ] {
+        assert_eq!(anon_get(&s, p), (404, npm_refusal("g", name, why)), "{p}");
+    }
+    let (st, body) = anon_get(&s, "/g/-/v1/search?text=pkg");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let names: Vec<&str> = v["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["package"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        (st, &names[..], &v["total"]),
+        (200, &["kind-pkg"][..], &json!(1))
+    );
+    for p in [
+        "/g/internal-tool",
+        "/up/internal-tool",
+        "/gv/hello",
+        "/vend/hello",
+    ] {
+        assert_eq!(anon_get(&s, p).0, 404, "{p}");
+    }
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+    let (st, body) = anon_get(&s, "/gv/@vendor%2fkit");
+    assert!(st == 200 && body.contains("9.9.9"), "{st} {body}");
+    let (st, body) = anon_get(&s, "/g/hello");
+    assert!(st == 200 && body.contains("9.9.9"), "{st} {body}");
+    assert_eq!(*log.lock().unwrap(), ["/@vendor%2Fkit", "/hello"]);
+    for (line, said) in [
+        (
+            "repo set g block=a*b",
+            r#"setting block: "a*b": a * only at the end, after a prefix"#,
+        ),
+        (
+            "repo set g release=@acme/*",
+            r#"setting release: "@acme/*": exact names only, no *"#,
+        ),
+        (
+            "repo set vend include=*kit",
+            r#"setting include: "*kit": a * only at the end, after a prefix"#,
+        ),
+    ] {
+        let e = cli_fails(&s, line);
+        assert!(e.contains(said), "{line}: {e}");
+    }
+}
+
+/// A files group's patterns are paths: a blocked file and directory
+/// answer 404, and its listing leaves them out; a reserved path comes
+/// from no proxy, nor is it asked of its upstream, until released.
+#[test]
+fn choose_a_files_group_blocks_and_reserves_paths() {
+    let (port, log) = stub_upstream_log(
+        0,
+        vec![
+            (
+                "/".into(),
+                b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
+            ),
+            ("/up.txt".into(), b"up\n".to_vec()),
+            ("/own/x.txt".into(), b"theirs\n".to_vec()),
+        ],
+    );
+    let s = Server::start();
+    cli_ok(&s, "repo create h -f files -s visibility=public");
+    upload_text(&s, "h", "secret/a.txt", "secret");
+    upload_text(&s, "h", "pub/b.txt", "b");
+    cli_each(
+        &s,
+        &format!(
+            "repo create fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
+             repo create g -f files -k group -s members=h,fp -s visibility=public -s block=secret/* -s reserve=own/*"
+        ),
+    );
+    let refused = |p: &str, why: &str| (404, format!("g: {p}: {why}\n"));
+    assert_eq!(
+        anon_get(&s, "/g/secret/a.txt"),
+        refused("secret/a.txt", "blocked in this group")
+    );
+    assert_eq!(
+        anon_get(&s, "/g/secret/"),
+        refused("secret/", "blocked in this group")
+    );
+    assert_eq!(anon_get(&s, "/g/own/x.txt"), refused("own/x.txt", KEPT));
+    let (st, body) = anon_get(&s, "/g/");
+    let listed = body.contains("href=\"pub/\"") && body.contains("href=\"up.txt\"");
+    assert!(st == 200 && listed && !body.contains("secret"), "{body}");
+    assert_eq!(anon_get(&s, "/g/pub/b.txt"), (200, "b".into()));
+    assert_eq!(anon_get(&s, "/g/up.txt"), (200, "up\n".into()));
+    let asked = log.lock().unwrap().clone();
+    assert!(!asked.iter().any(|p| p.starts_with("/own")), "{asked:?}");
+    cli_ok(&s, "repo set g release=own/x.txt");
+    assert_eq!(anon_get(&s, "/g/own/x.txt"), (200, "theirs\n".into()));
+}

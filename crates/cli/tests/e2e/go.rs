@@ -376,3 +376,60 @@ fn go_modules_through_the_proxy() {
     let greet = listed(&home, &app, &reg, "example.com/greet");
     assert_eq!(greet, "example.com/greet v1.1.0");
 }
+
+/// A go group's policy refusals answer 403, so that go stops there
+/// rather than go on to the next GOPROXY entry (`,direct`, the source)
+/// for a module the group keeps or blocks: one nested in a module a
+/// hosted member holds, a reserved one, a blocked one. None asks the
+/// proxy's upstream; another module comes from it as before.
+#[test]
+fn choose_a_go_group_refuses_kept_and_blocked_modules_with_403() {
+    if !have("git") {
+        return;
+    }
+    let s = Server::start();
+    let (port, log) = stub_upstream_log(
+        0,
+        vec![("/example.com/hello/@v/list".into(), b"v1.0.0\n".to_vec())],
+    );
+    let up = format!("gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public");
+    repos(
+        &s,
+        &[
+            "gh -f go -s visibility=public",
+            &up,
+            "gg -f go -k group -s members=gh,gp -s visibility=public -s reserve=example.com/corp/* -s block=example.com/evil",
+        ],
+    );
+    let w = token(&s, "w", "gh", true);
+    let src = s.dir.path().join("src");
+    let zip = go_module_zip(&src, "example.com/acme/tool", "v1.0.0", "tool");
+    answered(201, put_as(&s, "/gh/upload", &w, zip));
+    let get = |p: &str| get(&s.url(p), None);
+    let kept = |m: &str| {
+        let why = "kept for this group's own members; not looked up upstream";
+        (403, format!("gg: {m}: {why}\n"))
+    };
+    assert_eq!(
+        get("/gg/example.com/acme/tool/@v/list"),
+        (200, "v1.0.0\n".into())
+    );
+    assert_eq!(
+        get("/gg/example.com/acme/tool/sub/@v/list"),
+        kept("example.com/acme/tool/sub")
+    );
+    assert_eq!(
+        get("/gg/example.com/corp/x/@latest"),
+        kept("example.com/corp/x")
+    );
+    assert_eq!(
+        get("/gg/example.com/evil/@v/list"),
+        (403, "gg: example.com/evil: blocked in this group\n".into())
+    );
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+    assert_eq!(
+        get("/gg/example.com/hello/@v/list"),
+        (200, "v1.0.0\n".into())
+    );
+    assert_eq!(*log.lock().unwrap(), ["/example.com/hello/@v/list"]);
+}

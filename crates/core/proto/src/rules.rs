@@ -8,7 +8,7 @@
 //! renewing what is kept, rights, listings, the members' order); a
 //! format says only what is its own, and its own tests can ask it.
 
-use http::HeaderMap;
+use http::{HeaderMap, StatusCode};
 use pkgpod_base::addr::Address;
 use pkgpod_engine::cache::CacheKind;
 use serde_json::Value;
@@ -379,6 +379,30 @@ pub trait GroupRules: Send + Sync {
             }),
             _ => None,
         }
+    }
+    /// The canonical keys whose being held keeps the package of key
+    /// `canon` from the group's proxies (see [`crate::group`]): its own;
+    /// go's every module path a segment shorter too, so that a module
+    /// nested in one the group holds (`example.com/acme/x/sub`) is not
+    /// taken from a proxy in its place.
+    fn held_keys(&self, canon: &str) -> Vec<String> {
+        vec![canon.to_string()]
+    }
+    /// Whether what the group's policy reads of a request that names no
+    /// package ([`GroupAsk::First`], a [`GroupAsk::Listing`]'s entries)
+    /// is its path: files', whose patterns are path prefixes. Else such
+    /// a request is answered by the members' order alone.
+    fn by_path(&self) -> bool {
+        false
+    }
+    /// What the group answers where its policy refuses a name, `words`
+    /// saying why (blocked, or kept for its own members): plain text,
+    /// 404, as a name it has not; in the format's shape where it has
+    /// one (npm's JSON error), with the status its clients stop at
+    /// (go's 403: with 404 a GOPROXY list goes on to the next proxy,
+    /// or to the source, for a name the group keeps).
+    fn refused(&self, words: &str) -> Response {
+        crate::reply::text(StatusCode::NOT_FOUND, format!("{words}\n"))
     }
     /// The lines of a group's note that tell a client how to read
     /// through group `group` at its address `base`.

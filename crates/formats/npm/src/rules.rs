@@ -323,6 +323,11 @@ impl GroupRules for Rules {
         Some(crate::protocol::not_found())
     }
 
+    /// As its 404, in the registry's JSON error, which npm prints.
+    fn refused(&self, words: &str) -> Response {
+        crate::protocol::err(http::StatusCode::NOT_FOUND, words)
+    }
+
     /// The caller's query without its paging (the parts
     /// [`search_part`] reads as it), from the first hit, as many as the
     /// member answers at once. Ours come last, as a repeated key's last

@@ -335,8 +335,9 @@ pub(crate) fn field_groups(
         )
     };
     let keeping = |n: &str| n.starts_with("keep_") || n.starts_with("cleanup_");
-    let cache =
-        |n: &str| kind == Kind::Proxy && matches!(n, "metadata_minutes" | "max_mib" | "exclude");
+    let cache = |n: &str| {
+        kind == Kind::Proxy && matches!(n, "metadata_minutes" | "max_mib" | "include" | "exclude")
+    };
     let mut g: Vec<FieldGroup> = vec![
         FieldGroup {
             title: "Repository".into(),
