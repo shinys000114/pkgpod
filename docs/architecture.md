@@ -524,8 +524,8 @@ as a HEAD and kept nowhere. Its upstream is the coordinator's
 registry client on an Egress client at the reach of who set the
 address, logged in with the proxy's upstream secret, one for each
 proxy as its upstream generation, secret and the Egress's settings
-are, so a Bearer token (kept by realm and scope) never goes to another
-upstream. A Basic secret goes to a token realm only of the registry's
+are, so a Bearer token (kept by realm and scope, for the 256 image
+names asked last) never goes to another upstream. A Basic secret goes to a token realm only of the registry's
 own registrable domain (`pkgpod_mirror::oci::realm_takes_credentials`,
 by the public suffix list compiled in, crate `psl`), never from https
 to http. The port says what the registry said as the coordinator reads

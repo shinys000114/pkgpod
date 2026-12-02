@@ -198,8 +198,10 @@ registry to an http realm. A realm elsewhere (nvcr.io's
 `authn.nvidia.com`) is asked for an anonymous token: public images
 pull, private ones do not. A proxy's tokens are kept for its upstream
 and secret as they are: a new upstream or a new secret starts with
-none. To a proxy that holds a secret, a 401 or 403 is a refusal of its
-credentials (502), not that the image is not there.
+none. They are kept for the 256 image names asked last; another is
+asked for a token again. To a proxy that holds a secret, a 401 or 403
+is a refusal of its credentials (502), not that the image is not
+there.
 
 ## Groups
 

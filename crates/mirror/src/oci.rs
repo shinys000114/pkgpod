@@ -6,7 +6,7 @@
 //! through [`Blocking`]), with the authentication registries ask for: a
 //! Bearer token from the realm a 401 names (Docker Hub, GitLab, ...;
 //! anonymous or with credentials), kept by that realm and the token's
-//! scope, or Basic. Credentials go to the registry itself, and to a
+//! scope for the names asked last, or Basic. Credentials go to the registry itself, and to a
 //! token realm only of the registry's own registrable domain
 //! ([`realm_takes_credentials`]). What it asks comes to one of three
 //! ([`Asked`]): found, not there ([`missing`]), or failed ([`Fault`]).
@@ -297,13 +297,60 @@ pub struct Registry {
     tokens: Mutex<Tokens>,
 }
 
+/// Image names whose tokens a client keeps at most: those asked last.
+const MAX_TOKENS: usize = 256;
+
 /// Bearer tokens by the realm that gave them and their scope, and the
 /// realm and scope each name's challenge named (its requests carry that
-/// token before they are challenged again).
+/// token before they are challenged again), for the [`MAX_TOKENS`] names
+/// used last: a name asked again after its token went is challenged
+/// again. A token no name kept names goes.
 #[derive(Default)]
 struct Tokens {
     by_scope: HashMap<(String, String), String>,
-    of_name: HashMap<String, (String, String)>,
+    /// A name's realm and scope, and when it was used last (`tick`).
+    of_name: HashMap<String, ((String, String), u64)>,
+    tick: u64,
+}
+
+impl Tokens {
+    /// The token kept for `name`'s requests, if one is: used now.
+    fn get(&mut self, name: &str) -> Option<String> {
+        self.tick += 1;
+        let (key, used) = self.of_name.get_mut(name)?;
+        *used = self.tick;
+        self.by_scope.get(key).cloned()
+    }
+
+    /// Keeps `token` of realm and scope `key` for `name`'s requests,
+    /// letting the names used least recently go past [`MAX_TOKENS`].
+    fn put(&mut self, name: &str, key: (String, String), token: String) {
+        self.tick += 1;
+        self.by_scope.insert(key.clone(), token);
+        if let Some((old, _)) = self.of_name.insert(name.to_string(), (key, self.tick)) {
+            self.unnamed(old);
+        }
+        while self.of_name.len() > MAX_TOKENS {
+            let Some(last) = self
+                .of_name
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(n, _)| n.clone())
+            else {
+                break;
+            };
+            if let Some((old, _)) = self.of_name.remove(&last) {
+                self.unnamed(old);
+            }
+        }
+    }
+
+    /// Drops the token of `key` if no name names it now.
+    fn unnamed(&mut self, key: (String, String)) {
+        if !self.of_name.values().any(|(k, _)| *k == key) {
+            self.by_scope.remove(&key);
+        }
+    }
 }
 
 /// An error and those under it, in one line.
@@ -333,11 +380,13 @@ fn unanswered(what: &str, e: &reqwest::Error) -> Lack {
 
 /// How a request is authenticated.
 #[derive(Clone, Copy, PartialEq)]
-enum Auth {
+enum Auth<'a> {
     /// The name's token, else a Bearer secret, else nothing.
     Kept,
     /// The Basic credentials.
     Basic,
+    /// This token, just had for the name.
+    Token(&'a str),
 }
 
 impl Registry {
@@ -358,8 +407,8 @@ impl Registry {
 
     /// The token kept for image `name`'s requests, if one is.
     fn token(&self, name: &str) -> Option<String> {
-        let t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        t.of_name.get(name).and_then(|k| t.by_scope.get(k)).cloned()
+        let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        t.get(name)
     }
 
     /// A request of `url`, its host checked by the Egress first.
@@ -375,10 +424,14 @@ impl Registry {
         url: &HttpAddr,
         name: &str,
         headers: &HeaderMap,
-        auth: Auth,
+        auth: Auth<'_>,
     ) -> Result<Response, Lack> {
         let mut r = self.request(method, url)?.headers(headers.clone());
-        r = match (auth, &self.creds, self.token(name)) {
+        let token = match auth {
+            Auth::Token(t) => Some(t.to_string()),
+            _ => self.token(name),
+        };
+        r = match (auth, &self.creds, token) {
             (Auth::Basic, Some(Creds::Basic { user, password }), _) => {
                 r.basic_auth(user, Some(password))
             }
@@ -425,15 +478,19 @@ impl Registry {
             return Ok(resp);
         }
         drop(resp);
-        self.challenge(rest, url, name).await?;
-        self.send(&method, url, name, headers, Auth::Kept).await
+        // Asked with the token had, which another name's may have let
+        // go from those kept meanwhile.
+        let token = self.challenge(rest, url, name).await?;
+        self.send(&method, url, name, headers, Auth::Token(&token))
+            .await
     }
 
     /// Answers a Bearer challenge (its parameters `rest`) to a request
-    /// of `at` for image `name`: a token from its realm, kept; or why
-    /// there is none to have. The realm is given the Basic credentials
-    /// only where it is the registry's own ([`realm_takes_credentials`]).
-    async fn challenge(&self, rest: &str, at: &HttpAddr, name: &str) -> Result<(), Lack> {
+    /// of `at` for image `name`: a token from its realm, kept and
+    /// returned; or why there is none to have. The realm is given the
+    /// Basic credentials only where it is the registry's own
+    /// ([`realm_takes_credentials`]).
+    async fn challenge(&self, rest: &str, at: &HttpAddr, name: &str) -> Result<String, Lack> {
         let p = params(rest);
         let unusable = |e: String| Lack::Failed(Fault::Unusable(format!("token: {e}")));
         let realm = p
@@ -471,10 +528,8 @@ impl Registry {
             .or_else(|| v["access_token"].as_str())
             .ok_or_else(|| unusable("the reply has no token".into()))?;
         let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (realm, scope);
-        t.by_scope.insert(key.clone(), tok.to_string());
-        t.of_name.insert(name.to_string(), key);
-        Ok(())
+        t.put(name, (realm, scope), tok.to_string());
+        Ok(tok.to_string())
     }
 
     /// Registry error answer `resp` to `what`: that it has nothing there
@@ -1131,6 +1186,48 @@ mod tests {
         // Found the second time with the token kept: no challenge.
         let last = &seen[seen.len() - 1];
         assert!(last.ends_with("[Bearer tok-found]"), "{seen:?}");
+    }
+
+    /// A client keeps the tokens of the 256 names used last: one used
+    /// again stays, the one used least recently goes past them, and a
+    /// token goes when no name kept names it (the last of its names
+    /// gone, or a name's new scope's). They were all kept until the
+    /// client went.
+    #[test]
+    fn oci_upstream_tokens_kept_are_bounded() {
+        let key = |i: usize| ("realm".to_string(), format!("repository:n{i}:pull"));
+        let tok = |i: usize| Some(format!("tok-{i}"));
+        let mut t = Tokens::default();
+        for i in 0..MAX_TOKENS {
+            t.put(&format!("n{i}"), key(i), format!("tok-{i}"));
+        }
+        assert_eq!(t.get("n0"), tok(0));
+        t.put("new", key(MAX_TOKENS), format!("tok-{MAX_TOKENS}"));
+        assert_eq!(
+            (t.of_name.len(), t.by_scope.len()),
+            (MAX_TOKENS, MAX_TOKENS)
+        );
+        assert_eq!(t.get("n1"), None);
+        assert!(!t.by_scope.contains_key(&key(1)));
+        assert_eq!(t.get("n0"), tok(0));
+        assert_eq!(t.get("new"), tok(MAX_TOKENS));
+        // A token two names share stays while one of them does.
+        let mut t = Tokens::default();
+        t.put("a", key(0), "tok-0".into());
+        t.put("b", key(0), "tok-0".into());
+        for i in 1..MAX_TOKENS {
+            t.put(&format!("n{i}"), key(i), format!("tok-{i}"));
+        }
+        assert!(!t.of_name.contains_key("a"));
+        assert_eq!(t.get("b"), tok(0));
+        assert_eq!(
+            (t.of_name.len(), t.by_scope.len()),
+            (MAX_TOKENS, MAX_TOKENS)
+        );
+        // A name's new scope: the token of its old one goes.
+        t.put("b", key(9000), "tok-9000".into());
+        assert!(!t.by_scope.contains_key(&key(0)));
+        assert_eq!(t.get("b"), tok(9000));
     }
 
     /// Basic credentials go to the token realm where it is the
