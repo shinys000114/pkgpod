@@ -111,6 +111,10 @@ one format goes in that format's module (`deb`, `npm`, `pypi`, `oci`,
 ..., `dart` for pub, `distros` for apk, rpm, Arch and ipk). A test's
 name is its module and its own: `cargo test -p pkgpod --test e2e
 groups::` runs one module.
+`formats.rs` has the fixtures the format modules share (`repo_token`,
+`put_as`, `tar_gz`, `zip_of`, `tls_listener`, ...) and the checks that
+are one table over formats: index documents revalidated by ETag, and a
+tree that cannot be read answering 500.
 
 `Server::start()` makes a temporary directory, takes two free ports
 (never the same one twice in a process: tests run in parallel), writes a

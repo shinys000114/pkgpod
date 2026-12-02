@@ -471,6 +471,13 @@ server binary and the format's real client, with the harness of
   reaches `127.0.0.1:<port>`), the second with `dir` at `/work` as the
   user running the tests; `Ctr` keeps a container up for several
   commands.
+- `formats.rs` has what format tests share: `repo_token(&s, "widgets
+  -f widget")` makes a repository and a token that may write to it,
+  `put_as` uploads with that token, `tar_gz`, `zip_of` and
+  `write_files` make a package by hand, `tls_listener` an https
+  listener; `succeeded` and `answered` assert a client's or a
+  request's outcome. A format's index documents and an unreadable
+  tree's 500 are rows of the tables there.
 
 A test publishes with the client, installs with it, labels a version
 and installs from the label, and checks what the client refuses (a
