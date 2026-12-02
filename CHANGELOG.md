@@ -227,18 +227,19 @@ workflow.
 
 Webhooks: new versions, labels and ended jobs (or only failed ones),
 and a proxy's source (its upstream or a fallback) that begins to fail
-or answers again (`upstream`, `failing` and `recovered`, one an hour
-at most for each proxy), sent as JSON, a GitHub `repository_dispatch`,
-a Slack line, or a body of the hook's own (`template`: `{{event}}`,
-`{{repo}}`, `{{version}}`, `{{summary}}`, `{{actor}}`, `{{time}}`,
-`{{url}}` filled in, escaped where its content type is JSON; another
-placeholder is refused as the hook is saved), for Discord, Mattermost,
-ntfy and the like; retried after 1, 5 and 30 minutes and 2 hours, with
-a delivery log kept 30 days. Each delivery has `X-Pkgpod-Timestamp`,
-the Unix seconds it was sent at, and a `json` or `template` hook with
-a secret signs that time and the body, `sha256=` and the HMAC-SHA256
-of `<time>.<body>`, so a receiver can refuse one sent again later. A
-hook is sent only what happens after it was made.
+or answers again (`upstream`: a `failing` an hour at most for each
+proxy, a `recovered` after each one sent), sent as JSON, a GitHub
+`repository_dispatch`, a Slack line, or a body of the hook's own
+(`template`: `{{event}}`, `{{repo}}`, `{{version}}`, `{{summary}}`,
+`{{actor}}`, `{{time}}`, `{{url}}` filled in, escaped where its
+content type is JSON; another placeholder is refused as the hook is
+saved), for Discord, Mattermost, ntfy and the like; retried after 1, 5
+and 30 minutes and 2 hours, with a delivery log kept 30 days. Each
+delivery has `X-Pkgpod-Timestamp`, the Unix seconds it was sent at,
+and a `json` or `template` hook with a secret signs that time and the
+body, `sha256=` and the HMAC-SHA256 of `<time>.<body>`, so a receiver
+can refuse one sent again later. A hook is sent only what happens
+after it was made.
 
 Rights: a token does at most what its user may, and at most its role:
 read, write, or admin, which a token has only when asked for (`token
