@@ -187,21 +187,28 @@ fn files_proxy_shared_and_grouped() {
     s.mkrepo(&format!(
         "p -f files -k proxy -s upstream={up}/ -s visibility=public"
     ));
-    // Three at once: one upstream fetch, three answers.
-    let got: Vec<(u16, String)> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..3)
-            .map(|i| {
-                let u = s.url("/p/a/x.txt");
-                sc.spawn(move || {
-                    std::thread::sleep(Duration::from_millis(100 * i));
-                    get(&u, None)
+    // GETs of `path` at once, each begun after its delay in ms: their
+    // statuses and bodies.
+    let at_once = |path: &str, delays: &[u64]| -> Vec<(u16, Vec<u8>)> {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = delays
+                .iter()
+                .map(|&ms| {
+                    let u = s.url(path);
+                    sc.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        let r = reqwest::blocking::get(&u).unwrap();
+                        (r.status().as_u16(), r.bytes().unwrap().to_vec())
+                    })
                 })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+    // Three at once: one upstream fetch, three answers.
+    let got = at_once("/p/a/x.txt", &[0, 100, 200]);
     for (st, body) in &got {
-        assert_eq!((*st, body.as_str()), (200, "x"), "{got:?}");
+        assert_eq!((*st, body.as_slice()), (200, &b"x"[..]), "{got:?}");
     }
     let fetched = |path: &str| asked.lock().unwrap().iter().filter(|p| *p == path).count();
     assert_eq!(fetched("/a/x.txt"), 1, "{:?}", asked.lock().unwrap());
@@ -211,25 +218,8 @@ fn files_proxy_shared_and_grouped() {
     let want: Vec<u8> = (0..64u32)
         .flat_map(|i| (0..(64u32 << 10)).map(move |j| ((i * 7 + j) % 251) as u8))
         .collect();
-    let bodies: Vec<Vec<u8>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = [0u64, 1700, 2200]
-            .into_iter()
-            .map(|wait| {
-                let u = s.url("/p/big.bin");
-                sc.spawn(move || {
-                    std::thread::sleep(Duration::from_millis(wait));
-                    reqwest::blocking::get(&u)
-                        .unwrap()
-                        .bytes()
-                        .unwrap()
-                        .to_vec()
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    for b in &bodies {
-        assert!(b.len() == want.len() && *b == want, "{} bytes", b.len());
+    for (st, b) in at_once("/p/big.bin", &[0, 1700, 2200]) {
+        assert!(st == 200 && b == want, "{st}: {} bytes", b.len());
     }
     assert_eq!(fetched("/big.bin"), 1, "{:?}", asked.lock().unwrap());
 
