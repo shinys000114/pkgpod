@@ -37,6 +37,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{FORMAT, copy_files, io};
+use crate::auth::lockout::TRUSTED_PROXIES;
 use crate::ops::egress::{EGRESS_PROXY, UPSTREAM_ALLOW};
 use crate::{App, Error, Result};
 
@@ -95,7 +96,7 @@ const SETTINGS: &[&str] = &[
     crate::ops::cli_dl::CI_ACTION,
     UPSTREAM_ALLOW,
     EGRESS_PROXY,
-    crate::auth::lockout::TRUSTED_PROXIES,
+    TRUSTED_PROXIES,
 ];
 
 fn bad(p: &Path, what: impl std::fmt::Display) -> Error {
@@ -398,10 +399,16 @@ pub fn import(
         for s in rows(&server, "settings") {
             let name = text(s, "name")?;
             let mut value = sql(s.get("value"));
-            // What fetches may reach is read again, as this build reads it.
-            if [UPSTREAM_ALLOW, EGRESS_PROXY].contains(&name) {
+            // What fetches may reach, and which proxies' word on a
+            // client's address is taken, are read again, as this build
+            // reads them.
+            if [UPSTREAM_ALLOW, EGRESS_PROXY, TRUSTED_PROXIES].contains(&name) {
                 let v = s.get("value").and_then(Value::as_str).unwrap_or("");
-                match crate::ops::egress::normal(name, v) {
+                let normal = match name {
+                    TRUSTED_PROXIES => crate::auth::lockout::check_trusted(v.split(',')),
+                    _ => crate::ops::egress::normal(name, v),
+                };
+                match normal {
                     Ok(Some(v)) => value = rusqlite::types::Value::Text(v),
                     Ok(None) => continue,
                     Err(e) => {
@@ -449,8 +456,10 @@ pub fn import(
         }
         Ok::<_, Error>(())
     })?;
-    // Fetches go by what fetches may reach as taken in.
+    // Fetches go by what fetches may reach as taken in, logins by the
+    // proxies trusted.
     app.egress_changed()?;
+    app.auth.trusted_changed();
     for n in unknown {
         rep.warnings.push(format!(
             "setting {n} is not one this pkgpod knows: left out"
@@ -1232,8 +1241,10 @@ mod tests {
         assert!(e.to_string().contains("--storage inside=PATH"), "{e}");
     }
 
-    /// What fetches may reach comes over read again by this build: a
-    /// value it refuses is left out, and said.
+    /// What fetches may reach, and the proxies trusted to say a login's
+    /// address, come over read again by this build: a value it refuses
+    /// is left out, and said in the setting's own words; one it reads
+    /// is stored as it would store it.
     #[test]
     fn egress_settings_of_a_dump_are_read_again() {
         let d = tempfile::tempdir().unwrap();
@@ -1242,6 +1253,7 @@ mod tests {
         // As a build that read them stored them.
         set(UPSTREAM_ALLOW, "mirror.lan, 10.0.0.1/8");
         set(EGRESS_PROXY, "HTTP://Proxy.Example.org:3128");
+        set(TRUSTED_PROXIES, " 192.0.2.7/32,, ::ffff:192.0.2.8 ");
         let dump = d.path().join("dump");
         export(&old, &dump, all(), &mut |_| {}).unwrap();
         let new = open(&d.path().join("new"));
@@ -1265,6 +1277,27 @@ mod tests {
         assert_eq!(
             get(EGRESS_PROXY).as_deref(),
             Some("http://proxy.example.org:3128/")
+        );
+        assert_eq!(
+            get(TRUSTED_PROXIES).as_deref(),
+            Some("192.0.2.7, 192.0.2.8")
+        );
+        assert_eq!(
+            new.auth.trusted_proxies().items(),
+            ["192.0.2.7", "192.0.2.8"]
+        );
+        // One this build refuses.
+        set(TRUSTED_PROXIES, "192.0.2.7/24");
+        let dump = d.path().join("dump2");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        let new = open(&d.path().join("new2"));
+        let rep = import(&new, &dump, &ImportOptions::default(), &mut |_| {}).unwrap();
+        let said = "\"192.0.2.7/24\" in trusted_proxies: the address has bits set past the prefix; \
+                    the setting is left out";
+        assert!(rep.warnings.iter().any(|w| w == said), "{:?}", rep.warnings);
+        assert_eq!(
+            crate::auth::keys::get_setting(&new.db, TRUSTED_PROXIES).unwrap(),
+            None
         );
     }
 
