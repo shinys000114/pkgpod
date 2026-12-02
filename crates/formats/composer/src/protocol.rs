@@ -43,6 +43,14 @@ fn not_found() -> Response {
     )
 }
 
+/// The repository's tree could not be read: not an empty repository.
+fn failed(m: String) -> Response {
+    pkgpod_proto::reply::json(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &json!({"status": "error", "message": m}),
+    )
+}
+
 /// Answers a read of `rel` (below the repository, after any label);
 /// `base` is the address the client reads the repository at, ending in
 /// `/`.
@@ -66,16 +74,19 @@ pub async fn read(
                 app2.engine()
                     .objects()
                     .walk(&root, &prefix)
-                    .unwrap_or_default()
+                    .map_err(|e| e.to_string())
             })
             .await
-            .unwrap_or_default()
+            .map_err(|e| e.to_string())?
         }
     };
     match r.as_slice() {
         ["packages.json"] => {
-            let mut names: Vec<String> = leaves(String::new())
-                .await
+            let all = match leaves(String::new()).await {
+                Ok(all) => all,
+                Err(e) => return failed(e),
+            };
+            let mut names: Vec<String> = all
                 .iter()
                 .filter_map(|(_, e)| match e {
                     Entry::Blob { meta, .. } => {
@@ -103,7 +114,10 @@ pub async fn read(
             if crate::check_name(&name).is_err() {
                 return not_found();
             }
-            let found = leaves(name.clone()).await;
+            let found = match leaves(name.clone()).await {
+                Ok(found) => found,
+                Err(e) => return failed(e),
+            };
             if found.is_empty() {
                 return not_found();
             }

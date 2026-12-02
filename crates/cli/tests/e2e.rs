@@ -28581,6 +28581,53 @@ fn composer_packages_with_composer() {
     assert!(!ok, "the label has no 1.1.0");
 }
 
+/// composer: a tree that cannot be read answers 500, not an empty
+/// repository (packages.json with no packages) or a package not there.
+#[test]
+fn composer_bug_unreadable_tree_is_a_500() {
+    if !have("zip") {
+        return;
+    }
+    let mut s = Server::start();
+    s.cli(&["repo", "create", "php", "-f", "composer"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "php", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let d = s.dir.path().join("phpbroken/hello");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("composer.json"), r#"{"name": "acme/hello"}"#).unwrap();
+    let zip = s.dir.path().join("phpbroken/hello.zip");
+    let ok = Command::new("zip")
+        .arg("-qr")
+        .arg(&zip)
+        .arg("hello")
+        .current_dir(s.dir.path().join("phpbroken"))
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let c = reqwest::blocking::Client::new();
+    let r = c
+        .put(s.url("/php/upload?version=1.0.0"))
+        .basic_auth("token", Some(&tok))
+        .body(std::fs::read(&zip).unwrap())
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    // Its tree objects gone, and none kept in memory.
+    sql(&s, "DELETE FROM objects");
+    s.restart();
+    for path in ["/php/packages.json", "/php/p2/acme/hello.json"] {
+        let r = c
+            .get(s.url(path))
+            .basic_auth("token", Some(&tok))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 500, "{path}");
+    }
+}
+
 #[test]
 fn composer_one_version_however_spelt() {
     if !have("zip") {
