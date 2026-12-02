@@ -36,10 +36,10 @@ impl ServedAt {
             unreachable!("a served address is http(s)");
         };
         let o = at.origin();
-        let host = if o.port() == if o.secure() { 443 } else { 80 } {
-            o.host().to_string()
-        } else {
+        let host = if names_port(&at) {
             format!("{}:{}", o.host(), o.port())
+        } else {
+            o.host().to_string()
         };
         let prefix = at
             .segments()
@@ -52,6 +52,12 @@ impl ServedAt {
             prefix,
             repo: repo.to_string(),
         })
+    }
+
+    /// Whether it names a port (not its scheme's default): then a
+    /// request on another port of its host is not for it.
+    pub fn names_port(&self) -> bool {
+        names_port(&self.at)
     }
 
     pub fn scheme(&self) -> &'static str {
@@ -67,6 +73,10 @@ impl ServedAt {
     pub fn url(&self) -> String {
         self.at.to_string()
     }
+}
+
+fn names_port(at: &HttpAddr) -> bool {
+    at.port() != if at.secure() { 443 } else { 80 }
 }
 
 #[derive(Debug, Default)]
@@ -488,6 +498,10 @@ mod tests {
         );
         let at = ServedAt::parse("http://[::1]:8080/x/", "v6").unwrap();
         assert_eq!(at.host, "[::1]:8080");
+        assert!(at.names_port());
+        let at = ServedAt::parse("http://[::1]/x/", "v6").unwrap();
+        assert_eq!(at.host, "[::1]");
+        assert!(!at.names_port());
         // Its path is matched as requests' are read, %-decoded, and
         // written as the address has it.
         let at = ServedAt::parse("http://h.example.org/a%20b/%C3%A4", "sp").unwrap();

@@ -149,7 +149,8 @@ pub(crate) fn client_base(
     match route {
         Some(r) => {
             let mut u = r.url();
-            if !r.host.contains(':')
+            // An IPv6 literal's host holds a ':' without naming a port.
+            if !r.names_port()
                 && host
                     .to_ascii_lowercase()
                     .starts_with(&format!("{}:", r.host))
@@ -2441,6 +2442,31 @@ th, td {{ text-align:left; padding:.45rem .6rem; border-bottom:1px solid var(--l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The URL handed to clients is the address's, with the port asked
+    /// where the address names none: an IPv6 literal's ':' is no port.
+    #[test]
+    fn addr_setting_client_base_takes_the_port_asked() {
+        let req = Request::new(Body::empty());
+        let base = |u: &str, host: &str| {
+            let at = ServedAt::parse(u, "r").unwrap();
+            client_base(Some(&at), host, &[], &req)
+        };
+        assert_eq!(
+            base("http://[::1]/x/", "[::1]:8080"),
+            "http://[::1]:8080/x/"
+        );
+        assert_eq!(base("http://[::1]:9/x/", "[::1]:8080"), "http://[::1]:9/x/");
+        assert_eq!(
+            base("http://h.test/x", "h.test:8080"),
+            "http://h.test:8080/x/"
+        );
+        assert_eq!(
+            base("http://h.test:9/x", "h.test:8080"),
+            "http://h.test:9/x/"
+        );
+        assert_eq!(base("https://h.test/", "h.test"), "https://h.test/");
+    }
 
     /// What the store fails at is the server's fault, a 500 whose words
     /// name nothing of the store (the log has the path): where it cannot
