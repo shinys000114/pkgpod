@@ -320,3 +320,32 @@ fn a_deleted_repositorys_jobs_status_and_activity_are_not_a_new_ones() {
     assert_eq!(actions, ["repo create"], "mir's Activity: {page}");
     assert!(!page.contains("old-source"), "{page}");
 }
+
+/// A repository's id is never given again, not even after the server
+/// started again: one made after the repository with the largest id was
+/// deleted gets a new one, so nothing the deleted one left by its id (a
+/// proxy's fetch, an import's staging) is a new one's.
+#[test]
+fn repo_ids_never_reused_after_a_restart() {
+    let mut s = Server::start();
+    cli_ok(&s, "repo create hello -f files");
+    cli_ok(
+        &s,
+        "repo create acme -f files -k proxy -s upstream=http://127.0.0.1:1/",
+    );
+    let id = |s: &Server, name: &str| -> i64 {
+        let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        c.query_row("SELECT id FROM repos WHERE name = ?1", [name], |r| r.get(0))
+            .unwrap()
+    };
+    let old = id(&s, "acme");
+    cli_ok(&s, "repo delete acme -y");
+    s.restart();
+    cli_ok(
+        &s,
+        "repo create acme -f files -k proxy -s upstream=http://127.0.0.1:1/",
+    );
+    let new = id(&s, "acme");
+    assert!(new > old, "acme made again: id {new} after {old}");
+}

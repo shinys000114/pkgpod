@@ -584,8 +584,8 @@ impl App {
                     // made again under the name finds it, and as no
                     // repository's name starts with a '.', none serves it.
                     // Under a name of its own: what a delete of another
-                    // of this id left (ids are given again after a
-                    // restart) may still be there.
+                    // of this id left (a backup restored gives the ids
+                    // made since it again) may still be there.
                     let aside = tree.with_file_name(format!(
                         ".{}.deleted-{}-{}",
                         r.name,

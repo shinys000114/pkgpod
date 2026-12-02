@@ -13,8 +13,11 @@ CREATE TABLE storages (
     name TEXT PRIMARY KEY,
     path TEXT NOT NULL
 );
+-- An id is never given again, a deleted repository's neither: what
+-- holds one (a plan, a format's state, a proxy's fetch, whose commit
+-- its upstream generation guards) never finds another repository.
 CREATE TABLE repos (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     format TEXT NOT NULL,
     kind TEXT NOT NULL,

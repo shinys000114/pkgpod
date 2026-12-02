@@ -130,12 +130,6 @@ pub struct Engine {
     /// Bumped by every change to repositories, versions or labels, so
     /// readers can cache what they looked up.
     generation: AtomicU64,
-    /// The largest id of a repository deleted since the engine opened:
-    /// one made after gets a larger one (SQLite would give the largest
-    /// again once it is deleted), so an id names one repository while
-    /// the server runs, and what holds one it looked up (a plan, a
-    /// format's state of it) never finds another made later.
-    deleted_id: AtomicI64,
     /// Proxy cache rows served, not written yet.
     pub(crate) used: Mutex<crate::cache::Used>,
     /// The last place in order given to a fetch ([`Engine::next_seq`]).
@@ -173,7 +167,6 @@ impl Engine {
             locks: Mutex::new(HashMap::new()),
             gc_lock: RwLock::new(()),
             generation: AtomicU64::new(1),
-            deleted_id: AtomicI64::new(0),
             used: Mutex::new(crate::cache::Used::new()),
             seq: AtomicI64::new(seq),
         })
@@ -431,14 +424,11 @@ impl Engine {
         }
         self.db
             .write(|tx| {
-                // Read with the writer held: a delete before this has
-                // raised it.
-                let deleted = self.deleted_id.load(Ordering::Acquire);
+                // Its id is one no repository had (AUTOINCREMENT).
                 tx.execute(
-                    "INSERT INTO repos (id, name, format, kind, storage, settings, created,
+                    "INSERT INTO repos (name, format, kind, storage, settings, created,
                                         addr_trusted)
-                     VALUES (max(?7, (SELECT ifnull(max(id), 0) FROM repos)) + 1,
-                             ?1, ?2, ?3, ?4, ?5, ?6, ?8)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         n.name,
                         n.format,
@@ -446,7 +436,6 @@ impl Engine {
                         storage,
                         settings.to_string(),
                         now(),
-                        deleted,
                         trust.after(true, false)
                     ],
                 )
@@ -484,7 +473,6 @@ impl Engine {
         if let Err(e) = made {
             // Not half there: a repository without its tree or first
             // version is not one.
-            self.deleted_id.fetch_max(repo.id, Ordering::AcqRel);
             self.db
                 .write(|tx| tx.execute("DELETE FROM repos WHERE id = ?1", [repo.id]))?;
             self.bump();
@@ -562,8 +550,6 @@ impl Engine {
         let r = self.repo(name)?;
         let l = self.lock(r.id);
         let _g = l.lock().unwrap_or_else(|e| e.into_inner());
-        // Before the delete: a repository made after it gets a larger id.
-        self.deleted_id.fetch_max(r.id, Ordering::AcqRel);
         self.db.write(|tx| {
             tx.execute("DELETE FROM labels WHERE repo = ?1", [r.id])?;
             tx.execute("DELETE FROM repos WHERE id = ?1", [r.id])

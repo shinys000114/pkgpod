@@ -318,6 +318,8 @@ pub const LEFT_OUT: &[&str] = &[
     "webhook_deliveries",
     "publish_tokens",
     "upstream_secrets",
+    // SQLite's last ids given (repos'); a new database gives its own.
+    "sqlite_sequence",
 ];
 
 /// Copies the regular files under `from` (if it exists) into `to`, each

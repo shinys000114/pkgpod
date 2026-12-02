@@ -573,7 +573,7 @@ fn a_grace_period_too_long_is_refused() {
 }
 
 /// Another engine on `e`'s database, as a server started again has: it
-/// knows no id `e` deleted, so SQLite's choice of ids is its.
+/// knows nothing `e` held in memory.
 fn engine_again(e: &Engine) -> Engine {
     Engine::open(
         e.db().clone(),
@@ -587,22 +587,19 @@ fn engine_again(e: &Engine) -> Engine {
 #[test]
 fn a_plan_does_not_apply_to_a_repository_made_again() {
     let (_d, e) = engine();
-    // Repositories made by another engine (one engine gives no deleted
-    // id again: a_deleted_repositorys_id_is_not_given_again).
+    // Repositories made by another engine, as after a restart.
     let again = engine_again(&e);
     hosted(&e, "r");
     let plan = e.plan_rollback("r", 1, "t").unwrap();
     e.delete_repo("r").unwrap();
-    // Another repository takes the old one's id; "r" is made again.
+    // Another repository is made; "r" is made again.
     hosted(&again, "other");
     hosted(&again, "r");
     let err = e.apply(&plan, "t").unwrap_err();
     assert!(matches!(err, Error::Conflict(_)), "{err}");
     assert_eq!(e.versions("r").unwrap().len(), 1);
-    // Made again at once with the same id (SQLite gives the last one's
-    // again), in another format.
+    // Made again at once, in another format.
     let plan = e.plan_rollback("r", 1, "t").unwrap();
-    let id = e.repo("r").unwrap().id;
     e.delete_repo("r").unwrap();
     again
         .create_repo(
@@ -616,7 +613,6 @@ fn a_plan_does_not_apply_to_a_repository_made_again() {
             "t",
         )
         .unwrap();
-    assert_eq!(e.repo("r").unwrap().id, id);
     let err = e.apply(&plan, "t").unwrap_err();
     assert!(matches!(err, Error::Conflict(_)), "{err}");
 }
@@ -679,24 +675,35 @@ fn a_write_to_a_deleted_repository_lands_in_no_new_one() {
     assert_eq!(e.objects().walk(&v.root, "f").unwrap().len(), 2);
 }
 
-/// An id names one repository while the engine runs: one made after
-/// the repository with the largest id was deleted does not get its id
-/// (SQLite would give it again), so what holds an id it looked up
-/// (a plan, a format's state of the repository) never finds another.
+/// An id names one repository for good: one made after the repository
+/// with the largest id was deleted does not get its id, nor after the
+/// server started again, so what holds an id it looked up (a plan, a
+/// format's state of the repository, a proxy's fetch) never finds
+/// another. A fetch of a deleted proxy that lands after one is made in
+/// its place keeps nothing there, though both are at generation 0.
 #[test]
-fn a_deleted_repositorys_id_is_not_given_again() {
+fn repo_ids_never_reused() {
     let (_d, e) = engine();
     hosted(&e, "a");
-    hosted(&e, "b");
-    let b = e.repo("b").unwrap().id;
-    e.delete_repo("b").unwrap();
-    hosted(&e, "b");
-    let again = e.repo("b").unwrap().id;
-    assert!(again > b, "{again} after {b}");
+    let old = proxy(&e, "p");
+    let seq = e.next_seq();
+    e.delete_repo("p").unwrap();
+    let again = engine_again(&e);
+    let new = proxy(&again, "q");
+    assert!(new.id > old.id, "{} after {}", new.id, old.id);
+    assert_eq!(again.upstream_gen(new.id).unwrap(), 0);
+    let row = answer("one", CacheKind::Meta, "acme 1.0.0", pkgpod_base::now());
+    let landed = again.cache_commit(old.id, 0, seq, &row, &[]).unwrap();
+    assert_eq!(landed, Commit::Stale);
+    assert!(again.cache_get("q", "one").unwrap().is_none());
+    // Made again under the same name, by the same engine.
+    again.delete_repo("q").unwrap();
+    let q = proxy(&again, "q");
+    assert!(q.id > new.id, "{} after {}", q.id, new.id);
     // Nor after a delete of one not the last made.
-    e.delete_repo("a").unwrap();
+    again.delete_repo("a").unwrap();
     hosted(&e, "c");
-    assert!(e.repo("c").unwrap().id > again);
+    assert!(e.repo("c").unwrap().id > q.id);
 }
 
 #[test]
