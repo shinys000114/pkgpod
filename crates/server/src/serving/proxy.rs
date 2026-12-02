@@ -704,15 +704,7 @@ async fn get(
     want.version = a.version.clone();
     match app.fetch.lookup(want).await {
         Answer::Fresh(row) | Answer::Stale(row) => Ok(Got::Row(Box::new(row))),
-        Answer::Stream(f) => {
-            let row = whole(a, f).await?;
-            if up.max > 0 {
-                let (app2, name, max) = (app.clone(), r.name.clone(), up.max);
-                let _ =
-                    tokio::task::spawn_blocking(move || app2.engine.cache_shrink(&name, max)).await;
-            }
-            Ok(Got::Row(Box::new(row)))
-        }
+        Answer::Stream(f) => Ok(Got::Row(Box::new(whole(a, f).await?))),
         Answer::Missing => Ok(Got::Missing),
         Answer::Moved(to) => Ok(Got::Moved(to)),
         Answer::Failed(f) => Err(f.into()),

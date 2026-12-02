@@ -23,7 +23,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use http::{HeaderValue, header};
 use pkgpod_base::addr::{Address, HttpAddr, Use};
 use pkgpod_base::store::Store;
-use pkgpod_engine::cache::{CacheRow, Commit};
+use pkgpod_engine::cache::{CacheKind, CacheRow, Commit};
 use pkgpod_net::{Client, Egress, Options, Reach, Scope};
 use pkgpod_proto::Failed;
 use pkgpod_proto::fetch::{Fault, UpError, UpRequest, UpResponse, Upstream};
@@ -126,6 +126,39 @@ impl Wired {
     fn app(&self) -> Result<Arc<App>, Failed> {
         self.app.upgrade().ok_or(Failed { full: false })
     }
+
+    /// Proxy `repo` as it is now.
+    fn repo(&self, app: &App, repo: i64) -> Result<pkgpod_engine::RepoInfo, Failed> {
+        let name: Option<String> = app
+            .db
+            .read(|c| {
+                c.query_row("SELECT name FROM repos WHERE id = ?1", [repo], |r| r.get(0))
+                    .optional()
+            })
+            .map_err(failed)?;
+        let name = name.ok_or(Failed { full: false })?;
+        app.engine.repo(&name).map_err(failed)
+    }
+
+    /// Proxy `repo` kept a file: its least recently used unpinned files
+    /// go while its files take more than its `max_mib`, before any
+    /// follower reads the file's end (a fetch no request follows any
+    /// more included).
+    fn shrink(&self, app: &App, repo: i64) -> Result<(), Failed> {
+        let r = self.repo(app, repo)?;
+        let mib = r
+            .settings
+            .get("max_mib")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+            .max(0) as u64;
+        if mib > 0 {
+            app.engine
+                .cache_shrink(&r.name, mib << 20)
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
 }
 
 fn kept(c: Commit) -> Kept {
@@ -155,15 +188,7 @@ impl Backend for Wired {
 
     fn store(&self, repo: i64) -> Result<Store, Failed> {
         let app = self.app()?;
-        let name: Option<String> = app
-            .db
-            .read(|c| {
-                c.query_row("SELECT name FROM repos WHERE id = ?1", [repo], |r| r.get(0))
-                    .optional()
-            })
-            .map_err(failed)?;
-        let name = name.ok_or(Failed { full: false })?;
-        Ok(app.engine.repo(&name).map_err(failed)?.store())
+        Ok(self.repo(&app, repo)?.store())
     }
 
     fn commit(
@@ -181,6 +206,10 @@ impl Backend for Wired {
             .engine
             .cache_commit(repo, generation, seq, row, also)
             .map_err(failed)?;
+        if c == Commit::Kept && row.kind == CacheKind::File {
+            // Kept all the same: the next file kept shrinks again.
+            let _ = self.shrink(&app, repo);
+        }
         Ok(kept(c))
     }
 
@@ -568,5 +597,81 @@ mod tests {
             matches!(&e, UpError::Refused(w) if !w.contains(":p@")),
             "{e:?}"
         );
+    }
+
+    /// A file the coordinator keeps for a proxy shrinks its cache to its
+    /// `max_mib` as it is kept, whether a request still follows it or
+    /// not: its least recently used unpinned files go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_fetch_a_kept_file_holds_the_cache_to_max_mib() {
+        use pkgpod_base::Digest;
+        use pkgpod_engine::cache::CacheKind;
+        use pkgpod_proto::fetch::{Answer, Key, Want};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let body = vec![u8::from(line.contains("/b.bin")); 700 << 10];
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(head.as_bytes());
+                let _ = c.write_all(&body);
+            }
+        });
+        let (_d, app) = app();
+        let r = proxy_repo(&app, "fm", "files", &at);
+        app.engine
+            .update_settings("fm", &serde_json::json!({"max_mib": 1}))
+            .unwrap();
+        let want = |path: &str| {
+            let Ok(Address::Http(u)) = Address::parse(&format!("{at}{path}"), Use::Named) else {
+                panic!("{at}")
+            };
+            Want::new(
+                Key::get(r.id, 0, path),
+                CacheKind::File,
+                pkgpod_proto::fetch::From::Url(u),
+                4 << 30,
+            )
+        };
+        // Read whole; then one no request follows to its end.
+        let Answer::Stream(f) = app.fetch.lookup(want("a.bin")).await else {
+            panic!("not streamed")
+        };
+        let n: usize = f
+            .body()
+            .map(|c| c.unwrap().len())
+            .collect::<Vec<_>>()
+            .await
+            .iter()
+            .sum();
+        assert_eq!(n, 700 << 10);
+        let a = app.engine.cache_get("fm", "a.bin").unwrap();
+        assert!(a.is_some_and(|r| r.kind == CacheKind::File));
+        drop(app.fetch.lookup(want("b.bin")).await);
+        let t = std::time::Instant::now();
+        while app.fetch.census().flights > 0 {
+            assert!(t.elapsed() < Duration::from_secs(10), "b.bin still fetched");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // b.bin was kept (its bytes are in the store), and one of the
+        // two evicted.
+        let b = Digest::of(&vec![1u8; 700 << 10]);
+        assert!(r.store().path(&b).exists(), "b.bin not kept");
+        let kept = app.engine.cache_list("fm", "", 10).unwrap();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let (files, _) = app.engine.cache_size("fm").unwrap();
+        assert_eq!(files, 700 << 10, "the cache not shrunk to 1 MiB");
     }
 }
