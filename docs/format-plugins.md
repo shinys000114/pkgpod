@@ -426,14 +426,16 @@ in its own crate (`src/rules.rs`), registered in its row with
 - Proxies: `pkgpod_proto::rules::ProxyRules`. `classify` says what a
   path is (a file kept for good, or metadata asked for again after
   `metadata_minutes`; the package name for `exclude`; the version for
-  pins), `prepare` where a file is upstream and what it must hash to,
-  `make` an answer made from a kept document (npm's packument, pypi's
-  project page), `own` the proxy's own documents (cargo's
-  `config.json`, made as a cargo group's is), `name_doc` and
-  `proxy_name` what a group asks it for a package. Add the id to
-  `proxy::LISTED` too, the order a refusal of another format's proxy
-  names formats in (a test holds it to `proxy()`), and give
-  `proxy_upstream()`. OCI does its groups and proxies in its format
+  pins), `limit` the most fetched for it where its kind's (256 MiB a
+  document, 4 GiB a file) is not it (cargo's upstream `config.json`,
+  a maven SNAPSHOT's file), `prepare` where a file is upstream and
+  what it must hash to, `make` an answer made from a kept document
+  (npm's packument, pypi's project page), `own` the proxy's own
+  documents (cargo's `config.json`, made as a cargo group's is),
+  `name_doc` and `proxy_name` what a group asks it for a package. Add
+  the id to `proxy::LISTED` too, the order a refusal of another
+  format's proxy names formats in (a test holds it to `proxy()`), and
+  give `proxy_upstream()`. OCI does its groups and proxies in its format
   crate, `crates/formats/oci/src/protocol/group.rs` and `proxy.rs`.
 - The console's `blurb` for `(<id>, Kind::Proxy)`, if the generic one
   does not fit.

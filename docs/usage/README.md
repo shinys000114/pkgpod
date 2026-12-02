@@ -203,9 +203,13 @@ is not there, the last one is served (an upstream that does not answer
 is waited for 5 seconds, and then not asked again for what is kept for
 a minute, or until its late answer comes, which is kept all the same
 when it is in whole within that minute and nothing newer was kept
-meanwhile). Names in `exclude` are never asked for upstream, so your
-own packages' names are not looked up in a public registry. A proxy is
-usable as the last member of a group. Nothing is uploaded to a proxy:
+meanwhile). A document is fetched up to 256 MiB, a file up to 4 GiB
+(a maven SNAPSHOT's too), cargo's upstream `config.json` up to 64 KiB:
+past that it is read no further and nothing is kept, and the proxy
+answers as when its upstream could not be asked (below). Names in
+`exclude` are never asked for upstream, so your own packages' names
+are not looked up in a public registry. A proxy is usable as the last
+member of a group. Nothing is uploaded to a proxy:
 as at a group, a caller who has not logged in is asked to (401), and
 one who has and may read the proxy is answered 405, `<proxy> is a
 proxy: it is read only`, which names no upstream, plain text as at a

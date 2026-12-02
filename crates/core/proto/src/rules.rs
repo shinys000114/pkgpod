@@ -37,6 +37,24 @@ pub struct Asked {
     pub expect: Option<Expect>,
 }
 
+/// Largest document a proxy fetches (a packument, a simple page, an
+/// index file, maven-metadata, a files listing): past it the fetch
+/// fails, and nothing is kept.
+pub const MAX_META: u64 = 256 << 20;
+
+/// Largest file a proxy fetches.
+pub const MAX_FILE: u64 = 4 << 30;
+
+/// The most a proxy fetches of `kind`, where its format's rules say no
+/// other ([`ProxyRules::limit`]): a document [`MAX_META`], a file
+/// [`MAX_FILE`].
+pub fn limit_of(kind: CacheKind) -> u64 {
+    match kind {
+        CacheKind::Meta => MAX_META,
+        _ => MAX_FILE,
+    }
+}
+
 /// A digest a file must have.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expect {
@@ -164,6 +182,13 @@ pub trait ProxyRules: Send + Sync {
     /// What to ask the upstream for `a` in (an Accept header).
     fn accept(&self, _a: &Asked) -> Option<&'static str> {
         None
+    }
+    /// The most the proxy fetches for `a`: past it the fetch fails, and
+    /// nothing is kept. As its kind says ([`limit_of`]), unless the
+    /// format knows `a` to be smaller (cargo's `config.json`) or a file
+    /// asked for again (a maven SNAPSHOT's).
+    fn limit(&self, a: &Asked) -> u64 {
+        limit_of(a.kind)
     }
     /// Before `a` is fetched (a file not kept yet; any document): where
     /// it is and what it must hash to, as the upstream says. False if

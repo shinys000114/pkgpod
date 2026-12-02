@@ -38,10 +38,7 @@ use crate::{App, Error, Result, Served};
 /// (`Format::proxy`), and a test holds the two sets the same.
 pub(crate) const LISTED: &[&str] = &["go", "maven", "npm", "pypi", "cargo", "oci", "files"];
 
-/// Largest file fetched.
-pub const MAX_FILE: u64 = 4 << 30;
-
-pub use pkgpod_proto::rules::{Asked, Expect};
+pub use pkgpod_proto::rules::{Asked, Expect, MAX_FILE};
 
 /// The rules format `format` gives for its proxies: none where this
 /// module serves none of its proxies.
@@ -611,14 +608,22 @@ fn renews(r: &RepoInfo, row: &CacheRow) -> bool {
     row.kind == CacheKind::Meta || (file_server(&r.format) && row.kind == CacheKind::File)
 }
 
+/// The most proxy `r` fetches for `a`, as its format's rules say.
+fn limit(r: &RepoInfo, a: &Asked) -> u64 {
+    rules(&r.format).map_or_else(|| pkgpod_proto::rules::limit_of(a.kind), |x| x.limit(a))
+}
+
 /// The cache row for `a`, fetched from the upstream when it is not
-/// there (or, for metadata, too old).
+/// there (or, for metadata, too old), at most as large as its format's
+/// rules say ([`limit`]): past that the fetch fails, and nothing is
+/// kept.
 async fn get(
     app: &Arc<App>,
     r: &RepoInfo,
     up: &Upstream,
     a: &Asked,
 ) -> std::result::Result<Got, Failed> {
+    let max = limit(r, a);
     let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
     let have = tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
         .await
@@ -667,7 +672,7 @@ async fn get(
             let (have2, url2) = (have.clone(), url.clone());
             let then = move |sent: reqwest::Result<reqwest::Response>| async move {
                 let answered = answered(&sent);
-                let _ = got(&app2, &r2, &up2, &a2, have2, &url2, sent, now).await;
+                let _ = got(&app2, &r2, &up2, &a2, have2, &url2, sent, now, max).await;
                 answered
             };
             match waited(&r.name, &a.path, req.send(), then).await {
@@ -677,11 +682,12 @@ async fn get(
         }
         None => req.send().await,
     };
-    got(app, r, up, a, have, &url, sent, now).await
+    got(app, r, up, a, have, &url, sent, now, max).await
 }
 
 /// What the upstream sent for `a` at `url` (`have`: what was kept),
-/// asked for at `began`, kept: [`get`]'s answer.
+/// asked for at `began`, kept if it is at most `max` bytes: [`get`]'s
+/// answer.
 #[allow(clippy::too_many_arguments)]
 async fn got(
     app: &Arc<App>,
@@ -692,6 +698,7 @@ async fn got(
     url: &str,
     sent: reqwest::Result<reqwest::Response>,
     began: i64,
+    max: u64,
 ) -> std::result::Result<Got, Failed> {
     let now = pkgpod_base::now();
     let resp = match sent {
@@ -767,23 +774,31 @@ async fn got(
         h(header::LAST_MODIFIED),
         h(header::CONTENT_TYPE),
     );
-    if resp.content_length().is_some_and(|n| n > MAX_FILE) {
-        return Err(Failed::new(
+    // Larger than is fetched, as its length says or as it comes: read
+    // no further, and nothing kept.
+    let large = || {
+        Failed::new(
             Failure::Unusable,
-            format!("{url} is larger than {MAX_FILE} bytes"),
-        ));
+            format!("{url} is larger than {max} bytes"),
+        )
+    };
+    if resp.content_length().is_some_and(|n| n > max) {
+        return Err(large());
     }
     // Cut off by the upstream, or not stored here.
     let cut = std::sync::atomic::AtomicBool::new(false);
     let body = futures_util::TryStreamExt::inspect_err(resp.bytes_stream(), |_| {
         cut.store(true, std::sync::atomic::Ordering::Relaxed)
     });
-    let (sha, size) = crate::serving::stream_to_store(r.store(), body, MAX_FILE)
+    let (sha, size) = crate::serving::stream_to_store(r.store(), body, max)
         .await
-        .map_err(|e| match cut.load(std::sync::atomic::Ordering::Relaxed) {
-            true => Failed::new(Failure::Unanswered, e.to_string()),
-            false => Error::from(e).into(),
-        })?;
+        .map_err(
+            |e| match (cut.load(std::sync::atomic::Ordering::Relaxed), e) {
+                (true, e) => Failed::new(Failure::Unanswered, e.to_string()),
+                (false, pkgpod_proto::StoreError::TooLarge(_)) => large(),
+                (false, e) => Error::from(e).into(),
+            },
+        )?;
     if let Some(want) = a.expect.clone() {
         let p = r.store().path(&sha);
         let ok = tokio::task::spawn_blocking(move || hash_file(&p, &want))
@@ -1205,7 +1220,8 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
             let (have2, url2) = (have.clone(), url.clone());
             let then = move |sent: reqwest::Result<reqwest::Response>| async move {
                 let answered = answered(&sent);
-                let _ = got(&app2, &r2, &up2, &a2, have2, &url2, sent, began).await;
+                let max = limit(&r2, &a2);
+                let _ = got(&app2, &r2, &up2, &a2, have2, &url2, sent, began, max).await;
                 answered
             };
             match waited(&r.name, &a.path, q.send(), then).await {
@@ -3230,6 +3246,105 @@ pub(crate) mod tests {
     /// Whether proxy `repo` holds a path for a late answer.
     pub(crate) fn holds(repo: &str) -> bool {
         late().lock().unwrap().iter().any(|(r, _)| r == repo)
+    }
+
+    /// Writes a reply's head, and then `body` with no length said (the
+    /// connection closed after it): read as it comes, and counted.
+    fn reply_unsized(c: &mut std::net::TcpStream, body: &[u8]) {
+        use std::io::Write;
+        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        let _ = c.write_all(body);
+    }
+
+    /// Whether proxy `repo`'s failure of kind `kind` was logged.
+    fn logged(repo: &str, kind: Failure) -> bool {
+        failing()
+            .lock()
+            .unwrap()
+            .contains_key(&(repo.to_string(), kind))
+    }
+
+    /// A document is fetched up to [`MAX_META`], not a file's 4 GiB: one
+    /// whose length says more is not read, and its proxy answers 502
+    /// (logged as what cannot be used) and keeps the copy it had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn caps_a_proxy_s_metadata_past_256_mib_is_not_read() {
+        use pkgpod_proto::rules::MAX_META;
+        let (_d, app) = app();
+        let up = stub(|n, path, c| {
+            use std::io::Write;
+            if path != "/hello" {
+                return reply(c, "404 Not Found", b"");
+            }
+            if n == 1 {
+                let doc = json!({"name": "hello", "versions": {}});
+                return reply(c, "200 OK", doc.to_string().as_bytes());
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_META + 1
+            );
+            let _ = c.write_all(head.as_bytes());
+        });
+        proxy_repo(&app, "capmeta", "npm", &up);
+        assert_eq!(get(&app, "/capmeta/hello").await.0, 200);
+        let kept = app.engine.cache_get("capmeta", "hello").unwrap().unwrap();
+        assert_eq!(get(&app, "/capmeta/hello").await.0, 502);
+        assert!(logged("capmeta", Failure::Unusable));
+        let now = app.engine.cache_get("capmeta", "hello").unwrap().unwrap();
+        assert_eq!((now.sha256, now.fetched), (kept.sha256, kept.fetched));
+    }
+
+    /// cargo's upstream config.json is fetched up to 64 KiB: one larger,
+    /// its length not said, is read no further, nothing is kept, and the
+    /// download that needs it is the proxy's 502, logged as what cannot
+    /// be used (it was logged as the server's own failure). One of 64
+    /// KiB is read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn caps_cargo_s_upstream_config_past_64_kib_is_not_read() {
+        use pkgpod_cargo::rules::MAX_CONFIG;
+        use sha2::Digest as _;
+        let (_d, app) = app();
+        let at = Arc::new(OnceLock::<String>::new());
+        let at2 = at.clone();
+        let krate = b"hello crate".to_vec();
+        let sum: String = sha2::Sha256::digest(&krate)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let up = stub(move |_, path, c| {
+            let (dir, rest) = path[1..].split_once('/').unwrap_or(("", ""));
+            match rest {
+                "config.json" => {
+                    let dl = format!("{}dl", at2.get().unwrap());
+                    let mut cfg = json!({ "dl": dl }).to_string().into_bytes();
+                    let size = MAX_CONFIG + u64::from(dir == "big");
+                    cfg.resize(size as usize, b' ');
+                    reply_unsized(c, &cfg)
+                }
+                "he/ll/hello" => {
+                    let line = json!({"name": "hello", "vers": "1.0.0", "cksum": sum});
+                    reply(c, "200 OK", format!("{line}\n").as_bytes())
+                }
+                "hello/1.0.0/download" => reply(c, "200 OK", &krate),
+                _ => reply(c, "404 Not Found", b""),
+            }
+        });
+        at.set(up.clone()).unwrap();
+        proxy_repo(&app, "capcfgfit", "cargo", &format!("{up}fit/"));
+        proxy_repo(&app, "capcfgbig", "cargo", &format!("{up}big/"));
+        let dl = "api/v1/crates/hello/1.0.0/download";
+        let (st, body) = get(&app, &format!("/capcfgfit/{dl}")).await;
+        assert_eq!((st, body.as_slice()), (200, &b"hello crate"[..]));
+        assert_eq!(get(&app, &format!("/capcfgbig/{dl}")).await.0, 502);
+        assert!(logged("capcfgbig", Failure::Unusable));
+        assert!(!logged("capcfgbig", Failure::Here));
+        for p in ["upstream/config.json", dl] {
+            assert!(
+                app.engine.cache_get("capcfgbig", p).unwrap().is_none(),
+                "{p}"
+            );
+        }
     }
 
     /// What the upstream sends late for a kept file that could not be

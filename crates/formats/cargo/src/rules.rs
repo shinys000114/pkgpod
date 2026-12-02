@@ -12,12 +12,19 @@ use pkgpod_base::percent::{percent_decode, percent_encode};
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::body::Response;
 use pkgpod_proto::rules::{
-    Asked, BoxFuture, Expect, GroupAsk, GroupRules, Own, ProxyCx, ProxyRules,
+    Asked, BoxFuture, Expect, GroupAsk, GroupRules, Own, ProxyCx, ProxyRules, limit_of,
 };
 use serde_json::{Value, json};
 
 /// cargo's rules, for its proxies and its groups.
 pub struct Rules;
+
+/// Where a proxy keeps its upstream's config.json, which says where its
+/// crates are (no index file is there: each is under `index/`).
+const UPSTREAM_CONFIG: &str = "upstream/config.json";
+
+/// Largest upstream config.json a proxy fetches: a few lines of JSON.
+pub const MAX_CONFIG: u64 = 64 << 10;
 
 /// The most hits a group asks each member of its search for: the
 /// largest page the hosted search answers (cargo's per_page), so one
@@ -187,10 +194,7 @@ impl ProxyRules for Rules {
                 expect: None,
             };
             // Where the upstream's crates are.
-            let cfg = meta(
-                "upstream/config.json".into(),
-                format!("{}config.json", cx.base()),
-            );
+            let cfg = meta(UPSTREAM_CONFIG.into(), format!("{}config.json", cx.base()));
             let Some(b) = cx.doc(&cfg).await? else {
                 return Err("the upstream index has no config.json".into());
             };
@@ -225,6 +229,15 @@ impl ProxyRules for Rules {
             a.url = Some(url);
             Ok(true)
         })
+    }
+
+    /// The upstream's config.json is at most [`MAX_CONFIG`]; an index
+    /// file and a .crate as their kinds are.
+    fn limit(&self, a: &Asked) -> u64 {
+        match a.path == UPSTREAM_CONFIG {
+            true => MAX_CONFIG,
+            false => limit_of(a.kind),
+        }
     }
 
     /// A name that is not a crate name has no index file to ask for.
@@ -349,6 +362,28 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// The upstream's config.json is fetched up to [`MAX_CONFIG`], an
+    /// index file as a document and a .crate as a file.
+    #[test]
+    fn caps_the_upstream_config_is_64_kib() {
+        use pkgpod_proto::rules::{MAX_FILE, MAX_META};
+        let cfg = Asked {
+            path: UPSTREAM_CONFIG.into(),
+            kind: CacheKind::Meta,
+            name: "hello".into(),
+            version: String::new(),
+            count: false,
+            url: None,
+            expect: None,
+        };
+        assert_eq!(Rules.limit(&cfg), 64 << 10);
+        let idx = Rules.classify(&v(&["index", "he", "ll", "hello"])).unwrap();
+        assert_eq!(Rules.limit(&idx), MAX_META);
+        let dl = ["api", "v1", "crates", "hello", "1.0.0", "download"];
+        let file = Rules.classify(&v(&dl)).unwrap();
+        assert_eq!(Rules.limit(&file), MAX_FILE);
     }
 
     /// What each request is, as a proxy asks its upstream for it: its

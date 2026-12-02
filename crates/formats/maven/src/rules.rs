@@ -9,7 +9,9 @@
 
 use pkgpod_base::percent::percent_encode;
 use pkgpod_engine::cache::CacheKind;
-use pkgpod_proto::rules::{Asked, BoxFuture, Expect, GroupAsk, GroupRules, ProxyCx, ProxyRules};
+use pkgpod_proto::rules::{
+    Asked, BoxFuture, Expect, GroupAsk, GroupRules, MAX_FILE, ProxyCx, ProxyRules, limit_of,
+};
 
 /// Maven's rules, for its proxies and its groups.
 pub struct Rules;
@@ -92,6 +94,17 @@ fn classify(rel: &[String]) -> Option<Asked> {
     })
 }
 
+/// Whether cache path `path` is an artifact's `maven-metadata.xml`, or
+/// a checksum of it.
+fn is_metadata(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or("");
+    let bare = CHECKSUMS
+        .iter()
+        .find_map(|c| file.strip_suffix(c))
+        .unwrap_or(file);
+    bare == "maven-metadata.xml"
+}
+
 /// The hex digest a `.sha1` file's text gives (its first word, of 40
 /// hex digits), in lower case.
 fn sha1_of(text: &str) -> Option<String> {
@@ -128,6 +141,15 @@ impl ProxyRules for Rules {
             }
             Ok(true)
         })
+    }
+
+    /// A SNAPSHOT's file is asked for again as a document is, but may be
+    /// as large as a release's.
+    fn limit(&self, a: &Asked) -> u64 {
+        match a.kind == CacheKind::Meta && !is_metadata(&a.path) {
+            true => MAX_FILE,
+            false => limit_of(a.kind),
+        }
     }
 
     /// Groups name a Maven artifact by its directory: its metadata says
@@ -202,6 +224,24 @@ mod tests {
 
     fn rel(p: &str) -> Vec<String> {
         p.split('/').map(str::to_string).collect()
+    }
+
+    /// The most a proxy fetches for a path: metadata as a document, a
+    /// release's file and a SNAPSHOT's alike as a file (a SNAPSHOT's is
+    /// asked for again as a document is, but may be as large).
+    #[test]
+    fn caps_a_snapshot_s_file_is_held_as_a_file() {
+        use pkgpod_proto::rules::MAX_META;
+        let snap = "org/acme/up/1.0-SNAPSHOT";
+        for (p, max) in [
+            ("org/acme/up/maven-metadata.xml", MAX_META),
+            (&format!("{snap}/maven-metadata.xml"), MAX_META),
+            (&format!("{snap}/up-1.0-20261202.1-1.jar"), MAX_FILE),
+            ("org/acme/up/1.0.0/up-1.0.0.jar", MAX_FILE),
+        ] {
+            let a = Rules.classify(&rel(p)).unwrap();
+            assert_eq!(Rules.limit(&a), max, "{p}");
+        }
     }
 
     /// What each request is, as a proxy asks its upstream for it: its
