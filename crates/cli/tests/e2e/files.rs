@@ -800,3 +800,200 @@ fn listing_head_says_the_get_length() {
     );
     same("/g/a/");
 }
+
+/// A file server that answers each file with `body`, its length said:
+/// the head and the first `sent` bytes at once, the rest once `release`
+/// is set (a minute at most); a HEAD with the head alone. It notes each
+/// request's method and path.
+struct Held {
+    port: u16,
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+impl Held {
+    fn start(body: Vec<u8>, sent: usize) -> Held {
+        use std::io::{BufRead, Write};
+        use std::sync::atomic::Ordering;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = Held {
+            port: l.local_addr().unwrap().port(),
+            release: Default::default(),
+            asked: Default::default(),
+        };
+        let (release, asked) = (held.release.clone(), held.asked.clone());
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let (body, release, asked) = (body.clone(), release.clone(), asked.clone());
+                std::thread::spawn(move || {
+                    let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                    let mut line = String::new();
+                    if r.read_line(&mut line).is_err() {
+                        return;
+                    }
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let mut words = line.split_whitespace();
+                    let method = words.next().unwrap_or("").to_string();
+                    let path = words.next().unwrap_or("").to_string();
+                    asked.lock().unwrap().push((method.clone(), path));
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if c.write_all(head.as_bytes()).is_err() || method == "HEAD" {
+                        return;
+                    }
+                    let _ = c.write_all(&body[..sent]);
+                    let t = Instant::now();
+                    while !release.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(60) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let _ = c.write_all(&body[sent..]);
+                });
+            }
+        });
+        held
+    }
+
+    fn release(&self) {
+        self.release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many requests of `method` it had.
+    fn asked(&self, method: &str) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|(m, _)| m == method).count()
+    }
+}
+
+/// Waits until files proxy `repo` keeps `path`.
+fn kept_soon(s: &Server, repo: &str, path: &str) {
+    let t = Instant::now();
+    while !s.cli(&["cache", repo]).unwrap().contains(path) {
+        assert!(t.elapsed() < Duration::from_secs(20), "{path} not kept");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A file a files proxy fetches is the proxy's one fetch, not a
+/// client's: a client that leaves cuts no other, who reads it whole; one
+/// that every client left is kept all the same, and served from here.
+/// The upstream is asked for each once.
+#[test]
+fn files_fetch_a_client_leaving_cuts_no_other() {
+    use std::io::Read;
+    let s = Server::start();
+    let body: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let up = Held::start(body.clone(), 256 << 10);
+    s.mkrepo(&format!(
+        "fp -f files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
+        up.port
+    ));
+    let c = reqwest::blocking::Client::new();
+    // The first reads some, then leaves; the second reads it whole.
+    let mut first = c.get(s.url("/fp/a.bin")).send().unwrap();
+    assert_eq!(first.status().as_u16(), 200);
+    let mut some = vec![0u8; 64 << 10];
+    first.read_exact(&mut some).unwrap();
+    let second = c.get(s.url("/fp/a.bin")).send().unwrap();
+    assert_eq!(second.status().as_u16(), 200);
+    drop(first);
+    up.release();
+    let got = second.bytes().unwrap();
+    assert!(got.as_ref() == body.as_slice(), "{} bytes", got.len());
+    assert_eq!(some, body[..64 << 10]);
+    assert_eq!(up.asked("GET"), 1);
+    kept_soon(&s, "fp", "a.bin");
+
+    // Every client leaves before it is all here: kept, then served
+    // from here.
+    let up = Held::start(body.clone(), 256 << 10);
+    s.mkrepo(&format!(
+        "fq -f files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
+        up.port
+    ));
+    let mut only = c.get(s.url("/fq/b.bin")).send().unwrap();
+    only.read_exact(&mut some).unwrap();
+    drop(only);
+    std::thread::sleep(Duration::from_millis(200));
+    up.release();
+    kept_soon(&s, "fq", "b.bin");
+    let again = c.get(s.url("/fq/b.bin")).send().unwrap();
+    assert_eq!(again.status().as_u16(), 200);
+    assert!(again.bytes().unwrap().as_ref() == body.as_slice());
+    assert_eq!(up.asked("GET"), 1);
+}
+
+/// A part of a file a files proxy has not kept is served from the file
+/// as it arrives, once its bytes are in, not after all of it; the file
+/// is fetched once, and kept.
+#[test]
+fn files_fetch_a_part_of_a_file_not_kept_comes_as_it_arrives() {
+    let s = Server::start();
+    let body: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let up = Held::start(body.clone(), 256 << 10);
+    s.mkrepo(&format!(
+        "fp -f files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
+        up.port
+    ));
+    let c = reqwest::blocking::Client::new();
+    for (range, from, to) in [("bytes=0-1023", 0, 1023), ("bytes=1000-2047", 1000, 2047)] {
+        let r = c
+            .get(s.url("/fp/a.iso"))
+            .header("range", range)
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 206, "{range}");
+        let said = r.headers()["content-range"].to_str().unwrap().to_string();
+        assert_eq!(said, format!("bytes {from}-{to}/{}", body.len()));
+        assert_eq!(r.headers()["content-length"], (to - from + 1).to_string());
+        assert_eq!(r.bytes().unwrap().as_ref(), &body[from..=to], "{range}");
+    }
+    // A part past what has arrived waits for it.
+    let late = std::thread::spawn({
+        let url = s.url("/fp/a.iso");
+        move || {
+            let r = reqwest::blocking::Client::new()
+                .get(url)
+                .header("range", "bytes=-16")
+                .send()
+                .unwrap();
+            (r.status().as_u16(), r.bytes().unwrap().to_vec())
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    up.release();
+    let (st, tail) = late.join().unwrap();
+    assert_eq!((st, tail.as_slice()), (206, &body[body.len() - 16..]));
+    assert_eq!(up.asked("GET"), 1);
+    kept_soon(&s, "fp", "a.iso");
+}
+
+/// A HEAD of a file a files proxy has not kept asks the upstream's HEAD
+/// alone, one for those asking at once: nothing fetched, nothing kept.
+#[test]
+fn files_fetch_a_head_of_a_file_not_kept_asks_only_head() {
+    let s = Server::start();
+    let up = Held::start(b"hello head\n".to_vec(), 11);
+    s.mkrepo(&format!(
+        "fp -f files -k proxy -s upstream=http://127.0.0.1:{}/ -s visibility=public",
+        up.port
+    ));
+    let c = reqwest::blocking::Client::new();
+    for _ in 0..3 {
+        let r = c.head(s.url("/fp/a.txt")).send().unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        assert_eq!(r.headers()["content-length"], "11");
+    }
+    assert_eq!((up.asked("HEAD"), up.asked("GET")), (3, 0));
+    assert!(!s.cli(&["cache", "fp"]).unwrap().contains("a.txt"));
+    let (st, got) = get(&s.url("/fp/a.txt"), None);
+    assert_eq!((st, got.as_str()), (200, "hello head\n"));
+    assert_eq!(up.asked("GET"), 1);
+}
