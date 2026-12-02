@@ -1023,9 +1023,9 @@ fn console_offers_what_the_kind_has() {
         &s,
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= 100000)
          INSERT INTO cache (repo, path, kind, sha256, size, content_type, etag,
-             last_modified, fetched, used, pinned, name, version)
+             last_modified, fetched, used, pinned, name, version, seq, gen)
          SELECT (SELECT id FROM repos WHERE name = 'p'), 'many/' || i, 'file',
-             randomblob(32), 1, '', '', '', 0, 0, 0, '', '' FROM n;",
+             randomblob(32), 1, '', '', '', 0, 0, 0, '', '', i, 0 FROM n;",
     );
     let usage = ki.text("/admin/usage");
     let large = "Some mirror trees or proxy caches were too large to count whole";

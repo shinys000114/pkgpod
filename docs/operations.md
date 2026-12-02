@@ -437,9 +437,10 @@ taken first) and goes into a directory that is not there or is empty
 - `keys/` and `rsa/`: the signing keys' files;
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
   settings, its `visibility` among them, whether a server admin set its
-  address last, current version, the labels on it), `tree.jsonl` (each
-  entry of its current tree, with when it came in, which cleanup rules
-  go by) and, for a proxy, `cache.jsonl`;
+  address last, its upstream generation, current version, the labels
+  on it), `tree.jsonl` (each entry of its current tree, with when it
+  came in, which cleanup rules go by) and, for a proxy, `cache.jsonl`
+  (each row with the fetch it came from);
 - with `--downloads` and `--audit`, the download counts and the audit
   log; `DUMP.json`, written last, says what the dump holds.
 

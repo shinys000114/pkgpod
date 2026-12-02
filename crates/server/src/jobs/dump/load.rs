@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use pkgpod_base::Digest;
 use pkgpod_base::store::Store;
-use pkgpod_engine::cache::{CacheKind, CacheRow};
+use pkgpod_engine::cache::{CacheKind, CacheRow, Stamped};
 use pkgpod_engine::{Entry, Kind, NewRepo};
 use rusqlite::Transaction;
 use serde::Serialize;
@@ -540,6 +540,10 @@ fn import_repo(
     if r.get("addr_trusted").and_then(Value::as_bool) == Some(true) {
         app.engine.set_addr_trusted(name, true)?;
     }
+    // Before the cache rows, which were fetched under it.
+    if let Some(g) = r.get("upstream_gen").and_then(Value::as_i64) {
+        app.engine.restore_upstream_gen(name, g)?;
+    }
     let mut out = RepoReport {
         name: name.into(),
         kind: kind.as_str().into(),
@@ -641,19 +645,23 @@ fn import_repo(
                 }
                 let int = |k: &str| l.get(k).and_then(Value::as_i64).unwrap_or(0);
                 let s = |k: &str| l.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                keep.push(CacheRow {
-                    path,
-                    kind: CacheKind::parse(&s("kind")),
-                    sha256,
-                    size: int("size").max(0) as u64,
-                    content_type: s("content_type"),
-                    etag: s("etag"),
-                    last_modified: s("last_modified"),
-                    fetched: int("fetched"),
-                    used: int("used"),
-                    pinned: int("pinned") != 0,
-                    name: s("name"),
-                    version: s("version"),
+                keep.push(Stamped {
+                    row: CacheRow {
+                        path,
+                        kind: CacheKind::parse(&s("kind")),
+                        sha256,
+                        size: int("size").max(0) as u64,
+                        content_type: s("content_type"),
+                        etag: s("etag"),
+                        last_modified: s("last_modified"),
+                        fetched: int("fetched"),
+                        used: int("used"),
+                        pinned: int("pinned") != 0,
+                        name: s("name"),
+                        version: s("version"),
+                    },
+                    seq: int("seq"),
+                    upstream_gen: int("gen"),
                 });
             }
             app.engine.cache_restore(name, &keep)?;
@@ -796,10 +804,21 @@ mod tests {
             json_file(&one.join("repos/prox/repo.json")),
             json_file(&two.join("repos/prox/repo.json")),
         );
-        for k in ["settings", "addr_trusted"] {
+        for k in ["settings", "addr_trusted", "upstream_gen"] {
             assert_eq!(pa[k], pb[k], "prox {k}");
         }
-        assert_eq!(pb["addr_trusted"], true);
+        assert_eq!(
+            (&pb["addr_trusted"], &pb["upstream_gen"]),
+            (&json!(true), &json!(1))
+        );
+        // The rows' fetches are as they were (the lines compared above),
+        // and one sent now is later.
+        let last = lines(&two.join("repos/prox/cache.jsonl"))
+            .iter()
+            .filter_map(|l| l["seq"].as_i64())
+            .max()
+            .unwrap();
+        assert!(new.engine.next_seq() > last);
         let label = |r: &Value| {
             r["labels"]
                 .as_array()

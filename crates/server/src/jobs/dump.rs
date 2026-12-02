@@ -31,10 +31,12 @@
 //! keys/ rsa/                the signing keys' files, as in the data directory
 //! storages.json             [{name, path}]
 //! repos/<name>/repo.json    format, kind, storage, settings, created,
-//!                           whether its address is trusted, current
-//!                           version, its labels
+//!                           whether its address is trusted, its
+//!                           upstream generation, current version, its
+//!                           labels
 //! repos/<name>/tree.jsonl   a line per entry of the current state tree
-//! repos/<name>/cache.jsonl  a proxy's cache, a line per row
+//! repos/<name>/cache.jsonl  a proxy's cache, a line per row (with the
+//!                           fetch it came from: seq, gen)
 //! downloads.jsonl           with --downloads
 //! audit.jsonl               with --audit (kept, not imported)
 //! blobs/<aa>/<sha256>       with --blobs link|copy: the blobs named
@@ -399,6 +401,7 @@ struct Repo {
     current: Option<i64>,
     created: i64,
     addr_trusted: bool,
+    upstream_gen: i64,
 }
 
 /// Writes a dump of `app`'s data into `to`, which must not exist or be
@@ -505,7 +508,8 @@ pub fn export(
         .collect();
     let repos: Vec<Repo> = {
         let mut st = c.prepare(
-            "SELECT id, name, format, kind, storage, settings, current, created, addr_trusted
+            "SELECT id, name, format, kind, storage, settings, current, created, addr_trusted,
+                    upstream_gen
              FROM repos ORDER BY name",
         )?;
         st.query_map([], |r| {
@@ -519,6 +523,7 @@ pub fn export(
                 current: r.get(6)?,
                 created: r.get(7)?,
                 addr_trusted: r.get(8)?,
+                upstream_gen: r.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?
@@ -602,6 +607,7 @@ pub fn export(
                 "settings": settings,
                 "created": r.created,
                 "addr_trusted": r.addr_trusted,
+                "upstream_gen": r.upstream_gen,
                 "versions": versions,
                 "current": cur,
                 "labels": labels,
@@ -649,7 +655,7 @@ pub fn export(
             each(
                 &c,
                 "SELECT path, kind, sha256, size, content_type, etag, last_modified, fetched,
-                        used, pinned, name, version
+                        used, pinned, name, version, seq, gen
                  FROM cache WHERE repo = ?1 ORDER BY path",
                 [r.id],
                 &mut |m| {
@@ -930,8 +936,12 @@ pub(super) mod tests {
             settings: json!({"upstream": "http://127.0.0.1:9/", "visibility": "internal"}),
         };
         let prox = app.engine.create_repo(n, "test").unwrap();
-        // Its address set by a server admin.
+        // Its address set by a server admin, changed once (the rows are
+        // the second upstream's).
         app.engine.set_addr_trusted("prox", true).unwrap();
+        app.engine
+            .update_settings("prox", &json!({"upstream": "http://127.0.0.1:10/"}))
+            .unwrap();
         let (sha, size) = prox.store().put_bytes(b"cached").unwrap();
         let row = |path: &str, sha256: Option<Digest>, kind| pkgpod_engine::cache::CacheRow {
             path: path.into(),
@@ -1106,11 +1116,16 @@ pub(super) mod tests {
         // blob.
         let p = json_file(&to.join("repos/prox/repo.json"));
         assert_eq!(p["addr_trusted"], true);
+        assert_eq!(p["upstream_gen"], 1);
+        assert_eq!(r["upstream_gen"], 0);
         let cache = lines(&to.join("repos/prox/cache.jsonl"));
         assert_eq!(cache.len(), 2);
         assert_eq!(cache[0]["path"], "nope.img");
         assert_eq!(cache[0]["sha256"], Value::Null);
         assert_eq!(cache[1]["sha256"], sha.hex());
+        // With the fetch each came from: the miss was kept last.
+        assert_eq!((&cache[0]["gen"], &cache[1]["gen"]), (&json!(1), &json!(1)));
+        assert!(cache[0]["seq"].as_i64() > cache[1]["seq"].as_i64());
         assert!(!to.join("repos/prox/tree.jsonl").exists());
 
         // Blobs: the lost one reported, the others copied.

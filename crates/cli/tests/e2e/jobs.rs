@@ -2106,6 +2106,59 @@ fn export_then_import_elsewhere() {
     apt_ok(&a, &["download", "kept"]);
 }
 
+/// A proxy's upstream generation goes up when a change of its settings
+/// changes its upstream, and only then; a dump carries it, and each
+/// cache row with the fetch it came from.
+#[test]
+fn schema_a_dump_carries_the_upstream_generation() {
+    let up = stub_upstream_on(0, vec![("/f.txt".into(), b"hello".to_vec())]);
+    let s = Server::start();
+    cli_ok(
+        &s,
+        &format!(
+            "repo create fp -f files -k proxy -s upstream=http://127.0.0.1:{up}/ -s visibility=public"
+        ),
+    );
+    assert_eq!(get(&s.url("/fp/f.txt"), None), (200, "hello".into()));
+    cli_ok(&s, "repo set fp description=acme");
+    cli_ok(&s, &format!("repo set fp upstream=http://127.0.0.1:{up}/"));
+    let dump = |n: &str| {
+        let to = s.dir.path().join(n);
+        let (ok, out) = s.admin(&["export", to.to_str().unwrap()]);
+        assert!(ok, "{out}");
+        let repo: Value =
+            serde_json::from_slice(&std::fs::read(to.join("repos/fp/repo.json")).unwrap()).unwrap();
+        let cache: Vec<Value> = std::fs::read_to_string(to.join("repos/fp/cache.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (repo["upstream_gen"].clone(), cache)
+    };
+    let (g, cache) = dump("one");
+    assert_eq!(g, 0);
+    assert_eq!(cache.len(), 1, "{cache:?}");
+    assert_eq!(
+        (&cache[0]["path"], &cache[0]["gen"]),
+        (&json!("f.txt"), &json!(0))
+    );
+    assert!(cache[0]["seq"].as_i64().unwrap() > 0, "{cache:?}");
+    // Another upstream: the next generation, and what the old one gave
+    // is forgotten.
+    let other = stub_upstream_on(0, vec![("/f.txt".into(), b"acme".to_vec())]);
+    let out = cli_ok(
+        &s,
+        &format!("repo set fp upstream=http://127.0.0.1:{other}/"),
+    );
+    let (g, cache) = dump("two");
+    assert_eq!(g, 1, "{out}");
+    assert!(cache.is_empty(), "{cache:?}");
+    assert_eq!(get(&s.url("/fp/f.txt"), None), (200, "acme".into()));
+    let (g, cache) = dump("three");
+    assert_eq!(g, 1);
+    assert_eq!(cache[0]["gen"], 1, "{cache:?}");
+}
+
 /// The current time as an HTTP date (a client's If-Modified-Since).
 fn httpdate_now() -> String {
     let mut date = Command::new("date");

@@ -140,9 +140,10 @@ opened. Before the first release the list is one baseline, edited in
 place; the release freezes it, and later steps are only appended.
 
 - Engine: `storages`, `repos` (name, format, kind, storage, settings as
-  JSON, current version, whether a server admin set its address last),
-  `versions`, `labels`, `objects` (tree objects), `catalog`, `cache`
-  (proxy caches), `upstream_secrets` (what a proxy logs in to its
+  JSON, current version, whether a server admin set its address last,
+  its upstream generation), `versions`, `labels`, `objects` (tree
+  objects), `catalog`, `cache` (proxy caches, each row with the fetch
+  it came from), `upstream_secrets` (what a proxy logs in to its
   upstream with, sealed).
 - Server: `users`, `teams`, `team_members`, `grants`, `tokens`,
   `sessions`, `listeners`, `keys`, `settings` (server-wide), `audit`,
@@ -409,7 +410,15 @@ under the same name), lists directories from the upstream's HTML
 listings, and streams a file not kept yet to the client while it is
 stored. A fetched row is kept (`proxy::keep`) only if the proxy's
 upstream is still the one the fetch began with, under a lock that
-forgetting the cache for a new upstream holds too. A path the
+forgetting the cache for a new upstream holds too. In the engine, a
+change of a proxy's upstream raises its `upstream_gen` in the same
+transaction, and each cache row records the fetch it came from: its
+place in order (`seq`, from `Engine::next_seq`, taken before the
+fetch is sent; after every row kept, across restarts) and the
+generation. `cache_commit` and `cache_renew` keep an answer only
+while its generation is the proxy's, and only over a row from an
+earlier fetch, so the later-sent answer wins whichever lands first;
+the proxies move to them with the fetch coordinator. A path the
 classifier makes nothing of (a go module path with an `@` segment, a
 lone npm `@scope`) is answered 404, and the upstream is not asked. A
 cargo proxy's `index/config.json` is its own, made as a cargo group's

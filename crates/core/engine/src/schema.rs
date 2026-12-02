@@ -24,7 +24,10 @@ CREATE TABLE repos (
     created INTEGER NOT NULL,
     -- Whether a server admin set its upstream (or source) last: then
     -- that address may be on an internal network.
-    addr_trusted INTEGER NOT NULL DEFAULT 0
+    addr_trusted INTEGER NOT NULL DEFAULT 0,
+    -- Raised with each change of a proxy's upstream: what a fetch from
+    -- an earlier one brings is not kept.
+    upstream_gen INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE versions (
     id INTEGER PRIMARY KEY,
@@ -70,7 +73,9 @@ CREATE TABLE catalog (
 CREATE INDEX catalog_name ON catalog(name);
 -- Downloads are counted by the file served: its catalog row by hash.
 CREATE INDEX catalog_sha ON catalog(repo, sha256);
--- A proxy repository's cache.
+-- A proxy repository's cache. `seq` orders the fetches rows came from
+-- (a later one's answer wins, whenever it lands); `gen` is the
+-- repository's upstream_gen the fetch was sent under.
 CREATE TABLE cache (
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     path TEXT NOT NULL,
@@ -85,6 +90,8 @@ CREATE TABLE cache (
     pinned INTEGER NOT NULL,
     name TEXT NOT NULL,
     version TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    gen INTEGER NOT NULL,
     PRIMARY KEY (repo, path)
 ) WITHOUT ROWID;
 -- What a proxy logs in to its upstream with, given for that origin

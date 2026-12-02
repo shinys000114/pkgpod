@@ -99,6 +99,8 @@ pub struct Engine {
     deleted_id: AtomicI64,
     /// Proxy cache rows served, not written yet.
     pub(crate) used: Mutex<crate::cache::Used>,
+    /// The last place in order given to a fetch ([`Engine::next_seq`]).
+    pub(crate) seq: AtomicI64,
 }
 
 const REPO_COLS: &str =
@@ -120,6 +122,10 @@ impl Engine {
                 [default_storage.to_string_lossy()],
             )
         })?;
+        // After every fetch whose row was kept, whatever the clock says
+        // now.
+        let seq: i64 =
+            db.read(|c| c.query_row("SELECT ifnull(max(seq), 0) FROM cache", [], |r| r.get(0)))?;
         Ok(Engine {
             objects: Objects::new(db.clone()),
             db,
@@ -130,6 +136,7 @@ impl Engine {
             generation: AtomicU64::new(1),
             deleted_id: AtomicI64::new(0),
             used: Mutex::new(crate::cache::Used::new()),
+            seq: AtomicI64::new(seq),
         })
     }
 
@@ -443,6 +450,22 @@ impl Engine {
             self.format(&r.format)?.check_settings(r.kind, &s)?;
         }
         self.db.write(|tx| {
+            // Another upstream: a fetch sent to the one before is not
+            // kept after this (see cache_commit). What is kept stays;
+            // the caller forgets it.
+            if r.kind == Kind::Proxy {
+                let was: String =
+                    tx.query_row("SELECT settings FROM repos WHERE id = ?1", [r.id], |x| {
+                        x.get(0)
+                    })?;
+                let was: Value = serde_json::from_str(&was).unwrap_or(Value::Null);
+                if was.get("upstream") != s.get("upstream") {
+                    tx.execute(
+                        "UPDATE repos SET upstream_gen = upstream_gen + 1 WHERE id = ?1",
+                        [r.id],
+                    )?;
+                }
+            }
             tx.execute(
                 "UPDATE repos SET settings = ?1 WHERE id = ?2",
                 params![s.to_string(), r.id],
@@ -1174,6 +1197,37 @@ impl Engine {
                 .optional()
             })?
             .ok_or_else(|| Error::NotFound(format!("no repository of id {repo}")))
+    }
+
+    /// Repository `repo`'s upstream generation: raised with each change
+    /// of its upstream.
+    pub fn upstream_gen(&self, repo: i64) -> Result<i64> {
+        self.db
+            .read(|c| {
+                c.query_row(
+                    "SELECT upstream_gen FROM repos WHERE id = ?1",
+                    [repo],
+                    |r| r.get(0),
+                )
+                .optional()
+            })?
+            .ok_or_else(|| Error::NotFound(format!("no repository of id {repo}")))
+    }
+
+    /// Sets a repository's upstream generation (a dump's, taken in
+    /// again with the cache rows fetched under it).
+    pub fn restore_upstream_gen(&self, repo: &str, upstream_gen: i64) -> Result<()> {
+        let n = self.db.write(|tx| {
+            tx.execute(
+                "UPDATE repos SET upstream_gen = ?2 WHERE name = ?1",
+                params![repo, upstream_gen],
+            )
+        })?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no repository {repo}")));
+        }
+        self.bump();
+        Ok(())
     }
 
     /// Records who set a repository's upstream (or source) last: a

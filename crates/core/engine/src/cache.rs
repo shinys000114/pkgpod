@@ -7,11 +7,18 @@
 //! than the repository's time for it, and kept while the upstream is
 //! not there. A miss records that the upstream had nothing there, for
 //! the same time. Garbage collection keeps every blob a row names.
+//!
+//! Each row records the fetch it came from: its place in order
+//! ([`Engine::next_seq`], taken before it is sent) and the repository's
+//! upstream generation then. A fetch's answer is kept only while that
+//! generation is the repository's, and only over a row from an earlier
+//! fetch: the later-sent answer wins, whichever lands first.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use pkgpod_base::{Digest, now};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 
 use crate::{Engine, Error, Result};
@@ -100,6 +107,108 @@ pub struct CacheRow {
 
 const COLS: &str = "path, kind, sha256, size, content_type, etag, last_modified, fetched, used, pinned, name, version";
 
+/// A row with the fetch it came from: a dump's, taken in again.
+#[derive(Debug, Clone)]
+pub struct Stamped {
+    pub row: CacheRow,
+    /// Its fetch's place in order.
+    pub seq: i64,
+    /// The repository's upstream generation the fetch was sent under.
+    pub upstream_gen: i64,
+}
+
+/// What came of keeping a fetch's answer ([`Engine::cache_commit`]) or
+/// renewing a row ([`Engine::cache_renew`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Commit {
+    /// Written.
+    Kept,
+    /// Nothing written: the repository's upstream changed since the
+    /// fetch was sent, or the repository is gone.
+    Stale,
+    /// Nothing written: a row from a later fetch is there, or other
+    /// bytes at a path that names its content; for a renewal, also a
+    /// row other than the one the upstream found unchanged.
+    Newer,
+}
+
+/// Why a commit wrote nothing (its transaction is rolled back).
+enum Refused {
+    Not(Commit),
+    Db(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for Refused {
+    fn from(e: rusqlite::Error) -> Refused {
+        Refused::Db(e)
+    }
+}
+
+/// Microseconds since the epoch.
+fn micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as i64)
+}
+
+/// Whether `upstream_gen` is repository `repo`'s now.
+fn live(tx: &Transaction, repo: i64, upstream_gen: i64) -> rusqlite::Result<bool> {
+    let now: Option<i64> = tx
+        .query_row(
+            "SELECT upstream_gen FROM repos WHERE id = ?1",
+            [repo],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(now == Some(upstream_gen))
+}
+
+/// Writes `r` as fetch `seq`'s under `upstream_gen` (a pin stays), over
+/// a row from an earlier fetch or an earlier upstream only; `derived`
+/// (a row the fetch's answer names by its content, as an OCI manifest's
+/// digest) also never over other bytes. How many rows were written.
+fn upsert(
+    tx: &Transaction,
+    repo: i64,
+    upstream_gen: i64,
+    seq: i64,
+    r: &CacheRow,
+    derived: bool,
+) -> rusqlite::Result<usize> {
+    let same = if derived {
+        "AND (cache.sha256 IS NULL OR cache.sha256 = excluded.sha256)"
+    } else {
+        ""
+    };
+    tx.prepare_cached(&format!(
+        "INSERT INTO cache (repo, path, kind, sha256, size, content_type, etag, last_modified,
+           fetched, used, pinned, name, version, seq, gen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14)
+         ON CONFLICT(repo, path) DO UPDATE SET kind = excluded.kind, sha256 = excluded.sha256,
+           size = excluded.size, content_type = excluded.content_type, etag = excluded.etag,
+           last_modified = excluded.last_modified, fetched = excluded.fetched,
+           used = excluded.used, name = excluded.name, version = excluded.version,
+           seq = excluded.seq, gen = excluded.gen
+         WHERE cache.gen < excluded.gen OR (cache.seq < excluded.seq {same})"
+    ))?
+    .execute(params![
+        repo,
+        r.path,
+        r.kind.as_str(),
+        r.sha256,
+        r.size as i64,
+        r.content_type,
+        r.etag,
+        r.last_modified,
+        r.fetched,
+        r.used,
+        r.name,
+        r.version,
+        seq,
+        upstream_gen
+    ])
+}
+
 fn row(r: &rusqlite::Row) -> rusqlite::Result<CacheRow> {
     Ok(CacheRow {
         path: r.get(0)?,
@@ -141,17 +250,41 @@ impl Engine {
         })?)
     }
 
-    /// Records what was fetched (a pin stays).
+    /// A place in order for a fetch about to be sent: after every one
+    /// given before, in this process and (by the rows kept) before it,
+    /// even when the clock went back. Microseconds since the epoch while
+    /// the clock goes forward.
+    pub fn next_seq(&self) -> i64 {
+        let now = micros();
+        let mut last = self.seq.load(Ordering::Acquire);
+        loop {
+            let next = (last + 1).max(now);
+            match self
+                .seq
+                .compare_exchange_weak(last, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return next,
+                Err(other) => last = other,
+            }
+        }
+    }
+
+    /// Records what was fetched (a pin stays), as the latest fetch under
+    /// the repository's upstream now, whatever is there.
     pub fn cache_put(&self, repo: &str, r: &CacheRow) -> Result<()> {
         let id = self.repo_id(repo)?;
+        let seq = self.next_seq();
         self.db().write(|tx| {
             tx.execute(
-                "INSERT INTO cache (repo, path, kind, sha256, size, content_type, etag, last_modified, fetched, used, pinned, name, version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12)
+                "INSERT INTO cache (repo, path, kind, sha256, size, content_type, etag, last_modified,
+                   fetched, used, pinned, name, version, seq, gen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13,
+                   (SELECT upstream_gen FROM repos WHERE id = ?1))
                  ON CONFLICT(repo, path) DO UPDATE SET kind = excluded.kind, sha256 = excluded.sha256,
                    size = excluded.size, content_type = excluded.content_type, etag = excluded.etag,
                    last_modified = excluded.last_modified, fetched = excluded.fetched,
-                   used = excluded.used, name = excluded.name, version = excluded.version",
+                   used = excluded.used, name = excluded.name, version = excluded.version,
+                   seq = excluded.seq, gen = excluded.gen",
                 params![
                     id,
                     r.path,
@@ -164,24 +297,109 @@ impl Engine {
                     r.fetched,
                     r.used,
                     r.name,
-                    r.version
+                    r.version,
+                    seq
                 ],
             )
         })?;
         Ok(())
     }
 
-    /// Puts rows back as they were (a pin and when they were used
-    /// included), over any of the same paths: a dump's, taken in again.
-    pub fn cache_restore(&self, repo: &str, rows: &[CacheRow]) -> Result<()> {
+    /// Keeps what fetch `seq` of repository `repo` brought, sent while
+    /// its upstream generation was `upstream_gen`: `row`, and in the same
+    /// transaction the rows `also` its answer names by their content (an
+    /// OCI tag's manifest at its digest). All or nothing: nothing when the
+    /// upstream changed since ([`Commit::Stale`]), or when a later fetch's
+    /// row is at `row`'s path or other bytes at one of `also`'s
+    /// ([`Commit::Newer`]). A row of `also` a later fetch already kept,
+    /// with the same bytes, stays as it is. A pin stays.
+    pub fn cache_commit(
+        &self,
+        repo: i64,
+        upstream_gen: i64,
+        seq: i64,
+        row: &CacheRow,
+        also: &[CacheRow],
+    ) -> Result<Commit> {
+        let done = self.db().write(|tx| {
+            if !live(tx, repo, upstream_gen)? {
+                return Err(Refused::Not(Commit::Stale));
+            }
+            if upsert(tx, repo, upstream_gen, seq, row, false)? == 0 {
+                return Err(Refused::Not(Commit::Newer));
+            }
+            for d in also {
+                if upsert(tx, repo, upstream_gen, seq, d, true)? == 0 {
+                    let there: Option<Digest> = tx.query_row(
+                        "SELECT sha256 FROM cache WHERE repo = ?1 AND path = ?2",
+                        params![repo, d.path],
+                        |r| r.get(0),
+                    )?;
+                    if there.is_some() && there != d.sha256 {
+                        return Err(Refused::Not(Commit::Newer));
+                    }
+                }
+            }
+            Ok(Commit::Kept)
+        });
+        match done {
+            Ok(c) => {
+                // A fetch sent after is later, whoever gave this one.
+                self.seq.fetch_max(seq, Ordering::AcqRel);
+                Ok(c)
+            }
+            Err(Refused::Not(c)) => Ok(c),
+            Err(Refused::Db(e)) => Err(e.into()),
+        }
+    }
+
+    /// The upstream found the row at `path` unchanged (a 304) for fetch
+    /// `seq`, sent under `upstream_gen`: fresh again from `fetched`, if
+    /// the row is the one that fetch validated (its bytes `validated`),
+    /// of that upstream generation and from an earlier fetch.
+    pub fn cache_renew(
+        &self,
+        repo: i64,
+        upstream_gen: i64,
+        seq: i64,
+        path: &str,
+        validated: Option<&Digest>,
+        fetched: i64,
+    ) -> Result<Commit> {
+        let done = self.db().write(|tx| {
+            if !live(tx, repo, upstream_gen)? {
+                return Ok(Commit::Stale);
+            }
+            let n = tx.execute(
+                "UPDATE cache SET fetched = ?6, seq = ?4
+                 WHERE repo = ?1 AND path = ?2 AND gen = ?3 AND seq < ?4 AND sha256 IS ?5",
+                params![repo, path, upstream_gen, seq, validated, fetched],
+            )?;
+            Ok::<_, rusqlite::Error>(if n == 0 { Commit::Newer } else { Commit::Kept })
+        })?;
+        if done == Commit::Kept {
+            self.seq.fetch_max(seq, Ordering::AcqRel);
+        }
+        Ok(done)
+    }
+
+    /// Puts rows back as they were (a pin, when they were used and the
+    /// fetch they came from included), over any of the same paths: a
+    /// dump's, taken in again. Fetches sent after are later.
+    pub fn cache_restore(&self, repo: &str, rows: &[Stamped]) -> Result<()> {
         let id = self.repo_id(repo)?;
         self.db().write(|tx| {
             let mut st = tx.prepare_cached(
                 "INSERT OR REPLACE INTO cache (repo, path, kind, sha256, size, content_type, etag,
-                   last_modified, fetched, used, pinned, name, version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                   last_modified, fetched, used, pinned, name, version, seq, gen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
-            for r in rows {
+            for Stamped {
+                row: r,
+                seq,
+                upstream_gen,
+            } in rows
+            {
                 st.execute(params![
                     id,
                     r.path,
@@ -195,11 +413,16 @@ impl Engine {
                     r.used,
                     r.pinned,
                     r.name,
-                    r.version
+                    r.version,
+                    seq,
+                    upstream_gen
                 ])?;
             }
             Ok::<_, rusqlite::Error>(())
         })?;
+        if let Some(last) = rows.iter().map(|s| s.seq).max() {
+            self.seq.fetch_max(last, Ordering::AcqRel);
+        }
         Ok(())
     }
 

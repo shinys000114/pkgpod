@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use pkgpod_base::Digest;
 use pkgpod_base::db::Db;
+use pkgpod_engine::cache::{CacheKind, CacheRow, Commit};
 use pkgpod_engine::format::{NoSigner, OpSpec};
 use pkgpod_engine::settings::Field;
 use pkgpod_engine::tree::{Edit, Entry};
@@ -107,15 +108,20 @@ impl Format for Other {
 
 fn engine() -> (tempfile::TempDir, Engine) {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Db::open(&dir.path().join("pkgpod.db")).unwrap());
-    let e = Engine::open(
+    let e = engine_in(dir.path());
+    (dir, e)
+}
+
+/// The engine on the database in `dir`, as a server opens it.
+fn engine_in(dir: &std::path::Path) -> Engine {
+    let db = Arc::new(Db::open(&dir.join("pkgpod.db")).unwrap());
+    Engine::open(
         db,
-        &dir.path().join("main"),
+        &dir.join("main"),
         vec![Arc::new(Toy), Arc::new(Other)],
         Arc::new(NoSigner),
     )
-    .unwrap();
-    (dir, e)
+    .unwrap()
 }
 
 fn hosted(e: &Engine, name: &str) {
@@ -820,7 +826,6 @@ fn the_check_counts_every_problem() {
 
 #[test]
 fn a_cache_hit_does_not_wait_for_the_writer() {
-    use pkgpod_engine::cache::{CacheKind, CacheRow};
     let (_d, e) = engine();
     e.create_repo(
         NewRepo {
@@ -947,4 +952,294 @@ fn schema_addr_trusted_and_upstream_secrets_go_with_the_repository() {
         e.set_addr_trusted("px", true),
         Err(Error::NotFound(_))
     ));
+}
+
+/// What fetch `seq` of `body` at `path` brings (`Miss`: a 404).
+fn answer(path: &str, kind: CacheKind, body: &str, fetched: i64) -> CacheRow {
+    let miss = kind == CacheKind::Miss;
+    CacheRow {
+        path: path.into(),
+        kind,
+        sha256: (!miss).then(|| Digest::of(body.as_bytes())),
+        size: body.len() as u64,
+        content_type: "text/plain".into(),
+        etag: format!("\"{body}\""),
+        last_modified: String::new(),
+        fetched,
+        used: fetched,
+        pinned: false,
+        name: "hello".into(),
+        version: String::new(),
+    }
+}
+
+/// The bytes kept at `path` (`None`: a miss), and when they were fetched.
+fn kept(e: &Engine, repo: &str, path: &str) -> (Option<Digest>, i64) {
+    let r = e.cache_get(repo, path).unwrap().expect("a row");
+    (r.sha256, r.fetched)
+}
+
+fn sha(body: &str) -> Option<Digest> {
+    Some(Digest::of(body.as_bytes()))
+}
+
+/// C4: A is sent, then B; whichever lands first, B's answer is kept.
+#[test]
+fn schema_c4_the_later_sent_answer_wins_whatever_lands_first() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    let t = pkgpod_base::now();
+    // B lands first; A, abandoned at its cap, lands after.
+    let (a, b) = (e.next_seq(), e.next_seq());
+    assert!(a < b);
+    let (ra, rb) = (
+        answer("one", CacheKind::Meta, "acme 1.0.0", t),
+        answer("one", CacheKind::Meta, "acme 1.0.1", t + 1),
+    );
+    assert_eq!(e.cache_commit(r.id, 0, b, &rb, &[]).unwrap(), Commit::Kept);
+    assert_eq!(e.cache_commit(r.id, 0, a, &ra, &[]).unwrap(), Commit::Newer);
+    assert_eq!(kept(&e, "px", "one"), (sha("acme 1.0.1"), t + 1));
+    // A lands first, then B.
+    let (a, b) = (e.next_seq(), e.next_seq());
+    let (ra, rb) = (
+        answer("two", CacheKind::Meta, "acme 1.0.0", t),
+        answer("two", CacheKind::Meta, "acme 1.0.1", t + 1),
+    );
+    assert_eq!(e.cache_commit(r.id, 0, a, &ra, &[]).unwrap(), Commit::Kept);
+    assert_eq!(e.cache_commit(r.id, 0, b, &rb, &[]).unwrap(), Commit::Kept);
+    assert_eq!(kept(&e, "px", "two"), (sha("acme 1.0.1"), t + 1));
+    // Nor does an answer land twice.
+    assert_eq!(e.cache_commit(r.id, 0, b, &rb, &[]).unwrap(), Commit::Newer);
+}
+
+/// C5: C4 with both answers fetched in one wall-clock second: the
+/// order is the fetches', not their times.
+#[test]
+fn schema_c5_answers_of_one_second_keep_their_order() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    let t = pkgpod_base::now();
+    for (path, b_first) in [("one", true), ("two", false)] {
+        let (a, b) = (e.next_seq(), e.next_seq());
+        assert!(a < b && b - a < 1_000_000, "{a} {b}");
+        let ra = answer(path, CacheKind::Meta, "acme 1.0.0", t);
+        let rb = answer(path, CacheKind::Meta, "acme 1.0.1", t);
+        if b_first {
+            assert_eq!(e.cache_commit(r.id, 0, b, &rb, &[]).unwrap(), Commit::Kept);
+            assert_eq!(e.cache_commit(r.id, 0, a, &ra, &[]).unwrap(), Commit::Newer);
+        } else {
+            assert_eq!(e.cache_commit(r.id, 0, a, &ra, &[]).unwrap(), Commit::Kept);
+            assert_eq!(e.cache_commit(r.id, 0, b, &rb, &[]).unwrap(), Commit::Kept);
+        }
+        assert_eq!(kept(&e, "px", path), (sha("acme 1.0.1"), t), "{path}");
+    }
+}
+
+/// C15: a 404 is kept under the same order: sent before a 200 that
+/// lands first, it does not replace it; sent after, it does.
+#[test]
+fn schema_c15_a_miss_keeps_the_order_of_fetches() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    let t = pkgpod_base::now();
+    let (a, b) = (e.next_seq(), e.next_seq());
+    let found = answer("hello-1.0.0.tgz", CacheKind::File, "hello", t);
+    let gone = answer("hello-1.0.0.tgz", CacheKind::Miss, "", t);
+    assert_eq!(
+        e.cache_commit(r.id, 0, b, &found, &[]).unwrap(),
+        Commit::Kept
+    );
+    assert_eq!(
+        e.cache_commit(r.id, 0, a, &gone, &[]).unwrap(),
+        Commit::Newer
+    );
+    assert_eq!(kept(&e, "px", "hello-1.0.0.tgz").0, sha("hello"));
+    let c = e.next_seq();
+    assert_eq!(
+        e.cache_commit(r.id, 0, c, &gone, &[]).unwrap(),
+        Commit::Kept
+    );
+    let row = e.cache_get("px", "hello-1.0.0.tgz").unwrap().unwrap();
+    assert_eq!((row.kind, row.sha256), (CacheKind::Miss, None));
+}
+
+/// C24: a fetch's place is after every row kept, in the process and
+/// after a restart with the clock set back an hour.
+#[test]
+fn schema_c24_seq_stays_monotonic_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine_in(dir.path());
+    let r = proxy(&e, "px");
+    let mut last = 0;
+    for _ in 0..10_000 {
+        let s = e.next_seq();
+        assert!(s > last, "{s} after {last}");
+        last = s;
+    }
+    // Kept while the clock was an hour ahead of the one now.
+    let s = last + 3_600_000_000;
+    let row = answer("one", CacheKind::Meta, "acme 1.0.0", pkgpod_base::now());
+    assert_eq!(e.cache_commit(r.id, 0, s, &row, &[]).unwrap(), Commit::Kept);
+    assert!(e.next_seq() > s);
+    drop(e);
+    let e = engine_in(dir.path());
+    let n = e.next_seq();
+    assert!(n > s, "{n} after {s}");
+    assert!(e.next_seq() > n);
+    let row = answer("one", CacheKind::Meta, "acme 1.0.1", pkgpod_base::now());
+    assert_eq!(e.cache_commit(r.id, 0, n, &row, &[]).unwrap(), Commit::Kept);
+}
+
+/// C6: a 304 renews only the row it validated, of its upstream, from
+/// an earlier fetch.
+#[test]
+fn schema_c6_a_304_renews_only_the_row_it_validated() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    let (s1, s2, s3) = (e.next_seq(), e.next_seq(), e.next_seq());
+    let x = answer("m", CacheKind::Meta, "acme 1.0.0", 100);
+    let y = answer("m", CacheKind::Meta, "acme 1.0.1", 101);
+    assert_eq!(e.cache_commit(r.id, 0, s1, &x, &[]).unwrap(), Commit::Kept);
+    // s2 asks whether x changed; s3 brings y first.
+    assert_eq!(e.cache_commit(r.id, 0, s3, &y, &[]).unwrap(), Commit::Kept);
+    let renew = |seq, v: &CacheRow, at| {
+        e.cache_renew(r.id, 0, seq, "m", v.sha256.as_ref(), at)
+            .unwrap()
+    };
+    assert_eq!(renew(s2, &x, 200), Commit::Newer);
+    assert_eq!(kept(&e, "px", "m"), (y.sha256, 101));
+    // A later 304 for y: fresh again; one for x's bytes never renews y.
+    assert_eq!(renew(e.next_seq(), &y, 300), Commit::Kept);
+    assert_eq!(kept(&e, "px", "m"), (y.sha256, 300));
+    assert_eq!(renew(e.next_seq(), &x, 400), Commit::Newer);
+    assert_eq!(kept(&e, "px", "m"), (y.sha256, 300));
+    // Nothing there: nothing renewed.
+    let none = e.cache_renew(r.id, 0, e.next_seq(), "n", y.sha256.as_ref(), 500);
+    assert_eq!(none.unwrap(), Commit::Newer);
+}
+
+/// Another upstream raises the generation, and nothing else does: an
+/// answer sent before is neither kept nor renews; what is kept stays
+/// (the caller forgets it); the new upstream's answers replace it.
+#[test]
+fn schema_an_answer_from_an_earlier_upstream_is_not_kept() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    let gen_of = |e: &Engine| e.upstream_gen(r.id).unwrap();
+    assert_eq!(gen_of(&e), 0);
+    let (s1, s2) = (e.next_seq(), e.next_seq());
+    let old = answer("m", CacheKind::Meta, "acme 1.0.0", 100);
+    assert_eq!(
+        e.cache_commit(r.id, 0, s2, &old, &[]).unwrap(),
+        Commit::Kept
+    );
+    e.update_settings("px", &json!({"metadata_minutes": 5}))
+        .unwrap();
+    assert_eq!(gen_of(&e), 0, "the same upstream");
+    let s3 = e.next_seq();
+    e.update_settings("px", &json!({"upstream": "https://other.example.org/"}))
+        .unwrap();
+    assert_eq!(gen_of(&e), 1);
+    let late = answer("m", CacheKind::Meta, "acme 2.0.0", 200);
+    assert_eq!(
+        e.cache_commit(r.id, 0, s3, &late, &[]).unwrap(),
+        Commit::Stale
+    );
+    let renewed = e.cache_renew(r.id, 0, s3, "m", old.sha256.as_ref(), 200);
+    assert_eq!(renewed.unwrap(), Commit::Stale);
+    assert_eq!(kept(&e, "px", "m"), (old.sha256, 100));
+    // The new upstream's answer, though its fetch's place is before the
+    // old row's (sent before the old one's answer landed).
+    let new = answer("m", CacheKind::Meta, "acme 3.0.0", 300);
+    assert_eq!(
+        e.cache_commit(r.id, 1, s1, &new, &[]).unwrap(),
+        Commit::Kept
+    );
+    assert_eq!(kept(&e, "px", "m"), (new.sha256, 300));
+    // Saved again unchanged: the same generation.
+    e.update_settings("px", &json!({"upstream": "https://other.example.org/"}))
+        .unwrap();
+    assert_eq!(gen_of(&e), 1);
+    // A deleted repository keeps nothing.
+    e.delete_repo("px").unwrap();
+    let s = e.next_seq();
+    assert_eq!(
+        e.cache_commit(r.id, 1, s, &new, &[]).unwrap(),
+        Commit::Stale
+    );
+}
+
+/// C18 in the engine: the rows an answer names by content commit with
+/// it or not at all, and never over other bytes.
+#[test]
+fn schema_rows_named_by_content_commit_with_their_answer() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    let (tag, dig) = ("app/manifests/1.0", "app/manifests/sha256-one");
+    let one = answer(tag, CacheKind::Meta, "manifest one", 100);
+    let one_dig = answer(dig, CacheKind::File, "manifest one", 100);
+    let s = e.next_seq();
+    let got = e.cache_commit(r.id, 0, s, &one, std::slice::from_ref(&one_dig));
+    assert_eq!(got.unwrap(), Commit::Kept);
+    assert_eq!(kept(&e, "px", dig).0, sha("manifest one"));
+    // Other bytes at the digest's path: neither row is written.
+    let two = answer(tag, CacheKind::Meta, "manifest two", 200);
+    let wrong = answer(dig, CacheKind::File, "manifest two", 200);
+    let s = e.next_seq();
+    assert_eq!(
+        e.cache_commit(r.id, 0, s, &two, &[wrong]).unwrap(),
+        Commit::Newer
+    );
+    assert_eq!(kept(&e, "px", tag), (sha("manifest one"), 100));
+    assert_eq!(kept(&e, "px", dig), (sha("manifest one"), 100));
+    // The digest kept by a later fetch, the same bytes: the tag commits,
+    // the digest's row stays the later one's.
+    let (s1, s2) = (e.next_seq(), e.next_seq());
+    let later = answer(dig, CacheKind::File, "manifest one", 300);
+    assert_eq!(
+        e.cache_commit(r.id, 0, s2, &later, &[]).unwrap(),
+        Commit::Kept
+    );
+    let again = answer(tag, CacheKind::Meta, "manifest one", 250);
+    let got = e.cache_commit(r.id, 0, s1, &again, &[one_dig]);
+    assert_eq!(got.unwrap(), Commit::Kept);
+    assert_eq!(kept(&e, "px", tag), (sha("manifest one"), 250));
+    assert_eq!(kept(&e, "px", dig), (sha("manifest one"), 300));
+}
+
+/// Until the fetch coordinator keeps rows, a put is the latest fetch,
+/// under the upstream now; a pin stays through either.
+#[test]
+fn schema_a_put_is_the_latest_fetch() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    let gens = |e: &Engine| -> Vec<i64> {
+        e.db()
+            .read(|c| {
+                c.prepare("SELECT gen FROM cache ORDER BY path")?
+                    .query_map([], |x| x.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()
+            })
+            .unwrap()
+    };
+    let s = e.next_seq();
+    e.cache_put("px", &answer("a", CacheKind::File, "hello", 100))
+        .unwrap();
+    e.cache_pin("px", &["a".into()], true).unwrap();
+    let late = answer("a", CacheKind::File, "acme", 200);
+    assert_eq!(
+        e.cache_commit(r.id, 0, s, &late, &[]).unwrap(),
+        Commit::Newer
+    );
+    let s = e.next_seq();
+    assert_eq!(
+        e.cache_commit(r.id, 0, s, &late, &[]).unwrap(),
+        Commit::Kept
+    );
+    assert!(e.cache_get("px", "a").unwrap().unwrap().pinned);
+    e.update_settings("px", &json!({"upstream": "https://other.example.org/"}))
+        .unwrap();
+    e.cache_put("px", &answer("b", CacheKind::Meta, "acme", 300))
+        .unwrap();
+    assert_eq!(gens(&e), [0, 1]);
 }
