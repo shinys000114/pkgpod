@@ -427,10 +427,12 @@ upstream `config.json` 64 KiB, a maven checksum 4 KiB); past it the
 body is read no further and nothing is kept. Maven's `.sha1` beside a
 file is peeked at (`ProxyCx::peek`): what a request for it kept, while
 fresh, else a side fetch the coordinator runs once for all who peek at
-it, kept nowhere. Names in `exclude` are never asked for upstream. A
-files proxy renews its files as metadata (a file server replaces files
-under the same name), lists directories from the upstream's HTML
-listings, and streams a file not kept yet to the client as the
+it, kept nowhere. A side fetch (so too a fallback's document that says
+where a file is, `FallbackCx::get`) is held in memory, so it reads
+4 MiB at most (`MAX_LOCATE`). Names in `exclude` are never asked for
+upstream. A files proxy renews its files as metadata (a file server
+replaces files under the same name), lists directories from the
+upstream's HTML listings, and streams a file not kept yet to the client as the
 coordinator stores it. In the engine, a change of a proxy's
 upstream raises its `upstream_gen` in the same transaction, and each
 cache row records the fetch it came from: its

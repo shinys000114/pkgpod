@@ -9,7 +9,8 @@
 //! kept as a miss. A file whose digest is expected comes from the
 //! proxy's fallbacks in turn where the upstream fails so ([`falls_back`]):
 //! each is an attempt, whose followers are cut off as the next starts.
-//! A side fetch is asked the same way and kept nowhere.
+//! A side fetch is asked the same way, read into memory (a few MiB at
+//! most, [`super::SIDE_MAX`]) and kept nowhere.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};

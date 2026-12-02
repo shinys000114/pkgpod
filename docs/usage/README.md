@@ -276,7 +276,8 @@ sparse index as the upstream is; for pypi where the fallback's project
 page says (asked in PEP 691 JSON), a fallback being an index as the
 upstream is; for OCI the same image under the fallback registry's name.
 What a fallback's `config.json` or page says is read for that alone,
-kept nowhere and served to no one. go and files proxies take no
+4 MiB of it at most (a larger page finds no file there), kept nowhere
+and served to no one. go and files proxies take no
 fallbacks (their files' digests are not known before they are fetched),
 and a proxy of theirs given some is refused. A fallback is reached as
 the upstream is (below), and is sent the proxy's upstream secret for

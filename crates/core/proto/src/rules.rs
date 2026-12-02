@@ -50,6 +50,12 @@ pub const MAX_FILE: u64 = 4 << 30;
 /// `.sha1` beside a file.
 pub const MAX_PEEK: u64 = 4 << 10;
 
+/// Largest document a format's rules read at a fallback to find a file
+/// there ([`FallbackCx::get`]: pypi's project page): read whole into
+/// memory and kept nowhere, so far below a document's [`MAX_META`]. A
+/// larger one finds nothing there.
+pub const MAX_LOCATE: u64 = 4 << 20;
+
 /// The most a proxy fetches of `kind`, where its format's rules say no
 /// other ([`ProxyRules::limit`]): a document [`MAX_META`], a file
 /// [`MAX_FILE`].
@@ -98,8 +104,9 @@ pub trait FallbackCx: Send + Sync {
     /// proxy's upstream is.
     fn base(&self) -> &str;
     /// The bytes at `url` there (asked in `accept`, at most `limit` of
-    /// them), kept nowhere and served to no one: what says where its
-    /// files are. `None` where it has none or they could not be had.
+    /// them, and never more than [`MAX_LOCATE`]), kept nowhere and
+    /// served to no one: what says where its files are. `None` where it
+    /// has none or they could not be had.
     fn get<'a>(
         &'a self,
         url: &'a str,

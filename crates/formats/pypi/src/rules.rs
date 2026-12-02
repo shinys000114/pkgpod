@@ -13,7 +13,7 @@ use pkgpod_base::percent::{percent_decode, percent_encode};
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::body::Response;
 use pkgpod_proto::rules::{
-    Asked, BoxFuture, Doc, Expect, FallbackCx, GroupAsk, GroupRules, MAX_META, Made, ProxyCx,
+    Asked, BoxFuture, Doc, Expect, FallbackCx, GroupAsk, GroupRules, MAX_LOCATE, Made, ProxyCx,
     ProxyRules,
 };
 use serde_json::{Value, json};
@@ -350,7 +350,7 @@ impl ProxyRules for Rules {
                 return None;
             }
             let doc_url = format!("{}{}/", cx.base(), percent_encode(&a.name));
-            let b = cx.get(&doc_url, Some(crate::JSON_TYPE), MAX_META).await?;
+            let b = cx.get(&doc_url, Some(crate::JSON_TYPE), MAX_LOCATE).await?;
             let v: Value = serde_json::from_slice(&b).ok()?;
             let mut there = a.clone();
             file(&mut there, &v, &doc_url).then_some(())?;
@@ -1089,11 +1089,11 @@ mod tests {
     }
 
     /// A fallback at `base` whose every document is `doc` (none: none),
-    /// noting what it was asked, in what.
+    /// noting what it was asked, in what, and how much at most.
     struct Fb {
         base: &'static str,
         doc: Option<Vec<u8>>,
-        asked: std::sync::Mutex<Vec<(String, Option<&'static str>)>>,
+        asked: std::sync::Mutex<Vec<(String, Option<&'static str>, u64)>>,
     }
 
     impl pkgpod_proto::rules::FallbackCx for Fb {
@@ -1105,9 +1105,12 @@ mod tests {
             &'a self,
             url: &'a str,
             accept: Option<&'static str>,
-            _limit: u64,
+            limit: u64,
         ) -> BoxFuture<'a, Option<Vec<u8>>> {
-            self.asked.lock().unwrap().push((url.to_string(), accept));
+            self.asked
+                .lock()
+                .unwrap()
+                .push((url.to_string(), accept, limit));
             let doc = self.doc.clone();
             Box::pin(async move { doc })
         }
@@ -1132,9 +1135,9 @@ mod tests {
     }
 
     /// A fallback is an index: a file is where its project's page there
-    /// (asked in PEP 691 JSON) says the file of its name is, resolved
-    /// against that page; none where the page has no such file, or is
-    /// not there. Fallbacks are taken.
+    /// (asked in PEP 691 JSON, a few MiB of it at most) says the file of
+    /// its name is, resolved against that page; none where the page has
+    /// no such file, or is not there. Fallbacks are taken.
     #[test]
     fn fallback_a_file_is_where_the_fallback_s_page_says() {
         let page = br#"{"files":[{"filename":"hello-1.0.0.tar.gz","url":"../../files/hello/hello-1.0.0.tar.gz#sha256=00","hashes":{"sha256":"00"}}]}"#;
@@ -1149,7 +1152,8 @@ mod tests {
             *at.asked.lock().unwrap(),
             [(
                 "http://127.0.0.1:9/pypi/simple/hello/".to_string(),
-                Some(crate::JSON_TYPE)
+                Some(crate::JSON_TYPE),
+                MAX_LOCATE
             )]
         );
         let other = classify(&v(&["files", "hello", "hello-2.0.0.tar.gz"])).unwrap();

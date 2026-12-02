@@ -1750,6 +1750,38 @@ async fn fetch_side_is_asked_once_and_kept_nowhere() {
     w.assert_empty();
 }
 
+/// A side fetch is held in memory: a few MiB at most, whatever it is
+/// asked for (a fallback's project page asked with a document's limit).
+/// A length said over that reads none of it; a body that goes past it
+/// is cut there.
+#[tokio::test(start_paused = true)]
+async fn fetch_side_is_held_to_a_few_mib() {
+    let w = world();
+    let most = SIDE_MAX as usize;
+    let mut chunked = Reply::new(200);
+    for _ in 0..5 {
+        chunked = chunked.part(&body(most / 4));
+    }
+    w.stub.queue([
+        Reply::ok(&body(most)),
+        Reply::new(200).len(SIDE_MAX + 1).then(Part::Hang),
+        chunked,
+    ]);
+    let ask = |p: &str| w.c.side(Key::get(1, 0, p), at(p), None, MAX_META);
+    assert_eq!(ask("whole").await.unwrap().unwrap().len(), most);
+    let read = || w.stub.counts.read.load(Ordering::SeqCst);
+    assert_eq!(read(), SIDE_MAX);
+    for p in ["said", "chunked"] {
+        let f = ask(p).await.unwrap_err();
+        assert!(matches!(f, Fault::Upstream(Failure::Unusable, _)), "{f:?}");
+    }
+    // None of the one said too long; of the other, up to its part that
+    // went past.
+    assert_eq!(read(), SIDE_MAX + SIDE_MAX + SIDE_MAX / 4);
+    assert!(w.fake.log().is_empty());
+    w.assert_empty();
+}
+
 /// An upstream origin is asked by so many flights at once at most; the
 /// next waits for one of them.
 #[tokio::test(start_paused = true)]

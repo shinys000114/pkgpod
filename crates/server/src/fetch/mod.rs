@@ -57,7 +57,7 @@ use pkgpod_base::store::Store;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
 use pkgpod_proto::Failed;
 use pkgpod_proto::fetch::{self, Answer, Fault, Follower, Key, Upstream, Verb, Want};
-use pkgpod_proto::rules::{Failure, MAX_META};
+use pkgpod_proto::rules::{Failure, MAX_LOCATE, MAX_META};
 use tokio::sync::Semaphore;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
@@ -88,6 +88,10 @@ const PER_ORIGIN: usize = 32;
 /// that go on, of one proxy and in all (another left so is aborted).
 const DETACHED_PER_REPO: usize = 8;
 const DETACHED_ALL: usize = 64;
+/// The most a side fetch reads, whatever it is asked for: it holds
+/// what it reads in memory (a fallback's document that says where a
+/// file is, [`MAX_LOCATE`] at most; a `.sha1`, far less).
+const SIDE_MAX: u64 = MAX_LOCATE;
 /// How long a source a file failed to come from (the upstream or a
 /// fallback, [`flight::falls_back`]) is asked after the others.
 const REST: Duration = Duration::from_secs(300);
@@ -633,9 +637,10 @@ impl Coordinator {
 
     /// The bytes the upstream answers a GET of `key` with (where it
     /// answers 2xx; `None` where it has nothing there, 404 or 410), asked
-    /// in `accept`, at most `limit` of them: asked once for all who ask
-    /// meanwhile, kept nowhere (maven's `.sha1` beside a file, what says
-    /// where a fallback's files are).
+    /// in `accept`, at most `limit` of them and never more than
+    /// [`SIDE_MAX`], as they are held in memory: asked once for all who
+    /// ask meanwhile, kept nowhere (maven's `.sha1` beside a file, what
+    /// says where a fallback's files are).
     pub async fn side(
         &self,
         key: Key,
@@ -660,6 +665,7 @@ impl Coordinator {
         };
         let mut rx = side.subscribe();
         if start {
+            let limit = limit.min(SIDE_MAX);
             let landing = flight::SideLanding::new(inner.clone(), side.clone());
             let task = flight::run_side(inner.clone(), side.clone(), from, accept, limit, landing);
             if let Some(h) = self.spawn(task) {
