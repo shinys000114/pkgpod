@@ -199,6 +199,32 @@ then with its count at most every ten seconds. The API refuses writes
 a browser sends from another site (by `Origin` and `Sec-Fetch-Site`),
 as the serving listeners do.
 
+Fetches from elsewhere: every fetch the server makes (proxies, mirrors'
+syncs, imports, webhooks, OIDC issuers' keys) goes out held to what it
+may reach. An address someone other than a server admin set (a proxy's
+upstream or a mirror's source a repository admin set, an import a
+writer started) reaches public addresses and what the server's
+`upstream_allow` lists (host names, `*.suffix`, networks, addresses),
+and is refused as it is set (403) when its host is, or resolves only
+to, another; one a server admin set may be on an internal network (the
+loopback, private networks), on its own host only: the URLs a proxy's
+documents name and the hosts redirects go to are held to public reach.
+A cloud metadata service is reached only where `upstream_allow` lists
+its own address. A name is checked by the addresses it resolves to as
+each connection is made; redirects stop after five and never go from
+https to http. Whether a server admin set an address is kept with it
+(`address_trusted` in `repo show --json`): saved again as it is, it
+keeps its trust, and a server admin trusts one as it is with `repo set
+--trust-address` (the API's `trust_address: true`). `HTTP_PROXY`,
+`HTTPS_PROXY` and `ALL_PROXY` are never used: the server setting
+`egress_proxy` sends every HTTP fetch through a proxy, and what a fetch
+may reach is then checked by its host name alone. rsync is run against
+the address checked, with no environment but `PATH`. Addresses are read
+once, as they are set, and kept in a normal form, which `repo show`
+gives back; `admin import` reads a dump's again, takes nothing in when
+it refuses one (naming each), and prints the repositories whose address
+is on an internal network that `upstream_allow` does not list.
+
 The API and the CLI:
 
 - A list cut at its limit says so: `x-pkgpod-more: true` on a
@@ -477,7 +503,8 @@ Operations:
   files, and is forgotten when the upstream changes (what a fetch from
   the old one brings in after that is not kept). In a group after
   hosted repositories, a proxy answers for what they do not have.
-  Upstreams take no credentials yet. Per format:
+  A proxy of a private registry logs in with an upstream secret
+  (below). Per format:
   - Go: a module's list and @latest are metadata; .info, .mod, .zip
     files.
   - Maven: maven-metadata.xml and a SNAPSHOT's files are metadata; a
@@ -510,6 +537,40 @@ Operations:
   `/usr/share/doc/pkgpod`), all from the CI run that tested them;
   `cargo deny` checks the dependencies' advisories and licences first.
   `SECURITY.md` says how to report a vulnerability.
+
+Proxies fetch through one coordinator: requests for the same document
+or file at once share one fetch, which goes on when they leave (for
+files, up to eight such fetches for each proxy and 64 in all); of two
+answers the one asked for later is kept, whichever lands first; a new
+`upstream` stops the old one's fetches, and nothing they bring is kept.
+A document is read up to 256 MiB, a file up to 4 GiB, cargo's
+`config.json` up to 64 KiB and a maven `.sha1` up to 4 KiB; a fetch
+waits a minute for headers and for each next bytes, with at most 32
+connections to one origin. A proxy of a private registry logs in with
+an upstream secret (`pkgpod repo secret <proxy> set basic|bearer`,
+`/api/v1/repos/<repo>/secrets`): Basic or Bearer for one origin, sent
+to that origin alone, written and never shown again (its origin, kind,
+who set it and when are), sealed with `<data_dir>/secrets.key`, which
+backups hold; `admin export` leaves the secrets and the key out, and
+`admin import` prints the commands that set them again.
+
+An OCI proxy fetches the same way: a layer not kept yet is streamed to
+its clients while it is kept, and a HEAD of one asks the registry's
+HEAD alone. It reads its registry's answer as one of three: there; not
+there (a 404: a 404 or 410, an error code that says unknown, or, to a
+proxy without a secret, a 401 or 403 that says `DENIED` or
+`UNAUTHORIZED`); or not asked (a 502, unless a tag's manifest is kept).
+What it could not store is a 500 (507 on a full disk), and a reference
+neither a tag nor a digest is refused (400) before anything is sent. It
+reads a manifest up to 4 MiB, a blob up to 16 GiB and a token reply up
+to 64 KiB, sends a Basic secret to a token realm only of the registry's
+own registrable domain (by the public suffix list: Docker Hub's
+`auth.docker.io`), never from https to http, asks a realm elsewhere for
+an anonymous token, and keeps its tokens for its upstream and secret as
+they are. In an OCI group, a proxy whose registry could not be asked
+ends the search for a tag with its 502; for a digest, the next member
+is asked, and the group answers 502 only when no member has it and a
+proxy failed.
 
 Before 0.1.0 is tagged, to decide: whether `/api/v1` is under the same
 promise as the data, or may still change.
