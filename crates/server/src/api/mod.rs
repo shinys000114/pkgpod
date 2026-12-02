@@ -991,6 +991,8 @@ pub(crate) async fn repo_patch(
         // Through the change, its republish and its audit row: they are
         // the repository's checked, and so are the members checked.
         let _held = app.hold_names();
+        // Before anything the change is computed from is read.
+        let _settings = app.hold_settings(&repo);
         // A member's admin may take it out of a group whose admin it is
         // not (group::leaving); any other change by one who is not the
         // repository's admin is refused as it was.
@@ -1048,6 +1050,8 @@ pub(crate) async fn repo_patch(
         if r0.kind == Kind::Proxy {
             crate::serving::proxy::check_settings(&r0.format, &req.settings)?;
         }
+        #[cfg(test)]
+        app.before_settings_write(&repo);
         let mut r = app.engine.update_settings(&repo, &req.settings)?;
         // Settings may change what is published (Release fields, key);
         // a republish that fails takes the change back.

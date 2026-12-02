@@ -18,9 +18,9 @@ pub mod serving;
 mod console;
 mod web;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -136,6 +136,9 @@ pub struct App {
     /// shared from a check of a caller's rights on a repository by its
     /// name through what the rights allow ([`App::hold_names`]).
     names: RwLock<()>,
+    /// Repositories whose settings a change holds, and the wake of the
+    /// changes waiting for one ([`App::hold_settings`]).
+    changing: (Mutex<HashSet<String>>, Condvar),
     cache: Mutex<Cache>,
     /// Tests: called with a repository's name once a caller's rights on
     /// it are found enough ([`App::repo_for`]), before what they allow.
@@ -145,6 +148,16 @@ pub struct App {
     /// it is made, before its row is written ([`App::after_change`]).
     #[cfg(test)]
     changed: Mutex<Option<Checked>>,
+    /// Tests: called with a repository's name once a change of its
+    /// settings has read what it changes, before it writes
+    /// ([`App::before_settings_write`]).
+    #[cfg(test)]
+    settings_read: Mutex<Option<Checked>>,
+    /// Tests: called with a repository's name when a change of its
+    /// settings waits for another's ([`App::hold_settings`]), with the
+    /// held ones locked.
+    #[cfg(test)]
+    settings_waits: Mutex<Option<Checked>>,
 }
 
 #[cfg(test)]
@@ -155,6 +168,22 @@ type Checked = Arc<dyn Fn(&str) + Send + Sync>;
 /// start ([`jobs::start`]).
 pub struct Names<'a> {
     _held: RwLockReadGuard<'a, ()>,
+}
+
+/// A repository's settings held by one change ([`App::hold_settings`]).
+pub struct SettingsHeld<'a> {
+    app: &'a App,
+    repo: String,
+}
+
+impl Drop for SettingsHeld<'_> {
+    fn drop(&mut self) {
+        let (held, freed) = &self.app.changing;
+        held.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.repo);
+        freed.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -223,11 +252,16 @@ impl App {
             oidc: oidc::Verifier::default(),
             started: pkgpod_base::now(),
             names: RwLock::new(()),
+            changing: (Mutex::new(HashSet::new()), Condvar::new()),
             cache: Mutex::new(Cache::default()),
             #[cfg(test)]
             checked: Mutex::new(None),
             #[cfg(test)]
             changed: Mutex::new(None),
+            #[cfg(test)]
+            settings_read: Mutex::new(None),
+            #[cfg(test)]
+            settings_waits: Mutex::new(None),
         }))
     }
 
@@ -308,9 +342,60 @@ impl App {
     /// meanwhile, whose admins are others. Kept only through work that
     /// waits for no other request, and never taken again while held: a
     /// create or delete waiting for the names keeps others from them.
+    /// (A change of settings waits for one of the same repository's
+    /// under way, which waits for none: [`App::hold_settings`].)
     pub fn hold_names(&self) -> Names<'_> {
         Names {
             _held: self.names.read().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
+    /// Holds repository `repo`'s settings for one change: another change
+    /// of them waits until the guard is dropped. A change computes what
+    /// it writes from what is stored (the settings it merges into, a
+    /// group's members as a leaver is shown them, which members are new
+    /// and so checked), so it takes this before it reads them and keeps
+    /// it through its write, a republish and the write's undoing: no
+    /// change made meanwhile is written over, nor a member taken out
+    /// meanwhile put back unchecked. Taken with the names held
+    /// ([`App::hold_names`]), never the other way round; a create or
+    /// delete, which holds the names alone, writes settings (a group a
+    /// deleted repository leaves) with none of these under way.
+    pub fn hold_settings(&self, repo: &str) -> SettingsHeld<'_> {
+        let (held, freed) = &self.changing;
+        let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+        while held.contains(repo) {
+            #[cfg(test)]
+            {
+                let f = self
+                    .settings_waits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(f) = f {
+                    f(repo)
+                }
+            }
+            held = freed.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        held.insert(repo.to_string());
+        SettingsHeld {
+            app: self,
+            repo: repo.to_string(),
+        }
+    }
+
+    /// Tests: what runs once a change of `repo`'s settings has read what
+    /// it changes, before it writes ([`App::hold_settings`]).
+    #[cfg(test)]
+    pub(crate) fn before_settings_write(&self, repo: &str) {
+        let f = self
+            .settings_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = f {
+            f(repo)
         }
     }
 
@@ -1151,6 +1236,159 @@ mod tests {
             "the deleted hello's admin made the new hello public"
         );
         assert!(!between, "hello deleted and made again during the change");
+    }
+
+    /// hello and acme, files repositories only those granted may read,
+    /// and group g listing hello; dev, hello's admin (and g's with
+    /// `dev_on_g`), and gadm, g's and acme's.
+    fn group_of_hello(app: &App, dev_on_g: bool) -> (auth::Caller, auth::Caller) {
+        for r in ["hello", "acme"] {
+            app.create_repo(new(r, Kind::Hosted, json!({})), "test")
+                .unwrap();
+        }
+        app.create_repo(new("g", Kind::Group, json!({"members": ["hello"]})), "test")
+            .unwrap();
+        let caller = |name: &str, admin_on: &[&str]| {
+            let u = app
+                .auth
+                .create_user(name, &format!("{name}-password"), false)
+                .unwrap();
+            for r in admin_on {
+                app.auth
+                    .grant(r, &format!("user:{name}"), auth::Role::Admin)
+                    .unwrap();
+            }
+            auth::Caller {
+                user: Some(u),
+                scope: None,
+            }
+        };
+        let dev = caller(
+            "dev",
+            if dev_on_g {
+                &["hello", "g"]
+            } else {
+                &["hello"]
+            },
+        );
+        (dev, caller("gadm", &["g", "acme"]))
+    }
+
+    /// The API's change of g's members to `list` by `who`.
+    fn members_of_g(
+        app: &Arc<App>,
+        who: &auth::Caller,
+        list: &[&str],
+    ) -> impl std::future::Future<Output = Result<Json<serde_json::Value>>> + Send + 'static {
+        api::repo_patch(
+            State(app.clone()),
+            Who(who.clone()),
+            Path("g".into()),
+            Json(api::PatchReq {
+                settings: json!({ "members": list }),
+            }),
+        )
+    }
+
+    /// Runs `first`, a change of g's settings, and from its read of what
+    /// it changes to its write starts `then`, another, which waits for it
+    /// having read nothing. Their answers, in that order.
+    async fn settings_race<F, T>(
+        app: &Arc<App>,
+        first: F,
+        then: T,
+    ) -> (Result<serde_json::Value>, Result<serde_json::Value>)
+    where
+        F: std::future::Future<Output = Result<Json<serde_json::Value>>> + Send + 'static,
+        T: std::future::Future<Output = Result<Json<serde_json::Value>>> + Send + 'static,
+    {
+        let (waits_tx, waits) = mpsc::channel();
+        let waits_tx = Mutex::new(waits_tx);
+        *app.settings_waits.lock().unwrap() = Some(Arc::new(move |repo: &str| {
+            let _ = waits_tx.lock().unwrap().send(repo.to_string());
+        }));
+        let then = Mutex::new(Some(then));
+        let waits = Mutex::new(waits);
+        let rt = tokio::runtime::Handle::current();
+        let (started_tx, started) = mpsc::channel();
+        let started_tx = Mutex::new(started_tx);
+        *app.settings_read.lock().unwrap() = Some(Arc::new(move |repo: &str| {
+            let Some(then) = then.lock().unwrap().take() else {
+                return;
+            };
+            assert_eq!(repo, "g");
+            started_tx.lock().unwrap().send(rt.spawn(then)).unwrap();
+            let waited = waits
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the other change waits");
+            assert_eq!(waited, "g");
+        }));
+        let first = tokio::spawn(first).await.unwrap().map(|j| j.0);
+        let then = started
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the other change started between the read and the write")
+            .await
+            .unwrap()
+            .map(|j| j.0);
+        *app.settings_read.lock().unwrap() = None;
+        *app.settings_waits.lock().unwrap() = None;
+        (first, then)
+    }
+
+    /// hello's admin takes it out of g ("leave", having no right on g)
+    /// while g's admin adds acme: the leave waits for the add and takes
+    /// hello out of the list the add wrote, so acme stays in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_race_a_leave_keeps_a_member_added_meanwhile() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let (dev, gadm) = group_of_hello(&app, false);
+        let (added, left) = settings_race(
+            &app,
+            members_of_g(&app, &gadm, &["hello", "acme"]),
+            members_of_g(&app, &dev, &[]),
+        )
+        .await;
+        assert_eq!(
+            added.unwrap()["settings"]["members"],
+            json!(["hello", "acme"])
+        );
+        assert_eq!(
+            left.unwrap(),
+            json!({"name": "g", "format": "files", "kind": "group"})
+        );
+        assert_eq!(
+            app.engine.repo("g").unwrap().setting_list("members"),
+            ["acme"]
+        );
+    }
+
+    /// g's admin sends the members it was shown before hello was taken
+    /// out (by its admin leaving, or as an admin of g too) and adds acme:
+    /// the list waits for that change, and hello in it is then a member
+    /// added, checked as one: g's admin may not read hello, so it is
+    /// refused and hello is not put back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_race_a_list_from_before_hello_left_is_checked_after() {
+        for dev_on_g in [false, true] {
+            let (_d, app) = crate::serving::proxy::tests::app();
+            let (dev, gadm) = group_of_hello(&app, dev_on_g);
+            let (left, added) = settings_race(
+                &app,
+                members_of_g(&app, &dev, &[]),
+                members_of_g(&app, &gadm, &["hello", "acme"]),
+            )
+            .await;
+            left.unwrap();
+            let e = added.unwrap_err();
+            assert!(
+                matches!(e, Error::NotFound(_)) && e.to_string() == "no repository hello",
+                "{dev_on_g}: {e}"
+            );
+            let stored = app.engine.repo("g").unwrap().setting_list("members");
+            assert!(stored.is_empty(), "{dev_on_g}: {stored:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

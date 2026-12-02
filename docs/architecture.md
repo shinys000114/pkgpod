@@ -136,6 +136,14 @@ the common ones (`description`, `urls`, `visibility`, `keep_versions`,
 have them, and the format's own. The console builds its forms from the
 same schema the API checks against.
 
+A change of a repository's settings (the API's `PATCH`, which the
+console and `repo set` use) is made one at a time per repository
+(`App::hold_settings`): from the read of what it is computed from (the
+stored settings, a group's members as a leaving member's admin is
+shown them, which members are new and so checked) through its write
+and republish. A member added meanwhile is not dropped by a leave
+computed before it, nor one taken out meanwhile put back unchecked.
+
 Kinds (`pkgpod_engine::Kind`):
 
 | Kind     | Holds                                   | Versions |
