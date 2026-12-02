@@ -2,14 +2,16 @@
 
 //! What a format's protocol asks of the server it runs in ([`Host`];
 //! a format adds what only it needs), the state of its repositories
-//! the server keeps for it ([`Kv`]) and the caller it answers
-//! ([`Who`]).
+//! the server keeps for it ([`Kv`]), the caller it answers ([`Who`])
+//! and what a request writes through ([`Writes`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use pkgpod_base::Digest;
+use pkgpod_engine::{Cx, Edit, Outcome, RepoInfo, Upload};
+use serde_json::Value;
 
 use crate::body::{Body, Request, Response};
 use crate::{Role, Visibility};
@@ -30,6 +32,35 @@ pub trait Who: Send + Sync {
 
 /// The caller of a request.
 pub type Caller = Arc<dyn Who>;
+
+/// A change of a repository's tree ([`Writes::change`]): it edits the
+/// current tree and says what it did, the version's summary.
+pub type Edits<'a> = Box<dyn FnOnce(&Cx, &mut Edit) -> pkgpod_engine::Result<String> + 'a>;
+
+/// What a request writes into the repository it found, as its caller:
+/// the server hands one out with the request, and a format's protocol
+/// makes its versions through it, not through [`Host::engine`], so
+/// that every write of a request passes one place. Each call writes
+/// into the repository the request found, as
+/// [`pkgpod_engine::Engine::change`] does (once that one is deleted,
+/// [`pkgpod_engine::Error::Deleted`]), and a write that made a version
+/// is recorded under `action`, bound to that repository as
+/// [`Host::audit_in`] records; one that changed nothing (what was there
+/// already) writes no row. The engine's errors come back as they are,
+/// for the format to answer in its words.
+pub trait Writes: Send + Sync {
+    /// The repository written, as the request found it.
+    fn repo(&self) -> &RepoInfo;
+    /// Makes a version of the repository's tree as `f` edits it.
+    /// Blocks.
+    fn change(&self, action: &str, f: Edits<'_>) -> pkgpod_engine::Result<Outcome>;
+    /// Takes in `up`, a file already in the repository's store, as its
+    /// format takes an upload with `params` in. Blocks.
+    fn upload(&self, action: &str, up: &Upload, params: &Value) -> pkgpod_engine::Result<Outcome>;
+}
+
+/// What a request writes through.
+pub type Writer = Arc<dyn Writes>;
 
 /// What every format's protocol asks of the server.
 pub trait Host: Send + Sync {

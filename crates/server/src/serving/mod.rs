@@ -2220,19 +2220,11 @@ async fn put(
     // Into the repository the request found, not one made again under
     // its name since, and so its row: written while that one is there,
     // never in the Activity of one made again.
-    let r = repo.clone();
-    let actor = caller.name().to_string();
+    let w = crate::protocols::writer(&app, &repo, &caller);
     let app2 = app.clone();
     let res = tokio::task::spawn_blocking(move || {
-        app2.engine.check_upload(&r, &params)?;
-        let out = app2.engine.upload(&r, &up, &params, &actor)?;
-        #[cfg(test)]
-        app2.after_change(&r.name);
-        // What changed nothing (already there) is no change to record.
-        if out.version.is_some() {
-            pkgpod_proto::host::Host::audit_in(&*app2, &actor, "upload", &r, &out.summary);
-        }
-        Ok::<_, pkgpod_engine::Error>(out)
+        app2.engine.check_upload(w.repo(), &params)?;
+        w.upload("upload", &up, &params)
     })
     .await;
     match res {

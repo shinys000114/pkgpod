@@ -21,5 +21,7 @@ pub mod pypi;
 pub mod rpm;
 pub mod swift;
 pub mod terraform;
+mod write;
 
 pub use host::who;
+pub use write::writer;
