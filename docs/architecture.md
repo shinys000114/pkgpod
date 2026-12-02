@@ -304,7 +304,8 @@ after that, or one whose client waits to be asked for it (`Expect:
 100-continue`), is not read further, and the refusal says `Connection:
 close`. What any other refusal leaves of a body is read off alike, on
 the serving listeners and the management one, whoever refused it (the
-registry, a format past its body limit, the API), the bytes read
+registry, a format past its body limit or at an endpoint it does not
+offer, as npm's 404 to `npm audit`'s POSTs, the API), the bytes read
 before counting toward the 16 MiB (`serving::drain_refused`).
 Downloads served whole are counted by package, version and day
 (`serving/stats.rs`).

@@ -163,9 +163,6 @@ pub fn query(method: &Method, rel: &[String]) -> bool {
             || rel == ["-", "npm", "v1", "security", "audits", "quick"])
 }
 
-/// The most of a [`query`]'s body read before it is answered.
-const QUERY_BODY: usize = 16 << 20;
-
 /// What npm's registry asks of the server it runs in, besides what
 /// every format does.
 pub trait Host: pkgpod_proto::host::Host {
@@ -188,11 +185,11 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     let rel = a.rel.as_slice();
     // The registry's own endpoints.
     if rel.first().map(String::as_str) == Some("-") {
-        // `npm audit`'s, not offered: its body read first (up to a
-        // limit), else the answer closes the connection under a client
-        // still sending it.
+        // `npm audit`'s, not offered: its body is the server's to read
+        // off, as any refused one's is, within its limits of size and
+        // time (a client sending it slowly holds the connection no
+        // longer).
         if query(&method, rel) {
-            let _ = body::to_bytes(req.into_body(), QUERY_BODY).await;
             return not_found();
         }
         return match (&rel[1..], &method) {

@@ -29376,6 +29376,105 @@ fn drain_a_slow_refused_body_for_a_few_seconds_only() {
     }
 }
 
+/// `npm audit`'s POST, which npm's registry does not offer, is read off
+/// as any refused body is: within the server's limits of size and time.
+/// A body sent slowly gets its 404 after a few seconds at most, the
+/// connection closed, where npm read it to its end, however slowly it
+/// came; one sent whole gets its 404 and keeps its connection. At a
+/// hosted registry as at a group, where the query is the hosted one's.
+#[test]
+fn npm_audit_slow() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let s = Server::start();
+    s.cli(&["repo", "create", "na", "-f", "npm", "-s", "public=true"])
+        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "ng",
+        "-f",
+        "npm",
+        "-k",
+        "group",
+        "-s",
+        "members=na",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    for r in ["na", "ng"] {
+        let audit = format!("POST /{r}/-/npm/v1/security/audits/quick");
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        c.write_all(
+            format!(
+                "{audit} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                1 << 20
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        // 4 KiB every 100 ms: the whole MiB would take 25 s.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mut w, stop2) = (c.try_clone().unwrap(), stop.clone());
+        let writer = std::thread::spawn(move || {
+            for _ in 0..256 {
+                if stop2.load(Ordering::Relaxed) || w.write_all(&[b' '; 4096]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let t = Instant::now();
+        let answer = answer_on(&mut c);
+        let took = t.elapsed();
+        let (closed, more) = closed_after(&mut c);
+        stop.store(true, Ordering::Relaxed);
+        let _ = c.shutdown(std::net::Shutdown::Both);
+        writer.join().unwrap();
+        let (head, body) = answer.unwrap_or_else(|| panic!("{r}: no answer in {took:?}"));
+        assert!(head.starts_with("HTTP/1.1 404 "), "{r}: {head}");
+        assert_eq!(body, br#"{"error":"Not found"}"#, "{r}: {head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\nconnection: close\r\n"),
+            "{r}: answered after {took:?}: {head}"
+        );
+        assert!(took < Duration::from_secs(15), "{r}: {took:?}");
+        assert!(
+            closed && more.is_empty(),
+            "{r}: the connection stayed open: {:?}",
+            String::from_utf8_lossy(&more)
+        );
+        // Sent whole: read off, the connection kept for the next one.
+        let next = "GET /na/-/ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        let (head, next) = refused_then(
+            s.serve_port,
+            "POST",
+            &format!("/{r}/-/npm/v1/security/audits/quick"),
+            "Content-Type: application/json\r\n",
+            &vec![b' '; 1 << 20],
+            next,
+        );
+        let head = head.unwrap_or_else(|| panic!("{r}: no answer"));
+        assert!(head.starts_with("HTTP/1.1 404 "), "{r}: {head}");
+        assert!(
+            !head
+                .to_ascii_lowercase()
+                .contains("\r\nconnection: close\r\n"),
+            "{r}: {head}"
+        );
+        assert!(
+            next.as_ref()
+                .is_some_and(|(h, b)| h.starts_with("HTTP/1.1 200 ") && b == b"{}"),
+            "{r}: the connection's next request: {:?}",
+            next.map(|(h, _)| h)
+        );
+    }
+}
+
 const MINIFORGE_IMAGE: &str = "condaforge/miniforge3:latest";
 const MICROMAMBA_IMAGE: &str = "mambaorg/micromamba:2.3.3";
 
