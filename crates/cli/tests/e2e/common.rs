@@ -1525,11 +1525,15 @@ impl Server {
     /// one), and fails the test if it fails: its output.
     #[track_caller]
     pub(crate) fn pkgpod(&self, args: &str) -> String {
-        let a: Vec<&str> = args.split_whitespace().collect();
-        match self.cli(&a) {
+        match self.try_pkgpod(args) {
             Ok(out) => out,
             Err(e) => panic!("pkgpod {args}: {e}"),
         }
+    }
+
+    /// [`Server::pkgpod`] that may fail: its output, or why it failed.
+    pub(crate) fn try_pkgpod(&self, args: &str) -> Result<String, String> {
+        self.cli(&args.split_whitespace().collect::<Vec<_>>())
     }
 
     /// Makes a repository of `spec`: its name, its format, its kind

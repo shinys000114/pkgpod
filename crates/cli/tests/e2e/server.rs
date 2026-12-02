@@ -29,6 +29,20 @@ pub(crate) fn serve(cfg: &Path, stderr: Stdio) -> Child {
     c.stderr(stderr).spawn().unwrap()
 }
 
+/// `pkgpod admin <args>` of the configuration `cfg`: (ok, output).
+pub(crate) fn admin_of(cfg: &Path, args: &[&str]) -> (bool, String) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_pkgpod"));
+    let o = c.arg("admin").arg("-c").arg(cfg).args(args).output();
+    let o = o.unwrap();
+    let (out, err) = (&o.stdout, &o.stderr);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(out),
+        String::from_utf8_lossy(err)
+    );
+    (o.status.success(), text)
+}
+
 /// One server per data directory: a second one on the same data (on
 /// another address) refuses to start, and leaves the first one's
 /// running job alone.
