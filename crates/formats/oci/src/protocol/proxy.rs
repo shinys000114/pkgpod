@@ -76,9 +76,21 @@ pub fn pin_closure(app: &dyn Host, repo: &str, paths: &[String]) -> Vec<String> 
     out
 }
 
-/// What a proxy's fetch of a manifest brings: its row, kept, or why not
-/// (`None`: the upstream not there, or not in time).
-pub type Fetched = Result<pkgpod_engine::cache::CacheRow, Option<(StatusCode, &'static str)>>;
+/// What a proxy's fetch of a manifest brings: its row, kept, or why not.
+pub type Fetched = Result<pkgpod_engine::cache::CacheRow, Unfetched>;
+
+/// Why a proxy's fetch of a manifest brought none (each failure logged
+/// by then).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Unfetched {
+    /// The upstream has no such manifest.
+    Missing,
+    /// The upstream could not be asked, or what it sent could not be
+    /// used.
+    Failed,
+    /// What it sent could not be kept here: the server's failure.
+    Here(pkgpod_proto::Failed),
+}
 
 /// A manifest's fetch, as the requests for it wait for it.
 pub type Fetch =
@@ -134,8 +146,17 @@ pub(super) fn shared(
 /// ([`Host::upstream_failed`]).
 const UPSTREAM_FAILED: &str = "the proxy's upstream could not be asked";
 
+/// The server's own failure as a proxy's client is told it: 500, or 507
+/// when a disk is full, in words that name nothing (the log has what).
+fn here(f: pkgpod_proto::Failed) -> Response {
+    oci_err(f.status(), "UNKNOWN", f.to_string())
+}
+
 /// A proxy's answer: manifests by tag (metadata) and by digest, and
-/// blobs (files), each checked against its digest.
+/// blobs (files), each checked against its digest. What its upstream
+/// has not is not here (404); where it could not be asked, the proxy's
+/// own 502 ([`UPSTREAM_FAILED`]), unless a tag's manifest is kept; where
+/// what it sent could not be kept, the server's failure (500 or 507).
 pub(super) async fn proxy(
     app: &Arc<dyn Host>,
     r: &RepoInfo,
@@ -265,28 +286,54 @@ pub(super) async fn proxy(
                     // Given up while its path is still held for it (the
                     // client's timeout is an hour, for blobs).
                     let within = std::time::Duration::from_secs(app2.quiet_secs() as u64);
-                    let Some(Ok((body, mt, digest))) = blocking(move || {
+                    let asked = blocking(move || {
                         reg2.state()
                             .upstream
                             .manifest(&name3, &up2.0, &up2.1, &re3, within)
                     })
-                    .await
-                    else {
-                        // The upstream not there, or not in time.
-                        return Err(None);
+                    .await;
+                    let (body, mt, digest) = match asked {
+                        Some(Got::Found(m)) => m,
+                        Some(Got::Missing) => {
+                            // What the tag names now, kept as what it
+                            // named is: nothing (served while the upstream
+                            // is not there; docker asks such tags as it
+                            // pulls, the referrers' `sha256-<hex>`).
+                            if by_tag {
+                                let _ = put(CacheRow {
+                                    path: path2,
+                                    kind: CacheKind::Miss,
+                                    sha256: None,
+                                    size: 0,
+                                    content_type: String::new(),
+                                    etag: String::new(),
+                                    last_modified: String::new(),
+                                    fetched: now,
+                                    used: now,
+                                    pinned: false,
+                                    name: image2,
+                                    version: re2,
+                                })
+                                .await;
+                            }
+                            return Err(Unfetched::Missing);
+                        }
+                        Some(Got::Failed(kind, why)) => {
+                            app2.upstream_failed(&r2.name, kind, &format!("{path2}: {why}"));
+                            return Err(Unfetched::Failed);
+                        }
+                        None => return Err(Unfetched::Here(Default::default())),
                     };
                     let store = r2.store();
-                    let stored = blocking(move || {
-                        let mut inc = store.incoming()?;
-                        std::io::Write::write_all(&mut inc, &body)?;
-                        store.commit(inc, None)
-                    })
-                    .await;
-                    let Some(Ok((sha, size))) = stored else {
-                        return Err(Some((
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "storing the manifest",
-                        )));
+                    let stored = blocking(move || store.put_bytes(&body)).await;
+                    let (sha, size) = match stored {
+                        Some(Ok(kept)) => kept,
+                        Some(Err(e)) => {
+                            let why = format!("{path2}: storing the manifest: {e}");
+                            app2.upstream_failed(&r2.name, Failure::Here, &why);
+                            return Err(Unfetched::Here(pkgpod_proto::Failed { full: e.full() }));
+                        }
+                        None => return Err(Unfetched::Here(Default::default())),
                     };
                     if format!("sha256:{}", sha.hex()) != digest {
                         app2.upstream_failed(
@@ -294,10 +341,7 @@ pub(super) async fn proxy(
                             Failure::Digest,
                             &format!("{path2}: the manifest it sent is not its digest {digest}"),
                         );
-                        return Err(Some((
-                            StatusCode::BAD_GATEWAY,
-                            "the manifest is not its digest",
-                        )));
+                        return Err(Unfetched::Failed);
                     }
                     let kind = if by_tag {
                         CacheKind::Meta
@@ -322,19 +366,32 @@ pub(super) async fn proxy(
                 };
                 let fetch = shared(app, &r.name, &path, fetch);
                 let fetched = match &have {
-                    // What a tag named is kept: not waited for long.
+                    // What a tag named is kept: not waited for long. The
+                    // upstream answered if it said what it has.
                     Some(_) => {
-                        let got = |got: &Option<Fetched>| !matches!(got, None | Some(Err(None)));
+                        let got = |got: &Option<Fetched>| {
+                            matches!(
+                                got,
+                                Some(Ok(_) | Err(Unfetched::Missing | Unfetched::Here(_)))
+                            )
+                        };
                         app.waited(&r.name, &path, fetch, got).await.flatten()
                     }
                     None => fetch.await,
                 };
                 match fetched {
                     Some(Ok(tagged)) => Some(tagged),
-                    Some(Err(Some((st, why)))) => return oci_err(st, "UNKNOWN", why),
-                    // The upstream not there, or not in time: as it was.
+                    // Not there: what it named before is not served.
+                    Some(Err(Unfetched::Missing)) => None,
+                    // The upstream not there, not in time, or what it
+                    // sent not kept: as it was (that it named nothing
+                    // too).
                     _ if have.is_some() => have.clone(),
-                    _ => None,
+                    Some(Err(Unfetched::Failed)) => {
+                        return oci_err(StatusCode::BAD_GATEWAY, "UNKNOWN", UPSTREAM_FAILED);
+                    }
+                    Some(Err(Unfetched::Here(f))) => return here(f),
+                    None => return here(Default::default()),
                 }
             };
             let Some(got) = got else {
@@ -368,23 +425,29 @@ pub(super) async fn proxy(
             if cached(path.clone()).await.is_none() {
                 let (reg2, up2, d2, store) = (app.clone(), up.clone(), d.clone(), r.store());
                 let name2 = r.name.clone();
-                // Why it failed, of which kind: asking the upstream,
-                // what it sent not the digest, or storing it here.
-                let stored = blocking(move || -> Result<(Digest, u64), (Failure, String)> {
-                    let here = |e: pkgpod_base::Error| (Failure::Here, e.to_string());
-                    let mut inc = store.incoming().map_err(here)?;
-                    reg2.state()
+                // What the upstream gave, kept; or the store's failure
+                // (writing what it sent, or keeping it).
+                let stored = blocking(move || -> pkgpod_base::Result<Got<(Digest, u64)>> {
+                    let mut inc = store.incoming()?;
+                    let path = inc.path().to_path_buf();
+                    let asked = reg2
+                        .state()
                         .upstream
-                        .blob(&name2, &up2.0, &up2.1, &d2, &mut inc)
-                        .map_err(|e| (Failure::Asking, e))?;
-                    store.commit(inc, Some(&want)).map_err(|e| match e {
-                        pkgpod_base::Error::Invalid(e) => (Failure::Digest, e),
-                        e => here(e),
-                    })
+                        .blob(&name2, &up2.0, &up2.1, &d2, &mut inc);
+                    match asked.map_err(|e| pkgpod_base::Error::io(&path, e))? {
+                        Got::Found(_) => {}
+                        Got::Missing => return Ok(Got::Missing),
+                        Got::Failed(kind, why) => return Ok(Got::Failed(kind, why)),
+                    }
+                    match store.commit(inc, Some(&want)) {
+                        Ok(kept) => Ok(Got::Found(kept)),
+                        Err(pkgpod_base::Error::Invalid(e)) => Ok(Got::Failed(Failure::Digest, e)),
+                        Err(e) => Err(e),
+                    }
                 })
                 .await;
                 match stored {
-                    Some(Ok((sha, size))) => {
+                    Some(Ok(Got::Found((sha, size)))) => {
                         let _ = put(row(
                             path.clone(),
                             CacheKind::File,
@@ -396,17 +459,23 @@ pub(super) async fn proxy(
                         .await;
                         shrink(app, r).await;
                     }
-                    Some(Err((kind, e))) => {
-                        app.upstream_failed(&r.name, kind, &e);
-                        return oci_err(StatusCode::BAD_GATEWAY, "BLOB_UNKNOWN", UPSTREAM_FAILED);
-                    }
-                    None => {
+                    Some(Ok(Got::Missing)) => {
                         return oci_err(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "UNKNOWN",
-                            "fetching the blob",
+                            StatusCode::NOT_FOUND,
+                            "BLOB_UNKNOWN",
+                            format!("{image}@{d} is not here"),
                         );
                     }
+                    Some(Ok(Got::Failed(kind, e))) => {
+                        app.upstream_failed(&r.name, kind, &format!("{path}: {e}"));
+                        return oci_err(StatusCode::BAD_GATEWAY, "BLOB_UNKNOWN", UPSTREAM_FAILED);
+                    }
+                    Some(Err(e)) => {
+                        let why = format!("{path}: storing the blob: {e}");
+                        app.upstream_failed(&r.name, Failure::Here, &why);
+                        return here(pkgpod_proto::Failed { full: e.full() });
+                    }
+                    None => return here(Default::default()),
                 }
             }
             let mut again = Request::new(body::empty());

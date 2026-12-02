@@ -57,7 +57,7 @@ use manifests::*;
 use proxy::*;
 use uploads::*;
 
-pub use proxy::{Fetch, Fetched, pin_closure};
+pub use proxy::{Fetch, Fetched, Unfetched, pin_closure};
 
 /// Largest blob taken in one upload.
 const MAX_BLOB: u64 = 16 << 30;
@@ -218,6 +218,16 @@ pub trait Host: pkgpod_proto::host::Host {
     fn repo(&self, name: &str) -> Option<RepoInfo>;
 }
 
+/// What a proxy's upstream gave for what it was asked: it, that it has
+/// nothing there, or why it could not be had (of kind `Failure`, in
+/// words that may name its address, for the log).
+#[derive(Debug, PartialEq)]
+pub enum Got<T> {
+    Found(T),
+    Missing,
+    Failed(Failure, String),
+}
+
 /// A proxy's upstream registry, as the registry's code asks it; calls
 /// block (they are made off the async threads). `upstream` is the
 /// proxy's setting, `image` the name asked for.
@@ -236,8 +246,9 @@ pub trait Upstream: Send + Sync {
         image: &str,
         reference: &str,
         within: std::time::Duration,
-    ) -> Result<(Vec<u8>, String, String), String>;
-    /// A blob, written to `w`: its size.
+    ) -> Got<(Vec<u8>, String, String)>;
+    /// A blob, written to `w`: its size. An error where `w` could not be
+    /// written (the server's failure, not the upstream's).
     fn blob(
         &self,
         proxy: &str,
@@ -245,7 +256,7 @@ pub trait Upstream: Send + Sync {
         image: &str,
         digest: &str,
         w: &mut dyn Write,
-    ) -> Result<u64, String>;
+    ) -> std::io::Result<Got<u64>>;
 }
 
 /// What a repository's manifests reference, by the version's root.

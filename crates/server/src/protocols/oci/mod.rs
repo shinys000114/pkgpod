@@ -20,7 +20,9 @@ use pkgpod_proto::Route;
 use crate::App;
 use crate::serving::{At, client_note, note_route};
 
-pub use pkgpod_oci::protocol::{Fetch, Fetched, Host, Names, State, Upstream, handle, pin_closure};
+pub use pkgpod_oci::protocol::{
+    Fetch, Fetched, Got, Host, Names, State, Upstream, handle, pin_closure,
+};
 pub(crate) use upstream::Registries;
 
 /// Is `/v2/<rest>` on `host` the registry's: a name that resolves to an
@@ -243,6 +245,58 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string()
+    }
+
+    /// What proxy `r` answers an anonymous GET of `/v2/<r>/<rest>`: its
+    /// status, and its error's code and words.
+    async fn ask(app: &Arc<crate::App>, r: &RepoInfo, rest: &str) -> (u16, String, String) {
+        let path = format!("/v2/{}/{rest}", r.name);
+        let segs: Vec<String> = path[4..].split('/').map(String::from).collect();
+        let req = http::Request::get(path)
+            .body(pkgpod_proto::body::empty())
+            .unwrap();
+        let caller = crate::protocols::who(app, &crate::auth::Caller::anonymous());
+        let names = app.routes().unwrap();
+        let resp = handle(app.clone(), caller, "localhost", names, &segs, req)
+            .await
+            .unwrap();
+        let st = resp.status().as_u16();
+        let b = pkgpod_proto::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+        let e = |k: &str| v["errors"][0][k].as_str().unwrap_or("").to_string();
+        (st, e("code"), e("message"))
+    }
+
+    /// What an OCI proxy's upstream could not give is logged, and why: a
+    /// manifest's as a blob's (it was a 404 that said nothing). Its
+    /// client is told only that the upstream could not be asked.
+    #[tokio::test]
+    async fn oci_upstream_failures_are_logged_with_why() {
+        use crate::serving::proxy::tests::{Warned, app, proxy_repo, reply, stub};
+        use tracing_subscriber::layer::SubscriberExt;
+        let w = Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        let (_d, app) = app();
+        let up = stub(|_, _, c| reply(c, "503 Service Unavailable", b""));
+        let r = proxy_repo(&app, "olog", "oci", &format!("{up}x"));
+        let failed = "the proxy's upstream could not be asked".to_string();
+        let said = ask(&app, &r, "app/manifests/1.0").await;
+        assert_eq!(said, (502, "UNKNOWN".into(), failed));
+        let got: Vec<String> =
+            w.0.lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.starts_with("olog: "))
+                .cloned()
+                .collect();
+        let why = format!("app/manifests/1.0: {up}v2/x/app/manifests/1.0: 503 Service Unavailable");
+        let why = format!(
+            "olog: its upstream could not be asked: {}",
+            why.escape_debug()
+        );
+        assert_eq!(got, [why]);
     }
 
     fn digest(m: &[u8]) -> String {

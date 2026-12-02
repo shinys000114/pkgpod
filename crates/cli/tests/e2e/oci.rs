@@ -1342,3 +1342,224 @@ fn oci_with_docker_on_its_own_host() {
         .unwrap();
     assert_ne!(r.status().as_u16(), 200);
 }
+
+/// What a stand-in registry is asked: each request's path, and its
+/// Authorization (empty if none).
+type Asked = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// A stand-in registry, at the base URL returned: `answer` gives the
+/// status line, the header lines and the body to a request's path and
+/// Authorization.
+fn stand_in(
+    answer: impl Fn(&str, &str) -> (&'static str, String, Vec<u8>) + Send + Sync + 'static,
+) -> (String, Asked) {
+    use std::io::{BufRead, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let asked = Asked::default();
+    let (answer, log) = (std::sync::Arc::new(answer), asked.clone());
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let (answer, log) = (answer.clone(), log.clone());
+            std::thread::spawn(move || {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).is_err() {
+                    return;
+                }
+                let mut auth = String::new();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = v.trim().to_string();
+                    }
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push((path.clone(), auth.clone()));
+                let (st, hdrs, body) = answer(&path, &auth);
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {st}\r\n{hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(&body);
+            });
+        }
+    });
+    (base, asked)
+}
+
+/// A registry's error body with `code`.
+fn oci_error(code: &str) -> Vec<u8> {
+    json!({"errors": [{"code": code, "message": "said so", "detail": null}]})
+        .to_string()
+        .into_bytes()
+}
+
+/// An anonymous `m` of `p`: its status, and its error's code and words
+/// (a HEAD's: none).
+fn oci_said(s: &Server, m: Method, p: &str) -> (u16, String, String) {
+    let r = send_as(m, &s.url(p), Who::Anon, "");
+    let v: Value = serde_json::from_str(&r.body).unwrap_or_default();
+    let e = &v["errors"][0];
+    let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
+    (r.status, s("code"), s("message"))
+}
+
+/// An OCI proxy's upstream answers in three ways: what it has, that it
+/// has nothing there (404 or 410, an unknown code, and to a proxy that
+/// holds no credentials a 401 or 403 that says UNAUTHORIZED or DENIED,
+/// as anonymous Docker Hub answers a repository it does not have), or a
+/// failure (a server error, 429, not there at all). Not there is a 404,
+/// a manifest's and a blob's alike (a blob's was a 502); a failure is
+/// the proxy's own 502, a manifest's too (it was a 404, so a group went
+/// on to its next member), in words that name no address.
+#[test]
+fn oci_upstream_not_there_is_404_and_a_failure_502() {
+    let s = Server::start();
+    let (up, _) = stand_in(|path, _| {
+        let image = path.trim_start_matches("/v2/x/").split('/').next();
+        let blob = path.contains("/blobs/");
+        let unknown = if blob {
+            "BLOB_UNKNOWN"
+        } else {
+            "MANIFEST_UNKNOWN"
+        };
+        match image.unwrap_or("") {
+            "gone" => ("404 Not Found", String::new(), oci_error(unknown)),
+            "went" => ("410 Gone", String::new(), Vec::new()),
+            "named" => ("400 Bad Request", String::new(), oci_error("NAME_UNKNOWN")),
+            "denied" => ("401 Unauthorized", String::new(), oci_error("UNAUTHORIZED")),
+            "forbidden" => ("403 Forbidden", String::new(), oci_error("DENIED")),
+            "limited" => (
+                "429 Too Many Requests",
+                String::new(),
+                oci_error("TOOMANYREQUESTS"),
+            ),
+            "refused" => ("401 Unauthorized", String::new(), Vec::new()),
+            // A pkgpod proxy's own failure: a code that says unknown,
+            // which a server error does not mean.
+            "relayed" => ("502 Bad Gateway", String::new(), oci_error(unknown)),
+            _ => ("500 Internal Server Error", String::new(), Vec::new()),
+        }
+    });
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+    ));
+    let dead = format!("http://127.0.0.1:{}", dead_port());
+    s.mkrepo(&format!(
+        "odead -f oci -k proxy -s upstream={dead} -s visibility=public"
+    ));
+    let blob = format!("blobs/sha256:{}", "0".repeat(64));
+    let failed = "the proxy's upstream could not be asked";
+    for image in ["gone", "went", "named", "denied", "forbidden"] {
+        for (what, code) in [("manifests/1", "MANIFEST_UNKNOWN"), (&blob, "BLOB_UNKNOWN")] {
+            let p = format!("/v2/op/{image}/{what}");
+            assert_eq!(oci_said(&s, Method::GET, &p).0, 404, "{p}");
+            assert_eq!(oci_said(&s, Method::GET, &p).1, code, "{p}");
+            assert_eq!(oci_said(&s, Method::HEAD, &p).0, 404, "HEAD {p}");
+        }
+    }
+    for p in [
+        "/v2/op/limited/manifests/1",
+        "/v2/op/refused/manifests/1",
+        "/v2/op/relayed/manifests/1",
+        "/v2/op/broken/manifests/1",
+        "/v2/odead/app/manifests/1",
+    ] {
+        let said = oci_said(&s, Method::GET, p);
+        assert_eq!(said, (502, "UNKNOWN".into(), failed.into()), "{p}");
+        assert_eq!(oci_said(&s, Method::HEAD, p).0, 502, "HEAD {p}");
+    }
+    for image in ["op/limited", "op/relayed", "op/broken", "odead/app"] {
+        let p = format!("/v2/{image}/{blob}");
+        let said = oci_said(&s, Method::GET, &p);
+        assert_eq!(said, (502, "BLOB_UNKNOWN".into(), failed.into()), "{p}");
+    }
+}
+
+/// What a proxy fetched but could not keep is the server's failure, not
+/// its upstream's: a 500 (a 507 when the disk is full), in words that
+/// name no path, where it was a 502 BLOB_UNKNOWN (a blob) or a 500 that
+/// said what failed (a manifest). Once the store takes them again, the
+/// same requests are answered.
+#[test]
+fn oci_upstream_a_store_failure_is_the_server_s() {
+    let s = Server::start();
+    let layer = b"hello layer".to_vec();
+    let d = digest_of(&layer);
+    let m = image_manifest(&d, &[(&d, layer.len())], None);
+    let (dm, l2) = (d.clone(), layer.clone());
+    let (up, asked) = stand_in(move |path, _| {
+        if path == "/v2/x/app/manifests/1" {
+            let ct = format!("Content-Type: {OCI_M}\r\n");
+            return ("200 OK", ct, m.clone().into_bytes());
+        }
+        if path == format!("/v2/x/app/blobs/{dm}") {
+            return ("200 OK", String::new(), l2.clone());
+        }
+        ("404 Not Found", String::new(), Vec::new())
+    });
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+    ));
+    let store = s.dir.path().join("data/storages/main/store");
+    std::fs::create_dir_all(&store).unwrap();
+    store_unwritable(&s);
+    let blob = format!("/v2/op/app/blobs/{d}");
+    for p in ["/v2/op/app/manifests/1", blob.as_str()] {
+        let said = oci_said(&s, Method::GET, p);
+        assert_eq!(
+            said,
+            (500, "UNKNOWN".into(), "internal error".into()),
+            "{p}"
+        );
+    }
+    // The manifest was had: it is the store that failed.
+    let asked = asked.lock().unwrap().clone();
+    assert!(
+        asked.iter().any(|(p, _)| p == "/v2/x/app/manifests/1"),
+        "{asked:?}"
+    );
+    std::fs::remove_file(store.join("tmp")).unwrap();
+    for p in ["/v2/op/app/manifests/1", blob.as_str()] {
+        assert_eq!(oci_said(&s, Method::GET, p).0, 200, "{p}");
+    }
+}
+
+/// That the upstream has no such tag is kept as what a tag names is:
+/// while the upstream cannot be asked, the tag is still not there, a
+/// 404 (docker asks such tags as it pulls: the referrers' fallback,
+/// `sha256-<hex>`), where a tag never asked is the proxy's 502.
+#[test]
+fn oci_upstream_a_tag_not_there_is_kept_while_it_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let s = Server::start();
+    let down = std::sync::Arc::new(AtomicBool::new(false));
+    let down2 = down.clone();
+    let (up, _) = stand_in(move |_, _| {
+        if down2.load(Ordering::Relaxed) {
+            ("500 Internal Server Error", String::new(), Vec::new())
+        } else {
+            (
+                "404 Not Found",
+                String::new(),
+                oci_error("MANIFEST_UNKNOWN"),
+            )
+        }
+    });
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream={up}/x -s metadata_minutes=0 -s visibility=public"
+    ));
+    let tag = format!("/v2/op/app/manifests/sha256-{}", "1".repeat(64));
+    assert_eq!(oci_said(&s, Method::GET, &tag).0, 404);
+    down.store(true, Ordering::Relaxed);
+    let said = oci_said(&s, Method::GET, &tag);
+    assert_eq!((said.0, said.1.as_str()), (404, "MANIFEST_UNKNOWN"));
+    assert_eq!(oci_said(&s, Method::GET, "/v2/op/app/manifests/2").0, 502);
+}
