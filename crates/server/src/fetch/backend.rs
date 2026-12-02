@@ -122,6 +122,17 @@ fn failed(e: impl Into<crate::Error>) -> Failed {
     }
 }
 
+/// What proxy `repo` keeps at `path` from its upstream now: a row kept
+/// under an earlier generation of it (before its upstream changed) is
+/// none. Blocks.
+pub(crate) fn live_row(
+    engine: &pkgpod_engine::Engine,
+    repo: i64,
+    path: &str,
+) -> Result<Option<CacheRow>, Failed> {
+    engine.cache_row(repo, path).map_err(failed)
+}
+
 impl Wired {
     fn app(&self) -> Result<Arc<App>, Failed> {
         self.app.upgrade().ok_or(Failed { full: false })
@@ -183,7 +194,7 @@ impl Backend for Wired {
     }
 
     fn row(&self, repo: i64, path: &str) -> Result<Option<CacheRow>, Failed> {
-        self.app()?.engine.cache_row(repo, path).map_err(failed)
+        live_row(&self.app()?.engine, repo, path)
     }
 
     fn store(&self, repo: i64) -> Result<Store, Failed> {
@@ -673,5 +684,66 @@ mod tests {
         assert_eq!(kept.len(), 1, "{kept:?}");
         let (files, _) = app.engine.cache_size("fm").unwrap();
         assert_eq!(files, 700 << 10, "the cache not shrunk to 1 MiB");
+    }
+
+    /// The backend of `app`, as its coordinator has it.
+    fn wired(app: &Arc<App>) -> Wired {
+        Wired {
+            app: Arc::downgrade(app),
+            names: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn row(path: &str, kind: CacheKind, body: &[u8]) -> CacheRow {
+        CacheRow {
+            path: path.into(),
+            kind,
+            sha256: Some(pkgpod_base::Digest::of(body)),
+            size: body.len() as u64,
+            content_type: String::new(),
+            etag: String::new(),
+            last_modified: String::new(),
+            fetched: 1,
+            used: 1,
+            pinned: false,
+            name: "hello".into(),
+            version: "1.0.0".into(),
+        }
+    }
+
+    /// A proxy's rows are read by its id, of its upstream now; a commit
+    /// is kept under its generation only, and a later one's row is not
+    /// replaced by an earlier one's.
+    #[test]
+    fn fetch_backend_keeps_rows_by_generation_and_seq() {
+        let (_d, app) = app();
+        let r = proxy_repo(&app, "acme", "files", "http://127.0.0.1:9/");
+        let b = wired(&app);
+        assert_eq!(b.generation(r.id).unwrap(), Some(0));
+        assert_eq!(b.generation(r.id + 100).unwrap(), None);
+        let first = row("hello", CacheKind::Meta, b"1.0.0");
+        assert_eq!(
+            b.commit(r.id, 0, 10, std::slice::from_ref(&first)).unwrap(),
+            Kept::Kept
+        );
+        let sha = |row: Option<CacheRow>| row.and_then(|r| r.sha256);
+        assert_eq!(sha(b.row(r.id, "hello").unwrap()), first.sha256);
+        let older = row("hello", CacheKind::Meta, b"0.9.0");
+        assert_eq!(b.commit(r.id, 0, 5, &[older]).unwrap(), Kept::Newer);
+        assert_eq!(
+            b.commit(r.id, 1, 20, std::slice::from_ref(&first)).unwrap(),
+            Kept::Changed
+        );
+        assert!(b.last_seq().unwrap() >= 10);
+        assert!(b.store(r.id).unwrap().incoming().is_ok());
+        // Another upstream: what was kept for the earlier one is none.
+        app.engine
+            .update_settings(
+                "acme",
+                &serde_json::json!({"upstream": "http://127.0.0.1:8/"}),
+            )
+            .unwrap();
+        assert_eq!(b.generation(r.id).unwrap(), Some(1));
+        assert!(b.row(r.id, "hello").unwrap().is_none());
     }
 }
