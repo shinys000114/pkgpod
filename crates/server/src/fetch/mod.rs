@@ -643,9 +643,9 @@ impl Coordinator {
     }
 
     /// What proxy `repo`'s URLs at `generation` of its upstream are
-    /// asked through: the upstream its flights ask, for a request the
-    /// coordinator does not run yet (a files proxy's own).
-    pub async fn upstream(&self, repo: i64, generation: i64) -> Result<Arc<dyn Upstream>, Fault> {
+    /// asked through, as its flights ask them.
+    #[cfg(test)]
+    async fn upstream(&self, repo: i64, generation: i64) -> Result<Arc<dyn Upstream>, Fault> {
         self.inner.client(repo, generation).await
     }
 
@@ -690,7 +690,7 @@ impl Coordinator {
 
     /// What the coordinator holds now.
     #[cfg(test)]
-    fn census(&self) -> Census {
+    pub(crate) fn census(&self) -> Census {
         let mut s = self.inner.shared();
         let now = Instant::now();
         s.quiet.retain(|_, until| now < *until);
@@ -709,13 +709,13 @@ impl Coordinator {
 /// What a coordinator holds.
 #[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Census {
-    flights: usize,
-    sides: usize,
-    quiet: usize,
-    origins: usize,
-    detached: usize,
-    clients: usize,
+pub(crate) struct Census {
+    pub(crate) flights: usize,
+    pub(crate) sides: usize,
+    pub(crate) quiet: usize,
+    pub(crate) origins: usize,
+    pub(crate) detached: usize,
+    pub(crate) clients: usize,
 }
 
 /// Stops the flights of the proxies and generations `which` holds:

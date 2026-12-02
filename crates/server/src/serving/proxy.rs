@@ -35,9 +35,7 @@ use pkgpod_base::Digest;
 use pkgpod_base::addr::{Address, HttpAddr, Use};
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
-use pkgpod_proto::fetch::{
-    self, Answer, Fault, Follower, Key, UpError, UpRequest, UpResponse, Verb, Want,
-};
+use pkgpod_proto::fetch::{self, Answer, Fault, Follower, Key, Want};
 use pkgpod_proto::rules::{Doc, Failure, Made, Own, ProxyCx, ProxyRules};
 use serde_json::{Value, json};
 
@@ -179,50 +177,6 @@ async fn read_bytes(r: &RepoInfo, row: &CacheRow) -> Option<Vec<u8>> {
     tokio::fs::read(p).await.ok()
 }
 
-fn hash_file(p: &std::path::Path, e: &Expect) -> std::io::Result<bool> {
-    use sha2::Digest as _;
-    use std::io::Read;
-    let mut f = std::fs::File::open(p)?;
-    let mut buf = vec![0u8; 1 << 16];
-    match e {
-        Expect::Sha1(want) => {
-            let mut h = sha1::Sha1::new();
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            Ok(&got == want)
-        }
-        Expect::Sha256(want) => {
-            let mut h = sha2::Sha256::new();
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            Ok(&got == want)
-        }
-        Expect::Sha512(want) => {
-            let mut h = sha2::Sha512::new();
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            Ok(h.finalize().as_slice() == want.as_slice())
-        }
-    }
-}
-
 /// A proxy's settings.
 #[derive(Clone)]
 struct Upstream {
@@ -232,7 +186,6 @@ struct Upstream {
     /// for it alone.
     generation: i64,
     ttl: i64,
-    max: u64,
     exclude: Vec<String>,
 }
 
@@ -268,7 +221,6 @@ impl Upstream {
             base: base.to_string(),
             generation: now.generation,
             ttl: n("metadata_minutes", 30) * 60,
-            max: (n("max_mib", 0) as u64) << 20,
             exclude: r.setting_list("exclude"),
         })
     }
@@ -593,16 +545,6 @@ fn kept_since(app: &App, r: &RepoInfo, path: &str, began: Option<i64>) -> Result
         .is_some_and(|row| row.fetched > began))
 }
 
-/// What is kept at `path` is fresh again (the upstream said it had not
-/// changed), unless a row was kept there after `began`, as for [`keep`].
-fn renew(app: &App, r: &RepoInfo, path: &str, began: Option<i64>) -> Result<()> {
-    let _k = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
-    if !kept_since(app, r, path, began)? {
-        app.engine.cache_fresh(&r.name, path)?;
-    }
-    Ok(())
-}
-
 /// Forgets all a proxy keeps (its upstream changed); how many rows.
 pub(crate) fn forget_all(app: &App, repo: &str) -> Result<usize> {
     let _k = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
@@ -623,21 +565,6 @@ enum Got {
     /// A file server's directory is elsewhere (its address, followed):
     /// not kept, as the client should go there.
     Moved(String),
-}
-
-/// Whether the upstream answered for what it has (it or a gateway in
-/// front failing is no answer): a late one that did ends the quiet.
-fn answered(sent: &std::result::Result<UpResponse, UpError>) -> bool {
-    sent.as_ref().is_ok_and(|resp| {
-        let st = resp.status;
-        st.is_success() || matches!(st.as_u16(), 304 | 404 | 410)
-    })
-}
-
-/// What is asked for again when old: metadata, and a file server's
-/// files.
-fn renews(r: &RepoInfo, row: &CacheRow) -> bool {
-    row.kind == CacheKind::Meta || (file_server(&r.format) && row.kind == CacheKind::File)
 }
 
 /// The most proxy `r` fetches for `a`, as its format's rules say.
@@ -673,6 +600,33 @@ fn from_of(up: &Upstream, a: &Asked) -> std::result::Result<HttpAddr, Failed> {
     }
 }
 
+/// What proxy `r` asks the coordinator for `a` by `key` (its GET, or the
+/// HEAD of a file not kept), what it keeps there being `have`: at most
+/// as large as its format's rules say ([`limit`]).
+fn want_of(
+    r: &RepoInfo,
+    up: &Upstream,
+    a: &Asked,
+    key: Key,
+    have: Option<CacheRow>,
+) -> std::result::Result<Want, Failed> {
+    let from = from_of(up, a)?;
+    let mut want = Want::new(key, a.kind, fetch::From::Url(from), limit(r, a));
+    want.renewable = file_server(&r.format);
+    want.ttl = up.ttl;
+    want.have = have;
+    // What to ask the upstream for a document in, as the format's
+    // rules say (pypi's JSON).
+    want.accept = rules(&r.format).and_then(|x| x.accept(a));
+    want.expect = a.expect.clone();
+    // A file server's directory without its slash is moved, for the
+    // client to follow.
+    want.moves = file_server(&r.format) && a.kind == CacheKind::Meta;
+    want.name = a.name.clone();
+    want.version = a.version.clone();
+    Ok(want)
+}
+
 /// The cache row for `a`, fetched from the upstream when it is not
 /// there (or, for metadata, too old), at most as large as its format's
 /// rules say ([`limit`]): past that the fetch fails, and nothing is
@@ -683,25 +637,8 @@ async fn get(
     up: &Upstream,
     a: &Asked,
 ) -> std::result::Result<Got, Failed> {
-    let from = from_of(up, a)?;
-    let mut want = Want::new(
-        Key::get(r.id, up.generation, a.path.clone()),
-        a.kind,
-        fetch::From::Url(from),
-        limit(r, a),
-    );
-    want.renewable = file_server(&r.format);
-    want.ttl = up.ttl;
-    want.have = kept_row(app, r, &a.path).await?;
-    // What to ask the upstream for a document in, as the format's
-    // rules say (pypi's JSON).
-    want.accept = rules(&r.format).and_then(|x| x.accept(a));
-    want.expect = a.expect.clone();
-    // A file server's directory without its slash is moved, for the
-    // client to follow.
-    want.moves = file_server(&r.format) && a.kind == CacheKind::Meta;
-    want.name = a.name.clone();
-    want.version = a.version.clone();
+    let key = Key::get(r.id, up.generation, a.path.clone());
+    let want = want_of(r, up, a, key, kept_row(app, r, &a.path).await?)?;
     match app.fetch.lookup(want).await {
         Answer::Fresh(row) | Answer::Stale(row) => Ok(Got::Row(Box::new(row))),
         Answer::Stream(f) => Ok(Got::Row(Box::new(whole(a, f).await?))),
@@ -749,163 +686,6 @@ async fn whole(a: &Asked, f: Follower) -> std::result::Result<CacheRow, Failed> 
         name: a.name.clone(),
         version: a.version.clone(),
     })
-}
-
-/// What the upstream sent for a file server's file `a` at `url`
-/// (`have`: what was kept), asked for at `began`, kept if it is at most
-/// `max` bytes, when no client waits for it any more.
-#[allow(clippy::too_many_arguments)]
-async fn got(
-    app: &Arc<App>,
-    r: &RepoInfo,
-    up: &Upstream,
-    a: &Asked,
-    have: Option<CacheRow>,
-    url: &str,
-    sent: std::result::Result<UpResponse, UpError>,
-    began: i64,
-    max: u64,
-) -> std::result::Result<Got, Failed> {
-    let now = pkgpod_base::now();
-    let resp = match sent {
-        Ok(r) => r,
-        Err(e) => {
-            // Not there: the metadata as it was.
-            return match have {
-                Some(row) if renews(r, &row) => Ok(Got::Row(Box::new(row))),
-                _ => Err(Failed::new(e.failure(), format!("{url}: {e}"))),
-            };
-        }
-    };
-    let st = resp.status;
-    // A row of the second the fetch began in was kept since too, unless
-    // the one it was sent for is of that second.
-    let since = match &have {
-        Some(row) if row.fetched >= began => began,
-        _ => began - 1,
-    };
-    let put = |row: CacheRow| {
-        let (app2, r2) = (app.clone(), r.clone());
-        tokio::task::spawn_blocking(move || keep(&app2, &r2, &row, Some(since)))
-    };
-    if st == StatusCode::NOT_MODIFIED
-        && let Some(row) = have.clone().filter(|row| renews(r, row))
-    {
-        let (app2, r2, path) = (app.clone(), r.clone(), a.path.clone());
-        let _ = tokio::task::spawn_blocking(move || renew(&app2, &r2, &path, Some(since))).await;
-        return Ok(Got::Row(Box::new(row)));
-    }
-    if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
-        let _ = put(CacheRow {
-            path: a.path.clone(),
-            kind: CacheKind::Miss,
-            sha256: None,
-            size: 0,
-            content_type: String::new(),
-            etag: String::new(),
-            last_modified: String::new(),
-            fetched: now,
-            used: now,
-            pinned: false,
-            name: a.name.clone(),
-            version: String::new(),
-        })
-        .await;
-        return Ok(Got::Missing);
-    }
-    if !st.is_success() {
-        return match have {
-            Some(row) if renews(r, &row) => Ok(Got::Row(Box::new(row))),
-            _ => Err(Failed::new(
-                Failure::Answered(st.as_u16()),
-                format!("the upstream answered {st} for {url}"),
-            )),
-        };
-    }
-    let h = |k: header::HeaderName| header_str(&resp.headers, k);
-    let (etag, lm, ct) = (
-        h(header::ETAG),
-        h(header::LAST_MODIFIED),
-        h(header::CONTENT_TYPE),
-    );
-    // Larger than is fetched, as its length says or as it comes: read
-    // no further, and nothing kept.
-    let large = || {
-        Failed::new(
-            Failure::Unusable,
-            format!("{url} is larger than {max} bytes"),
-        )
-    };
-    if length_of(&resp.headers).is_some_and(|n| n > max) {
-        return Err(large());
-    }
-    // Cut off by the upstream, or not stored here.
-    let cut = std::sync::atomic::AtomicBool::new(false);
-    let body = futures_util::TryStreamExt::inspect_err(resp.body, |_| {
-        cut.store(true, std::sync::atomic::Ordering::Relaxed)
-    });
-    let (sha, size) = crate::serving::stream_to_store(r.store(), body, max)
-        .await
-        .map_err(
-            |e| match (cut.load(std::sync::atomic::Ordering::Relaxed), e) {
-                (true, e) => Failed::new(Failure::Unanswered, e.to_string()),
-                (false, pkgpod_proto::StoreError::TooLarge(_)) => large(),
-                (false, e) => Error::from(e).into(),
-            },
-        )?;
-    if let Some(want) = a.expect.clone() {
-        let p = r.store().path(&sha);
-        let ok = tokio::task::spawn_blocking(move || hash_file(&p, &want))
-            .await
-            .map_err(|e| Error::Invalid(e.to_string()))?
-            .map_err(|e| Error::Invalid(e.to_string()))?;
-        if !ok {
-            // Not kept: the stored blob goes at the next collection.
-            return Err(Failed::new(
-                Failure::Digest,
-                format!(
-                    "{url}: its digest is not the one the upstream's metadata gives (SHA-1 or integrity)"
-                ),
-            ));
-        }
-    }
-    let row = CacheRow {
-        path: a.path.clone(),
-        kind: a.kind,
-        sha256: Some(sha),
-        size,
-        content_type: ct,
-        etag,
-        last_modified: lm,
-        fetched: now,
-        used: now,
-        pinned: have.as_ref().is_some_and(|r| r.pinned),
-        name: a.name.clone(),
-        version: a.version.clone(),
-    };
-    put(row.clone())
-        .await
-        .map_err(|e| Error::Invalid(e.to_string()))??;
-    if a.kind == CacheKind::File && up.max > 0 {
-        let (app2, name, max) = (app.clone(), r.name.clone(), up.max);
-        let _ = tokio::task::spawn_blocking(move || app2.engine.cache_shrink(&name, max)).await;
-    }
-    Ok(Got::Row(Box::new(row)))
-}
-
-/// The value of header `k` of `hs`, or nothing.
-fn header_str(hs: &HeaderMap, k: header::HeaderName) -> String {
-    hs.get(k)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string()
-}
-
-/// The length an answer's headers `hs` say, if they say one.
-fn length_of(hs: &HeaderMap) -> Option<u64> {
-    hs.get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse().ok())
 }
 
 /// Whether a proxy has a package, as a group asks.
@@ -1184,10 +964,13 @@ pub fn row_json(r: &CacheRow) -> Value {
 // ---- files: a proxy of any file server ----
 
 /// A files proxy: a directory is the upstream's listing, as pkgpod lists
-/// it; a file is served from the cache when it is there and fresh (or
-/// the upstream says it has not changed), and otherwise streamed to the
-/// client as it arrives while it is kept, so a large image does not
-/// keep the client waiting until it is all here.
+/// it; a file is what the fetch coordinator answers. From the cache when
+/// it is there and fresh, or the upstream says it has not changed, or
+/// does not answer in time; else streamed to the client as it arrives
+/// while it is kept, by the one fetch that every client asking for it
+/// meanwhile follows and that one leaving does not end, so a large
+/// image does not keep the client waiting until it is all here. A HEAD
+/// of a file not kept asks the upstream's HEAD alone.
 async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
     let r = at.served.repo.clone();
     let up = match Upstream::of(&app, &r).await {
@@ -1205,453 +988,58 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
     if up.excluded(&a.name) {
         return status(StatusCode::NOT_FOUND);
     }
-    // Being fetched for another client: this one reads the same file.
-    let key = (r.name.clone(), a.path.clone());
-    if req.method() != Method::HEAD
-        && let Some(f) = flights::current(&key)
-    {
-        return follow(&app, &r, &up, &a, f, req).await;
-    }
-    let have = {
-        let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
-        tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .flatten()
-            .filter(|row| row.kind == CacheKind::File)
-    };
-    let fresh = have
-        .as_ref()
-        .is_some_and(|row| pkgpod_base::now() - row.fetched < up.ttl);
-    // Kept and fresh, a part of a file not here yet (fetched whole
-    // first), or a HEAD of what is kept: as any proxy serves.
-    let ranged = req.headers().contains_key(header::RANGE);
-    if fresh || (ranged && have.is_none()) || (head && have.is_some()) {
-        return files_cached(&app, &r, &up, &a, req).await;
-    }
-    let url = match from_of(&up, &a) {
-        Ok(addr) => addr.to_string(),
+    let have = match kept_row(&app, &r, &a.path).await {
+        Ok(h) => h,
         Err(e) => return e.answer(&r.name),
     };
-    // Asked as the proxy's flights ask: held to its reach, its secret
-    // sent to its upstream's origin alone.
-    let port = match app.fetch.upstream(r.id, up.generation).await {
-        Ok(p) => p,
-        Err(f) => return Failed::from(f).answer(&r.name),
+    // A HEAD of a file not kept: what the upstream's HEAD says of it,
+    // nothing fetched, nothing kept. A kept file's is answered as its
+    // GET is, from what is kept.
+    let kept = have.as_ref().is_some_and(|h| h.kind == CacheKind::File);
+    let key = match head && !kept {
+        true => Key::head(r.id, up.generation, a.path.clone()),
+        false => Key::get(r.id, up.generation, a.path.clone()),
     };
-    if head {
-        // Not kept: what the upstream says of it, nothing fetched.
-        let ask = UpRequest {
-            verb: Verb::Head,
-            url: url.clone(),
-            headers: HeaderMap::new(),
-        };
-        return match port.send(ask).await {
-            Ok(resp) if resp.status.is_success() => {
-                // The headers its GET, streamed through, then has. Its
-                // length as the upstream's Content-Length says it (the
-                // answer to a HEAD has no body to measure), or none, as
-                // that GET then says none: a body of no known size,
-                // never sent to a HEAD, where an empty one would say 0.
-                let h = |k: header::HeaderName| header_str(&resp.headers, k);
-                let length = h(header::CONTENT_LENGTH).parse::<u64>().ok();
-                let none = futures_util::stream::empty::<std::io::Result<axum::body::Bytes>>();
-                let mut out = Response::new(Body::from_stream(none));
-                let (ct, lm) = (h(header::CONTENT_TYPE), h(header::LAST_MODIFIED));
-                streamed_headers(out.headers_mut(), length, &ct, &lm);
-                out
-            }
-            Ok(resp) if matches!(resp.status.as_u16(), 404 | 410) => status(StatusCode::NOT_FOUND),
-            Ok(resp) => upstream_failed(
-                &r.name,
-                Failure::Answered(resp.status.as_u16()),
-                &format!("the upstream answered {} for {url}", resp.status),
-            ),
-            Err(e) => upstream_failed(&r.name, e.failure(), &format!("{url}: {e}")),
-        };
-    }
-    // While the upstream did not answer in time: what is kept, without
-    // asking it.
-    if have.is_some() && is_quiet(&r.name, &a.path) {
-        return files_kept(&app, &r, &a, have, req).await;
-    }
-    // The first to fetch it leads; one that came a moment later follows.
-    let lead = match flights::claim(&key) {
-        flights::Claim::Follow(f) => return follow(&app, &r, &up, &a, f, req).await,
-        flights::Claim::Lead(l) => Some(l),
+    let want = match want_of(&r, &up, &a, key, have) {
+        Ok(w) => w,
+        Err(e) => return e.answer(&r.name),
     };
-    let began = pkgpod_base::now();
-    let mut headers = HeaderMap::new();
-    if let Some(row) = &have {
-        for (k, v) in [
-            (header::IF_NONE_MATCH, &row.etag),
-            (header::IF_MODIFIED_SINCE, &row.last_modified),
-        ] {
-            if let Ok(v) = HeaderValue::from_str(v)
-                && !v.is_empty()
-            {
-                headers.insert(k, v);
-            }
-        }
+    match app.fetch.lookup(want).await {
+        Answer::Fresh(row) | Answer::Stale(row) => files_kept(&app, &r, &a, row, req).await,
+        Answer::Stream(f) if head && !kept => files_head(&f),
+        // A kept file's HEAD, changed upstream: answered once it is kept
+        // again.
+        Answer::Stream(f) if head => match whole(&a, f).await {
+            Ok(row) => files_kept(&app, &r, &a, row, req).await,
+            Err(e) => e.answer(&r.name),
+        },
+        Answer::Stream(f) => files_streamed(&app, &r, &a, f, req).await,
+        Answer::Missing | Answer::Moved(_) => status(StatusCode::NOT_FOUND),
+        Answer::Failed(f) => Failed::from(f).answer(&r.name),
     }
-    let q = port.send(UpRequest {
-        verb: Verb::Get,
-        url: url.clone(),
-        headers,
-    });
-    let sent = match &have {
-        // A copy to serve: not waited for long (what comes later is
-        // still kept). With no client to stream it to, as metadata is:
-        // not modified, fresh again; gone; changed, read whole into the
-        // store, and not read on once it cannot be kept (larger than a
-        // file is kept, or the store refusing it).
-        Some(_) => {
-            let (app2, r2, up2, a2) = (app.clone(), r.clone(), up.clone(), a.clone());
-            let (have2, url2) = (have.clone(), url.clone());
-            let then = move |sent: std::result::Result<UpResponse, UpError>| async move {
-                let answered = answered(&sent);
-                let max = limit(&r2, &a2);
-                let _ = got(&app2, &r2, &up2, &a2, have2, &url2, sent, began, max).await;
-                answered
-            };
-            match waited(&r.name, &a.path, q, then).await {
-                Some(sent) => sent,
-                None => return files_kept(&app, &r, &a, have, req).await,
-            }
-        }
-        None => q.await,
-    };
-    let resp = match sent {
-        Ok(resp) => resp,
-        // Not there: what is kept, as it was.
-        Err(_) if have.is_some() => return files_kept(&app, &r, &a, have, req).await,
-        Err(e) => {
-            return upstream_failed(&r.name, e.failure(), &format!("{url}: {e}"));
-        }
-    };
-    let st = resp.status;
-    if st == StatusCode::NOT_MODIFIED && have.is_some() {
-        let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
-        let _ = tokio::task::spawn_blocking(move || app2.engine.cache_fresh(&name, &path)).await;
-        return files_kept(&app, &r, &a, have, req).await;
-    }
-    if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
-        // Gone upstream: so here, from now on.
-        files_gone(&app, &r, &a).await;
-        return status(StatusCode::NOT_FOUND);
-    }
-    if !st.is_success() {
-        if have.is_some() {
-            return files_kept(&app, &r, &a, have, req).await;
-        }
-        return upstream_failed(
-            &r.name,
-            Failure::Answered(st.as_u16()),
-            &format!("the upstream answered {st} for {url}"),
-        );
-    }
-    if ranged {
-        // Changed upstream, and a part asked for: fetched whole first.
-        return files_cached(&app, &r, &up, &a, req).await;
-    }
-    let counts = crate::serving::stats::counts(req.method(), req.headers());
-    let resp = files_stream(
-        &app,
-        &r,
-        &up,
-        &a,
-        have.is_some_and(|h| h.pinned),
-        resp,
-        lead,
-    )
-    .await;
-    app.stats.named(counts, &resp, &r, &a.name, "");
-    resp
 }
 
-/// Keeps that the upstream has nothing at `a` (404, 410).
-async fn files_gone(app: &Arc<App>, r: &RepoInfo, a: &Asked) {
-    let now = pkgpod_base::now();
-    let row = CacheRow {
-        path: a.path.clone(),
-        kind: CacheKind::Miss,
-        sha256: None,
-        size: 0,
-        content_type: String::new(),
-        etag: String::new(),
-        last_modified: String::new(),
-        fetched: now,
-        used: now,
-        pinned: false,
-        name: a.name.clone(),
-        version: String::new(),
-    };
-    let (app2, r2) = (app.clone(), r.clone());
-    let _ = tokio::task::spawn_blocking(move || keep(&app2, &r2, &row, None)).await;
-}
-
-/// Serves a file another request is fetching: from the file as it
-/// grows, or (once it is kept, or when that fetch failed) as any.
-async fn follow(
-    app: &Arc<App>,
-    r: &RepoInfo,
-    up: &Upstream,
-    a: &Asked,
-    f: Arc<flights::Flight>,
-    req: Request,
-) -> Response {
-    let mut rx = f.watch();
-    // Until the other request has its answer from the upstream.
-    loop {
-        if !matches!(*rx.borrow(), flights::State::Starting) {
-            break;
-        }
-        if rx.changed().await.is_err() {
-            break;
-        }
-    }
-    let now = rx.borrow().clone();
-    let ranged = req.headers().contains_key(header::RANGE);
-    let flights::State::Streaming {
-        path,
-        length,
-        content_type,
-        last_modified,
-        ..
-    } = now
-    else {
-        return files_cached(app, r, up, a, req).await;
-    };
-    if ranged {
-        // A part: once it is all here.
-        while matches!(*rx.borrow(), flights::State::Streaming { .. }) {
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
-        return files_cached(app, r, up, a, req).await;
-    }
-    let Ok(file) = tokio::fs::File::open(&path).await else {
-        // Moved into the store: kept once the lead has put it in the
-        // cache (before, the cache does not have it and this one would
-        // fetch it again).
-        while matches!(*rx.borrow(), flights::State::Streaming { .. }) {
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
-        return files_cached(app, r, up, a, req).await;
-    };
-    let counts = crate::serving::stats::counts(req.method(), req.headers());
-    let body =
-        futures_util::stream::unfold((file, rx, 0u64), |(mut file, mut rx, sent)| async move {
-            use tokio::io::AsyncReadExt;
-            loop {
-                let (written, end) = match &*rx.borrow() {
-                    flights::State::Streaming { written, .. } => (*written, false),
-                    flights::State::Done { written } => (*written, true),
-                    _ => (0, true),
-                };
-                if sent < written {
-                    let want = (written - sent).min(256 << 10) as usize;
-                    let mut buf = vec![0u8; want];
-                    return match file.read(&mut buf).await {
-                        Ok(0) | Err(_) => Some((
-                            Err(std::io::Error::other("the file being fetched went away")),
-                            (file, rx, u64::MAX),
-                        )),
-                        Ok(n) => {
-                            buf.truncate(n);
-                            Some((
-                                Ok(axum::body::Bytes::from(buf)),
-                                (file, rx, sent + n as u64),
-                            ))
-                        }
-                    };
-                }
-                if end {
-                    if sent == written && written > 0
-                        || matches!(*rx.borrow(), flights::State::Done { .. })
-                    {
-                        return None;
-                    }
-                    return if sent == u64::MAX {
-                        None
-                    } else {
-                        Some((
-                            Err(std::io::Error::other("the upstream broke off")),
-                            (file, rx, u64::MAX),
-                        ))
-                    };
-                }
-                if rx.changed().await.is_err() {
-                    return None;
-                }
-            }
-        });
-    let mut out = Response::new(Body::from_stream(body));
-    // The lead's headers, as it streams the same file.
-    streamed_headers(out.headers_mut(), length, &content_type, &last_modified);
-    app.stats.named(counts, &out, r, &a.name, "");
+/// The answer to a HEAD of a file not kept: the headers its GET,
+/// streamed through, then has, as the upstream's HEAD said them (`f`).
+/// Its length as the upstream's Content-Length says it (the answer to a
+/// HEAD has no body to measure), or none, as that GET then says none: a
+/// body of no known size, never sent to a HEAD, where an empty one would
+/// say 0.
+fn files_head(f: &Follower) -> Response {
+    let none = futures_util::stream::empty::<std::io::Result<axum::body::Bytes>>();
+    let mut out = Response::new(Body::from_stream(none));
+    streamed_headers(out.headers_mut(), f.len, &f.content_type, &f.last_modified);
     out
 }
 
-/// Files a proxy is fetching now, by (repository, path): requests for
-/// one meanwhile follow the first instead of asking the upstream again.
-mod flights {
-    use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex, OnceLock};
-
-    #[derive(Debug, Clone)]
-    pub enum State {
-        /// Asking the upstream.
-        Starting,
-        /// Being written to `path`; `written` bytes so far.
-        Streaming {
-            path: PathBuf,
-            length: Option<u64>,
-            content_type: String,
-            last_modified: String,
-            written: u64,
-        },
-        /// All written, and kept.
-        Done { written: u64 },
-        /// Not streamed (the upstream said it had not changed, or had it
-        /// not, or failed): ask as any request does.
-        Over,
-    }
-
-    pub struct Flight {
-        tx: tokio::sync::watch::Sender<State>,
-    }
-
-    impl Flight {
-        pub fn watch(&self) -> tokio::sync::watch::Receiver<State> {
-            self.tx.subscribe()
-        }
-    }
-
-    type Key = (String, String);
-
-    fn all() -> &'static Mutex<HashMap<Key, Arc<Flight>>> {
-        static M: OnceLock<Mutex<HashMap<Key, Arc<Flight>>>> = OnceLock::new();
-        M.get_or_init(Default::default)
-    }
-
-    pub enum Claim {
-        Lead(Lead),
-        Follow(Arc<Flight>),
-    }
-
-    /// The flight fetching this file now, if any.
-    pub fn current(key: &Key) -> Option<Arc<Flight>> {
-        all()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
-    }
-
-    /// The first asking for a file leads its fetch; the others follow.
-    pub fn claim(key: &Key) -> Claim {
-        let mut m = all().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = m.get(key) {
-            return Claim::Follow(f.clone());
-        }
-        let (tx, _) = tokio::sync::watch::channel(State::Starting);
-        let f = Arc::new(Flight { tx });
-        m.insert(key.clone(), f.clone());
-        Claim::Lead(Lead {
-            key: key.clone(),
-            flight: f,
-            over: false,
-        })
-    }
-
-    /// The leading request's hold on a flight: ended (Over, unless Done)
-    /// and forgotten when dropped, however the request ends.
-    pub struct Lead {
-        key: Key,
-        flight: Arc<Flight>,
-        over: bool,
-    }
-
-    impl Lead {
-        pub fn streaming(
-            &self,
-            path: PathBuf,
-            length: Option<u64>,
-            content_type: &str,
-            last_modified: &str,
-        ) {
-            self.flight.tx.send_replace(State::Streaming {
-                path,
-                length,
-                content_type: content_type.to_string(),
-                last_modified: last_modified.to_string(),
-                written: 0,
-            });
-        }
-
-        pub fn wrote(&self, n: u64) {
-            self.flight.tx.send_modify(|s| {
-                if let State::Streaming { written, .. } = s {
-                    *written = n;
-                }
-            });
-        }
-
-        pub fn done(&mut self, n: u64) {
-            self.over = true;
-            self.flight.tx.send_replace(State::Done { written: n });
-        }
-    }
-
-    impl Drop for Lead {
-        fn drop(&mut self) {
-            if !self.over {
-                self.flight.tx.send_replace(State::Over);
-            }
-            let mut m = all().lock().unwrap_or_else(|e| e.into_inner());
-            if m.get(&self.key)
-                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
-            {
-                m.remove(&self.key);
-            }
-        }
-    }
-}
-
-/// Through the common proxy path: the cache row, fetched whole when
-/// needed, then served as a blob is (ranges, validators).
-async fn files_cached(
-    app: &Arc<App>,
-    r: &RepoInfo,
-    up: &Upstream,
-    a: &Asked,
-    req: Request,
-) -> Response {
-    let row = match get(app, r, up, a).await {
-        Ok(Got::Row(row)) => Some(*row),
-        Ok(Got::Missing | Got::Moved(_)) => return status(StatusCode::NOT_FOUND),
-        Err(e) => return e.answer(&r.name),
-    };
-    files_kept(app, r, a, row, req).await
-}
-
-/// Serves what the cache keeps for `a`.
+/// Serves what the cache keeps for `a`, `row`.
 async fn files_kept(
     app: &Arc<App>,
     r: &RepoInfo,
     a: &Asked,
-    row: Option<CacheRow>,
+    row: CacheRow,
     req: Request,
 ) -> Response {
-    let Some(row) = row else {
-        return status(StatusCode::NOT_FOUND);
-    };
     let Some(sha) = row.sha256 else {
         return status(StatusCode::NOT_FOUND);
     };
@@ -1667,156 +1055,80 @@ async fn files_kept(
     resp
 }
 
-/// The upstream's answer passed to the client as it arrives, and kept:
-/// when the last byte is in, the file is put in the store and the cache
-/// row written. A client that goes away, an upstream that breaks off or
-/// a file over the limit leaves nothing kept.
-async fn files_stream(
+/// A file the coordinator fetches for `a`, served as it arrives (`f`):
+/// whole, or the one part `req` asks for (unless its If-Range asks for
+/// the whole file), once its bytes are in; counted as a download. A
+/// part it cannot answer so (several, one past its end, of a length
+/// not said) is answered once the file is kept. A fetch that breaks off
+/// cuts the answer before its end, and is logged.
+async fn files_streamed(
     app: &Arc<App>,
     r: &RepoInfo,
-    up: &Upstream,
     a: &Asked,
-    pinned: bool,
-    resp: UpResponse,
-    lead: Option<flights::Lead>,
+    f: Follower,
+    req: Request,
 ) -> Response {
-    use futures_util::StreamExt;
-    use std::io::Write;
-    let h = |k: header::HeaderName| header_str(&resp.headers, k);
-    let (etag, lm, ct) = (
-        h(header::ETAG),
-        h(header::LAST_MODIFIED),
-        h(header::CONTENT_TYPE),
-    );
-    let length = length_of(&resp.headers);
-    let store = r.store();
-    let inc = if length.is_some_and(|n| n > MAX_FILE) {
-        None
-    } else {
-        let s = store.clone();
-        tokio::task::spawn_blocking(move || s.incoming())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-    };
-    // Others asking for it meanwhile read what is written.
-    let lead = match (lead, &inc) {
-        (Some(l), Some(i)) => {
-            l.streaming(i.path().to_path_buf(), length, &ct, &lm);
-            Some(l)
-        }
-        _ => None,
-    };
-    let now = pkgpod_base::now();
-    let row = CacheRow {
-        path: a.path.clone(),
-        kind: CacheKind::File,
-        sha256: None,
-        size: 0,
-        content_type: ct.clone(),
-        etag,
-        last_modified: lm.clone(),
-        fetched: now,
-        used: now,
-        pinned,
-        name: a.name.clone(),
-        version: String::new(),
-    };
-    struct Tee {
-        up: futures_util::stream::BoxStream<
-            'static,
-            std::result::Result<axum::body::Bytes, UpError>,
-        >,
-        inc: Option<pkgpod_base::store::Incoming>,
-        n: u64,
-        /// What the upstream said it sends.
-        length: Option<u64>,
-        keep: Option<(Arc<App>, RepoInfo, CacheRow, u64)>,
-        store: pkgpod_base::store::Store,
-        done: bool,
-        lead: Option<flights::Lead>,
-    }
-    impl Tee {
-        /// Every byte is in: the file into the store and the cache.
-        async fn finish(&mut self) {
-            let (Some(inc), Some((app, repo, mut row, max))) = (self.inc.take(), self.keep.take())
-            else {
-                return;
-            };
-            if self.length.is_some_and(|l| l != self.n) {
-                return;
-            }
-            let store = self.store.clone();
-            let kept = tokio::task::spawn_blocking(move || {
-                let (sha, size) = store.commit(inc, None).ok()?;
-                row.sha256 = Some(sha);
-                row.size = size;
-                // Its upstream changed meanwhile: not kept, so not done
-                // either (those following ask again).
-                if !keep(&app, &repo, &row, None).ok()? {
-                    return None;
-                }
-                if max > 0 {
-                    let _ = app.engine.cache_shrink(&repo.name, max);
-                }
-                Some(())
-            })
-            .await;
-            if let (Ok(Some(())), Some(l)) = (kept, self.lead.as_mut()) {
-                l.done(self.n);
-            }
-        }
-    }
-    let tee = Tee {
-        up: resp.body,
-        inc,
-        n: 0,
-        length,
-        keep: Some((app.clone(), r.clone(), row, up.max)),
-        store,
-        done: false,
-        lead,
-    };
-    let body = futures_util::stream::unfold(tee, |mut t| async move {
-        if t.done {
-            return None;
-        }
-        match t.up.next().await {
-            Some(Ok(b)) => {
-                t.n += b.len() as u64;
-                if let Some(inc) = t.inc.as_mut()
-                    && (t.n > MAX_FILE || inc.write_all(&b).is_err())
-                {
-                    t.inc = None;
-                    // Not kept: those following stop here too.
-                    t.lead = None;
-                }
-                if let Some(l) = &t.lead {
-                    l.wrote(t.n);
-                }
-                // With a length the client stops reading at the last
-                // byte, before this stream would end: kept now.
-                if t.length == Some(t.n) {
-                    t.finish().await;
-                }
-                Some((Ok::<_, std::io::Error>(b), t))
-            }
-            Some(Err(e)) => {
-                t.done = true;
-                t.inc = None;
-                t.lead = None;
-                Some((Err(std::io::Error::other(e)), t))
-            }
+    use futures_util::TryStreamExt;
+    let hs = req.headers();
+    let part = if hs.contains_key(header::RANGE) && !hs.contains_key(header::IF_RANGE) {
+        match f.len.and_then(|len| Some((one_range(hs, len)?, len))) {
+            Some(p) => Some(p),
             None => {
-                t.done = true;
-                t.finish().await;
-                None
+                return match whole(a, f).await {
+                    Ok(row) => files_kept(app, r, a, row, req).await,
+                    Err(e) => e.answer(&r.name),
+                };
             }
+        }
+    } else {
+        None
+    };
+    let counts = crate::serving::stats::counts(req.method(), req.headers());
+    let (ct, lm) = (f.content_type.clone(), f.last_modified.clone());
+    let (body, length) = match part {
+        Some(((start, end), _)) => (f.range(start, Some(end)), Some(end - start + 1)),
+        None => {
+            let len = f.len;
+            (f.body(), len)
+        }
+    };
+    let repo = r.name.clone();
+    let body = body.inspect_err(move |e| {
+        if let Some(Fault::Upstream(kind, why)) = crate::fetch::Broken::of(e) {
+            log_failed(&repo, *kind, why);
         }
     });
     let mut out = Response::new(Body::from_stream(body));
     streamed_headers(out.headers_mut(), length, &ct, &lm);
+    if let Some(((start, end), len)) = part {
+        *out.status_mut() = StatusCode::PARTIAL_CONTENT;
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")) {
+            out.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+    }
+    app.stats.named(counts, &out, r, &a.name, "");
     out
+}
+
+/// The one range of bytes headers `hs` ask of a file of `len` bytes
+/// (its first and last, inclusive), where they ask one within it: not
+/// several, nor one past its end.
+fn one_range(hs: &HeaderMap, len: u64) -> Option<(u64, u64)> {
+    let spec = hs.get(header::RANGE)?.to_str().ok()?.trim();
+    let spec = spec.strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (from, to) = spec.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let last = len.checked_sub(1)?;
+    let (start, end) = match (from.trim(), to.trim()) {
+        ("", n) if digits(n) => (len.saturating_sub(n.parse::<u64>().ok()?), last),
+        (s, "") if digits(s) => (s.parse().ok()?, last),
+        (s, e) if digits(s) && digits(e) => (s.parse().ok()?, e.parse::<u64>().ok()?.min(last)),
+        _ => return None,
+    };
+    (start <= end).then_some((start, end))
 }
 
 /// The headers of a file streamed from the upstream as it arrives (the
@@ -2719,19 +2031,20 @@ pub(crate) mod tests {
     #[test]
     fn a_file_server_s_files_are_renewed() {
         let (_d, app) = app();
-        let row = |kind| CacheRow {
+        let up = Upstream {
+            base: "http://127.0.0.1:9/".into(),
+            generation: 0,
+            ttl: 60,
+            exclude: Vec::new(),
+        };
+        let asked = |kind| Asked {
             path: "a".into(),
             kind,
-            sha256: None,
-            size: 0,
-            content_type: String::new(),
-            etag: String::new(),
-            last_modified: String::new(),
-            fetched: 0,
-            used: 0,
-            pinned: false,
             name: "a".into(),
             version: String::new(),
+            count: false,
+            url: None,
+            expect: None,
         };
         for (format, files) in [
             ("files", true),
@@ -2743,9 +2056,13 @@ pub(crate) mod tests {
         ] {
             let name = format!("renew-{format}");
             let r = proxy_repo(&app, &name, format, "http://127.0.0.1:9/");
-            assert_eq!(renews(&r, &row(CacheKind::File)), files, "{format}");
-            assert!(renews(&r, &row(CacheKind::Meta)), "{format}");
-            assert!(!renews(&r, &row(CacheKind::Miss)), "{format}");
+            for kind in [CacheKind::File, CacheKind::Meta] {
+                let key = Key::get(r.id, 0, "a");
+                let w = want_of(&r, &up, &asked(kind), key, None).unwrap();
+                assert_eq!(w.renewable, files, "{format}");
+                assert_eq!((w.kind, w.ttl), (kind, 60), "{format}");
+                assert_eq!(w.moves, files && kind == CacheKind::Meta, "{format}");
+            }
         }
         let refused = check_settings("files", None).unwrap_err();
         assert_eq!(
@@ -2822,7 +2139,6 @@ pub(crate) mod tests {
             base: String::new(),
             generation: 0,
             ttl: 0,
-            max: 0,
             exclude: v(&["example.com/internal/*", "corp.example/x"]),
         };
         assert!(up.excluded("example.com/internal/tool") && up.excluded("corp.example/x"));
@@ -3515,9 +2831,10 @@ pub(crate) mod tests {
 
     /// What the upstream sends late for a kept file that could not be
     /// kept (larger than any file kept, or the store refusing it) is not
-    /// read on to its end, and its path is not held meanwhile.
+    /// read on to its end, and its fetch ends: the coordinator holds no
+    /// flight of it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn late_files_that_cannot_be_kept_are_not_read() {
+    async fn files_fetch_late_files_that_cannot_be_kept_are_not_read() {
         use std::time::Instant;
         for (name, length) in [("late-big", Some(MAX_FILE + 1)), ("late-refused", None)] {
             let (_d, app) = app();
@@ -3570,8 +2887,14 @@ pub(crate) mod tests {
                 cut.lock().unwrap().unwrap() < Duration::from_secs(5),
                 "{name}"
             );
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            assert!(!holds(name), "{name}: the path is held");
+            while app.fetch.census().flights > 0 {
+                assert!(
+                    t.elapsed() < Duration::from_secs(20),
+                    "{name}: its fetch goes on"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(app.engine.cache_get(name, "f.txt").unwrap().unwrap().etag == "\"o\"");
         }
     }
 
