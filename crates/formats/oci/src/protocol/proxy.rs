@@ -450,7 +450,7 @@ pub(super) async fn proxy(
                     let asked = reg2
                         .state()
                         .upstream
-                        .blob(id, &up2.0, &up2.1, &d2, &mut inc);
+                        .blob(id, &up2.0, &up2.1, &d2, MAX_BLOB, &mut inc);
                     match asked.map_err(|e| pkgpod_base::Error::io(&path, e))? {
                         Got::Found(_) => {}
                         Got::Missing => return Ok(Got::Missing),

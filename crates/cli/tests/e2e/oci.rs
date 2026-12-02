@@ -1748,3 +1748,53 @@ fn oci_upstream_a_token_is_never_sent_to_another_upstream() {
         assert!(!auth.contains("made-up-word-a"), "{path}: {asked:?}");
     }
 }
+
+/// A proxy fetches a blob up to 16 GiB, as an upload takes one: one
+/// whose length says more is not read at all (its connection is closed
+/// at once, where the proxy waited for its body for up to an hour), and
+/// is the proxy's 502, kept nowhere.
+#[test]
+fn oci_upstream_caps_a_blob_past_16_gib_is_not_read() {
+    use std::io::{BufRead, Write};
+    let s = Server::start();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = format!("http://{}", l.local_addr().unwrap());
+    // Whether the proxy closed the connection, rather than leave it
+    // open for the body.
+    let closed = std::sync::Arc::new(std::sync::Mutex::new(None::<bool>));
+    let closed2 = closed.clone();
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let closed = closed2.clone();
+            std::thread::spawn(move || {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut h = String::new();
+                while r.read_line(&mut h).is_ok_and(|n| n > 2) {
+                    h.clear();
+                }
+                let n = (16u64 << 30) + 1;
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n");
+                c.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                    .unwrap();
+                *closed.lock().unwrap() = Some(closed_after(&mut c).0);
+            });
+        }
+    });
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+    ));
+    let p = format!("/v2/op/app/blobs/{}", digest_of(b"hello layer"));
+    let failed = "the proxy's upstream could not be asked";
+    let said = oci_said(&s, Method::GET, &p);
+    assert_eq!(said, (502, "BLOB_UNKNOWN".into(), failed.into()));
+    let t = std::time::Instant::now();
+    let closed = loop {
+        if let Some(c) = *closed.lock().unwrap() {
+            break c;
+        }
+        assert!(t.elapsed().as_secs() < 30, "the upstream was not asked");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(closed, "the proxy waited for the body");
+    assert_eq!(s.json(&["cache", "op"])["rows"], json!([]));
+}

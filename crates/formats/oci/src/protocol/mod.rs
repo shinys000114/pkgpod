@@ -59,8 +59,8 @@ use uploads::*;
 
 pub use proxy::{Fetch, Fetched, Unfetched, pin_closure};
 
-/// Largest blob taken in one upload.
-const MAX_BLOB: u64 = 16 << 30;
+/// Largest blob taken: in one upload, and from a proxy's upstream.
+pub const MAX_BLOB: u64 = 16 << 30;
 /// Upload sessions older than this are dropped.
 const SESSION_TTL: i64 = 86400;
 /// Upload sessions open at once, per repository and in all.
@@ -248,14 +248,16 @@ pub trait Upstream: Send + Sync {
         reference: &str,
         within: std::time::Duration,
     ) -> Got<(Vec<u8>, String, String)>;
-    /// A blob, written to `w`: its size. An error where `w` could not be
-    /// written (the server's failure, not the upstream's).
+    /// A blob of at most `max` bytes, written to `w`: its size. One
+    /// larger is a failure, read no further. An error where `w` could
+    /// not be written (the server's failure, not the upstream's).
     fn blob(
         &self,
         proxy: i64,
         upstream: &str,
         image: &str,
         digest: &str,
+        max: u64,
         w: &mut dyn Write,
     ) -> std::io::Result<Got<u64>>;
 }

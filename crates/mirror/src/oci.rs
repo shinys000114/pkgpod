@@ -416,15 +416,18 @@ impl Registry {
     /// Streams blob `digest` into `w`; its size. The caller checks the
     /// digest of what it wrote.
     pub fn blob(&self, r: &ImageRef, digest: &str, w: &mut impl Write) -> Result<u64, Error> {
-        self.ask_blob(r, digest, w)?.found()
+        self.ask_blob(r, digest, u64::MAX, w)?.found()
     }
 
-    /// [`Registry::blob`], as it came; an error only where `w` could not
-    /// be written (what failed here, not the registry).
+    /// [`Registry::blob`], as it came, of at most `max` bytes (one its
+    /// length says is larger is not read, one that comes larger is read
+    /// no further: a failure); an error only where `w` could not be
+    /// written (what failed here, not the registry).
     pub fn ask_blob(
         &self,
         r: &ImageRef,
         digest: &str,
+        max: u64,
         w: &mut impl Write,
     ) -> std::io::Result<Asked<u64>> {
         let url = format!("{}/v2/{}/blobs/{digest}", r.base, r.name);
@@ -435,6 +438,10 @@ impl Registry {
         if !resp.status().is_success() {
             return Ok(self.refused(&url, resp).into());
         }
+        let large = || Asked::Failed(Fault::Unusable(format!("{url}: larger than {max} bytes")));
+        if resp.content_length().is_some_and(|n| n > max) {
+            return Ok(large());
+        }
         let mut buf = vec![0u8; 64 << 10];
         let mut n = 0u64;
         loop {
@@ -444,8 +451,11 @@ impl Registry {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Ok(Asked::Failed(Fault::Unanswered(format!("{url}: {e}")))),
             };
-            w.write_all(&buf[..k])?;
             n += k as u64;
+            if n > max {
+                return Ok(large());
+            }
+            w.write_all(&buf[..k])?;
         }
     }
 }
@@ -684,6 +694,38 @@ mod tests {
         }
     }
 
+    /// A blob is read up to the limit it is asked with: one larger is a
+    /// failure, read no further (nothing past the limit written), nor
+    /// read at all where its length says so. One of the limit is had.
+    #[test]
+    fn caps_a_blob_past_its_limit_is_not_read() {
+        let up = stand_in(|path, _| {
+            let body = vec![7u8; 100];
+            match path.trim_start_matches("/v2/").split('/').next() {
+                Some("fit") => reply("200 OK", &body, None),
+                Some("big") => reply("200 OK", &[&body[..], &body[..]].concat(), None),
+                _ => reply("200 OK", b"", Some(1 << 40)),
+            }
+        });
+        let reg = Registry::new(None).unwrap();
+        let d = format!("sha256:{}", "0".repeat(64));
+        let blob = |name: &str, w: &mut Vec<u8>| {
+            let r = parse_ref(&up, &format!("{name}/app")).unwrap();
+            reg.ask_blob(&r, &d, 100, w).unwrap()
+        };
+        let mut w = Vec::new();
+        assert_eq!(blob("fit", &mut w), Asked::Found(100));
+        for n in ["big", "said"] {
+            let mut w = Vec::new();
+            let got = blob(n, &mut w);
+            assert!(
+                matches!(got, Asked::Failed(Fault::Unusable(_))),
+                "{n}: {got:?}"
+            );
+            assert!(w.len() <= 100, "{n}: {} bytes written", w.len());
+        }
+    }
+
     /// What a registry's error answer says: that it has nothing there
     /// (404, 410, a client error whose code says unknown; to an
     /// anonymous client a 401 or 403 that says DENIED or UNAUTHORIZED),
@@ -838,7 +880,7 @@ mod tests {
         let d = format!("sha256:{}", "0".repeat(64));
         for name in ["found", "gone", "found"] {
             let r = parse_ref(&base, name).unwrap();
-            let got = reg.ask_blob(&r, &d, &mut Vec::new()).unwrap();
+            let got = reg.ask_blob(&r, &d, u64::MAX, &mut Vec::new()).unwrap();
             let want = if name == "found" { 4 } else { 0 };
             match got {
                 Asked::Found(n) => assert_eq!((name, n), ("found", want)),
@@ -881,17 +923,17 @@ mod tests {
         let (base, _) = tokened("401 Unauthorized", "UNAUTHORIZED");
         let reg = Registry::new(None).unwrap();
         let r = parse_ref(&base, "other").unwrap();
-        let got = reg.ask_blob(&r, &d, &mut Vec::new()).unwrap();
+        let got = reg.ask_blob(&r, &d, u64::MAX, &mut Vec::new()).unwrap();
         assert!(matches!(got, Asked::Missing(_)), "{got:?}");
         let with = Registry::new(Some(("hello".into(), "acme".into()))).unwrap();
-        let got = with.ask_blob(&r, &d, &mut Vec::new()).unwrap();
+        let got = with.ask_blob(&r, &d, u64::MAX, &mut Vec::new()).unwrap();
         assert!(
             matches!(got, Asked::Failed(Fault::Answered(401, _))),
             "{got:?}"
         );
         let (base, _) = tokened("503 Service Unavailable", "UNAVAILABLE");
         let r = parse_ref(&base, "other").unwrap();
-        let got = reg.ask_blob(&r, &d, &mut Vec::new()).unwrap();
+        let got = reg.ask_blob(&r, &d, u64::MAX, &mut Vec::new()).unwrap();
         assert!(
             matches!(got, Asked::Failed(Fault::Answered(503, _))),
             "{got:?}"
@@ -907,7 +949,7 @@ mod tests {
             }
         }
         let r = parse_ref(&base, "found").unwrap();
-        let e = reg.ask_blob(&r, &d, &mut Full).unwrap_err();
+        let e = reg.ask_blob(&r, &d, u64::MAX, &mut Full).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
     }
 }

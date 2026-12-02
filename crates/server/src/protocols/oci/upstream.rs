@@ -108,13 +108,14 @@ impl Upstream for Registries {
         upstream: &str,
         image: &str,
         digest: &str,
+        max: u64,
         mut w: &mut dyn Write,
     ) -> std::io::Result<Got<u64>> {
         let Some(up) = upstream_ref(upstream, image) else {
             return Ok(Got::Failed(Failure::Nowhere, "not a registry".into()));
         };
         Ok(match self.client(proxy, upstream) {
-            Ok(c) => got(c.ask_blob(&up, digest, &mut w)?),
+            Ok(c) => got(c.ask_blob(&up, digest, max, &mut w)?),
             Err(e) => Got::Failed(Failure::Here, e),
         })
     }
