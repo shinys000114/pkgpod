@@ -357,8 +357,8 @@ an address a repository admin set, as it is:
 pkgpod repo set <name> --trust-address
 ```
 
-`repo show` gives `address_trusted`; the audit log records each change
-of it.
+`repo show --json` gives `address_trusted`; the audit log records each
+change of it.
 
 ## Storages
 

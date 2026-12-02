@@ -392,7 +392,7 @@ end-to-end tests with its real client. See
 | Starting, stopping, daily cleanup and GC | `crates/server/src/lib.rs` (`App::open`, `run`) |
 | Which repository a request is for | `crates/server/src/routes.rs`; serving it: `serving/mod.rs` |
 | The formats compiled in, and what the server asks of each | `crates/server/src/registry.rs` |
-| The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`) |
+| The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from) |
 | The console | `crates/server/src/console/`, `templates/`, `assets/` |
 | Users, teams, rights, tokens, sessions; trusted publishing; signing keys and server settings | `crates/server/src/auth/` (`mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`) |
 | Jobs, mirror syncs, schedules, imports, cleanup, backup | `crates/server/src/jobs/` (`mod.rs`, `cron.rs`, `schedules.rs`, `import.rs`, `cleanup.rs`, `backup.rs`) |

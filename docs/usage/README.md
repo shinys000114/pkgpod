@@ -288,8 +288,9 @@ is, or resolves only to, another address is refused as it is set
 keeps its trust, whoever saves the repository; changed, it is trusted
 as who changed it is. A server admin trusts the address a repository
 has as it is with `pkgpod repo set <name> --trust-address` (the API's
-`trust_address: true`). `repo show` says whether it is trusted
-(`address_trusted`) to those who may see the address.
+`trust_address: true`). `repo show --json` (the API's repository)
+says whether it is trusted (`address_trusted`) to those who may see
+the address.
 
 Formats with cleanup rules (deb, helm, npm, cargo, go) add, for hosted
 repositories (files repositories remove old build directories instead:
