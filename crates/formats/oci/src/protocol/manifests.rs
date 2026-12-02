@@ -309,7 +309,7 @@ pub(super) async fn delete_manifest(cx: &Ctx, re: &str) -> Response {
         re.to_string(),
     );
     let res = blocking(move || {
-        app.engine().change(&r, &actor, |_, e| {
+        let out = app.engine().change(&r, &actor, |_, e| {
             if re2.starts_with("sha256:") {
                 let d = parse_digest(&re2)?;
                 let path = manifest_path(&image, &d);
@@ -329,7 +329,11 @@ pub(super) async fn delete_manifest(cx: &Ctx, re: &str) -> Response {
                 }
                 Ok(format!("untag {image}:{re2}"))
             }
-        })
+        });
+        if let Ok(o) = &out {
+            app.audit_in(&actor, "delete", &r, &o.summary);
+        }
+        out
     })
     .await;
     match res {

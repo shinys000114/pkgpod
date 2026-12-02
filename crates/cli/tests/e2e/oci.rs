@@ -828,6 +828,12 @@ fn oci_registry_protocol() {
     assert!(s.cli(&["rm", "img", &path, "-y"]).is_err());
     assert_eq!(reg.status(Method::DELETE, "/v2/img/app/manifests/c"), 202);
     assert_eq!(reg.status(Method::GET, "/v2/img/app/manifests/c"), 404);
+    // A delete by digest too; each is in the Activity.
+    let at = format!("/v2/img/app/manifests/{sig}");
+    assert_eq!(reg.status(Method::DELETE, &at), 202);
+    let mut rows = audited_rows(&s, "img", "delete");
+    rows.sort();
+    assert_eq!(rows, [format!("delete app@{sig}"), "untag app:c".into()]);
 
     // Docker's own schema2 manifests, as the classic image store pushes
     // them; a blob of a few MiB in chunks; references checked.
