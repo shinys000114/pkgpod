@@ -227,45 +227,46 @@ pub(crate) async fn job_allow_missing(State(app): St, v: Viewer, Path(id): Path<
         Ok((j, _)) => j,
         Err(e) => return err_part(e),
     };
-    let missing = still_missing(&app, &job);
-    if missing.is_empty() {
-        return msg(true, "They are all allowed already.");
-    }
-    let mut list = match app.engine.repo(&job.repo) {
-        Ok(r) => r.setting_list("ignore_missing"),
-        Err(e) => return err_part(e.into()),
+    let (c, repo) = (v.caller.clone(), job.repo.clone());
+    let added = match api::blocking(&app, move |app| allow_missing(app, &c, &job)).await {
+        Ok(0) => return msg(true, "They are all allowed already."),
+        Ok(n) => n,
+        Err(e) => return err_part(e),
     };
-    list.extend(missing.iter().cloned());
-    let req = api::PatchReq {
-        settings: json!({ "ignore_missing": list }),
-    };
-    if let Err(e) = api::repo_patch(
-        State(app.clone()),
-        v.who(),
-        Path(job.repo.clone()),
-        Json(req),
-    )
-    .await
-    {
-        return err_part(e);
-    }
-    match api::sync(State(app), v.who(), Path(job.repo)).await {
+    match api::sync(State(app), v.who(), Path(repo)).await {
         Ok((_, Json(j))) => msg(
             true,
             format!(
-                "Allowed {} file(s) to be missing. Sync started: job {}.",
-                missing.len(),
+                "Allowed {added} file(s) to be missing. Sync started: job {}.",
                 s(&j["job"])
             ),
         ),
         Err(e) => msg(
             false,
-            format!(
-                "Allowed {} file(s) to be missing, but the sync did not start: {e}",
-                missing.len()
-            ),
+            format!("Allowed {added} file(s) to be missing, but the sync did not start: {e}"),
         ),
     }
+}
+
+/// Adds the files `job`'s sync found gone upstream, those not allowed
+/// yet, to its repository's Missing files allowed, as `c` changes its
+/// settings: how many. The list is read and written with the settings
+/// held ([`App::hold_settings`]) throughout, so that a change of them
+/// made meanwhile is not written over.
+pub(crate) fn allow_missing(app: &App, c: &Caller, job: &crate::jobs::Job) -> Result<usize> {
+    let _held = app.hold_names();
+    let _settings = app.hold_settings(&job.repo);
+    let missing = still_missing(app, job);
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let mut list = app.engine.repo(&job.repo)?.setting_list("ignore_missing");
+    list.extend(missing.iter().cloned());
+    let req = api::PatchReq {
+        settings: json!({ "ignore_missing": list }),
+    };
+    let _ = api::patch_held(app, c, &job.repo, req)?;
+    Ok(missing.len())
 }
 
 #[derive(Template)]
@@ -443,5 +444,66 @@ pub(crate) async fn import(
             ),
         ),
         Err(e) => err_part(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Allow missing files on a sync's page while another change of the
+    /// mirror's list is under way: the allow waits for that change, having
+    /// read nothing, then adds to the list it wrote, so both stay (it read
+    /// the list before it waited, and wrote the change over).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_race_allow_missing_keeps_a_change_made_meanwhile() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let m = pkgpod_engine::NewRepo {
+            name: "m".into(),
+            format: "deb".into(),
+            kind: pkgpod_engine::Kind::Mirror,
+            storage: None,
+            settings: json!({}),
+        };
+        app.engine.create_repo(m, "test").unwrap();
+        let u = app.auth.create_user("dev", "dev-password", false).unwrap();
+        app.auth.grant("m", "user:dev", Role::Admin).unwrap();
+        let dev = Caller {
+            user: Some(u),
+            scope: None,
+        };
+        let job = crate::jobs::Job {
+            id: 1,
+            repo: "m".into(),
+            kind: "sync".into(),
+            state: "failed".into(),
+            actor: "dev".into(),
+            created: 0,
+            started: None,
+            finished: None,
+            summary: String::new(),
+            report: json!({"missing_upstream": ["pool/b.deb"]}),
+        };
+        let change = api::repo_patch(
+            State(app.clone()),
+            crate::api::Who(dev.clone()),
+            Path("m".into()),
+            Json(api::PatchReq {
+                settings: json!({"ignore_missing": ["pool/a.deb"]}),
+            }),
+        );
+        let a = app.clone();
+        let allow = async move {
+            api::blocking(&a, move |app| allow_missing(app, &dev, &job))
+                .await
+                .map(|n| Json(json!(n)))
+        };
+        let (changed, allowed) = crate::tests::settings_race(&app, "m", change, allow).await;
+        changed.unwrap();
+        assert_eq!(allowed.unwrap(), json!(1));
+        assert_eq!(
+            app.engine.repo("m").unwrap().setting_list("ignore_missing"),
+            ["pool/a.deb", "pool/b.deb"]
+        );
     }
 }

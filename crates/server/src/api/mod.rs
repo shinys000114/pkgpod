@@ -993,103 +993,112 @@ pub(crate) async fn repo_patch(
         let _held = app.hold_names();
         // Before anything the change is computed from is read.
         let _settings = app.hold_settings(&repo);
-        // A member's admin may take it out of a group whose admin it is
-        // not (group::leaving); any other change by one who is not the
-        // repository's admin is refused as it was.
-        let (r0, req, left) = match app.repo_for(&c, &repo, Role::Admin) {
-            Ok(r) => (r, req, false),
-            Err(e) => {
-                let (g, settings) =
-                    crate::serving::group::leaving(app, &c, &repo, &req.settings).ok_or(e)?;
-                (g, PatchReq { settings }, true)
-            }
-        };
-        // Addresses decide which repository a request reaches, so one
-        // could take over another's paths: server admins set them. The
-        // ones it has may come back as they are (the console sends every
-        // field). Checked before the addresses are, which would name the
-        // repository holding one.
-        if req.settings.get("urls").is_some() && !c.is_admin() {
-            let next = pkgpod_engine::settings::check(
-                &app.engine.fields(&r0.format, r0.kind)?,
-                &pkgpod_engine::settings::merge(&r0.settings, &req.settings),
-            )?;
-            let urls: Vec<String> = next["urls"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
-            if urls != r0.setting_list("urls") {
-                return Err(Error::Forbidden(
-                    "addresses are set by server admins".into(),
-                ));
-            }
-        }
-        app.check_urls(&repo, &req.settings)?;
-        if let Some(src) = req.settings.get("source").and_then(Value::as_str)
-            && crate::jobs::import::local_source(src).is_some()
-            && !c.is_admin()
-        {
-            return Err(Error::Forbidden(
-                "a source on the server's own disk is for server admins".into(),
-            ));
-        }
-        if r0.kind == Kind::Group {
-            // Checked where the change adds members (the console sends
-            // the list with every save).
-            crate::serving::group::check_members(
-                app,
-                &c,
-                &repo,
-                &r0.format,
-                &r0.setting_list("members"),
-                &req.settings,
-            )?;
-        }
-        if r0.kind == Kind::Proxy {
-            crate::serving::proxy::check_settings(&r0.format, &req.settings)?;
-        }
-        #[cfg(test)]
-        app.before_settings_write(&repo);
-        let mut r = app.engine.update_settings(&repo, &req.settings)?;
-        // Settings may change what is published (Release fields, key);
-        // a republish that fails takes the change back.
-        if r.kind.versioned() && r.settings != r0.settings {
-            if let Err(e) = app.engine.republish(&repo, c.name()) {
-                app.engine.update_settings(&repo, &r0.settings)?;
-                return Err(e.into());
-            }
-            // The reply names the version the republish made.
-            r = app.engine.repo(&repo)?;
-        }
-        // What a proxy keeps is what its upstream gave: another upstream
-        // is asked afresh, and a fetch from the old one still running is
-        // not kept after this (see proxy::keep).
-        let mut evicted = 0;
-        if r.kind == Kind::Proxy && r.setting_str("upstream") != r0.setting_str("upstream") {
-            evicted = crate::serving::proxy::forget_all(app, &repo)?;
-        }
-        if r.settings != r0.settings {
-            let mut detail = req.settings.to_string();
-            if evicted > 0 {
-                detail.push_str(&format!("; {evicted} cached paths forgotten"));
-            }
-            app.auth.audit(c.name(), "repo settings", &repo, &detail);
-        }
-        // One who left a group it may not read is told no more of it.
-        if left && crate::serving::role(app, &c, &r).is_none() {
-            return Ok(Json(
-                json!({"name": r.name, "format": r.format, "kind": r.kind}),
-            ));
-        }
-        let mut v = repo_json(app, &r, &c);
-        if evicted > 0 {
-            v["evicted"] = json!(evicted);
-        }
-        Ok(Json(v))
+        patch_held(app, &c, &repo, req)
     })
     .await
+}
+
+/// [`repo_patch`]'s change of `repo`'s settings by `c`, with the names
+/// and `repo`'s settings held by the caller ([`App::hold_names`], then
+/// [`App::hold_settings`]), from before it read anything the change is
+/// computed from: what is stored is read again here, and the change
+/// written, with no other change of them in between.
+pub(crate) fn patch_held(app: &App, c: &Caller, repo: &str, req: PatchReq) -> Result<Json<Value>> {
+    // A member's admin may take it out of a group whose admin it is
+    // not (group::leaving); any other change by one who is not the
+    // repository's admin is refused as it was.
+    let (r0, req, left) = match app.repo_for(c, repo, Role::Admin) {
+        Ok(r) => (r, req, false),
+        Err(e) => {
+            let (g, settings) =
+                crate::serving::group::leaving(app, c, repo, &req.settings).ok_or(e)?;
+            (g, PatchReq { settings }, true)
+        }
+    };
+    // Addresses decide which repository a request reaches, so one
+    // could take over another's paths: server admins set them. The
+    // ones it has may come back as they are (the console sends every
+    // field). Checked before the addresses are, which would name the
+    // repository holding one.
+    if req.settings.get("urls").is_some() && !c.is_admin() {
+        let next = pkgpod_engine::settings::check(
+            &app.engine.fields(&r0.format, r0.kind)?,
+            &pkgpod_engine::settings::merge(&r0.settings, &req.settings),
+        )?;
+        let urls: Vec<String> = next["urls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        if urls != r0.setting_list("urls") {
+            return Err(Error::Forbidden(
+                "addresses are set by server admins".into(),
+            ));
+        }
+    }
+    app.check_urls(repo, &req.settings)?;
+    if let Some(src) = req.settings.get("source").and_then(Value::as_str)
+        && crate::jobs::import::local_source(src).is_some()
+        && !c.is_admin()
+    {
+        return Err(Error::Forbidden(
+            "a source on the server's own disk is for server admins".into(),
+        ));
+    }
+    if r0.kind == Kind::Group {
+        // Checked where the change adds members (the console sends
+        // the list with every save).
+        crate::serving::group::check_members(
+            app,
+            c,
+            repo,
+            &r0.format,
+            &r0.setting_list("members"),
+            &req.settings,
+        )?;
+    }
+    if r0.kind == Kind::Proxy {
+        crate::serving::proxy::check_settings(&r0.format, &req.settings)?;
+    }
+    #[cfg(test)]
+    app.before_settings_write(repo);
+    let mut r = app.engine.update_settings(repo, &req.settings)?;
+    // Settings may change what is published (Release fields, key);
+    // a republish that fails takes the change back.
+    if r.kind.versioned() && r.settings != r0.settings {
+        if let Err(e) = app.engine.republish(repo, c.name()) {
+            app.engine.update_settings(repo, &r0.settings)?;
+            return Err(e.into());
+        }
+        // The reply names the version the republish made.
+        r = app.engine.repo(repo)?;
+    }
+    // What a proxy keeps is what its upstream gave: another upstream
+    // is asked afresh, and a fetch from the old one still running is
+    // not kept after this (see proxy::keep).
+    let mut evicted = 0;
+    if r.kind == Kind::Proxy && r.setting_str("upstream") != r0.setting_str("upstream") {
+        evicted = crate::serving::proxy::forget_all(app, repo)?;
+    }
+    if r.settings != r0.settings {
+        let mut detail = req.settings.to_string();
+        if evicted > 0 {
+            detail.push_str(&format!("; {evicted} cached paths forgotten"));
+        }
+        app.auth.audit(c.name(), "repo settings", repo, &detail);
+    }
+    // One who left a group it may not read is told no more of it.
+    if left && crate::serving::role(app, c, &r).is_none() {
+        return Ok(Json(
+            json!({"name": r.name, "format": r.format, "kind": r.kind}),
+        ));
+    }
+    let mut v = repo_json(app, &r, c);
+    if evicted > 0 {
+        v["evicted"] = json!(evicted);
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize, Default)]

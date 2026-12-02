@@ -1290,11 +1290,12 @@ mod tests {
         )
     }
 
-    /// Runs `first`, a change of g's settings, and from its read of what
-    /// it changes to its write starts `then`, another, which waits for it
-    /// having read nothing. Their answers, in that order.
-    async fn settings_race<F, T>(
+    /// Runs `first`, a change of `repo`'s settings, and from its read of
+    /// what it changes to its write starts `then`, another, which waits
+    /// for it having read nothing. Their answers, in that order.
+    pub(crate) async fn settings_race<F, T>(
         app: &Arc<App>,
+        repo: &'static str,
         first: F,
         then: T,
     ) -> (Result<serde_json::Value>, Result<serde_json::Value>)
@@ -1304,26 +1305,26 @@ mod tests {
     {
         let (waits_tx, waits) = mpsc::channel();
         let waits_tx = Mutex::new(waits_tx);
-        *app.settings_waits.lock().unwrap() = Some(Arc::new(move |repo: &str| {
-            let _ = waits_tx.lock().unwrap().send(repo.to_string());
+        *app.settings_waits.lock().unwrap() = Some(Arc::new(move |held: &str| {
+            let _ = waits_tx.lock().unwrap().send(held.to_string());
         }));
         let then = Mutex::new(Some(then));
         let waits = Mutex::new(waits);
         let rt = tokio::runtime::Handle::current();
         let (started_tx, started) = mpsc::channel();
         let started_tx = Mutex::new(started_tx);
-        *app.settings_read.lock().unwrap() = Some(Arc::new(move |repo: &str| {
+        *app.settings_read.lock().unwrap() = Some(Arc::new(move |read: &str| {
             let Some(then) = then.lock().unwrap().take() else {
                 return;
             };
-            assert_eq!(repo, "g");
+            assert_eq!(read, repo);
             started_tx.lock().unwrap().send(rt.spawn(then)).unwrap();
             let waited = waits
                 .lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(30))
                 .expect("the other change waits");
-            assert_eq!(waited, "g");
+            assert_eq!(waited, repo);
         }));
         let first = tokio::spawn(first).await.unwrap().map(|j| j.0);
         let then = started
@@ -1346,6 +1347,7 @@ mod tests {
         let (dev, gadm) = group_of_hello(&app, false);
         let (added, left) = settings_race(
             &app,
+            "g",
             members_of_g(&app, &gadm, &["hello", "acme"]),
             members_of_g(&app, &dev, &[]),
         )
@@ -1376,6 +1378,7 @@ mod tests {
             let (dev, gadm) = group_of_hello(&app, dev_on_g);
             let (left, added) = settings_race(
                 &app,
+                "g",
                 members_of_g(&app, &dev, &[]),
                 members_of_g(&app, &gadm, &["hello", "acme"]),
             )

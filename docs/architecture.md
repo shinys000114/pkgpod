@@ -143,6 +143,9 @@ stored settings, a group's members as a leaving member's admin is
 shown them, which members are new and so checked) through its write
 and republish. A member added meanwhile is not dropped by a leave
 computed before it, nor one taken out meanwhile put back unchecked.
+The console's Allow missing files on a sync's page reads the mirror's
+list and adds to it inside the same hold, so a change of the list
+made meanwhile is kept.
 
 Kinds (`pkgpod_engine::Kind`):
 
