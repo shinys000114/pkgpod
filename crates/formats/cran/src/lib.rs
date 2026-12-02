@@ -100,11 +100,16 @@ pub fn check_version(v: &str) -> Result<()> {
     }
 }
 
-/// R's order of versions: numbers compared one by one.
+/// R's order of versions: numbers compared one by one, of any length
+/// (1.00 is 1.0, and 1-0 too).
 pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let n = |s: &str| -> Vec<u64> {
+    // A number's digits without leading zeros: shorter is smaller.
+    let n = |s: &str| -> Vec<(usize, String)> {
         s.split(['.', '-'])
-            .map(|p| p.parse().unwrap_or(0))
+            .map(|p| {
+                let p = p.trim_start_matches('0');
+                (p.len(), p.to_string())
+            })
             .collect()
     };
     n(a).cmp(&n(b))
@@ -130,9 +135,10 @@ pub fn parse_dcf(text: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// Reads a source package: a gzipped tar with `<package>/DESCRIPTION`.
+/// Reads a source package: a gzipped tar (of one gzip member or more)
+/// with `<package>/DESCRIPTION` (`./` before it or not).
 pub fn read_package(data: &[u8]) -> Result<BTreeMap<String, String>> {
-    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(data));
+    let mut ar = tar::Archive::new(flate2::read::MultiGzDecoder::new(data));
     for f in ar
         .entries()
         .map_err(|e| invalid(format!("the package: {e}")))?
@@ -143,7 +149,7 @@ pub fn read_package(data: &[u8]) -> Result<BTreeMap<String, String>> {
             .map_err(|e| invalid(format!("the package: {e}")))?
             .to_string_lossy()
             .into_owned();
-        let parts: Vec<&str> = p.split('/').collect();
+        let parts: Vec<&str> = p.trim_start_matches("./").split('/').collect();
         if parts.len() == 2 && parts[1] == "DESCRIPTION" {
             let mut text = String::new();
             f.by_ref()
@@ -229,6 +235,17 @@ impl Format for Cran {
             return Err(Error::Conflict(format!(
                 "{name} {version} is already there: a version is uploaded once"
             )));
+        }
+        // 1.0, 1-0 and 1.00 are one version to R: one of them is kept.
+        for (_, entry) in e.list(&name)? {
+            if let Some(Entry::Blob { meta, .. }) = entry
+                && let Some(other) = meta["description"]["Version"].as_str()
+                && version_cmp(other, &version).is_eq()
+            {
+                return Err(Error::Conflict(format!(
+                    "{name} {version} is already there as {other}: a version is uploaded once"
+                )));
+            }
         }
         e.put(
             &path,
@@ -345,6 +362,8 @@ mod tests {
         use std::cmp::Ordering::*;
         assert_eq!(version_cmp("1.10", "1.9"), Greater);
         assert_eq!(version_cmp("1.0-2", "1.0.10"), Less);
+        assert_eq!(version_cmp("1.0", "1-0"), Equal);
+        assert_eq!(version_cmp("1.00", "1.0"), Equal);
         let m: Map<String, Value> = serde_json::from_value(json!(d)).unwrap();
         let s = stanza(&m, "abc");
         assert!(
@@ -357,5 +376,47 @@ mod tests {
         assert!(
             check_name("a.b2").is_ok() && check_name("2a").is_err() && check_name("a_b").is_err()
         );
+    }
+
+    /// A part too large for 64 bits is ordered by its digits, not read as
+    /// 0; a package of two gzip members (as `cat a.gz b.gz` makes) is
+    /// read whole; `./` before its DESCRIPTION is taken.
+    #[test]
+    fn cran_bug_long_versions_gzip_members_and_dot_paths() {
+        use std::cmp::Ordering::*;
+        assert_eq!(version_cmp("1.5", "1.99999999999999999999999"), Less);
+        assert_eq!(
+            version_cmp("1.100000000000000000000", "1.99999999999999999999"),
+            Greater
+        );
+        // The tar cut in two gzip members.
+        let one = pkg("hellopk", "Package: hellopk\nVersion: 1.0\n");
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&one[..])
+            .read_to_end(&mut raw)
+            .unwrap();
+        let mut two = Vec::new();
+        for part in [&raw[..512], &raw[512..]] {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, part).unwrap();
+            two.extend(gz.finish().unwrap());
+        }
+        assert_eq!(read_package(&two).unwrap()["Version"], "1.0");
+        // tar's builder drops a leading ./: the name written by hand.
+        let desc = b"Package: hellopk\nVersion: 1.1\n";
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(desc.len() as u64);
+        h.set_mode(0o644);
+        let name = b"./hellopk/DESCRIPTION";
+        h.as_old_mut().name[..name.len()].copy_from_slice(name);
+        h.set_cksum();
+        b.append(&h, &desc[..]).unwrap();
+        let dot = b.into_inner().unwrap().finish().unwrap();
+        assert_eq!(read_package(&dot).unwrap()["Version"], "1.1");
     }
 }

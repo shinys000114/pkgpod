@@ -30017,6 +30017,54 @@ fn conda_channel_with_conda_and_micromamba() {
 
 const R_IMAGE: &str = "r-base:latest";
 
+/// 1.0, 1-0 and 1.00 are one version to R: the first uploaded is kept,
+/// the others are refused, so PACKAGES never picks among them.
+#[test]
+fn cran_bug_equal_versions_are_one() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&["repo", "create", "rpkgs", "-f", "cran"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "rpkgs", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let work = s.dir.path().join("cranbug");
+    let c = reqwest::blocking::Client::new();
+    let upload = |ver: &str| {
+        let d = work.join(ver);
+        std::fs::create_dir_all(d.join("hellopk")).unwrap();
+        std::fs::write(
+            d.join("hellopk/DESCRIPTION"),
+            format!("Package: hellopk\nVersion: {ver}\nTitle: Test\nLicense: MIT\n"),
+        )
+        .unwrap();
+        let ok = Command::new("tar")
+            .args(["czf", "p.tar.gz", "hellopk"])
+            .current_dir(&d)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let r = c
+            .put(s.url("/rpkgs/upload"))
+            .basic_auth("token", Some(&tok))
+            .body(std::fs::read(d.join("p.tar.gz")).unwrap())
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let (st, out) = upload("1.0");
+    assert_eq!(st, 201, "{out}");
+    for ver in ["1-0", "1.00"] {
+        let (st, out) = upload(ver);
+        assert_eq!(st, 409, "{ver}: {out}");
+        assert!(out.contains("already there as 1.0"), "{ver}: {out}");
+    }
+    assert_eq!(upload("1.0-1").0, 201);
+}
+
 #[test]
 fn cran_packages_with_r() {
     if images_here(&[R_IMAGE]).is_empty() {
