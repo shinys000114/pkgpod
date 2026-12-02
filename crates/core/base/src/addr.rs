@@ -1208,11 +1208,13 @@ mod tests {
         for t in [
             "https:\\\\u:secret@h.example.org/",
             "http:\\\\u:12#secret@h.example.org/",
+            "http:\\\\u:secret@h.example.org\\",
             "ht\ttp://u:secret@h.example.org/",
             "ht\ttp:///u:12#secret@h.example.org/",
             "\u{1}http://u:12#secret@h.example.org/",
             " https://u:secret@h.example.org/ ",
             "http://u%3Asecret@h.example.org/",
+            "https://u%3Asecret@h.example.org/",
             "https://u:se%2Fcret@h.example.org/",
             "HTTP://U:SECRET@H.EXAMPLE.ORG/",
             "http://u:secret@h.example.org/",
@@ -1258,6 +1260,17 @@ mod tests {
         assert_eq!(a.to_string(), "rsync://user@h.example.org/m/");
         let a = ok("user@h.example.org::mod", MIRROR);
         assert_eq!(a.to_string(), "rsync://user@h.example.org/mod/");
+        // An '@' in the module's path is the path's.
+        for (t, stored) in [
+            (
+                "rsync://u@h.example.org:873/m/a@b/",
+                "rsync://u@h.example.org/m/a@b/",
+            ),
+            ("rsync://[::1]:8873/m/a@b/", "rsync://[::1]:8873/m/a@b/"),
+            ("h.example.org::mod/a@b/", "rsync://h.example.org/mod/a@b/"),
+        ] {
+            assert_eq!(ok(t, MIRROR).to_string(), stored, "{t:?}");
+        }
     }
 
     #[test]
@@ -1479,6 +1492,12 @@ mod tests {
         };
         assert_eq!(p.path(), Path::new("/srv/a b/c%d"));
         assert_eq!(ok("/srv/a b/", IMPORT).to_string(), "/srv/a b/");
+        // An '@' in a directory's name is no user's.
+        for t in ["/srv/a@b/", "file:///srv/a@b/"] {
+            for u in [IMPORT, MIRROR_DEB] {
+                assert_eq!(ok(t, u).to_string(), "/srv/a@b/", "{t:?}");
+            }
+        }
         assert_eq!(ok("file:///srv/x%20/", IMPORT).to_string(), "/srv/x /");
         assert_eq!(refused("//h/x", IMPORT).why(), SCHEME_RELATIVE);
         for t in [
