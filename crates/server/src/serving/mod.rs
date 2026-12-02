@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
+use pkgpod_proto::Visibility;
 use pkgpod_proto::route::Label;
 
 use crate::auth::{Caller, Role};
@@ -175,7 +176,7 @@ pub(crate) fn client_base(
 
 /// The dnf repository file of an RPM repository's group.
 pub(crate) fn rpm_repo_file(repo: &pkgpod_engine::RepoInfo, base: &str, group: &str) -> String {
-    let public = repo.setting_bool("public");
+    let public = Visibility::of(repo).is_public();
     let sign = repo
         .settings
         .get("sign")
@@ -436,7 +437,7 @@ pub(crate) fn address_setting(kind: Kind) -> Option<&'static str> {
 /// answers its clients names no upstream at all, the same to everyone
 /// (see [`proxy::upstream_failed`]).
 pub(crate) fn sees_upstream(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo) -> bool {
-    app.auth.role(c, &r.name, r.setting_bool("public")) >= Some(Role::Write)
+    role(app, c, r) >= Some(Role::Write)
 }
 
 /// A 405 that says what is allowed there.
@@ -559,7 +560,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 tokio::task::spawn_blocking(move || {
                     app2.served(&repo)
                         .ok()
-                        .is_none_or(|s| public(&app2, &s.repo))
+                        .is_none_or(|s| visibility(&app2, &s.repo).is_public())
                 })
                 .await
                 .unwrap_or(false)
@@ -627,9 +628,9 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             let (app2, c) = (app.clone(), caller.clone());
             let found = tokio::task::spawn_blocking(move || {
                 let served = app2.served(&repo).ok()?;
-                let public = public(&app2, &served.repo);
-                let role = app2.auth.role(&c, &repo, public);
-                Some((served, role, public))
+                let vis = visibility(&app2, &served.repo);
+                let role = app2.auth.role(&c, &repo, vis);
+                Some((served, role, vis.is_public()))
             })
             .await;
             let (served, role, shared) = match found {
@@ -671,17 +672,24 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
 /// every request), which a feed reads as its caller's.
 const API_KEY: &str = "X-NuGet-ApiKey";
 
-/// Whether anyone may read `repo`, the floor of every caller's role on
-/// it ([`pkgpod_proto::gate::public`]): its `public` setting, and of a
-/// group, every member it lists there and public too. Its answers are
-/// then the same to every caller, so that a shared cache may keep them.
-/// Every place that tells whether a repository is public asks this: the
+/// Repository `repo`'s effective visibility, the floor of every
+/// caller's role on it ([`pkgpod_proto::gate::visibility`]): its
+/// `visibility` setting, and of a group the least open of that and every
+/// member it lists (one not there: private). Only a public one's answers
+/// are the same to every caller, so that a shared cache may keep them.
+/// Every place that tells who may read a repository asks this: the
 /// rights at its address, its badges, status and How to use, the host
-/// index and the API.
-pub(crate) fn public(app: &App, repo: &pkgpod_engine::RepoInfo) -> bool {
-    pkgpod_proto::gate::public(repo, |m| {
-        app.served(m).is_ok_and(|s| s.repo.setting_bool("public"))
+/// index, the API, the console and the metrics.
+pub(crate) fn visibility(app: &App, repo: &pkgpod_engine::RepoInfo) -> Visibility {
+    pkgpod_proto::gate::visibility(repo, |m| {
+        app.served(m)
+            .map_or(Visibility::Private, |s| Visibility::of(&s.repo))
     })
+}
+
+/// Caller `c`'s role on repository `r`, of its effective [`visibility`].
+pub(crate) fn role(app: &App, c: &Caller, r: &pkgpod_engine::RepoInfo) -> Option<Role> {
+    app.auth.role(c, &r.name, visibility(app, r))
 }
 
 /// Keeps an answer out of shared caches: one of a repository that is
@@ -998,7 +1006,7 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         let r = at.served.repo.clone();
         let keyed = tokio::task::spawn_blocking(move || {
             let c = app2.auth.token_at(&key, "serving")?;
-            let role = app2.auth.role(&c, &r.name, public(&app2, &r));
+            let role = role(&app2, &c, &r);
             Some((c, role))
         })
         .await;
@@ -3870,7 +3878,7 @@ mod tests {
         app.auth.create_user("dev", "dev-password", false).unwrap();
         for (name, format, settings) in [
             ("cr", "cran", json!({})),
-            ("js", "npm", json!({"public": true})),
+            ("js", "npm", json!({"visibility": "public"})),
         ] {
             let n = pkgpod_engine::NewRepo {
                 name: name.into(),

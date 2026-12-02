@@ -5,9 +5,9 @@
 //! Rights: a server admin may do everything. Others get a role per
 //! repository (read < write < admin) from grants to themselves or their
 //! teams; a grant on `*` covers every repository. A public repository
-//! may be read by anyone. A token acts for its user, limited to the
-//! repositories it names (all if none) and to reading unless it may
-//! write.
+//! may be read by anyone, an internal one by every caller with a user.
+//! A token acts for its user, limited to the repositories it names (all
+//! if none) and to reading unless it may write.
 
 pub mod keys;
 pub mod oidc;
@@ -22,6 +22,7 @@ use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
 use pkgpod_base::db::Db;
 use pkgpod_base::{now, random_hex};
+use pkgpod_proto::Visibility;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -993,11 +994,15 @@ impl Auth {
         Ok(())
     }
 
-    /// The role `c` has on `repo` (`public`: anyone may read it).
-    pub fn role(&self, c: &Caller, repo: &str, public: bool) -> Option<Role> {
-        let floor = public.then_some(Role::Read);
+    /// The role `c` has on `repo`, whose effective visibility is `vis`
+    /// ([`crate::serving::visibility`]): a public one is read by anyone,
+    /// an internal one by every caller with a user (a session, a
+    /// password, a user's token that names it or no repository).
+    pub fn role(&self, c: &Caller, repo: &str, vis: Visibility) -> Option<Role> {
+        let floor = vis.is_public().then_some(Role::Read);
         // A publisher token: its rule's repositories, never more than
-        // write; no grant counts (an empty list is none).
+        // write; no grant counts (an empty list is none), and an
+        // internal repository is not one of them by being internal.
         if let Some(s) = c.scope.as_ref().filter(|s| s.publisher.is_some()) {
             let mine = s.repos.iter().any(|r| r == repo);
             let role = mine.then_some(if s.write { Role::Write } else { Role::Read });
@@ -1005,6 +1010,17 @@ impl Auth {
         }
         let Some(u) = &c.user else {
             return floor;
+        };
+        // A token is limited to the repositories it names (all if none):
+        // out of them it reads what anyone may, an internal one not.
+        let in_scope = c
+            .scope
+            .as_ref()
+            .is_none_or(|s| s.repos.is_empty() || s.repos.iter().any(|r| r == repo));
+        let floor = if vis == Visibility::Internal && in_scope {
+            Some(Role::Read)
+        } else {
+            floor
         };
         let mut role = if u.admin {
             Some(Role::Admin)
@@ -1027,7 +1043,7 @@ impl Auth {
             best.and_then(|r| Role::parse(&r).ok())
         };
         if let Some(s) = &c.scope {
-            if !s.repos.is_empty() && !s.repos.iter().any(|r| r == repo) {
+            if !in_scope {
                 role = None;
             }
             if !s.write {
@@ -1233,6 +1249,7 @@ mod tests {
 
     #[test]
     fn roles_from_grants_teams_tokens_and_public() {
+        use Visibility::*;
         let (_d, a) = auth();
         a.create_user("root", "password1", true).unwrap();
         a.create_user("dev", "password2", false).unwrap();
@@ -1246,12 +1263,12 @@ mod tests {
         let root = a.login("root", "password1", "api").unwrap();
         assert!(a.login("dev", "wrong-password", "api").is_none());
         assert!(a.login("nobody", "password2", "api").is_none());
-        assert_eq!(a.role(&dev, "ppa", false), Some(Role::Write));
-        assert_eq!(a.role(&dev, "other", false), None);
-        assert_eq!(a.role(&dev, "other", true), Some(Role::Read));
-        assert_eq!(a.role(&ops, "anything", false), Some(Role::Read));
-        assert_eq!(a.role(&root, "x", false), Some(Role::Admin));
-        assert_eq!(a.role(&Caller::anonymous(), "x", false), None);
+        assert_eq!(a.role(&dev, "ppa", Private), Some(Role::Write));
+        assert_eq!(a.role(&dev, "other", Private), None);
+        assert_eq!(a.role(&dev, "other", Public), Some(Role::Read));
+        assert_eq!(a.role(&ops, "anything", Private), Some(Role::Read));
+        assert_eq!(a.role(&root, "x", Private), Some(Role::Admin));
+        assert_eq!(a.role(&Caller::anonymous(), "x", Private), None);
 
         // A read-only token for one repository.
         let (tok, info) = a
@@ -1259,9 +1276,9 @@ mod tests {
             .unwrap();
         assert!(!info.write);
         let t = a.login("", &tok, "api").unwrap();
-        assert_eq!(a.role(&t, "ppa", false), Some(Role::Read));
-        assert_eq!(a.role(&t, "other", true), Some(Role::Read));
-        assert_eq!(a.role(&t, "other", false), None);
+        assert_eq!(a.role(&t, "ppa", Private), Some(Role::Read));
+        assert_eq!(a.role(&t, "other", Public), Some(Role::Read));
+        assert_eq!(a.role(&t, "other", Private), None);
         assert!(a.login("someone-else", &tok, "api").is_none());
         // An admin's scoped token is no server admin.
         let (rt, _) = a
@@ -1274,6 +1291,52 @@ mod tests {
         assert!(a.token(&old).is_none());
         a.delete_token(info.id, Some("dev")).unwrap();
         assert!(a.token(&tok).is_none());
+    }
+
+    /// An internal repository: read by every caller with a user (a
+    /// session or password, a token that names it or none), not by an
+    /// anonymous one, a token scoped to other repositories or a trust
+    /// rule's token without a user for another repository; a grant
+    /// still gives more than read.
+    #[test]
+    fn internal_repositories_are_read_by_every_user() {
+        use Visibility::*;
+        let (_d, a) = auth();
+        a.create_user("dev", "password2", false).unwrap();
+        a.grant("ppa", "user:dev", Role::Write).unwrap();
+        let dev = a.login("dev", "password2", "api").unwrap();
+        assert_eq!(a.role(&dev, "acme", Internal), Some(Role::Read));
+        assert_eq!(a.role(&dev, "ppa", Internal), Some(Role::Write));
+        assert_eq!(a.role(&Caller::anonymous(), "acme", Internal), None);
+        assert_eq!(
+            a.role(&Caller::anonymous(), "acme", Public),
+            Some(Role::Read)
+        );
+        // A token for every repository of its user, and one for ppa.
+        let (all, _) = a.create_token("dev", "all", &[], false, None).unwrap();
+        let all = a.token(&all).unwrap();
+        assert_eq!(a.role(&all, "acme", Internal), Some(Role::Read));
+        let (one, _) = a
+            .create_token("dev", "one", &["ppa".into()], true, None)
+            .unwrap();
+        let one = a.token(&one).unwrap();
+        assert_eq!(a.role(&one, "ppa", Internal), Some(Role::Write));
+        assert_eq!(a.role(&one, "acme", Internal), None);
+        assert_eq!(a.role(&one, "acme", Public), Some(Role::Read));
+        // A trust rule's token without a user: its rule's repositories.
+        let trust = |write| Caller {
+            user: None,
+            scope: Some(Scope {
+                repos: vec!["ppa".into()],
+                write,
+                publisher: Some("trust:ci".into()),
+                ..Scope::default()
+            }),
+        };
+        assert_eq!(a.role(&trust(false), "ppa", Internal), Some(Role::Read));
+        assert_eq!(a.role(&trust(true), "ppa", Private), Some(Role::Write));
+        assert_eq!(a.role(&trust(true), "acme", Internal), None);
+        assert_eq!(a.role(&trust(true), "acme", Public), Some(Role::Read));
     }
 
     #[test]

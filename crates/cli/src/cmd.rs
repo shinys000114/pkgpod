@@ -38,7 +38,7 @@ pub enum RepoCmd {
         /// The storage its files go to (default: main).
         #[arg(long)]
         storage: Option<String>,
-        /// Settings (urls=https://pkg.example.org/ppa/ public=true ...).
+        /// Settings (urls=https://pkg.example.org/ppa/ visibility=public ...).
         #[arg(long = "set", short = 's', value_name = "KEY=VALUE")]
         settings: Vec<String>,
     },

@@ -297,12 +297,12 @@ own. With Cloudflare:
   puts its own lifetime in place of pkgpod's `no-cache` on indexes and
   badges, and browsers and the caches between clients and Cloudflare
   keep old ones.
-- Do not cache the hosts of private repositories: no cache-everything
-  rule and no edge lifetime that overrides the origin's. pkgpod marks
-  what only some may read `Cache-Control: private` (or `private,
-  no-cache`) with `Vary: Authorization`, but Cloudflare's cache key leaves
-  Authorization out, so a rule that caches it anyway hands a reader's
-  file to anyone.
+- Do not cache the hosts of private or internal repositories: no
+  cache-everything rule and no edge lifetime that overrides the
+  origin's. pkgpod marks what only some may read `Cache-Control:
+  private` (or `private, no-cache`) with `Vary: Authorization`, but
+  Cloudflare's cache key leaves Authorization out, so a rule that
+  caches it anyway hands a reader's file to anyone.
 - Leave bot challenges off for these hosts: apt, pip, the CLI and CI
   jobs cannot answer them.
 - What it serves from its cache does not reach pkgpod and is not
@@ -695,11 +695,11 @@ The status API, on the management listener:
 Badges, SVG, on every serving listener:
 `/.well-known/pkgpod/badges/<repo>/<kind>.svg`, kinds `status`,
 `version` (`?package=`), `downloads` (in 30 days, `?package=` for one)
-and `packages`. A public repository's are open. A private one's need its
-badge token (`?token=`), which grants nothing else: `pkgpod badge
-<repo>` shows it (repository admins), `--new` makes one (an old one
-stops working), `--remove` removes it. A repository's Badges card in the
-console gives each badge's Markdown.
+and `packages`. A public repository's are open. An internal or private
+one's need its badge token (`?token=`), which grants nothing else:
+`pkgpod badge <repo>` shows it (repository admins), `--new` makes one
+(an old one stops working), `--remove` removes it. A repository's
+Badges card in the console gives each badge's Markdown.
 
 The server logs to standard output (the journal: `journalctl -u
 pkgpod`), at the configuration's `log` level (`PKGPOD_LOG` overrides
@@ -870,9 +870,11 @@ The same address is in How to use.
 - The management listener serves the console's login and takes tokens:
   keep it on loopback (the default) or an internal network, or behind a
   proxy with TLS.
-- Repositories are private unless `public=true`. Reading a private one
-  needs a user's password or a token (HTTP Basic, or `Authorization:
-  Bearer`).
+- Repositories are private unless their `visibility` says `public` or
+  `internal`. Reading a private one needs a user's password or a token
+  (HTTP Basic, or `Authorization: Bearer`) and a grant; an internal one
+  is read by every user who logs in, a token only if it names the
+  repository or none.
 - Server admins may do everything: users and teams, listeners, storages,
   keys, server settings, making and deleting repositories, garbage
   collection, and reading directories on the server's disk (imports, a
@@ -899,7 +901,8 @@ The same address is in How to use.
   expires), and `--repos` only repositories the user may read: another
   name is answered 404, as one that is not there.
 
-- A badge token shows a private repository's badges and nothing else.
+- A badge token shows an internal or private repository's badges and
+  nothing else.
 - On the API and the serving listeners, writes a browser sends from
   another site (an `Origin` that is not the host, or `Sec-Fetch-Site:
   cross-site`) are refused.

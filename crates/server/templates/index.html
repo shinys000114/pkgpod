@@ -26,7 +26,7 @@
     {% for r in repos %}
     <tr data-format="{{ r.format }}" data-kind="{{ r.kind }}" data-find="{{ r.name }} {{ r.description }} {{ r.format_title }}">
       <td class="repo-cell"><a class="repo-name" href="/r/{{ r.name }}">{{ r.name }}</a>
-        <div class="repo-meta"><span class="fmt fmt-{{ r.format }}">{{ r.format_title }}</span>{% if r.kind != "hosted" %} <span class="tag">{{ r.kind }}</span>{% endif %}{% if r.public %} <span class="tag">public</span>{% endif %}</div>
+        <div class="repo-meta"><span class="fmt fmt-{{ r.format }}">{{ r.format_title }}</span>{% if r.kind != "hosted" %} <span class="tag">{{ r.kind }}</span>{% endif %}{% if r.visibility != "private" %} <span class="tag">{{ r.visibility }}</span>{% endif %}</div>
         {% if !r.description.is_empty() %}<div class="muted small desc">{{ r.description }}</div>{% endif %}</td>
       {% if r.kind == "mirror" %}<td class="wrap{% if !r.state.is_empty() %} st-{{ r.state }}{% endif %}" data-sync="{{ r.name }}">{% match r.job %}{% when Some with (id) %}<a href="/jobs/{{ id }}">{{ r.content }} <span class="nowrap">{{ r.content_when }}</span></a>{% when None %}{{ r.content }}{% endmatch %}</td>
       {% else %}<td>{{ r.content }}{% if r.kind == "hosted" && !r.version.is_empty() %}<div class="muted small nowrap">v{{ r.version }} · {{ r.updated }}</div>{% endif %}</td>{% endif %}

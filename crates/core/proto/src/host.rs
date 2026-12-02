@@ -11,8 +11,8 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use pkgpod_base::Digest;
 
-use crate::Role;
 use crate::body::{Body, Request, Response};
+use crate::{Role, Visibility};
 
 /// Who asks, as a format's protocol sees them.
 pub trait Who: Send + Sync {
@@ -22,8 +22,10 @@ pub trait Who: Send + Sync {
     fn anonymous(&self) -> bool;
     /// The name what they do is recorded under.
     fn name(&self) -> &str;
-    /// Their role on `repo` (a public one is read by anyone). Blocks.
-    fn role(&self, repo: &str, public: bool) -> Option<Role>;
+    /// Their role on `repo`, of effective visibility `vis` (a public one
+    /// is read by anyone, an internal one by any caller with a user).
+    /// Blocks.
+    fn role(&self, repo: &str, vis: Visibility) -> Option<Role>;
 }
 
 /// The caller of a request.

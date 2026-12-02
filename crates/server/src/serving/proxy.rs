@@ -921,7 +921,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
         let o = Own {
             base: &base,
-            auth: !r.setting_bool("public"),
+            auth: !pkgpod_proto::Visibility::of(&r).is_public(),
             headers: req.headers(),
             head: method == Method::HEAD,
         };
@@ -2871,7 +2871,7 @@ pub(crate) mod tests {
                 format: f.into(),
                 kind: pkgpod_engine::Kind::Group,
                 storage: None,
-                settings: json!({"members": [p], "public": true}),
+                settings: json!({"members": [p], "visibility": "public"}),
             };
             app.engine.create_repo(g, "test").unwrap();
         }
@@ -3124,7 +3124,7 @@ pub(crate) mod tests {
             format: format.into(),
             kind: pkgpod_engine::Kind::Proxy,
             storage: None,
-            settings: json!({"upstream": upstream, "metadata_minutes": 0, "public": true}),
+            settings: json!({"upstream": upstream, "metadata_minutes": 0, "visibility": "public"}),
         };
         app.engine.create_repo(n, "test").unwrap()
     }
@@ -3420,7 +3420,7 @@ pub(crate) mod tests {
             format: "npm".into(),
             kind: pkgpod_engine::Kind::Group,
             storage: None,
-            settings: json!({"members": ["pnpm"], "public": true}),
+            settings: json!({"members": ["pnpm"], "visibility": "public"}),
         };
         app.engine.create_repo(g, "test").unwrap();
         let mut bad = Vec::new();

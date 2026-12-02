@@ -257,10 +257,10 @@ fn settings_are_checked() {
     let r = e
         .update_settings(
             "s",
-            &json!({"public": "yes", "urls": ["https://pkg.example.org/s/"]}),
+            &json!({"visibility": "public", "urls": ["https://pkg.example.org/s/"]}),
         )
         .unwrap();
-    assert_eq!(r.settings["public"], json!(true));
+    assert_eq!(r.settings["visibility"], json!("public"));
     assert!(e.update_settings("s", &json!({"bogus": 1})).is_err());
     assert!(
         e.update_settings("s", &json!({"keep_days": "many"}))

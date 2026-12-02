@@ -25,14 +25,14 @@ pub fn status(app: &App, r: &RepoInfo, package: Option<&str>) -> Result<Value> {
     } else {
         json!(app.engine.catalog_count(&r.name)?)
     };
-    // Whether anyone may read it: a group only while every member it
-    // lists is public too.
-    let public = crate::serving::public(app, r);
+    // Who may read it: a group as the least open of it and every member
+    // it lists.
+    let vis = crate::serving::visibility(app, r);
     let mut v = json!({
         "repo": r.name,
         "format": r.format,
         "kind": r.kind,
-        "public": public,
+        "visibility": vis.as_str(),
         "version": cur.as_ref().map(|v| json!({"seq": v.seq, "created": v.created, "summary": v.summary})),
         "packages": packages,
         "downloads": crate::serving::stats::total(app, &r.name, DAYS, None)?,

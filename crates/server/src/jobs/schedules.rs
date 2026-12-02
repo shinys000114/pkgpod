@@ -105,7 +105,7 @@ pub fn overview(app: &App, c: &Caller) -> crate::Result<Overview> {
         if !scheduled(app, &r) {
             continue;
         }
-        let Some(role) = app.auth.role(c, &r.name, r.setting_bool("public")) else {
+        let Some(role) = crate::serving::role(app, c, &r) else {
             continue;
         };
         let syncs: Vec<_> = crate::jobs::list(&app.db, Some(&r.name), 50)?

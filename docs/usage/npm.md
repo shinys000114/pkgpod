@@ -27,7 +27,7 @@ Hosted repositories have the common settings and cleanup rules:
 |---------|---------|-|
 | `description` | empty | What the repository is for. |
 | `urls` | none | Addresses it is served at (`https://host/path/`); without one, `/<name>/` on every serving listener. |
-| `public` | `false` | Anyone may read without logging in. |
+| `visibility` | `private` | Who may read it without a grant: `public` (anyone), `internal` (every user who logs in), `private`. |
 | `keep_versions` | `50` | Versions kept besides labelled ones and the current one. |
 | `keep_days` | `30` | Versions younger than this many days are kept too. |
 | `cleanup_keep_last` | `0` | Cleanup: keep this many newest versions of each package (0: all). |
@@ -44,7 +44,7 @@ Proxies and groups: see [Proxy of npmjs](#proxy-of-npmjs) and
 ## Creating a repository
 
 In the console: **New repository**, then **npm**, a name, and under
-**More settings** the addresses and whether it is public.
+**More settings** the addresses and its visibility.
 
 With the CLI:
 
@@ -170,7 +170,7 @@ names no package: it is a 404, and the upstream is not asked for it.
 | Setting | Default | |
 |---------|---------|-|
 | `upstream` | `https://registry.npmjs.org/` | The registry it fetches from (its base URL). |
-| `description`, `urls`, `public` | | As for hosted repositories. |
+| `description`, `urls`, `visibility` | | As for hosted repositories. |
 | `metadata_minutes` | `30` | How long a package's document is used before it is asked for again. |
 | `max_mib` | `0` | Files kept at most, in MiB (0: no limit); the least recently used unpinned ones go first. |
 | `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own packages' names or scopes, such as `@team/*`. |
@@ -212,7 +212,7 @@ asked for it.
 | Setting | Default | |
 |---------|---------|-|
 | `members` | none | npm repositories it reads, in this order. |
-| `description`, `urls`, `public` | | As for hosted repositories. |
+| `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
 pkgpod repo create npm-all -f npm -k group -s members=js,npm-public \

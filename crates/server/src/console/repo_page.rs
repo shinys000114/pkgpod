@@ -18,7 +18,8 @@ pub(crate) struct RepoPage {
     pub(crate) format_title: String,
     /// hosted, mirror, proxy, ...: every kind but hosted is tagged.
     pub(crate) kind: &'static str,
-    pub(crate) public: bool,
+    /// Who may read it, as enforced: public and internal are tagged.
+    pub(crate) visibility: &'static str,
     pub(crate) description: String,
     pub(crate) stats: Vec<Stat>,
     pub(crate) urls: Vec<String>,
@@ -315,7 +316,7 @@ async fn repo_page_of(
         format: r.format.clone(),
         format_title: f.title().to_string(),
         kind: r.kind.as_str(),
-        public: r.setting_bool("public"),
+        visibility: crate::serving::visibility(&app, &r).as_str(),
         description: r.setting_str("description").to_string(),
         stats,
         urls: shown,
@@ -331,7 +332,7 @@ pub(crate) async fn actions_part(State(app): St, v: Viewer, Path(repo): Path<Str
         Ok(r) => r,
         Err(e) => return err_part(e),
     };
-    let role = app.auth.role(&v.caller, &r.name, r.setting_bool("public"));
+    let role = crate::serving::role(&app, &v.caller, &r);
     let mirror = r.kind == Kind::Mirror;
     let can_write = role >= Some(Role::Write) && !mirror;
     let (app2, caller, r2) = (app.clone(), v.caller.clone(), r.clone());
@@ -341,9 +342,7 @@ pub(crate) async fn actions_part(State(app): St, v: Viewer, Path(repo): Path<Str
             .unwrap_or_default()
             .into_iter()
             .filter(|o| o.format == r2.format && o.name != r2.name && o.kind.versioned())
-            .filter(|o| {
-                app2.auth.role(&caller, &o.name, o.setting_bool("public")) >= Some(Role::Write)
-            })
+            .filter(|o| crate::serving::role(&app2, &caller, o) >= Some(Role::Write))
             .map(|o| o.name)
             .collect()
     })

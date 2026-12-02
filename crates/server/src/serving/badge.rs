@@ -2,9 +2,9 @@
 
 //! SVG badges of a repository's state, for READMEs and dashboards:
 //! `/.well-known/pkgpod/badges/<repo>/<kind>.svg` on every serving
-//! listener. A public repository's are open; a private one's need the
-//! repository's badge token (`?token=`), which grants nothing else, or a
-//! caller who may read it. Without either it is not there, as a
+//! listener. A public repository's are open; an internal or private
+//! one's need the repository's badge token (`?token=`), which grants
+//! nothing else, or a caller who may read it. Without either it is not there, as a
 //! repository that does not exist.
 //!
 //! Kinds: `status` (a mirror's last sync, a hosted repository's
@@ -90,11 +90,12 @@ pub fn serve(
     let Ok(r) = app.engine.repo(repo) else {
         return missing();
     };
-    // Whether anyone may read it: a group only while every member it
-    // lists is public too.
-    let public = crate::serving::public(app, &r);
+    // Who may read it: a group as the least open of it and every member
+    // it lists. Only a public one's are the same to every caller.
+    let vis = crate::serving::visibility(app, &r);
+    let public = vis.is_public();
     let may = public
-        || app.auth.role(caller, &r.name, public).is_some()
+        || app.auth.role(caller, &r.name, vis).is_some()
         || query(query_s, "token").is_some_and(|t| {
             token(app, &r.name)
                 .ok()
@@ -306,7 +307,7 @@ mod tests {
         for m in ["secret-a", "secret-b"] {
             repo(&app, m, Kind::Hosted, json!({}));
         }
-        let settings = json!({"members": ["secret-a", "secret-b"], "public": true});
+        let settings = json!({"members": ["secret-a", "secret-b"], "visibility": "public"});
         repo(&app, "g", Kind::Group, settings);
         let anon = Caller::anonymous();
         let r = serve(&app, &anon, &["g".into(), "status.svg".into()], "", None);
@@ -355,7 +356,7 @@ mod tests {
         let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
         assert_eq!(body, render("pkgs", "group of 2", GREY).as_bytes());
         // A hosted repository's version badge still needs its package.
-        repo(&app, "open", Kind::Hosted, json!({"public": true}));
+        repo(&app, "open", Kind::Hosted, json!({"visibility": "public"}));
         let open = ["open".to_string(), "version.svg".to_string()];
         let r = serve(&app, &anon, &open, "", None);
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);

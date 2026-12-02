@@ -57,33 +57,25 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
         .engine
         .repos()?
         .into_iter()
-        .filter(|r| {
-            app.auth
-                .role(caller, &r.name, crate::serving::public(app, r))
-                .is_some()
-        })
+        .filter(|r| crate::serving::role(app, caller, r).is_some())
         .collect();
     let counts = app.engine.catalog_counts()?;
     let totals = app.stats.totals();
     o.help(
         "pkgpod_repository_info",
         "gauge",
-        "A repository: its format, kind and whether it is public.",
+        "A repository: its format, kind and visibility (who may read it).",
     );
     for r in &repos {
         let kind = r.kind.as_str();
-        let public = if crate::serving::public(app, r) {
-            "true"
-        } else {
-            "false"
-        };
+        let vis = crate::serving::visibility(app, r);
         o.line(
             "pkgpod_repository_info",
             &[
                 ("repo", &r.name),
                 ("format", &r.format),
                 ("kind", kind),
-                ("public", public),
+                ("visibility", vis.as_str()),
             ],
             1,
         );

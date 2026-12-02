@@ -20,12 +20,14 @@
 //! other, and is refused as any caller who logged in (404 where it may
 //! not read, 405 or 403 where it may not write).
 //!
-//! A role has a floor: read, for every caller, at a repository anyone
-//! may read ([`public`]). A group is one only when its own setting says
-//! so and every member it lists is there and public: else it is read as
-//! a private repository, by its readers alone, who read every member
-//! through it, so one address never answers one caller from some
-//! members and another from all.
+//! A role has a floor, as the repository's [`Visibility`] says: read,
+//! for every caller, at a public one; for every caller with a user (a
+//! session, a password, a user's token within its scope) at an internal
+//! one. A group is as open as the least open of its own setting and
+//! every member it lists, one not there counting as private
+//! ([`visibility`]): else it would answer one caller from some members
+//! and another from all, at one address. Its readers read every member
+//! through it.
 //!
 //! Every route a format declares is the rule's: the server asks it
 //! before the route's handler runs, so no handler refuses by itself
@@ -35,13 +37,73 @@
 
 use pkgpod_engine::{Kind, RepoInfo};
 
-/// Whether anyone may read repository `r` (its effective public): its
-/// `public` setting, and of a group, every member it lists there and
-/// public too, as `member_public` says of a member's name. A member made
-/// private later makes its groups private at once.
-pub fn public(r: &RepoInfo, member_public: impl Fn(&str) -> bool) -> bool {
-    r.setting_bool("public")
-        && (r.kind != Kind::Group || r.setting_list("members").iter().all(|m| member_public(m)))
+/// Who may read a repository without a grant, least open first (so the
+/// least open of several is their `min`): its `visibility` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Visibility {
+    /// Its readers alone (the default).
+    Private,
+    /// Every caller with a user: a session, a password, a user's token
+    /// that names it or no repository. A trust rule's token without a
+    /// user reads its rule's repositories alone.
+    Internal,
+    /// Anyone, without logging in.
+    Public,
+}
+
+impl Visibility {
+    /// The setting's values, most open first (as a form offers them).
+    pub const NAMES: [&'static str; 3] = ["public", "internal", "private"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Visibility::Private => "private",
+            Visibility::Internal => "internal",
+            Visibility::Public => "public",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Visibility> {
+        match s {
+            "private" => Some(Visibility::Private),
+            "internal" => Some(Visibility::Internal),
+            "public" => Some(Visibility::Public),
+            _ => None,
+        }
+    }
+
+    /// Repository `r`'s own setting, members aside (private unless it
+    /// says otherwise).
+    pub fn of(r: &RepoInfo) -> Visibility {
+        Visibility::parse(r.setting_str("visibility")).unwrap_or(Visibility::Private)
+    }
+
+    /// Anyone may read it: its answers are the same to every caller, and
+    /// a shared cache may keep them.
+    pub fn is_public(self) -> bool {
+        self == Visibility::Public
+    }
+}
+
+impl std::fmt::Display for Visibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Repository `r`'s effective visibility: its own setting, and of a
+/// group the least open of that and every member it lists, as `member`
+/// says of a member's name (private for one not there). A member made
+/// less open later makes its groups less open at once.
+pub fn visibility(r: &RepoInfo, member: impl Fn(&str) -> Visibility) -> Visibility {
+    let own = Visibility::of(r);
+    if r.kind != Kind::Group {
+        return own;
+    }
+    r.setting_list("members")
+        .iter()
+        .map(|m| member(m))
+        .fold(own, Visibility::min)
 }
 
 /// A caller's role on a repository (or a route's need), lowest first.
@@ -815,38 +877,56 @@ mod tests {
         }
     }
 
-    /// A repository anyone may read: a public one, and a public group
-    /// only while every member it lists is there and public (none
-    /// listed: public); a private one, a group too, never.
+    /// A repository's effective visibility: its own, and a group's the
+    /// least open of its own and every member it lists (none listed:
+    /// its own), one not there counting as private.
     #[test]
-    fn effective_public_of_a_group_is_its_members_too() {
-        let repo = |kind, open: bool, members: &[&str]| RepoInfo {
+    fn visibility_of_a_group_is_its_least_open_member() {
+        use Visibility::*;
+        let repo = |kind, own: &str, members: &[&str]| RepoInfo {
             id: 1,
             name: "g".into(),
             format: "npm".into(),
             kind,
             storage: String::new(),
             storage_path: Default::default(),
-            settings: serde_json::json!({"public": open, "members": members}),
+            settings: serde_json::json!({"visibility": own, "members": members}),
             current: None,
             created: 0,
         };
-        // pub1 and pub2 are there and public; sec is not public, gone
-        // is not there.
-        let members = |m: &str| m.starts_with("pub");
-        for (kind, open, listed, want) in [
-            (Kind::Hosted, true, &[][..], true),
-            (Kind::Hosted, false, &[], false),
-            (Kind::Proxy, true, &[], true),
-            (Kind::Group, true, &["pub1", "pub2"], true),
-            (Kind::Group, true, &[], true),
-            (Kind::Group, true, &["pub1", "sec"], false),
-            (Kind::Group, true, &["gone", "pub1"], false),
-            (Kind::Group, false, &["pub1"], false),
+        // pub1 and pub2 are public, int internal, sec private; gone is
+        // not there.
+        let members = |m: &str| match m {
+            "pub1" | "pub2" => Public,
+            "int" => Internal,
+            "sec" => Private,
+            _ => Private,
+        };
+        for (kind, own, listed, want) in [
+            (Kind::Hosted, "public", &[][..], Public),
+            (Kind::Hosted, "internal", &[], Internal),
+            (Kind::Hosted, "private", &[], Private),
+            (Kind::Hosted, "", &[], Private),
+            (Kind::Hosted, "open", &[], Private),
+            // A member list counts for a group alone.
+            (Kind::Proxy, "public", &["sec"], Public),
+            (Kind::Group, "public", &["pub1", "pub2"], Public),
+            (Kind::Group, "public", &[], Public),
+            (Kind::Group, "public", &["pub1", "int"], Internal),
+            (Kind::Group, "internal", &["pub1", "pub2"], Internal),
+            (Kind::Group, "public", &["int", "sec"], Private),
+            (Kind::Group, "public", &["gone", "pub1"], Private),
+            (Kind::Group, "internal", &["gone"], Private),
+            (Kind::Group, "private", &["pub1"], Private),
         ] {
-            let r = repo(kind, open, listed);
-            assert_eq!(public(&r, members), want, "{kind:?} {open} {listed:?}");
+            let r = repo(kind, own, listed);
+            assert_eq!(visibility(&r, members), want, "{kind:?} {own} {listed:?}");
         }
+        assert!(Private < Internal && Internal < Public);
+        for n in Visibility::NAMES {
+            assert_eq!(Visibility::parse(n).map(Visibility::as_str), Some(n));
+        }
+        assert!(Public.is_public() && !Internal.is_public() && !Private.is_public());
     }
 
     /// A need writes from write up, whether it needs a login or not.

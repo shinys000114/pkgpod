@@ -2,6 +2,8 @@
 
 //! A repository's settings and access.
 
+use pkgpod_proto::Visibility;
+
 use super::*;
 
 // ---- settings and rights ----
@@ -77,7 +79,7 @@ pub(crate) fn cache_view(app: &App, v: &Viewer, repo: String, q: String, note: S
             "oci" => "",
             _ => "images/latest/disk.qcow2",
         },
-        can_write: app.auth.role(&v.caller, &repo, r.setting_bool("public")) >= Some(Role::Write),
+        can_write: crate::serving::role(app, &v.caller, &r) >= Some(Role::Write),
         total: crate::serving::human(files),
         repo,
         q,
@@ -135,7 +137,9 @@ pub(crate) struct MembersPart {
 pub(crate) struct MemberRow {
     pub(crate) name: String,
     pub(crate) kind: String,
-    pub(crate) public: bool,
+    /// Its own visibility: public, internal or private ("" for one not
+    /// there).
+    pub(crate) visibility: &'static str,
     /// The viewer may open it (else it is read through the group only).
     pub(crate) readable: bool,
 }
@@ -151,14 +155,17 @@ pub(crate) async fn members_part(State(app): St, v: Viewer, Path(repo): Path<Str
         .into_iter()
         .map(|m| {
             let info = app.engine.repo(&m).ok();
-            let public = info.as_ref().is_some_and(|i| i.setting_bool("public"));
             MemberRow {
                 kind: info
                     .as_ref()
                     .map_or("missing", |i| i.kind.as_str())
                     .to_string(),
-                readable: info.is_some() && app.auth.role(&v.caller, &m, public).is_some(),
-                public,
+                readable: info
+                    .as_ref()
+                    .is_some_and(|i| crate::serving::role(&app, &v.caller, i).is_some()),
+                visibility: info
+                    .as_ref()
+                    .map_or("", |i| pkgpod_proto::Visibility::of(i).as_str()),
                 name: m,
             }
         })
@@ -170,7 +177,7 @@ pub(crate) async fn members_part(State(app): St, v: Viewer, Path(repo): Path<Str
         n => format!("And {n} other member{s}, not named here"),
     };
     render(&MembersPart {
-        can_admin: app.auth.role(&v.caller, &repo, r.setting_bool("public")) == Some(Role::Admin),
+        can_admin: crate::serving::role(&app, &v.caller, &r) == Some(Role::Admin),
         repo,
         rows,
         hidden,
@@ -222,9 +229,10 @@ fn badges_view(
         Ok(r) => r,
         Err(e) => return err_part(e),
     };
-    let public = r.setting_bool("public");
-    let can_admin = app.auth.role(&v.caller, &repo, public) == Some(Role::Admin);
-    // A private repository's badge token is its admins' (as in the API):
+    let public = crate::serving::visibility(app, &r).is_public();
+    let can_admin = crate::serving::role(app, &v.caller, &r) == Some(Role::Admin);
+    // A private or internal repository's badge token is its admins' (as
+    // in the API):
     // it shows the badges to anyone who has it.
     let token = if public || !can_admin {
         None
@@ -323,7 +331,7 @@ pub(crate) fn field_groups(
     let general = |n: &str| {
         matches!(
             n,
-            "description" | "urls" | "public" | "upstream" | "members" | "source"
+            "description" | "urls" | "visibility" | "upstream" | "members" | "source"
         )
     };
     let keeping = |n: &str| n.starts_with("keep_") || n.starts_with("cleanup_");
@@ -391,8 +399,8 @@ pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<St
         Ok(r) => r,
         Err(e) => return err_part(e),
     };
-    let public = r.setting_bool("public");
-    let can_admin = app.auth.role(&v.caller, &repo, public) == Some(Role::Admin);
+    let role = crate::serving::role(&app, &v.caller, &r);
+    let can_admin = role == Some(Role::Admin);
     // A group's members as far as the viewer may see them (its admins,
     // who save the form, see them all).
     let mut settings = r.settings.clone();
@@ -413,8 +421,7 @@ pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<St
         .map(|f| f.title().to_string())
         .unwrap_or_else(|_| r.format.clone());
     render(&SettingsPart {
-        cleanup: crate::jobs::cleanup::supported(&app, &r)
-            && app.auth.role(&v.caller, &repo, public) >= Some(Role::Write),
+        cleanup: crate::jobs::cleanup::supported(&app, &r) && role >= Some(Role::Write),
         groups: field_groups(&title, r.kind, fields),
         can_admin,
         server_admin: v.caller.is_admin(),
@@ -436,7 +443,8 @@ pub(crate) struct AccessPart {
     pub(crate) teams: Vec<String>,
     /// Who may do what here, as enforced, and why.
     pub(crate) access: Vec<AccessRow>,
-    pub(crate) public: bool,
+    /// Who may read it, as enforced: public, internal or private.
+    pub(crate) visibility: &'static str,
     /// Server admins: the webhooks and trust rules for this repository.
     pub(crate) hooks: Vec<HookRow>,
     pub(crate) trust: Vec<TrustRow>,
@@ -455,9 +463,10 @@ pub struct AccessRow {
     pub from: String,
 }
 
-/// Each user's role on `repo` as `Auth::role` gives it (what is
-/// enforced), with the grants it comes from.
-pub(crate) fn access_rows(app: &App, repo: &str, public: bool) -> Vec<AccessRow> {
+/// Each user's role on `repo`, of effective visibility `vis`, as
+/// `Auth::role` gives it (what is enforced), with the grants it comes
+/// from.
+pub(crate) fn access_rows(app: &App, repo: &str, vis: Visibility) -> Vec<AccessRow> {
     let grants: Vec<crate::auth::Grant> = app
         .auth
         .grants(Some(repo))
@@ -475,7 +484,7 @@ pub(crate) fn access_rows(app: &App, repo: &str, public: bool) -> Vec<AccessRow>
             user: Some(u.clone()),
             scope: None,
         };
-        let Some(role) = app.auth.role(&caller, repo, public) else {
+        let Some(role) = app.auth.role(&caller, repo, vis) else {
             continue;
         };
         let mut from: Vec<String> = Vec::new();
@@ -494,8 +503,8 @@ pub(crate) fn access_rows(app: &App, repo: &str, public: bool) -> Vec<AccessRow>
                 from.push(format!("{} {on}, team {t}", g.role.as_str()));
             }
         }
-        if from.is_empty() && public {
-            from.push("public".into());
+        if from.is_empty() && vis != Visibility::Private {
+            from.push(vis.as_str().into());
         }
         out.push(AccessRow {
             user: u.name,
@@ -552,7 +561,7 @@ pub(crate) async fn access_part(
     } else {
         (vec![], vec![])
     };
-    let public = r.setting_bool("public");
+    let vis = crate::serving::visibility(&app, &r);
     let server_admin = v.caller.is_admin();
     let hooks = if server_admin {
         hook_rows(&app, Some(&repo)).unwrap_or_default()
@@ -602,11 +611,11 @@ pub(crate) async fn access_part(
         trust_prefill: String::new(),
         hook_prefill: String::new(),
         access: if can_admin {
-            access_rows(&app, &repo, public)
+            access_rows(&app, &repo, vis)
         } else {
             Vec::new()
         },
-        public,
+        visibility: vis.as_str(),
         repo,
         grants,
         can_admin,

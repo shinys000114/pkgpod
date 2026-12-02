@@ -339,9 +339,7 @@ pub(crate) async fn mirror_packages(
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|o| o.format == "deb" && o.kind.versioned())
-                .filter(|o| {
-                    app2.auth.role(&caller, &o.name, o.setting_bool("public")) >= Some(Role::Write)
-                })
+                .filter(|o| crate::serving::role(&app2, &caller, o) >= Some(Role::Write))
                 .map(|o| o.name)
                 .collect()
         })
@@ -476,7 +474,7 @@ pub(crate) async fn packages_part(
     }
     let can_write = !matches!(r.format.as_str(), "npm" | "go" | "maven")
         && r.kind.versioned()
-        && app.auth.role(&v.caller, &repo, r.setting_bool("public")) >= Some(Role::Write);
+        && crate::serving::role(&app, &v.caller, &r) >= Some(Role::Write);
     if r.format == "oci" {
         // A digest's first 12 hex digits tell images apart.
         for r in &mut rows {
@@ -491,9 +489,7 @@ pub(crate) async fn packages_part(
             .unwrap_or_default()
             .into_iter()
             .filter(|o| o.format == r.format && o.name != r.name && o.kind.versioned())
-            .filter(|o| {
-                app.auth.role(&v.caller, &o.name, o.setting_bool("public")) >= Some(Role::Write)
-            })
+            .filter(|o| crate::serving::role(&app, &v.caller, o) >= Some(Role::Write))
             .map(|o| o.name)
             .collect()
     } else {

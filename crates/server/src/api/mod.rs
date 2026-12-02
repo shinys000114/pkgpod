@@ -121,13 +121,14 @@ pub async fn blocking<T: Send + 'static>(
 
 impl App {
     /// The repository, if `c` has at least `need` on it (read, anyone at
-    /// a repository anyone may read: [`crate::serving::public`]).
+    /// a public repository, every user at an internal one:
+    /// [`crate::serving::visibility`]).
     pub fn repo_for(&self, c: &Caller, name: &str, need: Role) -> Result<RepoInfo> {
         let r = self.engine.repo(name).map_err(|e| match e {
             pkgpod_engine::Error::NotFound(_) if c.is_anonymous() => Error::Unauthorized,
             e => e.into(),
         })?;
-        match self.auth.role(c, name, crate::serving::public(self, &r)) {
+        match crate::serving::role(self, c, &r) {
             Some(role) if role >= need => {
                 #[cfg(test)]
                 self.after_check(name);
@@ -325,7 +326,8 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
         "created": r.created,
         "version": cur.as_ref().map(|v| v.seq),
         "updated": cur.as_ref().map(|v| v.created),
-        "role": app.auth.role(c, &r.name, crate::serving::public(app, r)),
+        "visibility": crate::serving::visibility(app, r).as_str(),
+        "role": crate::serving::role(app, c, r),
     });
     let h = shown_settings(app, c, r, &mut v["settings"]);
     if r.kind == Kind::Group {
@@ -550,11 +552,7 @@ pub(crate) async fn repos(State(app): St, Who(c): Who) -> Result<Json<Value>> {
             .engine
             .repos()?
             .iter()
-            .filter(|r| {
-                app.auth
-                    .role(&c, &r.name, crate::serving::public(app, r))
-                    .is_some()
-            })
+            .filter(|r| crate::serving::role(app, &c, r).is_some())
             .map(|r| repo_json(app, r, &c))
             .collect();
         Ok(Json(json!(v)))
@@ -1073,12 +1071,7 @@ pub(crate) async fn repo_patch(
             app.auth.audit(c.name(), "repo settings", &repo, &detail);
         }
         // One who left a group it may not read is told no more of it.
-        if left
-            && app
-                .auth
-                .role(&c, &repo, crate::serving::public(app, &r))
-                .is_none()
-        {
+        if left && crate::serving::role(app, &c, &r).is_none() {
             return Ok(Json(
                 json!({"name": r.name, "format": r.format, "kind": r.kind}),
             ));
@@ -1343,11 +1336,7 @@ fn search_hits(app: &App, c: &Caller, q: &SearchQ) -> Result<(Value, bool)> {
             .engine
             .repos()?
             .into_iter()
-            .filter(|r| {
-                app.auth
-                    .role(c, &r.name, crate::serving::public(app, r))
-                    .is_some()
-            })
+            .filter(|r| crate::serving::role(app, c, r).is_some())
             .map(|r| r.id)
             .collect(),
     };
@@ -2201,7 +2190,7 @@ pub(crate) fn admins_all(app: &App, c: &Caller, repos: &[String]) -> bool {
         && repos.iter().all(|r| {
             app.engine
                 .repo(r)
-                .is_ok_and(|i| app.auth.role(c, r, i.setting_bool("public")) == Some(Role::Admin))
+                .is_ok_and(|i| crate::serving::role(app, c, &i) == Some(Role::Admin))
         })
 }
 

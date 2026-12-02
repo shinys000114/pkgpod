@@ -68,7 +68,7 @@ more. In another shell:
 ```sh
 export XDG_CONFIG_HOME=$PWD/target/dev/cfg PKGPOD_URL=http://127.0.0.1:8090
 target/debug/pkgpod login -u admin --password-stdin < target/dev/data/admin-password
-target/debug/pkgpod repo create ppa -s public=true
+target/debug/pkgpod repo create ppa -s visibility=public
 ```
 
 The console is at `http://127.0.0.1:8090/`; repositories are served on

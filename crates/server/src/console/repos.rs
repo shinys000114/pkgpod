@@ -15,7 +15,8 @@ pub struct RepoRow {
     pub updated: String,
     /// Each address in pieces that end at a '/', where it may break.
     pub urls: Vec<Vec<String>>,
-    pub public: bool,
+    /// Who may read it, as enforced: public, internal or private.
+    pub visibility: String,
     pub description: String,
     /// "12 packages", "3 tags"; for mirrors their last sync.
     pub content: String,
@@ -264,7 +265,7 @@ async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respo
                     .map(|u| url_pieces(u))
                     .collect()
                 },
-                public: r["settings"]["public"] == json!(true),
+                visibility: s(&r["visibility"]),
                 description: s(&r["settings"]["description"]),
                 content,
                 content_when,

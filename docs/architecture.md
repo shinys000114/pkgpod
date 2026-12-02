@@ -130,7 +130,7 @@ place; the release freezes it, and later steps are only appended.
 
 A repository has a name, a format, a kind, a storage and settings.
 Settings are described by a schema (`pkgpod_engine::settings::Field`):
-the common ones (`description`, `urls`, `public`, `keep_versions`,
+the common ones (`description`, `urls`, `visibility`, `keep_versions`,
 `keep_days`; for proxies `upstream`, `metadata_minutes`, `max_mib`,
 `exclude`; for groups `members`), the cleanup rules for formats that
 have them, and the format's own. The console builds its forms from the
@@ -305,9 +305,9 @@ indexes and pool files `no-cache` (revalidated by their ETag; a
 replace or a mirror's sync may put other content at a pool name),
 `by-hash` files a year, a files repository's files `no-cache` (any
 path may get other content), most other files an hour; what not
-everyone may read (a private repository, a public group with a member
-that is not public, a request with credentials) is `private` with
-`Vary: Authorization`.
+everyone may read (a private or internal repository, a group with a
+member that is not public, a request with credentials) is `private`
+with `Vary: Authorization`.
 
 ## Mirrors
 
@@ -383,10 +383,9 @@ merged, so a public package of the same name further down never adds
 to or outranks yours. A proxy member whose upstream fails while it
 keeps nothing for the name ends the search with a 502, rather than let
 a later member answer for it. A group is read through: its readers
-read every member through it (a public group with a member that is
-not public is read as a private repository is, by its readers alone:
-`pkgpod_proto::gate::public`, which the server asks as
-`serving::public`), downloads count on the member, and writes are
+read every member through it (a group is read as open as its least
+open member: `pkgpod_proto::gate::visibility`, which the server asks
+as `serving::visibility`), downloads count on the member, and writes are
 refused in the group's own words, which name no member.
 
 In `serving/group.rs`, a 5xx of the member that has the package is
@@ -464,7 +463,14 @@ console, the API, the CLI and every client.
 - Others get a role per repository, `read`, `write` or `admin`, from
   grants to themselves or their teams; a grant on `*` covers every
   repository. The highest applies.
-- A `public` repository may be read by anyone.
+- A repository's `visibility` gives every caller's role a floor: a
+  `public` one may be read by anyone, an `internal` one by every caller
+  with a user (a session, a password, a user's token within its scope;
+  a trust rule's token without a user only for its rule's
+  repositories), a `private` one by its readers alone. A group's is the
+  least open of its own and every member it lists, one not there
+  counting as private (`pkgpod_proto::gate::visibility`, which the
+  server asks as `serving::visibility`; `Auth::role` takes it).
 - A token (`pkgpod_` and 40 hex digits; stored hashed) acts for its
   user, limited to the repositories it names (all if none) and to
   reading unless it may write; it may expire.

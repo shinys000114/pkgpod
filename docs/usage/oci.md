@@ -53,7 +53,7 @@ CLI:
 
 ```sh
 pkgpod repo create img -f oci
-pkgpod repo create registry -f oci -s urls=https://registry.example.org/ -s public=true
+pkgpod repo create registry -f oci -s urls=https://registry.example.org/ -s visibility=public
 ```
 
 ## Pushing
@@ -122,7 +122,7 @@ is put before the image names (`https://registry.example.org/team`:
 `team/<image>` there).
 
 ```sh
-pkgpod repo create hub -f oci -k proxy -s upstream=docker.io -s public=true
+pkgpod repo create hub -f oci -k proxy -s upstream=docker.io -s visibility=public
 docker pull pkg.example.org/hub/library/alpine:3.20
 pkgpod cache hub                          # what is kept
 pkgpod cache hub pin library/alpine/manifests/3.20
@@ -145,15 +145,16 @@ that has it answers. A proxy as the last member gives one address for
 your own images and the upstream's.
 
 ```sh
-pkgpod repo create all -f oci -k group -s members=img,hub -s public=true
+pkgpod repo create all -f oci -k group -s members=img,hub -s visibility=public
 docker pull pkg.example.org/all/app:1.0                 # from img
 docker pull pkg.example.org/all/library/alpine:3.20     # through hub
 ```
 
-The group is public only while every member it lists is too (see
+The group is as open as its least open member (see
 [Repositories](README.md#repositories)): with `img` private, docker
 logs in to pull through `all` (401 otherwise), with a token for the
-group, which reads every member.
+group, which reads every member; with `img` internal, any user's
+login pulls through it.
 
 Nothing is pushed to a group: push to a member.
 

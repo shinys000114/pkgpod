@@ -28,7 +28,7 @@ Hosted repositories:
 |---------|---------|-|
 | `description` | empty | What the repository is for. |
 | `urls` | none | Addresses it is served at (`https://host/path/`); without one, `/<name>/` on every serving listener. |
-| `public` | `false` | Anyone may read without logging in. |
+| `visibility` | `private` | Who may read it without a grant: `public` (anyone), `internal` (every user who logs in), `private`. |
 | `keep_versions` | `50` | Versions kept besides labelled ones and the current one. |
 | `keep_days` | `30` | Versions younger than this many days are kept too. |
 | `redeploy` | `false` | A release version's files may be uploaded again with other content (SNAPSHOT builds always may). |
@@ -39,7 +39,7 @@ and [Groups](#groups).
 ## Creating a repository
 
 In the console: **New repository**, then **Maven**, a name, and under
-**More settings** the addresses, whether it is public and `redeploy`.
+**More settings** the addresses, its visibility and `redeploy`.
 
 With the CLI:
 
@@ -182,7 +182,7 @@ be reached, what was kept is served. A file is checked against the
 | Setting | Default | |
 |---------|---------|-|
 | `upstream` | `https://repo1.maven.org/maven2/` | The repository it fetches from (its base URL). |
-| `description`, `urls`, `public` | | As for hosted repositories. |
+| `description`, `urls`, `visibility` | | As for hosted repositories. |
 | `metadata_minutes` | `30` | How long metadata is used before it is asked for again. |
 | `max_mib` | `0` | Files kept at most, in MiB (0: no limit); the least recently used unpinned ones go first. |
 | `exclude` | none | Names (`groupId:artifactId`) never asked for upstream (a `*` at the end matches the rest): your own, such as `org.example:*`. |
@@ -227,7 +227,7 @@ it.
 | Setting | Default | |
 |---------|---------|-|
 | `members` | none | Maven repositories it reads, in this order. |
-| `description`, `urls`, `public` | | As for hosted repositories. |
+| `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
 pkgpod repo create maven-all -f maven -k group -s members=mvn,central \

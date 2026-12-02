@@ -28,7 +28,7 @@ Hosted repositories have the common settings and cleanup rules:
 |---------|---------|-|
 | `description` | empty | What the repository is for. |
 | `urls` | none | Addresses it is served at (`https://host/path/`); without one, `/<name>/` on every serving listener. |
-| `public` | `false` | Anyone may read without logging in. |
+| `visibility` | `private` | Who may read it without a grant: `public` (anyone), `internal` (every user who logs in), `private`. |
 | `keep_versions` | `50` | Versions kept besides labelled ones and the current one. |
 | `keep_days` | `30` | Versions younger than this many days are kept too. |
 | `cleanup_keep_last` | `0` | Cleanup: keep this many newest versions of each crate (0: all). |
@@ -46,7 +46,7 @@ Proxies and groups: see [Proxy of crates.io](#proxy-of-cratesio) and
 ## Creating a repository
 
 In the console: **New repository**, then **Cargo**, a name, and under
-**More settings** the addresses and whether it is public.
+**More settings** the addresses and its visibility.
 
 With the CLI:
 
@@ -174,7 +174,7 @@ only`), and `cargo search` fails, as a proxy has no search.
 | Setting | Default | |
 |---------|---------|-|
 | `upstream` | `https://index.crates.io/` | The sparse index it fetches from (the URL after `sparse+`). |
-| `description`, `urls`, `public` | | As for hosted repositories. |
+| `description`, `urls`, `visibility` | | As for hosted repositories. |
 | `metadata_minutes` | `30` | How long an index file is used before it is asked for again. |
 | `max_mib` | `0` | Files kept at most, in MiB (0: no limit); the least recently used unpinned ones go first. |
 | `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own crates' names. |
@@ -222,7 +222,7 @@ are on no page of the group's.
 | Setting | Default | |
 |---------|---------|-|
 | `members` | none | Cargo repositories it reads, in this order. |
-| `description`, `urls`, `public` | | As for hosted repositories. |
+| `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
 pkgpod repo create crates-all -f cargo -k group -s members=crates,crates-public \

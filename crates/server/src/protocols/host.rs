@@ -27,11 +27,8 @@ impl Who for ServerWho {
         self.caller.name()
     }
 
-    fn role(&self, repo: &str, public: bool) -> Option<pkgpod_proto::Role> {
-        self.app
-            .auth
-            .role(&self.caller, repo, public)
-            .map(Into::into)
+    fn role(&self, repo: &str, vis: pkgpod_proto::Visibility) -> Option<pkgpod_proto::Role> {
+        self.app.auth.role(&self.caller, repo, vis).map(Into::into)
     }
 }
 

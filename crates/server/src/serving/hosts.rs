@@ -298,12 +298,13 @@ fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Ve
         }
         let Ok(s) = app.served(repo) else { continue };
         let r = &s.repo;
-        // Whether anyone may read it: a group with a member that is not
-        // public is read as a private repository.
-        let public = crate::serving::public(app, r);
-        if app.auth.role(caller, repo, public).is_none() {
+        // Listed to who may read it: an internal one to callers with a
+        // user, a group as the least open of it and its members.
+        let vis = crate::serving::visibility(app, r);
+        if app.auth.role(caller, repo, vis).is_none() {
             continue;
         }
+        let public = vis.is_public();
         // Its address on this host first: the commands name it.
         let mut urls = r.setting_list("urls");
         let here = crate::routes::host_name(host).to_ascii_lowercase();
@@ -569,7 +570,7 @@ mod tests {
             let id = f.id();
             let mut made = |kind: Kind, mut settings: Value| {
                 let name = format!("{id}-{}{tail}", kind.as_str());
-                settings["public"] = json!(public);
+                settings["visibility"] = json!(if public { "public" } else { "private" });
                 repo(app, &name, id, kind, settings);
                 names.push(name.clone());
                 name
@@ -693,14 +694,14 @@ mod tests {
             "tools",
             "files",
             Kind::Hosted,
-            json!({"public": true}),
+            json!({"visibility": "public"}),
         );
         repo(
             &app,
             "crates",
             "cargo",
             Kind::Hosted,
-            json!({"public": true}),
+            json!({"visibility": "public"}),
         );
         put(
             &app,

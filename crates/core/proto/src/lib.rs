@@ -26,7 +26,7 @@ pub mod route;
 pub mod rules;
 pub mod tree;
 
-pub use gate::{Gate, Need, Refusal, Role, decide};
+pub use gate::{Gate, Need, Refusal, Role, Visibility, decide};
 pub use host::{Caller, Who};
 pub use refuse::{Refuse, Refused};
 pub use route::{Credential, Label, Route, Words};

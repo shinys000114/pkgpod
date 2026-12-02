@@ -20,7 +20,7 @@
 {% endif %}
 {% if can_admin %}
 <div class="card">
-  <div class="card-head"><h2>Who has access</h2><span class="hint">as the server decides it: server admins, grants here and on *, through teams{% if public %}; anyone may read (public){% endif %}</span></div>
+  <div class="card-head"><h2>Who has access</h2><span class="hint">as the server decides it: server admins, grants here and on *, through teams{% if visibility == "public" %}; anyone may read (public){% else if visibility == "internal" %}; every user who logs in may read (internal){% endif %}</span></div>
   {% if access.is_empty() %}<p class="empty">Nobody but anonymous readers.</p>{% else %}
   <div class="table-wrap"><table>
     <thead><tr><th>User</th><th>Role</th><th>From</th></tr></thead>

@@ -141,8 +141,11 @@ Everywhere: versions of every hosted repository with labels
 (`@label` addresses; `-/label/<label>/` for npm), diffs, rollback and
 promotion as previewed plans; repositories reached by their own host
 names and paths; users, teams, roles per repository and scoped tokens;
-a web console, the `/api/v1` API (described at `/api/v1/openapi.json`)
-and the `pkgpod` command.
+each repository's `visibility`: `public` (anyone reads it), `internal`
+(every user who logs in, a token only within its scope) or `private`
+(the default: those granted read), a group's the least open of its
+own and its members'; a web console, the `/api/v1` API (described at
+`/api/v1/openapi.json`) and the `pkgpod` command.
 
 Host pages: a host's root that no repository has lists the
 repositories there that the reader may read, how each stands and how to
@@ -253,10 +256,11 @@ The API and the CLI:
   read as words (`1 download`, `2 versions`); every command and option
   has its help.
 
-Caching: answers of a repository that is not public (or of a public
-group with a member that is not public: its answers depend on who
-asks), and answers to a request with credentials, are `Cache-Control:
-private` (`private, no-cache` where they are revalidated) with `Vary:
+Caching: answers of a repository that is not public (an internal or
+private one, or a group with a member that is not public: its answers
+depend on who asks), and answers to a request with credentials, are
+`Cache-Control: private` (`private, no-cache` where they are
+revalidated) with `Vary:
 Authorization` (serving listeners, registry protocols and the console's
 download). What changes under one name is `no-cache`, revalidated by
 its ETag: indexes, every file of a hosted repository but what is named
@@ -408,8 +412,9 @@ Operations:
   mirror's last sync, a package's latest version in the format's order.
 - SVG badges at `/.well-known/pkgpod/badges/<repo>/<kind>.svg` on every
   serving listener (status, version, downloads, packages): open for
-  public repositories; a private one's need its badge token (`pkgpod
-  badge <repo> --new`), which shows its badges and nothing else. The
+  public repositories; an internal or private one's need its badge
+  token (`pkgpod badge <repo> --new`), which shows its badges and
+  nothing else. The
   console's Settings tab has the Markdown for them.
 - Cleanup rules for Debian, npm, Cargo, Helm and Go repositories (the
   formats whose version order pkgpod has as their clients do, and whose
@@ -436,9 +441,9 @@ Operations:
   whose upstream fails, keeping nothing for the name, ends the search
   with a 502. Listings, pypi's project list and npm's and cargo's search
   show every member's. Readers of a group read its members through it
-  (anonymous readers of a public group only its public members, so
-  while it has one that is not public its answers are private, as
-  above); only who may read a repository makes it a member; a deleted
+  (a group is read as open as its least open member, so while it has
+  one that is not public its answers are private, as above); only who
+  may read a repository makes it a member; a deleted
   member leaves its groups. Publishing goes to a member.
 - Proxy repositories (`-k proxy -s upstream=<registry>`): a registry's
   files fetched when asked for and kept (garbage collection keeps them),

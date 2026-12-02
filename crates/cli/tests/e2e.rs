@@ -221,6 +221,16 @@ impl Drop for Server {
     }
 }
 
+/// The setting that makes a repository public (`true`) or private
+/// (`false`).
+fn visibility_of(public: impl std::fmt::Display) -> String {
+    match public.to_string().as_str() {
+        "true" => "visibility=public".into(),
+        "false" => "visibility=private".into(),
+        v => panic!("public is true or false, not {v}"),
+    }
+}
+
 fn get(url: &str, auth: Option<(&str, &str)>) -> (u16, String) {
     let c = reqwest::blocking::Client::new();
     let mut r = c.get(url);
@@ -440,7 +450,7 @@ fn deb_repository_with_apt() {
     assert_eq!(v[0]["summary"], "rollback to version 3");
 
     // Public: anyone reads.
-    s.cli(&["repo", "set", "ppa", "public=true"]).unwrap();
+    s.cli(&["repo", "set", "ppa", "visibility=public"]).unwrap();
     assert_eq!(get(&s.url("/team/ppa/dists/noble/InRelease"), None).0, 200);
     // `-s` as create takes it, or nothing at all, which is refused.
     s.cli(&["repo", "set", "ppa", "-s", "description=Team packages"])
@@ -499,7 +509,7 @@ fn cleanup_rules_with_apt() {
         "pkgpod e2e <e2e@example.invalid>",
     ])
     .unwrap();
-    s.cli(&["repo", "create", "ppa", "-s", "public=true"])
+    s.cli(&["repo", "create", "ppa", "-s", "visibility=public"])
         .unwrap();
     for d in ["noble", "jammy"] {
         s.cli(&[
@@ -821,7 +831,7 @@ fn rights_and_errors() {
     let (st, _) = as_dev(
         reqwest::Method::PATCH,
         "/api/v1/repos/a",
-        serde_json::json!({"settings": {"public": true}}),
+        serde_json::json!({"settings": {"visibility": "public"}}),
     );
     assert_eq!(st, 403, "settings need the admin role");
     let (st, _) = as_dev(reqwest::Method::GET, "/api/v1/users", Value::Null);
@@ -1942,6 +1952,312 @@ fn private_repositories_of_every_format() {
     }
 }
 
+/// An internal repository of npm, pypi, cargo, maven, OCI and files is
+/// read by every caller with a user: a password, a token of theirs that
+/// names it or none, a trust rule's token for it. An anonymous caller is
+/// asked to log in (401); a token scoped to another repository and a
+/// trust rule's token for another one are told it is not there (404).
+/// Its answers are kept from shared caches, a host page and the API's
+/// list show it to its readers alone, and cargo's config.json asks for
+/// a login.
+#[test]
+fn visibility_internal_repositories_are_read_by_every_user() {
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    s.cli(&["repo", "create", "other", "-f", "files"]).unwrap();
+    s.cli(&["grant", "set", "other", "user:dev", "read"])
+        .unwrap();
+    // Each format's internal repository and a path its readers are
+    // answered 200 at besides its address.
+    let reads = [
+        ("npm", "/{r}/-/v1/search?text=x"),
+        ("pypi", "/{r}/simple/"),
+        ("cargo", "/{r}/index/config.json"),
+        ("maven", "/{r}/org/acme/hello/1.0.0/hello-1.0.0.pom"),
+        ("oci", "/v2/{r}/img/tags/list"),
+        ("files", "/{r}/hello.txt"),
+    ];
+    let names: Vec<String> = reads.iter().map(|(f, _)| format!("i-{f}")).collect();
+    for ((f, _), r) in reads.iter().zip(&names) {
+        s.cli(&["repo", "create", r, "-f", f, "-s", "visibility=internal"])
+            .unwrap();
+    }
+    let pw = admin_password(&s);
+    let c = reqwest::blocking::Client::new();
+    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
+               <artifactId>hello</artifactId><version>1.0.0</version></project>";
+    for (p, body) in [
+        ("/i-maven/org/acme/hello/1.0.0/hello-1.0.0.pom", pom),
+        ("/i-files/hello.txt", "hello"),
+    ] {
+        let r = c
+            .put(s.url(p))
+            .basic_auth("admin", Some(&pw))
+            .body(body)
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201, "{p}");
+    }
+    let push = s
+        .cli(&["token", "create", "push", "--repos", "i-oci", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let reg = Reg {
+        c: c.clone(),
+        base: s.url(""),
+        tok: Some(&push),
+        host: None,
+    };
+    let config = reg.blob("i-oci/img", b"{}");
+    let layer = reg.blob("i-oci/img", b"internal layer");
+    let image = image_manifest(&config, &[(&layer, 14)], None);
+    assert_eq!(reg.manifest("i-oci/img", "1", OCI_M, &image).0, 201);
+    // dev's tokens: for every repository of theirs, for each internal
+    // one alone, for another one.
+    let token = |name: &str, repos: &[&str]| {
+        let v: Value = c
+            .post(format!("{}/api/v1/tokens", s.api))
+            .basic_auth("dev", Some("dev-password"))
+            .json(&json!({"name": name, "repos": repos}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        v["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{v}"))
+            .to_string()
+    };
+    let all = token("all", &[]);
+    let elsewhere = token("elsewhere", &["other"]);
+    // Trust rules without a user: one for the internal repositories, one
+    // for another.
+    let (issuer, iss) = fake_issuer(json!({}));
+    for (rule, repos) in [("ci-in", names.join(",")), ("ci-out", "other".into())] {
+        s.cli(&[
+            "trust",
+            "add",
+            rule,
+            "--issuer",
+            &issuer,
+            "--claim",
+            "repository=org/app",
+            "--repos",
+            &repos,
+        ])
+        .unwrap();
+    }
+    let exchange = |rule: &str| {
+        let t = iss.token(json!({"aud": "pkgpod", "repository": "org/app", "jti": rule}));
+        let v: Value = c
+            .post(format!("{}/api/v1/oidc/token", s.api))
+            .json(&json!({"token": t, "rule": rule}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        v["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{v}"))
+            .to_string()
+    };
+    let (trust_in, trust_out) = (exchange("ci-in"), exchange("ci-out"));
+    // Status and headers of a GET of `path` as user `u` with password or
+    // token `p`.
+    let ask = |path: &str, who: Option<(&str, &str)>| {
+        let mut r = c.get(s.url(path));
+        if let Some((u, p)) = who {
+            r = r.basic_auth(u, Some(p));
+        }
+        let r = r.send().unwrap();
+        (r.status().as_u16(), r.headers().clone(), r.text().unwrap())
+    };
+    for ((f, read), r) in reads.iter().zip(&names) {
+        let mine = token(&format!("only-{f}"), &[r.as_str()]);
+        let callers = [
+            ("anonymous", None::<(&str, &str)>, 401),
+            ("password", Some(("dev", "dev-password")), 200),
+            ("token for all", Some(("token", &all)), 200),
+            ("token for it", Some(("token", &mine)), 200),
+            ("token for another", Some(("token", &elsewhere)), 404),
+            ("trust token for it", Some(("token", &trust_in)), 200),
+            ("trust token for another", Some(("token", &trust_out)), 404),
+        ];
+        for path in [format!("/{r}/"), read.replace("{r}", r)] {
+            for (who, auth, want) in &callers {
+                let (st, h, body) = ask(&path, *auth);
+                assert_eq!(st, *want, "{path}, {who}: {body}");
+                if st == 200 {
+                    let cc = h.get("cache-control").map(|v| v.to_str().unwrap());
+                    assert!(
+                        cc.is_some_and(|v| v.starts_with("private")),
+                        "{path}, {who}: {cc:?}"
+                    );
+                    let vary: Vec<_> = h.get_all("vary").iter().collect();
+                    assert!(
+                        vary.iter()
+                            .any(|v| v.to_str().unwrap().contains("Authorization")),
+                        "{path}, {who}: {vary:?}"
+                    );
+                }
+            }
+        }
+    }
+    let (_, _, config) = ask("/i-cargo/index/config.json", Some(("dev", "dev-password")));
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["auth-required"], json!(true), "{config}");
+    // The host page and the API list it to its readers alone, and say
+    // it is internal.
+    let (_, _, index) = ask("/", None);
+    let listed = get(&format!("{}/api/v1/repos", s.api), None).1;
+    for r in &names {
+        assert!(!index.contains(&format!(">{r}<")), "{index}");
+        assert!(!listed.contains(&format!("\"{r}\"")), "{listed}");
+    }
+    let (_, _, index) = ask("/", Some(("dev", "dev-password")));
+    let api = |p: &str| {
+        let r = c
+            .get(format!("{}{p}", s.api))
+            .basic_auth("dev", Some("dev-password"))
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.json::<Value>().unwrap())
+    };
+    for r in &names {
+        assert!(index.contains(&format!(">{r}<")), "{r}: {index}");
+        let (st, v) = api(&format!("/api/v1/repos/{r}"));
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(
+            (&v["visibility"], &v["role"]),
+            (&json!("internal"), &json!("read"))
+        );
+        assert_eq!(v["settings"]["visibility"], "internal", "{v}");
+        let (st, v) = api(&format!("/api/v1/repos/{r}/status"));
+        assert_eq!((st, &v["visibility"]), (200, &json!("internal")), "{v}");
+    }
+}
+
+/// A group is read as open as its least open member: a public group of
+/// public members is public, its anonymous answers shared; with an
+/// internal member it is internal, read by every user and not without
+/// logging in, its answers kept from shared caches; with a private
+/// member it is private. A member made less open is never refused, and
+/// its groups follow at once.
+#[test]
+fn visibility_of_a_group_is_its_least_open_member() {
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    let pw = admin_password(&s);
+    let c = reqwest::blocking::Client::new();
+    for r in ["hello", "acme", "tools"] {
+        s.cli(&[
+            "repo",
+            "create",
+            r,
+            "-f",
+            "files",
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
+        let r = c
+            .put(s.url(&format!("/{r}/{r}.txt")))
+            .basic_auth("admin", Some(&pw))
+            .body(format!("from {r}"))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201);
+    }
+    for (g, members) in [
+        ("g-pub", "members=hello"),
+        ("g-int", "members=hello,acme"),
+        ("g-priv", "members=hello,acme,tools"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            g,
+            "-f",
+            "files",
+            "-k",
+            "group",
+            "-s",
+            members,
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
+    }
+    let ask = |path: &str, dev: bool| {
+        let mut r = c.get(s.url(path));
+        if dev {
+            r = r.basic_auth("dev", Some("dev-password"));
+        }
+        let r = r.send().unwrap();
+        let cc = r
+            .headers()
+            .get("cache-control")
+            .map_or(String::new(), |v| v.to_str().unwrap().to_string());
+        (r.status().as_u16(), cc, r.text().unwrap())
+    };
+    for g in ["g-pub", "g-int", "g-priv"] {
+        assert_eq!(ask(&format!("/{g}/hello.txt"), false).0, 200, "{g}");
+        assert_eq!(s.json(&["status", g])["visibility"], "public", "{g}");
+    }
+    // Members made less open: never refused.
+    s.cli(&["repo", "set", "acme", "visibility=internal"])
+        .unwrap();
+    s.cli(&["repo", "set", "tools", "visibility=private"])
+        .unwrap();
+    // (group, anonymous, dev, as what it is read)
+    for (g, anon, dev, vis) in [
+        ("g-pub", 200, 200, "public"),
+        ("g-int", 401, 200, "internal"),
+        ("g-priv", 401, 404, "private"),
+    ] {
+        let path = format!("/{g}/hello.txt");
+        let (st, cc, _) = ask(&path, false);
+        assert_eq!(st, anon, "{g}, anonymous");
+        if st == 200 {
+            assert!(!cc.contains("private"), "{g}: {cc}");
+        }
+        assert_eq!(ask(&path, true).0, dev, "{g}, dev");
+        assert_eq!(s.json(&["status", g])["visibility"], vis, "{g}");
+        assert_eq!(s.json(&["repo", "show", g])["visibility"], vis, "{g}");
+        assert_eq!(
+            s.json(&["repo", "show", g])["settings"]["visibility"],
+            "public",
+            "{g}: its own setting stays"
+        );
+    }
+    // A user reads the internal member through the group, kept from
+    // shared caches.
+    let (st, cc, body) = ask("/g-int/acme.txt", true);
+    assert_eq!((st, body.as_str()), (200, "from acme"));
+    assert!(cc.starts_with("private"), "{cc}");
+    // An internal group of public and internal members is internal.
+    s.cli(&[
+        "repo",
+        "create",
+        "g-int2",
+        "-f",
+        "files",
+        "-k",
+        "group",
+        "-s",
+        "members=hello,acme",
+        "-s",
+        "visibility=internal",
+    ])
+    .unwrap();
+    assert_eq!(s.json(&["status", "g-int2"])["visibility"], "internal");
+    assert_eq!(ask("/g-int2/acme.txt", false).0, 401);
+    assert_eq!(ask("/g-int2/acme.txt", true).0, 200);
+}
+
 /// A disabled user gets in no longer: not with the password, a token, a
 /// trust rule's token or the console session they had; nor logs in
 /// again, nor gets a trust rule's token that works.
@@ -2224,8 +2540,16 @@ fn call(
 fn repository_admins_and_tokens_keep_to_their_rights() {
     use reqwest::Method;
     let s = Server::start();
-    s.cli(&["repo", "create", "team", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "team",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&["repo", "create", "bobs", "-f", "files"]).unwrap();
     s.cli_in(&["user", "add", "bob", "--password-stdin"], "bob-password")
         .unwrap();
@@ -2418,7 +2742,7 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
             "-f",
             "cargo",
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
         s.cli(&["grant", "set", "crates", "user:bob", "write"])
@@ -2787,8 +3111,16 @@ fn changes_that_would_break_something() {
 
     // A proxy whose upstream changes forgets what the old one gave.
     for (r, text) in [("up1", "one"), ("up2", "two")] {
-        s.cli(&["repo", "create", r, "-f", "files", "-s", "public=true"])
-            .unwrap();
+        s.cli(&[
+            "repo",
+            "create",
+            r,
+            "-f",
+            "files",
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
         for name in ["a.txt", "b.txt"] {
             let f = s.dir.path().join(format!("{r}-{name}"));
             std::fs::write(&f, text).unwrap();
@@ -2813,7 +3145,7 @@ fn changes_that_would_break_something() {
         "-s",
         &format!("upstream={}", s.url("/up1/")),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     assert_eq!(get(&s.url("/p/a.txt"), None).1, "one");
@@ -2917,8 +3249,16 @@ fn inputs_that_mean_nothing_are_refused() {
     let s = Server::start();
     let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
     let admin = As::User("admin", pw.trim());
-    s.cli(&["repo", "create", "pub", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pub",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&["repo", "create", "priv", "-f", "files"]).unwrap();
     s.cli_in(
         &["user", "add", "eve", "--password-stdin"],
@@ -3081,7 +3421,7 @@ fn console_operations_change_only_what_is_sent() {
         "-s",
         "sign=false",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -3635,8 +3975,16 @@ fn leftovers_of_a_killed_server_are_removed() {
 #[test]
 fn files_cleanup_keeps_builds_linked_from_anywhere() {
     let s = Server::start();
-    s.cli(&["repo", "create", "b", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "b",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let a = s.dir.path().join("app.bin");
     for run in ["b1", "b2", "b3", "b4"] {
         std::fs::write(&a, format!("app {run}")).unwrap();
@@ -3688,8 +4036,16 @@ fn files_cleanup_keeps_builds_linked_from_anywhere() {
 #[test]
 fn files_cleanup_ignores_links_in_the_builds_it_removes() {
     let s = Server::start();
-    s.cli(&["repo", "create", "b", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "b",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let a = s.dir.path().join("app.bin");
     let link = |path: &str, to: &str| {
         s.cli(&[
@@ -4187,8 +4543,16 @@ fn console_offers_what_the_kind_has() {
             .text()
             .unwrap()
     };
-    s.cli(&["repo", "create", "h", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "h",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let tok = s
         .cli(&["token", "create", "w", "--repos", "h", "--write"])
         .unwrap()
@@ -4212,7 +4576,7 @@ fn console_offers_what_the_kind_has() {
             "-s",
             &up,
             "-s",
-            "public=true",
+            "visibility=public",
         ][..],
         &["g", "-f", "files", "-k", "group", "-s", "members=h"],
         &[
@@ -4743,7 +5107,7 @@ fn deb_mirror_of_a_hosted_repository() {
     ])
     .unwrap();
     // The upstream: a public hosted repository of the same server.
-    s.cli(&["repo", "create", "up", "-s", "public=true"])
+    s.cli(&["repo", "create", "up", "-s", "visibility=public"])
         .unwrap();
     s.cli(&[
         "op",
@@ -4787,7 +5151,7 @@ fn deb_mirror_of_a_hosted_repository() {
         Some(("admin", "x")),
     );
     assert_eq!(st, 401, "{pk}{pk2}");
-    s.cli(&["repo", "set", "mir", "public=true"]).unwrap();
+    s.cli(&["repo", "set", "mir", "visibility=public"]).unwrap();
     let (st, pk) = get(&s.url("/mir/dists/stable/main/binary-amd64/Packages"), None);
     assert_eq!(st, 200);
     assert!(pk.contains("Package: mirrored"), "{pk}");
@@ -5043,7 +5407,7 @@ fn deb_mirror_of_a_hosted_repository() {
 #[test]
 fn imports_from_addresses_with_secrets_are_refused() {
     let s = Server::start();
-    s.cli(&["repo", "create", "d", "-s", "public=true"])
+    s.cli(&["repo", "create", "d", "-s", "visibility=public"])
         .unwrap();
     s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
     s.cli(&["repo", "create", "o", "-f", "oci"]).unwrap();
@@ -5094,7 +5458,7 @@ fn import_an_apt_repository_as_one_version() {
         "pkgpod e2e <e2e@example.invalid>",
     ])
     .unwrap();
-    s.cli(&["repo", "create", "old", "-s", "public=true"])
+    s.cli(&["repo", "create", "old", "-s", "visibility=public"])
         .unwrap();
     s.cli(&[
         "op",
@@ -5444,7 +5808,7 @@ fn resigned_deb_mirror_with_apt() {
         .unwrap();
     s.cli(&["key", "generate", "ours", "mirror <mir@example.invalid>"])
         .unwrap();
-    s.cli(&["repo", "create", "up", "-s", "public=true"])
+    s.cli(&["repo", "create", "up", "-s", "visibility=public"])
         .unwrap();
     s.cli(&[
         "op",
@@ -5473,7 +5837,7 @@ fn resigned_deb_mirror_with_apt() {
         "-s",
         "dists=stable",
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "resign=true",
         "-s",
@@ -5569,7 +5933,7 @@ fn resigned_deb_mirror_with_apt() {
         "-s",
         "dists=stable",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let out = s.cli(&["sync", "raw", "--wait"]).unwrap();
@@ -5630,7 +5994,7 @@ fn source_packages_with_apt() {
         "pkgpod e2e <e2e@example.invalid>",
     ])
     .unwrap();
-    s.cli(&["repo", "create", "src", "-s", "public=true"])
+    s.cli(&["repo", "create", "src", "-s", "visibility=public"])
         .unwrap();
     s.cli(&[
         "op",
@@ -5825,7 +6189,7 @@ fn stopping_answers_the_requests_in_flight() {
         "-s",
         "dists=x",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let tree = s.dir.path().join("data/storages/main/trees/big");
@@ -5902,7 +6266,7 @@ fn aborted_transfers_leave_server_and_cli_alone() {
         "-s",
         "dists=x",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let tree = s.dir.path().join("data/storages/main/trees/big");
@@ -5976,7 +6340,7 @@ fn indexes_by_hash_stay_while_versions_change() {
         "pkgpod e2e <e2e@example.invalid>",
     ])
     .unwrap();
-    s.cli(&["repo", "create", "busy", "-s", "public=true"])
+    s.cli(&["repo", "create", "busy", "-s", "visibility=public"])
         .unwrap();
     s.cli(&["op", "busy", "dist-set", "name=stable", "-y"])
         .unwrap();
@@ -7110,8 +7474,16 @@ fn openapi_describes_what_the_api_sends() {
 #[test]
 fn download_counts() {
     let mut s = Server::start();
-    s.cli(&["repo", "create", "f", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "f",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&["repo", "create", "other", "-f", "files"]).unwrap();
     let tok = s
         .cli(&["token", "create", "ci", "--repos", "f,other", "--write"])
@@ -7237,8 +7609,16 @@ fn download_counts() {
 #[test]
 fn status_badges_and_metrics() {
     let s = Server::start();
-    s.cli(&["repo", "create", "pub", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pub",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&["repo", "create", "priv", "-f", "files"]).unwrap();
     let tok = s
         .cli(&["token", "create", "ci", "--write"])
@@ -7447,7 +7827,7 @@ fn group_of_files_repositories() {
     for r in ["a", "b"] {
         s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
     }
-    s.cli(&["repo", "set", "b", "public=true"]).unwrap();
+    s.cli(&["repo", "set", "b", "visibility=public"]).unwrap();
     let w = s
         .cli(&["token", "create", "w", "--repos", "a,b", "--write"])
         .unwrap()
@@ -7520,7 +7900,7 @@ fn group_of_files_repositories() {
     assert_eq!(r.text().unwrap(), "g is a group: it is read only\n");
     // A public group with a private member is not public: anonymous
     // callers are asked to log in, its readers read every member.
-    s.cli(&["repo", "set", "g", "public=true"]).unwrap();
+    s.cli(&["repo", "set", "g", "visibility=public"]).unwrap();
     assert_eq!(get("/g/shared.txt", None).0, 401);
     assert_eq!(get("/g/only-a/x.txt", None).0, 401);
     assert_eq!(get("/g/shared.txt", Some(&gt)), (200, "from a".into()));
@@ -7530,7 +7910,7 @@ fn group_of_files_repositories() {
     let st = s.json(&["status", "g"]);
     assert_eq!((&st["kind"], &st["members"]), (&json!("group"), &json!(2)));
     assert!(st["packages"].is_null() && st["version"].is_null(), "{st}");
-    assert_eq!(st["public"], json!(false), "{st}");
+    assert_eq!(st["visibility"], json!("private"), "{st}");
     let out = s.cli(&["status", "g"]).unwrap();
     assert!(
         out.contains("group of 2\n") && !out.contains("packages"),
@@ -7857,8 +8237,16 @@ fn group_members_not_readable_are_refused_as_not_there() {
 fn group_consent_a_private_member_is_added_by_its_admin_alone() {
     let s = Server::start();
     for r in ["hello", "tools"] {
-        s.cli(&["repo", "create", r, "-f", "files", "-s", "public=true"])
-            .unwrap();
+        s.cli(&[
+            "repo",
+            "create",
+            r,
+            "-f",
+            "files",
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
     }
     for r in ["acme", "secret"] {
         s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
@@ -7951,7 +8339,7 @@ fn group_consent_is_asked_of_added_members_only() {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&["repo", "create", "acme", "-f", "files"]).unwrap();
@@ -8040,7 +8428,7 @@ fn group_leave_server(users: &[&str]) -> (Server, String) {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     for r in ["secret", "acme", "tools", "more"] {
@@ -8230,7 +8618,7 @@ fn group_leave_refuses_any_other_change() {
             json!({"members": ["hello", "tools", "more"]}),
             json!({"members": ["hello", "acme", "tools"]}),
             json!({"members": ["hello", "tools"], "description": "x"}),
-            json!({"members": ["hello", "tools"], "public": false}),
+            json!({"members": ["hello", "tools"], "visibility": "private"}),
             json!({"description": "x"}),
         ] {
             let (st, v, _) = call(
@@ -8323,7 +8711,7 @@ fn member_names_server() -> Server {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&["repo", "create", "acme", "-f", "files"]).unwrap();
@@ -8339,7 +8727,7 @@ fn member_names_server() -> Server {
             "-s",
             members,
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -8564,7 +8952,7 @@ fn group_member_names_in_the_activity_tab() {
         .header("x-csrf-token", &csrf)
         .form(&[
             ("members", "hello\nacme\ngone\nfp"),
-            ("public", "true"),
+            ("visibility", "public"),
             ("description", "all of them"),
         ])
         .send()
@@ -9011,7 +9399,7 @@ fn group_with_a_proxy_member() {
             format!("http://127.0.0.1:{port}/"),
         ),
     ] {
-        s.cli(&["repo", "create", hosted, "-f", f, "-s", "public=true"])
+        s.cli(&["repo", "create", hosted, "-f", f, "-s", "visibility=public"])
             .unwrap();
         s.cli(&[
             "repo",
@@ -9024,7 +9412,7 @@ fn group_with_a_proxy_member() {
             "-s",
             &format!("upstream={upstream}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
         s.cli(&[
@@ -9038,7 +9426,7 @@ fn group_with_a_proxy_member() {
             "-s",
             &format!("members={hosted},{proxy}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -9084,7 +9472,7 @@ fn group_stops_at_a_failing_proxy_member() {
             "-s",
             &format!("upstream=http://127.0.0.1:{port}/simple/"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -9100,7 +9488,7 @@ fn group_stops_at_a_failing_proxy_member() {
             "-s",
             &format!("members={members}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -9128,8 +9516,16 @@ fn group_stops_at_a_failing_proxy_member() {
 #[test]
 fn group_listing_says_a_member_could_not_be_read() {
     let s = Server::start();
-    s.cli(&["repo", "create", "h", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "h",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let f = s.dir.path().join("own.txt");
     std::fs::write(&f, "own").unwrap();
     s.cli(&["upload", "h", f.to_str().unwrap(), "-s", "path=a/own.txt"])
@@ -9153,7 +9549,7 @@ fn group_listing_says_a_member_could_not_be_read() {
             "-s",
             &format!("upstream=http://127.0.0.1:{port}/"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -9169,7 +9565,7 @@ fn group_listing_says_a_member_could_not_be_read() {
             "-s",
             &format!("members={members}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -9229,7 +9625,7 @@ fn group_listing_has_an_etag_of_its_page() {
     use sha2::Digest as _;
     let s = Server::start();
     for (r, f) in [("h", "files"), ("mh", "maven")] {
-        s.cli(&["repo", "create", r, "-f", f, "-s", "public=true"])
+        s.cli(&["repo", "create", r, "-f", f, "-s", "visibility=public"])
             .unwrap();
     }
     let upload = |name: &str| {
@@ -9256,7 +9652,7 @@ fn group_listing_has_an_etag_of_its_page() {
         "-s",
         &format!("upstream=http://127.0.0.1:{}/", dead_port()),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     for (g, f, members) in [
@@ -9275,7 +9671,7 @@ fn group_listing_has_an_etag_of_its_page() {
             "-s",
             &format!("members={members}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -9383,10 +9779,26 @@ fn group_listing_has_an_etag_of_its_page() {
 #[test]
 fn group_refusals_name_no_member() {
     let s = Server::start();
-    s.cli(&["repo", "create", "sec", "-f", "npm", "-s", "public=false"])
-        .unwrap();
-    s.cli(&["repo", "create", "pub", "-f", "npm", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "sec",
+        "-f",
+        "npm",
+        "-s",
+        "visibility=private",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pub",
+        "-f",
+        "npm",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -9398,7 +9810,7 @@ fn group_refusals_name_no_member() {
         "-s",
         "members=sec,pub",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let w = s
@@ -9476,7 +9888,7 @@ fn proxy_refusals_name_no_upstream() {
             "-s",
             &format!("upstream={up}"),
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     }
@@ -9578,7 +9990,7 @@ fn npm_audit_is_a_query_not_a_stale_rev_write() {
             "-f",
             "npm",
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     }
@@ -9599,7 +10011,7 @@ fn npm_audit_is_a_query_not_a_stale_rev_write() {
             "-s",
             set,
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     }
@@ -9683,8 +10095,16 @@ fn anon_write_to_a_public_proxy_or_group_is_asked_to_log_in() {
         .unwrap();
     let up = format!("upstream=http://127.0.0.1:{}/", dead_port());
     for (name, format) in [("fa", "files"), ("na", "npm")] {
-        s.cli(&["repo", "create", name, "-f", format, "-s", "public=true"])
-            .unwrap();
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            format,
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
     }
     for (name, format, kind, set) in [
         ("fp", "files", "proxy", up.as_str()),
@@ -9703,7 +10123,7 @@ fn anon_write_to_a_public_proxy_or_group_is_asked_to_log_in() {
             "-s",
             set,
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -9824,8 +10244,16 @@ fn anon_write_to_a_label_is_asked_to_log_in() {
     s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
         .unwrap();
     for (name, format) in [("crates", "cargo"), ("cpp", "conan"), ("sw", "swift")] {
-        s.cli(&["repo", "create", name, "-f", format, "-s", "public=true"])
-            .unwrap();
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            format,
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
     }
     let tok = s
         .cli(&[
@@ -10004,8 +10432,16 @@ fn anon_reader_write_is_asked_to_log_in_in_the_format_s_words() {
         ("cpp", "conan"),
         ("charts", "helm"),
     ] {
-        s.cli(&["repo", "create", name, "-f", format, "-s", "public=true"])
-            .unwrap();
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            format,
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
     }
     for (name, format) in [("dpriv", "pub"), ("hpriv", "helm")] {
         s.cli(&["repo", "create", name, "-f", format]).unwrap();
@@ -10157,7 +10593,7 @@ fn anon_reader_write_neighbours_are_refused_in_the_format_s_words() {
         "-f",
         "cargo",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let up = format!("upstream=http://127.0.0.1:{}/", dead_port());
@@ -10176,7 +10612,7 @@ fn anon_reader_write_neighbours_are_refused_in_the_format_s_words() {
             "-s",
             set,
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -10278,13 +10714,21 @@ fn oci_anon_write_to_a_proxy_or_group_and_a_reader_s() {
     let s = Server::start();
     s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
         .unwrap();
-    s.cli(&["repo", "create", "mine", "-f", "oci", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "mine",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let up = format!("upstream=http://127.0.0.1:{}/img", dead_port());
     for (name, kind, set, public) in [
-        ("op", "proxy", up.as_str(), "public=true"),
-        ("og", "group", "members=mine,op", "public=true"),
-        ("ogp", "group", "members=mine", "public=false"),
+        ("op", "proxy", up.as_str(), "visibility=public"),
+        ("og", "group", "members=mine,op", "visibility=public"),
+        ("ogp", "group", "members=mine", "visibility=private"),
     ] {
         s.cli(&[
             "repo", "create", name, "-f", "oci", "-k", kind, "-s", set, "-s", public,
@@ -10372,10 +10816,26 @@ fn oci_name_invalid_only_after_the_rights() {
         )
         .unwrap();
     }
-    s.cli(&["repo", "create", "opub", "-f", "oci", "-s", "public=true"])
-        .unwrap();
-    s.cli(&["repo", "create", "opriv", "-f", "oci", "-s", "public=false"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "opub",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "opriv",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=private",
+    ])
+    .unwrap();
     let up = format!("upstream=http://127.0.0.1:{}/img", dead_port());
     for (name, kind, set) in [
         ("op", "proxy", up.as_str()),
@@ -10392,7 +10852,7 @@ fn oci_name_invalid_only_after_the_rights() {
             "-s",
             set,
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -10508,8 +10968,16 @@ fn oci_unknown_name_is_answered_as_a_private_repository() {
     let s = Server::start();
     s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
         .unwrap();
-    s.cli(&["repo", "create", "opriv", "-f", "oci", "-s", "public=false"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "opriv",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=private",
+    ])
+    .unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -10517,7 +10985,7 @@ fn oci_unknown_name_is_answered_as_a_private_repository() {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "urls=http://files.test/",
     ])
@@ -10652,7 +11120,7 @@ fn proxy_502s_and_note_upstream_hidden() {
             "-s",
             &format!("upstream={up}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -10736,7 +11204,7 @@ fn upstream_hidden_from_callers_below_write() {
         "-s",
         &format!("upstream={up}"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -10750,7 +11218,7 @@ fn upstream_hidden_from_callers_below_write() {
         "-s",
         &format!("source={src}"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     for u in ["rd", "wr"] {
@@ -10878,7 +11346,7 @@ fn sync_results_upstream_hidden_below_write() {
         "-s",
         &format!("source={src}"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     for u in ["rd", "wr"] {
@@ -10998,12 +11466,20 @@ fn group_and_proxy_ask_for_no_lone_npm_scope() {
             "-s",
             &format!("upstream=http://127.0.0.1:{port}/"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
-    s.cli(&["repo", "create", "nh", "-f", "npm", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "nh",
+        "-f",
+        "npm",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     for (g, members) in [("ng", "nup,nh"), ("ngd", "ndown,nh")] {
         s.cli(&[
             "repo",
@@ -11016,7 +11492,7 @@ fn group_and_proxy_ask_for_no_lone_npm_scope() {
             "-s",
             &format!("members={members}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -11081,7 +11557,7 @@ fn group_and_proxy_read_a_refused_npm_body() {
         "-s",
         &format!("upstream=http://127.0.0.1:{}/", dead_port()),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -11095,7 +11571,7 @@ fn group_and_proxy_read_a_refused_npm_body() {
         "-s",
         "members=np",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let t = s
@@ -11187,7 +11663,7 @@ fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
             "-s",
             &format!("upstream=http://127.0.0.1:{port}/"),
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
             "-s",
             "exclude=mine*",
         ])
@@ -11201,7 +11677,7 @@ fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
             "-f",
             "npm",
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     }
@@ -11221,7 +11697,7 @@ fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
             "-s",
             &format!("members={members}"),
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     }
@@ -11429,11 +11905,19 @@ fn npm_proxy_answers_dist_tags_from_its_packument() {
         "-s",
         "exclude=hidden*",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
-    s.cli(&["repo", "create", "nh", "-f", "npm", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "nh",
+        "-f",
+        "npm",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -11445,7 +11929,7 @@ fn npm_proxy_answers_dist_tags_from_its_packument() {
         "-s",
         "members=np,nh",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let w = s
@@ -11569,7 +12053,7 @@ fn npm_proxy_packument_is_revalidated_by_its_etag() {
         "-s",
         &format!("upstream=http://127.0.0.1:{port}/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -11583,7 +12067,7 @@ fn npm_proxy_packument_is_revalidated_by_its_etag() {
         "-s",
         "members=np",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -11701,7 +12185,7 @@ fn proxy_documents_read_are_marked_used() {
             "-s",
             &format!("upstream={upstream}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -11788,7 +12272,7 @@ fn files_proxy_listing_read_is_marked_used() {
             "-s",
             &setting,
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -11869,7 +12353,7 @@ fn proxy_and_group_304s_carry_no_content_type() {
             "-s",
             setting,
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -11935,9 +12419,9 @@ fn group_answers_its_own_note() {
     let c = reqwest::blocking::Client::new();
     for (f, p) in [("npm", "n"), ("cargo", "c"), ("go", "g")] {
         let (sec, publ, up) = (format!("{p}sec"), format!("{p}pub"), format!("{p}up"));
-        s.cli(&["repo", "create", &sec, "-f", f, "-s", "public=false"])
+        s.cli(&["repo", "create", &sec, "-f", f, "-s", "visibility=private"])
             .unwrap();
-        s.cli(&["repo", "create", &publ, "-f", f, "-s", "public=true"])
+        s.cli(&["repo", "create", &publ, "-f", f, "-s", "visibility=public"])
             .unwrap();
         s.cli(&[
             "repo",
@@ -11950,7 +12434,7 @@ fn group_answers_its_own_note() {
             "-s",
             &format!("upstream=http://{dead}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
         // A public group whose first member is private, and a private
@@ -11971,7 +12455,7 @@ fn group_answers_its_own_note() {
                 "-s",
                 &format!("members={members}"),
                 "-s",
-                &format!("public={public}"),
+                &visibility_of(public),
             ])
             .unwrap();
         }
@@ -12066,7 +12550,7 @@ fn group_address_shows_no_proxy_note() {
             continue;
         }
         let (up, publ) = (format!("{p}up"), format!("{p}pub"));
-        s.cli(&["repo", "create", &publ, "-f", f, "-s", "public=true"])
+        s.cli(&["repo", "create", &publ, "-f", f, "-s", "visibility=public"])
             .unwrap();
         s.cli(&[
             "repo",
@@ -12079,7 +12563,7 @@ fn group_address_shows_no_proxy_note() {
             "-s",
             &format!("upstream=http://{dead}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
         if f == "pypi" {
@@ -12113,7 +12597,7 @@ fn group_address_shows_no_proxy_note() {
                 "-s",
                 &format!("members={members}"),
                 "-s",
-                "public=true",
+                "visibility=public",
             ])
             .unwrap();
         }
@@ -12213,7 +12697,7 @@ fn group_answers_its_own_cargo_config() {
             "-f",
             "cargo",
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     }
@@ -12235,7 +12719,7 @@ fn group_answers_its_own_cargo_config() {
             "-s",
             &format!("members={members}"),
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     }
@@ -12374,7 +12858,7 @@ fn group_search_pages_after_the_merge() {
     let c = reqwest::blocking::Client::new();
     for (f, members, g) in [("npm", ["sa", "sb"], "sg"), ("cargo", ["ca", "cb"], "cg")] {
         for r in members {
-            s.cli(&["repo", "create", r, "-f", f, "-s", "public=true"])
+            s.cli(&["repo", "create", r, "-f", f, "-s", "visibility=public"])
                 .unwrap();
         }
         s.cli(&[
@@ -12388,7 +12872,7 @@ fn group_search_pages_after_the_merge() {
             "-s",
             &format!("members={}", members.join(",")),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -12608,8 +13092,16 @@ fn group_pypi_documents_vary_by_accept() {
             pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
         )],
     );
-    s.cli(&["repo", "create", "ph", "-f", "pypi", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "ph",
+        "-f",
+        "pypi",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -12621,7 +13113,7 @@ fn group_pypi_documents_vary_by_accept() {
         "-s",
         &format!("upstream=http://127.0.0.1:{port}/simple/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -12635,7 +13127,7 @@ fn group_pypi_documents_vary_by_accept() {
         "-s",
         "members=ph,pp",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -12727,8 +13219,16 @@ fn pypi_pages_read_every_accept_line() {
             pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
         )],
     );
-    s.cli(&["repo", "create", "ph", "-f", "pypi", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "ph",
+        "-f",
+        "pypi",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let d = s.dir.path().join("dists");
     std::fs::create_dir_all(&d).unwrap();
     let w = make_dist(&d, "hello", "1.0", "wheel", "", 0);
@@ -12744,7 +13244,7 @@ fn pypi_pages_read_every_accept_line() {
         "-s",
         &format!("upstream=http://127.0.0.1:{port}/simple/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -12758,7 +13258,7 @@ fn pypi_pages_read_every_accept_line() {
         "-s",
         "members=ph,pp",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -12827,7 +13327,7 @@ fn maven_group_keeps_its_proxy_member_s_exclude() {
         "-s",
         "exclude=org.example:secret-tool",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -12841,7 +13341,7 @@ fn maven_group_keeps_its_proxy_member_s_exclude() {
         "-s",
         "members=mp",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let st = |p: &str| reqwest::blocking::get(s.url(p)).unwrap().status().as_u16();
@@ -12912,7 +13412,7 @@ fn proxy_serves_kept_metadata_soon_while_its_upstream_hangs() {
         "-s",
         "metadata_minutes=0",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::builder()
@@ -12977,7 +13477,7 @@ fn proxies_serve_kept_files_and_tags_soon_while_their_upstream_hangs() {
             "-s",
             "metadata_minutes=0",
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -13125,7 +13625,7 @@ fn proxies_keep_what_a_slow_upstream_sends_late() {
             "-s",
             "metadata_minutes=0",
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -13215,7 +13715,7 @@ fn proxies_keep_nothing_their_old_upstream_sends_late() {
             "-s",
             &format!("upstream=http://127.0.0.1:{old}/"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
         held.store(true, Ordering::Relaxed);
@@ -13264,7 +13764,8 @@ fn deb_mirror_of_an_upstream_that_is_behind() {
     let debs = s.dir.path().join("debs");
     std::fs::create_dir_all(&debs).unwrap();
     for (r, pkgs) in [("behind", &["one"][..]), ("up", &["one", "two"][..])] {
-        s.cli(&["repo", "create", r, "-s", "public=true"]).unwrap();
+        s.cli(&["repo", "create", r, "-s", "visibility=public"])
+            .unwrap();
         s.cli(&["op", r, "dist-set", "name=stable", "components=main", "-y"])
             .unwrap();
         for p in pkgs {
@@ -13288,7 +13789,7 @@ fn deb_mirror_of_an_upstream_that_is_behind() {
         "-s",
         &format!("keyring={key}"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&["sync", "mir", "--wait"]).unwrap();
@@ -13474,7 +13975,7 @@ fn group_of_cargo_registries() {
     // A public group of public members: cargo reads the config with no
     // token, and logs in only where it names an api.
     for r in ["c1", "c2", "cg"] {
-        s.cli(&["repo", "set", r, "public=true"]).unwrap();
+        s.cli(&["repo", "set", r, "visibility=public"]).unwrap();
     }
     let open = s.dir.path().join("home-open");
     std::fs::create_dir_all(open.join("cargo")).unwrap();
@@ -13577,7 +14078,7 @@ fn group_of_go_proxies() {
     // go itself, through the group (public: go sends credentials only
     // over https).
     for r in ["g1", "g2", "gg"] {
-        s.cli(&["repo", "set", r, "public=true"]).unwrap();
+        s.cli(&["repo", "set", r, "visibility=public"]).unwrap();
     }
     let home = s.dir.path().join("gohome");
     std::fs::create_dir_all(&home).unwrap();
@@ -13748,8 +14249,16 @@ fn go_proxy_cache() {
         return;
     }
     let mut up = Server::start();
-    up.cli(&["repo", "create", "mods", "-f", "go", "-s", "public=true"])
-        .unwrap();
+    up.cli(&[
+        "repo",
+        "create",
+        "mods",
+        "-f",
+        "go",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let ut = up
         .cli(&["token", "create", "w", "--repos", "mods", "--write"])
         .unwrap()
@@ -13814,7 +14323,7 @@ fn go_proxy_cache() {
         "-s",
         &format!("upstream={upstream}"),
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "exclude=example.com/internal/*",
     ])
@@ -14007,8 +14516,16 @@ fn go_proxy_cache() {
     assert!(out.contains("cached"), "{out}");
     // In a group after a hosted repository: its own module wins; the
     // others come through the proxy.
-    s.cli(&["repo", "create", "own", "-f", "go", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "own",
+        "-f",
+        "go",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let ot = s
         .cli(&["token", "create", "o", "--repos", "own", "--write"])
         .unwrap()
@@ -14026,7 +14543,7 @@ fn go_proxy_cache() {
         "-s",
         "members=own,gp",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let (home3, app3) = goenv("h3");
@@ -14197,8 +14714,16 @@ fn maven_proxy_cache() {
         return;
     }
     let up = Server::start();
-    up.cli(&["repo", "create", "up", "-f", "maven", "-s", "public=true"])
-        .unwrap();
+    up.cli(&[
+        "repo",
+        "create",
+        "up",
+        "-f",
+        "maven",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let ut = up
         .cli(&["token", "create", "w", "--repos", "up", "--write"])
         .unwrap()
@@ -14216,7 +14741,7 @@ fn maven_proxy_cache() {
         "-s",
         &format!("upstream=http://127.0.0.1:{}/up/", up.serve_port),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let nanos = std::time::SystemTime::now()
@@ -14324,7 +14849,7 @@ fn maven_proxy_cache() {
         "-s",
         &format!("upstream=http://127.0.0.1:{port}/m/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -14362,8 +14887,16 @@ fn npm_proxy_cache() {
         return;
     }
     let up = Server::start();
-    up.cli(&["repo", "create", "js", "-f", "npm", "-s", "public=true"])
-        .unwrap();
+    up.cli(&[
+        "repo",
+        "create",
+        "js",
+        "-f",
+        "npm",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let ut = up
         .cli(&["token", "create", "w", "--repos", "js", "--write"])
         .unwrap()
@@ -14394,7 +14927,7 @@ fn npm_proxy_cache() {
         "-s",
         &format!("upstream=http://127.0.0.1:{uport}/js/"),
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "exclude=@acme/*",
     ])
@@ -14469,7 +15002,7 @@ fn npm_proxy_cache() {
         "-s",
         &format!("upstream=http://127.0.0.1:{sport}/r/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let r = reqwest::blocking::get(s.url("/bp/bad/-/bad-1.0.0.tgz")).unwrap();
@@ -14485,8 +15018,16 @@ fn pypi_proxy_cache() {
         return;
     }
     let up = Server::start();
-    up.cli(&["repo", "create", "py", "-f", "pypi", "-s", "public=true"])
-        .unwrap();
+    up.cli(&[
+        "repo",
+        "create",
+        "py",
+        "-f",
+        "pypi",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let ut = up
         .cli(&["token", "create", "w", "--repos", "py", "--write"])
         .unwrap()
@@ -14511,7 +15052,7 @@ fn pypi_proxy_cache() {
         "-s",
         &format!("upstream={}", up.url("/py/simple/")),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let index = s.url("/pp/simple/");
@@ -14572,7 +15113,7 @@ fn pypi_proxy_cache() {
         "-s",
         &format!("upstream=http://127.0.0.1:{sport}/simple/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let r = reqwest::blocking::get(s.url("/bp/files/bad/bad-1.0.tar.gz")).unwrap();
@@ -14598,7 +15139,7 @@ fn cargo_proxy_cache() {
         "-f",
         "cargo",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let ut = up
@@ -14649,7 +15190,7 @@ fn cargo_proxy_cache() {
         "-s",
         &format!("upstream={uindex}"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let pindex = s.url("/cp/index/");
@@ -14706,7 +15247,7 @@ fn cargo_proxy_cache() {
         "-s",
         &format!("upstream=http://127.0.0.1:{sport}/index/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let r = reqwest::blocking::get(s.url("/bp/api/v1/crates/bad_crate/1.0.0/download")).unwrap();
@@ -14758,7 +15299,7 @@ fn cargo_proxy_answers_its_own_config() {
             "-s",
             &format!("upstream=http://127.0.0.1:{gone}/index/"),
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     }
@@ -14902,8 +15443,16 @@ fn cargo_proxy_answers_its_own_config() {
 #[test]
 fn cargo_names_that_are_not_crate_names() {
     let s = Server::start();
-    s.cli(&["repo", "create", "ch", "-f", "cargo", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "ch",
+        "-f",
+        "cargo",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let port = free_port();
     let (port, log) = stub_upstream_log(
         port,
@@ -14923,7 +15472,7 @@ fn cargo_names_that_are_not_crate_names() {
         "-s",
         &format!("upstream=http://127.0.0.1:{port}/index/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -14937,7 +15486,7 @@ fn cargo_names_that_are_not_crate_names() {
         "-s",
         "members=cpx,ch",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -15007,16 +15556,32 @@ fn oci_proxy_and_group_with_docker() {
         return;
     }
     let up = Server::start();
-    up.cli(&["repo", "create", "img", "-f", "oci", "-s", "public=true"])
-        .unwrap();
+    up.cli(&[
+        "repo",
+        "create",
+        "img",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let ut = up
         .cli(&["token", "create", "w", "--repos", "img", "--write"])
         .unwrap()
         .trim()
         .to_string();
     let s = Server::start();
-    s.cli(&["repo", "create", "mine", "-f", "oci", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "mine",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let st = s
         .cli(&["token", "create", "w", "--repos", "mine", "--write"])
         .unwrap()
@@ -15033,7 +15598,7 @@ fn oci_proxy_and_group_with_docker() {
         "-s",
         &format!("upstream=http://127.0.0.1:{}/img", up.serve_port),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -15047,7 +15612,7 @@ fn oci_proxy_and_group_with_docker() {
         "-s",
         "members=mine,op",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let cfg = s.dir.path().join("docker");
@@ -15179,8 +15744,16 @@ fn oci_proxy_and_group_with_docker() {
 #[test]
 fn files_hosted() {
     let s = Server::start();
-    s.cli(&["repo", "create", "f", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "f",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let tok = s
         .cli(&["token", "create", "ci", "--repos", "f", "--write"])
         .unwrap()
@@ -15376,7 +15949,7 @@ fn shared_caches_keep_only_what_anyone_may_read() {
             "-s",
             "sign=false",
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
         s.cli(&["op", name, "dist-set", "name=noble", "-y"])
@@ -15503,7 +16076,7 @@ fn groups_with_a_private_member_are_kept_by_clients_only() {
             "-f",
             "maven",
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     }
@@ -15519,7 +16092,7 @@ fn groups_with_a_private_member_are_kept_by_clients_only() {
             "-s",
             &format!("members={members}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -15639,7 +16212,7 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
     ];
     for (f, x) in formats {
         for (r, public) in [("pub", true), ("sec", false)] {
-            let (name, public) = (format!("{x}{r}"), format!("public={public}"));
+            let (name, public) = (format!("{x}{r}"), visibility_of(public));
             s.cli(&["repo", "create", &name, "-f", f, "-s", &public])
                 .unwrap();
         }
@@ -15658,7 +16231,7 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
                 "-s",
                 &members,
                 "-s",
-                &format!("public={public}"),
+                &visibility_of(public),
             ])
             .unwrap();
         }
@@ -15769,7 +16342,11 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
         let status = format!("{api}/status");
         let (st, _, _, _, body) = answered(&s, M::GET, &status, gr, None);
         let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!((st, &v["public"]), (200, &json!(false)), "{status}: {body}");
+        assert_eq!(
+            (st, &v["visibility"]),
+            (200, &json!("private")),
+            "{status}: {body}"
+        );
     }
     // gr reads the private member through the group, first as it is
     // listed; the answers are kept from shared caches.
@@ -15813,7 +16390,7 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
     );
 }
 
-/// A member's public=false is never refused: its groups are effectively
+/// A member's visibility=private is never refused: its groups are effectively
 /// private at once, and public again with it. A public group of public
 /// members is read by anyone, its answers kept by shared caches; once a
 /// member is made private, an anonymous caller is asked to log in (cargo
@@ -15828,7 +16405,7 @@ fn effective_public_ends_when_a_member_turns_private() {
     for (f, x) in formats {
         for r in ["one", "two"] {
             let name = format!("{x}{r}");
-            s.cli(&["repo", "create", &name, "-f", f, "-s", "public=true"])
+            s.cli(&["repo", "create", &name, "-f", f, "-s", "visibility=public"])
                 .unwrap();
         }
         let (g, members) = (format!("{x}g"), format!("members={x}one,{x}two"));
@@ -15843,7 +16420,7 @@ fn effective_public_ends_when_a_member_turns_private() {
             "-s",
             &members,
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
         s.cli(&["grant", "set", &g, "user:gr", "read"]).unwrap();
@@ -15878,7 +16455,7 @@ fn effective_public_ends_when_a_member_turns_private() {
     };
     open();
     for (_, x) in formats {
-        s.cli(&["repo", "set", &format!("{x}one"), "public=false"])
+        s.cli(&["repo", "set", &format!("{x}one"), "visibility=private"])
             .unwrap();
     }
     let r = answered(&s, M::GET, &jar, None, None);
@@ -15897,7 +16474,7 @@ fn effective_public_ends_when_a_member_turns_private() {
         "{r:?}"
     );
     for (_, x) in formats {
-        s.cli(&["repo", "set", &format!("{x}one"), "public=true"])
+        s.cli(&["repo", "set", &format!("{x}one"), "visibility=public"])
             .unwrap();
     }
     open();
@@ -15923,8 +16500,16 @@ fn group_answers_are_revalidated() {
             (format!("/{dir}/lib-1.0.jar"), b"UPSTREAM-JAR".to_vec()),
         ],
     );
-    s.cli(&["repo", "create", "mh", "-f", "maven", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "mh",
+        "-f",
+        "maven",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -15936,7 +16521,7 @@ fn group_answers_are_revalidated() {
         "-s",
         &format!("upstream=http://127.0.0.1:{port}/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -15950,7 +16535,7 @@ fn group_answers_are_revalidated() {
         "-s",
         "members=mh,mp",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -15999,8 +16584,16 @@ fn group_answers_are_revalidated() {
 #[test]
 fn console_downloads_are_revalidated() {
     let s = Server::start();
-    s.cli(&["repo", "create", "fr", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "fr",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let up = s.dir.path().join("up");
     std::fs::create_dir_all(&up).unwrap();
     std::fs::write(up.join("a.txt"), "one").unwrap();
@@ -16069,7 +16662,7 @@ fn oci_groups_with_a_private_member_are_kept_by_clients_only() {
             "-f",
             "oci",
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     }
@@ -16085,7 +16678,7 @@ fn oci_groups_with_a_private_member_are_kept_by_clients_only() {
             "-s",
             &format!("members={members}"),
             "-s",
-            "public=true",
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -16164,8 +16757,16 @@ fn oci_groups_with_a_private_member_are_kept_by_clients_only() {
 #[test]
 fn hosted_package_files_are_revalidated() {
     let s = Server::start();
-    s.cli(&["repo", "create", "cpp", "-f", "conan", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "cpp",
+        "-f",
+        "conan",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let tok = s
         .cli(&["token", "create", "ci", "--repos", "cpp", "--write"])
         .unwrap()
@@ -16206,8 +16807,16 @@ fn hosted_package_files_are_revalidated() {
 fn conan_files_staged_in_a_deleted_repository_are_not_a_new_ones() {
     let s = Server::start();
     let make = || {
-        s.cli(&["repo", "create", "cpp", "-f", "conan", "-s", "public=true"])
-            .unwrap()
+        s.cli(&[
+            "repo",
+            "create",
+            "cpp",
+            "-f",
+            "conan",
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap()
     };
     let token = |name: &str| {
         s.cli(&["token", "create", name, "--repos", "cpp", "--write"])
@@ -16269,8 +16878,16 @@ fn search_tells_nothing_of_private_repositories() {
     s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
         .unwrap();
     s.cli(&["repo", "create", "hidden", "-f", "files"]).unwrap();
-    s.cli(&["repo", "create", "open", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "open",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let upload = |repo: &str, name: &str| {
         let f = s.dir.path().join(name);
         std::fs::write(&f, name).unwrap();
@@ -16337,8 +16954,16 @@ fn search_tells_nothing_of_private_repositories() {
 #[test]
 fn weak_validators_redirects_and_lost_files() {
     let s = Server::start();
-    s.cli(&["repo", "create", "f", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "f",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let up = s.dir.path().join("up");
     std::fs::create_dir_all(&up).unwrap();
     std::fs::write(up.join("t.txt"), "lost soon").unwrap();
@@ -16427,7 +17052,7 @@ fn mirror_trees_hide_partial_files() {
         "-s",
         "dists=x",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let dir = s
@@ -16481,7 +17106,7 @@ fn mirror_trees_hide_partial_files() {
         "-s",
         "source=http://127.0.0.1:9/",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let fm = s.dir.path().join("data/storages/main/trees/fm");
@@ -16519,7 +17144,7 @@ fn mirror_pool_files_are_revalidated() {
         "-s",
         "dists=x",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let tree = s.dir.path().join("data/storages/main/trees/mir");
@@ -16688,8 +17313,16 @@ fn refusals_tell_nothing_of_what_is_there() {
         }
         s.cli(&args).unwrap();
     }
-    s.cli(&["repo", "create", "fpub", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "fpub",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     use reqwest::Method;
     for m in [Method::DELETE, Method::POST, Method::PUT, Method::GET] {
         for repo in ["nosuch", "fpriv", "dpriv", "rpriv", "mpriv", "ppriv"] {
@@ -16716,8 +17349,16 @@ fn gems_compact_index_etags_are_md5() {
         return;
     }
     let s = Server::start();
-    s.cli(&["repo", "create", "rb", "-f", "gems", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "rb",
+        "-f",
+        "gems",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let tok = s
         .cli(&["token", "create", "ci", "--repos", "rb", "--write"])
         .unwrap()
@@ -16789,8 +17430,16 @@ fn gems_compact_index_etags_are_md5() {
 fn host_page_of_a_host_without_addresses() {
     let s = Server::start();
     for name in ["a", "b"] {
-        s.cli(&["repo", "create", name, "-f", "files", "-s", "public=true"])
-            .unwrap();
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            "files",
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
     }
     s.cli(&["host", "set", "plain.test", "--title", "Plain"])
         .unwrap();
@@ -16829,7 +17478,7 @@ fn host_pages() {
             "-s",
             &format!("urls=http://pkgs.test/{name}/"),
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
             "-s",
             &format!("description={desc}"),
         ])
@@ -16968,7 +17617,7 @@ fn host_index_is_private_to_each_caller() {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -16978,7 +17627,7 @@ fn host_index_is_private_to_each_caller() {
         "-f",
         "files",
         "-s",
-        "public=false",
+        "visibility=private",
     ])
     .unwrap();
     s.cli(&[
@@ -16988,7 +17637,7 @@ fn host_index_is_private_to_each_caller() {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "urls=http://pkgs.test/dnf/el9/",
     ])
@@ -17043,7 +17692,7 @@ fn host_index_refuses_writes_with_allow() {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -17297,7 +17946,7 @@ fn files_proxy_shared_and_grouped() {
         "-s",
         &format!("upstream={up}/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     // Three at once: one upstream fetch, three answers.
@@ -17359,8 +18008,16 @@ fn files_proxy_shared_and_grouped() {
 
     // In a group, after a hosted repository: what that has comes from it,
     // the rest from the upstream; listings show both.
-    s.cli(&["repo", "create", "h", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "h",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let f = s.dir.path().join("own.txt");
     std::fs::write(&f, "own").unwrap();
     s.cli(&["upload", "h", f.to_str().unwrap(), "-s", "path=a/own.txt"])
@@ -17376,7 +18033,7 @@ fn files_proxy_shared_and_grouped() {
         "-s",
         "members=h,p",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     assert_eq!(get(&s.url("/g/a/own.txt"), None).1, "own");
@@ -18203,8 +18860,16 @@ fn token_of(s: &Server, user: &str, password: &str) -> String {
 #[test]
 fn cli_says_why_an_upload_or_call_failed() {
     let s = Server::start();
-    s.cli(&["repo", "create", "r", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "r",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let (f, g) = (s.dir.path().join("a.bin"), s.dir.path().join("b.bin"));
     std::fs::write(&f, vec![1u8; 8 << 20]).unwrap();
     std::fs::write(&g, vec![2u8; 8 << 20]).unwrap();
@@ -18560,8 +19225,16 @@ fn server_log_off_a_terminal() {
 #[test]
 fn files_links_and_cleanup() {
     let s = Server::start();
-    s.cli(&["repo", "create", "b", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "b",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let w = s.dir.path().join("w");
     std::fs::create_dir_all(&w).unwrap();
     let build = |run: &str| {
@@ -18975,8 +19648,16 @@ fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
     // An upstream is not one of our addresses, where '@label' picks a
     // version: its path may have an @ segment (npm scopes, a directory
     // named @latest), and what is under it is fetched.
-    s.cli(&["repo", "create", "up", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "up",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&["upload", "up", f, "-s", "path=d/@x/"]).unwrap();
     for (name, format, upstream) in [
         ("fp", "files", s.url("/up/d/@x/")),
@@ -19389,8 +20070,16 @@ fn publisher_token_of(s: &Server, rule: &str, repos: &str) -> String {
 fn trust_token_logs_in_as_its_rule() {
     let s = Server::start();
     for (name, format) in [("na", "npm"), ("img", "oci"), ("cpp", "conan")] {
-        s.cli(&["repo", "create", name, "-f", format, "-s", "public=true"])
-            .unwrap();
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            format,
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
     }
     s.cli(&["repo", "create", "out", "-f", "files"]).unwrap();
     let tok = publisher_token_of(&s, "ci", "out");
@@ -19449,8 +20138,16 @@ fn trust_token_has_its_rule_s_rights_only() {
         s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
     }
     s.cli(&["repo", "create", "dp", "-f", "pub"]).unwrap();
-    s.cli(&["repo", "create", "open", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "open",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -19462,7 +20159,7 @@ fn trust_token_has_its_rule_s_rights_only() {
         "-s",
         "members=open",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let tok = publisher_token_of(&s, "ci", "out");
@@ -19778,8 +20475,16 @@ fn pkgpod_base_now() -> i64 {
 #[test]
 fn files_proxy() {
     let s = Server::start();
-    s.cli(&["repo", "create", "src", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "src",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let tok = s
         .cli(&["token", "create", "ci", "--repos", "src", "--write"])
         .unwrap()
@@ -19815,7 +20520,7 @@ fn files_proxy() {
         "-s",
         &format!("upstream={}", s.url("/src/")),
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "metadata_minutes=0",
     ])
@@ -19923,7 +20628,7 @@ fn files_proxy_head_says_what_its_get_does() {
         "-s",
         &format!("upstream=http://127.0.0.1:{port}/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -20039,7 +20744,7 @@ fn files_proxy_follower_has_the_first_get_s_headers() {
         "-s",
         &format!("upstream=http://127.0.0.1:{port}/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -20094,8 +20799,16 @@ fn files_proxy_follower_has_the_first_get_s_headers() {
 #[test]
 fn files_directory_notes() {
     let s = Server::start();
-    s.cli(&["repo", "create", "f", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "f",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let tok = s
         .cli(&["token", "create", "ci", "--repos", "f", "--write"])
         .unwrap()
@@ -20200,7 +20913,7 @@ fn files_mirror_and_import_over_http_listings() {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "overwrite=true",
     ])
@@ -20237,7 +20950,7 @@ fn files_mirror_and_import_over_http_listings() {
         "-s",
         &source,
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let out = s.cli(&["sync", "m", "--wait"]).unwrap();
@@ -20411,8 +21124,16 @@ fn files_mirror_and_import_over_http_listings() {
 #[test]
 fn listing_head_says_the_get_length() {
     let s = Server::start();
-    s.cli(&["repo", "create", "h", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "h",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let f = s.dir.path().join("hello.txt");
     std::fs::write(&f, "hello").unwrap();
     let note = s.dir.path().join("note.md");
@@ -20449,7 +21170,7 @@ fn listing_head_says_the_get_length() {
         "-s",
         &format!("upstream=http://127.0.0.1:{up}/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -20463,7 +21184,7 @@ fn listing_head_says_the_get_length() {
         "-s",
         &format!("source={}", s.url("/h/")),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let out = s.cli(&["sync", "m", "--wait"]).unwrap();
@@ -20481,7 +21202,7 @@ fn listing_head_says_the_get_length() {
         "-s",
         "members=h,m,p",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -20533,8 +21254,16 @@ fn listing_head_says_the_get_length() {
 fn mirror_listing_that_cannot_be_read_says_so() {
     use std::os::unix::fs::PermissionsExt;
     let s = Server::start();
-    s.cli(&["repo", "create", "src", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "src",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let f = s.dir.path().join("hello.txt");
     std::fs::write(&f, "hello").unwrap();
     s.cli(&[
@@ -20556,7 +21285,7 @@ fn mirror_listing_that_cannot_be_read_says_so() {
         "-s",
         &format!("source={}", s.url("/src/")),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let out = s.cli(&["sync", "m", "--wait"]).unwrap();
@@ -21882,8 +22611,16 @@ fn oci_with_docker() {
     }
     let s = Server::start();
     s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
-    s.cli(&["repo", "create", "pub", "-f", "oci", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pub",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&["repo", "create", "copy", "-f", "oci"]).unwrap();
     let tok = s
         .cli(&[
@@ -22002,7 +22739,7 @@ fn v2_paths_stay_with_file_trees() {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "urls=http://files.test/",
     ])
@@ -22451,8 +23188,16 @@ fn pypi_pages_revalidate_and_name_their_form() {
             pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
         )],
     );
-    s.cli(&["repo", "create", "ph", "-f", "pypi", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "ph",
+        "-f",
+        "pypi",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let d = s.dir.path().join("dists");
     std::fs::create_dir_all(&d).unwrap();
     let w = make_dist(&d, "hello", "1.0", "wheel", "", 0);
@@ -22468,7 +23213,7 @@ fn pypi_pages_revalidate_and_name_their_form() {
         "-s",
         &format!("upstream=http://127.0.0.1:{port}/simple/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -22482,7 +23227,7 @@ fn pypi_pages_revalidate_and_name_their_form() {
         "-s",
         "members=ph,pp",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::new();
@@ -22675,8 +23420,16 @@ fn pypi_proxy_pages_revalidate_and_redirect_as_hosted_ones() {
             ("/simple/a%3Fb/".into(), pypi_doc("a?b", "a_b-1.0.tar.gz")),
         ],
     );
-    s.cli(&["repo", "create", "ph", "-f", "pypi", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "ph",
+        "-f",
+        "pypi",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -22688,7 +23441,7 @@ fn pypi_proxy_pages_revalidate_and_redirect_as_hosted_ones() {
         "-s",
         &format!("upstream=http://127.0.0.1:{port}/simple/"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -22702,7 +23455,7 @@ fn pypi_proxy_pages_revalidate_and_redirect_as_hosted_ones() {
         "-s",
         "members=ph,pp",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let c = reqwest::blocking::Client::builder()
@@ -23086,8 +23839,16 @@ fn npm_publish_and_install() {
     assert!(!npm(&rohome, &d, &["publish"]).0);
 
     // A public repository: anonymous installs, audit on.
-    s.cli(&["repo", "create", "pubjs", "-f", "npm", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "pubjs",
+        "-f",
+        "npm",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let pt = s
         .cli(&["token", "create", "pub", "--repos", "pubjs", "--write"])
         .unwrap()
@@ -23122,7 +23883,7 @@ fn npm_publish_and_install() {
         "-f",
         "npm",
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "urls=http://npm.test/",
     ])
@@ -23320,7 +24081,7 @@ fn a_large_directory_survives_garbage_collection() {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "keep_versions=0",
     ])
@@ -23444,7 +24205,7 @@ fn killed_and_restarted_the_data_holds() {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "keep_versions=3",
     ])
@@ -23461,8 +24222,16 @@ fn killed_and_restarted_the_data_holds() {
     for i in 0..300 {
         std::fs::write(src.join(format!("s{i}.bin")), vec![i as u8; 20_000]).unwrap();
     }
-    s.cli(&["repo", "create", "up", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "up",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let ut = s
         .cli(&["token", "create", "up", "--repos", "up", "--write"])
         .unwrap()
@@ -23552,16 +24321,32 @@ fn backup_while_working_then_restore() {
         "pkgpod e2e <e2e@example.invalid>",
     ])
     .unwrap();
-    s.cli(&["repo", "create", "ppa", "-s", "public=true"])
+    s.cli(&["repo", "create", "ppa", "-s", "visibility=public"])
         .unwrap();
     s.cli(&["op", "ppa", "dist-set", "name=stable", "-y"])
         .unwrap();
-    s.cli(&["repo", "create", "f", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "f",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     // An Alpine repository: its index is signed with the server's RSA
     // key, which must come back with the data.
-    s.cli(&["repo", "create", "alp", "-f", "apk", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "alp",
+        "-f",
+        "apk",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let apk_dir = s.dir.path().to_path_buf();
     let apk_file = |name: &str| {
         let p = apk_dir.join(format!("{name}-1.0-r0.apk"));
@@ -23771,7 +24556,7 @@ fn export_then_import_elsewhere() {
     // Debian, signed with the key; Alpine, with the server's RSA key;
     // files on the other storage, with a link; PyPI, whose metadata
     // files are blobs the entries name.
-    s.cli(&["repo", "create", "ppa", "-s", "public=true"])
+    s.cli(&["repo", "create", "ppa", "-s", "visibility=public"])
         .unwrap();
     s.cli(&["op", "ppa", "dist-set", "name=stable", "-y"])
         .unwrap();
@@ -23780,8 +24565,16 @@ fn export_then_import_elsewhere() {
     let deb = build_deb(&debs, "kept", "1.0", "amd64", "xz", "");
     s.cli(&["upload", "ppa", deb.to_str().unwrap()]).unwrap();
     s.cli(&["label", "ppa", "first"]).unwrap();
-    s.cli(&["repo", "create", "alp", "-f", "apk", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "alp",
+        "-f",
+        "apk",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let apk = s.dir.path().join("kept-1.0-r0.apk");
     std::fs::write(
         &apk,
@@ -23798,7 +24591,7 @@ fn export_then_import_elsewhere() {
         "--storage",
         "hdd",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let tool = s.dir.path().join("tool.tar.gz");
@@ -23813,8 +24606,16 @@ fn export_then_import_elsewhere() {
         "link=tool/latest",
     ])
     .unwrap();
-    s.cli(&["repo", "create", "py", "-f", "pypi", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "py",
+        "-f",
+        "pypi",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let tok = s
         .cli(&["token", "create", "ci", "--repos", "py", "--write"])
         .unwrap()
@@ -24099,7 +24900,15 @@ fn serving_root_links_trees_and_names_registries() {
         ("reg-pub", "pub"),
         ("reg-go", "go"),
     ] {
-        let mut args = vec!["repo", "create", name, "-f", format, "-s", "public=true"];
+        let mut args = vec![
+            "repo",
+            "create",
+            name,
+            "-f",
+            format,
+            "-s",
+            "visibility=public",
+        ];
         if format == "deb" {
             args.extend(["-s", "sign=false"]);
         }
@@ -24936,7 +25745,7 @@ fn alpine_packages_with_apk() {
 
     // A mirror of it over http: packages checked against the index, the
     // index as signed upstream; apk trusting it with upstream's key only.
-    s.cli(&["repo", "set", "alp", "public=true"]).unwrap();
+    s.cli(&["repo", "set", "alp", "visibility=public"]).unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -24954,7 +25763,7 @@ fn alpine_packages_with_apk() {
         "-s",
         "architectures=x86_64",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let out = s.cli(&["sync", "alpmir", "--wait"]).unwrap();
@@ -25104,7 +25913,8 @@ fn rpm_packages_with_dnf() {
 
     // A mirror of it over http: its signature checked against the key,
     // dnf installing from it as from upstream.
-    s.cli(&["repo", "set", "rpms", "public=true"]).unwrap();
+    s.cli(&["repo", "set", "rpms", "visibility=public"])
+        .unwrap();
     let key = reqwest::blocking::get(s.url("/rpms/key.asc"))
         .unwrap()
         .text()
@@ -25124,7 +25934,7 @@ fn rpm_packages_with_dnf() {
         "-s",
         &format!("keyring={key}"),
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let out = s.cli(&["sync", "rpmmir", "--wait"]).unwrap();
@@ -25908,7 +26718,8 @@ fn arch_packages_with_pacman() {
 
     // A mirror of it over http: packages, their signatures and the
     // signed database, pacman installing from it as from upstream.
-    s.cli(&["repo", "set", "archrepo", "public=true"]).unwrap();
+    s.cli(&["repo", "set", "archrepo", "visibility=public"])
+        .unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -25926,7 +26737,7 @@ fn arch_packages_with_pacman() {
         "-s",
         "layout=$repo/$arch",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     let out = s.cli(&["sync", "archmir", "--wait"]).unwrap();
@@ -26156,8 +26967,16 @@ fn nuget_symbols_are_pushed_once() {
 fn nuget_key_cache_keeps_a_key_holders_answer_private() {
     let s = Server::start();
     s.cli(&["repo", "create", "feed", "-f", "nuget"]).unwrap();
-    s.cli(&["repo", "create", "open", "-f", "nuget", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "open",
+        "-f",
+        "nuget",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let tok = s
         .cli(&["token", "create", "ci", "--repos", "feed,open"])
         .unwrap()
@@ -26220,8 +27039,16 @@ fn nuget_key_label_is_taken_with_the_key_s_role() {
     }
     let s = Server::start();
     s.cli(&["repo", "create", "feed", "-f", "nuget"]).unwrap();
-    s.cli(&["repo", "create", "open", "-f", "nuget", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "open",
+        "-f",
+        "nuget",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let token = |name: &str, repo: &str, write: bool| {
         let mut args = vec!["token", "create", name, "--repos", repo];
         if write {
@@ -26412,7 +27239,7 @@ fn a_key_from_gpg_is_imported_and_signs() {
         .arg(home.path())
         .args(["--kill", "all"])
         .status();
-    s.cli(&["repo", "create", "ppa", "-s", "public=true"])
+    s.cli(&["repo", "create", "ppa", "-s", "visibility=public"])
         .unwrap();
     s.cli(&["op", "ppa", "dist-set", "name=stable", "-y"])
         .unwrap();
@@ -26533,8 +27360,16 @@ fn npm_deprecate_and_unpublish_with_npm() {
 fn npm_stale_rev_is_told_only_to_a_writer() {
     use reqwest::Method as M;
     let s = Server::start();
-    s.cli(&["repo", "create", "js", "-f", "npm", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "js",
+        "-f",
+        "npm",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
         .unwrap();
     let w = s
@@ -26628,8 +27463,16 @@ fn npm_stale_rev_is_told_only_to_a_writer() {
 fn npm_dist_tag_audit_rows_name_the_change() {
     use reqwest::Method as M;
     let s = Server::start();
-    s.cli(&["repo", "create", "js", "-f", "npm", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "js",
+        "-f",
+        "npm",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
         .unwrap();
     s.cli(&["grant", "set", "js", "user:dev", "write"]).unwrap();
@@ -26763,7 +27606,7 @@ fn addresses_with_a_path_prefix() {
             "-f",
             format,
             "-s",
-            "public=true",
+            "visibility=public",
             "-s",
             &format!("urls={url}"),
         ])
@@ -26896,7 +27739,7 @@ fn oci_at_a_host_root() {
         "-f",
         "files",
         "-s",
-        "public=true",
+        "visibility=public",
         "-s",
         "urls=http://both.test/",
     ])
@@ -27242,11 +28085,19 @@ fn tree_gate_label_puts_are_refused_before_their_body() {
         "-f",
         "composer",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
-    s.cli(&["repo", "create", "f", "-f", "files", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "f",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     let tok = s
         .cli(&["token", "create", "ci", "--repos", "php,f", "--write"])
         .unwrap()
@@ -27564,7 +28415,7 @@ fn drain_refused_bodies_and_keep_the_connection() {
         "-s",
         "upstream=http://127.0.0.1:9/",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&["grant", "set", "f", "user:dev", "write"]).unwrap();
@@ -29847,7 +30698,7 @@ fn mirror_schedules_on_one_page() {
             "-s",
             "dists=x",
             "-s",
-            &format!("public={public}"),
+            &visibility_of(public),
         ])
         .unwrap();
     };

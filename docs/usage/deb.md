@@ -67,7 +67,7 @@ cleanup rules:
 | `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. |
 | `by_hash` | By-hash indexes | true | Index files can be fetched by hash (`Acquire-By-Hash`). |
 
-Mirror, besides `description`, `urls` and `public`:
+Mirror, besides `description`, `urls` and `visibility`:
 
 | Setting | Console | Default | Meaning |
 | --- | --- | --- | --- |

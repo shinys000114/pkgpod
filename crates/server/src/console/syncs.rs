@@ -200,11 +200,7 @@ async fn job_page_of(State(app): St, v: Viewer, Path(id): Path<i64>) -> Result<R
     });
     let can_allow = allows
         && !missing.is_empty()
-        && repo.is_some_and(|r| {
-            app.auth
-                .role(&v.caller, &job.repo, r.setting_bool("public"))
-                == Some(Role::Admin)
-        });
+        && repo.is_some_and(|r| crate::serving::role(&app, &v.caller, &r) == Some(Role::Admin));
     Ok(render(&JobPage {
         missing,
         allows,

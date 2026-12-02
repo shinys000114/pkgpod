@@ -146,7 +146,7 @@ pub(crate) async fn tree_part(
     let can_write = app.engine.repo(&repo).ok().and_then(|r| {
         r.kind
             .versioned()
-            .then(|| app.auth.role(&v.caller, &repo, r.setting_bool("public")))
+            .then(|| crate::serving::role(&app, &v.caller, &r))
             .flatten()
     }) >= Some(Role::Write);
     let info = app.engine.repo(&repo).ok();

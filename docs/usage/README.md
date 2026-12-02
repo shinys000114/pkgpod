@@ -86,17 +86,19 @@ that could not be read, once a while per group and member. Its
 readers read every member through it (a token for the group alone is
 enough), and downloads count on the member.
 
-A group is public only while its `public` setting is true and every
-member it lists is there and public. One with a member that is not (a
-member made private later too, which is never refused) is read as a
-private repository: a caller who has not logged in is asked to (401,
-with the format's challenge, docker's and cargo's too: its
-`config.json` then says `auth-required`), and one who has, without a
-role on the group, is told it is not there (404). Its badges, its row
-on a host page and the API show it only to its readers, its status
-says `"public": false`, and How to use gives the token lines. A group
-whose members are all public answers every caller alike, and caches
-in front may keep its answers.
+A group is as open as the least open of its own `visibility` and
+every member it lists, one not there counting as private: a public
+group with an internal member is read as an internal one, with a
+private member as a private one (a member made less open later too,
+which is never refused). Read as internal or private, a caller who has
+not logged in is asked to (401, with the format's challenge, docker's
+and cargo's too: its `config.json` then says `auth-required`), and one
+who has, without a role on the group, is told it is not there (404).
+Its badges, its row on a host page and the API show it only to its
+readers, its status and the API's repository say the `visibility` it
+is read with, and How to use gives the token lines. A group whose
+members are all public, as it is, answers every caller alike, and
+caches in front may keep its answers.
 
 The address of an npm, pypi, cargo or go group answers the group's own
 note: what it is, how many members it lists and the client lines that
@@ -225,7 +227,7 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | --- | --- | --- | --- | --- |
 | `description` | Description | empty | all | What the repository is for. |
 | `urls` | Addresses | none | all | Addresses it is served at (`https://host/path/`); without one, `/<name>/` on every serving listener. Set by server admins, since an address takes the paths under it. |
-| `public` | Public | false | all | Anyone may read without logging in. |
+| `visibility` | Visibility | private | all | Who may read it without a grant: `public`, anyone without logging in; `internal`, every user who logs in; `private`, those granted read. |
 | `keep_versions` | Versions to keep | 50 | hosted | Versions kept besides labelled ones and the current one. |
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
 | `members` | Members | none | group | The repositories it reads, in order. |
@@ -347,11 +349,18 @@ pkgpod grant list ppa
 pkgpod grant revoke ppa team:builders
 ```
 
-A repository is **private** unless `public=true`: without credentials
-its clients get 401 (and a repository the caller may not read answers
-as one that does not exist, whatever the request's method). Search
-looks only in the repositories the caller may read. A public
-repository is read by anyone; writing still needs a token.
+A repository is **private** unless its `visibility` says otherwise:
+without credentials its clients get 401 (and a repository the caller
+may not read answers as one that does not exist, whatever the
+request's method). Search looks only in the repositories the caller
+may read. A `public` repository is read by anyone; writing still needs
+a token. An `internal` one is read by every user who logs in (a
+session, a password, a token of theirs that names the repository or
+no repository), not by an anonymous caller (401) and not by a trust
+rule's token without a user unless its rule names the repository.
+Answers of an internal repository are the caller's alone
+(`Cache-Control: private`, `Vary: Authorization`), and a host page
+lists it only to those who may read it.
 
 A token belongs to the user who made it and can do at most what that
 user may. It may be limited to some repositories and is read-only
@@ -523,15 +532,16 @@ listener, is an SVG badge for a README or a dashboard:
 A group's badges, every kind, say `group of N`, the number of
 repositories it lists: what it serves is its members'.
 
-A public repository's badges are open. A private one's need its badge
-token (`?token=`), which grants nothing else: `pkgpod badge <repo>`
-shows it, `--new` makes a new one (the old one stops working),
-`--remove` removes it (repository admins). The console's Settings &
+A public repository's badges are open. An internal or private one's
+need its badge token (`?token=`), which grants nothing else: `pkgpod
+badge <repo>` shows it, `--new` makes a new one (the old one stops
+working), `--remove` removes it (repository admins). The console's Settings &
 rights tab shows the badges with their addresses.
 
 `pkgpod status <repo>` (with `--package <name>`: one package's latest
 version and downloads) and `GET /api/v1/repos/<repo>/status` give the
-same state as JSON; a group's says how many repositories it lists
+same state as JSON, with its `visibility` (a group's as it is read: its
+least open member's); a group's says how many repositories it lists
 (`members`), and has no version and no package counts.
 `pkgpod downloads <repo>` lists downloads by day and package
 (`--days`, `--name`); counts are kept a year unless
@@ -630,7 +640,7 @@ and its replies (OpenAPI 3.1).
 
 Authentication: `Authorization: Bearer <token>`, or Basic with a user
 name and its password or a token. Without either, a request is
-anonymous (it may read public repositories).
+anonymous (it may read public repositories, not internal ones).
 
 ```sh
 curl -H 'Authorization: Bearer <token>' https://pkg.example.org:8090/api/v1/repos

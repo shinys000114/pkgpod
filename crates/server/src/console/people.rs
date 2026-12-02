@@ -54,7 +54,7 @@ async fn people_page_of(State(app): St, v: Viewer) -> Result<Response> {
                 all.iter()
                     .filter_map(|r| {
                         app.auth
-                            .role(&caller, &r.name, false)
+                            .role(&caller, &r.name, pkgpod_proto::Visibility::Private)
                             .map(|role| (r.name.clone(), role.as_str().to_string()))
                     })
                     .collect()

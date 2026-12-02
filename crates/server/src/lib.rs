@@ -1136,7 +1136,7 @@ mod tests {
         let (_d, app) = crate::serving::proxy::tests::app();
         let dev = dev_on_hello(&app, auth::Role::Admin);
         let req = api::PatchReq {
-            settings: json!({"public": true}),
+            settings: json!({"visibility": "public"}),
         };
         let write = api::repo_patch(
             State(app.clone()),
@@ -1146,7 +1146,8 @@ mod tests {
         );
         let between = across_a_delete(&app, write).await;
         assert!(
-            !app.engine.repo("hello").unwrap().setting_bool("public"),
+            pkgpod_proto::Visibility::of(&app.engine.repo("hello").unwrap())
+                != pkgpod_proto::Visibility::Public,
             "the deleted hello's admin made the new hello public"
         );
         assert!(!between, "hello deleted and made again during the change");

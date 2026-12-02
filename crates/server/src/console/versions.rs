@@ -52,7 +52,7 @@ pub(crate) async fn versions_part(
         .engine
         .repo(&repo)
         .ok()
-        .and_then(|r| app.auth.role(&v.caller, &repo, r.setting_bool("public")))
+        .and_then(|r| crate::serving::role(&app, &v.caller, &r))
         >= Some(Role::Write);
     let base = app
         .engine

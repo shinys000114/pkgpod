@@ -43,7 +43,7 @@ use pkgpod_proto::rules::Failure;
 use serde_json::{Value, json};
 
 pub use pkgpod_proto::{Caller, Who};
-use pkgpod_proto::{Gate, Need, Refusal, Role};
+use pkgpod_proto::{Gate, Need, Refusal, Role, Visibility};
 
 mod group;
 mod lists;
@@ -320,11 +320,21 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
-/// The caller's role on `repo` (public or not), looked up off the async
-/// threads (the server's lookup is a query); none if it could not be.
-async fn role_of(caller: &Caller, repo: &str, public: bool) -> Option<Role> {
+/// The caller's role on `repo`, of effective visibility `vis`, looked up
+/// off the async threads (the server's lookup is a query); none if it
+/// could not be.
+async fn role_of(caller: &Caller, repo: &str, vis: Visibility) -> Option<Role> {
     let (c, repo) = (caller.clone(), repo.to_string());
-    blocking(move || c.role(&repo, public)).await.flatten()
+    blocking(move || c.role(&repo, vis)).await.flatten()
+}
+
+/// Repository `r`'s effective visibility: a group's the least open of
+/// its own and every member it lists (one not there: private).
+fn visibility(app: &dyn Host, r: &RepoInfo) -> Visibility {
+    pkgpod_proto::gate::visibility(r, |m| {
+        app.repo(m)
+            .map_or(Visibility::Private, |m| Visibility::of(&m))
+    })
 }
 
 /// Handles `/v2/<rest>`, which the server's `claims` said is the
@@ -367,12 +377,9 @@ pub async fn handle(
         });
     };
     let r = app.repo(&repo)?;
-    // Read by anyone only where anyone may: a group while every member
-    // it lists is public too.
-    let public = pkgpod_proto::gate::public(&r, |m| {
-        app.repo(m).is_some_and(|m| m.setting_bool("public"))
-    });
-    let role = role_of(&caller, &repo, public).await;
+    // Read as open as it is: a group as its least open member.
+    let vis = visibility(&*app, &r);
+    let role = role_of(&caller, &repo, vis).await;
     if let Some(refusal) = refused(role, caller.anonymous(), &method, &r, &name) {
         return Some(refusal);
     }

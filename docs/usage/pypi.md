@@ -48,7 +48,7 @@ Hosted repositories have the common settings only:
 |---------|---------|-|
 | `description` | empty | What the repository is for. |
 | `urls` | none | Addresses it is served at (`https://host/path/`); without one, `/<name>/` on every serving listener. |
-| `public` | `false` | Anyone may read without logging in. |
+| `visibility` | `private` | Who may read it without a grant: `public` (anyone), `internal` (every user who logs in), `private`. |
 | `keep_versions` | `50` | Versions kept besides labelled ones and the current one. |
 | `keep_days` | `30` | Versions younger than this many days are kept too. |
 
@@ -58,7 +58,7 @@ Proxies and groups: see [Proxy of PyPI](#proxy-of-pypi) and
 ## Creating a repository
 
 In the console: **New repository**, then **Python (PyPI)**, a name, and
-under **More settings** the addresses and whether it is public.
+under **More settings** the addresses and its visibility.
 
 With the CLI:
 
@@ -190,7 +190,7 @@ gives.
 | Setting | Default | |
 |---------|---------|-|
 | `upstream` | `https://pypi.org/simple/` | The index it fetches from: its simple API's URL. |
-| `description`, `urls`, `public` | | As for hosted repositories. |
+| `description`, `urls`, `visibility` | | As for hosted repositories. |
 | `metadata_minutes` | `30` | How long a project's page is used before it is asked for again. |
 | `max_mib` | `0` | Files kept at most, in MiB (0: no limit); the least recently used unpinned ones go first. |
 | `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own projects' names. Give them normalized. |
@@ -227,7 +227,7 @@ revalidation) is answered 304.
 | Setting | Default | |
 |---------|---------|-|
 | `members` | none | PyPI repositories it reads, in this order. |
-| `description`, `urls`, `public` | | As for hosted repositories. |
+| `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
 pkgpod repo create pypi-all -f pypi -k group -s members=py,pypi-public \

@@ -291,7 +291,12 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
             "urls",
             "Addresses the repository is served at (https://host/path/). Without one it is served at /<name>/ on every serving listener.",
         ),
-        Field::bool("public", false, "Anyone may read without logging in."),
+        Field::choice(
+            "visibility",
+            vec!["public", "internal", "private"],
+            "private",
+            "Who may read it without a grant: public, anyone without logging in; internal, every user who logged in (a token only if it names the repository or none); private, only those granted read.",
+        ),
         Field::int(
             "keep_versions",
             50,
@@ -560,15 +565,20 @@ mod tests {
         let f = common(crate::Kind::Hosted);
         let v = check(
             &f,
-            &json!({"public": "yes", "keep_versions": "7", "urls": "a, b"}),
+            &json!({"visibility": "internal", "keep_versions": "7", "urls": "a, b"}),
         )
         .unwrap();
-        assert_eq!(v["public"], json!(true));
+        assert_eq!(v["visibility"], json!("internal"));
         assert_eq!(v["keep_versions"], json!(7));
         assert_eq!(v["urls"], json!(["a", "b"]));
         assert_eq!(v["keep_days"], json!(30));
+        assert_eq!(check(&f, &json!({})).unwrap()["visibility"], "private");
         assert!(check(&f, &json!({"nope": 1})).is_err());
-        assert!(check(&f, &json!({"public": "maybe"})).is_err());
+        assert!(check(&f, &json!({"visibility": "open"})).is_err());
+        // A yes or no given as text.
+        let b = [Field::bool("on", false, "")];
+        assert_eq!(check(&b, &json!({"on": "yes"})).unwrap()["on"], json!(true));
+        assert!(check(&b, &json!({"on": "maybe"})).is_err());
     }
 
     /// A list given as text, however it is separated, is the items a

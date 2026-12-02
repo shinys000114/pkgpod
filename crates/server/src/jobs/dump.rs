@@ -876,7 +876,7 @@ pub(super) mod tests {
             format: "files".into(),
             kind: pkgpod_engine::Kind::Hosted,
             storage: Some("slow".into()),
-            settings: json!({"public": true}),
+            settings: json!({"visibility": "public"}),
         };
         let r = app.engine.create_repo(n, "test").unwrap();
         let put = |path: &'static str, body: &'static [u8]| {
@@ -1055,7 +1055,7 @@ pub(super) mod tests {
         // lines make the same tree again.
         let r = json_file(&to.join("repos/tree/repo.json"));
         assert_eq!(r["storage"], "slow");
-        assert_eq!(r["settings"]["public"], true);
+        assert_eq!(r["settings"]["visibility"], "public");
         // The empty first version, then the three puts.
         assert_eq!(r["versions"], 4);
         assert_eq!(r["current"]["seq"], 4);

@@ -167,7 +167,7 @@ pub(crate) fn usage(
 ) -> Vec<UseLine> {
     // Whether anyone may read it: a group with a member that is not
     // public is read as a private repository, with a token.
-    let public = crate::serving::public(app, r);
+    let public = crate::serving::visibility(app, r).is_public();
     let base = base_url(app, r, urls, host);
     let mut out = Vec::new();
     if r.format == "npm" {
@@ -1392,7 +1392,7 @@ pub(crate) fn use_render(
         }
         token_note = note;
     }
-    let role = app.auth.role(caller, &r.name, r.setting_bool("public"));
+    let role = crate::serving::role(app, caller, r);
     render(&UsePart {
         repo: r.name.clone(),
         place: place.clone(),
@@ -1543,7 +1543,7 @@ mod tests {
             "hello",
             "files",
             Kind::Hosted,
-            json!({"public": true}),
+            json!({"visibility": "public"}),
         );
         repo(&app, "acme", "files", Kind::Hosted, json!({}));
         let g = repo(
@@ -1551,7 +1551,7 @@ mod tests {
             "pkgs",
             "files",
             Kind::Group,
-            json!({"members": ["hello", "acme"], "public": true}),
+            json!({"members": ["hello", "acme"], "visibility": "public"}),
         );
         note_lists(&lines(&app, &g), "hello, acme");
         let anon = lines_to(&app, &Caller::anonymous(), &g);
@@ -1657,7 +1657,13 @@ mod tests {
     #[test]
     fn an_npm_group_s_usage_has_no_scope_line() {
         let (_d, app) = app();
-        let hosted = repo(&app, "js", "npm", Kind::Hosted, json!({"public": true}));
+        let hosted = repo(
+            &app,
+            "js",
+            "npm",
+            Kind::Hosted,
+            json!({"visibility": "public"}),
+        );
         let proxy = proxy_repo(&app, "npm-public", "npm", "http://127.0.0.1:9/");
         repo(&app, "js-sec", "npm", Kind::Hosted, json!({}));
         let mixed = repo(
@@ -1665,7 +1671,7 @@ mod tests {
             "npm-mixed",
             "npm",
             Kind::Group,
-            json!({"members": ["js-sec", "js"], "public": true}),
+            json!({"members": ["js-sec", "js"], "visibility": "public"}),
         );
         assert_eq!(
             text(&lines(&app, &mixed), ".npmrc"),
@@ -1676,7 +1682,7 @@ mod tests {
             "npm-all",
             "npm",
             Kind::Group,
-            json!({"members": ["js", "npm-public"], "public": true}),
+            json!({"members": ["js", "npm-public"], "visibility": "public"}),
         );
         let ls = lines(&app, &g);
         assert_eq!(

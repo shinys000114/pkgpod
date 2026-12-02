@@ -83,8 +83,9 @@ pub fn inm_matches(inm: &str, etag: &str) -> bool {
 pub struct Shared {
     /// The request carried credentials.
     pub authorized: bool,
-    /// What it asks for is public (and, through a group, from public
-    /// members only).
+    /// What it asks for is effectively public
+    /// ([`crate::gate::visibility`]): an internal repository's answers
+    /// are not shared, nor a group's with a member that is not public.
     pub public: bool,
     /// The answer is the caller's own.
     pub personal: bool,

@@ -17,11 +17,11 @@
 //! member nor its upstream.
 //!
 //! A group is read through: its readers read every member through it,
-//! and downloads count on the member. Anyone may read it only while it
-//! and every member it lists are public ([`crate::serving::public`]):
-//! one with a member that is not is read as a private repository, so
-//! its address answers every caller who may read it alike. Publishing
-//! goes to a member.
+//! and downloads count on the member. It is as open as the least open
+//! of it and every member it lists ([`crate::serving::visibility`]): a
+//! public group with an internal member is read as an internal one,
+//! with a private one as a private one, so its address answers every
+//! caller who may read it alike. Publishing goes to a member.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -31,6 +31,7 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_engine::Kind;
+use pkgpod_proto::Visibility;
 use pkgpod_proto::rules::{GroupAsk, GroupRules, Own};
 use serde_json::Value;
 
@@ -114,10 +115,10 @@ pub(crate) fn sees_member(
     g: &pkgpod_engine::RepoInfo,
     m: &str,
 ) -> bool {
-    app.auth.role(c, &g.name, g.setting_bool("public")) == Some(Role::Admin)
+    crate::serving::role(app, c, g) == Some(Role::Admin)
         || app
             .served(m)
-            .is_ok_and(|s| app.auth.role(c, m, s.repo.setting_bool("public")).is_some())
+            .is_ok_and(|s| crate::serving::role(app, c, &s.repo).is_some())
 }
 
 /// The members of group `g` that caller `c` sees ([`sees_member`]), in
@@ -494,7 +495,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         // and every member it lists are public).
         Ask::Own => {
             let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
-            let open = crate::serving::public(&app, &g);
+            let open = crate::serving::visibility(&app, &g).is_public();
             let o = Own {
                 base: &base,
                 auth: !open,
@@ -744,17 +745,17 @@ fn tagged(mut r: Response, etag: &str) -> Response {
 /// the engine stores the list, are repositories `who` may read, of the
 /// group's format and not groups, and, as the group's readers read
 /// every member through it, ones `who` administers unless anyone may
-/// read them ([`crate::serving::public`]): a member's admin consents to
-/// its being read through a group. One `who` may not read is refused
-/// as one there is not, before anything is said of what it is; one it
-/// may read is told what it is (another format, a group) before it is
-/// told it needs admin on it (403). Only the members the change adds
-/// are checked: one in `stored`, the group's list before the change
-/// (none at create), was checked when it was added, so keeping, moving
-/// or taking it out needs no right on it. The API's create and settings
-/// change ask this, and so the CLI and the console; `admin import`
-/// asks nothing of a caller, and takes the members a dump lists as the
-/// server that wrote it let them be added.
+/// read them ([`crate::serving::visibility`]): a member's admin
+/// consents to its being read through a group. One `who` may not read
+/// is refused as one there is not, before anything is said of what it
+/// is; one it may read is told what it is (another format, a group)
+/// before it is told it needs admin on it (403). Only the members the
+/// change adds are checked: one in `stored`, the group's list before
+/// the change (none at create), was checked when it was added, so
+/// keeping, moving or taking it out needs no right on it. The API's
+/// create and settings change ask this, and so the CLI and the console;
+/// `admin import` asks nothing of a caller, and takes the members a
+/// dump lists as the server that wrote it let them be added.
 pub fn check_members(
     app: &App,
     who: &crate::auth::Caller,
@@ -807,8 +808,11 @@ pub fn check_members(
                 "{m} is a group: groups are not members"
             )));
         }
-        if !crate::serving::public(app, &r)
-            && app.auth.role(who, m, false).is_none_or(|x| x < Role::Admin)
+        if !crate::serving::visibility(app, &r).is_public()
+            && app
+                .auth
+                .role(who, m, Visibility::Private)
+                .is_none_or(|x| x < Role::Admin)
         {
             return Err(crate::Error::Forbidden(format!(
                 "adding {m} needs admin on it: it is not public"
@@ -858,9 +862,11 @@ pub fn leaving(
         .filter(|m| !sent.contains(m))
         .collect();
     if out.is_empty()
-        || out
-            .iter()
-            .any(|m| app.auth.role(who, m, false).is_none_or(|x| x < Role::Admin))
+        || out.iter().any(|m| {
+            app.auth
+                .role(who, m, Visibility::Private)
+                .is_none_or(|x| x < Role::Admin)
+        })
     {
         return None;
     }
@@ -1678,7 +1684,7 @@ mod tests {
                 format: "pypi".into(),
                 kind: Kind::Group,
                 storage: None,
-                settings: json!({"members": [m], "public": true}),
+                settings: json!({"members": [m], "visibility": "public"}),
             };
             app.engine.create_repo(n, "test").unwrap();
         }
@@ -1756,9 +1762,13 @@ mod tests {
     /// Makes public or private repository `name` of `format`: a group
     /// of `members`, or a hosted one.
     fn made(app: &App, name: &str, format: &str, public: bool, members: Option<&[&str]>) {
+        let vis = |p: bool| if p { "public" } else { "private" };
         let (kind, settings) = match members {
-            Some(ms) => (Kind::Group, json!({"members": ms, "public": public})),
-            None => (Kind::Hosted, json!({"public": public})),
+            Some(ms) => (
+                Kind::Group,
+                json!({"members": ms, "visibility": vis(public)}),
+            ),
+            None => (Kind::Hosted, json!({"visibility": vis(public)})),
         };
         let n = pkgpod_engine::NewRepo {
             name: name.into(),

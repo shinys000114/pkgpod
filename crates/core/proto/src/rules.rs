@@ -89,7 +89,7 @@ pub struct Own<'a> {
     /// `/`.
     pub base: &'a str,
     /// Whether a caller is to say who it is: the repository is not
-    /// public (a group's every member it lists too).
+    /// effectively public (a group's every member it lists too).
     pub auth: bool,
     /// The request's headers.
     pub headers: &'a HeaderMap,

@@ -23,7 +23,7 @@ Hosted, besides the [common ones](README.md#common-settings):
 | --- | --- | --- | --- |
 | `overwrite` | Overwrite | false | An upload may replace a file at the same path with other content (otherwise only with `replace`). |
 
-Mirror, besides `description`, `urls` and `public`:
+Mirror, besides `description`, `urls` and `visibility`:
 
 | Setting | Console | Default | Meaning |
 | --- | --- | --- | --- |
@@ -35,7 +35,7 @@ Mirror, besides `description`, `urls` and `public`:
 | `bwlimit` | Bandwidth limit | 0 | KiB/s; 0: none. |
 | `parallel` | Parallel | 4 | Listings and downloads at once (http). |
 
-Group: `members`, `description`, `urls`, `public`.
+Group: `members`, `description`, `urls`, `visibility`.
 
 ## Creating a repository
 
@@ -44,7 +44,7 @@ or group). With the CLI:
 
 ```sh
 pkgpod repo create tools -f files -s urls=https://pkg.example.org/tools/
-pkgpod repo create tools -f files -s public=true -s overwrite=true    # or: public, uploads may replace
+pkgpod repo create tools -f files -s visibility=public -s overwrite=true    # or: public, uploads may replace
 ```
 
 ## Uploading
@@ -178,7 +178,7 @@ sync fetches nothing that did not change.
 
 ```sh
 pkgpod repo create isos -f files -k mirror -s source=https://files.example.org/isos/ \
-  -s excludes='*.tmp,/old/' -s "schedule=0 3 * * *" -s public=true
+  -s excludes='*.tmp,/old/' -s "schedule=0 3 * * *" -s visibility=public
 pkgpod sync isos --wait
 ```
 
@@ -211,7 +211,7 @@ and keeps what it fetched; nothing is synced ahead.
 
 ```sh
 pkgpod repo create debian-cloud -f files -k proxy \
-  -s upstream=https://cloud.debian.org/ -s public=true -s max_mib=102400
+  -s upstream=https://cloud.debian.org/ -s visibility=public -s max_mib=102400
 curl -fLO https://pkg.example.org/debian-cloud/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
 ```
 
@@ -257,7 +257,7 @@ group (405), and it has no labelled versions.
 ## Example
 
 ```sh
-pkgpod repo create tools -f files -s public=true
+pkgpod repo create tools -f files -s visibility=public
 pkgpod token create ci --repos tools --write
 curl -u token:<token> -T tool-1.0.tar.gz https://pkg.example.org/tools/tool/1.0/tool-1.0.tar.gz
 pkgpod label tools release-1

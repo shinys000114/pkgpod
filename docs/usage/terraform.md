@@ -37,7 +37,7 @@ them.
 |---------|---------|-|
 | `description` | empty | What the repository is for. |
 | `urls` | none | Addresses it is served at (`https://host/path/`); without one, `/<name>/` on every serving listener. |
-| `public` | `false` | Anyone may read without logging in. |
+| `visibility` | `private` | Who may read it without a grant: `public` (anyone), `internal` (every user who logs in), `private`. |
 | `keep_versions` | `50` | Versions kept besides labelled ones and the current one. |
 | `keep_days` | `30` | Versions younger than this many days are kept too. |
 | `key` | empty | Signing key for the providers' `SHA256SUMS`; empty: the server's default key. |

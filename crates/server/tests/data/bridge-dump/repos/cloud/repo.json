@@ -7,7 +7,7 @@
     "upstream": "http://127.0.0.1:28199/",
     "description": "",
     "urls": [],
-    "public": true,
+    "visibility": "public",
     "metadata_minutes": 30,
     "max_mib": 0,
     "exclude": []

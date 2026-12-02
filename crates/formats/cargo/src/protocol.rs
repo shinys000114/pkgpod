@@ -117,7 +117,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             let doc = json!({
                 "dl": format!("{base}api/v1/crates"),
                 "api": base.trim_end_matches('/'),
-                "auth-required": !a.repo.setting_bool("public"),
+                "auth-required": !pkgpod_proto::Visibility::of(&a.repo).is_public(),
             });
             text(
                 &req,

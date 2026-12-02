@@ -73,6 +73,7 @@ fn object(desc: &str, props: Vec<(&str, Value)>, required: &[&str]) -> Value {
 
 fn schemas() -> Value {
     let role = || or_null(sref("Role"));
+    let visibility = |desc: &str| json!({"type": "string", "enum": pkgpod_proto::Visibility::NAMES, "description": desc});
     let s = vec![
         (
             "Error",
@@ -192,6 +193,12 @@ fn schemas() -> Value {
                         "updated",
                         nullable("integer", "When the current version was made."),
                     ),
+                    (
+                        "visibility",
+                        visibility(
+                            "Who may read it, as enforced: settings.visibility, and a group's the least open of that and every member it lists (one not there: private).",
+                        ),
+                    ),
                     ("role", {
                         let mut r = role();
                         r["description"] = json!("The caller's role on it.");
@@ -207,8 +214,16 @@ fn schemas() -> Value {
                     ),
                 ],
                 &[
-                    "name", "format", "kind", "storage", "settings", "created", "version",
-                    "updated", "role",
+                    "name",
+                    "format",
+                    "kind",
+                    "storage",
+                    "settings",
+                    "created",
+                    "version",
+                    "updated",
+                    "visibility",
+                    "role",
                 ],
             ),
         ),
@@ -446,7 +461,12 @@ fn schemas() -> Value {
                     ("repo", string()),
                     ("format", string()),
                     ("kind", string()),
-                    ("public", boolean()),
+                    (
+                        "visibility",
+                        visibility(
+                            "Who may read it: a group the least open of its own and every member it lists (one not there: private).",
+                        ),
+                    ),
                     (
                         "version",
                         json!({"type": ["object", "null"], "description": "The current version: seq, created, summary; null for none (and mirrors and groups).", "properties": {"seq": integer(), "created": integer(), "summary": string()}}),
@@ -480,7 +500,7 @@ fn schemas() -> Value {
                     "repo",
                     "format",
                     "kind",
-                    "public",
+                    "visibility",
                     "version",
                     "packages",
                     "downloads",
