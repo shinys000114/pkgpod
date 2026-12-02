@@ -1979,6 +1979,50 @@ fn deploy_writes_through_the_group_go_to_its_member_as_the_caller() {
     assert_eq!(put("/g/b.txt", Who::User("w"), "x"), ro);
 }
 
+/// A write through a group fires the deploy member's webhooks, as one
+/// made to it does, its summary saying through which group.
+#[test]
+fn deploy_webhooks_fire_on_the_member_and_say_via_the_group() {
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create d -f files
+         repo create g -f files -k group -s members=d -s deploy=d",
+    );
+    // The hook is made a second after d's first version at least.
+    let made = pkgpod_base_now();
+    while pkgpod_base_now() == made {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (url, got) = receiver(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200)));
+    let to = format!("{url}/hook");
+    s.cli(&[
+        "webhook", "add", "hook", &to, "--events", "version", "--repos", "d",
+    ])
+    .unwrap();
+    let w = s.add_token("w --repos g,d --write");
+    let r = send_as(Method::PUT, &s.url("/g/hello.txt"), Who::Basic(&w), "hello");
+    assert_eq!(r.status, 201, "{}", r.body);
+    let t0 = Instant::now();
+    loop {
+        let sent: Vec<Value> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|g| serde_json::from_str(&g.2).ok())
+            .collect();
+        if let Some(v) = sent.first() {
+            assert_eq!(v["repo"], "d", "{v}");
+            let summary = v["summary"].as_str().unwrap_or("");
+            assert!(summary.ends_with(" (via g)"), "{v}");
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20), "none sent");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// A publish of `name` `version` to `repo` as its format's client sends
 /// it, as token `t`: its status and body.
 fn deploy_publish(s: &Server, format: &str, repo: &str, name: &str, t: &str) -> (u16, String) {
