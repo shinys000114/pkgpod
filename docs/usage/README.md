@@ -234,8 +234,8 @@ with: Basic (a user and a password) or Bearer (a token), for one
 origin (`scheme://host[:port]`), its upstream's unless another is
 named. Its admins set it, as they set the upstream; the value is never
 shown again, only the origin, the kind, who set it and when, and
-whether the upstream is at that origin now (one for another origin is
-kept, unused). It is sealed in the database with the server's key,
+whether the upstream or a fallback is at that origin now (one for
+another origin is kept, unused). It is sealed in the database with the server's key,
 `<data_dir>/secrets.key`, and goes with its repository. A proxy sends
 it with what it asks its upstream's origin, and to no other: not with
 a tarball its packument names at another host, nor past a redirect to
@@ -250,11 +250,48 @@ pkgpod repo secret ghcr list
 pkgpod repo secret ghcr rm                                # --origin for another one
 ```
 
-A proxy's upstream, and a mirror's source, are shown only to those who
-may write the repository (and its admins): to anyone else, a reader of
-a public one too, a proxy's row on a host page says `proxy` (not
-`proxy of <upstream>`), the API's repository leaves the setting out of
-`settings` and says so in `hidden` (`{"upstream": true}`, a mirror's
+A proxy may have **fallbacks**: other registries, in order, that a file
+comes from where its upstream fails, so that tarballs and layers still
+come while the upstream (or the host its metadata names, a CDN) is down.
+Only a file whose digest the upstream's metadata gave comes from one,
+and is kept only of that digest: npm tarballs (their integrity), cargo
+.crate files (their index's cksum), pypi files (their page's sha256),
+maven release files with a `.sha1` beside them upstream, OCI blobs and
+manifests asked for by digest. Documents (a package's version list, a
+tag's manifest) come from the upstream alone. A fallback is asked where
+the upstream did not answer (not reached, not in time, cut off), answered
+a 5xx or a 429, or sent bytes not of their digest; never where it has no
+such file (a 404 stays a 404), nor where it refused (a 401 or 403). A
+fallback that fails too, or has no such file, passes to the next; where
+none has it, the proxy answers as when its upstream could not be asked
+(a 502), and keeps nothing. A source a file failed to come from (the
+upstream or a fallback) is asked after the others for five minutes, for
+each proxy; the log says so as it starts. Where a file is at a
+fallback is the format's: at its path under the fallback's address for
+npm and maven (as every registry of theirs lays files out); for cargo
+where the fallback's `config.json` says (its `dl`), a fallback being a
+sparse index as the upstream is; for pypi where the fallback's project
+page says (asked in PEP 691 JSON), a fallback being an index as the
+upstream is; for OCI the same image under the fallback registry's name.
+What a fallback's `config.json` or page says is read for that alone,
+kept nowhere and served to no one. go and files proxies take no
+fallbacks (their files' digests are not known before they are fetched),
+and a proxy of theirs given some is refused. A fallback is reached as
+the upstream is (below), and is sent the proxy's upstream secret for
+its own origin (`pkgpod repo secret <proxy> set ... --origin <fallback>`),
+an OCI fallback as its registry asks for it.
+
+```sh
+pkgpod repo create npmjs -f npm -k proxy \
+  -s fallbacks=https://registry.npmmirror.com/
+pkgpod repo set hub fallbacks=mirror.gcr.io            # OCI: Docker Hub's mirror
+```
+
+A proxy's upstream and fallbacks, and a mirror's source, are shown only
+to those who may write the repository (and its admins): to anyone else,
+a reader of a public one too, a proxy's row on a host page says `proxy`
+(not `proxy of <upstream>`), the API's repository leaves the settings out
+of `settings` and says so in `hidden` (`{"upstream": true}`, a mirror's
 `{"source": true}`), and the console's repository page, How to use,
 Settings and Sync tabs leave it out, as a mirror's syncs leave out what
 can name the source ([Jobs](#jobs-syncs-and-imports)). What a proxy
@@ -268,7 +305,8 @@ asked`. Why is in the server's log, with the address, in a warning
 once a minute for each proxy and kind of failure (its upstream not
 reached, an error status it answered, a file not its digest, what it
 sent not usable, ...), with how many of that kind were not logged since
-the last.
+the last; so is a failure where what the proxy keeps was served in its
+place (`...; what is kept is served`).
 
 ### Common settings
 
@@ -286,11 +324,13 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
 | `members` | Members | none | group | The repositories it reads, in order. |
 | `upstream` | Upstream | the format's public registry | proxy | Where it fetches from (its base URL, as clients would use it; no user or password in it; an OCI proxy's is a registry: `docker.io`, `ghcr.io/team`). Shown to those who may write the proxy. |
+| `fallbacks` | Fallbacks | none | proxy | Registries a file whose digest is known comes from, in order, where the upstream fails (see above); each an address as `upstream` is. Not for go and files proxies. Shown to those who may write the proxy. |
 | `metadata_minutes` | Metadata kept (minutes) | 30 | proxy | How long a changing document is used before it is asked for again. |
 | `max_mib` | Size limit (MiB) | 0 (none) | proxy | Files kept at most; the least recently used unpinned ones go first. |
 | `exclude` | Never asked upstream | none | proxy | Names never asked for upstream (a `*` at the end matches the rest). |
 
-An address (`urls`, a proxy's `upstream`, a mirror's `source`) is read
+An address (`urls`, a proxy's `upstream` and `fallbacks`, a mirror's
+`source`) is read
 when it is set and kept in its normal form, which `repo show` gives
 back: the scheme and host in lowercase, without a default port (`:443`
 on https), a base ending with `/` (`https://h/debian/`), an rsync
@@ -302,16 +342,20 @@ refusal does not quote the address then), a query or a fragment, `.`
 and `..` in the path, and in `urls` an `@...` segment, where it would
 name a label.
 
-Where a repository fetches from (a proxy's `upstream`, a mirror's
-`source`) is trusted as who set it last is. A server admin's, set as
-the repository is made or changed after, may be on an internal network
-(the loopback, private networks). A repository admin's may name public
-addresses and what the server's `upstream_allow` lists
-([operations](../operations.md#fetches-from-elsewhere)); one whose host
-is, or resolves only to, another address is refused as it is set
-(403). Sent back as it is (the console sends every field), an address
-keeps its trust, whoever saves the repository; changed, it is trusted
-as who changed it is. A server admin trusts the address a repository
+Where a repository fetches from (a proxy's `upstream` and `fallbacks`,
+a mirror's `source`) is trusted as who set it last is, one trust for
+all of a proxy's addresses. A server admin's, set as the repository is
+made or changed after, may be on an internal network (the loopback,
+private networks). A repository admin's may name public addresses and
+what the server's `upstream_allow` lists
+([operations](../operations.md#fetches-from-elsewhere)); where one of
+the addresses is, or resolves only to, another address, the change is
+refused as it is set (403). Sent back as they are (the console sends
+every field), the addresses keep their trust, whoever saves the
+repository; where one changed, every one is checked, and all are
+trusted as who changed it is (a repository admin's new fallback makes
+an upstream a server admin set on an internal network unreachable, so
+it is refused). A server admin trusts the address a repository
 has as it is with `pkgpod repo set <name> --trust-address` (the API's
 `trust_address: true`). `repo show --json` (the API's repository)
 says whether it is trusted (`address_trusted`) to those who may see
