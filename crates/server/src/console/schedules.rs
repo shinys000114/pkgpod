@@ -273,13 +273,15 @@ pub(crate) async fn hook_set(
         .map(|(_, v)| v.clone())
         .collect();
     let secret = f("secret");
+    let kind = match f("kind") {
+        k if k.is_empty() => "json".into(),
+        k => k,
+    };
+    // A template left in the form is not another kind's.
+    let template = kind == "template";
     let h = crate::ops::webhooks::Hook {
         name: f("name"),
         url: f("url"),
-        kind: match f("kind") {
-            k if k.is_empty() => "json".into(),
-            k => k,
-        },
         // Empty in the form: keep the one set.
         secret: (!secret.is_empty()).then_some(secret),
         has_secret: false,
@@ -289,6 +291,15 @@ pub(crate) async fn hook_set(
             Err(e) => return err_part(e),
         },
         active: form_get(&form, "disabled") != "on",
+        template: match template {
+            true => form_get(&form, "template").replace("\r\n", "\n"),
+            false => String::new(),
+        },
+        content_type: match template {
+            true => f("content_type"),
+            false => String::new(),
+        },
+        kind,
         created: 0,
         last: None,
     };

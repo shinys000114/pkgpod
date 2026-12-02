@@ -588,6 +588,7 @@ pub(crate) fn hook_prefill(app: &App) -> Result<String> {
             h.name.clone(),
             json!({
                 "url": h.url, "kind": h.kind, "events": h.events,
+                "template": h.template, "content_type": h.content_type,
                 "repos": if h.repos.is_empty() { vec!["*".to_string()] } else { h.repos.clone() },
                 "disabled": !h.active, "secret": "",
             }),

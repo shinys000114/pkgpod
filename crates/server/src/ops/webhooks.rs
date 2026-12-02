@@ -23,6 +23,14 @@
 //!   event as `client_payload`, so a workflow `on: repository_dispatch`
 //!   runs.
 //! - `slack`: a line of text to a Slack (or compatible) incoming webhook.
+//! - `template`: the hook's own body, its placeholders (`{{event}}`,
+//!   `{{repo}}`, `{{version}}`, `{{summary}}`, `{{actor}}`, `{{time}}`,
+//!   `{{url}}`) filled in, as its content type: to Discord, Mattermost,
+//!   ntfy and the like with no service in between. A value is
+//!   JSON-escaped where the content type is JSON, else put in as it is;
+//!   there are no conditions or loops, and a placeholder of another name
+//!   is refused when the hook is saved. Signed as `json` is, with a
+//!   secret.
 //!
 //! Events are found by watching the database (versions, labels, ended
 //! jobs), so none is missed whatever made it; each becomes a delivery
@@ -43,7 +51,13 @@ use sha2::Digest as _;
 use crate::{App, Error, Result};
 
 pub const EVENTS: &[&str] = &["version", "label", "job", "job-failed"];
-pub const KINDS: &[&str] = &["json", "github", "slack"];
+pub const KINDS: &[&str] = &["json", "github", "slack", "template"];
+/// What a template may hold, each as `{{name}}`.
+pub const PLACEHOLDERS: &[&str] = &[
+    "event", "repo", "version", "summary", "actor", "time", "url",
+];
+/// The largest template, in bytes.
+const MAX_TEMPLATE: usize = 16 << 10;
 /// When a failed delivery is tried again (after the first attempt).
 const RETRY: &[i64] = &[60, 300, 1800, 7200];
 const KEPT_DAYS: i64 = 30;
@@ -67,6 +81,14 @@ pub struct Hook {
     pub repos: Vec<String>,
     #[serde(default = "yes")]
     pub active: bool,
+    /// A template hook's body, its placeholders filled in at each
+    /// delivery; "" for the other kinds.
+    #[serde(default)]
+    pub template: String,
+    /// What a template hook's body is sent as (Content-Type; left out:
+    /// application/json); "" for the other kinds.
+    #[serde(default)]
+    pub content_type: String,
     #[serde(default)]
     pub created: i64,
     /// The last delivery: its state and when.
@@ -120,6 +142,7 @@ pub fn hooks(app: &App) -> Result<Vec<Hook>> {
     Ok(app.db.read(|c| {
         let mut st = c.prepare(
             "SELECT h.name, h.url, h.kind, h.secret != '', h.events, h.repos, h.active, h.created,
+                    h.template, h.content_type,
                     (SELECT json_object('state', d.state, 'status', d.status, 'time', COALESCE(d.done, d.created), 'event', d.event)
                      FROM webhook_deliveries d WHERE d.hook = h.id ORDER BY d.id DESC LIMIT 1)
              FROM webhooks h ORDER BY h.name",
@@ -135,8 +158,10 @@ pub fn hooks(app: &App) -> Result<Vec<Hook>> {
                 repos: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
                 active: r.get(6)?,
                 created: r.get(7)?,
+                template: r.get(8)?,
+                content_type: r.get(9)?,
                 last: r
-                    .get::<_, Option<String>>(8)?
+                    .get::<_, Option<String>>(10)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
             })
         })?
@@ -180,6 +205,7 @@ pub fn put_hook(app: &App, mut h: Hook) -> Result<Hook> {
             EVENTS.join(", ")
         )));
     }
+    check_template(&mut h)?;
     // Names it already had stay, a repository deleted since included
     // (one made again by that name is sent for again).
     let had: Vec<String> = app
@@ -219,10 +245,11 @@ pub fn put_hook(app: &App, mut h: Hook) -> Result<Hook> {
     }
     app.db.write(|tx| {
         tx.execute(
-            "INSERT INTO webhooks (name, url, kind, secret, events, repos, active, created)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO webhooks (name, url, kind, secret, events, repos, active, template,
+               content_type, created)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(name) DO UPDATE SET url = ?2, kind = ?3, secret = ?4, events = ?5,
-               repos = ?6, active = ?7",
+               repos = ?6, active = ?7, template = ?8, content_type = ?9",
             params![
                 h.name,
                 h.url,
@@ -231,6 +258,8 @@ pub fn put_hook(app: &App, mut h: Hook) -> Result<Hook> {
                 serde_json::to_string(&h.events).expect("list"),
                 serde_json::to_string(&h.repos).expect("list"),
                 h.active,
+                h.template,
+                h.content_type,
                 pkgpod_base::now()
             ],
         )
@@ -239,6 +268,170 @@ pub fn put_hook(app: &App, mut h: Hook) -> Result<Hook> {
         .into_iter()
         .find(|x| x.name == h.name)
         .ok_or_else(|| Error::Invalid("webhook vanished".into()))
+}
+
+/// A template hook's body and content type as they are kept: a body
+/// whose placeholders are all known, of a content type that may be
+/// sent (application/json where none is given). The other kinds have
+/// neither.
+fn check_template(h: &mut Hook) -> Result<()> {
+    h.content_type = h.content_type.trim().to_string();
+    if h.kind != "template" {
+        if !h.template.is_empty() || !h.content_type.is_empty() {
+            return Err(Error::field(
+                "template",
+                format!(
+                    "a {} webhook sends no template: a template is for kind template",
+                    h.kind
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    if h.template.trim().is_empty() {
+        return Err(Error::field(
+            "template",
+            format!(
+                "a template webhook needs a template: the body it sends, with {}",
+                placeholders()
+            ),
+        ));
+    }
+    if h.template.len() > MAX_TEMPLATE {
+        return Err(Error::field(
+            "template",
+            format!("a template of {} KiB at most", MAX_TEMPLATE >> 10),
+        ));
+    }
+    pieces(&h.template).map_err(|e| Error::field("template", e))?;
+    if h.content_type.is_empty() {
+        h.content_type = "application/json".into();
+    }
+    let ct = &h.content_type;
+    let fine = ct.contains('/')
+        && ct.chars().all(|c| c.is_ascii() && !c.is_ascii_control())
+        && http::HeaderValue::from_str(ct).is_ok();
+    if !fine {
+        return Err(Error::field(
+            "content_type",
+            format!("content type {ct:?}: a media type, as text/plain; charset=utf-8"),
+        ));
+    }
+    Ok(())
+}
+
+/// The placeholders, as a template writes them.
+fn placeholders() -> String {
+    PLACEHOLDERS
+        .iter()
+        .map(|p| format!("{{{{{p}}}}}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A piece of a template: text as it is, or a placeholder's name.
+#[derive(Debug, PartialEq)]
+enum Piece<'a> {
+    Text(&'a str),
+    Field(&'static str),
+}
+
+/// Template `t` in pieces: `{{name}}` (spaces inside allowed) is a
+/// placeholder, which must be one of [`PLACEHOLDERS`]; a `}}` alone is
+/// text (JSON is full of them).
+fn pieces(t: &str) -> std::result::Result<Vec<Piece<'_>>, String> {
+    let mut out = Vec::new();
+    let mut rest = t;
+    while let Some(i) = rest.find("{{") {
+        out.push(Piece::Text(&rest[..i]));
+        let inside = &rest[i + 2..];
+        let Some(j) = inside.find("}}") else {
+            return Err(format!(
+                "the template's {{{{ at byte {} has no }}}} after it",
+                t.len() - rest.len() + i
+            ));
+        };
+        let name = inside[..j].trim();
+        let Some(known) = PLACEHOLDERS.iter().find(|p| **p == name) else {
+            return Err(format!(
+                "the template has {{{{{name}}}}}, no placeholder: {}",
+                placeholders()
+            ));
+        };
+        out.push(Piece::Field(known));
+        rest = &inside[j + 2..];
+    }
+    out.push(Piece::Text(rest));
+    Ok(out)
+}
+
+/// Whether content type `ct` is JSON (application/json, or `+json`).
+fn is_json(ct: &str) -> bool {
+    let media = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media == "application/json" || media.ends_with("+json")
+}
+
+/// Template `t` filled in for a delivery of `event` (payload `p`):
+/// each placeholder once, what it is filled with never read again;
+/// JSON-escaped where `json` (to go between quotes), else as it is.
+/// `console` is the console's address, where it is set.
+fn render(t: &str, json: bool, event: &str, p: &Value, console: Option<&str>) -> String {
+    let Ok(pieces) = pieces(t) else {
+        // Checked when the hook was saved.
+        return t.to_string();
+    };
+    let mut out = String::with_capacity(t.len());
+    for piece in pieces {
+        match piece {
+            Piece::Text(x) => out.push_str(x),
+            Piece::Field(name) => {
+                let v = fill(name, event, p, console);
+                if json {
+                    let quoted = Value::String(v).to_string();
+                    out.push_str(&quoted[1..quoted.len() - 1]);
+                } else {
+                    out.push_str(&v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What placeholder `name` is for a delivery of `event`: the delivery's
+/// event (`job-failed` for a job that failed), the repository (none
+/// for a ping), the version number (a version's, a label's), what
+/// happened in a few words (never empty), who did it, when (RFC 3339,
+/// UTC), the repository's page in the console (the console where it is
+/// not a repository's; none where `console_url` is not set).
+fn fill(name: &str, event: &str, p: &Value, console: Option<&str>) -> String {
+    let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
+    match name {
+        "event" => event.to_string(),
+        "repo" => s("repo"),
+        "version" => p["version"]
+            .as_i64()
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        "summary" => summary(p),
+        "actor" => s("actor"),
+        "time" => p["time"]
+            .as_i64()
+            .and_then(|t| jiff::Timestamp::from_second(t).ok())
+            .map(|t| t.to_string())
+            .unwrap_or_default(),
+        "url" => match (console, s("repo")) {
+            (None, _) => String::new(),
+            (Some(c), r) if r.is_empty() => c.to_string(),
+            (Some(c), r) => format!("{c}/r/{r}"),
+        },
+        _ => String::new(),
+    }
 }
 
 pub fn remove_hook(app: &App, name: &str) -> Result<()> {
@@ -540,6 +733,21 @@ fn unanswered(e: &reqwest::Error) -> String {
     }
 }
 
+/// What happened, in a few words and never none, without the
+/// repository: a template's `{{summary}}`.
+fn summary(p: &Value) -> String {
+    let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
+    match p["event"].as_str().unwrap_or("") {
+        "version" if !s("summary").is_empty() => s("summary"),
+        "version" => format!("version {}", p["version"]),
+        "label" => format!("label {} on version {}", s("label"), p["version"]),
+        "job" if s("summary").is_empty() => format!("{} {}", s("kind"), s("state")),
+        "job" => format!("{} {}: {}", s("kind"), s("state"), s("summary")),
+        "ping" => format!("pkgpod webhook {}: ping", s("hook")),
+        e => format!("pkgpod: {e}"),
+    }
+}
+
 /// A line of text for chat hooks.
 fn text(p: &Value) -> String {
     let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
@@ -551,60 +759,62 @@ fn text(p: &Value) -> String {
             s("actor"),
             s("summary")
         ),
-        "label" => format!(
-            "{}: label {} on version {}",
-            s("repo"),
-            s("label"),
-            p["version"]
-        ),
-        "job" => format!(
-            "{}: {} {}: {}",
-            s("repo"),
-            s("kind"),
-            s("state"),
-            s("summary")
-        ),
-        "ping" => format!("pkgpod webhook {}: ping", s("hook")),
-        e => format!("pkgpod: {e}"),
+        _ if s("repo").is_empty() => summary(p),
+        _ => format!("{}: {}", s("repo"), summary(p)),
     }
 }
 
-/// Sends one delivery through `client`; Ok(status) when the receiver
-/// took it.
+/// Where a delivery goes, and how: a hook as [`deliver`] reads it.
+struct Target {
+    url: String,
+    kind: String,
+    secret: String,
+    template: String,
+    content_type: String,
+}
+
+/// Sends one delivery of `event` (payload `p`) to `to` through
+/// `client`; `console` is the console's address, where it is set. Ok
+/// (status) when the receiver took it.
 async fn send(
     client: &Client,
-    url: &str,
-    kind: &str,
-    secret: &str,
+    to: &Target,
     id: i64,
     event: &str,
     p: &Value,
+    console: Option<&str>,
 ) -> std::result::Result<u16, (Option<u16>, String)> {
-    let post = webhook_url(url)
+    let post = webhook_url(&to.url)
         .and_then(|a| client.post(&a).map_err(|e| e.to_string()))
         .map_err(|e| (None, e))?;
-    let (body, mut req) = match kind {
+    let mut content_type = "application/json";
+    let (body, mut req) = match to.kind.as_str() {
         "github" => {
             let b =
                 json!({"event_type": format!("pkgpod-{event}"), "client_payload": p}).to_string();
             let r = post
-                .bearer_auth(secret)
+                .bearer_auth(&to.secret)
                 .header("accept", "application/vnd.github+json");
             (b, r)
         }
         "slack" => (json!({"text": text(p)}).to_string(), post),
+        "template" => {
+            content_type = &to.content_type;
+            let json = is_json(content_type);
+            (render(&to.template, json, event, p, console), post)
+        }
         _ => (p.to_string(), post),
     };
     // The time of this attempt: one tried again hours later is signed
     // afresh.
     let time = pkgpod_base::now();
     req = req
-        .header("content-type", "application/json")
+        .header("content-type", content_type)
         .header("x-pkgpod-event", event)
         .header("x-pkgpod-delivery", id.to_string())
         .header("x-pkgpod-timestamp", time.to_string());
-    if kind == "json" && !secret.is_empty() {
-        req = req.header("x-pkgpod-signature-256", signature(secret, time, &body));
+    if matches!(to.kind.as_str(), "json" | "template") && !to.secret.is_empty() {
+        req = req.header("x-pkgpod-signature-256", signature(&to.secret, time, &body));
     }
     match req.body(body).send().await {
         Ok(r) if r.status().is_success() => Ok(r.status().as_u16()),
@@ -623,39 +833,49 @@ async fn send(
 /// Delivers what is due.
 async fn deliver(app: &Arc<App>) -> Result<usize> {
     let app2 = app.clone();
-    let due: Vec<(i64, String, String, String, String, String, i64)> =
-        crate::api::blocking(app, move |_| {
-            Ok(app2.db.read(|c| {
-                let mut st = c.prepare(
-                    "SELECT d.id, h.url, h.kind, h.secret, d.event, d.payload, d.attempts
-                     FROM webhook_deliveries d JOIN webhooks h ON h.id = d.hook
-                     WHERE d.state = 'pending' AND d.next_try <= ?1 ORDER BY d.id LIMIT 20",
-                )?;
-                st.query_map([pkgpod_base::now()], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()
-            })?)
-        })
-        .await?;
+    type Due = (i64, Target, String, String, i64);
+    let (due, console): (Vec<Due>, Option<String>) = crate::api::blocking(app, move |_| {
+        let due = app2.db.read(|c| {
+            let mut st = c.prepare(
+                "SELECT d.id, h.url, h.kind, h.secret, h.template, h.content_type, d.event,
+                        d.payload, d.attempts
+                 FROM webhook_deliveries d JOIN webhooks h ON h.id = d.hook
+                 WHERE d.state = 'pending' AND d.next_try <= ?1 ORDER BY d.id LIMIT 20",
+            )?;
+            st.query_map([pkgpod_base::now()], |r| {
+                Ok((
+                    r.get(0)?,
+                    Target {
+                        url: r.get(1)?,
+                        kind: r.get(2)?,
+                        secret: r.get(3)?,
+                        template: r.get(4)?,
+                        content_type: r.get(5)?,
+                    },
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        let console = match due.is_empty() {
+            true => None,
+            false => crate::ops::cli_dl::console_url(&app2),
+        };
+        Ok((due, console))
+    })
+    .await?;
     let n = due.len();
     if n == 0 {
         return Ok(0);
     }
     // Made for these: the Egress may have been made again since.
     let client = client(app);
-    for (id, url, kind, secret, event, payload, attempts) in due {
+    for (id, to, event, payload, attempts) in due {
         let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
         let got = match &client {
-            Ok(c) => send(c, &url, &kind, &secret, id, &event, &p).await,
+            Ok(c) => send(c, &to, id, &event, &p, console.as_deref()).await,
             Err(e) => Err((None, e.clone())),
         };
         let now = pkgpod_base::now();
@@ -775,8 +995,14 @@ mod tests {
         let egress = pkgpod_net::Egress::new(pkgpod_net::Allow::default(), None);
         let opts = Options::new("pkgpod-test").timeout(Duration::from_secs(5));
         let c = egress.client(Scope::Admin, &opts).unwrap();
-        let url = "http://169.254.169.254/latest/";
-        let e = send(&c, url, "json", "", 1, "ping", &json!({})).await;
+        let to = Target {
+            url: "http://169.254.169.254/latest/".into(),
+            kind: "json".into(),
+            secret: String::new(),
+            template: String::new(),
+            content_type: String::new(),
+        };
+        let e = send(&c, &to, 1, "ping", &json!({}), None).await;
         let why = "169.254.169.254: an internal address is for server admins (or upstream_allow)";
         assert_eq!(e, Err((None, why.to_string())));
     }
@@ -792,6 +1018,8 @@ mod tests {
             events: events.iter().map(|e| e.to_string()).collect(),
             repos: Vec::new(),
             active: true,
+            template: String::new(),
+            content_type: String::new(),
             created: 0,
             last: None,
         }
@@ -836,6 +1064,94 @@ mod tests {
         let sent = deliveries(&app, "h", 10).unwrap();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["payload"]["repo"], "new", "{sent:?}");
+    }
+
+    /// A template hook is saved with a template whose placeholders are
+    /// all known, of a content type that may be sent (JSON where none
+    /// is given); another kind with none.
+    #[test]
+    fn hooks_templates_are_checked_when_saved() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let save = |kind: &str, template: &str, ct: &str| {
+            let mut h = hook("t", kind, &["version"]);
+            h.template = template.into();
+            h.content_type = ct.into();
+            put_hook(&app, h)
+        };
+        let field = |e: Error| match e {
+            Error::Field { field, message } => (field, message),
+            e => panic!("{e:?}"),
+        };
+        let body = r#"{"content": "{{ repo }}: {{summary}}", "embeds": [{"x": {}}]}"#;
+        let h = save("template", body, "").unwrap();
+        assert_eq!(
+            (h.template.as_str(), h.content_type.as_str()),
+            (body, "application/json")
+        );
+        let h = save("template", "{{event}}", " text/plain; charset=utf-8 ").unwrap();
+        assert_eq!(h.content_type, "text/plain; charset=utf-8");
+        let (f, m) = field(save("template", "{{repo}} {{branch}}", "").unwrap_err());
+        assert_eq!(f, "template");
+        assert!(m.contains("{{branch}}") && m.contains("{{actor}}"), "{m}");
+        let (f, m) = field(save("template", "{{repo}} {{repo", "").unwrap_err());
+        assert!(f == "template" && m.contains("byte 9"), "{m}");
+        let (f, _) = field(save("template", "  ", "").unwrap_err());
+        assert_eq!(f, "template");
+        let (f, _) = field(save("template", &"x".repeat(MAX_TEMPLATE + 1), "").unwrap_err());
+        assert_eq!(f, "template");
+        for ct in ["text", "text/plain\r\nx-a: b", "text/plaïn"] {
+            let (f, _) = field(save("template", "{{event}}", ct).unwrap_err());
+            assert_eq!(f, "content_type", "{ct}");
+        }
+        let (f, m) = field(save("json", "{{event}}", "").unwrap_err());
+        assert!(f == "template" && m.contains("kind template"), "{m}");
+        assert!(save("json", "", "text/plain").is_err());
+        // Saved as another kind: the template goes.
+        let h = save("json", "", "").unwrap();
+        assert_eq!((h.template.as_str(), h.content_type.as_str()), ("", ""));
+    }
+
+    /// A template is filled in one pass (what a placeholder is filled
+    /// with is never read again), JSON-escaped where the content type is
+    /// JSON, as it is elsewhere; every placeholder has a value for every
+    /// event, a ping's included.
+    #[test]
+    fn hooks_templates_fill_their_placeholders() {
+        let v = json!({"event": "version", "repo": "acme", "format": "files", "version": 3,
+                       "summary": "upload \"a\".txt {{repo}}\nline", "actor": "admin",
+                       "time": 1700000000});
+        let t = r#"{"text": "{{event}} {{repo}}@{{version}} {{summary}} by {{actor}} at {{time}} {{url}}"}"#;
+        let console = Some("https://pkg.example.org");
+        let json_body = render(t, true, "version", &v, console);
+        let parsed: Value = serde_json::from_str(&json_body).unwrap();
+        assert_eq!(
+            parsed["text"],
+            "version acme@3 upload \"a\".txt {{repo}}\nline by admin at \
+             2023-11-14T22:13:20Z https://pkg.example.org/r/acme"
+        );
+        let plain = render("{{repo}}: {{summary}}", false, "version", &v, None);
+        assert_eq!(plain, "acme: upload \"a\".txt {{repo}}\nline");
+        assert!(is_json("Application/JSON; charset=utf-8"));
+        assert!(is_json("application/vnd.acme+json"));
+        assert!(!is_json("text/plain"));
+        let all = "{{event}}|{{repo}}|{{version}}|{{summary}}|{{actor}}|{{time}}|{{url}}";
+        let ping = json!({"event": "ping", "hook": "chat", "time": 1700000000});
+        assert_eq!(
+            render(all, false, "ping", &ping, None),
+            "ping|||pkgpod webhook chat: ping||2023-11-14T22:13:20Z|"
+        );
+        let job = json!({"event": "job", "repo": "debian", "job": 7, "kind": "sync",
+                         "state": "failed", "summary": "", "actor": "", "time": 1700000000});
+        assert_eq!(
+            render(all, false, "job-failed", &job, console),
+            "job-failed|debian||sync failed||2023-11-14T22:13:20Z|https://pkg.example.org/r/debian"
+        );
+        let label = json!({"event": "label", "repo": "acme", "label": "rel-1", "version": 2,
+                           "actor": "admin", "time": 1700000000});
+        assert_eq!(
+            render("{{summary}}", false, "label", &label, None),
+            "label rel-1 on version 2"
+        );
     }
 
     #[test]

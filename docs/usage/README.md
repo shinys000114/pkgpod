@@ -828,20 +828,66 @@ pkgpod webhook remove audit
 | `json` | The event as JSON; with a secret, signed: `X-Pkgpod-Signature-256: sha256=<HMAC-SHA256 of "<time>.<body>">`, where `<time>` is `X-Pkgpod-Timestamp` (below). `X-Pkgpod-Event` and `X-Pkgpod-Delivery` name it. |
 | `github` | A `repository_dispatch` to the GitHub repository of the URL, `event_type` `pkgpod-<event>`, the event as `client_payload`; the secret is a token that may dispatch. A workflow `on: repository_dispatch: types: [pkgpod-version]` runs on it. |
 | `slack` | A line of text, to a Slack (or compatible) incoming webhook. |
+| `template` | The webhook's own body (`--template FILE`) with what happened filled in, as its content type (`--content-type`, `application/json` if left out); with a secret, signed as `json` is. For chats and push services that take a body of their own (below). |
 
 The event's fields: `event`, `repo`, `time`, and for a version
 `format`, `version`, `summary`, `actor`; for a label `label`,
 `version`; for a job `job`, `kind`, `state`, `summary`. Events are taken
 from what the server records, so none is missed whatever caused it. A
 webhook is sent what happens from the second it is made on, never what
-happened before, however late the server reads it. A delivery that fails is tried again after 1, 5 and 30
-minutes and 2 hours, and deliveries are kept 30 days.
+happened before, however late the server reads it. A delivery that
+fails is tried again after 1, 5 and 30 minutes and 2 hours, and
+deliveries are kept 30 days.
+
+A `template` webhook sends the body it is given, with these
+placeholders filled in:
+
+| Placeholder | Filled with |
+| --- | --- |
+| `{{event}}` | The event: `version`, `label`, `job`, `job-failed`, or `ping` for `webhook ping`. |
+| `{{repo}}` | The repository; empty for a ping. |
+| `{{version}}` | A version's or a label's version number; else empty. |
+| `{{summary}}` | What happened, in a few words: a version's summary, `label rel-1 on version 3`, `sync failed: <why>`, `pkgpod webhook <name>: ping`. |
+| `{{actor}}` | Who did it; empty for a ping. |
+| `{{time}}` | When, in RFC 3339 UTC: `2026-12-03T10:00:00Z`. |
+| `{{url}}` | The repository's page in the console, `<console_url>/r/<repo>`; empty when the server setting `console_url` is not set. |
+
+Where the content type is JSON (`application/json`, or one ending in
+`+json`), each value is escaped to go between quotes: write a
+placeholder inside a JSON string. Of another type, values go in as they
+are. Spaces inside the braces are allowed (`{{ repo }}`). There are no
+conditions or loops: `{{` starts a placeholder, and a template with one
+of another name, or a `{{` that is not closed, is refused when the
+webhook is saved. A template is at most 16 KiB; `pkgpod webhook ping`
+sends one through it to try it.
+
+```sh
+# Discord: a message.
+cat > discord.json <<'EOF'
+{"content": "**{{repo}}** {{event}}: {{summary}} ({{actor}}) {{url}}"}
+EOF
+pkgpod webhook add discord https://discord.com/api/webhooks/ID/TOKEN \
+  --kind template --template discord.json --events version,job-failed
+
+# Mattermost: an incoming webhook.
+cat > mattermost.json <<'EOF'
+{"text": "#### {{repo}}: {{event}}\n{{summary}} ({{actor}}, {{time}})\n{{url}}"}
+EOF
+pkgpod webhook add team https://mattermost.example.org/hooks/KEY \
+  --kind template --template mattermost.json --events version,label,job
+
+# ntfy: a push notification of plain text to a topic.
+echo '{{repo}}: {{summary}}' > ntfy.txt
+pkgpod webhook add phone https://ntfy.sh/TOPIC --kind template \
+  --template ntfy.txt --content-type 'text/plain; charset=utf-8' --events job-failed
+```
 
 Every delivery carries `X-Pkgpod-Timestamp`, the Unix seconds it was
-sent at (each attempt its own). A `json` webhook's signature covers that
-time and the body, joined by a dot, so a receiver that checks both can
-refuse a delivery someone recorded and sends again later. In Python,
-with the secret given to `--secret-stdin`:
+sent at (each attempt its own). The signature of a `json` or `template`
+webhook with a secret covers that time and the body, joined by a dot,
+so a receiver that checks both can refuse a delivery someone recorded
+and sends again later. In Python, with the secret given to
+`--secret-stdin`:
 
 ```python
 import hashlib, hmac, time

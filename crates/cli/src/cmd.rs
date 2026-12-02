@@ -292,15 +292,27 @@ pub enum WebhookCmd {
     ///
     /// pkgpod webhook add deploy https://api.github.com/repos/org/app/dispatches
     ///   --kind github --secret-stdin --events version --repos ppa
+    ///
+    /// pkgpod webhook add chat https://chat.example.org/hooks/ID
+    ///   --kind template --template body.json --events version,job-failed
     Add {
         name: String,
         /// Where deliveries are sent.
         #[arg(value_name = "URL")]
         address: String,
         /// json (signed with the secret), github (repository_dispatch;
-        /// the secret is a token) or slack.
+        /// the secret is a token), slack, or template (--template).
         #[arg(long, default_value = "json")]
         kind: String,
+        /// Kind template: a file of the body sent ("-": stdin), with
+        /// {{event}}, {{repo}}, {{version}}, {{summary}}, {{actor}},
+        /// {{time}}, {{url}} filled in.
+        #[arg(long, value_name = "FILE")]
+        template: Option<std::path::PathBuf>,
+        /// Kind template: what the body is sent as (default
+        /// application/json, whose values are JSON-escaped).
+        #[arg(long, value_name = "TYPE")]
+        content_type: Option<String>,
         /// version, label, job, job-failed.
         #[arg(long, value_delimiter = ',', required = true)]
         events: Vec<String>,
@@ -1360,6 +1372,8 @@ pub fn run(
                 name,
                 address,
                 kind,
+                template,
+                content_type,
                 events,
                 repos,
                 secret_stdin,
@@ -1369,6 +1383,26 @@ pub fn run(
                     "name": name, "url": address, "kind": kind, "events": events,
                     "repos": repos, "active": !disabled,
                 });
+                if let Some(p) = template {
+                    let t = if p.as_os_str() == "-" {
+                        if secret_stdin {
+                            return Err(CliError::usage(
+                                "--template - and --secret-stdin both read stdin: give the template as a file",
+                            ));
+                        }
+                        let mut t = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut t)
+                            .map_err(|e| CliError::other(format!("reading stdin: {e}")))?;
+                        t
+                    } else {
+                        std::fs::read_to_string(&p)
+                            .map_err(|e| CliError::usage(format!("{}: {e}", p.display())))?
+                    };
+                    body["template"] = json!(t);
+                }
+                if let Some(ct) = content_type {
+                    body["content_type"] = json!(ct);
+                }
                 if secret_stdin {
                     let sec = term::read_stdin_line()
                         .map_err(|e| CliError::other(format!("reading the secret: {e}")))?;

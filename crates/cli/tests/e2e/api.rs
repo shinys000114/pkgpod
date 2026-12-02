@@ -1512,6 +1512,105 @@ fn webhooks_send_what_happens() {
     assert!(!s.cli(&["webhook", "list"]).unwrap().contains("dispatches"));
 }
 
+/// A template webhook sends its own body, its placeholders filled in:
+/// JSON-escaped for a JSON receiver (a chat's), as they are for a text
+/// one, with its content type. A placeholder it does not know is
+/// refused when it is saved, and a ping goes through it too.
+#[test]
+fn webhooks_of_a_template_send_their_own_body() {
+    use std::sync::atomic::AtomicU16;
+    let s = Server::start();
+    s.mkrepo("f -f files");
+    let (url, got) = receiver(std::sync::Arc::new(AtomicU16::new(200)));
+    let file = |name: &str, body: &str| {
+        let p = s.dir.path().join(name);
+        std::fs::write(&p, body).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let chat = file(
+        "chat.json",
+        r#"{"content": "**{{repo}}** {{event}} {{version}}: {{summary}} ({{actor}}, {{time}})"}"#,
+    );
+    let note = file("note.txt", "{{ repo }}: {{summary}}\n");
+    let bad = file("bad.json", r#"{"content": "{{repo}} {{branch}}"}"#);
+    // A template webhook `name` to `path` of the receiver.
+    let add = |name: &str, path: &str, template: &str, more: &[&str]| {
+        let to = format!("{url}/{path}");
+        let mut a = vec!["webhook", "add", name, &to, "--kind", "template"];
+        a.extend(["--template", template, "--events", "version"]);
+        a.extend(more);
+        s.cli(&a)
+    };
+    let e = add("bad", "bad", &bad, &[]).unwrap_err();
+    assert!(e.contains("{{branch}}") && e.contains("{{summary}}"), "{e}");
+    add("chat", "chat", &chat, &[]).unwrap();
+    let text = ["--content-type", "text/plain; charset=utf-8"];
+    add("note", "note", &note, &text).unwrap();
+    // A template is for kind template.
+    let to = format!("{url}/json");
+    let a = [
+        "webhook",
+        "add",
+        "j",
+        &to,
+        "--template",
+        &chat,
+        "--events",
+        "version",
+    ];
+    let e = s.cli(&a).unwrap_err();
+    assert!(e.contains("kind template"), "{e}");
+    let hooks = s.json(&["webhook", "list"]);
+    let listed = |n: &str| {
+        let h = hooks.as_array().unwrap().iter().find(|h| h["name"] == n);
+        h.unwrap().clone()
+    };
+    assert_eq!(listed("chat")["content_type"], "application/json");
+    let shown = (
+        listed("note")["template"].clone(),
+        listed("note")["content_type"].clone(),
+    );
+    assert_eq!(shown, (json!("{{ repo }}: {{summary}}\n"), json!(text[1])));
+
+    // Waits for a delivery to `path` carrying `what`.
+    let wait = |path: &str, what: &str| {
+        let t = Instant::now();
+        loop {
+            let all = got.lock().unwrap().clone();
+            if let Some(x) = all.iter().find(|(p, _, b)| p == path && b.contains(what)) {
+                return x.clone();
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(15),
+                "no {what} to {path}: {all:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let header = |h: &[(String, String)], k: &str| {
+        let v = h.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        v.unwrap_or_default()
+    };
+    s.cli(&["webhook", "ping", "chat"]).unwrap();
+    let (_, h, body) = wait("/chat", "ping");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let said = v["content"].as_str().unwrap();
+    assert!(
+        said.starts_with("**** ping : pkgpod webhook chat: ping (, 20"),
+        "{said}"
+    );
+    assert_eq!(header(&h, "content-type"), "application/json");
+    s.upload_text("f", "a.txt", "a");
+    let (_, _, body) = wait("/chat", "a.txt");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let said = v["content"].as_str().unwrap();
+    let filled = said.starts_with("**f** version 2: ") && said.ends_with("Z)");
+    assert!(filled && said.contains("a.txt"), "{said}");
+    let (_, h, body) = wait("/note", "a.txt");
+    assert!(body.starts_with("f: ") && body.ends_with('\n'), "{body:?}");
+    assert_eq!(header(&h, "content-type"), text[1]);
+}
+
 /// What the server would otherwise ignore or take as it is: a misspelt
 /// upload or operation parameter (left out, it widens what is done), a
 /// password in a mirror's source or a proxy's upstream (settings are

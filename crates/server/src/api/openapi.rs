@@ -974,7 +974,7 @@ fn schemas() -> Value {
                     ("url", string()),
                     (
                         "kind",
-                        json!({"type": "string", "enum": ["json", "github", "slack"], "description": "json: the event, signed with the secret (X-Pkgpod-Signature-256: sha256= and the HMAC-SHA256 of \"<X-Pkgpod-Timestamp>.<body>\"); github: a repository_dispatch (url .../repos/<owner>/<name>/dispatches, secret a token); slack: a line of text."}),
+                        json!({"type": "string", "enum": ["json", "github", "slack", "template"], "description": "json: the event, signed with the secret (X-Pkgpod-Signature-256: sha256= and the HMAC-SHA256 of \"<X-Pkgpod-Timestamp>.<body>\"); github: a repository_dispatch (url .../repos/<owner>/<name>/dispatches, secret a token); slack: a line of text; template: the hook's template filled in, as its content_type (signed as json is, with a secret)."}),
                     ),
                     (
                         "secret",
@@ -983,6 +983,18 @@ fn schemas() -> Value {
                         ),
                     ),
                     ("has_secret", boolean()),
+                    (
+                        "template",
+                        text(
+                            "Kind template: the body sent, with {{event}}, {{repo}}, {{version}}, {{summary}}, {{actor}}, {{time}} (RFC 3339) and {{url}} (the repository's console page, where console_url is set) filled in, JSON-escaped where content_type is JSON; another {{name}} is refused. At most 16 KiB. Empty for the other kinds.",
+                        ),
+                    ),
+                    (
+                        "content_type",
+                        text(
+                            "Kind template: the Content-Type the body is sent as; left out: application/json. Empty for the other kinds.",
+                        ),
+                    ),
                     (
                         "events",
                         json!({"type": "array", "items": {"type": "string", "enum": ["version", "label", "job", "job-failed"]}}),
