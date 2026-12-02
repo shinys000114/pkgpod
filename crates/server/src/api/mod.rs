@@ -972,6 +972,7 @@ fn settings_json(app: &App) -> Value {
         "downloads_days": crate::serving::stats::days_kept(app),
         "syncs_per_storage": crate::jobs::syncs_per_storage(app),
         "jobs_days": crate::jobs::jobs_days(app),
+        "audit_days": crate::auth::audit::days(app),
         "schedules_paused": crate::jobs::schedules_paused(app),
         "console_url": crate::ops::cli_dl::console_url(app),
         "ci_action": crate::ops::cli_dl::ci_action(app),
@@ -1018,6 +1019,8 @@ pub(crate) struct SettingsReq {
     pub(crate) syncs_per_storage: Option<i64>,
     #[serde(default)]
     pub(crate) jobs_days: Option<i64>,
+    #[serde(default)]
+    pub(crate) audit_days: Option<i64>,
     #[serde(default)]
     pub(crate) schedules_paused: Option<bool>,
     /// "" clears it.
@@ -1075,6 +1078,19 @@ pub(crate) async fn settings_patch(
             set.push((
                 crate::jobs::DAYS_SETTING,
                 format!("jobs_days={d}"),
+                Some(d.to_string()),
+            ));
+        }
+        if let Some(d) = req.audit_days {
+            if !(0..=3650).contains(&d) {
+                return Err(Error::field(
+                    "audit_days",
+                    "audit_days: 0 (keep all) to 3650",
+                ));
+            }
+            set.push((
+                crate::auth::audit::DAYS_SETTING,
+                format!("audit_days={d}"),
                 Some(d.to_string()),
             ));
         }
@@ -3156,7 +3172,7 @@ pub(crate) async fn gc(
 
 pub(crate) async fn audit(State(app): St, Who(c): Who) -> Result<Json<Value>> {
     app.require_admin(&c)?;
-    Ok(Json(json!(app.auth.audit_log(500)?)))
+    blocking(&app, |app| Ok(Json(json!(app.auth.audit_log(500)?)))).await
 }
 
 // ---- jobs ----

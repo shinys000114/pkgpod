@@ -11,6 +11,7 @@
 //! a repository it does the least of its role and its user's. Only a
 //! server admin's of role admin naming no repository acts as one.
 
+pub mod audit;
 pub mod keys;
 pub mod lockout;
 pub mod oidc;
@@ -1012,20 +1013,24 @@ impl Auth {
         let detail = failed_detail(who, surface, f.n);
         f.written = now;
         let id = self.db.write(|tx| match f.id {
+            // The one row whose detail changes: the hash chain leaves its
+            // count out ([`audit`]).
             Some(id) => tx
                 .execute(
                     "UPDATE audit SET detail = ?1 WHERE id = ?2",
                     params![detail, id],
                 )
                 .map(|_| id),
-            None => {
-                tx.execute(
-                    "INSERT INTO audit (time, actor, action, kind, target, detail)
-                     VALUES (?1, 'anonymous', 'login failed', 'user', ?2, ?3)",
-                    params![f.first, target, detail],
-                )?;
-                Ok(tx.last_insert_rowid())
-            }
+            None => audit::append(
+                tx,
+                f.first,
+                "anonymous",
+                "login failed",
+                "user",
+                target,
+                None,
+                &detail,
+            ),
         })?;
         (f.id, f.shown) = (Some(id), f.n);
         Ok(())
@@ -1494,15 +1499,20 @@ impl Auth {
     /// row the database does not take (busy, disk full) is in the
     /// server's log instead, as one of a deleted repository's is
     /// ([`pkgpod_proto::host::Host::audit_in`]): no action goes
-    /// unrecorded, and what was done is neither undone nor refused.
+    /// unrecorded, and what was done is neither undone nor refused. The
+    /// row is chained to the one before ([`audit::append`]).
     pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &str) {
+        let kind = audit_kind(action);
         let wrote = self.db.write(|tx| {
-            tx.execute(
-                "INSERT INTO audit (time, actor, action, kind, target, repo, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5,
-                         CASE ?4 WHEN 'repo' THEN (SELECT id FROM repos WHERE name = ?5) END, ?6)",
-                params![now(), actor, action, audit_kind(action), target, detail],
-            )
+            let repo: Option<i64> = if kind == "repo" {
+                tx.query_row("SELECT id FROM repos WHERE name = ?1", [target], |r| {
+                    r.get(0)
+                })
+                .optional()?
+            } else {
+                None
+            };
+            audit::append(tx, now(), actor, action, kind, target, repo, detail)
         });
         if let Err(e) = wrote {
             not_in_log(actor, action, target, detail, &e);
@@ -1513,13 +1523,9 @@ impl Auth {
     /// id `repo`, there or deleted (its delete's own row): [`Auth::audit`]
     /// for a repository its caller holds.
     pub fn audit_repo(&self, actor: &str, action: &str, repo: i64, name: &str, detail: &str) {
-        let wrote = self.db.write(|tx| {
-            tx.execute(
-                "INSERT INTO audit (time, actor, action, kind, target, repo, detail)
-                 VALUES (?1, ?2, ?3, 'repo', ?4, ?5, ?6)",
-                params![now(), actor, action, name, repo, detail],
-            )
-        });
+        let wrote = self
+            .db
+            .write(|tx| audit::append(tx, now(), actor, action, "repo", name, Some(repo), detail));
         if let Err(e) = wrote {
             not_in_log(actor, action, name, detail, &e);
         }
@@ -1579,7 +1585,7 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         "listener" | "listener delete" => "listener",
         "key import" | "key generate" | "key default" | "key delete" => "key",
         "storage" | "storage delete" => "storage",
-        "settings" | "gc" | "jobs pruned" => "server",
+        "settings" | "gc" | "jobs pruned" | "audit pruned" => "server",
         _ => "repo",
     }
 }

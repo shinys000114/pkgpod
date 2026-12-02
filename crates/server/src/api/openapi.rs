@@ -614,6 +614,10 @@ fn schemas() -> Value {
                         json!({"type": "integer", "minimum": 0, "maximum": 3650, "description": "Days ended jobs and their logs are kept (default 90; 0: all kept); each repository's newest ten stay whatever their age. Pruned daily."}),
                     ),
                     (
+                        "audit_days",
+                        json!({"type": "integer", "minimum": 0, "maximum": 3650, "description": "Days audit rows are kept (default 0: all kept). Pruned daily, once the daily check finds their hash chain whole; the newest row always stays, and the last one pruned is where the chain starts."}),
+                    ),
+                    (
                         "syncs_per_storage",
                         json!({"type": "integer", "minimum": 0, "maximum": 64, "description": "Mirror syncs that run at once on one storage (default 2; 0: no limit); others wait, queued."}),
                     ),

@@ -1265,3 +1265,86 @@ fn storage_f27_a_storage_not_mounted_is_offline_alone() {
     assert_eq!(code(&s, "/all/hello.txt"), 200);
     assert_eq!(storage_of(&s, "hdd")["offline"], json!(null));
 }
+
+/// B15: every audit row is chained to the one before by its hash.
+/// `admin check`, and the daily run (its log, `/metrics` for server
+/// admins), find a row changed by hand and name it; a broken chain is
+/// not pruned. The export carries each row's kind, repository and hash.
+#[test]
+fn audit_chain_check_names_a_changed_row() {
+    let s = Server::start();
+    s.add_repo("hello files");
+    s.add_user("dev", &[("hello", "write")]);
+    upload_text(&s, "hello", "hello.txt", "hello");
+    let (ok, out) = s.admin(&["check"]);
+    assert!(
+        ok && out.contains(" audit rows") && out.ends_with("ok\n"),
+        "{out}"
+    );
+    let db = || {
+        let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        c
+    };
+    let (id, detail): (i64, String) = db()
+        .query_row(
+            "SELECT id, detail FROM audit WHERE action = 'upload' AND target = 'hello'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let set = |d: &str| {
+        let q = "UPDATE audit SET detail = ?1 WHERE id = ?2";
+        db().execute(q, rusqlite::params![d, id]).unwrap();
+    };
+    set("acme-1.0.0.txt");
+    let (ok, out) = s.admin(&["check"]);
+    let said = format!("problem: audit row {id}: its hash does not follow");
+    assert!(!ok && out.contains(&said), "{out}");
+    // Rows written meanwhile go on from it.
+    s.add_user("ops", &[]);
+    let out = s.pkgpod("settings --audit-days 1");
+    assert!(out.contains("audit_days = 1"), "{out}");
+    let rows = || -> i64 {
+        db().query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))
+            .unwrap()
+    };
+    let n = rows();
+    let out = s.pkgpod("cleanup");
+    let said = format!("(audit log): failed audit row {id}: its hash");
+    assert!(
+        out.contains(&said) && out.contains("no row pruned"),
+        "{out}"
+    );
+    let pw = admin_password(&s);
+    let metrics = |auth| get(&format!("{}/metrics", s.api), auth).1;
+    let m = metrics(Some(("admin", pw.as_str())));
+    assert!(m.contains("\npkgpod_audit_chain_broken 1\n"), "{m}");
+    assert!(!metrics(None).contains("pkgpod_audit_chain"));
+    assert!(rows() >= n, "none pruned");
+
+    set(&detail);
+    let (ok, out) = s.admin(&["check"]);
+    assert!(ok, "{out}");
+    let out = s.pkgpod("cleanup");
+    assert!(out.contains("(audit log): nothing "), "{out}");
+    let m = metrics(Some(("admin", pw.as_str())));
+    assert!(m.contains("\npkgpod_audit_chain_broken 0\n"), "{m}");
+
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", "--audit", dump.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    let text = std::fs::read_to_string(dump.join("audit.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let up = rows.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(
+        (&up["kind"], &up["detail"]),
+        (&json!("repo"), &json!(detail))
+    );
+    assert!(up["repo"].is_i64(), "{up}");
+    let hashed = |r: &serde_json::Value| r["hash"].as_str().is_some_and(|h| h.len() == 64);
+    assert!(rows.iter().all(hashed), "{text}");
+}

@@ -2156,6 +2156,7 @@ pub fn run(
             downloads_days,
             syncs_per_storage,
             jobs_days,
+            audit_days,
             console_url,
             ci_action,
             upstream_allow,
@@ -2165,6 +2166,7 @@ pub fn run(
             let v = if downloads_days.is_some()
                 || syncs_per_storage.is_some()
                 || jobs_days.is_some()
+                || audit_days.is_some()
                 || console_url.is_some()
                 || ci_action.is_some()
                 || upstream_allow.is_some()
@@ -2203,6 +2205,9 @@ pub fn run(
                 if let Some(d) = jobs_days {
                     b.insert("jobs_days".into(), json!(d));
                 }
+                if let Some(d) = audit_days {
+                    b.insert("audit_days".into(), json!(d));
+                }
                 c.send(Method::PATCH, "/api/v1/settings", &Value::Object(b))?
             } else {
                 c.get("/api/v1/settings")?
@@ -2211,6 +2216,7 @@ pub fn run(
                 println!("downloads_days = {}", s(&v["downloads_days"]));
                 println!("syncs_per_storage = {}", s(&v["syncs_per_storage"]));
                 println!("jobs_days = {}", s(&v["jobs_days"]));
+                println!("audit_days = {}", s(&v["audit_days"]));
                 println!("schedules_paused = {}", v["schedules_paused"] == true);
                 println!("console_url = {}", v["console_url"].as_str().unwrap_or(""));
                 println!("ci_action = {}", v["ci_action"].as_str().unwrap_or(""));

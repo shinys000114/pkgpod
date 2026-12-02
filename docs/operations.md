@@ -130,6 +130,7 @@ What is in the database, and the commands that change it:
 | Download statistics kept | `pkgpod settings --downloads-days <n>` | Server |
 | Syncs at once per storage | `pkgpod settings --syncs-per-storage <n>` | Server, Storages |
 | Jobs and logs kept | `pkgpod settings --jobs-days <n>` | Server, Garbage collection |
+| Audit rows kept | `pkgpod settings --audit-days <n>` (see [The audit log](#the-audit-log)) | - |
 | What fetches from elsewhere may reach, the proxy they go through | `pkgpod settings --upstream-allow <list> --egress-proxy <url>` (see [Fetches from elsewhere](#fetches-from-elsewhere)) | - |
 | Users, teams, rights | `pkgpod user`, `pkgpod team`, `pkgpod grant` | Users & teams; a repository's members |
 | Tokens | `pkgpod token list\|create\|delete` | Account & tokens |
@@ -681,7 +682,9 @@ taken first) and goes into a directory that is not there or is empty
   rules go by) and, for a proxy, `cache.jsonl` (each row with the fetch
   it came from);
 - with `--downloads` and `--audit`, the download counts and the audit
-  log; `DUMP.json`, written last, says what the dump holds.
+  log (each row with its id, kind, repository id and hash: see [The
+  audit log](#the-audit-log)); `DUMP.json`, written last, says what
+  the dump holds.
 
 Left out on purpose: sessions, jobs and their logs, versions before the
 current one and labels on them (listed as warnings), uploads under way
@@ -795,7 +798,8 @@ its time is past.
 ```sh
 pkgpod gc --dry-run              # what would go
 pkgpod gc --grace-hours 1
-sudo -u pkgpod pkgpod admin check          # every version readable, every file there
+sudo -u pkgpod pkgpod admin check          # every version readable, every file there,
+                                           # the audit log's hash chain whole
 sudo -u pkgpod pkgpod admin check --deep   # and every file's sha256
 ```
 
@@ -953,6 +957,43 @@ sync as stopped, and its Jobs filter has stopped jobs and republishes.
 `/metrics` has each repository's stopped jobs and the jobs that ran
 them again (`pkgpod_jobs_stopped`, `pkgpod_jobs_retried`).
 
+## The audit log
+
+Every change is a row of the audit log: when, who, what and to what.
+Server admins have the newest on the console's Server page and from
+`GET /api/v1/audit` (the last 500); a repository's writers have its
+own rows in its Activity tab. Rows are kept for `audit_days` (default
+0: every row is kept):
+
+```sh
+pkgpod settings --audit-days 400   # 0: keep all
+```
+
+The daily run then removes the older rows, oldest first up to the
+first row young enough (a failed login's row has the time of its
+first failure), never the newest, and adds an `audit pruned` row.
+
+Each row's hash is chained to the row before it: the sha256 of that
+row's hash and this row's fields (id, time, actor, action, kind,
+target, repository id, detail), written in the transaction that adds
+the row. A row changed afterwards, or one removed from between
+others, no longer follows from the row before it. `pkgpod admin check`
+checks the whole chain and names the first row that does not hold
+(and exits 1); the daily run checks it too, logs a break as an error,
+and prunes nothing while the chain is broken; `/metrics` gives server
+admins `pkgpod_audit_chain_broken` (1 when the last check found a
+break) and `pkgpod_audit_chain_checked_timestamp_seconds`. A prune
+keeps the last removed row's id and hash as where the chain starts,
+so the rows kept still check; the first row ever follows 32 zero
+bytes. A failed-login row counts its hour's failures as they come, so
+its detail changes: its hash covers its other fields.
+
+The chain is no signature: who may write the database may write a
+whole new chain. It shows rows changed by hand (with `sqlite3`, say).
+To keep the log beyond the server's reach, export it now and then
+(`pkgpod admin export --audit` writes each row with its kind,
+repository id and hash) and keep the copies elsewhere.
+
 ## Monitoring
 
 `/metrics` on the management listener, in Prometheus' text format:
@@ -967,6 +1008,10 @@ them again (`pkgpod_jobs_stopped`, `pkgpod_jobs_retried`).
 - `pkgpod_jobs_stopped` and `pkgpod_jobs_retried` (a repository's jobs
   kept that the server stopped under, and that ran one again);
 - `pkgpod_proxy_cache_bytes`;
+- to server admins, `pkgpod_storage_offline{storage}`,
+  `pkgpod_audit_chain_broken` and
+  `pkgpod_audit_chain_checked_timestamp_seconds` (once the daily run
+  checked the audit log);
 - `pkgpod_served_files_total`, `pkgpod_downloads_total` (counters since
   the process started).
 

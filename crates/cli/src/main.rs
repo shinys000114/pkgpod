@@ -400,6 +400,9 @@ pub(crate) enum Cmd {
         /// Days ended jobs and their logs are kept (0: all).
         #[arg(long)]
         jobs_days: Option<i64>,
+        /// Days audit rows are kept (0: all, the default).
+        #[arg(long)]
+        audit_days: Option<i64>,
         /// The console's public address (https://pkg.example.org), named in
         /// the CLI's install script and CI examples; "" clears it.
         #[arg(long)]
@@ -511,8 +514,9 @@ enum AdminCmd {
         keep_listeners: bool,
     },
     /// Check that every version can be read whole and every blob it
-    /// names is in the store (with --deep, with its sha256); exits 1 on
-    /// problems. Safe while the server runs.
+    /// names is in the store (with --deep, with its sha256), and that
+    /// the audit log's hash chain holds (its first row changed, or after
+    /// one removed); exits 1 on problems. Safe while the server runs.
     Check {
         /// Each blob's sha256 too (reads them all).
         #[arg(long)]
@@ -750,13 +754,15 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                 .engine
                 .check(deep)
                 .map_err(|e| client::CliError::other(e.to_string()))?;
+            let audit = pkgpod_server::auth::audit::verify(&app.db).map_err(err)?;
             println!(
-                "{} repositories, {} versions, {} tree objects, {} blobs{}",
+                "{} repositories, {} versions, {} tree objects, {} blobs{}; {} audit rows",
                 rep.repos,
                 rep.versions,
                 rep.objects,
                 rep.blobs,
-                if deep { " (hashed)" } else { "" }
+                if deep { " (hashed)" } else { "" },
+                audit.rows
             );
             for p in &rep.problems {
                 println!("problem: {p}");
@@ -764,11 +770,14 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             if rep.more() > 0 {
                 println!("... and {} more", rep.more());
             }
-            if !rep.ok() {
-                return Err(client::CliError::other(format!(
-                    "{} problem(s) found",
-                    rep.total
-                )));
+            // The audit log's hash chain: its first row that does not
+            // follow from the one before.
+            if audit.broken.is_some() {
+                println!("problem: {}", audit.said());
+            }
+            let total = rep.total + usize::from(audit.broken.is_some());
+            if total > 0 {
+                return Err(client::CliError::other(format!("{total} problem(s) found")));
             }
             println!("ok");
         }

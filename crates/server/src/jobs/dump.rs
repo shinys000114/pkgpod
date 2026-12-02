@@ -43,7 +43,8 @@
 //! repos/<name>/cache.jsonl  a proxy's cache, a line per row (with the
 //!                           fetch it came from: seq, gen)
 //! downloads.jsonl           with --downloads
-//! audit.jsonl               with --audit (kept, not imported)
+//! audit.jsonl               with --audit (kept, not imported): each row
+//!                           with its kind, repository id and hash
 //! blobs/<aa>/<sha256>       with --blobs link|copy: the blobs named
 //! ```
 
@@ -507,7 +508,9 @@ pub fn export(
         let mut l = Lines::create(to.join("audit.jsonl"))?;
         each(
             &c,
-            "SELECT time, actor, action, target, detail FROM audit ORDER BY id",
+            "SELECT id, time, actor, action, kind, target, repo, detail,
+                    CASE WHEN hash IS NOT NULL THEN lower(hex(hash)) END AS hash
+             FROM audit ORDER BY id",
             [],
             &mut |m| l.push(&m),
         )?;
@@ -907,13 +910,13 @@ pub(super) mod tests {
                      INSERT INTO host_pages (host, title, header, footer, updated, actor)
                        VALUES ('pkgs.example.invalid', 'Packages', '# Hello', '', 3, 'admin');
                      INSERT INTO downloads (repo, day, name, version, n) VALUES ('tree', 20000, 'c.txt', '', 4);
-                     INSERT INTO audit (time, actor, action, kind, target, detail) VALUES (5, 'admin', 'test', 'repo', 'x', '');
                      INSERT INTO settings (name, value) VALUES
                        ('upstream_allow', '*.corp.example.invalid, 10.20.0.0/16'),
                        ('egress_proxy', 'http://proxy.example.invalid:3128/');",
                 )
             })
             .unwrap();
+        app.auth.audit("admin", "test", "x", "");
         app.keys
             .generate("main", "Test <test@example.invalid>", false)
             .unwrap();
@@ -1123,7 +1126,13 @@ pub(super) mod tests {
                 .any(|l| l["name"] == "default")
         );
         assert_eq!(lines(&to.join("downloads.jsonl")).len(), 1);
-        assert!(!lines(&to.join("audit.jsonl")).is_empty());
+        let audit = lines(&to.join("audit.jsonl"));
+        assert!(!audit.is_empty());
+        for k in ["id", "kind", "repo", "hash"] {
+            assert!(audit.iter().all(|l| l.contains_key(k)), "{k}: {audit:?}");
+        }
+        let chained = |l: &Map<String, Value>| l["hash"].as_str().is_some_and(|h| h.len() == 64);
+        assert!(audit.iter().any(chained), "{audit:?}");
         let storages = json_file(&to.join("storages.json"));
         assert!(
             storages

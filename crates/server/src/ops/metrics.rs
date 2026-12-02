@@ -103,6 +103,21 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
             let off = u8::from(s.offline.is_some());
             o.line("pkgpod_storage_offline", &[("storage", &s.name)], off);
         }
+        // What the daily run last found of the audit log's hash chain.
+        if let Some((at, broken)) = crate::auth::audit::last_check(&app.db) {
+            o.help(
+                "pkgpod_audit_chain_broken",
+                "gauge",
+                "1 if the daily check found an audit row changed, or one removed before it (the server's log names it).",
+            );
+            o.line("pkgpod_audit_chain_broken", &[], u8::from(broken > 0));
+            o.help(
+                "pkgpod_audit_chain_checked_timestamp_seconds",
+                "gauge",
+                "When the daily run last checked the audit log's hash chain.",
+            );
+            o.line("pkgpod_audit_chain_checked_timestamp_seconds", &[], at);
+        }
     }
     o.help(
         "pkgpod_repository_packages",

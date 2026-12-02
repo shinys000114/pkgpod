@@ -360,9 +360,10 @@ pub fn propose(app: &App, r: &RepoInfo, actor: &str) -> Result<Proposal> {
     })
 }
 
-/// The daily run: every repository with rules, applied unless more would
-/// go than its cleanup_max (then held, and audited, for review). Returns
-/// what happened to each.
+/// The daily run: old jobs pruned, the audit log checked and pruned
+/// ([`crate::auth::audit::daily`]), then every repository with rules,
+/// applied unless more would go than its cleanup_max (then held, and
+/// audited, for review). Returns what happened to each.
 pub fn daily(app: &App) -> Vec<Value> {
     let mut out = Vec::new();
     // Ended jobs past jobs_days, and their logs.
@@ -390,6 +391,8 @@ pub fn daily(app: &App) -> Vec<Value> {
             out.push(json!({"repo": "(job logs)", "state": "failed", "detail": e.to_string()}))
         }
     }
+    // The audit log's chain checked, and its rows past audit_days.
+    out.push(crate::auth::audit::daily(app, pkgpod_base::now()));
     let Ok(repos) = app.engine.repos() else {
         return out;
     };
