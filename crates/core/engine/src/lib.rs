@@ -24,7 +24,7 @@ mod storage;
 pub use engine::{CatalogRow, Engine, Found, NewRepo, Outcome, Plan, Trust, Version};
 pub use format::{Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload};
 pub use gc::{GRACE, GcReport};
-pub use group::{Leave, Left, Listed, read_members};
+pub use group::{Leave, Left, Listed, Via, read_members};
 pub use storage::{MARK, Storage};
 pub use tree::{Change, Edit, Entry, Objects};
 

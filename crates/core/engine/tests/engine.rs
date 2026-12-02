@@ -2143,3 +2143,76 @@ fn deploy_member_is_the_group_s_first_and_hosted() {
     assert_eq!(deploy_of(&e, "gi"), None);
     assert_eq!(e.repo("gi").unwrap().settings["deploy"], "h");
 }
+
+/// A write made through group g to its deploy member d takes no name
+/// new to d that g has from another member: one another hosted member
+/// has held, or a proxy member keeps other than as a miss (its row
+/// read by the format's key, `Bar-X` as `bar-x`), by the format's key
+/// of it (`FOO` as `foo`); refused, it leaves d as it was, and again.
+/// What g lets through (its reserve or release), what d has held, and
+/// any name written to d itself, not through g, are not refused; nor
+/// is a name no member has. Once g deploys elsewhere, a write through
+/// it to d is refused.
+#[test]
+fn deploy_guard_takes_no_name_the_group_has_from_another_member() {
+    let (_d, e) = engine();
+    hosted(&e, "d");
+    hosted(&e, "h");
+    proxy(&e, "px");
+    group_deploying(&e, "g", &["d", "h", "px"], "d").unwrap();
+    upload(&e, "h", "a/foo_1.0", "foo");
+    upload(&e, "h", "a/rel_1.0", "rel");
+    for (path, kind, name) in [
+        ("bar", CacheKind::File, "Bar-X"),
+        ("baz", CacheKind::Miss, "baz"),
+    ] {
+        let mut row = answer(path, kind, name, 1);
+        row.name = name.into();
+        e.cache_put("px", &row).unwrap();
+    }
+    let g = e.repo("g").unwrap();
+    // As g's release lets through.
+    let lets = |g: &pkgpod_engine::RepoInfo, k: &str| g.setting_str("description") == k;
+    let via = pkgpod_engine::Via {
+        group: &g,
+        lets: &lets,
+    };
+    let put = |path: &str, via: Option<&pkgpod_engine::Via>| {
+        let d = e.repo("d").unwrap();
+        let (sha256, size) = d.store().put_bytes(path.as_bytes()).unwrap();
+        e.change_via(&d, "test", via, |_, ed| {
+            ed.put(path, Entry::blob(sha256, size, Value::Null))?;
+            Ok(format!("added {path}"))
+        })
+    };
+    let at = |e: &Engine| e.repo("d").unwrap().current;
+    let before = at(&e);
+    for path in ["a/FOO_2.0", "a/FOO_2.0", "a/bar-x_1.0"] {
+        let err = put(path, Some(&via)).unwrap_err();
+        let Error::Conflict(m) = &err else {
+            panic!("{path}: {err:?}");
+        };
+        let name = path[2..].split('_').next().unwrap();
+        let want = format!(
+            "{name}: group g has this name from another of its members, so a publish through g does not take it; g lets one through where it reserves or releases the name (its reserve and release settings)"
+        );
+        assert_eq!(m, &want, "{path}");
+        assert_eq!(at(&e), before, "{path}");
+        assert_eq!(held(&e, "d"), Vec::<String>::new(), "{path}");
+    }
+    // A miss, and a name no member has.
+    put("a/baz_1.0", Some(&via)).unwrap();
+    put("a/new_1.0", Some(&via)).unwrap();
+    // What g lets through.
+    e.update_settings("g", &json!({"description": "rel"}))
+        .unwrap();
+    put("a/rel_1.0", Some(&via)).unwrap();
+    // Written to d itself, then held there.
+    put("a/foo_2.0", None).unwrap();
+    put("a/foo_3.0", Some(&via)).unwrap();
+    assert_eq!(held(&e, "d"), ["baz", "foo", "new", "rel"]);
+    // g deploys to d no more.
+    e.update_settings("g", &json!({"deploy": ""})).unwrap();
+    let err = put("a/new_2.0", Some(&via)).unwrap_err().to_string();
+    assert_eq!(err, "g no longer publishes to d: send it again");
+}

@@ -289,8 +289,8 @@ pub trait Format: Send + Sync {
     /// Whether a group of this format may have a deploy member (its
     /// `deploy`): its first member, hosted, that the writes made
     /// through the group go to. Only a format whose every write of a
-    /// request passes that request's writer may: what is written
-    /// through the group then passes one place.
+    /// request passes that request's writer may, as the group's guard
+    /// is there ([`crate::group::Via`]).
     fn deploys(&self) -> bool {
         false
     }

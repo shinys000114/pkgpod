@@ -781,7 +781,7 @@ impl Engine {
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
-        let v = self.commit_locked(r, base, root, summary, actor, force)?;
+        let v = self.commit_locked(r, base, root, summary, actor, force, None)?;
         drop(g);
         if v.is_some() {
             self.bump();
@@ -790,7 +790,11 @@ impl Engine {
         Ok(v)
     }
 
-    /// [`Engine::commit`] with the repository's lock held.
+    /// [`Engine::commit`] with the repository's lock held; `via`, a
+    /// write through a group to its deploy member, guarded
+    /// ([`group::Via`]): read with the lock held, checked in the
+    /// transaction that writes the version.
+    #[allow(clippy::too_many_arguments)]
     fn commit_locked(
         &self,
         r: &RepoInfo,
@@ -799,6 +803,7 @@ impl Engine {
         summary: &str,
         actor: &str,
         force: bool,
+        via: Option<&group::Via>,
     ) -> Result<Option<Version>> {
         // Re-read under the lock.
         let r = &{
@@ -859,6 +864,7 @@ impl Engine {
             return Ok(None);
         }
         let changes = self.objects.diff(&prev_root, &root)?;
+        let guard = via.map(|v| self.guard_of(v, r)).transpose()?;
         let id = self.db.write(|tx| {
             // With the writer held, so no delete comes between (one by
             // another process included): the repository is still the
@@ -915,6 +921,9 @@ impl Engine {
                         r.id, c.path, it.name, it.version, it.extra, sha, size, created
                     ])?;
                     if let Some(key) = f.name_key(&it.name).filter(|k| !k.is_empty()) {
+                        if let Some(g) = &guard {
+                            g.check(tx, r.id, &it.name, &key, f.as_ref())?;
+                        }
                         held.execute(params![r.id, key, created])?;
                     }
                 }
@@ -1030,6 +1039,20 @@ impl Engine {
         actor: &str,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
     ) -> Result<Outcome> {
+        self.change_via(r, actor, None, f)
+    }
+
+    /// [`Engine::change`], of a write made through a group to its
+    /// deploy member `r` where `via` says so: guarded as it is committed
+    /// ([`group::Via`]), refused ([`Error::Conflict`]) where it takes a
+    /// name the group has from another member.
+    pub fn change_via(
+        &self,
+        r: &RepoInfo,
+        actor: &str,
+        via: Option<&group::Via>,
+        f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
+    ) -> Result<Outcome> {
         if !r.kind.versioned() {
             return Err(Error::Invalid(format!(
                 "{} is a {}: it cannot be changed",
@@ -1045,7 +1068,7 @@ impl Engine {
         // version, the changes queued before this one made.
         let r = &self.still(r)?;
         let p = self.preview_of(r, actor, f)?;
-        let v = self.commit_locked(r, p.base, p.root, &p.summary, actor, false)?;
+        let v = self.commit_locked(r, p.base, p.root, &p.summary, actor, false, via)?;
         drop(g);
         if v.is_some() {
             self.bump();

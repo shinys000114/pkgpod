@@ -19,14 +19,16 @@
 //!
 //! A group may have a deploy member (its `deploy`): its first member,
 //! hosted, that the writes made through the group go to
-//! ([`Engine::deploy_of`]). A member that leaves the group stops being
-//! its deploy member.
+//! ([`Engine::deploy_of`]). Such a write is guarded ([`Via`]): it takes
+//! no name new to the member that the group has from another member,
+//! unless the group reserves or releases it. A member that leaves the
+//! group stops being its deploy member.
 
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
 use crate::engine::Engine;
-use crate::format::RepoInfo;
+use crate::format::{Format, RepoInfo};
 use crate::{Error, Kind, Result};
 
 /// What a group keeps of a member that leaves it, taken out by a change
@@ -311,6 +313,126 @@ pub(crate) fn drop_deploy_gone(was: &Value, now: &mut Value) {
     let d = deploy_setting(now).to_string();
     if !d.is_empty() && deploy_setting(was) == d && !listed(now).contains(&d) {
         now["deploy"] = Value::from("");
+    }
+}
+
+/// A write made through group `group` to its deploy member
+/// ([`Engine::change_via`]): it takes no name, by its canonical key
+/// ([`crate::Format::name_key`]), that is new to the member while the
+/// group has it from another of its members (another hosted member has
+/// held it: its `names` rows; a proxy member has it cached, as other
+/// than a miss), unless the group lets it through (`lets`: it reserves
+/// or releases it). The group is read again as the write is made: one
+/// that has since been deleted, or that no longer deploys to the
+/// member, takes the write no more. Only what is written through the
+/// group is guarded: a publish to the member itself is not, and the
+/// guard asks no upstream.
+pub struct Via<'a> {
+    /// The group, as the request found it.
+    pub group: &'a RepoInfo,
+    /// Whether the group, as it is when the write is made (its patterns
+    /// in the form its format's keys give names), lets canonical key `k`
+    /// be published new through it whatever its other members have: it
+    /// reserves or releases `k`.
+    pub lets: &'a (dyn Fn(&RepoInfo, &str) -> bool + Sync),
+}
+
+/// What a write through a group checks as it is committed
+/// ([`Via`]), read as the write is made.
+pub(crate) struct Guard<'a> {
+    /// The group as it is.
+    group: RepoInfo,
+    /// Its other hosted members (ids).
+    hosted: Vec<i64>,
+    /// Its proxy members (ids).
+    proxies: Vec<i64>,
+    lets: &'a (dyn Fn(&RepoInfo, &str) -> bool + Sync),
+}
+
+impl Engine {
+    /// The guard of write `via` to `member`, the group's deploy member:
+    /// the group read again, with the members it reads now.
+    pub(crate) fn guard_of<'a>(&self, via: &Via<'a>, member: &RepoInfo) -> Result<Guard<'a>> {
+        let gone = || {
+            Error::Conflict(format!(
+                "{} no longer publishes to {}: send it again",
+                via.group.name, member.name
+            ))
+        };
+        let g = match self.repo(&via.group.name) {
+            Ok(g) if g.id == via.group.id => g,
+            Ok(_) | Err(Error::NotFound(_)) => return Err(gone()),
+            Err(e) => return Err(e),
+        };
+        if self.deploy_of(&g).map(|d| d.id) != Some(member.id) {
+            return Err(gone());
+        }
+        let ms = read_members(&g, |m| self.repo(m).ok(), |r| r);
+        Ok(Guard {
+            hosted: ms
+                .iter()
+                .filter(|m| m.kind == Kind::Hosted && m.id != member.id)
+                .map(|m| m.id)
+                .collect(),
+            proxies: ms
+                .iter()
+                .filter(|m| m.kind == Kind::Proxy)
+                .map(|m| m.id)
+                .collect(),
+            group: g,
+            lets: via.lets,
+        })
+    }
+}
+
+impl Guard<'_> {
+    /// Checks that `member` (its id) may take package `name`, of
+    /// canonical key `key` in format `f`, in transaction `tx`, before
+    /// its `names` row is written: a key it has held already is not
+    /// new to it.
+    pub(crate) fn check(
+        &self,
+        tx: &Transaction,
+        member: i64,
+        name: &str,
+        key: &str,
+        f: &dyn Format,
+    ) -> Result<()> {
+        let mut has = tx.prepare_cached("SELECT 1 FROM names WHERE repo = ?1 AND name = ?2")?;
+        if has.exists(params![member, key])? || (self.lets)(&self.group, key) {
+            return Ok(());
+        }
+        let mut elsewhere = false;
+        for h in &self.hosted {
+            if has.exists(params![h, key])? {
+                elsewhere = true;
+                break;
+            }
+        }
+        // A proxy keeps a name as its client asked for it (cargo's, of
+        // `-` or `_`): its rows are read by what their names fold to,
+        // then by the format's key of each.
+        let fold = |n: &str| n.to_ascii_lowercase().replace('-', "_");
+        let mut cached = tx.prepare_cached(
+            "SELECT name FROM cache WHERE repo = ?1 AND kind != 'miss'
+             AND lower(replace(name, '-', '_')) = ?2",
+        )?;
+        for p in &self.proxies {
+            if elsewhere {
+                break;
+            }
+            let names = cached
+                .query_map(params![p, fold(key)], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            elsewhere = names.iter().any(|n| f.name_key(n).as_deref() == Some(key));
+        }
+        if elsewhere {
+            let g = &self.group.name;
+            return Err(Error::Conflict(format!(
+                "{name}: group {g} has this name from another of its members, so a publish through {g} does not take it; {g} lets one through where it reserves or releases the name (its reserve and release settings)"
+            )));
+        }
+        Ok(())
     }
 }
 
