@@ -177,9 +177,10 @@ for, and keeps them. A release's files are kept for good (until
 evicted); `maven-metadata.xml` and a SNAPSHOT's files are asked for
 again when older than `metadata_minutes`, and while the upstream cannot
 be reached, what was kept is served. A file is checked against the
-`.sha1` beside it upstream, which is read and kept as a request for it
-would be; a checksum is read up to 4 KiB, and a `.sha1` larger than
-that checks nothing.
+`.sha1` beside it upstream: the one a request for it kept, else read
+from the upstream and kept nowhere (a request for it asks again); a
+checksum is read up to 4 KiB, and a `.sha1` larger than that checks
+nothing.
 
 | Setting | Default | |
 |---------|---------|-|
