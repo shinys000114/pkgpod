@@ -124,8 +124,8 @@ fn dl_url(dl: &str, file: &str, name: &str, version: &str, cksum: &str) -> Strin
 /// once it reads the config), as does cargo search, which a group
 /// answers (a proxy has none); a publish there each refuses in its own
 /// words. `auth` (required) unless it is public, and a group every
-/// member it lists too: else an anonymous caller is refused, or reads a
-/// group's public members only, and cargo is to send its token.
+/// member it lists too: else an anonymous caller is refused, and cargo
+/// is to send its token.
 pub fn config(base: &str, auth: bool, h: &HeaderMap, head: bool) -> Response {
     let doc = json!({
         "dl": format!("{base}api/v1/crates"),

@@ -32,10 +32,12 @@ longest prefix of the name:
   the image names (`registry.example.org/team/app:1.0`); the path must
   be image name components (lowercase).
 
-A name no repository holds is answered as a private repository is to
+Where `/v2/` is the registry's and no other address covers the path, a
+name no repository holds is answered as a private repository is to
 who may not read it, so that the two are not told apart: an anonymous
 client is asked to log in (401), one that logged in is told
-`NAME_UNKNOWN` (404).
+`NAME_UNKNOWN` (404). On a host whose root is another format's
+repository, such a name goes to that repository instead.
 
 Over plain http, docker needs the host in `insecure-registries`.
 
