@@ -198,9 +198,11 @@ too.
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless
 pinned). At every proxy but an OCI one, requests for the same path at
-once share one fetch of it, which goes on when they leave. Documents
-that change upstream (a package's version list) are asked for again when
-older than `metadata_minutes`; while the upstream
+once share one fetch of it, which goes on when they leave; another
+`upstream` forgets what the proxy kept and stops its fetches from the
+old one, their clients answered at once (a 502, or a download cut
+short). Documents that change upstream (a package's version list) are
+asked for again when older than `metadata_minutes`; while the upstream
 is not there, the last one is served (an upstream that does not answer
 is waited for 5 seconds, and then not asked again for what is kept for
 a minute, or until its late answer comes, which is kept all the same
