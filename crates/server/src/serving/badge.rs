@@ -194,8 +194,9 @@ pub fn serve(
         crate::serving::private(&mut resp);
     }
     if if_none_match.is_some_and(|v| crate::serving::inm_matches(v, &etag)) {
-        *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        *resp.body_mut() = Body::empty();
+        // The 200's validators, Cache-Control and Vary, nothing of its
+        // body (its type, its sandbox).
+        return pkgpod_proto::reply::not_modified(resp).map(Body::new);
     }
     resp
 }

@@ -98,25 +98,23 @@ async fn resigned(
     let rel_s = rel.join("/");
     let etag = format!("\"{}\"", Digest::of(&body).hex());
     let fresh = inm.as_deref().is_some_and(|v| inm_matches(v, &etag));
-    let mut r = if fresh {
-        status(StatusCode::NOT_MODIFIED)
+    let len = body.len();
+    let mut r = if head || fresh {
+        Response::new(Body::empty())
     } else {
-        let len = body.len();
-        let mut r = if head {
-            Response::new(Body::empty())
-        } else {
-            Response::new(Body::from(body))
-        };
-        r.headers_mut()
-            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        r
+        Response::new(Body::from(body))
     };
     let h = r.headers_mut();
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(content_type(&rel_s)),
     );
     pkgpod_proto::cache::set(h, tree_class(&repo.format, &rel_s, false), StatusCode::OK);
     h.insert(header::ETAG, HeaderValue::from_str(&etag).expect("hex"));
+    if fresh {
+        // The 200's validators and Cache-Control, nothing of its body.
+        return Some(pkgpod_proto::reply::not_modified(r).map(Body::new));
+    }
     Some(r)
 }

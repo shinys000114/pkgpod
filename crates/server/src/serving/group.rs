@@ -709,14 +709,16 @@ async fn union_listing(
         .await
         .unwrap_or_default();
     let (etag, fresh) = tag_of(&page, h);
-    let r = if fresh {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else if head {
+    let r = if head || fresh {
         Response::from_parts(parts, Body::empty())
     } else {
         Response::from_parts(parts, Body::from(page))
     };
-    tagged(r, &etag)
+    let r = tagged(r, &etag);
+    if fresh {
+        return pkgpod_proto::reply::not_modified(r).map(Body::new);
+    }
+    r
 }
 
 /// The ETag of a document a group builds, of the `body` it sends, and

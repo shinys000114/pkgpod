@@ -6878,6 +6878,210 @@ fn cache_class_trees_keep_by_their_format() {
     }
 }
 
+/// A conditional GET of each kind of answer, of a tree, a format's
+/// document, a proxy, a group and a badge, with credentials and
+/// without: its 304 carries the GET's Cache-Control, ETag and Vary, and
+/// nothing of a body (no Content-Type, no Content-Length).
+#[test]
+fn cache_class_304_carries_the_get_s_headers() {
+    let s = Server::start();
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let admin = ("admin", pw.trim());
+    let c = reqwest::blocking::Client::new();
+    // A hosted files repository and a group of it.
+    for args in [
+        &[
+            "repo",
+            "create",
+            "fh",
+            "-f",
+            "files",
+            "-s",
+            "visibility=public",
+        ][..],
+        &["repo", "create", "fp", "-f", "files"][..],
+        &[
+            "repo",
+            "create",
+            "fg",
+            "-f",
+            "files",
+            "-k",
+            "group",
+            "-s",
+            "members=fh",
+            "-s",
+            "visibility=public",
+        ][..],
+        &[
+            "repo",
+            "create",
+            "js",
+            "-f",
+            "npm",
+            "-s",
+            "visibility=public",
+        ][..],
+        &[
+            "repo",
+            "create",
+            "crates",
+            "-f",
+            "cargo",
+            "-s",
+            "visibility=public",
+        ][..],
+    ] {
+        s.cli(args).unwrap();
+    }
+    for r in ["fh", "fp"] {
+        let put = c
+            .put(s.url(&format!("/{r}/docs/hello.txt")))
+            .basic_auth(admin.0, Some(admin.1))
+            .body("hello")
+            .send()
+            .unwrap();
+        assert_eq!(put.status().as_u16(), 201, "{r}");
+    }
+    // An npm package, its packument made per request.
+    let tgz = b"hello 1.0.0".to_vec();
+    let doc = json!({
+        "name": "hello",
+        "versions": {"1.0.0": {"name": "hello", "version": "1.0.0"}},
+        "dist-tags": {"latest": "1.0.0"},
+        "_attachments": {"hello-1.0.0.tgz": {"data": b64(&tgz), "length": tgz.len()}},
+    });
+    let put = c
+        .put(s.url("/js/hello"))
+        .basic_auth(admin.0, Some(admin.1))
+        .json(&doc)
+        .send()
+        .unwrap();
+    assert_eq!(put.status().as_u16(), 201);
+    // A mirror's tree, a re-signing mirror's own key, a proxy.
+    cache_class_mirror(
+        &s,
+        "dmir",
+        "deb",
+        &[("pool/main/h/hello_1.0_all.deb", "deb")],
+    );
+    s.cli(&["key", "generate", "ours", "acme <acme@example.invalid>"])
+        .unwrap();
+    let ring = s.cli(&["key", "public", "ours"]).unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "rmir",
+        "-k",
+        "mirror",
+        "-s",
+        "source=http://127.0.0.1:9/",
+        "-s",
+        "dists=x",
+        "-s",
+        "resign=true",
+        "-s",
+        "key=ours",
+        "-s",
+        &format!("keyring={ring}"),
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let port = stub_upstream_on(
+        0,
+        vec![
+            (
+                "/org/acme/hello/maven-metadata.xml".into(),
+                b"<metadata><groupId>org.acme</groupId></metadata>".to_vec(),
+            ),
+            (
+                "/org/acme/hello/1.0.0/hello-1.0.0.jar".into(),
+                b"JAR".to_vec(),
+            ),
+        ],
+    );
+    s.cli(&[
+        "repo",
+        "create",
+        "mp",
+        "-f",
+        "maven",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream=http://127.0.0.1:{port}/"),
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let ask = |path: &str, auth: bool, inm: Option<&str>| {
+        let mut r = c.get(s.url(path));
+        if auth {
+            r = r.basic_auth(admin.0, Some(admin.1));
+        }
+        if let Some(e) = inm {
+            r = r.header("if-none-match", e);
+        }
+        let r = r.send().unwrap();
+        let h = |k: &str| {
+            r.headers()
+                .get_all(k)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let said = (h("cache-control"), h("etag"), h("vary"));
+        let body = (h("content-type"), h("content-length"));
+        (r.status().as_u16(), said, body)
+    };
+    for (path, cc) in [
+        ("/fh/docs/hello.txt", "no-cache"),
+        ("/fp/docs/hello.txt", "no-cache"),
+        ("/fg/docs/", "no-cache"),
+        ("/fg/docs/hello.txt", "no-cache"),
+        ("/js/hello", "no-cache"),
+        ("/crates/index/config.json", "no-cache"),
+        ("/dmir/pool/main/h/hello_1.0_all.deb", "no-cache"),
+        ("/rmir/key.asc", "no-cache"),
+        ("/mp/org/acme/hello/maven-metadata.xml", "no-cache"),
+        (
+            "/mp/org/acme/hello/1.0.0/hello-1.0.0.jar",
+            "public, max-age=3600",
+        ),
+        ("/.well-known/pkgpod/badges/fh/status.svg", "no-cache"),
+    ] {
+        // A public repository's badge is the same to every caller, who
+        // ever asks; a private repository's files only with credentials.
+        let badge = path.starts_with("/.well-known/");
+        for auth in [false, true] {
+            let private = (auth && !badge) || path.starts_with("/fp/");
+            if path.starts_with("/fp/") && !auth {
+                continue;
+            }
+            let at = format!("{path} with credentials: {auth}");
+            let (st, ok, body) = ask(path, auth, None);
+            assert_eq!(st, 200, "{at}");
+            let want = if private && cc.starts_with("public") {
+                cc.replacen("public", "private", 1)
+            } else if private {
+                format!("private, {cc}")
+            } else {
+                cc.to_string()
+            };
+            assert_eq!(ok.0, want, "{at}");
+            assert!(!ok.1.is_empty(), "{at}: no ETag");
+            assert_eq!(ok.2.contains("Authorization"), private, "{at}: {}", ok.2);
+            assert!(!body.0.is_empty(), "{at}: no type");
+            let (st, not_modified, body) = ask(path, auth, Some(&ok.1));
+            assert_eq!(st, 304, "{at}");
+            assert_eq!(not_modified, ok, "{at}");
+            assert_eq!(body, (String::new(), String::new()), "{at}");
+        }
+    }
+}
+
 #[test]
 fn indexes_by_hash_stay_while_versions_change() {
     if !have("dpkg-deb") || !have("gpg") {
