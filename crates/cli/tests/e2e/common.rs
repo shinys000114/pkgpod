@@ -1742,3 +1742,36 @@ impl<'a> Browser<'a> {
         self.get(path).send().unwrap().text().unwrap()
     }
 }
+
+impl<'a> Reg<'a> {
+    /// A registry client of `s`, with token `tok` or none.
+    pub(crate) fn of(s: &Server, tok: Option<&'a str>) -> Reg<'a> {
+        Reg {
+            c: reqwest::blocking::Client::new(),
+            base: s.url(""),
+            tok,
+            host: None,
+        }
+    }
+
+    /// The status of a request `m` of `path`.
+    pub(crate) fn status(&self, m: reqwest::Method, path: &str) -> u16 {
+        self.req(m, path).send().unwrap().status().as_u16()
+    }
+
+    /// An image pushed as `name:tag`, of a `{}` config and `layer`: its
+    /// manifest, the manifest's digest and the layer's.
+    pub(crate) fn push_image(
+        &self,
+        name: &str,
+        tag: &str,
+        layer: &[u8],
+    ) -> (String, String, String) {
+        let cfg = self.blob(name, b"{}");
+        let l = self.blob(name, layer);
+        let m = image_manifest(&cfg, &[(&l, layer.len())], None);
+        let (st, digest) = self.manifest(name, tag, OCI_M, &m);
+        assert_eq!(st, 201, "{name}:{tag}: {digest}");
+        (m, digest, l)
+    }
+}
