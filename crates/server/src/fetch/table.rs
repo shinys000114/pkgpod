@@ -1830,6 +1830,59 @@ async fn fetch_a_files_flight_waits_a_minute_for_headers_and_each_part() {
     w.assert_empty();
 }
 
+/// A document that may be as large as a file (a maven SNAPSHOT's file,
+/// asked for again once old) is waited for as a file is: a minute for
+/// each part, with no cap on the whole. A slow one that keeps coming
+/// for longer than a document's minute is kept, cold or renewed (then
+/// what is kept is served meanwhile, and the flight goes on detached as
+/// a file's); one that stops is given up a minute after its last part,
+/// and nothing is kept.
+#[tokio::test(start_paused = true)]
+async fn fetch_snapshot_slow_a_document_as_large_as_a_file_has_no_cap() {
+    let w = world();
+    let jar = "org/acme/up/1.0-SNAPSHOT/up-1.0-SNAPSHOT.jar";
+    let snapshot = |path: &str| {
+        let mut m = meta(path);
+        m.limit = pkgpod_proto::rules::MAX_FILE;
+        m
+    };
+    assert!(uncapped(&snapshot(jar)));
+    assert!(!uncapped(&meta(jar)));
+    let gap = IDLE - Duration::from_secs(10);
+    let b = body(5 * 1024);
+    w.stub.queue([Reply::parts(&b, 1024, gap)]);
+    let t = Instant::now();
+    let row = fresh_row(w.ask(snapshot(jar)).await);
+    assert_eq!(t.elapsed(), 4 * gap);
+    assert!(t.elapsed() > WHOLE);
+    assert_eq!((row.kind, w.bytes(&row)), (CacheKind::Meta, b.clone()));
+
+    // One that stops.
+    let stops = "org/acme/up/1.0-SNAPSHOT/up-1.0-SNAPSHOT.pom";
+    w.stub
+        .queue([Reply::new(200).len(2048).part(&b[..1024]).then(Part::Hang)]);
+    let t = Instant::now();
+    let f = failed(w.ask(snapshot(stops)).await);
+    assert!(
+        matches!(f, Fault::Upstream(Failure::Unanswered, _)),
+        "{f:?}"
+    );
+    assert_eq!(t.elapsed(), IDLE);
+    assert!(w.fake.get(1, stops).is_none());
+
+    // Kept and old: what is kept is served after a few seconds, and the
+    // flight, left detached, keeps the new build.
+    tokio::time::advance(Duration::from_secs(1800)).await;
+    let newer: Vec<u8> = body(6 * 1024).into_iter().rev().collect();
+    w.stub.queue([Reply::parts(&newer, 1024, gap)]);
+    let old = stale_row(w.ask(snapshot(jar)).await);
+    assert_eq!(w.bytes(&old), b);
+    assert_eq!(w.c.census().detached, 1);
+    w.settle().await;
+    assert_eq!(w.bytes(&w.fake.get(1, jar).unwrap().row), newer);
+    w.assert_empty();
+}
+
 /// Flights hold across threads: many requests on a runtime of several,
 /// for a document and a file at once, some leaving, ask each once, and
 /// nothing is held after.

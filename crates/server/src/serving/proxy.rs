@@ -1755,6 +1755,41 @@ pub(crate) mod tests {
         assert!(classify("maven", &v(&["org", "ex", "app", "1.0", "other-1.0.jar"])).is_none());
     }
 
+    /// A maven SNAPSHOT's file is a document (asked for again once old)
+    /// that may be as large as a file: as a release's file, its fetch
+    /// has no cap on the whole, only on each wait for its next bytes,
+    /// so a slow upstream's is fetched at all. Metadata and checksums,
+    /// no larger than documents, are capped.
+    #[test]
+    fn maven_snapshot_slow_files_have_no_cap_on_the_whole() {
+        let (_d, app) = app();
+        let up = Upstream {
+            base: "http://127.0.0.1:9/".into(),
+            fallbacks: Vec::new(),
+            generation: 0,
+            ttl: 60,
+            exclude: Vec::new(),
+        };
+        let r = proxy_repo(&app, "snap", "maven", "http://127.0.0.1:9/");
+        let snap = "org/acme/up/1.0-SNAPSHOT";
+        let (file, meta) = (CacheKind::File, CacheKind::Meta);
+        for (path, kind, uncapped) in [
+            (format!("{snap}/up-1.0-SNAPSHOT.jar"), meta, true),
+            (format!("{snap}/up-1.0-20261202.120000-1.jar"), meta, true),
+            (format!("{snap}/up-1.0-SNAPSHOT.jar.sha1"), meta, false),
+            (format!("{snap}/maven-metadata.xml"), meta, false),
+            ("org/acme/up/maven-metadata.xml".into(), meta, false),
+            ("org/acme/up/1.0/up-1.0.jar".into(), file, true),
+        ] {
+            let rel: Vec<&str> = path.split('/').collect();
+            let a = classify("maven", &v(&rel)).unwrap();
+            let key = Key::get(r.id, 0, a.path.clone());
+            let w = want_of(&r, &up, &a, key, None).unwrap();
+            let got = (w.kind, crate::fetch::uncapped(&w));
+            assert_eq!(got, (kind, uncapped), "{path}");
+        }
+    }
+
     /// npm's packument and tarball of a package, a scoped one's too; a
     /// lone scope names no package (its upstream is not asked for it),
     /// and npm's own endpoints are not a package's.

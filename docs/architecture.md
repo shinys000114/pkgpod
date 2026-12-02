@@ -465,7 +465,8 @@ before it is asked. One fetch, a flight, runs for each key (proxy
 id, upstream generation, path, GET or HEAD), a task of the
 coordinator's: requests follow it, and one leaving does not end it. A
 file's flight no request follows goes on, eight for each proxy and 64
-in all at most. A flight takes a seq as it starts (microseconds, after
+in all at most, as does a document's that may be as large as a file
+(above `MAX_META`: a maven SNAPSHOT's file, `fetch::uncapped`). A flight takes a seq as it starts (microseconds, after
 every one taken and every one kept) and keeps what it fetched in one
 commit the backend guards: a row of a later seq is never replaced, nor
 anything kept for an upstream the proxy left. A file is written to a
@@ -480,7 +481,8 @@ answer or a file's headers, then gets
 what is kept, and the proxy (at that generation) is not asked for a
 minute; the flight goes on and keeps what comes. Headers are waited
 for a minute, a document's whole flight a minute, a file's next bytes
-a minute; 32 connections to one origin at a time. A flight whose
+a minute, with no cap on its whole (so too a document's that may be as
+large as a file); 32 connections to one origin at a time. A flight whose
 proxy's upstream changed meanwhile keeps nothing, its followers
 reading what they asked the old upstream for whole; `abort_repo`,
 which `proxy::forget_all` calls as the upstream changes, aborts a

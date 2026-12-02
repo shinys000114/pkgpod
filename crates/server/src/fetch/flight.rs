@@ -46,9 +46,12 @@ pub(super) struct Flight {
     /// Taken as it started, before it asked: what it keeps is kept over
     /// what one of a lower seq keeps, never over one of a higher.
     pub(super) seq: i64,
-    /// A file's GET: followed as it arrives, and left detached by its
-    /// last follower.
+    /// A file's GET: followed as it arrives.
     pub(super) file: bool,
+    /// Waited for a part at a time, with no cap on the whole, and left
+    /// detached by its last follower ([`super::uncapped`]): a file's
+    /// GET, and a document's that may be as large as a file.
+    pub(super) uncapped: bool,
     tx: watch::Sender<Progress>,
     /// A follower stopped waiting for it: one that would wait again is
     /// answered with what is kept at once.
@@ -119,11 +122,12 @@ impl End {
 }
 
 impl Flight {
-    pub(super) fn new(key: Key, seq: i64, file: bool) -> Flight {
+    pub(super) fn new(key: Key, seq: i64, file: bool, uncapped: bool) -> Flight {
         Flight {
             key,
             seq,
             file,
+            uncapped,
             tx: watch::channel(Progress::default()).0,
             late: AtomicBool::new(false),
             abort: Mutex::new(None),
@@ -359,7 +363,8 @@ async fn fly(inner: &Arc<Inner>, flight: &Flight, ask: &Ask) -> End {
 }
 
 /// One source's answer (`name`'s, `from`): a document's, all of it in
-/// [`WHOLE`] at most.
+/// [`WHOLE`] at most, unless it may be as large as a file (as a file's,
+/// its next bytes are waited for [`IDLE`] each, [`ask_of`]).
 async fn attempt(
     inner: &Arc<Inner>,
     flight: &Flight,
@@ -367,7 +372,7 @@ async fn attempt(
     name: Option<&str>,
     from: &fetch::From,
 ) -> End {
-    if flight.file {
+    if flight.uncapped {
         return ask_of(inner, flight, ask, name, from).await;
     }
     tokio::time::timeout(WHOLE, ask_of(inner, flight, ask, name, from))
@@ -676,7 +681,7 @@ async fn ask_of(
     let mut body = resp.body;
     let mut n = 0u64;
     loop {
-        let next = if flight.file {
+        let next = if flight.uncapped {
             match tokio::time::timeout(IDLE, body.next()).await {
                 Ok(next) => next,
                 Err(_) => {
@@ -961,7 +966,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_a_flight_stopped_before_its_task_is_known_aborts_it() {
         let pending = || tokio::spawn(std::future::pending::<()>());
-        let f = Flight::new(Key::get(1, 0, "hello"), 1, true);
+        let f = Flight::new(Key::get(1, 0, "hello"), 1, true, true);
         f.end(End::Failed(super::super::changed()));
         let t = pending();
         f.set_abort(t.abort_handle());
@@ -972,7 +977,7 @@ mod tests {
         x.set_abort(t.abort_handle());
         assert!(t.await.unwrap_err().is_cancelled());
         // Running on: kept.
-        let f = Flight::new(Key::get(1, 0, "acme"), 2, true);
+        let f = Flight::new(Key::get(1, 0, "acme"), 2, true, true);
         let t = pending();
         f.set_abort(t.abort_handle());
         let h = f.abort_handle().expect("kept");

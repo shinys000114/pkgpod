@@ -6,12 +6,13 @@
 //! One fetch, a flight, runs for each [`Key`] at a time: a task of the
 //! coordinator's own, no request's. Requests only follow it, and one
 //! leaving does not end it; a file's fetch that no request follows any
-//! more goes on, a few for each proxy at most. A flight takes a seq as
-//! it starts, before it asks, from a clock that only goes forward, and
-//! keeps what it fetched in one guarded commit ([`Backend::commit`]):
-//! the answer sent later wins whichever lands first, and one of an
-//! upstream the proxy left (an older generation of it) is kept nowhere
-//! and followed by no request of the new one.
+//! more goes on, a few for each proxy at most (and a document's that
+//! may be as large as a file, a maven SNAPSHOT's file: [`uncapped`]).
+//! A flight takes a seq as it starts, before it asks, from a clock that
+//! only goes forward, and keeps what it fetched in one guarded commit
+//! ([`Backend::commit`]): the answer sent later wins whichever lands
+//! first, and one of an upstream the proxy left (an older generation of
+//! it) is kept nowhere and followed by no request of the new one.
 //!
 //! A file is written to a spool as it arrives, which every request that
 //! wants it follows (the one that started it too), the bytes that would
@@ -56,7 +57,7 @@ use pkgpod_base::store::Store;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
 use pkgpod_proto::Failed;
 use pkgpod_proto::fetch::{self, Answer, Fault, Follower, Key, Upstream, Verb, Want};
-use pkgpod_proto::rules::Failure;
+use pkgpod_proto::rules::{Failure, MAX_META};
 use tokio::sync::Semaphore;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
@@ -74,15 +75,17 @@ const QUIET: Duration = Duration::from_secs(60);
 /// connection to it counted.
 const HEADERS: Duration = Duration::from_secs(60);
 /// How long a document's flight takes at most, its body read and kept
-/// included: past it, nothing more is read.
+/// included: past it, nothing more is read. Not one that may be as
+/// large as a file ([`uncapped`]).
 const WHOLE: Duration = Duration::from_secs(60);
 /// How long a file's flight waits for the next of its bytes (a large
-/// file may take hours: its size limit bounds it).
+/// file may take hours: its size limit bounds it), and a document's
+/// that may be as large ([`uncapped`]).
 const IDLE: Duration = Duration::from_secs(60);
 /// Connections to one upstream origin at a time.
 const PER_ORIGIN: usize = 32;
-/// File flights no request follows that go on, of one proxy and in all
-/// (another left so is aborted).
+/// Flights of no cap on the whole ([`uncapped`]) no request follows
+/// that go on, of one proxy and in all (another left so is aborted).
 const DETACHED_PER_REPO: usize = 8;
 const DETACHED_ALL: usize = 64;
 /// How long a source a file failed to come from (the upstream or a
@@ -239,7 +242,8 @@ struct Shared {
     /// How many flights left the map: a request that read what is kept
     /// before one did reads it again (it may have kept it meanwhile).
     ended: u64,
-    /// File flights no request follows, by proxy, and in all.
+    /// Flights of no cap on the whole no request follows, by proxy, and
+    /// in all.
     detached: HashMap<i64, usize>,
     detached_all: usize,
     /// By proxy, the generation below which nothing starts (its
@@ -322,9 +326,9 @@ enum Step {
     Read(u64),
 }
 
-/// A request's following of a flight: while any is held, a file's
-/// flight is followed; once the last goes, it goes on detached, or is
-/// aborted where too many do.
+/// A request's following of a flight: while any is held, it is
+/// followed; once the last goes, one of no cap on the whole
+/// ([`uncapped`]) goes on detached, or is aborted where too many do.
 struct Sub {
     inner: Arc<Inner>,
     flight: Arc<Flight>,
@@ -364,6 +368,16 @@ fn changed() -> Fault {
 /// The failure of a fetch the server stopped.
 fn stopping() -> Fault {
     Fault::Upstream(Failure::Unanswered, "the server is stopping".into())
+}
+
+/// Whether the flight for `want` is waited for a part at a time,
+/// [`IDLE`] for each, with no cap on the whole, and goes on once no
+/// request follows it (a few at most): a file's GET, and a document's
+/// that may be as large as a file, larger than [`MAX_META`] (a maven
+/// SNAPSHOT's file, asked for again as a document is), which a slow
+/// upstream may well take more than [`WHOLE`] to send.
+pub(crate) fn uncapped(want: &Want) -> bool {
+    want.key.verb == Verb::Get && (want.kind == CacheKind::File || want.limit > MAX_META)
 }
 
 /// Whether what is kept, `row`, is asked for again once old: a
@@ -604,7 +618,8 @@ impl Coordinator {
             }));
         }
         let file = want.kind == CacheKind::File && key.verb == Verb::Get;
-        let flight = Arc::new(Flight::new(key.clone(), self.inner.next_seq(), file));
+        let seq = self.inner.next_seq();
+        let flight = Arc::new(Flight::new(key.clone(), seq, file, uncapped(want)));
         s.flights.insert(
             key.clone(),
             Entry {
@@ -912,8 +927,9 @@ impl Inner {
         flight::Origin::new(self.clone(), origin.to_string(), x)
     }
 
-    /// A follower of flight `f` went: the last of a file's leaves it
-    /// detached, and aborted where too many are.
+    /// A follower of flight `f` went: the last of one of no cap on the
+    /// whole ([`uncapped`]) leaves it detached, and aborted where too
+    /// many are.
     fn leave(&self, f: &Arc<Flight>) {
         let stop = {
             let mut g = self.shared();
@@ -926,7 +942,7 @@ impl Inner {
                 return;
             };
             e.subs -= 1;
-            if e.subs > 0 || !f.file || f.ended() {
+            if e.subs > 0 || !f.uncapped || f.ended() {
                 return;
             }
             let repo = f.key.repo;

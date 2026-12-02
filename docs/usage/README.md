@@ -208,7 +208,8 @@ is waited for 5 seconds, and then not asked again for what is kept for
 a minute, or until its late answer comes, which is kept all the same
 when it is in whole within that minute and nothing newer was kept
 meanwhile). A document is fetched up to 256 MiB, a file up to 4 GiB
-(a maven SNAPSHOT's too; an OCI proxy's limits are
+(a maven SNAPSHOT's too, which, as a file, may take longer than a
+minute while its bytes keep coming; an OCI proxy's limits are
 [its own](oci.md#proxies)), cargo's upstream `config.json` up to 64 KiB:
 past that it is read no further and nothing is kept, and the proxy
 answers as when its upstream could not be asked (below). Names in
