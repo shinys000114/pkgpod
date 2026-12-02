@@ -197,7 +197,7 @@ too.
 
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless
-pinned). At every proxy but an OCI one, requests for the same path at
+pinned). At every proxy, requests for the same path at
 once share one fetch of it, which goes on when they leave; another
 `upstream` forgets what the proxy kept and stops its fetches from the
 old one, their clients answered at once (a 502, or a download cut
@@ -208,7 +208,8 @@ is waited for 5 seconds, and then not asked again for what is kept for
 a minute, or until its late answer comes, which is kept all the same
 when it is in whole within that minute and nothing newer was kept
 meanwhile). A document is fetched up to 256 MiB, a file up to 4 GiB
-(a maven SNAPSHOT's too), cargo's upstream `config.json` up to 64 KiB:
+(a maven SNAPSHOT's too; an OCI proxy's limits are
+[its own](oci.md#proxies)), cargo's upstream `config.json` up to 64 KiB:
 past that it is read no further and nothing is kept, and the proxy
 answers as when its upstream could not be asked (below). Names in
 `exclude` are never asked for upstream, so your own packages' names
@@ -360,6 +361,30 @@ has as it is with `pkgpod repo set <name> --trust-address` (the API's
 `trust_address: true`). `repo show --json` (the API's repository)
 says whether it is trusted (`address_trusted`) to those who may see
 the address.
+
+What a fetch from elsewhere (a proxy's, a mirror's sync, an import) may
+reach is held so that an address set by someone who is not a server
+admin cannot make the server fetch from its own network (the loopback,
+private networks, a cloud metadata service). It connects to public
+addresses and what `upstream_allow` lists; to internal ones only on the
+host of an address a server admin set or trusted (an import a server
+admin started, likewise); to a cloud metadata service only where
+`upstream_allow` lists its own address. A name is checked by the
+addresses it resolves to as the connection is made, a host written as
+an address before anything is sent. The URLs a proxy's documents name
+(an npm tarball's, cargo's `dl`, pypi's file links), the token realm an
+OCI registry names and the hosts redirects go to are held to public
+reach, but on the trusted host itself. A fetch follows at most five
+redirects, and none from https to http. `HTTP_PROXY`, `HTTPS_PROXY` and
+`ALL_PROXY` in the server's environment are never used: a server that
+must go out through a proxy is given the server setting `egress_proxy`,
+and then a fetch is checked by its host name alone (a name of one
+label, or under `localhost`, `local`, `internal` or `arpa`, counts as
+internal unless it is the trusted host or listed), which is weaker. A fetch refused so fails as one whose
+upstream could not be reached does: a proxy answers 502, a sync or an
+import fails. Webhooks and OIDC issuers, which server admins set, may
+reach internal addresses. See
+[Fetches from elsewhere](../operations.md#fetches-from-elsewhere).
 
 Formats with cleanup rules (deb, helm, npm, cargo, go) add, for hosted
 repositories (files repositories remove old build directories instead:

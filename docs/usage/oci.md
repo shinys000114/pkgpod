@@ -149,6 +149,11 @@ that does not answer is waited for 5 seconds, and then not asked again
 for what is kept for a minute). A pinned tag keeps its manifests and
 layers over the size limit. Nothing is pushed to a proxy.
 
+A proxy reads each answer of its registry as one of three: what was
+asked is there (served), it is not there (a 404), or the registry
+could not be asked (a 502, unless what a tag named is kept). Groups go
+by the same three ([Groups](#groups)).
+
 What the upstream does not have is not there: a 404 (`MANIFEST_UNKNOWN`
 or `BLOB_UNKNOWN`). The upstream says so with a 404 or 410, an error
 code that says the name, manifest or blob is unknown, or, to a proxy

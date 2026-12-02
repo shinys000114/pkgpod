@@ -95,6 +95,8 @@ In `data_dir`:
 - `keys/`: the OpenPGP secret keys (mode 0700, files 0600);
 - `rsa/`: the server's RSA key (apk indexes) and usign key (ipk feeds),
   made on first use;
+- `secrets.key`: the key proxies' upstream secrets are sealed with
+  (mode 0600), made when the first one is set;
 - `jobs/<id>.log`: the jobs' logs;
 - `storages/main/`: the storage `main`.
 
@@ -327,7 +329,9 @@ server settings say where those fetches may go, and how:
   `ALL_PROXY` in the server's environment are never used: through a
   proxy the server does not see the addresses a name resolves to. With
   `egress_proxy` set that is so for every fetch, and what a fetch may
-  reach is checked by its host name alone (a host written as an
+  reach is checked by its host name alone (a name neither trusted nor
+  listed counts as internal when it is of one label, or under
+  `localhost`, `local`, `internal` or `arpa`; a host written as an
   address is still checked by its address), which is weaker: set it
   only where fetches must go through a proxy. rsync does not use it.
 
@@ -338,7 +342,8 @@ pkgpod settings --upstream-allow '' --egress-proxy ''   # neither
 ```
 
 Both are kept in their normal form, and the fetches that start after a
-change go by it.
+change go by it. An HTTP fetch follows at most five redirects, and
+none from https to http.
 
 Mirrors, webhooks and OIDC issuers go by these rules, and so do imports
 over http(s) and rsync:
@@ -368,9 +373,9 @@ So do proxies. A proxy's upstream is reached as a mirror's source is,
 by who set it; the URLs its documents name (an npm tarball's, cargo's
 `dl`, pypi's file links) and its upstream's redirects reach internal
 addresses only on the upstream's own host, and only where a server
-admin set it. The registry client of OCI's proxies and imports is
-still moving to these rules; until it has, it fetches as before, the
-environment's proxy included.
+admin set it. An OCI proxy's registry is reached the same way, the
+token realm it names as a URL its documents name is, and an OCI
+import's registry as the import's source is.
 
 Who set an address decides what else it may reach. A proxy's upstream
 or a mirror's source that a server admin set (making the repository,

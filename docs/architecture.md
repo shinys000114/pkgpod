@@ -30,10 +30,10 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   `schedules.rs`), cleanup rules, backup and restore
   (`jobs/cleanup.rs`, `backup.rs`), download counts, status and badges
   (`serving/stats.rs`, `status.rs`, `badge.rs`), metrics, webhooks,
-  the CLI it hands out, and the one `Egress` fetches from elsewhere are
-  to go out by, made from the server settings `upstream_allow` and
-  `egress_proxy` as the data is opened and again when one is set
-  (`ops/`; `App::egress`, which nothing fetches through yet).
+  the CLI it hands out, and the one `Egress` every fetch from elsewhere
+  goes out by (proxies, mirrors, imports, webhooks, OIDC issuers), made
+  from the server settings `upstream_allow` and `egress_proxy` as the
+  data is opened and again when one is set (`ops/`; `App::egress`).
 - **`pkgpod-engine`**: repositories of any format, their versions as
   state trees, labels, rollback, promotion, retention, the catalog,
   the proxy cache table, proxies' upstream secrets as the server
@@ -97,6 +97,7 @@ Dependencies (normal ones; tests add a few):
 ```text
 pkgpod ─────────────┬──> pkgpod-server ─┬──> pkgpod-mirror ──> pkgpod-deb, pkgpod-apk
                     │                   ├──> pkgpod-<format> (all 23)
+                    │                   ├──> pkgpod-net
                     │                   ├──> pkgpod-proto
                     │                   ├──> pkgpod-engine
                     │                   └──> pkgpod-base
@@ -128,6 +129,7 @@ changed through the console, the API or the CLI.
   admin-password            the first admin's password, on a new database
   keys/<name>.asc, .pass    OpenPGP secret keys (kept by pkgpod, no gpg)
   rsa/                      the RSA key (apk) and the usign key (opkg)
+  secrets.key               what proxies' upstream secrets are sealed with
   jobs/<id>.log             job logs
   storages/main/            the storage main, unless set elsewhere
     store/<2 hex>/<sha256>  blobs (store/tmp: blobs being written)
@@ -154,9 +156,11 @@ place; the release freezes it, and later steps are only appended.
 
 - Engine: `storages`, `repos` (name, format, kind, storage, settings as
   JSON, current version, whether a server admin set its address last,
-  its upstream generation), `versions`, `labels`, `objects` (tree
-  objects), `catalog`, `cache` (proxy caches, each row with the fetch
-  it came from), `upstream_secrets` (what a proxy logs in to its
+  its upstream generation; its id, AUTOINCREMENT, is never given
+  again, so what holds one never finds another repository),
+  `versions`, `labels`, `objects` (tree objects), `catalog`, `cache`
+  (proxy caches, each row with the fetch it came from),
+  `upstream_secrets` (what a proxy logs in to its
   upstream with, per origin, Basic or Bearer, sealed by the server with
   `<data_dir>/secrets.key` and bound to its repository, origin and
   kind).
