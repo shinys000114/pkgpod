@@ -72,7 +72,8 @@ impl Upstream for Registries {
     ) -> Result<(Vec<u8>, String, String), String> {
         let up = upstream_ref(upstream, image).ok_or("not a registry")?;
         self.client(proxy)?
-            .manifest_within(&up, reference, within)
+            .ask_manifest(&up, reference, Some(within))
+            .found()
             .map_err(|e| e.to_string())
     }
 

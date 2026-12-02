@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A registry client for importing chosen images: manifests and blobs
-//! over the distribution spec's `/v2/` API, with the authentication
-//! registries ask for: a Bearer token from the realm a 401 names
-//! (Docker Hub, GitLab, ...; anonymous or with credentials), or Basic.
+//! A registry client for importing chosen images, and for proxies:
+//! manifests and blobs over the distribution spec's `/v2/` API, with
+//! the authentication registries ask for: a Bearer token from the realm
+//! a 401 names (Docker Hub, GitLab, ...; anonymous or with credentials),
+//! or Basic. What it asks
+//! comes to one of three ([`Asked`]): found, not there ([`missing`]), or
+//! failed ([`Fault`]).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -97,6 +100,99 @@ fn params(h: &str) -> HashMap<String, String> {
     out
 }
 
+/// Why a registry did not give what it was asked for, where that is not
+/// that it has nothing there.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fault {
+    /// No answer: not reached, not in time, or cut off.
+    Unanswered(String),
+    /// It answered with this error status (and not that it has nothing
+    /// there): a server error, 429, or a refusal of its credentials.
+    Answered(u16, String),
+    /// What it sent is not the digest asked for.
+    Digest(String),
+    /// What it sent cannot be used: larger than is taken, or a token
+    /// reply with no token.
+    Unusable(String),
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fault::Unanswered(e)
+            | Fault::Answered(_, e)
+            | Fault::Digest(e)
+            | Fault::Unusable(e) => f.write_str(e),
+        }
+    }
+}
+
+/// What asking a registry for something came to: it, that the registry
+/// has nothing there ([`missing`]; what it said), or why it could not
+/// be had.
+#[derive(Debug, PartialEq)]
+pub enum Asked<T> {
+    Found(T),
+    Missing(String),
+    Failed(Fault),
+}
+
+impl<T> Asked<T> {
+    /// What was found, or an error that says why not (an import's).
+    pub fn found(self) -> Result<T, Error> {
+        match self {
+            Asked::Found(x) => Ok(x),
+            Asked::Missing(e) => Err(Error::Upstream(format!("{e}: not there"))),
+            Asked::Failed(f) => Err(Error::Upstream(f.to_string())),
+        }
+    }
+}
+
+/// Why a request has no answer to read, as [`Asked`] says it.
+enum Lack {
+    Missing(String),
+    Failed(Fault),
+}
+
+impl<T> From<Lack> for Asked<T> {
+    fn from(l: Lack) -> Asked<T> {
+        match l {
+            Lack::Missing(e) => Asked::Missing(e),
+            Lack::Failed(f) => Asked::Failed(f),
+        }
+    }
+}
+
+/// Whether a registry's error answer, of status `status` with the error
+/// codes `codes` (its body's), says it has nothing there: 404 or 410,
+/// or a client error whose code says the name, the manifest or the blob
+/// is unknown. To a client that gave it no `credentials`, so is a 401
+/// or 403 that says DENIED or UNAUTHORIZED: anonymous Docker Hub answers
+/// so for a repository it does not have. To one that did, that is a
+/// refusal of its credentials, a failure; and so is anything else: a
+/// server error (whatever its code says), 429, another refusal.
+pub fn missing(status: u16, codes: &[String], credentials: bool) -> bool {
+    let has = |want: &[&str]| codes.iter().any(|c| want.contains(&c.as_str()));
+    let client = (400..500).contains(&status) && status != 429;
+    matches!(status, 404 | 410)
+        || (client && has(&["NAME_UNKNOWN", "MANIFEST_UNKNOWN", "BLOB_UNKNOWN"]))
+        || (!credentials && matches!(status, 401 | 403) && has(&["DENIED", "UNAUTHORIZED"]))
+}
+
+/// The codes of a registry's error body (`{"errors": [{"code": ...}]}`),
+/// of its first 64 KiB.
+fn error_codes(resp: Response) -> Vec<String> {
+    let mut body = Vec::new();
+    let _ = resp.take(64 << 10).read_to_end(&mut body);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    v["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["code"].as_str().map(String::from))
+        .collect()
+}
+
 pub struct Registry {
     client: Client,
     creds: Option<(String, String)>,
@@ -131,13 +227,21 @@ impl Registry {
         r
     }
 
-    /// Answers a 401's challenge (by `until`); whether to try again.
-    fn challenge(
-        &self,
-        resp: &Response,
-        name: &str,
-        until: Option<Instant>,
-    ) -> Result<bool, Error> {
+    /// Registry error answer `resp` to `what`: that it has nothing there
+    /// ([`missing`]), or a failure.
+    fn refused(&self, what: &str, resp: Response) -> Lack {
+        let st = resp.status();
+        let codes = error_codes(resp);
+        if missing(st.as_u16(), &codes, self.creds.is_some()) {
+            Lack::Missing(format!("{what}: {st} {codes:?}"))
+        } else {
+            Lack::Failed(Fault::Answered(st.as_u16(), format!("{what}: {st}")))
+        }
+    }
+
+    /// Answers a 401's challenge (by `until`): whether to try again (a
+    /// token was had), or why there is nothing to have.
+    fn challenge(&self, resp: &Response, name: &str, until: Option<Instant>) -> Result<bool, Lack> {
         let Some(h) = resp
             .headers()
             .get(WWW_AUTHENTICATE)
@@ -146,59 +250,55 @@ impl Registry {
             return Ok(false);
         };
         let (scheme, rest) = h.split_once(' ').unwrap_or((h, ""));
-        match scheme.to_ascii_lowercase().as_str() {
-            "bearer" => {
-                let p = params(rest);
-                let realm = p
-                    .get("realm")
-                    .ok_or_else(|| Error::Upstream("a Bearer challenge without a realm".into()))?;
-                let mut q: Vec<(&str, String)> = vec![];
-                if let Some(s) = p.get("service") {
-                    q.push(("service", s.clone()));
-                }
-                q.push((
-                    "scope",
-                    p.get("scope")
-                        .cloned()
-                        .unwrap_or_else(|| format!("repository:{name}:pull")),
-                ));
-                let mut req = by(self.client.get(realm).query(&q), until);
-                if let Some((u, pw)) = &self.creds {
-                    req = req.basic_auth(u, Some(pw));
-                }
-                let r = req
-                    .send()
-                    .map_err(|e| Error::Upstream(format!("token: {e}")))?;
-                if !r.status().is_success() {
-                    return Err(Error::Upstream(format!("token: {}", r.status())));
-                }
-                let v: serde_json::Value = r
-                    .json()
-                    .map_err(|e| Error::Upstream(format!("token: {e}")))?;
-                let tok = v["token"]
-                    .as_str()
-                    .or_else(|| v["access_token"].as_str())
-                    .ok_or_else(|| Error::Upstream("the token reply has no token".into()))?;
-                self.tokens
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(name.to_string(), tok.to_string());
-                Ok(true)
-            }
-            "basic" => Ok(false),
-            _ => Ok(false),
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Ok(false);
         }
+        let p = params(rest);
+        let unusable = |e: String| Lack::Failed(Fault::Unusable(format!("token: {e}")));
+        let realm = p
+            .get("realm")
+            .ok_or_else(|| unusable("a Bearer challenge without a realm".into()))?;
+        let scope = p
+            .get("scope")
+            .cloned()
+            .unwrap_or_else(|| format!("repository:{name}:pull"));
+        let mut q: Vec<(&str, String)> = vec![];
+        if let Some(s) = p.get("service") {
+            q.push(("service", s.clone()));
+        }
+        q.push(("scope", scope));
+        let mut req = by(self.client.get(realm).query(&q), until);
+        if let Some((u, pw)) = &self.creds {
+            req = req.basic_auth(u, Some(pw));
+        }
+        let r = req
+            .send()
+            .map_err(|e| Lack::Failed(Fault::Unanswered(format!("token: {e}"))))?;
+        if !r.status().is_success() {
+            return Err(self.refused("token", r));
+        }
+        let v: serde_json::Value = r.json().map_err(|e| unusable(e.to_string()))?;
+        let tok = v["token"]
+            .as_str()
+            .or_else(|| v["access_token"].as_str())
+            .ok_or_else(|| unusable("the reply has no token".into()))?;
+        self.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), tok.to_string());
+        Ok(true)
     }
 
     /// GET with the authentication the registry asks for, given up at
-    /// `until` (otherwise at the client's hour).
+    /// `until` (otherwise at the client's hour): its answer, or why
+    /// there is none to read (a token it asked for not had).
     fn get(
         &self,
         url: &str,
         name: &str,
         accept: Option<&str>,
         until: Option<Instant>,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response, Lack> {
         let build = |basic: bool| {
             let mut r = by(self.client.get(url), until);
             if let Some(a) = accept {
@@ -209,7 +309,10 @@ impl Registry {
             }
             self.authorize(r, name)
         };
-        let send = |r: RequestBuilder| r.send().map_err(|e| Error::Upstream(format!("{url}: {e}")));
+        let send = |r: RequestBuilder| {
+            r.send()
+                .map_err(|e| Lack::Failed(Fault::Unanswered(format!("{url}: {e}"))))
+        };
         let resp = send(build(false))?;
         if resp.status() != StatusCode::UNAUTHORIZED {
             return Ok(resp);
@@ -220,10 +323,9 @@ impl Registry {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|h| h.to_ascii_lowercase().starts_with("basic"));
         if basic {
+            // Without credentials, the 401 is the answer.
             if self.creds.is_none() {
-                return Err(Error::Upstream(format!(
-                    "{url}: the registry needs credentials"
-                )));
+                return Ok(resp);
             }
             return send(build(true));
         }
@@ -233,6 +335,11 @@ impl Registry {
         Ok(resp)
     }
 
+    /// Whether it asks with credentials of its own.
+    pub fn credentials(&self) -> bool {
+        self.creds.is_some()
+    }
+
     /// A manifest: (body, media type, `sha256:<hex>`). A digest
     /// reference is checked against the body.
     pub fn manifest(
@@ -240,31 +347,26 @@ impl Registry {
         r: &ImageRef,
         reference: &str,
     ) -> Result<(Vec<u8>, String, String), Error> {
-        self.manifest_until(r, reference, None)
+        self.ask_manifest(r, reference, None).found()
     }
 
-    /// [`Registry::manifest`], given up after `within`, a token it asks
-    /// for and all: for a caller that cannot wait the client's hour
-    /// (which is for blobs; a manifest is small).
-    pub fn manifest_within(
+    /// [`Registry::manifest`], as it came: given up after `within` if
+    /// given, a token it asks for and all, for a caller that cannot wait
+    /// the client's hour (which is for blobs; a manifest is small).
+    pub fn ask_manifest(
         &self,
         r: &ImageRef,
         reference: &str,
-        within: Duration,
-    ) -> Result<(Vec<u8>, String, String), Error> {
-        self.manifest_until(r, reference, Some(Instant::now() + within))
-    }
-
-    fn manifest_until(
-        &self,
-        r: &ImageRef,
-        reference: &str,
-        until: Option<Instant>,
-    ) -> Result<(Vec<u8>, String, String), Error> {
+        within: Option<Duration>,
+    ) -> Asked<(Vec<u8>, String, String)> {
+        let until = within.map(|w| Instant::now() + w);
         let url = format!("{}/v2/{}/manifests/{reference}", r.base, r.name);
-        let resp = self.get(&url, &r.name, Some(ACCEPT_MANIFESTS), until)?;
+        let resp = match self.get(&url, &r.name, Some(ACCEPT_MANIFESTS), until) {
+            Ok(resp) => resp,
+            Err(lack) => return lack.into(),
+        };
         if !resp.status().is_success() {
-            return Err(Error::Upstream(format!("{url}: {}", resp.status())));
+            return self.refused(&url, resp).into();
         }
         let mt = resp
             .headers()
@@ -277,33 +379,57 @@ impl Registry {
             .trim()
             .to_string();
         let mut body = Vec::new();
-        resp.take(4 << 20 | 1)
-            .read_to_end(&mut body)
-            .map_err(|e| Error::Upstream(format!("{url}: {e}")))?;
+        if let Err(e) = resp.take(4 << 20 | 1).read_to_end(&mut body) {
+            return Asked::Failed(Fault::Unanswered(format!("{url}: {e}")));
+        }
         if body.len() > 4 << 20 {
-            return Err(Error::Upstream(format!(
-                "{url}: the manifest is larger than 4 MiB"
-            )));
+            let e = format!("{url}: the manifest is larger than 4 MiB");
+            return Asked::Failed(Fault::Unusable(e));
         }
         let digest = format!(
             "sha256:{}",
             pkgpod_base::digest::hex(&sha2::Sha256::digest(&body))
         );
         if reference.starts_with("sha256:") && reference != digest {
-            return Err(Error::Upstream(format!("{url}: the body is {digest}")));
+            return Asked::Failed(Fault::Digest(format!("{url}: the body is {digest}")));
         }
-        Ok((body, mt, digest))
+        Asked::Found((body, mt, digest))
     }
 
     /// Streams blob `digest` into `w`; its size. The caller checks the
     /// digest of what it wrote.
     pub fn blob(&self, r: &ImageRef, digest: &str, w: &mut impl Write) -> Result<u64, Error> {
+        self.ask_blob(r, digest, w)?.found()
+    }
+
+    /// [`Registry::blob`], as it came; an error only where `w` could not
+    /// be written (what failed here, not the registry).
+    pub fn ask_blob(
+        &self,
+        r: &ImageRef,
+        digest: &str,
+        w: &mut impl Write,
+    ) -> std::io::Result<Asked<u64>> {
         let url = format!("{}/v2/{}/blobs/{digest}", r.base, r.name);
-        let mut resp = self.get(&url, &r.name, None, None)?;
+        let mut resp = match self.get(&url, &r.name, None, None) {
+            Ok(resp) => resp,
+            Err(lack) => return Ok(lack.into()),
+        };
         if !resp.status().is_success() {
-            return Err(Error::Upstream(format!("{url}: {}", resp.status())));
+            return Ok(self.refused(&url, resp).into());
         }
-        std::io::copy(&mut resp, w).map_err(|e| Error::Upstream(format!("{url}: {e}")))
+        let mut buf = vec![0u8; 64 << 10];
+        let mut n = 0u64;
+        loop {
+            let k = match resp.read(&mut buf) {
+                Ok(0) => return Ok(Asked::Found(n)),
+                Ok(k) => k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Ok(Asked::Failed(Fault::Unanswered(format!("{url}: {e}")))),
+            };
+            w.write_all(&buf[..k])?;
+            n += k as u64;
+        }
     }
 }
 
@@ -349,7 +475,8 @@ mod tests {
     }
 
     /// A registry that hangs, at its answer, at the token it asks for or
-    /// in the body: a manifest asked for within a time is given up then.
+    /// in the body: a manifest asked for within a time is given up then,
+    /// a failure (not that it is not there).
     #[test]
     fn manifests_given_up_in_time() {
         use std::io::BufRead;
@@ -390,10 +517,162 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let reg = reg.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(reg.manifest_within(&r, "1.0", Duration::from_secs(1)));
+                let within = Some(Duration::from_secs(1));
+                let _ = tx.send(reg.ask_manifest(&r, "1.0", within));
             });
             let got = rx.recv_timeout(Duration::from_secs(10));
-            assert!(matches!(got, Ok(Err(_))), "{name}: {got:?}");
+            assert!(
+                matches!(got, Ok(Asked::Failed(Fault::Unanswered(_)))),
+                "{name}: {got:?}"
+            );
         }
+    }
+
+    /// What a registry's error answer says: that it has nothing there
+    /// (404, 410, a client error whose code says unknown; to an
+    /// anonymous client a 401 or 403 that says DENIED or UNAUTHORIZED),
+    /// or a failure (a server error whatever its code, 429, a refusal
+    /// of credentials it was given, a refusal that says nothing).
+    #[test]
+    fn oci_upstream_missing_or_failed() {
+        let c = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for (status, codes, anonymous, with_creds) in [
+            (404, c(&[]), true, true),
+            (410, c(&[]), true, true),
+            (404, c(&["MANIFEST_UNKNOWN"]), true, true),
+            (400, c(&["NAME_UNKNOWN"]), true, true),
+            (400, c(&["BLOB_UNKNOWN"]), true, true),
+            (401, c(&["UNAUTHORIZED"]), true, false),
+            (403, c(&["DENIED"]), true, false),
+            (401, c(&["x", "DENIED"]), true, false),
+            (401, c(&[]), false, false),
+            (403, c(&["TOOMANYREQUESTS"]), false, false),
+            (400, c(&["MANIFEST_INVALID"]), false, false),
+            (429, c(&["MANIFEST_UNKNOWN"]), false, false),
+            (500, c(&[]), false, false),
+            (502, c(&["BLOB_UNKNOWN"]), false, false),
+            (503, c(&["NAME_UNKNOWN"]), false, false),
+        ] {
+            let at = format!("{status} {codes:?}");
+            assert_eq!(missing(status, &codes, false), anonymous, "{at} anonymous");
+            assert_eq!(
+                missing(status, &codes, true),
+                with_creds,
+                "{at} with credentials"
+            );
+        }
+    }
+
+    /// A stand-in registry whose every name needs a token of its own
+    /// scope, from its realm: `tok-<name>`. It has blob `sha256:0...` of
+    /// `found` alone, answers 404 for `gone`, and its error `answer` for
+    /// the others. What it was asked: the path, and the Authorization.
+    fn tokened(
+        answer: &'static str,
+        error: &'static str,
+    ) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::BufRead;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (b2, s2) = (base.clone(), seen.clone());
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = r.read_line(&mut first);
+                let mut auth = String::new();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = v.trim().to_string();
+                    }
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                s2.lock().unwrap().push(format!("{path} [{auth}]"));
+                let send = |c: &mut std::net::TcpStream, st: &str, hdr: &str, body: &str| {
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 {st}\r\n{hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                };
+                if let Some(q) = path.strip_prefix("/token?") {
+                    let scope = q
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("scope="))
+                        .unwrap();
+                    let name = scope.split("%3A").nth(1).unwrap().replace("%2F", "/");
+                    let body = format!(r#"{{"token":"tok-{name}"}}"#);
+                    send(&mut c, "200 OK", "", &body);
+                    continue;
+                }
+                let name = path
+                    .trim_start_matches("/v2/")
+                    .split("/blobs/")
+                    .next()
+                    .unwrap();
+                if auth != format!("Bearer tok-{name}") {
+                    let hdr = format!(
+                        "WWW-Authenticate: Bearer realm=\"{b2}/token\",scope=\"repository:{name}:pull\"\r\n"
+                    );
+                    send(&mut c, "401 Unauthorized", &hdr, "");
+                } else if name == "found" {
+                    send(&mut c, "200 OK", "", "blob");
+                } else if name == "gone" {
+                    send(&mut c, "404 Not Found", "", "");
+                } else {
+                    let body = format!(r#"{{"errors":[{{"code":"{error}"}}]}}"#);
+                    send(&mut c, answer, "", &body);
+                }
+            }
+        });
+        (base, seen)
+    }
+
+    /// Blobs answered as the registry says: a refusal of the anonymous
+    /// client (401 UNAUTHORIZED after its token, as Docker Hub answers a
+    /// repository it does not have) is that it is not there; a server
+    /// error is a failure; what cannot be written here is an error of
+    /// its own, not the registry's.
+    #[test]
+    fn oci_upstream_blobs_three_ways() {
+        let d = format!("sha256:{}", "0".repeat(64));
+        let (base, _) = tokened("401 Unauthorized", "UNAUTHORIZED");
+        let reg = Registry::new(None).unwrap();
+        let r = parse_ref(&base, "other").unwrap();
+        let got = reg.ask_blob(&r, &d, &mut Vec::new()).unwrap();
+        assert!(matches!(got, Asked::Missing(_)), "{got:?}");
+        let with = Registry::new(Some(("hello".into(), "acme".into()))).unwrap();
+        let got = with.ask_blob(&r, &d, &mut Vec::new()).unwrap();
+        assert!(
+            matches!(got, Asked::Failed(Fault::Answered(401, _))),
+            "{got:?}"
+        );
+        let (base, _) = tokened("503 Service Unavailable", "UNAVAILABLE");
+        let r = parse_ref(&base, "other").unwrap();
+        let got = reg.ask_blob(&r, &d, &mut Vec::new()).unwrap();
+        assert!(
+            matches!(got, Asked::Failed(Fault::Answered(503, _))),
+            "{got:?}"
+        );
+        // A writer that fails: its error, the registry's answer unread.
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let r = parse_ref(&base, "found").unwrap();
+        let e = reg.ask_blob(&r, &d, &mut Full).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
     }
 }
