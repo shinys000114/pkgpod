@@ -73,6 +73,7 @@ impl Serving {
             );
         }
         let ask = crate::protocols::npm::Ask {
+            writer: crate::protocols::writer(&app, &served.repo, &caller),
             repo: served.repo,
             current: served.current,
             rel,

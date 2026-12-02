@@ -21,6 +21,7 @@ use pkgpod_proto::body::{self, Request, Response};
 use pkgpod_proto::route::Route;
 use serde_json::{Value, json};
 
+use pkgpod_proto::host::Writer;
 use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused};
 
 fn reply(st: StatusCode, v: Value) -> Response {
@@ -176,6 +177,8 @@ pub struct Ask {
     /// The repository's URL as the request reached it, ending in `/`.
     pub base: String,
     pub caller: Caller,
+    /// What the request writes through.
+    pub writer: Writer,
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
@@ -472,12 +475,7 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
     let Some(cur) = a.current.clone() else {
         return not_found();
     };
-    let (app2, r, actor, name2) = (
-        app.clone(),
-        a.repo.clone(),
-        a.caller.name().to_string(),
-        name.to_string(),
-    );
+    let (app2, w, name2) = (app.clone(), a.writer.clone(), name.to_string());
     let res = tokio::task::spawn_blocking(move || {
         let have = packages(&*app2, &cur, &name2);
         let Some(versions) = have.versions.get(&name2) else {
@@ -510,16 +508,16 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
             return Ok(None);
         }
         let f = app2.engine().format("npm")?.clone();
-        let out = app2.engine().change(&r, &actor, |cx, e| {
-            let mut said = Vec::new();
-            for (op, p) in &ops {
-                said.push(f.op(cx, op, p, e)?);
-            }
-            Ok(said.join("; "))
-        })?;
-        if out.version.is_some() {
-            app2.audit_in(&actor, "npm", &r, &out.summary);
-        }
+        let out = w.change(
+            "npm",
+            Box::new(|cx, e| {
+                let mut said = Vec::new();
+                for (op, p) in &ops {
+                    said.push(f.op(cx, op, p, e)?);
+                }
+                Ok(said.join("; "))
+            }),
+        )?;
         Ok(Some(out.summary))
     })
     .await;
@@ -537,25 +535,12 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
 /// already gone is fine (npm deletes its tarball after putting the
 /// packument back without it).
 async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String>) -> Response {
-    let (app2, r, actor, name2) = (
-        app.clone(),
-        a.repo.clone(),
-        a.caller.name().to_string(),
-        name.to_string(),
-    );
+    let (app2, w, name2) = (app.clone(), a.writer.clone(), name.to_string());
     let res = tokio::task::spawn_blocking(move || {
         let f = app2.engine().format("npm")?.clone();
         let p = json!({"package": name2, "version": version.clone().unwrap_or_default()});
-        match app2
-            .engine()
-            .change(&r, &actor, |cx, e| f.op(cx, "unpublish", &p, e))
-        {
-            Ok(out) => {
-                if out.version.is_some() {
-                    app2.audit_in(&actor, "unpublish", &r, &out.summary);
-                }
-                Ok(())
-            }
+        match w.change("unpublish", Box::new(|cx, e| f.op(cx, "unpublish", &p, e))) {
+            Ok(_) => Ok(()),
             Err(pkgpod_engine::Error::NotFound(_)) if version.is_some() => Ok(()),
             Err(e) => Err(e),
         }
@@ -572,17 +557,12 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String
 }
 
 async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -> Response {
-    let (app2, r, actor, name2) = (
-        app.clone(),
-        a.repo.clone(),
-        a.caller.name().to_string(),
-        name.to_string(),
-    );
+    let (app2, w, name2) = (app.clone(), a.writer.clone(), name.to_string());
     let res = tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
         let p = crate::parse_publish(&name2, &body)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         drop(body);
-        let (sha, size) = r.store().put_bytes(&p.tarball).map_err(|e| {
+        let (sha, size) = w.repo().store().put_bytes(&p.tarball).map_err(|e| {
             let e = app2.store_failed(&e);
             (e.status(), e.to_string())
         })?;
@@ -594,7 +574,7 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
         };
         // Into the repository the request found, not one made again
         // under its name since.
-        let out = app2.engine().change(&r, &actor, |_, e| {
+        let edit = |_: &pkgpod_engine::Cx, e: &mut pkgpod_engine::Edit| {
             let at = version_path(&p.name, &p.version);
             if e.get(&at)?.is_some() {
                 return Err(pkgpod_engine::Error::Conflict(format!(
@@ -618,14 +598,9 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
                 p.version,
                 tags.join(", ")
             ))
-        });
-        match out {
-            Ok(o) => {
-                if o.version.is_some() {
-                    app2.audit_in(&actor, "publish", &r, &o.summary);
-                }
-                Ok(o.summary)
-            }
+        };
+        match w.change("publish", Box::new(edit)) {
+            Ok(o) => Ok(o.summary),
             Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::FORBIDDEN, m)),
             Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
             Err(e) => Err(match app2.failed(&e) {
@@ -708,19 +683,13 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
                 ),
                 None => ("dist-tag-rm", json!({"package": name, "tag": tag})),
             };
-            let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
+            let (app2, w) = (app.clone(), a.writer.clone());
             let res = tokio::task::spawn_blocking(move || {
-                let f = app2.engine().format(&r.format)?.clone();
+                let f = app2.engine().format(&w.repo().format)?.clone();
                 // Audited as a change of the repository the request
                 // found, as a publish is; a tag already on its version
                 // changes nothing: no row.
-                app2.engine()
-                    .change(&r, &actor, |cx, e| f.op(cx, op, &params, e))
-                    .inspect(|o| {
-                        if o.version.is_some() {
-                            app2.audit_in(&actor, "change", &r, &o.summary);
-                        }
-                    })
+                w.change("change", Box::new(|cx, e| f.op(cx, op, &params, e)))
             })
             .await;
             match res {
