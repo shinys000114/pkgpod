@@ -2,9 +2,9 @@
 
 How to install, configure, back up, upgrade and watch a pkgpod server.
 Commands that talk to the server (`pkgpod repo`, `pkgpod listener`, ...)
-need a login (`pkgpod login`; a server admin's commands `pkgpod login
---admin`); those under `pkgpod admin` open the
-database directly. `pkgpod <command> --help` lists every command and
+need a login (`pkgpod login`; an admin's commands, of the server or of
+a repository, `pkgpod login --admin`); those under `pkgpod admin` open
+the database directly. `pkgpod <command> --help` lists every command and
 flag.
 
 ## Installing
@@ -150,10 +150,11 @@ default: the saved login, else `http://127.0.0.1:8090`) and `--token`
 (or `PKGPOD_TOKEN`; default: the saved login's, sent only to the
 server it was saved for). `pkgpod login` saves the URL and a token in
 `~/.config/pkgpod/client.json` (under `$XDG_CONFIG_HOME` when it is
-set): one that writes at most, or with `--admin` (server admins) one
-that acts as a server admin, as these commands need; either lasts 90
-days. `pkgpod admin password <user>` sets a password on the database
-and deletes the user's tokens unless `--keep-tokens`.
+set): one that writes at most, or with `--admin` one of role admin,
+as an admin's commands need (a server admin's acts as one, a
+repository admin's changes its repositories' settings and grants);
+either lasts 90 days. `pkgpod admin password <user>` sets a password
+on the database and deletes the user's tokens unless `--keep-tokens`.
 
 ### API errors
 
@@ -1082,10 +1083,11 @@ has what failed, with its path. An API error's `id` is in its log line
   collection, and reading directories on the server's disk (imports, a
   mirror's source). They do it with a console session, a password, or
   a token of role admin (`pkgpod login --admin`, `pkgpod token create
-  --admin`); a server admin's write token writes, as anyone's does. Others get a role per repository from grants to them
-  or their teams: `read`, `write` (upload, sync, import, cleanup) or
-  `admin` (its settings, grants and badge token). A grant on `*` covers
-  every repository and is given by server admins.
+  --admin`); a server admin's write token writes, as anyone's does.
+  Others get a role per repository from grants to them or their teams:
+  `read`, `write` (upload, sync, import, cleanup) or `admin` (its
+  settings, grants and badge token), which they use the same ways. A
+  grant on `*` covers every repository and is given by server admins.
 
   ```sh
   pkgpod grant set ppa team:build write
@@ -1093,13 +1095,14 @@ has what failed, with its path. An API error's `id` is in its log line
   ```
 
 - A token acts for its user, limited to the repositories it names (all
-  if none) and to its role: read (the default), write, or admin. Only a
-  server admin makes a token of role admin, and only one of them that
-  names no repository acts as a server admin; any other user's token
-  writes at most (a repository's admin changes its settings and grants
-  with a password or in the console). A user who stops being a server
-  admin has its admin tokens lowered to write. It is printed once. Give
-  CI and clients tokens limited to what they need:
+  if none) and to its role: read (the default), write, or admin, which
+  any user may ask for (`--admin`). On a repository it does the least
+  of its role and its user's: a repository's admin changes its settings
+  and grants with a token of role admin, not with one that writes, and
+  only a server admin's of role admin naming no repository acts as a
+  server admin. Such a token follows its user: made a server admin, a
+  user's admin tokens act as one; no longer one, they do not. It is
+  printed once. Give CI and clients tokens limited to what they need:
 
   ```sh
   pkgpod token create ci-ppa --repos ppa --write --expires-days 90

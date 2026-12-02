@@ -560,17 +560,19 @@ grant.
 A token belongs to the user who made it and can do at most what that
 user may. It may be limited to some repositories, and its role is the
 most it may do: read (the default), write (`--write`), or admin
-(`--admin`, made by a server admin only). Only a token of role admin
-that names no repository acts as a server admin (users, keys,
-settings); a server admin's write token writes and reads, as anyone's
-does. Any other user's token writes at most: a repository's admin
-changes its settings and grants with a password or in the console.
+(`--admin`). One of role admin does on each repository what you may: a
+repository's admin changes its settings and grants with it (with a
+token that writes, not); only a server admin's that names no
+repository acts as a server admin (users, keys, settings), and a
+server admin's write token writes and reads, as anyone's does. A token
+of role admin is made with your password or `pkgpod login --admin`'s
+token.
 
 ```sh
 pkgpod token create apt --repos ppa                    # read ppa only
 pkgpod token create ci --repos ppa,files --write       # upload to those two
 pkgpod token create nightly --write --expires-days 30
-pkgpod token create ops --admin --expires-days 7       # acts as you, a server admin
+pkgpod token create ops --admin --expires-days 7       # as you: admin where you are one
 pkgpod token list            # --all: everyone's (server admins)
 pkgpod token delete <id>
 ```
@@ -587,8 +589,8 @@ authentication (user name `token`; your own user name and `__token__`
 work too) or as `Authorization: Bearer <token>`. The
 console's How to use tab makes a token for one repository and puts it
 in the commands it shows. A token cannot make a token that may do more
-than itself. A user who stops being a server admin has its admin
-tokens lowered to write.
+than itself. A token of role admin follows its user: made a server
+admin, the user's admin tokens act as one; no longer one, they do not.
 
 A password change ends the user's console sessions. Changed by the
 user (`pkgpod user passwd`, the console's Account page), it keeps the
@@ -633,8 +635,8 @@ repository is not there for it (404), a write to a public one is
 refused (403; 405 at a proxy, a group or a label), and what needs a
 user (`/api/v1/me`, tokens) is refused 403. A repository's admins may
 make such rules themselves, for repositories they admin, trusting
-GitHub Actions (in the console, or with their password: their tokens
-write at most); rules that act as a user, or trust another CI, are made
+GitHub Actions (in the console, with their password, or with a token
+of role admin); rules that act as a user, or trust another CI, are made
 by server admins. A token a rule gave changes no rule, and removing or
 narrowing a rule takes its publisher tokens' rights at once.
 
@@ -647,8 +649,8 @@ CI & webhooks (the repositories ticked from a list; picking a rule's
 name fills the form to change it), and a repository's Settings tab
 lists the rules for it and adds one for it alone (its admins: one
 without a user). To anyone but a server admin, a rule names only the
-repositories they may read and counts the others (`GET
-/api/v1/trust`'s `hidden.repos`, the console).
+repositories they may read and counts the others (`pkgpod trust list`,
+`GET /api/v1/trust`'s `hidden.repos`, the console).
 
 In the workflow, the job asks GitHub for its token and exchanges it.
 pkgpod's own action does all of it: it installs the `pkgpod` command
@@ -930,9 +932,10 @@ pkgpod login --url https://pkg.example.org:8090 -u admin --admin   # asks for th
 
 `login` makes a write token for you and saves it, with the URL, in
 `$XDG_CONFIG_HOME/pkgpod/client.json` (`~/.config/pkgpod/client.json`).
-A server admin logs in with `--admin` for a token of role admin, which
-the server administration commands need (users, keys, listeners,
-settings); without it the token writes at most. Either lasts 90 days
+With `--admin` the token is of role admin, as an admin's commands
+need: a server admin's administers the server (users, keys, listeners,
+settings), a repository admin's the settings and grants of its
+repositories; without it the token writes at most. Either lasts 90 days
 (`pkgpod token list` shows it, of kind `login`); log in again then.
 A login token is made only with your password (the API's `login`
 field, which a token may not send).
