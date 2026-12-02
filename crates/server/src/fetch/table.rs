@@ -1368,6 +1368,34 @@ async fn files_fetch_a_follower_reads_all_but_what_would_end_the_file() {
     w.assert_empty();
 }
 
+/// A range ends once its bytes are in: one that ends before the chunk
+/// held back ends cleanly while the file is still fetched, before its
+/// digest is checked, though the file then turns out not of it; a
+/// follower of the whole file gets an error, and nothing is kept.
+#[tokio::test(start_paused = true)]
+async fn fetch_a_range_ends_before_the_digest_is_checked() {
+    let w = world();
+    let b = body(3 * 1024);
+    let mut want = file("hello.tgz");
+    want.expect = Some(Expect::Sha512(vec![0; 64]));
+    w.stub
+        .queue([Reply::parts(&b, 1024, Duration::from_secs(1))]);
+    let whole = stream(w.ask(want.clone()).await);
+    let part = stream(w.ask(want).await);
+    assert_eq!(read(part.range(0, Some(1023))).await.unwrap(), b[..1024]);
+    assert_eq!(w.c.census().flights, 1, "the fetch ended first");
+    let e = all(whole).await.expect_err("a clean end");
+    let why = Broken::of(&e).expect("why");
+    assert!(
+        matches!(why, Fault::Upstream(Failure::Digest, _)),
+        "{why:?}"
+    );
+    assert_eq!(w.stub.gets(), 1);
+    w.settle().await;
+    assert!(w.fake.get(1, "hello.tgz").is_none());
+    w.assert_empty();
+}
+
 /// C18: an OCI tag and its digest's row are kept in one commit, and a
 /// digest's row is never replaced by other bytes.
 #[tokio::test(start_paused = true)]

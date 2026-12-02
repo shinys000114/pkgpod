@@ -468,16 +468,20 @@ id, upstream generation, path, GET or HEAD), a task of the
 coordinator's: requests follow it, and one leaving does not end it. A
 file's flight no request follows goes on, eight for each proxy and 64
 in all at most, as does a document's that may be as large as a file
-(above `MAX_META`: a maven SNAPSHOT's file, `fetch::uncapped`). A flight takes a seq as it starts (microseconds, after
-every one taken and every one kept) and keeps what it fetched in one
-commit the backend guards: a row of a later seq is never replaced, nor
-anything kept for an upstream the proxy left. A file is written to a
-spool as it arrives and followed by every request that wants it
-(ranges too), the chunk that would end it (each, where a digest is
-expected; else the one that completes the length the upstream said)
-held back until its length and digest are checked and it is kept, so
-that a follower of a fetch that fails gets an error, never a clean
-end. Keeping a file shrinks the proxy's cache to its `max_mib`. Asked
+(above `MAX_META`: a maven SNAPSHOT's file, `fetch::uncapped`). A
+flight takes a seq as it starts (microseconds, after every one taken
+and every one kept) and keeps what it fetched in one commit the
+backend guards: a row of a later seq is never replaced, nor anything
+kept for an upstream the proxy left. A file is written to a spool as
+it arrives and followed by every request that wants it, the chunk
+that would end it (each, where a digest is expected; else the one that
+completes the length the upstream said) held back until its length and
+digest are checked and it is kept, so that a follower of the whole file
+whose fetch fails gets an error, never a clean end. A range is answered
+from the spool once its bytes are in: one that ends before the chunk
+held back ends cleanly before the file's digest is checked, even where
+the file then turns out not of it (not kept; the next request fetches
+it again). Keeping a file shrinks the proxy's cache to its `max_mib`. Asked
 again for what is kept, a request waits 5 s for a document's whole
 answer or a file's headers, then gets
 what is kept, and the proxy (at that generation) is not asked for a

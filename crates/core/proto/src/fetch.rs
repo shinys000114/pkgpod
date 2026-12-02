@@ -252,7 +252,9 @@ pub trait Follow: Send {
     /// they arrive and are checked: a stream that ends only once the
     /// last of them is, and fails before it if the fetch does (cut off,
     /// not what its digest says, larger than is kept, the server
-    /// stopping).
+    /// stopping). The file's digest is checked at its end: a range
+    /// that ends before the last of the file's bytes may end cleanly
+    /// before it is, and the file then turn out not of its digest.
     fn read(
         self: Box<Self>,
         start: u64,

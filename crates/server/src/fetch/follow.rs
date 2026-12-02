@@ -4,7 +4,9 @@
 //! is held back, the rest once the flight ended with it whole (kept, or
 //! not for a newer row or another upstream); an error where it ended
 //! otherwise, or where the source it followed failed and the flight
-//! asks a fallback ([`Broken`], which says why), never a clean end.
+//! asks a fallback ([`Broken`], which says why), never a clean end. A
+//! range ends once its bytes are read: one that ends before what is
+//! held back, before the file is checked whole.
 
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
