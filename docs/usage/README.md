@@ -1210,8 +1210,14 @@ the management listener is for Prometheus.
 
 ## Jobs: syncs and imports
 
-Long work runs as a job: a mirror's sync, an import. A job has a log,
-a state (`queued`, `running`, `ok`, or failed) and a summary.
+Long work runs as a job: a mirror's sync, an import, and the server's
+own republishes (when a deb repository's Release files would lapse,
+or a signing key changed). A job has a log, a state (`queued`,
+`running`, `ok`, `failed`, `cancelled`, or `stopped`: the server
+stopped under it) and a summary. A stopped sync or republish runs
+again as the server starts, as a new job that names it (`retry_of`);
+an import does not (start it again). See
+[operations](../operations.md#jobs-and-their-logs).
 
 ```sh
 pkgpod sync debian            # start a sync; prints the job's number
