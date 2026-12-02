@@ -398,14 +398,16 @@ end-to-end tests with its real client. See
 | Starting, stopping, daily cleanup and GC | `crates/server/src/lib.rs` (`App::open`, `run`) |
 | Which repository a request is for | `crates/server/src/routes.rs`; serving it: `serving/mod.rs` |
 | The formats compiled in, and what the server asks of each | `crates/server/src/registry.rs` |
-| The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from; a proxy's upstream secrets: `secrets.rs`; login locks lifted: `logins.rs`; teams and their admins: `teams.rs`) |
+| The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from; a proxy's upstream secrets: `secrets.rs`; login locks lifted: `logins.rs`; teams and their admins: `teams.rs`; labels' protection: `labels.rs`; storages adopted: `storages.rs`) |
 | The API's and the console's error envelope, its id and log line | `crates/server/src/envelope.rs`; `Error` in `crates/server/src/lib.rs` |
 | The console | `crates/server/src/console/`, `templates/`, `assets/` |
-| Users, teams, rights, tokens, sessions; login locks; trusted publishing; signing keys and server settings; sealing upstream secrets | `crates/server/src/auth/` (`mod.rs`, `lockout.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`, `seal.rs`) |
-| Jobs, mirror syncs, schedules, imports, cleanup, backup | `crates/server/src/jobs/` (`mod.rs`, `cron.rs`, `schedules.rs`, `import.rs`, `cleanup.rs`, `backup.rs`) |
+| Users, teams, rights, tokens, sessions; login locks; trusted publishing; signing keys and server settings; sealing upstream secrets; the audit log's hash chain | `crates/server/src/auth/` (`mod.rs`, `lockout.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`, `seal.rs`, `audit.rs`) |
+| Jobs, mirror syncs, schedules, imports, the server's republishes, cleanup, backup, dumps | `crates/server/src/jobs/` (`mod.rs`, `cron.rs`, `schedules.rs`, `import.rs`, `republish.rs`, `cleanup.rs`, `backup.rs`, `dump/`) |
 | Mirrors' packages, deb re-signing, promotion | `mirror_pkgs.rs`, `resign.rs`, `promote.rs` in `crates/server/src/jobs/` |
 | Proxies, groups, host pages, statistics, status, badges | `crates/server/src/serving/` (`proxy.rs`, `group.rs`, `hosts.rs`, `stats.rs`, `status.rs`, `badge.rs`); OCI's proxies and groups: `crates/formats/oci/src/protocol/`; the fetch coordinator: `crates/server/src/fetch/` (`mod.rs`, `flight.rs`, `follow.rs`, its side in the server `backend.rs`; its invariants' tests `table.rs`), its port `crates/core/proto/src/fetch.rs` |
-| Clients' protocols | `src/protocol.rs` of the format's crate (`crates/formats/npm/src/protocol.rs`, ...; OCI's `src/protocol/`); what they are held to and given: `crates/core/proto/src/`; the server's side: `crates/server/src/protocols/` (`npm.rs`, `pypi.rs`, `oci/`, ...) |
+| Clients' protocols | `src/protocol.rs` of the format's crate (`crates/formats/npm/src/protocol.rs`, ...; OCI's `src/protocol/`); what they are held to and given: `crates/core/proto/src/`; the server's side: `crates/server/src/protocols/` (`npm.rs`, `pypi.rs`, `oci/`, ...; the request's writer `write.rs`, formats' state `kv.rs`) |
+| Which member of a group answers a name; what a group's members may be, the names it holds, its deploy member's guard | `crates/core/proto/src/group.rs` (`choose`); `crates/core/engine/src/group.rs` |
+| Storages' marks, offline storages | `crates/core/engine/src/storage.rs` |
 | Listeners and TLS, the recent log, metrics, webhooks, the CLI handed out, Markdown notes, the Egress of `upstream_allow` and `egress_proxy` | `crates/server/src/ops/` (`listeners.rs`, `logs.rs`, `metrics.rs`, `webhooks.rs`, `cli_dl.rs`, `notes.rs`, `egress.rs`) |
 | Repositories, versions, labels | `crates/core/engine/src/engine.rs` |
 | State trees | `crates/core/engine/src/tree.rs` |
