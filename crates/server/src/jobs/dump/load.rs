@@ -93,12 +93,9 @@ const SETTINGS: &[&str] = &[
     crate::jobs::PAUSE_SETTING,
     crate::ops::cli_dl::CONSOLE_URL,
     crate::ops::cli_dl::CI_ACTION,
-    crate::console::login::LOGGED_IN,
     UPSTREAM_ALLOW,
     EGRESS_PROXY,
 ];
-/// Settings the new data makes for itself.
-const SETTINGS_ANEW: &[&str] = &["listeners_initialized", "webhooks.cursor"];
 
 fn bad(p: &Path, what: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("{}: {what}", p.display()))
@@ -399,8 +396,6 @@ pub fn import(
         }
         for s in rows(&server, "settings") {
             let name = text(s, "name")?;
-            let carried = SETTINGS.contains(&name)
-                || (name == crate::serving::stats::SINCE && !downloads.is_empty());
             let mut value = sql(s.get("value"));
             // What fetches may reach is read again, as this build reads it.
             if [UPSTREAM_ALLOW, EGRESS_PROXY].contains(&name) {
@@ -414,12 +409,12 @@ pub fn import(
                     }
                 }
             }
-            if carried {
+            if SETTINGS.contains(&name) {
                 tx.execute(
                     "INSERT OR REPLACE INTO settings (name, value) VALUES (?1, ?2)",
                     rusqlite::params![name, value],
                 )?;
-            } else if !SETTINGS_ANEW.contains(&name) && name != crate::serving::stats::SINCE {
+            } else {
                 unknown.push(name.to_string());
             }
         }
@@ -435,6 +430,20 @@ pub fn import(
                 "downloads",
                 &["repo", "day", "name", "version", "n"],
                 &Value::Object(d.clone()),
+            )?;
+        }
+        // The server's own markers are not in a dump: the new data makes
+        // its own. The counts taken in are whole since the first day they
+        // hold (the old server counted from then, or before).
+        let first = downloads
+            .iter()
+            .filter_map(|d| d.get("day").and_then(Value::as_i64))
+            .min();
+        if let Some(day) = first {
+            crate::auth::keys::set_state_in(
+                tx,
+                crate::serving::stats::SINCE,
+                Some(&day.to_string()),
             )?;
         }
         Ok::<_, Error>(())
@@ -1288,7 +1297,17 @@ mod tests {
         let rep = import(&new, &fixture, &opt, &mut |_| {}).unwrap();
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert!(rep.problems.is_empty(), "{:?}", rep.problems);
-        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        // The markers it kept among its settings, which the new data
+        // makes for itself.
+        let left_out: Vec<String> = [
+            "downloads_since",
+            "listeners_initialized",
+            "webhooks.cursor",
+        ]
+        .iter()
+        .map(|n| format!("setting {n} is not one this pkgpod knows: left out"))
+        .collect();
+        assert_eq!(rep.warnings, left_out);
         let names: Vec<&str> = rep.repos.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["cloud", "files", "py"]);
         for r in &rep.repos {
@@ -1496,5 +1515,84 @@ mod tests {
         let storages = new.engine.storages().unwrap();
         assert!(storages.iter().all(|(n, _)| n != "slow"), "{storages:?}");
         assert_eq!(new.auth.users().unwrap().len(), 1);
+    }
+
+    /// The server's own markers are not in a dump: an import starts with
+    /// those the new data makes (its default listener's), and the counts
+    /// it takes in are whole since the first day they hold.
+    #[test]
+    fn state_an_import_makes_its_own_markers() {
+        use crate::auth::keys::{get_setting, set_state};
+        use crate::serving::stats::{SINCE, counted_since, today};
+        let markers = [
+            "console_logged_in",
+            SINCE,
+            "listeners_initialized",
+            "webhooks.cursor",
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
+        for m in markers {
+            set_state(&old.db, m, Some("7")).unwrap();
+        }
+        // Counted the last three days.
+        old.db
+            .write(|tx| tx.execute("UPDATE downloads SET day = ?1", [today() - 3]))
+            .unwrap();
+        let with = d.path().join("with");
+        export(&old, &with, all(), &mut |_| {}).unwrap();
+        let without = d.path().join("without");
+        let opt = ExportOptions {
+            downloads: false,
+            ..all()
+        };
+        export(&old, &without, opt, &mut |_| {}).unwrap();
+        for dump in [&with, &without] {
+            let server = json_file(&dump.join("server.json"));
+            assert!(server.get("state").is_none());
+            let names: Vec<&str> = server["settings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["name"].as_str().unwrap())
+                .collect();
+            for m in markers {
+                assert!(!names.contains(&m), "{m}: {names:?}");
+            }
+        }
+
+        let state = |app: &App| -> Vec<(String, String)> {
+            app.db
+                .read(|c| {
+                    let mut st = c.prepare("SELECT name, value FROM state ORDER BY name")?;
+                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+        };
+        let mine = ("listeners_initialized".to_string(), "1".to_string());
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &with, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        let since = (SINCE.to_string(), (today() - 3).to_string());
+        assert_eq!(state(&new), [since, mine.clone()]);
+        assert_eq!(counted_since(&new), Some(today() - 3));
+        for m in markers {
+            assert_eq!(get_setting(&new.db, m).unwrap(), None, "{m}");
+        }
+
+        // Without the counts, counting begins with the new data.
+        let bare = open(&d.path().join("bare"));
+        let rep = import(&bare, &without, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(state(&bare), [mine]);
+        bare.stats.flush(&bare).unwrap();
+        assert_eq!(counted_since(&bare), Some(today()));
     }
 }

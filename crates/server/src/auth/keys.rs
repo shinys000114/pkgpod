@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Signing keys and server-wide settings.
+//! Signing keys, server-wide settings and the server's own markers.
 //!
 //! An OpenPGP key is kept by pkgpod itself (rpgp, no gpg): its secret
 //! key, armored, in `<data_dir>/keys/<name>.asc` (mode 0600), and the
@@ -72,6 +72,39 @@ pub fn set_setting_in(
             params![name, v],
         ),
         None => tx.execute("DELETE FROM settings WHERE name = ?1", [name]),
+    }
+}
+
+/// A marker of the server's own (table `state`): what it has done once,
+/// how far it has read. Not a setting: no admin sets one, and no dump
+/// carries one.
+pub fn get_state(db: &Db, name: &str) -> Result<Option<String>> {
+    Ok(db.read(|c| {
+        c.query_row("SELECT value FROM state WHERE name = ?1", [name], |r| {
+            r.get(0)
+        })
+        .optional()
+    })?)
+}
+
+/// Sets a marker of the server's own ([`get_state`]); `None` removes it.
+pub fn set_state(db: &Db, name: &str, value: Option<&str>) -> Result<()> {
+    db.write(|tx| set_state_in(tx, name, value))?;
+    Ok(())
+}
+
+/// [`set_state`] in a transaction of the caller's.
+pub fn set_state_in(
+    tx: &rusqlite::Transaction,
+    name: &str,
+    value: Option<&str>,
+) -> rusqlite::Result<usize> {
+    match value {
+        Some(v) => tx.execute(
+            "INSERT INTO state (name, value) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![name, v],
+        ),
+        None => tx.execute("DELETE FROM state WHERE name = ?1", [name]),
     }
 }
 

@@ -214,7 +214,7 @@ fn cleanup_rules_with_apt() {
     assert!(note.contains("counted for 1 days"), "{p}");
     sql(
         &s,
-        "UPDATE settings SET value = CAST(value AS INTEGER) - 60 WHERE name = 'downloads_since'",
+        "UPDATE state SET value = CAST(value AS INTEGER) - 60 WHERE name = 'downloads_since'",
     );
     // Downloaded today: kept.
     assert_eq!(pool("2.0"), 200);

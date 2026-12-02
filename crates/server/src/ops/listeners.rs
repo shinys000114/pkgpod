@@ -81,10 +81,14 @@ impl Running {
     }
 }
 
+/// The marker (in `state`) that the default listener was made: one an
+/// admin removed is not made again.
+const INITIALIZED: &str = "listeners_initialized";
+
 /// On a new database: one listener on 127.0.0.1:8080, for a reverse
 /// proxy in front.
 pub fn ensure_default(db: &Db) -> Result<()> {
-    if crate::auth::keys::get_setting(db, "listeners_initialized")?.is_some() {
+    if crate::auth::keys::get_state(db, INITIALIZED)?.is_some() {
         return Ok(());
     }
     db.write(|tx| {
@@ -93,7 +97,7 @@ pub fn ensure_default(db: &Db) -> Result<()> {
             [],
         )
     })?;
-    crate::auth::keys::set_setting(db, "listeners_initialized", Some("1"))
+    crate::auth::keys::set_state(db, INITIALIZED, Some("1"))
 }
 
 pub fn list(db: &Db) -> Result<Vec<Listener>> {

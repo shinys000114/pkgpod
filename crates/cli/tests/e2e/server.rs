@@ -1021,3 +1021,103 @@ fn a_test_server_does_not_take_another_programs_port_for_its_own() {
     let e = e.downcast_ref::<String>().map_or("", String::as_str);
     assert!(e.contains("another program has that address"), "{e}");
 }
+
+/// The server's own markers are kept apart from the settings: each
+/// survives a restart (its value not made again), none is shown by the
+/// settings API or written in a dump, and none is a setting to set.
+#[test]
+fn state_markers_are_kept_apart_from_the_settings() {
+    let mut s = Server::start();
+    let pw = admin_password(&s);
+    let hint = |s: &Server| {
+        let page = reqwest::blocking::get(format!("{}/login", s.api)).unwrap();
+        page.text().unwrap().contains("first-login")
+    };
+    assert!(hint(&s));
+    console_login(&s, "admin", &pw);
+    assert!(!hint(&s));
+    let markers = [
+        "console_logged_in",
+        "downloads_since",
+        "listeners_initialized",
+        "webhooks.cursor",
+    ];
+    let rows = |s: &Server, table: &str| -> Vec<(String, String)> {
+        let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        let q = format!(
+            "SELECT name, value FROM {table} WHERE name IN ({}) ORDER BY name",
+            markers.map(|m| format!("'{m}'")).join(", ")
+        );
+        let mut st = c.prepare(&q).unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    // Counting and the webhooks' watch begin as the server starts.
+    let t = Instant::now();
+    while rows(&s, "state").len() < markers.len() {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            rows(&s, "state")
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(rows(&s, "settings"), []);
+    // Values the server would not make again.
+    sql(
+        &s,
+        "UPDATE state SET value = '2' WHERE name IN ('console_logged_in', 'listeners_initialized');
+         UPDATE state SET value = '19000' WHERE name = 'downloads_since';
+         UPDATE state SET value = '{\"version\":1000,\"label\":1000,\"job_time\":4102444800,\"job_ids\":[]}'
+           WHERE name = 'webhooks.cursor';",
+    );
+    let kept = rows(&s, "state");
+    s.restart();
+    // A round of the webhooks' watch and of the counts' writer.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(rows(&s, "state"), kept);
+    assert_eq!(rows(&s, "settings"), []);
+    assert!(!hint(&s));
+
+    let (c, url) = (
+        reqwest::blocking::Client::new(),
+        format!("{}/api/v1/settings", s.api),
+    );
+    let call = |m: reqwest::Method, body: Option<serde_json::Value>| {
+        let r = c.request(m, &url).basic_auth("admin", Some(&pw));
+        let r = match body {
+            Some(b) => r.json(&b),
+            None => r,
+        };
+        let r = r.send().unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let (st, body) = call(reqwest::Method::GET, None);
+    assert_eq!(st, 200, "{body}");
+    let shown: serde_json::Value = serde_json::from_str(&body).unwrap();
+    for m in markers {
+        assert!(shown.get(m).is_none(), "{m}: {shown}");
+        let (st, body) = call(reqwest::Method::PATCH, Some(json!({m: "1"})));
+        assert!((400..500).contains(&st), "{m}: {st} {body}");
+        assert!(
+            body.contains(&format!("unknown field `{m}`")),
+            "{m}: {body}"
+        );
+    }
+    assert_eq!(rows(&s, "state"), kept);
+    assert_eq!(rows(&s, "settings"), []);
+
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", "--downloads", dump.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    for m in markers {
+        assert_eq!(
+            files_holding(&dump, m),
+            Vec::<std::path::PathBuf>::new(),
+            "{m}"
+        );
+    }
+}

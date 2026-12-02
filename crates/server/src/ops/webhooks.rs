@@ -327,13 +327,14 @@ struct Cursor {
     job_ids: Vec<i64>,
 }
 
+/// The marker (in `state`) that holds the [`Cursor`].
 const CURSOR: &str = "webhooks.cursor";
 
 /// The events since the cursor (and the cursor after them). A new
 /// cursor starts at what is there now: no history is sent.
 fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
-    let cur: Option<Cursor> = crate::auth::keys::get_setting(&app.db, CURSOR)?
-        .and_then(|s| serde_json::from_str(&s).ok());
+    let cur: Option<Cursor> =
+        crate::auth::keys::get_state(&app.db, CURSOR)?.and_then(|s| serde_json::from_str(&s).ok());
     let now_max = |sql: &str| -> Result<i64> {
         Ok(app
             .db
@@ -347,7 +348,7 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
             job_time: now_max("SELECT MAX(finished) FROM jobs")?,
             job_ids: Vec::new(),
         };
-        crate::auth::keys::set_setting(
+        crate::auth::keys::set_state(
             &app.db,
             CURSOR,
             Some(&serde_json::to_string(&c).expect("json")),
@@ -447,7 +448,7 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
         ));
     }
     if !out.is_empty() {
-        crate::auth::keys::set_setting(
+        crate::auth::keys::set_state(
             &app.db,
             CURSOR,
             Some(&serde_json::to_string(&cur).expect("json")),

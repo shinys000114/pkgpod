@@ -37,8 +37,8 @@ pub const DEFAULT_DAYS: i64 = 365;
 /// The server setting that holds the days kept (0: nothing counted).
 pub const SETTING: &str = "downloads_days";
 
-/// The server setting that holds the day counting began (since when the
-/// counts are whole).
+/// The marker (in `state`) that holds the day counting began: since
+/// when the counts are whole.
 pub const SINCE: &str = "downloads_since";
 
 const SECS_A_DAY: i64 = 86400;
@@ -253,8 +253,8 @@ impl Stats {
         if keep > 0 {
             let mut set = self.since_set.lock().unwrap_or_else(|e| e.into_inner());
             if !*set {
-                if crate::auth::keys::get_setting(&app.db, SINCE)?.is_none() {
-                    crate::auth::keys::set_setting(&app.db, SINCE, Some(&today().to_string()))?;
+                if crate::auth::keys::get_state(&app.db, SINCE)?.is_none() {
+                    crate::auth::keys::set_state(&app.db, SINCE, Some(&today().to_string()))?;
                 }
                 *set = true;
             }
@@ -331,18 +331,18 @@ impl Stats {
 pub fn days_changed(app: &App, old: i64, new: i64) -> Result<()> {
     if new == 0 || old == 0 {
         // Counting starts again when there is something to count.
-        crate::auth::keys::set_setting(&app.db, SINCE, None)?;
+        crate::auth::keys::set_state(&app.db, SINCE, None)?;
         *app.stats
             .since_set
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = false;
     } else if new > old
         && let Some(s) =
-            crate::auth::keys::get_setting(&app.db, SINCE)?.and_then(|s| s.parse::<i64>().ok())
+            crate::auth::keys::get_state(&app.db, SINCE)?.and_then(|s| s.parse::<i64>().ok())
     {
         // What the old value kept is all there is.
         let s = s.max(today() - old + 1);
-        crate::auth::keys::set_setting(&app.db, SINCE, Some(&s.to_string()))?;
+        crate::auth::keys::set_state(&app.db, SINCE, Some(&s.to_string()))?;
     }
     trim(app, new)
 }
@@ -353,7 +353,7 @@ pub fn counted_since(app: &App) -> Option<i64> {
     if keep <= 0 {
         return None;
     }
-    let since: i64 = crate::auth::keys::get_setting(&app.db, SINCE)
+    let since: i64 = crate::auth::keys::get_state(&app.db, SINCE)
         .ok()
         .flatten()?
         .parse()

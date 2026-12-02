@@ -544,7 +544,11 @@ current one and labels on them (listed as warnings), uploads under way
 and what formats keep of their repositories outside their versions
 (OCI's record of blobs uploaded before a manifest names them), webhook
 deliveries, proxies' upstream secrets and the key they are sealed
-with. A mirror's received tree stays in its storage.
+with, and the server's own markers (that it made its default
+listener, that someone logged in to the console, the day it began
+counting downloads, how far its webhooks have read): the new data
+makes its own, and the download counts taken in are whole from the
+first day they hold. A mirror's received tree stays in its storage.
 
 `--blobs none` (the default) writes no blob: they stay in the stores.
 `--blobs link` hard-links them in (refused across filesystems, never a
