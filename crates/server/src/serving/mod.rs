@@ -3080,15 +3080,14 @@ mod tests {
     }
 
     /// The words the formats' handlers refused in are their refusal
-    /// hooks' now, the answers of today as the corpus (tools/replay)
-    /// records them, but the headers the server adds (the date; Vary
-    /// and a private Cache-Control where the answer may not be shared):
-    /// a 401 with the format's challenge or none (conan's), pub's naming
-    /// the repository's address as the request reached it (here
-    /// `http://127.0.0.1/<repo>/`); a logged-in caller without a role
-    /// told the format's 404 (Galaxy's and Swift's too, R2); cargo's
-    /// proxies and groups the server's words, but that a write is read
-    /// through, in cargo's errors.
+    /// hooks' now, the answers of today byte for byte, but the headers
+    /// the server adds (the date; Vary and a private Cache-Control where
+    /// the answer may not be shared): a 401 with the format's challenge
+    /// or none (conan's), pub's naming the repository's address as the
+    /// request reached it (here `http://127.0.0.1/<repo>/`); a logged-in
+    /// caller without a role told the format's 404 (Galaxy's and Swift's
+    /// too, R2); cargo's proxies and groups the server's words, but that
+    /// a write is read through, in cargo's errors.
     #[test]
     fn rights_formats_word_their_refusals_as_today() {
         use pkgpod_proto::Refusal::*;

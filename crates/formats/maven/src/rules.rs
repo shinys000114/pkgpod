@@ -206,7 +206,7 @@ mod tests {
 
     /// What each request is, as a proxy asks its upstream for it: its
     /// kind, name, cache path, version and whether it counts. The paths
-    /// are those the replay asks (an artifact's metadata, a SNAPSHOT's,
+    /// are those clients ask (an artifact's metadata, a SNAPSHOT's,
     /// a group's, a release's files and their checksums and signature,
     /// a SNAPSHOT build, a file of another artifact, a hidden file, too
     /// few directories, a label) and edge cases: an empty segment, a

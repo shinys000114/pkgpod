@@ -235,11 +235,10 @@ mod tests {
         Option<&'static str>,
     );
 
-    /// The answers the request corpus records today (files, Debian, OCI,
-    /// npm and cargo repositories, tools/replay), held to the rule: its
-    /// status equal but for the rows the rule changes on purpose, each
-    /// named; and which refusal it is, as a format words a proxy's 405
-    /// and a label's apart.
+    /// The server's answers of today (files, Debian, OCI, npm and cargo
+    /// repositories), held to the rule: its status equal but for the
+    /// rows the rule changes on purpose, each named; and which refusal
+    /// it is, as a format words a proxy's 405 and a label's apart.
     #[test]
     fn the_rule_gives_what_is_answered_today_but_for_the_named_rows() {
         use Kind::*;
@@ -744,10 +743,10 @@ mod tests {
         }
     }
 
-    /// One request of the corpus (tools/replay) per rule, answered today
-    /// as the rule answers it, by that rule: where a later rule would
-    /// refuse it too, the rule's place in the order decides, and a
-    /// change of the order changes the row.
+    /// One request per rule, answered today as the rule answers it, by
+    /// that rule: where a later rule would refuse it too, the rule's
+    /// place in the order decides, and a change of the order changes
+    /// the row.
     #[test]
     fn rights_each_rule_in_its_place() {
         use Kind::*;

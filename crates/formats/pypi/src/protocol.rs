@@ -486,7 +486,8 @@ mod tests {
     /// `application/*` weigh JSON too, and a range whose q-value is not
     /// one (0 to 1, at most three decimals) is left out. A tie through
     /// `*/*` alone, as no Accept is (PEP 691), is HTML; the Accept
-    /// values the replay corpus sends keep the answer they had.
+    /// values clients send, other formats' among them, keep the answer
+    /// they had.
     #[test]
     fn pypi_accept_is_read_as_rfc_9110_says() {
         let rows: &[(&str, bool)] = &[
@@ -571,7 +572,8 @@ mod tests {
                 " application/vnd.pypi.simple.v1+json ; q=0.5 , text/html;q=0.6 ",
                 false,
             ),
-            // What the replay corpus sends to pypi pages, as today.
+            // What clients send to pypi pages, other formats' too, as
+            // today.
             ("", false),
             ("*/*", false),
             ("application/json", false),

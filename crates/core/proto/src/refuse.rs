@@ -152,8 +152,8 @@ mod tests {
         }
     }
 
-    /// An answer's status, its headers but the date (in the corpus's
-    /// order) and its body.
+    /// An answer's status, its headers but the date (sorted) and its
+    /// body.
     fn seen(r: Response) -> (u16, Vec<(String, String)>, String) {
         let st = r.status().as_u16();
         let mut h: Vec<(String, String)> = r
@@ -176,9 +176,8 @@ mod tests {
             .collect()
     }
 
-    /// The server's words are its answers of today, as the corpus
-    /// (tools/replay) records them, byte for byte (the server adds the
-    /// date, and Vary to who may not share the answer).
+    /// The server's words are its answers of today, byte for byte (the
+    /// server adds the date, and Vary to who may not share the answer).
     #[test]
     fn rights_the_servers_refusals_are_todays() {
         let plain = "text/plain; charset=utf-8";

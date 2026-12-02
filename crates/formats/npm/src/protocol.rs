@@ -778,12 +778,12 @@ mod tests {
         }
     }
 
-    /// npm's words for the gate's refusals are the answers of today, as
-    /// the corpus (tools/replay) records them but the headers the server
-    /// adds (the date; Vary and a private Cache-Control where the answer
-    /// may not be shared): at a group and a proxy, the hosted
-    /// registry's errors with the server's challenge and its words of a
-    /// write; at a hosted repository, its own gate's.
+    /// npm's words for the gate's refusals are the answers of today,
+    /// byte for byte but the headers the server adds (the date; Vary and
+    /// a private Cache-Control where the answer may not be shared): at a
+    /// group and a proxy, the hosted registry's errors with the server's
+    /// challenge and its words of a write; at a hosted repository, its
+    /// own gate's.
     #[tokio::test]
     async fn rights_npm_words_are_today_s() {
         let json = "application/json";

@@ -130,7 +130,7 @@ mod tests {
 
     /// What each request is, as a proxy asks its upstream for it: its
     /// kind, module, cache path, version and whether it counts. The
-    /// paths are those the replay asks (an escaped upper-case letter, a
+    /// paths are those clients ask (an escaped upper-case letter, a
     /// pseudo-version, no extension or another, a version not starting
     /// with 'v', a label at any place, no module) and edge cases: an
     /// empty segment, a segment that is encoded in the path and kept

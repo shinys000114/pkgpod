@@ -6,9 +6,9 @@
 //! is asked of many paths: the patterns of the Cache-Control rows the
 //! serving module once had for every format and their pieces, the names
 //! the content types know, at the top and under one and two
-//! directories, in other cases, and the paths the e2e tests and the
-//! replay's seeds ask for. (The Cache-Control rows themselves are each
-//! format's now: see `tree_rule`.)
+//! directories, in other cases, and the paths the e2e tests ask for.
+//! (The Cache-Control rows themselves are each format's now: see
+//! `tree_rule`.)
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -170,9 +170,8 @@ fn literals(src: &str) -> Vec<String> {
     out
 }
 
-/// The paths the e2e tests and the replay's seeds ask for (each as is,
-/// and without its first one and two segments: the repository's name
-/// and a label).
+/// The paths the e2e tests ask for (each as is, and without its first
+/// one and two segments: the repository's name and a label).
 fn seed_paths() -> BTreeSet<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files: Vec<_> = std::fs::read_dir(root.join("crates/cli/tests/e2e"))
@@ -181,23 +180,11 @@ fn seed_paths() -> BTreeSet<String> {
         .filter(|p| p.extension().is_some_and(|x| x == "rs"))
         .collect();
     files.sort();
-    let e2e = files.len();
     let mut in_e2e = 0;
-    for dir in ["tools/replay", "tools/replay/formats"] {
-        let mut py: Vec<_> = std::fs::read_dir(root.join(dir))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|x| x == "py"))
-            .collect();
-        py.sort();
-        files.extend(py);
-    }
     let mut out = BTreeSet::new();
-    for (i, f) in files.iter().enumerate() {
+    for f in &files {
         let found = literals(&std::fs::read_to_string(f).unwrap());
-        if i < e2e {
-            in_e2e += found.len();
-        }
+        in_e2e += found.len();
         for p in found {
             let rel = p.trim_start_matches('/');
             let mut segs = rel.splitn(3, '/');

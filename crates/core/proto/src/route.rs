@@ -229,11 +229,10 @@ mod tests {
         ))
     }
 
-    /// The requests of the corpus (tools/replay) that were answered
-    /// otherwise than the rule would, one row per quirk: a row done is
-    /// answered by the rule now, through its route as declared today;
-    /// one still open (R5) as it is answered today, which a later
-    /// change flips on purpose.
+    /// The requests that were answered otherwise than the rule would,
+    /// one row per quirk: a row done is answered by the rule now,
+    /// through its route as declared today; one still open (R5) as it
+    /// is answered today, which a later change flips on purpose.
     #[test]
     fn rights_quirks_are_answered_as_today() {
         use Kind::*;
