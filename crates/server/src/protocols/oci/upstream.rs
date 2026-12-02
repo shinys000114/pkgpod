@@ -125,6 +125,15 @@ impl Upstream for Registries {
 mod tests {
     use super::*;
 
+    /// A proxy reads a manifest as large as a push may be.
+    #[test]
+    fn caps_a_proxy_reads_a_manifest_as_large_as_a_push() {
+        assert_eq!(
+            pkgpod_mirror::oci::MAX_MANIFEST,
+            pkgpod_oci::MAX_MANIFEST as u64
+        );
+    }
+
     /// A client is kept for each proxy and upstream (A20): asked again,
     /// the same one, its tokens with it; for another upstream of the
     /// proxy, or another proxy, a new one, whose tokens are its own. The

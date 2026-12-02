@@ -1798,3 +1798,53 @@ fn oci_upstream_caps_a_blob_past_16_gib_is_not_read() {
     assert!(closed, "the proxy waited for the body");
     assert_eq!(s.json(&["cache", "op"])["rows"], json!([]));
 }
+
+/// A proxy reads a manifest up to 4 MiB, and the token its registry
+/// hands out from a reply of up to 64 KiB: one larger is the proxy's
+/// 502, and nothing of that image is kept. A reply of 64 KiB is used.
+#[test]
+fn oci_upstream_caps_a_manifest_and_a_token_reply() {
+    let s = Server::start();
+    let m = image_manifest(&digest_of(b"{}"), &[], None);
+    let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let base2 = base.clone();
+    let (up, _) = stand_in(move |path, auth| {
+        let ct = format!("Content-Type: {OCI_M}\r\n");
+        if let Some(rest) = path.strip_prefix("/token/") {
+            let mut tok = br#"{"token":"made-up-word"}"#.to_vec();
+            tok.resize((64 << 10) + usize::from(rest.starts_with("big")), b' ');
+            return ("200 OK", String::new(), tok);
+        }
+        let image = path.trim_start_matches("/v2/x/").split('/').next();
+        let image = image.unwrap_or("").to_string();
+        if image == "huge" {
+            return ("200 OK", ct, vec![b' '; (4 << 20) + 1]);
+        }
+        if auth != "Bearer made-up-word" {
+            let realm = format!("{}/token/{image}", base2.get().unwrap());
+            let challenge = format!("WWW-Authenticate: Bearer realm=\"{realm}\"\r\n");
+            return ("401 Unauthorized", challenge, oci_error("UNAUTHORIZED"));
+        }
+        ("200 OK", ct, m.clone().into_bytes())
+    });
+    base.set(up.clone()).unwrap();
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+    ));
+    assert_eq!(oci_said(&s, Method::GET, "/v2/op/fit/manifests/1").0, 200);
+    let failed = "the proxy's upstream could not be asked";
+    for image in ["big", "huge"] {
+        let p = format!("/v2/op/{image}/manifests/1");
+        let said = oci_said(&s, Method::GET, &p);
+        assert_eq!(said, (502, "UNKNOWN".into(), failed.into()), "{p}");
+    }
+    let rows = s.json(&["cache", "op"])["rows"].clone();
+    let kept: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap())
+        .collect();
+    assert!(!kept.is_empty(), "{rows}");
+    assert!(kept.iter().all(|p| p.starts_with("fit/")), "{rows}");
+}
