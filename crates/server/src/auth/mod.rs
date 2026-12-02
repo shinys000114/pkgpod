@@ -98,6 +98,34 @@ pub struct TokenInfo {
     pub used: Option<i64>,
 }
 
+/// How a token was made (its row's `kind` and `rule`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    /// By `token create`: the API, the console.
+    User,
+    /// By `pkgpod login`.
+    Login,
+    /// Given by the trust rule of this id for a CI's OIDC token.
+    Trust { rule: i64 },
+}
+
+impl TokenKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenKind::User => "user",
+            TokenKind::Login => "login",
+            TokenKind::Trust { .. } => "trust",
+        }
+    }
+
+    fn rule(self) -> Option<i64> {
+        match self {
+            TokenKind::Trust { rule } => Some(rule),
+            _ => None,
+        }
+    }
+}
+
 /// What a token limits its user to.
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
@@ -609,7 +637,8 @@ impl Auth {
         let detail = failed_detail(who, surface, 1);
         let id = self.db.write(|tx| {
             tx.execute(
-                "INSERT INTO audit (time, actor, action, target, detail) VALUES (?1, 'anonymous', 'login failed', ?2, ?3)",
+                "INSERT INTO audit (time, actor, action, kind, target, detail)
+                 VALUES (?1, 'anonymous', 'login failed', 'user', ?2, ?3)",
                 params![now, key.0, detail],
             )?;
             Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
@@ -792,7 +821,8 @@ impl Auth {
 
     // ---- tokens ----
 
-    /// Makes a token; returns it (shown once) and its record.
+    /// Makes a token, made as `kind` says (a trust rule's are given by
+    /// [`oidc`]); returns it (shown once) and its record.
     pub fn create_token(
         &self,
         user: &str,
@@ -800,6 +830,7 @@ impl Auth {
         repos: &[String],
         write: bool,
         expires: Option<i64>,
+        kind: TokenKind,
     ) -> Result<(String, TokenInfo)> {
         let u = self.user(user)?;
         if name.trim().is_empty() {
@@ -807,7 +838,7 @@ impl Auth {
         }
         let (token, id) = self
             .db
-            .write(|tx| insert_token(tx, u.id, name, repos, write, expires))?;
+            .write(|tx| insert_token(tx, u.id, name, repos, write, expires, kind))?;
         let info = self
             .tokens(Some(user))?
             .into_iter()
@@ -1118,8 +1149,9 @@ impl Auth {
     pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &str) {
         let wrote = self.db.write(|tx| {
             tx.execute(
-                "INSERT INTO audit (time, actor, action, target, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![now(), actor, action, target, detail],
+                "INSERT INTO audit (time, actor, action, kind, target, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![now(), actor, action, audit_kind(action), target, detail],
             )
         });
         if let Err(e) = wrote {
@@ -1151,7 +1183,8 @@ impl Auth {
         created: i64,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
-        let others = serde_json::to_string(NOT_A_REPOSITORYS).expect("list");
+        let others: Vec<&str> = NOT_A_REPOSITORYS.iter().map(|(a, _)| *a).collect();
+        let others = serde_json::to_string(&others).expect("list");
         self.audit_rows(
             "SELECT time, actor, action, target, detail FROM audit
              WHERE target = ?2 AND time >= ?3
@@ -1182,56 +1215,59 @@ impl Auth {
     }
 }
 
-/// The audit actions done to something other than a repository: a user
-/// (its target is the user's name), a team, a host's page, a webhook, a
-/// trust rule, a listener, a key, a storage, or the server (target "").
+/// The audit actions done to something other than a repository, with
+/// what that is (an audit row's `kind`): a user (its target is the
+/// user's name), a team, a host's page, a webhook, a trust rule, a
+/// listener, a key, a storage, or the server (target "").
 /// Every other action, a format's included, is done to the repository
-/// its target names. The audit log keeps no kind, and names are shared
-/// across kinds: an action on anything else than a repository is listed
-/// here, or a repository of its target's name shows it in its Activity
-/// ([`Auth::audit_for`]).
-pub(crate) const NOT_A_REPOSITORYS: &[&str] = &[
-    // Users.
-    "user create",
-    "user change",
-    "user delete",
-    "password",
-    "login",
-    "login failed",
-    "logout",
-    "token create",
-    "token delete",
-    // Teams.
-    "team create",
-    "team delete",
-    "team member",
-    // Hosts.
-    "host page",
-    "host page remove",
-    // Webhooks.
-    "webhook",
-    "webhook remove",
-    // Trust rules (a token given by one names the rule).
-    "trust rule",
-    "trust rule remove",
-    "trust token",
-    // Listeners, keys, storages.
-    "listener",
-    "listener delete",
-    "key import",
-    "key generate",
-    "key default",
-    "key delete",
-    "storage",
-    "storage delete",
-    // The server.
-    "settings",
-    "gc",
-    "jobs pruned",
+/// its target names. Names are shared across kinds: an action on
+/// anything else than a repository is listed here, or a repository of
+/// its target's name shows it in its Activity ([`Auth::audit_for`]).
+pub(crate) const NOT_A_REPOSITORYS: &[(&str, &str)] = &[
+    ("user create", "user"),
+    ("user change", "user"),
+    ("user delete", "user"),
+    ("password", "user"),
+    ("login", "user"),
+    ("login failed", "user"),
+    ("logout", "user"),
+    ("token create", "user"),
+    ("token delete", "user"),
+    ("team create", "team"),
+    ("team delete", "team"),
+    ("team member", "team"),
+    ("host page", "host"),
+    ("host page remove", "host"),
+    ("webhook", "webhook"),
+    ("webhook remove", "webhook"),
+    // A token given by a trust rule names the rule.
+    ("trust rule", "trust"),
+    ("trust rule remove", "trust"),
+    ("trust token", "trust"),
+    ("listener", "listener"),
+    ("listener delete", "listener"),
+    ("key import", "key"),
+    ("key generate", "key"),
+    ("key default", "key"),
+    ("key delete", "key"),
+    ("storage", "storage"),
+    ("storage delete", "storage"),
+    ("settings", "server"),
+    ("gc", "server"),
+    ("jobs pruned", "server"),
 ];
 
-/// Makes a token of user `user` in `tx`; returns it (shown once) and
-/// its id.
+/// What an audit row of `action` is done to (its `kind`).
+fn audit_kind(action: &str) -> &'static str {
+    NOT_A_REPOSITORYS
+        .iter()
+        .find(|(a, _)| *a == action)
+        .map_or("repo", |(_, k)| *k)
+}
+
+/// Makes a token of user `user` in `tx`, made as `kind` says; returns
+/// it (shown once) and its id. Its role is write or read, as `write`
+/// says.
 pub(crate) fn insert_token(
     tx: &rusqlite::Transaction,
     user: i64,
@@ -1239,17 +1275,22 @@ pub(crate) fn insert_token(
     repos: &[String],
     write: bool,
     expires: Option<i64>,
+    kind: TokenKind,
 ) -> rusqlite::Result<(String, i64)> {
     let token = format!("{TOKEN_PREFIX}{}", random_hex(20));
+    let role = if write { Role::Write } else { Role::Read };
     tx.execute(
-        "INSERT INTO tokens (user, name, hash, repos, write, expires, created)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO tokens (user, name, hash, kind, rule, repos, write, role, expires, created)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             user,
             name.trim(),
             sha(&token),
+            kind.as_str(),
+            kind.rule(),
             serde_json::to_string(repos).expect("list"),
             write,
+            role.as_str(),
             expires,
             now()
         ],
@@ -1296,6 +1337,54 @@ mod tests {
         (d, Auth::new(db))
     }
 
+    /// A token's row says how it was made, and its role what `write`
+    /// says; an audit row what its action is done to.
+    #[test]
+    fn schema_token_and_audit_rows_say_what_they_are() {
+        let (_d, a) = auth();
+        a.create_user("hello", "password1", false).unwrap();
+        a.create_token("hello", "made", &[], false, None, TokenKind::User)
+            .unwrap();
+        a.create_token("hello", "cli", &[], true, None, TokenKind::Login)
+            .unwrap();
+        let rows: Vec<(String, String, Option<i64>, String)> =
+            a.db.read(|c| {
+                let mut st = c.prepare("SELECT name, kind, rule, role FROM tokens ORDER BY id")?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect()
+            })
+            .unwrap();
+        let want = |n: &str, k: &str, r: &str| (n.to_string(), k.to_string(), None, r.to_string());
+        assert_eq!(
+            rows,
+            [want("made", "user", "read"), want("cli", "login", "write")]
+        );
+
+        a.audit("admin", "user create", "hello", "");
+        a.audit("admin", "repo create", "hello", "");
+        a.audit("admin", "settings", "", "");
+        assert!(a.login("hello", "wrong-password", "api").is_none());
+        let kinds: Vec<(String, String)> =
+            a.db.read(|c| {
+                let mut st = c.prepare("SELECT action, kind FROM audit ORDER BY id")?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+            })
+            .unwrap();
+        let k = |x: &str, y: &str| (x.to_string(), y.to_string());
+        assert_eq!(
+            kinds,
+            [
+                k("user create", "user"),
+                k("repo create", "repo"),
+                k("settings", "server"),
+                k("login failed", "user")
+            ]
+        );
+        for (action, kind) in NOT_A_REPOSITORYS {
+            assert_ne!(*kind, "repo", "{action}");
+        }
+    }
+
     #[test]
     fn roles_from_grants_teams_tokens_and_public() {
         use Visibility::*;
@@ -1321,7 +1410,7 @@ mod tests {
 
         // A read-only token for one repository.
         let (tok, info) = a
-            .create_token("dev", "ci", &["ppa".into()], false, None)
+            .create_token("dev", "ci", &["ppa".into()], false, None, TokenKind::User)
             .unwrap();
         assert!(!info.write);
         let t = a.login("", &tok, "api").unwrap();
@@ -1331,12 +1420,14 @@ mod tests {
         assert!(a.login("someone-else", &tok, "api").is_none());
         // An admin's scoped token is no server admin.
         let (rt, _) = a
-            .create_token("root", "x", &["ppa".into()], true, None)
+            .create_token("root", "x", &["ppa".into()], true, None, TokenKind::User)
             .unwrap();
         assert!(!a.token(&rt).unwrap().is_admin());
         assert!(root.is_admin());
         // Expired tokens do not work.
-        let (old, _) = a.create_token("dev", "old", &[], true, Some(1)).unwrap();
+        let (old, _) = a
+            .create_token("dev", "old", &[], true, Some(1), TokenKind::User)
+            .unwrap();
         assert!(a.token(&old).is_none());
         a.delete_token(info.id, Some("dev")).unwrap();
         assert!(a.token(&tok).is_none());
@@ -1362,11 +1453,13 @@ mod tests {
             Some(Role::Read)
         );
         // A token for every repository of its user, and one for ppa.
-        let (all, _) = a.create_token("dev", "all", &[], false, None).unwrap();
+        let (all, _) = a
+            .create_token("dev", "all", &[], false, None, TokenKind::User)
+            .unwrap();
         let all = a.token(&all).unwrap();
         assert_eq!(a.role(&all, "acme", Internal), Some(Role::Read));
         let (one, _) = a
-            .create_token("dev", "one", &["ppa".into()], true, None)
+            .create_token("dev", "one", &["ppa".into()], true, None, TokenKind::User)
             .unwrap();
         let one = a.token(&one).unwrap();
         assert_eq!(a.role(&one, "ppa", Internal), Some(Role::Write));

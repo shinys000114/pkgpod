@@ -168,10 +168,17 @@ place; the release freezes it, and later steps are only appended.
   upstream with, per origin, Basic or Bearer, sealed by the server with
   `<data_dir>/secrets.key` and bound to its repository, origin and
   kind).
-- Server: `users`, `teams`, `team_members`, `grants`, `tokens`,
-  `sessions`, `listeners`, `keys`, `settings` (server-wide), `audit`,
-  `jobs`, `format_state` (formats' own state of their repositories),
-  `downloads`, `badge_tokens`.
+- Server: `users`, `teams`, `team_members` (each a member or an admin
+  of the team), `grants`, `trust_rules`, `tokens` (each made by
+  `token create`, `pkgpod login` or a trust rule, with its role),
+  `publish_tokens`, `oidc_seen` (OIDC tokens exchanged, until they
+  expire), `login_locks` (password logins locked after too many wrong
+  ones), `sessions`, `listeners`, `keys`, `settings` (server-wide, an
+  admin's), `state` (the server's own markers), `audit` (with what
+  each row's target is), `jobs` (with the job one runs again),
+  `format_state` (formats' own state of their repositories),
+  `downloads`, `badge_tokens`, `webhooks`, `webhook_deliveries`,
+  `host_pages`.
 
 ## Repositories
 

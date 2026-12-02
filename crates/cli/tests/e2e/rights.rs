@@ -1150,6 +1150,49 @@ fn trust_tokens_go_with_their_rule() {
     assert!(matches!(put(&tok, "four.txt"), 401 | 403));
 }
 
+/// Each way a token is made gives a row of its kind: `pkgpod login`'s
+/// (the admin's, as the server started), `token create`'s, and a trust
+/// rule's, of that rule; its role as it writes or reads.
+#[test]
+fn schema_tokens_are_rows_of_their_kind_and_role() {
+    let s = Server::start();
+    cli_ok(&s, "repo create out -f files");
+    add_users(&s, &["dev", "ci"]);
+    cli_ok(&s, "grant set out user:ci write");
+    dev_token(&s, "laptop", &[]);
+    cli_token(&s, "deploy --write");
+    let (_, iss) = trust_rule(&s, "rel", "--user ci --repos out");
+    let (st, v) = exchange(&s, &iss.token(ci_claims("one")));
+    assert_eq!(st, 200, "{v}");
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    let rule: i64 = c
+        .query_row("SELECT id FROM trust_rules WHERE name = 'rel'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let rows: Vec<(String, String, Option<i64>, String)> = c
+        .prepare(
+            "SELECT u.name, t.kind, t.rule, t.role FROM tokens t JOIN users u ON u.id = t.user
+             ORDER BY t.id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let row = |u: &str, k: &str, rule, role: &str| (u.into(), k.into(), rule, role.into());
+    assert_eq!(
+        rows,
+        [
+            row("admin", "login", None, "write"),
+            row("dev", "user", None, "read"),
+            row("admin", "user", None, "write"),
+            row("ci", "trust", Some(rule), "write"),
+        ]
+    );
+}
+
 /// A write to a public proxy or group, or to a private proxy, names no
 /// upstream and no member. An anonymous caller is asked for credentials
 /// first, as at a hosted repository: a 401 with the format's challenge

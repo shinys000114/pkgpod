@@ -778,7 +778,10 @@ fn give(app: &App, r: &Rule, who: &str) -> Result<(String, Option<i64>)> {
         Ok(match user {
             // A publisher token: checked against its rule when used.
             None => crate::auth::insert_publisher_token(tx, id, expires)?,
-            Some(u) => crate::auth::insert_token(tx, u, &name, &r.repos, r.write, Some(expires))?.0,
+            Some(u) => {
+                let kind = crate::auth::TokenKind::Trust { rule: id };
+                crate::auth::insert_token(tx, u, &name, &r.repos, r.write, Some(expires), kind)?.0
+            }
         })
     })?;
     Ok((token, Some(expires)))
@@ -974,6 +977,68 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 4);
         assert!(v.verify(&egress, &t, &issuers).await.is_ok());
         assert_eq!(asked.load(Ordering::SeqCst), 4);
+    }
+
+    /// A token a rule with a user gives is a trust token of that rule,
+    /// writing or reading as the rule says.
+    #[test]
+    fn schema_a_rule_s_token_is_of_its_rule() {
+        let d = tempfile::tempdir().unwrap();
+        let app = App::open(crate::config::Config {
+            data_dir: d.path().join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        app.engine
+            .create_repo(
+                pkgpod_engine::NewRepo {
+                    name: "hello".into(),
+                    format: "files".into(),
+                    kind: pkgpod_engine::Kind::Hosted,
+                    storage: None,
+                    settings: json!({}),
+                },
+                "test",
+            )
+            .unwrap();
+        app.auth.create_user("ci", "password1", false).unwrap();
+        let rule = |name: &str, write| Rule {
+            name: name.into(),
+            issuer: "http://127.0.0.1:1".into(),
+            audience: AUDIENCE.into(),
+            claims: [("repository".to_string(), "acme/hello".to_string())].into(),
+            user: "ci".into(),
+            repos: vec!["hello".into()],
+            write,
+            minutes: 30,
+            created: 0,
+            used: None,
+        };
+        for (name, write, role) in [("rel", true, "write"), ("look", false, "read")] {
+            let r = put_rule(&app, rule(name, write)).unwrap();
+            give(&app, &r, "repository=acme/hello").unwrap();
+            let row: (String, i64, String, Option<i64>) = app
+                .db
+                .read(|c| {
+                    c.query_row(
+                        "SELECT t.kind, t.rule, t.role, t.expires FROM tokens t
+                         JOIN trust_rules r ON r.id = t.rule WHERE r.name = ?1",
+                        [name],
+                        |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)),
+                    )
+                })
+                .unwrap();
+            let id: i64 = app
+                .db
+                .read(|c| {
+                    c.query_row("SELECT id FROM trust_rules WHERE name = ?1", [name], |x| {
+                        x.get(0)
+                    })
+                })
+                .unwrap();
+            assert_eq!((row.0.as_str(), row.1, row.2.as_str()), ("trust", id, role));
+            assert!(row.3.is_some());
+        }
     }
 
     /// A rule changed or removed while a CI's token was checked gives

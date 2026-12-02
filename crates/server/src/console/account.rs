@@ -107,6 +107,7 @@ pub(crate) async fn token_create(
         repos,
         write: form_get(&form, "write") == "on",
         expires_days: form_get(&form, "expires_days").parse().ok(),
+        login: false,
     };
     match api::token_create(State(app), v.who(), Json(req)).await {
         Ok((_, Json(t))) => render(&Message {

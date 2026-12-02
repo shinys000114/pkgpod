@@ -1407,6 +1407,10 @@ fn schemas() -> Value {
                     ),
                     ("write", boolean()),
                     (
+                        "login",
+                        json!({"type": "boolean", "description": "Made by pkgpod login."}),
+                    ),
+                    (
                         "expires_days",
                         nullable(
                             "integer",
@@ -1813,7 +1817,7 @@ fn ops() -> Vec<Op> {
         op("get", "/api/v1/tokens", "tokens", "The caller's tokens (?all=1: everyone's, server admin); not to a token limited to repositories, read-only, or given by a trust rule.")
             .query("all", string(), "Everyone's tokens (server admin); any value counts.")
             .reply(200, "The tokens.", array(sref("Token"))),
-        op("post", "/api/v1/tokens", "token_create", "Create {name, repos?, write?, expires_days?}; the token is shown once. A token makes none that does more or lasts longer than itself, and one a trust rule gave makes none; names beginning with trust: are the rules' own.")
+        op("post", "/api/v1/tokens", "token_create", "Create {name, repos?, write?, expires_days?, login?}; the token is shown once. A token makes none that does more or lasts longer than itself, and one a trust rule gave makes none; names beginning with trust: are the rules' own.")
             .body("TokenCreate")
             .reply(201, "The token and its description.", sref("TokenCreated")),
         op("delete", "/api/v1/tokens/{id}", "token_delete", "Delete a token (not with a limited token, as for the list).")

@@ -2648,7 +2648,7 @@ fn login(url: &str, user: &str, stdin: bool) -> Result<(), CliError> {
     let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
     let v = c.post(
         "/api/v1/tokens",
-        &json!({"name": format!("cli {}", host.trim()), "write": true}),
+        &json!({"name": format!("cli {}", host.trim()), "write": true, "login": true}),
     )?;
     let token = v["token"]
         .as_str()

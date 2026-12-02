@@ -1473,6 +1473,7 @@ pub(crate) async fn use_token(
         repos: vec![repo.clone()],
         write,
         expires_days: Some(days).filter(|d| *d > 0),
+        login: false,
     };
     match api::token_create(State(app.clone()), v.who(), Json(req)).await {
         Ok((_, Json(t))) => {

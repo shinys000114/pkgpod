@@ -34,7 +34,7 @@ use pkgpod_engine::{Kind, NewRepo, Outcome, Plan, RepoInfo, Trust, Upload};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::auth::{Caller, Role};
+use crate::auth::{Caller, Role, TokenKind};
 use crate::{App, Error, Result};
 
 type St = State<Arc<App>>;
@@ -2150,6 +2150,9 @@ pub(crate) struct TokenReq {
     pub(crate) write: bool,
     #[serde(default)]
     pub(crate) expires_days: Option<i64>,
+    /// Made by `pkgpod login`.
+    #[serde(default)]
+    pub(crate) login: bool,
 }
 
 pub(crate) async fn token_create(
@@ -2208,9 +2211,14 @@ pub(crate) async fn token_create(
     if let Some(until) = c.scope.as_ref().and_then(|s| s.expires) {
         expires = Some(expires.map_or(until, |e| e.min(until)));
     }
+    let kind = if req.login {
+        TokenKind::Login
+    } else {
+        TokenKind::User
+    };
     let (token, info) = app
         .auth
-        .create_token(&u.name, &req.name, &req.repos, req.write, expires)?;
+        .create_token(&u.name, &req.name, &req.repos, req.write, expires, kind)?;
     app.auth.audit(c.name(), "token create", &u.name, &req.name);
     Ok((
         StatusCode::CREATED,

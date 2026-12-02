@@ -24,9 +24,12 @@ CREATE TABLE teams (
     name TEXT NOT NULL UNIQUE,
     created INTEGER NOT NULL
 );
+-- A team's members; an admin member manages the team (its members,
+-- their roles), as a server admin does.
 CREATE TABLE team_members (
     team INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
     user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'admin')),
     PRIMARY KEY (team, user)
 );
 CREATE INDEX team_members_user ON team_members(user);
@@ -34,23 +37,80 @@ CREATE TABLE grants (
     repo TEXT NOT NULL,
     user INTEGER REFERENCES users(id) ON DELETE CASCADE,
     team INTEGER REFERENCES teams(id) ON DELETE CASCADE,
-    role TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')),
     CHECK ((user IS NULL) != (team IS NULL))
 );
 CREATE UNIQUE INDEX grants_user ON grants(repo, user) WHERE user IS NOT NULL;
 CREATE UNIQUE INDEX grants_team ON grants(repo, team) WHERE team IS NOT NULL;
+-- Trusted publishing: which CI identities (claims of an OIDC token) get
+-- a short-lived token of which user, for which repositories; a rule
+-- without a user gives publisher tokens (its repositories only), checked
+-- against the rule each time they are used.
+CREATE TABLE trust_rules (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    issuer TEXT NOT NULL,
+    audience TEXT NOT NULL,
+    claims TEXT NOT NULL,
+    user INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    repos TEXT NOT NULL,
+    write INTEGER NOT NULL,
+    minutes INTEGER NOT NULL,
+    created INTEGER NOT NULL,
+    used INTEGER
+);
+-- A user's API tokens. `kind` is how it was made: 'user' by token
+-- create, 'login' by pkgpod login, 'trust' given by the trust rule
+-- `rule` for a CI's OIDC token (it goes with the rule). `role` is the
+-- most it may do, whatever its user may: read, write, or admin (never
+-- a trust rule's).
 CREATE TABLE tokens (
     id INTEGER PRIMARY KEY,
     user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     hash BLOB NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('user', 'login', 'trust')),
+    rule INTEGER REFERENCES trust_rules(id) ON DELETE CASCADE,
     repos TEXT NOT NULL,
     write INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')),
     expires INTEGER,
     created INTEGER NOT NULL,
-    used INTEGER
+    used INTEGER,
+    CHECK ((kind = 'trust') = (rule IS NOT NULL)),
+    CHECK (kind != 'trust' OR (expires IS NOT NULL AND role != 'admin'))
 );
 CREATE INDEX tokens_user ON tokens(user);
+CREATE INDEX tokens_rule ON tokens(rule) WHERE rule IS NOT NULL;
+CREATE INDEX tokens_trust_expires ON tokens(expires) WHERE kind = 'trust';
+CREATE TABLE publish_tokens (
+    hash BLOB PRIMARY KEY,
+    rule INTEGER NOT NULL REFERENCES trust_rules(id) ON DELETE CASCADE,
+    expires INTEGER NOT NULL,
+    created INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX publish_tokens_rule ON publish_tokens(rule);
+-- The OIDC tokens exchanged, until they expire, so that none is
+-- exchanged twice, a restart between or not: `id` is the sha256 of
+-- what tells one apart (its issuer and signed part, or its issuer and
+-- jti), `expires` its exp with the leeway. Written by the exchange.
+CREATE TABLE oidc_seen (
+    id BLOB PRIMARY KEY,
+    expires INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX oidc_seen_expires ON oidc_seen(expires);
+-- Password logins locked after too many wrong ones: an existing
+-- user's, from client address `addr` ('' for every address), until
+-- `until`, after `failures` of them. Written as a lock starts, removed
+-- as it ends or by pkgpod admin unlock.
+CREATE TABLE login_locks (
+    user TEXT NOT NULL,
+    addr TEXT NOT NULL,
+    until INTEGER NOT NULL,
+    failures INTEGER NOT NULL,
+    PRIMARY KEY (user, addr)
+) WITHOUT ROWID;
+CREATE INDEX login_locks_until ON login_locks(until);
 CREATE TABLE sessions (
     hash BLOB PRIMARY KEY,
     user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -72,25 +132,46 @@ CREATE TABLE keys (
     fingerprint TEXT NOT NULL,
     uid TEXT NOT NULL DEFAULT ''
 );
+-- What a server admin sets for the whole server.
 CREATE TABLE settings (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- The server's own markers, not settings: what it has done once, how
+-- far it has read what it sends. No admin sets them, no dump carries
+-- them.
+CREATE TABLE state (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+-- Who did what to what. `kind` is what `target` names: a repository,
+-- a user, a team, a host, a webhook, a trust rule, a listener, a key, a
+-- storage, or the server (target ''); `repo` that repository's id (no
+-- reference: rows outlive it). `hash` chains each row to the one
+-- before, so that a changed row is found.
 CREATE TABLE audit (
     id INTEGER PRIMARY KEY,
     time INTEGER NOT NULL,
     actor TEXT NOT NULL,
     action TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('repo', 'user', 'team', 'host', 'webhook',
+                                       'trust', 'listener', 'key', 'storage', 'server')),
     target TEXT NOT NULL,
-    detail TEXT NOT NULL
+    repo INTEGER,
+    detail TEXT NOT NULL,
+    hash BLOB
 );
 CREATE INDEX audit_target ON audit(target, id);
+-- Jobs (a sync, an import, ...) and how each ended: 'stopped' when the
+-- server stopped under it; `retry_of` is the job it runs again.
 CREATE TABLE jobs (
     id INTEGER PRIMARY KEY,
     repo TEXT NOT NULL,
     kind TEXT NOT NULL,
-    state TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'ok', 'failed', 'cancelled',
+                                         'stopped')),
     actor TEXT NOT NULL,
+    retry_of INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
     created INTEGER NOT NULL,
     started INTEGER,
     finished INTEGER,
@@ -99,6 +180,7 @@ CREATE TABLE jobs (
 );
 CREATE INDEX jobs_repo ON jobs(repo, id);
 CREATE INDEX jobs_active ON jobs(state) WHERE state IN ('queued', 'running');
+CREATE INDEX jobs_retry ON jobs(retry_of) WHERE retry_of IS NOT NULL;
 -- What a format keeps of a repository (Host::kv): bytes by key.
 CREATE TABLE format_state (
     format TEXT NOT NULL,
@@ -125,32 +207,10 @@ CREATE TABLE badge_tokens (
     token TEXT NOT NULL,
     created INTEGER NOT NULL
 );
--- Trusted publishing: which CI identities (claims of an OIDC token) get
--- a short-lived token of which user, for which repositories; a rule
--- without a user gives publisher tokens (its repositories only), checked
--- against the rule each time they are used.
-CREATE TABLE trust_rules (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE,
-    issuer TEXT NOT NULL,
-    audience TEXT NOT NULL,
-    claims TEXT NOT NULL,
-    user INTEGER REFERENCES users(id) ON DELETE CASCADE,
-    repos TEXT NOT NULL,
-    write INTEGER NOT NULL,
-    minutes INTEGER NOT NULL,
-    created INTEGER NOT NULL,
-    used INTEGER
-);
-CREATE TABLE publish_tokens (
-    hash BLOB PRIMARY KEY,
-    rule INTEGER NOT NULL REFERENCES trust_rules(id) ON DELETE CASCADE,
-    expires INTEGER NOT NULL,
-    created INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX publish_tokens_rule ON publish_tokens(rule);
 -- Outgoing webhooks: what happens (new versions, labels, jobs) sent to
--- other services, each delivery kept with its outcome.
+-- other services, each delivery kept with its outcome. A template
+-- hook sends `template` with what happened put in its placeholders,
+-- as `content_type`; both are '' for the other kinds.
 CREATE TABLE webhooks (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -160,6 +220,8 @@ CREATE TABLE webhooks (
     events TEXT NOT NULL,
     repos TEXT NOT NULL,
     active INTEGER NOT NULL,
+    template TEXT NOT NULL DEFAULT '',
+    content_type TEXT NOT NULL DEFAULT '',
     created INTEGER NOT NULL
 );
 CREATE TABLE webhook_deliveries (
@@ -196,6 +258,7 @@ pub fn migrate(db: &Db) -> pkgpod_base::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::STEPS;
+    use pkgpod_base::db::Db;
 
     /// None until the first release; the release sets it to the
     /// baseline's hash (the failing test prints it). From then on the
@@ -219,6 +282,129 @@ mod tests {
             got, APPENDED,
             "steps after the release are only ever appended"
         );
+    }
+
+    /// The fixed sets of values and the rules between columns are the
+    /// database's: a row out of them is refused, whoever writes it.
+    #[test]
+    fn schema_checks_refuse_bad_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("s.db")).unwrap();
+        super::migrate(&db).unwrap();
+        let run = |q: &str| db.write(|tx| tx.execute_batch(q));
+        run(
+            "INSERT INTO users (id, name, password, created) VALUES (1, 'hello', 'x', 1);
+             INSERT INTO teams (id, name, created) VALUES (1, 'acme', 1);
+             INSERT INTO trust_rules (id, name, issuer, audience, claims, user, repos, write,
+                                      minutes, created)
+               VALUES (1, 'ci', 'https://issuer.example.invalid', 'aud', '{}', 1, '[]', 1, 15, 1);",
+        )
+        .unwrap();
+        let token = |n: i64, kind: &str, rule: &str, role: &str, expires: &str| {
+            run(&format!(
+                "INSERT INTO tokens (user, name, hash, kind, rule, repos, write, role, expires, created)
+                   VALUES (1, 't', x'{n:02x}', '{kind}', {rule}, '[]', 0, '{role}', {expires}, 1)"
+            ))
+        };
+        // As they are made: by token create, pkgpod login, a trust rule.
+        token(1, "user", "NULL", "read", "NULL").unwrap();
+        token(2, "login", "NULL", "admin", "100").unwrap();
+        token(3, "trust", "1", "write", "100").unwrap();
+        for (n, kind, rule, role, expires, why) in [
+            (4, "session", "NULL", "read", "NULL", "kind"),
+            (5, "user", "NULL", "owner", "NULL", "role"),
+            (
+                6,
+                "trust",
+                "NULL",
+                "read",
+                "100",
+                "a trust token without its rule",
+            ),
+            (
+                7,
+                "user",
+                "1",
+                "read",
+                "NULL",
+                "a rule's token of another kind",
+            ),
+            (8, "trust", "1", "admin", "100", "a trust token of an admin"),
+            (
+                9,
+                "trust",
+                "1",
+                "read",
+                "NULL",
+                "a trust token that never expires",
+            ),
+        ] {
+            assert!(token(n, kind, rule, role, expires).is_err(), "{why}");
+        }
+        // A rule's tokens go with it.
+        run("DELETE FROM trust_rules WHERE id = 1").unwrap();
+        let n: i64 = db
+            .read(|c| c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(n, 2);
+
+        // A job stopped with the server, and the one that runs it again.
+        run(
+            "INSERT INTO jobs (id, repo, kind, state, actor, created) VALUES (1, 'r', 'sync', 'stopped', 's', 1);
+             INSERT INTO jobs (id, repo, kind, state, actor, retry_of, created)
+               VALUES (2, 'r', 'sync', 'queued', 'server', 1, 2);",
+        )
+        .unwrap();
+        assert!(
+            run("INSERT INTO jobs (repo, kind, state, actor, created) VALUES ('r', 'sync', 'paused', 's', 1)")
+                .is_err()
+        );
+        run("DELETE FROM jobs WHERE id = 1").unwrap();
+        let retry: Option<i64> = db
+            .read(|c| c.query_row("SELECT retry_of FROM jobs WHERE id = 2", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(retry, None);
+
+        // A member is a member unless made an admin of the team.
+        run("INSERT INTO team_members (team, user) VALUES (1, 1)").unwrap();
+        let role: String = db
+            .read(|c| c.query_row("SELECT role FROM team_members", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(role, "member");
+        run("UPDATE team_members SET role = 'admin'").unwrap();
+        assert!(run("UPDATE team_members SET role = 'owner'").is_err());
+
+        assert!(run("INSERT INTO grants (repo, user, role) VALUES ('hello', 1, 'owner')").is_err());
+        run("INSERT INTO grants (repo, team, role) VALUES ('hello', 1, 'admin')").unwrap();
+
+        let audit = |kind: &str| {
+            run(&format!(
+                "INSERT INTO audit (time, actor, action, kind, target, detail)
+                   VALUES (1, 'admin', 'test', '{kind}', 'hello', '')"
+            ))
+        };
+        for kind in [
+            "repo", "user", "team", "host", "webhook", "trust", "listener", "key", "storage",
+            "server",
+        ] {
+            audit(kind).unwrap();
+        }
+        assert!(audit("thing").is_err());
+
+        // A webhook of another kind than a template has none.
+        run(
+            "INSERT INTO webhooks (name, url, kind, secret, events, repos, active, created)
+               VALUES ('hook', 'https://hooks.example.invalid/', 'json', '', '*', '*', 1, 1)",
+        )
+        .unwrap();
+        let t: (String, String) = db
+            .read(|c| {
+                c.query_row("SELECT template, content_type FROM webhooks", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+            })
+            .unwrap();
+        assert_eq!(t, (String::new(), String::new()));
     }
 
     #[test]

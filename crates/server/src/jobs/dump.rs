@@ -317,6 +317,10 @@ pub const LEFT_OUT: &[&str] = &[
     "format_state",
     "webhook_deliveries",
     "publish_tokens",
+    "oidc_seen",
+    "login_locks",
+    // The server's own markers: the new data makes its own.
+    "state",
     "upstream_secrets",
     // The names hosted repositories have held, which their groups keep
     // from proxies: not carried yet.
@@ -880,7 +884,14 @@ pub(super) mod tests {
             .grant("*", "user:alice", crate::auth::Role::Read)
             .unwrap();
         app.auth
-            .create_token("alice", "laptop", &["tree".into()], false, None)
+            .create_token(
+                "alice",
+                "laptop",
+                &["tree".into()],
+                false,
+                None,
+                crate::auth::TokenKind::User,
+            )
             .unwrap();
         app.db
             .write(|tx| {
@@ -892,7 +903,7 @@ pub(super) mod tests {
                      INSERT INTO host_pages (host, title, header, footer, updated, actor)
                        VALUES ('pkgs.example.invalid', 'Packages', '# Hello', '', 3, 'admin');
                      INSERT INTO downloads (repo, day, name, version, n) VALUES ('tree', 20000, 'c.txt', '', 4);
-                     INSERT INTO audit (time, actor, action, target, detail) VALUES (5, 'admin', 'test', 'x', '');
+                     INSERT INTO audit (time, actor, action, kind, target, detail) VALUES (5, 'admin', 'test', 'repo', 'x', '');
                      INSERT INTO settings (name, value) VALUES
                        ('upstream_allow', '*.corp.example.invalid, 10.20.0.0/16'),
                        ('egress_proxy', 'http://proxy.example.invalid:3128/');",
