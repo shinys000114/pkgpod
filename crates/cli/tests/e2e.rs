@@ -17401,6 +17401,79 @@ fn conan_files_staged_in_a_deleted_repository_are_not_a_new_ones() {
     assert_eq!(get(&s.url(&old_export), None).0, 404, "the old export");
 }
 
+/// A recipe file named `packages` is refused, so a revision's packages
+/// stay; a recipe whose version is `packages` is a recipe; a package
+/// needs its recipe revision; search of a revision not there is 404,
+/// and reads a conaninfo.txt that is not UTF-8; of two revisions put
+/// within a second, the latest is the one put last.
+#[test]
+fn conan_bug_packages_recipes_and_latest() {
+    let s = Server::start();
+    s.cli(&["repo", "create", "cpp", "-f", "conan"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "cpp", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    let put = |at: &str, body: &[u8]| {
+        let r = c
+            .put(s.url(&format!("/cpp/v2/conans/{at}")))
+            .bearer_auth(&tok)
+            .body(body.to_vec())
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let get = |at: &str| {
+        let r = c
+            .get(s.url(&format!("/cpp/v2/conans/{at}")))
+            .bearer_auth(&tok)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    // A recipe revision, whole: its files, then its manifest.
+    let recipe = |rref: &str| {
+        let r = format!("{rref}/files");
+        assert_eq!(put(&format!("{r}/conanfile.py"), b"# hello\n").0, 201);
+        let (st, out) = put(&format!("{r}/conanmanifest.txt"), b"1\n");
+        assert_eq!(st, 201, "{rref}: {out}");
+    };
+    let rrev = "hello/1.0/_/_/revisions/aaaa";
+    recipe(rrev);
+    let pkg = format!("{rrev}/packages/1111/revisions/bbbb/files");
+    let mut info = vec![0xff];
+    info.extend_from_slice(b"\n[settings]\nos=Linux\n");
+    assert_eq!(put(&format!("{pkg}/conaninfo.txt"), &info).0, 201);
+    assert_eq!(put(&format!("{pkg}/conanmanifest.txt"), b"1\n").0, 201);
+    // Not over the packages, and they stay.
+    let (st, out) = put(&format!("{rrev}/files/packages"), b"x");
+    assert_eq!(st, 404, "{out}");
+    assert_eq!(get(&format!("{pkg}/conaninfo.txt")).0, 200);
+    let (st, found) = get(&format!("{rrev}/search"));
+    assert_eq!(st, 200);
+    let found: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(found["1111"]["settings"]["os"], "Linux", "{found}");
+    // A recipe of version `packages`.
+    recipe("hello/packages/_/_/revisions/cccc");
+    // A package of a recipe revision not there.
+    let (st, out) = put(
+        "hello/1.0/_/_/revisions/dddd/packages/1111/revisions/bbbb/files/conaninfo.txt",
+        b"[settings]\n",
+    );
+    assert_eq!(st, 404, "{out}");
+    assert!(out.contains("Recipe not found"), "{out}");
+    assert_eq!(get("hello/1.0/_/_/revisions/dddd/search").0, 404);
+    // Put last, latest, though its id sorts first.
+    recipe("hello/2.0/_/_/revisions/eeee");
+    recipe("hello/2.0/_/_/revisions/0000");
+    let (st, latest) = get("hello/2.0/_/_/latest");
+    assert_eq!(st, 200);
+    let latest: Value = serde_json::from_str(&latest).unwrap();
+    assert_eq!(latest["revision"], "0000", "{latest}");
+}
+
 /// Search looks only through what the caller may read: neither what it
 /// lists nor whether the list was cut tells of a private repository's
 /// packages, and a private repository is answered as one not there.

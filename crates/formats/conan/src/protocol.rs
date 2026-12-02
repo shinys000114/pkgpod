@@ -69,12 +69,14 @@ impl Staged {
 
     /// The files put to `repo` under `dir`, taken. What a deleted
     /// repository of its name left there is dropped, and not taken;
-    /// what a later one put (`repo` is deleted) is left to it.
+    /// what a later one put (`repo` is deleted) is left to it. What
+    /// waited past a day is left over, as [`Staged::put`] drops it: its
+    /// bodies may be garbage collected by now.
     fn take(&self, repo: &RepoInfo, dir: &str) -> StagedFiles {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let key = (repo.name.clone(), dir.to_string());
         match m.remove(&key) {
-            Some(s) if s.repo == repo.id => s.files,
+            Some(s) if s.repo == repo.id && pkgpod_base::now() - s.since < 86400 => s.files,
             Some(s) if s.repo > repo.id => {
                 m.insert(key, s);
                 StagedFiles::new()
@@ -159,27 +161,38 @@ pub struct Ask {
     pub token: Option<String>,
 }
 
-/// Revisions under `dir` that are complete (a manifest), newest first:
-/// (revision, time).
+/// Revisions under `dir` that are complete (a manifest), newest first
+/// (the last uploaded, to the nanosecond): (revision, time).
 fn revisions(app: &dyn Host, root: &Digest, dir: &str) -> Vec<(String, i64)> {
     let objects = app.engine().objects();
     let Ok(Some(t)) = objects.dir(root, dir) else {
         return Vec::new();
     };
-    let mut out: Vec<(String, i64)> = t
+    let mut out: Vec<(String, i64, i64)> = t
         .keys()
         .filter_map(|rev| {
             match objects.resolve(root, &format!("{dir}/{rev}/{}", crate::MANIFEST)) {
                 Ok(Some(Entry::Blob { meta, .. })) => Some((
                     rev.clone(),
                     meta.get("time").and_then(Value::as_i64).unwrap_or(0),
+                    meta.get("ns").and_then(Value::as_i64).unwrap_or(0),
                 )),
                 _ => None,
             }
         })
         .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
-    out
+    out.sort_by(|a, b| (b.1, b.2, &b.0).cmp(&(a.1, a.2, &a.0)));
+    out.into_iter().map(|(r, t, _)| (r, t)).collect()
+}
+
+/// Whether recipe revision `rdir` is complete (its manifest) in `root`.
+fn recipe_there(app: &dyn Host, root: &Digest, rdir: &str) -> bool {
+    matches!(
+        app.engine()
+            .objects()
+            .resolve(root, &format!("{rdir}/{}", crate::MANIFEST)),
+        Ok(Some(Entry::Blob { .. }))
+    )
 }
 
 /// The files of a revision directory (not its packages).
@@ -381,11 +394,19 @@ async fn recipe(
                 ["files"] if get => {
                     blocking(file_list(rdir, format!("Recipe not found: '{rref}'"))).await
                 }
-                ["files", file] => file_op(app, a, method, root, &rdir, file, req).await,
+                // A recipe file is never named as where its packages go.
+                ["files", "packages"] => text(StatusCode::NOT_FOUND, "no such file"),
+                ["files", file] => file_op(app, a, method, root, &rdir, file, None, req).await,
                 ["search"] if get => {
                     let pdir = format!("{rdir}/packages");
-                    let store = a.repo.store();
+                    let (store, rdir, rref) = (a.repo.store(), rdir.clone(), rref.clone());
                     blocking(Box::new(move |app| {
+                        if !recipe_there(app, &root, &rdir) {
+                            return text(
+                                StatusCode::NOT_FOUND,
+                                format!("Recipe not found: '{rref}'"),
+                            );
+                        }
                         let objects = app.engine().objects();
                         let Ok(Some(t)) = objects.dir(&root, &pdir) else {
                             return reply(json!({}));
@@ -393,13 +414,24 @@ async fn recipe(
                         let mut out = serde_json::Map::new();
                         for pid in t.keys() {
                             let dir = format!("{pdir}/{pid}");
-                            if let Some((prev, _)) = revisions(app, &root, &dir).first()
-                                && let Ok(Some(Entry::Blob { sha256, .. })) =
-                                    objects.resolve(&root, &format!("{dir}/{prev}/conaninfo.txt"))
-                            {
-                                let info = std::fs::read_to_string(store.path(&sha256))
-                                    .unwrap_or_default();
-                                out.insert(pid.clone(), crate::parse_info(&info));
+                            // Its newest revision with a conaninfo.txt.
+                            let info =
+                                revisions(app, &root, &dir)
+                                    .into_iter()
+                                    .find_map(|(prev, _)| {
+                                        match objects
+                                            .resolve(&root, &format!("{dir}/{prev}/conaninfo.txt"))
+                                        {
+                                            Ok(Some(Entry::Blob { sha256, .. })) => Some(sha256),
+                                            _ => None,
+                                        }
+                                    });
+                            if let Some(sha256) = info {
+                                let info = std::fs::read(store.path(&sha256)).unwrap_or_default();
+                                out.insert(
+                                    pid.clone(),
+                                    crate::parse_info(&String::from_utf8_lossy(&info)),
+                                );
                             }
                         }
                         reply(Value::Object(out))
@@ -444,7 +476,8 @@ async fn recipe(
                                     .await
                                 }
                                 ["files", file] => {
-                                    file_op(app, a, method, root, &pdir, file, req).await
+                                    let of = (rdir.as_str(), rref.as_str());
+                                    file_op(app, a, method, root, &pdir, file, Some(of), req).await
                                 }
                                 _ => text(StatusCode::NOT_FOUND, "not found"),
                             }
@@ -460,7 +493,9 @@ async fn recipe(
 }
 
 /// A file of a revision: fetched, or put (staged; the manifest commits
-/// the revision).
+/// the revision). `recipe` is, for a package revision's file, the
+/// recipe revision it is of (its directory and reference).
+#[allow(clippy::too_many_arguments)]
 async fn file_op(
     app: &Arc<dyn Host>,
     a: &Ask,
@@ -468,6 +503,7 @@ async fn file_op(
     root: Digest,
     dir: &str,
     file: &str,
+    recipe: Option<(&str, &str)>,
     req: Request,
 ) -> Response {
     if crate::check_file(file).is_err() {
@@ -509,6 +545,19 @@ async fn file_op(
     if *method != Method::PUT {
         return text(StatusCode::METHOD_NOT_ALLOWED, "not allowed");
     }
+    // A package of a recipe revision not here is refused before its
+    // body is taken (and again when its manifest commits it).
+    let recipe_missing =
+        |rref: &str| text(StatusCode::NOT_FOUND, format!("Recipe not found: '{rref}'"));
+    if let Some((rdir, rref)) = recipe {
+        let (app2, rdir2) = (app.clone(), rdir.to_string());
+        let there = tokio::task::spawn_blocking(move || recipe_there(&*app2, &root, &rdir2))
+            .await
+            .unwrap_or(false);
+        if !there {
+            return recipe_missing(rref);
+        }
+    }
     let (sha, size) = match app
         .store_body(a.repo.store(), req.into_body(), crate::MAX_FILE)
         .await
@@ -524,7 +573,7 @@ async fn file_op(
     // package info (a manifest alone, say after a restart lost the
     // files before it, is refused).
     let mut staged = app.staged().take(&a.repo, dir);
-    let main = if dir.contains("/packages/") {
+    let main = if recipe.is_some() {
         "conaninfo.txt"
     } else {
         "conanfile.py"
@@ -558,9 +607,21 @@ async fn file_op(
         a.caller.name().to_string(),
         dir.to_string(),
     );
+    let recipe = recipe.map(|(d, r)| (d.to_string(), r.to_string()));
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
-            .change(&r, &actor, |_cx, e| {
+            .change(&r, &actor, |cx, e| {
+                // A package goes in only with its recipe revision.
+                if let Some((rdir, rref)) = &recipe
+                    && !matches!(
+                        e.get(&format!("{rdir}/{}", crate::MANIFEST))?,
+                        Some(Entry::Blob { .. })
+                    )
+                {
+                    return Err(pkgpod_engine::Error::NotFound(format!(
+                        "Recipe not found: '{rref}'"
+                    )));
+                }
                 let mut put = 0;
                 for (name, (d, n)) in &staged {
                     let p = format!("{dir2}/{name}");
@@ -571,10 +632,26 @@ async fn file_op(
                                 "{p} is already there with other content"
                             )));
                         }
-                        _ => {}
+                        // Never a file over a directory (and what is in it).
+                        Some(_) => {
+                            return Err(pkgpod_engine::Error::Conflict(format!(
+                                "{p} is a directory, not a file"
+                            )));
+                        }
+                        None => {}
+                    }
+                    // A body put before the manifest, gone from the store
+                    // since (garbage collected), is not taken in.
+                    if !cx.store.path(d).exists() {
+                        return Err(pkgpod_engine::Error::Conflict(format!(
+                            "{dir2}: {name} is no longer here; upload the revision again"
+                        )));
                     }
                     let meta = if name == crate::MANIFEST {
-                        json!({"time": pkgpod_base::now()})
+                        // The second, and the nanosecond in it: two
+                        // revisions within a second keep their order.
+                        let at = jiff::Timestamp::now();
+                        json!({"time": at.as_second(), "ns": at.subsec_nanosecond()})
                     } else {
                         Value::Null
                     };
@@ -589,7 +666,9 @@ async fn file_op(
     match res {
         Ok(Ok(_)) => text(StatusCode::CREATED, ""),
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::CONFLICT, m),
-        Ok(Err(pkgpod_engine::Error::Deleted(m))) => text(StatusCode::NOT_FOUND, m),
+        Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
+            text(StatusCode::NOT_FOUND, m)
+        }
         Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

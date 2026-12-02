@@ -66,7 +66,9 @@ conan upload "hello/1.0" -r cpp -c
 ```
 
 A new revision of a recipe (other sources) is added beside the earlier
-ones; the latest is what `conan install` takes.
+ones; the latest, the one uploaded last, is what `conan install` takes.
+A package is uploaded after its recipe revision: one of a revision the
+remote does not have is refused (404).
 
 `pkgpod upload` takes no Conan packages: they are uploaded with
 `conan upload`. There is no upload through pkgpod's API either.
