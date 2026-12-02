@@ -16,147 +16,88 @@ use crate::common::*;
 fn cli_from_the_server() {
     use sha2::Digest as _;
     let s = Server::start();
-    let c = reqwest::blocking::Client::new();
-    let v: Value = c
-        .get(format!("{}/api/v1/cli", s.api))
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
+    let at = |p: &str| format!("{}{p}", s.api);
+    let v: Value = serde_json::from_str(&get(&at("/api/v1/cli"), None).1).unwrap();
     let own = std::fs::read(env!("CARGO_BIN_EXE_pkgpod")).unwrap();
-    let want = sha2::Sha256::digest(&own)
+    let want: String = sha2::Sha256::digest(&own)
         .iter()
         .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+        .collect();
     assert_eq!(v["sha256"], json!(want), "{v}");
     assert_eq!(v["size"], json!(own.len()), "{v}");
-    assert_eq!(
-        v["platform"],
-        json!(format!(
-            "{}-{}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ))
-    );
-    assert_eq!(v["url"], json!(format!("{}/cli/pkgpod", s.api)), "{v}");
-    let r = c.get(format!("{}/cli/pkgpod", s.api)).send().unwrap();
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    assert_eq!(v["platform"], json!(platform));
+    assert_eq!(v["url"], json!(at("/cli/pkgpod")), "{v}");
+    let r = reqwest::blocking::get(at("/cli/pkgpod")).unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.headers()["etag"], format!("\"{want}\"").as_str());
     let got = r.bytes().unwrap();
     assert!(got.len() == own.len() && got.as_ref() == own.as_slice());
     // The script installs it where told, checked, and it runs.
-    let script = c
-        .get(format!("{}/cli/install.sh", s.api))
-        .send()
-        .unwrap()
-        .text()
-        .unwrap();
+    let script = get(&at("/cli/install.sh"), None).1;
     assert!(script.contains(&want), "the script checks the digest");
-    let bin = s.dir.path().join("bin");
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(&script)
-        .env("PKGPOD_BIN", &bin)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let install = |script: &str, dir: &str| {
+        let bin = s.dir.path().join(dir);
+        let mut sh = Command::new("sh");
+        let out = sh.arg("-c").arg(script).env("PKGPOD_BIN", &bin).output();
+        let out = out.unwrap();
+        (bin, out)
+    };
+    let (bin, out) = install(&script, "bin");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("installed as"));
-    let installed = std::fs::read(bin.join("pkgpod")).unwrap();
-    assert!(installed == own);
-    let out = Command::new(bin.join("pkgpod"))
-        .arg("--help")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    assert!(std::fs::read(bin.join("pkgpod")).unwrap() == own);
+    let out = Command::new(bin.join("pkgpod")).arg("--help").output();
+    assert!(out.unwrap().status.success());
     // A changed download is refused, and nothing is left behind.
-    let bad = script.replace(&want, &"0".repeat(64));
-    let bin2 = s.dir.path().join("bin2");
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(&bad)
-        .env("PKGPOD_BIN", &bin2)
-        .output()
-        .unwrap();
+    let (bin, out) = install(&script.replace(&want, &"0".repeat(64)), "bin2");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("SHA-256"));
-    assert_eq!(std::fs::read_dir(&bin2).unwrap().count(), 0, "nothing left");
+    assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 0, "nothing left");
 
     // The console's public address, as set, whatever a request names;
     // nothing a cache keeps for others.
-    s.cli(&[
-        "settings",
-        "--console-url",
-        "https://pkg.example.org/",
-        "--ci-action",
-        "team/pkgpod@v1",
-    ])
-    .unwrap();
+    cli_ok(
+        &s,
+        "settings --console-url https://pkg.example.org/ --ci-action team/pkgpod@v1",
+    );
     let r = reqwest::blocking::Client::new()
-        .get(format!("{}/cli/install.sh", s.api))
+        .get(at("/cli/install.sh"))
         .header("host", "evil.example.net")
         .send()
         .unwrap();
     assert_eq!(r.headers()["cache-control"], "no-store");
     let sh = r.text().unwrap();
-    assert!(
-        sh.contains("curl -fsSL \"https://pkg.example.org/cli/pkgpod\"") && !sh.contains("evil"),
-        "{sh}"
-    );
-    let st = s.cli(&["settings"]).unwrap();
-    assert!(
-        st.contains("console_url = https://pkg.example.org")
-            && st.contains("ci_action = team/pkgpod@v1"),
-        "{st}"
-    );
+    let curl = "curl -fsSL \"https://pkg.example.org/cli/pkgpod\"";
+    assert!(sh.contains(curl) && !sh.contains("evil"), "{sh}");
+    let settings = |action: &str| {
+        let st = cli_ok(&s, "settings");
+        let url = st.contains("console_url = https://pkg.example.org");
+        assert!(url && st.contains(&format!("ci_action = {action}")), "{st}");
+    };
+    settings("team/pkgpod@v1");
     for bad in [
-        ["--console-url", "ftp://x"],
-        ["--console-url", "https://x/path"],
-        ["--ci-action", "no-ref"],
-        ["--ci-action", "a b/c@d"],
+        "--console-url ftp://x",
+        "--console-url https://x/path",
+        "--ci-action no-ref",
     ] {
-        let mut a = vec!["settings"];
-        a.extend_from_slice(&bad);
-        assert!(s.cli(&a).is_err(), "{bad:?}");
+        cli_fails(&s, &format!("settings {bad}"));
     }
+    assert!(s.cli(&["settings", "--ci-action", "a b/c@d"]).is_err());
     // In the console: the address with the listener, the action beside
     // the example; saving one leaves the other.
-    let (c, sid, csrf) = console_session(&s, "ops", "ops-password");
-    let r = c
-        .post(format!("{}/c/settings/ci", s.api))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .header("x-csrf-token", &csrf)
-        .form(&[("ci_action", "team/pkgpod@v2")])
-        .send()
-        .unwrap();
-    assert!(r.headers().contains_key("hx-refresh"));
-    let st = s.cli(&["settings"]).unwrap();
-    assert!(
-        st.contains("console_url = https://pkg.example.org")
-            && st.contains("ci_action = team/pkgpod@v2"),
-        "{st}"
-    );
-    let serving = c
-        .get(format!("{}/admin/server/serving", s.api))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .send()
-        .unwrap()
-        .text()
-        .unwrap();
-    assert!(
-        serving.contains(r#"id="console-address""#)
-            && serving.contains(r#"value="https://pkg.example.org""#),
-        "{serving}"
-    );
+    let con = ConsoleUser::login(&s, "admin", &admin_password(&s));
+    let r = con.post("/c/settings/ci", &[("ci_action", "team/pkgpod@v2")]);
+    assert!(r.headers.contains_key("hx-refresh"));
+    settings("team/pkgpod@v2");
+    let serving = con.page("/admin/server/serving");
+    let shown = serving.contains(r#"id="console-address""#)
+        && serving.contains(r#"value="https://pkg.example.org""#);
+    assert!(shown, "{serving}");
     s.cli(&["settings", "--console-url", ""]).unwrap();
-    let sh = reqwest::blocking::get(format!("{}/cli/install.sh", s.api))
-        .unwrap()
-        .text()
-        .unwrap();
-    assert!(sh.contains(&format!("{}/cli/pkgpod", s.api)), "{sh}");
+    let sh = get(&at("/cli/install.sh"), None).1;
+    assert!(sh.contains(&at("/cli/pkgpod")), "{sh}");
 }
 
 /// A stand-in for a server, or for a proxy in front of one: `answer`
@@ -205,24 +146,13 @@ fn fake_server(
 #[test]
 fn cli_says_why_an_upload_or_call_failed() {
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "r",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    cli_ok(&s, "repo create r -f files -s visibility=public");
     let (f, g) = (s.dir.path().join("a.bin"), s.dir.path().join("b.bin"));
     std::fs::write(&f, vec![1u8; 8 << 20]).unwrap();
     std::fs::write(&g, vec![2u8; 8 << 20]).unwrap();
     let up = |env: &[(&str, &str)], args: &[&str]| {
         let mut c = s.cmd();
-        for (k, v) in env {
-            c.env(k, v);
-        }
+        c.envs(env.iter().copied());
         let out = c.args(args).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr).to_string();
         (out.status.code(), err)
@@ -236,25 +166,19 @@ fn cli_says_why_an_upload_or_call_failed() {
         assert_eq!(code, Some(4), "{err}");
         assert!(err.contains("no repository nothing-here"), "{err}");
     }
-    s.cli_in(
-        &["user", "add", "reader", "--password-stdin"],
-        "reader-password-1",
-    )
-    .unwrap();
-    s.cli(&["grant", "set", "r", "user:reader", "read"])
-        .unwrap();
-    let tok = token_of(&s, "reader", "reader-password-1");
+    add_users(&s, &["reader"]);
+    cli_ok(&s, "grant set r user:reader read");
+    let tok = token_of(&s, "reader", "reader-password");
     let (code, err) = up(&[("PKGPOD_TOKEN", &tok)], &["upload", "r", fs]);
     assert_eq!(code, Some(7), "{err}");
     assert!(err.contains("write"), "{err}");
 
     // A proxy in front with a limit on the size of a request.
     let (proxy, _) = fake_server(|m, _| match m {
-        "GET" => (
-            "200 OK",
-            "application/json",
-            json!({"name": "r", "role": "write"}).to_string(),
-        ),
+        "GET" => {
+            let repo = json!({"name": "r", "role": "write"}).to_string();
+            ("200 OK", "application/json", repo)
+        }
         _ => (
             "413 Payload Too Large",
             "text/html",
@@ -277,10 +201,8 @@ fn cli_says_why_an_upload_or_call_failed() {
     });
     let (code, err) = up(&[("PKGPOD_URL", &proxy), ("PKGPOD_TOKEN", "x")], &["gc"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(
-        err.contains("524") && err.contains("may still finish") && !err.contains("unknown"),
-        "{err}"
-    );
+    let says = err.contains("524") && err.contains("may still finish") && !err.contains("unknown");
+    assert!(says, "{err}");
 }
 
 /// The saved login's token goes only to the server it is for; another
@@ -298,17 +220,13 @@ fn cli_sends_the_saved_token_only_to_its_server() {
     let run = |c: &mut Command| {
         let out = c.output().unwrap();
         assert!(out.status.success(), "{out:?}");
-        (
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        )
+        let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+        (text(&out.stdout), text(&out.stderr))
     };
     let (out, err) = run(s.cmd().env("PKGPOD_URL", &other).arg("status"));
     assert!(out.contains("not logged in"), "{out}");
-    assert!(
-        err.starts_with("pkgpod: ") && err.contains("not sent"),
-        "{err}"
-    );
+    let warned = err.starts_with("pkgpod: ") && err.contains("not sent");
+    assert!(warned, "{err}");
     run(s.cmd().args(["--url", &other, "status"]));
     run(s
         .cmd()
@@ -321,13 +239,8 @@ fn cli_sends_the_saved_token_only_to_its_server() {
         assert!(!h.contains("authorization"), "{h}");
         assert!(h.contains("\r\nuser-agent: pkgpod/"), "{h}");
     }
-    assert!(
-        heads[2]
-            .to_ascii_lowercase()
-            .contains("authorization: bearer given-token"),
-        "{}",
-        heads[2]
-    );
+    let sent = heads[2].to_ascii_lowercase();
+    assert!(sent.contains("authorization: bearer given-token"), "{sent}");
     // The same server written another way is still the saved login's.
     let url = format!("{}/", s.api);
     for (out, err) in [
@@ -345,32 +258,20 @@ fn cli_sends_the_saved_token_only_to_its_server() {
 fn cli_commands_in_scripts() {
     use std::os::unix::process::CommandExt as _;
     let s = Server::start();
-    s.cli_in(
-        &["user", "add", "dev", "--password-stdin"],
-        "dev-password-1",
-    )
-    .unwrap();
-    let e = s.cli(&["user", "set", "dev"]).unwrap_err();
-    assert!(
-        e.contains("exit status: 2") && e.contains("nothing to change"),
-        "{e}"
-    );
+    add_users(&s, &["dev"]);
+    let e = cli_fails(&s, "user set dev");
+    let said = e.contains("exit status: 2") && e.contains("nothing to change");
+    assert!(said, "{e}");
     s.cli_in(
         &["user", "set", "dev", "--password-stdin"],
         "dev-password-2",
     )
     .unwrap();
-    let st = |pw: &str| {
-        reqwest::blocking::Client::new()
-            .get(format!("{}/api/v1/status", s.api))
-            .basic_auth("dev", Some(pw))
-            .send()
-            .unwrap()
-            .json::<Value>()
-            .unwrap()["user"]
-            .clone()
+    let user = |pw: &str| {
+        let v = get(&format!("{}/api/v1/status", s.api), Some(("dev", pw))).1;
+        serde_json::from_str::<Value>(&v).unwrap()["user"].clone()
     };
-    assert_eq!(st("dev-password-2"), json!("dev"));
+    assert_eq!(user("dev-password-2"), json!("dev"));
     let tok = token_of(&s, "dev", "dev-password-2");
     let mut c = s.cmd();
     c.env("PKGPOD_TOKEN", &tok)
@@ -378,13 +279,10 @@ fn cli_commands_in_scripts() {
         .stdin(Stdio::piped())
         .stdout(Stdio::null());
     let mut ch = c.spawn().unwrap();
-    std::io::Write::write_all(
-        ch.stdin.as_mut().unwrap(),
-        b"dev-password-2\ndev-password-3\n",
-    )
-    .unwrap();
+    let both = b"dev-password-2\ndev-password-3\n";
+    std::io::Write::write_all(ch.stdin.as_mut().unwrap(), both).unwrap();
     assert!(ch.wait().unwrap().success());
-    assert_eq!(st("dev-password-3"), json!("dev"));
+    assert_eq!(user("dev-password-3"), json!("dev"));
     // No terminal (a new session has none): the password cannot be
     // asked for.
     let mut c = s.cmd();
@@ -400,31 +298,27 @@ fn cli_commands_in_scripts() {
     }
     let out = c.output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && err.contains("--password-stdin"),
-        "{err}"
-    );
+    let refused = !out.status.success() && err.contains("--password-stdin");
+    assert!(refused, "{err}");
 
     // `logs -f` ends once its token is gone, instead of asking forever.
-    let follow = s.cli(&["token", "create", "follow", "--write"]).unwrap();
+    let follow = cli_token(&s, "follow --write");
     let mut ch = s
         .cmd()
-        .env("PKGPOD_TOKEN", follow.trim())
+        .env("PKGPOD_TOKEN", &follow)
         .args(["logs", "-f"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    let id = s
-        .json(&["token", "list"])
+    let tokens = s.json(&["token", "list"]);
+    let id = tokens
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["name"] == "follow")
-        .unwrap()["id"]
-        .to_string();
-    s.cli(&["token", "delete", &id]).unwrap();
+        .find(|t| t["name"] == "follow");
+    cli_ok(&s, &format!("token delete {}", id.unwrap()["id"]));
     let t0 = Instant::now();
     let status = loop {
         if let Some(st) = ch.try_wait().unwrap() {
@@ -441,12 +335,9 @@ fn cli_commands_in_scripts() {
     assert_eq!(status.code(), Some(7), "{status}");
 
     // `admin -c` after its subcommand too.
-    let out = s
-        .cmd()
-        .args(["admin", "check", "-c"])
-        .arg(s.dir.path().join("pkgpod.toml"))
-        .output()
-        .unwrap();
+    let cfg = s.dir.path().join("pkgpod.toml");
+    let out = s.cmd().args(["admin", "check", "-c"]).arg(cfg).output();
+    let out = out.unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).ends_with("ok\n"));
 }
@@ -455,23 +346,20 @@ fn cli_commands_in_scripts() {
 #[test]
 fn cli_tables_and_help() {
     let s = Server::start();
-    s.cli(&["repo", "create", "r", "-f", "files"]).unwrap();
-    s.cli(&["team", "add", "t"]).unwrap();
+    cli_ok(&s, "repo create r -f files");
+    cli_ok(&s, "team add t");
     s.cli(&["key", "generate", "k", "K <k@example.invalid>"])
         .unwrap();
-    let first = |args: &[&str]| {
-        let out = s.cli(args).unwrap();
-        out.lines().next().unwrap_or("").to_string()
-    };
-    assert_eq!(first(&["team", "list"]), "NAME  MEMBERS");
-    assert_eq!(first(&["grant", "list", "r"]), "SUBJECT  ROLE");
-    assert!(first(&["key", "list"]).starts_with("NAME  FINGERPRINT"));
-    assert!(first(&["storage", "list"]).starts_with("NAME  PATH"));
-    let jobs = first(&["jobs"]);
+    let first = |line: &str| cli_ok(&s, line).lines().next().unwrap_or("").to_string();
+    assert_eq!(first("team list"), "NAME  MEMBERS");
+    assert_eq!(first("grant list r"), "SUBJECT  ROLE");
+    assert!(first("key list").starts_with("NAME  FINGERPRINT"));
+    assert!(first("storage list").starts_with("NAME  PATH"));
+    let jobs = first("jobs");
     assert!(jobs.starts_with("JOB  KIND  REPO"), "{jobs}");
     // Each format's lists line up on its own names; no empty
     // operations list.
-    let f = s.cli(&["repo", "formats"]).unwrap();
+    let f = cli_ok(&s, "repo formats");
     // Where the second column of an entry starts.
     let col = |l: &str| {
         let end = 4 + l[4..].find(' ').unwrap();
@@ -496,8 +384,8 @@ fn cli_tables_and_help() {
             assert!(cols.len() <= 1, "not lined up: {part:#?}");
         }
     }
-    let help = s.cli(&["repo", "create", "--help"]).unwrap();
+    let help = cli_ok(&s, "repo create --help");
     assert!(help.contains("pkgpod repo formats"), "{help}");
-    let help = s.cli(&["status", "--help"]).unwrap();
+    let help = cli_ok(&s, "status --help");
     assert!(help.contains("Server:") && help.contains("--url"), "{help}");
 }

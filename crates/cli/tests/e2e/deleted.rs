@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -18,23 +19,13 @@ use crate::common::*;
 #[test]
 fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
     let s = Server::start();
-    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
-        .unwrap();
-    s.cli(&["repo", "create", "hello", "-f", "files"]).unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "all",
-        "-f",
-        "files",
-        "-k",
-        "group",
-        "-s",
-        "members=hello",
-    ])
-    .unwrap();
-    s.cli(&["grant", "set", "hello", "user:dev", "write"])
-        .unwrap();
+    add_users(&s, &["dev"]);
+    cli_each(
+        &s,
+        "repo create hello -f files
+         repo create all -f files -k group -s members=hello
+         grant set hello user:dev write",
+    );
     // The rest of what is kept by its name, as the server keeps it.
     sql(
         &s,
@@ -62,16 +53,9 @@ fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
         .unwrap()
     };
     assert_eq!(kept(), (1, 1, 1, 1, 1));
-    let dev = |path: &str| {
-        reqwest::blocking::Client::new()
-            .get(format!("{}{path}", s.api))
-            .basic_auth("dev", Some("dev-password"))
-            .send()
-            .unwrap()
-            .status()
-            .as_u16()
-    };
-    assert_eq!(dev("/api/v1/repos/hello"), 200);
+    let url = format!("{}/api/v1/repos/hello", s.api);
+    let dev = || send_as(Method::GET, &url, Who::User("dev"), "").status;
+    assert_eq!(dev(), 200);
 
     // Dropping its grants fails.
     sql(
@@ -80,37 +64,21 @@ fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
          BEGIN SELECT RAISE(ABORT, 'grants kept'); END;",
     );
     let deleted = s.cli(&["repo", "delete", "hello", "-y"]);
-    assert!(
-        s.cli(&["repo", "show", "hello"]).is_err(),
-        "hello is deleted"
-    );
+    let show = || s.cli(&["repo", "show", "hello"]);
+    assert!(show().is_err(), "hello is deleted");
     let made = s.cli(&["repo", "create", "hello", "-f", "files"]);
-    assert!(
-        made.is_err(),
-        "hello made again while the deleted one's grants are there"
-    );
-    assert!(s.cli(&["repo", "show", "hello"]).is_err(), "{made:?}");
+    let refused = "hello made again while the deleted one's grants are there";
+    assert!(made.is_err(), "{refused}");
+    assert!(show().is_err(), "{made:?}");
     sql(&s, "DROP TRIGGER keep_grants");
-    s.cli(&["repo", "create", "hello", "-f", "files"]).unwrap();
-    assert_eq!(
-        dev("/api/v1/repos/hello"),
-        404,
-        "dev's grant was the deleted hello's"
-    );
-    assert_eq!(
-        kept(),
-        (0, 0, 0, 0, 0),
-        "grants, trust rule, badge token, downloads, formats' state"
-    );
-    assert_eq!(
-        s.json(&["repo", "show", "all"])["settings"]["members"],
-        json!([]),
-        "all listed the deleted hello"
-    );
-    assert!(
-        deleted.is_ok(),
-        "hello is deleted; what failed of the rest is logged: {deleted:?}"
-    );
+    cli_ok(&s, "repo create hello -f files");
+    assert_eq!(dev(), 404, "dev's grant was the deleted hello's");
+    let gone = "grants, trust rule, badge token, downloads, formats' state";
+    assert_eq!(kept(), (0, 0, 0, 0, 0), "{gone}");
+    let members = &s.json(&["repo", "show", "all"])["settings"]["members"];
+    assert_eq!(members, &json!([]), "all listed the deleted hello");
+    let logged = "hello is deleted; what failed of the rest is logged";
+    assert!(deleted.is_ok(), "{logged}: {deleted:?}");
 }
 
 /// A write is of the repository its request found: one whose body comes
@@ -125,12 +93,9 @@ fn a_write_to_a_deleted_repository_lands_in_no_new_one() {
 
     use base64::Engine as _;
     let s = Server::start();
-    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
-        .unwrap();
+    add_users(&s, &["dev"]);
     let auth = base64::engine::general_purpose::STANDARD.encode("dev:dev-password");
-    let make = |repo: &str, format: &str| {
-        s.cli(&["repo", "create", repo, "-f", format]).unwrap();
-    };
+    let make = |repo: &str, format: &str| cli_ok(&s, &format!("repo create {repo} -f {format}"));
     // A PUT of `path` in `repo` whose body is sent once the server has
     // found the repository and asks for the body (100 Continue): by
     // then the repository is deleted and made again. Its answer.
@@ -155,7 +120,7 @@ fn a_write_to_a_deleted_repository_lands_in_no_new_one() {
         }
         let head = String::from_utf8_lossy(&head).into_owned();
         assert!(head.starts_with("HTTP/1.1 100 "), "{repo}: {head}");
-        s.cli(&["repo", "delete", repo, "-y"]).unwrap();
+        cli_ok(&s, &format!("repo delete {repo} -y"));
         make(repo, format);
         c.write_all(body.as_bytes()).unwrap();
         let mut out = String::new();
@@ -164,59 +129,43 @@ fn a_write_to_a_deleted_repository_lands_in_no_new_one() {
     };
     make("hello", "files");
     make("cpp", "conan");
-    for repo in ["hello", "cpp"] {
-        s.cli(&["grant", "set", repo, "user:dev", "write"]).unwrap();
-    }
+    cli_ok(&s, "grant set hello user:dev write");
+    cli_ok(&s, "grant set cpp user:dev write");
     let dir = "v2/conans/hello/1.0.0/_/_/revisions/0123abcd/files";
-    let r = reqwest::blocking::Client::new()
-        .put(s.url(&format!("/cpp/{dir}/conanfile.py")))
-        .basic_auth("dev", Some("dev-password"))
-        .body("from conan import ConanFile\n# hello 1.0.0\n")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
+    let url = s.url(&format!("/cpp/{dir}/conanfile.py"));
+    let conanfile = "from conan import ConanFile\n# hello 1.0.0\n";
+    assert_eq!(
+        send_as(Method::PUT, &url, Who::User("dev"), conanfile).status,
+        201
+    );
 
+    let manifest = format!("{dir}/conanmanifest.txt");
     let answers = [
         (
             "hello",
             late_put("hello", "files", "acme/hello.txt", "hello, acme 1.0.0\n"),
         ),
-        (
-            "cpp",
-            late_put("cpp", "conan", &format!("{dir}/conanmanifest.txt"), "1\n"),
-        ),
+        ("cpp", late_put("cpp", "conan", &manifest, "1\n")),
     ];
     let landed: Vec<&(&str, String)> = answers
         .iter()
         .filter(|(_, out)| !out.starts_with("HTTP/1.1 404 "))
         .collect();
-    assert!(
-        landed.is_empty(),
-        "writes for the deleted one that landed in the new one: {landed:#?}"
-    );
+    let what = "writes for the deleted one that landed in the new one";
+    assert!(landed.is_empty(), "{what}: {landed:#?}");
     for (repo, out) in answers {
         assert!(out.contains(&format!("{repo} was deleted")), "{out}");
         let v = s.json(&["versions", repo]);
-        assert_eq!(
-            v.as_array().map(Vec::len),
-            Some(1),
-            "{repo}: its first version alone: {v}"
-        );
+        let n = v.as_array().map(Vec::len);
+        assert_eq!(n, Some(1), "{repo}: its first version alone: {v}");
     }
 }
 
 /// A repository's console Activity tab, as its admin sees it: its
 /// own rows' actions, newest first, and the page.
 fn activity_actions(s: &Server, repo: &str) -> (Vec<String>, String) {
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let (c, sid, _) = console_login(s, "admin", pw.trim());
-    let r = c
-        .get(format!("{}/r/{repo}/activity", s.api))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 200, "{repo}");
-    let page = r.text().unwrap();
+    let con = ConsoleUser::login(s, "admin", &admin_password(s));
+    let page = con.page(&format!("/r/{repo}/activity"));
     // <tr><td class="nowrap">when</td><td>who</td><td class="nowrap">what</td>
     let actions = page
         .split("<tr><td class=\"nowrap\">")
@@ -240,82 +189,53 @@ fn activity_actions(s: &Server, repo: &str) -> (Vec<String>, String) {
 /// log keeps them all.
 #[test]
 fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
-    use reqwest::Method;
     let s = Server::start();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let admin = As::User("admin", pw.trim());
-    let upload = |name: &str| {
-        let f = s.dir.path().join(name);
-        std::fs::write(&f, "hello, acme 1.0.0\n").unwrap();
-        s.cli(&[
-            "upload",
-            "hello",
-            f.to_str().unwrap(),
-            "-s",
-            &format!("path={name}"),
-        ])
-        .unwrap();
-    };
-    s.cli(&["repo", "create", "hello", "-f", "files"]).unwrap();
-    upload("gone.txt");
+    let pw = admin_password(&s);
+    cli_ok(&s, "repo create hello -f files");
+    upload_text(&s, "hello", "gone.txt", "hello, acme 1.0.0\n");
     s.cli(&["repo", "set", "hello", "description=the deleted one"])
         .unwrap();
-    s.cli(&["repo", "delete", "hello", "-y"]).unwrap();
-    s.cli(&["repo", "create", "hello", "-f", "files"]).unwrap();
+    cli_ok(&s, "repo delete hello -y");
+    cli_ok(&s, "repo create hello -f files");
 
     // Other things named hello, and what is done to them.
-    s.cli_in(
-        &["user", "add", "hello", "--password-stdin"],
-        "hello-password",
-    )
-    .unwrap();
+    add_users(&s, &["hello"]);
+    let hello = As::User("hello", "hello-password");
     let (st, v, _) = call(
         &s,
         Method::POST,
         "/api/v1/tokens",
-        As::User("hello", "hello-password"),
+        hello,
         json!({"name": "ci"}),
     );
     assert_eq!(st, 201, "{v}");
-    let (st, _, _) = call(
-        &s,
-        Method::GET,
-        "/api/v1/repos",
-        As::User("hello", "not-the-password"),
-        Value::Null,
+    let wrong = As::User("hello", "not-the-password");
+    assert_eq!(
+        call(&s, Method::GET, "/api/v1/repos", wrong, Value::Null).0,
+        401
     );
-    assert_eq!(st, 401);
     console_login(&s, "hello", "hello-password");
-    s.cli(&["team", "add", "hello"]).unwrap();
-    s.cli(&["team", "join", "hello", "hello"]).unwrap();
     let hook = format!("http://127.0.0.1:{}/hook-of-hello", dead_port());
-    s.cli(&["webhook", "add", "hello", &hook, "--events", "label"])
-        .unwrap();
-    s.cli(&[
-        "trust",
-        "add",
-        "hello",
-        "--github",
-        "acme/hello-ci",
-        "--repos",
-        "hello",
-    ])
-    .unwrap();
     let extra = s.dir.path().join("storage-of-hello");
-    s.cli(&["storage", "set", "hello", extra.to_str().unwrap()])
-        .unwrap();
+    cli_each(
+        &s,
+        &format!(
+            "team add hello
+             team join hello hello
+             webhook add hello {hook} --events label
+             trust add hello --github acme/hello-ci --repos hello
+             storage set hello {}",
+            extra.display()
+        ),
+    );
 
     // What is done to the new hello.
-    upload("new.txt");
-    s.cli(&["grant", "set", "hello", "user:hello", "read"])
-        .unwrap();
+    upload_text(&s, "hello", "new.txt", "hello, acme 1.0.0\n");
+    cli_ok(&s, "grant set hello user:hello read");
 
     let (actions, page) = activity_actions(&s, "hello");
-    assert_eq!(
-        actions,
-        ["grant", "upload", "repo create"],
-        "hello's Activity: {page}"
-    );
+    let want = ["grant", "upload", "repo create"];
+    assert_eq!(actions, want, "hello's Activity: {page}");
     for old in [
         "gone.txt",
         "the deleted one",
@@ -326,6 +246,7 @@ fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
         assert!(!page.contains(old), "{old}: {page}");
     }
     // The audit log keeps all that was done by the name.
+    let admin = As::User("admin", &pw);
     let (st, log, _) = call(&s, Method::GET, "/api/v1/audit", admin, Value::Null);
     assert_eq!(st, 200, "{log}");
     let kept: Vec<&str> = log
@@ -361,23 +282,14 @@ fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
 /// it kept on the server).
 #[test]
 fn a_deleted_repositorys_jobs_status_and_activity_are_not_a_new_ones() {
-    use reqwest::Method;
     let s = Server::start();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let admin = As::User("admin", pw.trim());
+    let pw = admin_password(&s);
     let mirror = |source: &str| {
-        s.cli(&[
-            "repo",
-            "create",
-            "mir",
-            "-k",
-            "mirror",
-            "-s",
-            &format!("source=http://127.0.0.1:{}/{source}/", dead_port()),
-            "-s",
-            "dists=x",
-        ])
-        .unwrap();
+        let src = format!("http://127.0.0.1:{}/{source}/", dead_port());
+        cli_ok(
+            &s,
+            &format!("repo create mir -k mirror -s source={src} -s dists=x"),
+        );
     };
     mirror("old-source");
     assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
@@ -389,21 +301,18 @@ fn a_deleted_repositorys_jobs_status_and_activity_are_not_a_new_ones() {
     let st = s.json(&["status", "mir"]);
     assert_eq!(st["sync"]["state"], "failed", "{st}");
 
-    s.cli(&["repo", "delete", "mir", "-y"]).unwrap();
+    cli_ok(&s, "repo delete mir -y");
     mirror("new-source");
 
     assert_eq!(s.json(&["jobs", "mir"]), json!([]), "mir's jobs");
     let st = s.json(&["status", "mir"]);
-    assert_eq!(
-        (&st["sync"]["state"], &st["sync"]["summary"]),
-        (&Value::Null, &Value::Null),
-        "mir's status: {st}"
-    );
+    let sync = (&st["sync"]["state"], &st["sync"]["summary"]);
+    assert_eq!(sync, (&Value::Null, &Value::Null), "mir's status: {st}");
     for path in [
         format!("/api/v1/jobs/{id}"),
         format!("/api/v1/jobs/{id}/log"),
     ] {
-        let (code, v, _) = call(&s, Method::GET, &path, admin, Value::Null);
+        let (code, v, _) = call(&s, Method::GET, &path, As::User("admin", &pw), Value::Null);
         assert_eq!(code, 404, "{path}: {v}");
     }
     assert!(!log.exists(), "the deleted mir's job log is kept");
