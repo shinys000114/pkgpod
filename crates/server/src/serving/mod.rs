@@ -612,6 +612,24 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             }
             None => rest.is_empty(),
         };
+        // An image of a repository on a storage found offline, to a
+        // caller who may read it.
+        if app.engine.any_offline()
+            && let Some(repo) = crate::protocols::oci::claimed(&table, &host, &rest)
+        {
+            let (app2, c) = (app.clone(), caller.clone());
+            let off = tokio::task::spawn_blocking(move || {
+                app2.served(&repo).ok().is_some_and(|s| {
+                    role(&app2, &c, &s.repo).is_some()
+                        && crate::api::storages::offline(&app2, &s.repo)
+                })
+            })
+            .await
+            .unwrap_or(true);
+            if off {
+                return drained(req, crate::api::storages::unavailable()).await;
+            }
+        }
         let mut r = match crate::protocols::oci::handle(
             app.clone(),
             crate::protocols::who(&app, &caller),
@@ -1136,6 +1154,16 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         let r = read_through(&app, &at.served.repo, &at.rel, why)
             .unwrap_or_else(|| refused(&app, &at.served.repo, route.words, why, Some(&address)));
         return drained(req, r).await;
+    }
+    // A repository on a storage found offline, or a group listing one.
+    if app.engine.any_offline() {
+        let (app2, r) = (app.clone(), at.served.repo.clone());
+        let off = tokio::task::spawn_blocking(move || crate::api::storages::offline(&app2, &r))
+            .await
+            .unwrap_or(true);
+        if off {
+            return drained(req, crate::api::storages::unavailable()).await;
+        }
     }
     match handler {
         Handler::Group => Box::pin(crate::serving::group::serve(app, at, req)).await,

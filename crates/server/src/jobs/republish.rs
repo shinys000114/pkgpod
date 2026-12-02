@@ -79,7 +79,10 @@ fn marker(id: i64) -> String {
 
 /// Why repository `r` is to be published again now, if it is.
 fn why(app: &App, r: &RepoInfo) -> Result<Option<String>> {
-    if !r.kind.versioned() || app.jobs.running(&r.name).is_some() {
+    if !r.kind.versioned()
+        || app.jobs.running(&r.name).is_some()
+        || app.engine.offline(&r.storage).is_some()
+    {
         return Ok(None);
     }
     let Some(cur) = app.engine.current(r)? else {

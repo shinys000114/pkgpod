@@ -571,12 +571,19 @@ fn again(app: &Arc<App>, id: i64, repo: i64, kind: &str) -> Result<()> {
 
 /// Removes what a server that stopped during a job, or crashed, left:
 /// imports' staging trees, and the uploads being written then in every
-/// storage's store/tmp. Run at start, before anything can make more.
+/// storage's store/tmp (but one found offline). Run at start, before
+/// anything can make more.
 pub fn remove_leftovers(app: &App) {
     for r in app.engine.repos().unwrap_or_default() {
-        import::remove_staging(&r);
+        if app.engine.offline(&r.storage).is_none() {
+            import::remove_staging(&r);
+        }
     }
     for (name, path) in app.engine.storages().unwrap_or_default() {
+        // Not its own: nothing there is touched.
+        if app.engine.offline(&name).is_some() {
+            continue;
+        }
         let tmp = path.join("store").join("tmp");
         let Ok(rd) = std::fs::read_dir(&tmp) else {
             continue;
@@ -864,6 +871,8 @@ pub(crate) fn start_again(
     work: Work,
 ) -> Result<i64> {
     let repo = r.name.clone();
+    // Nothing runs on a storage found offline.
+    app.engine.writable(&r)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let id = {
         let mut running = app.jobs.running.lock().unwrap_or_else(|e| e.into_inner());

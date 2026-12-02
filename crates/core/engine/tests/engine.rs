@@ -13,7 +13,9 @@ use pkgpod_engine::format::{NoSigner, OpSpec};
 use pkgpod_engine::secrets::SecretKind;
 use pkgpod_engine::settings::Field;
 use pkgpod_engine::tree::{Edit, Entry};
-use pkgpod_engine::{Cx, Engine, Error, Format, Item, Kind, NewRepo, PublishCx, Trust, Upload};
+use pkgpod_engine::{
+    Cx, Engine, Error, Format, Item, Kind, MARK, NewRepo, PublishCx, Trust, Upload,
+};
 use serde_json::{Value, json};
 
 struct Toy;
@@ -473,9 +475,9 @@ fn create_repo_of_a_mirror_whose_tree_cannot_be_made_is_not_there() {
     use std::os::unix::fs::PermissionsExt;
     let (d, e) = engine();
     let ro = d.path().join("ro");
-    std::fs::create_dir_all(&ro).unwrap();
-    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Marked as it is set, then read-only.
     e.set_storage("ro", &ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
     let err = e
         .create_repo(
             NewRepo {
@@ -581,6 +583,108 @@ fn gc_keeps_a_subtree_shared_across_storages() {
     );
 }
 
+/// A storage's mark: a new data directory's `main` and a storage set
+/// on an empty directory are marked with their ids; a directory with
+/// other files and no mark of the storage's is refused, one its files
+/// moved to with its mark is taken.
+#[test]
+fn storage_f27_set_marks_an_empty_directory() {
+    let (d, e) = engine();
+    let id = |name: &str| {
+        e.storage_list()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .id
+    };
+    let mark = |dir: &std::path::Path| std::fs::read_to_string(dir.join(MARK)).unwrap();
+    assert!(mark(&d.path().join("main")).contains(&format!("\nid {}\n", id("main"))));
+    let hdd = d.path().join("hdd");
+    e.set_storage("hdd", &hdd).unwrap();
+    assert!(mark(&hdd).contains(&format!("\nid {}\n", id("hdd"))));
+    assert!(e.check_storages().unwrap().is_empty());
+    let other = d.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("hello"), "hello").unwrap();
+    for name in ["hdd", "new"] {
+        let err = e.check_storage_dir(name, &other).unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err}");
+    }
+    // Another storage's mark is not this one's.
+    std::fs::copy(d.path().join("main").join(MARK), other.join(MARK)).unwrap();
+    assert!(e.check_storage_dir("hdd", &other).is_err());
+    std::fs::copy(hdd.join(MARK), other.join(MARK)).unwrap();
+    e.check_storage_dir("hdd", &other).unwrap();
+    e.check_storage_dir("hdd", &d.path().join("not-there"))
+        .unwrap();
+    // Moved: the same id, its mark left as it is.
+    e.set_storage("hdd", &other).unwrap();
+    assert!(mark(&other).contains(&format!("\nid {}\n", id("hdd"))));
+}
+
+/// A storage whose directory does not hold its mark as the server
+/// starts (its disk not mounted: an empty mount point) is offline:
+/// nothing is written there, no repository made there, nothing
+/// collected from it; the other storages go on. Adopted, it is online.
+#[test]
+fn storage_f27_an_offline_storage_is_not_written() {
+    let (d, e) = engine();
+    let hdd = d.path().join("hdd");
+    e.set_storage("hdd", &hdd).unwrap();
+    hosted(&e, "hello");
+    hosted_on(&e, "acme", "hdd");
+    upload(&e, "acme", "f/x_1", "kept");
+    // Unmounted: the mount point is empty.
+    std::fs::rename(&hdd, d.path().join("hdd.away")).unwrap();
+    std::fs::create_dir(&hdd).unwrap();
+    // Something in it that GC would take for garbage.
+    let stray = e.repo("acme").unwrap().store();
+    let (sha, _) = stray.put_bytes(b"stray").unwrap();
+    std::fs::remove_file(hdd.join(MARK)).ok();
+    let off = e.check_storages().unwrap();
+    assert_eq!(off.len(), 1, "{off:?}");
+    assert_eq!(off[0].name, "hdd");
+    let why = off[0].offline.clone().unwrap();
+    assert!(why.contains("no mark"), "{why}");
+    assert_eq!(e.offline("hdd"), Some(why));
+    let r = e.repo("acme").unwrap();
+    let up = Upload {
+        sha256: sha,
+        size: 5,
+        filename: None,
+    };
+    let err = e
+        .upload(&r, &up, &json!({"path": "f/y_1"}), "test")
+        .unwrap_err();
+    assert!(matches!(err, Error::Offline(_)), "{err}");
+    assert!(matches!(e.republish("acme", "t"), Err(Error::Offline(_))));
+    let made = e.create_repo(
+        NewRepo {
+            name: "more".into(),
+            format: "toy".into(),
+            kind: Kind::Hosted,
+            storage: Some("hdd".into()),
+            settings: json!({}),
+        },
+        "test",
+    );
+    assert!(matches!(made, Err(Error::Offline(_))), "{made:?}");
+    e.gc(Duration::ZERO, false).unwrap();
+    assert!(stray.has(&sha), "GC swept an offline storage");
+    // The others go on.
+    assert!(upload(&e, "hello", "f/x_1", "hello").is_some());
+    // Adopted: its mark written, online.
+    assert_eq!(e.adopt_storage("hdd").unwrap(), None);
+    assert!(hdd.join(MARK).is_file());
+    assert_eq!(e.offline("hdd"), None);
+    assert!(e.check_storages().unwrap().is_empty());
+    e.republish("acme", "t").unwrap();
+    // Adopting a missing directory is refused.
+    std::fs::remove_dir_all(&hdd).unwrap();
+    assert!(matches!(e.adopt_storage("hdd"), Err(Error::Invalid(_))));
+}
+
 #[test]
 fn storages_naming_one_directory() {
     let (d, e) = engine();
@@ -607,6 +711,7 @@ fn storages_naming_one_directory() {
     // afterwards): GC still keeps what the other storage's
     // repositories name.
     e.set_storage("later", &d.path().join("later")).unwrap();
+    std::fs::remove_dir_all(d.path().join("later")).unwrap();
     std::os::unix::fs::symlink(&main, d.path().join("later")).unwrap();
     hosted(&e, "r");
     upload(&e, "r", "f/x_1", "kept");

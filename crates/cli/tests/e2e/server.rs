@@ -1126,3 +1126,134 @@ fn state_markers_are_kept_apart_from_the_settings() {
         );
     }
 }
+
+/// Storage `name` as `storage list` has it.
+fn storage_of(s: &Server, name: &str) -> serde_json::Value {
+    let all = s.json(&["storage", "list"]);
+    let found = all.as_array().unwrap().iter().find(|x| x["name"] == name);
+    found
+        .cloned()
+        .unwrap_or_else(|| panic!("no storage {name}: {all}"))
+}
+
+/// A storage's directory holds its mark, with its id: a new data
+/// directory's main, and a storage set on an empty directory. One that
+/// holds other files and no mark of the storage's is refused.
+#[test]
+fn storage_f27_set_marks_an_empty_directory_and_refuses_files() {
+    let s = Server::start();
+    let mark = |dir: &Path| std::fs::read_to_string(dir.join(".pkgpod-storage")).unwrap();
+    let main = storage_of(&s, "main");
+    let id = main["id"].as_str().unwrap();
+    assert_eq!(id.len(), 32, "{main}");
+    assert!(mark(&s.dir.path().join("data/storages/main")).contains(&format!("\nid {id}\n")));
+    let hdd = s.dir.path().join("hdd");
+    s.pkgpod(&format!("storage set hdd {}", hdd.display()));
+    let st = storage_of(&s, "hdd");
+    assert_eq!(st["offline"], json!(null), "{st}");
+    let id = st["id"].as_str().unwrap();
+    assert!(mark(&hdd).contains(&format!("\nid {id}\n")));
+    let other = s.dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("hello.txt"), "hello").unwrap();
+    for name in ["acme", "hdd"] {
+        let e = s
+            .try_pkgpod(&format!("storage set {name} {}", other.display()))
+            .unwrap_err();
+        assert!(e.contains("holds files and no mark of storage"), "{e}");
+    }
+    assert_eq!(storage_of(&s, "hdd")["path"], hdd.display().to_string());
+    // Its files moved there with its mark: taken.
+    std::fs::copy(hdd.join(".pkgpod-storage"), other.join(".pkgpod-storage")).unwrap();
+    s.pkgpod(&format!("storage set hdd {}", other.display()));
+    assert_eq!(storage_of(&s, "hdd")["path"], other.display().to_string());
+}
+
+/// The server started while a storage's disk is not mounted (its mount
+/// point empty): the storage is offline, its repositories answer 503 in
+/// fixed words and take no write, and a group listing one answers so
+/// too; the status, /metrics, the storage list and the log say so. The
+/// other storages serve. Mounted again, the next start serves it.
+#[test]
+fn storage_f27_a_storage_not_mounted_is_offline_alone() {
+    let mut s = Server::start();
+    let hdd = s.dir.path().join("hdd");
+    s.pkgpod(&format!("storage set hdd {}", hdd.display()));
+    s.pkgpod("repo create f -f files --storage hdd -s visibility=public");
+    s.add_repo("acme files visibility=public");
+    s.add_repo("all files group members=f,acme visibility=public");
+    s.add_repo("rest files group members=acme visibility=public");
+    upload_text(&s, "f", "hello.txt", "hello\n");
+    upload_text(&s, "acme", "acme.txt", "acme\n");
+    let code = |s: &Server, p: &str| get(&s.url(p), None).0;
+    assert_eq!(code(&s, "/f/hello.txt"), 200);
+
+    // Not mounted: the mount point is there, empty.
+    let away = s.dir.path().join("hdd.away");
+    std::fs::rename(&hdd, &away).unwrap();
+    std::fs::create_dir(&hdd).unwrap();
+    s.restart();
+    let (st, body) = get(&s.url("/f/hello.txt"), None);
+    assert_eq!(
+        (st, body.as_str()),
+        (
+            503,
+            "the repository's storage is offline: try again later\n"
+        )
+    );
+    assert_eq!(get(&s.url("/all/acme.txt"), None).0, 503);
+    assert_eq!(code(&s, "/acme/acme.txt"), 200);
+    assert_eq!(code(&s, "/rest/acme.txt"), 200);
+    let e = s.cli(&["upload", "f", "/dev/null", "-s", "path=more.txt"]);
+    let e = e.unwrap_err();
+    assert!(e.contains("the repository's storage is offline"), "{e}");
+    assert!(
+        std::fs::read_dir(&hdd).unwrap().next().is_none(),
+        "written to"
+    );
+    let st = s.json(&["status", "f"]);
+    assert_eq!(
+        (&st["offline"], &st["ok"]),
+        (&json!(true), &json!(false)),
+        "{st}"
+    );
+    assert_eq!(s.json(&["status", "acme"])["offline"], false);
+    let why = storage_of(&s, "hdd")["offline"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(why.contains("not mounted?"), "{why}");
+    assert_eq!(storage_of(&s, "main")["offline"], json!(null));
+    let tok = admin_token_of(&s, "admin", &admin_password(&s));
+    let metrics = reqwest::blocking::Client::new()
+        .get(format!("{}/metrics", s.api))
+        .bearer_auth(&tok)
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    for line in [
+        "pkgpod_repository_offline{repo=\"f\"} 1",
+        "pkgpod_repository_offline{repo=\"all\"} 1",
+        "pkgpod_repository_offline{repo=\"acme\"} 0",
+        "pkgpod_storage_offline{storage=\"hdd\"} 1",
+        "pkgpod_storage_offline{storage=\"main\"} 0",
+    ] {
+        assert!(metrics.lines().any(|l| l == line), "{line}:\n{metrics}");
+    }
+    let log = s
+        .cli(&["logs", "--level", "error", "--grep", "is offline"])
+        .unwrap();
+    assert!(log.contains("storage hdd"), "{log}");
+    // Garbage collection leaves it alone.
+    s.pkgpod("gc");
+    assert!(std::fs::read_dir(&hdd).unwrap().next().is_none());
+
+    // Mounted again.
+    std::fs::remove_dir(&hdd).unwrap();
+    std::fs::rename(&away, &hdd).unwrap();
+    s.restart();
+    assert_eq!(code(&s, "/f/hello.txt"), 200);
+    assert_eq!(code(&s, "/all/hello.txt"), 200);
+    assert_eq!(storage_of(&s, "hdd")["offline"], json!(null));
+}

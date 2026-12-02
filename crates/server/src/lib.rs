@@ -96,6 +96,7 @@ impl Error {
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
             Error::Unauthorized | Error::LoginFailed(_) => StatusCode::UNAUTHORIZED,
             Error::LoginLocked(_) => StatusCode::TOO_MANY_REQUESTS,
+            Error::Engine(E::Offline(_)) => StatusCode::SERVICE_UNAVAILABLE,
             Error::Store(e) => e.status(),
             Error::Engine(e) if e.full() => StatusCode::INSUFFICIENT_STORAGE,
             Error::Base(e) if e.full() => StatusCode::INSUFFICIENT_STORAGE,
@@ -113,6 +114,7 @@ impl Error {
         let st = self.status();
         match self {
             Error::Store(e) => e.to_string(),
+            Error::Engine(pkgpod_engine::Error::Offline(_)) => api::storages::OFFLINE.to_string(),
             _ if st.is_server_error() => pkgpod_proto::Failed {
                 full: st == StatusCode::INSUFFICIENT_STORAGE,
             }
@@ -858,6 +860,18 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     // One server per data directory: a second would take the first's
     // running jobs for ones a stop left. Held until this returns.
     let lock = lock_data_dir(&app.cfg.data_dir)?;
+    // A storage whose directory does not hold its mark is offline: its
+    // repositories answer 503, and nothing below touches its directory.
+    for s in app.engine.check_storages().map_err(|e| e.to_string())? {
+        tracing::error!(
+            "storage {} ({}) is offline: {}; its repositories answer 503 until it is mounted \
+             and the server started again, or it is adopted (pkgpod storage adopt {})",
+            s.name,
+            s.path.display(),
+            s.offline.as_deref().unwrap_or(""),
+            s.name
+        );
+    }
     // Only the running server owns jobs: admin commands open the same
     // database while a server runs.
     jobs::recover(&app.db).map_err(|e| e.to_string())?;
@@ -870,8 +884,10 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     let _ = std::thread::Builder::new()
         .name("remove-trees".into())
         .spawn(move || {
-            for (_, path) in a.engine.storages().unwrap_or_default() {
-                remove_set_aside(&path.join("trees"));
+            for (name, path) in a.engine.storages().unwrap_or_default() {
+                if a.engine.offline(&name).is_none() {
+                    remove_set_aside(&path.join("trees"));
+                }
             }
         });
     listeners::reconcile(&app);

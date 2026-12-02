@@ -548,8 +548,12 @@ fn schemas() -> Value {
                         json!({"type": ["object", "null"], "description": "Mirrors: the last sync (state, started, finished, summary: to a caller who may not write the mirror, only that it is shown to those who may sync it), when one last went well (last_ok), the next scheduled (next).", "properties": {"state": {"type": ["string", "null"]}, "started": {"type": ["integer", "null"]}, "finished": {"type": ["integer", "null"]}, "summary": {"type": ["string", "null"]}, "last_ok": {"type": ["integer", "null"]}, "next": {"type": ["integer", "null"], "description": "Unix seconds."}}}),
                     ),
                     (
+                        "offline",
+                        json!({"type": "boolean", "description": "On a storage the server found offline (its directory without its mark), or, a group, listing a repository that is: it answers 503."}),
+                    ),
+                    (
                         "ok",
-                        json!({"type": "boolean", "description": "A mirror whose last sync failed is not."}),
+                        json!({"type": "boolean", "description": "A mirror whose last sync failed is not, nor a repository offline."}),
                     ),
                     (
                         "package",
@@ -565,6 +569,7 @@ fn schemas() -> Value {
                     "packages",
                     "downloads",
                     "sync",
+                    "offline",
                     "ok",
                 ],
             ),
@@ -1147,8 +1152,22 @@ fn schemas() -> Value {
             "Storage",
             object(
                 "",
-                vec![("name", string()), ("path", string())],
-                &["name", "path"],
+                vec![
+                    ("name", string()),
+                    ("path", string()),
+                    (
+                        "id",
+                        text("Its own, kept in the mark (.pkgpod-storage) in its directory."),
+                    ),
+                    (
+                        "offline",
+                        nullable(
+                            "string",
+                            "Why it is offline (its directory did not hold its mark as the server started); null: online.",
+                        ),
+                    ),
+                ],
+                &["name", "path", "id", "offline"],
             ),
         ),
         (
@@ -1973,6 +1992,8 @@ fn ops() -> Vec<Op> {
             .empty(204, "Set."),
         op("delete", "/api/v1/storages/{name}", "storage_delete", "Remove an unused storage (server admin).")
             .empty(204, "Removed."),
+        op("post", "/api/v1/storages/{name}/adopt", "storage_adopt", "Take the files in its directory for its own: write its mark there (in place of none or of another storage's) and bring it online (server admin).")
+            .reply(200, "Adopted: {name, replaced}, the id of the mark it replaced or null.", any("The storage and the mark replaced.")),
         op("post", "/api/v1/repos/{repo}/sync", "sync", "Start a sync of a mirror (write); returns the job.")
             .reply(202, "Started.", sref("JobStarted")),
         op("post", "/api/v1/repos/{repo}/import", "import", "Import into a hosted repository as one version (write): an apt archive (deb), a tree (files) or images (oci); returns the job.")
@@ -2273,6 +2294,7 @@ mod tests {
                                 | "cleanup_all"
                                 | "webhook_ping"
                                 | "webhook_retry"
+                                | "storage_adopt"
                         )
                     );
                     assert_eq!(o.get("requestBody").is_some(), wants, "{at}: request body");

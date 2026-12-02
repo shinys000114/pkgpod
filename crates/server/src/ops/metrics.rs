@@ -81,6 +81,30 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
         );
     }
     o.help(
+        "pkgpod_repository_offline",
+        "gauge",
+        "1 if a repository's storage is offline (or, a group's, one it lists): it answers 503.",
+    );
+    for r in &repos {
+        let off = crate::api::storages::offline(app, r);
+        o.line(
+            "pkgpod_repository_offline",
+            &[("repo", &r.name)],
+            u8::from(off),
+        );
+    }
+    if caller.is_admin() {
+        o.help(
+            "pkgpod_storage_offline",
+            "gauge",
+            "1 if a storage's directory did not hold its mark as the server started.",
+        );
+        for s in app.engine.storage_list()? {
+            let off = u8::from(s.offline.is_some());
+            o.line("pkgpod_storage_offline", &[("storage", &s.name)], off);
+        }
+    }
+    o.help(
         "pkgpod_repository_packages",
         "gauge",
         "Catalog rows (package versions, files, tags) of the current version.",

@@ -438,10 +438,14 @@ pub enum KeyCmd {
 
 #[derive(Subcommand)]
 pub enum StorageCmd {
-    /// Storages and their directories.
+    /// Storages, their directories and whether they are offline.
     List,
-    /// Add a storage, or change its directory.
+    /// Add a storage, or change its directory (an empty one, or one
+    /// with the storage's mark).
     Set { name: String, path: String },
+    /// Take the files in a storage's directory for its own: write its
+    /// mark there, and bring it online.
+    Adopt { name: String },
     /// Delete a storage no repository uses.
     Delete { name: String },
 }
@@ -1751,9 +1755,13 @@ pub fn run(
             StorageCmd::List => {
                 let v = c.get("/api/v1/storages")?;
                 x.print(&v, |v| {
-                    let mut rows = vec![vec!["NAME".into(), "PATH".into()]];
+                    let mut rows = vec![vec!["NAME".into(), "PATH".into(), "STATE".into()]];
                     for st in v.as_array().into_iter().flatten() {
-                        rows.push(vec![s(&st["name"]), s(&st["path"])]);
+                        let state = match st["offline"].as_str() {
+                            Some(why) => format!("offline: {why}"),
+                            None => "online".into(),
+                        };
+                        rows.push(vec![s(&st["name"]), s(&st["path"]), state]);
                     }
                     table(rows);
                 });
@@ -1771,6 +1779,18 @@ pub fn run(
                     &format!("/api/v1/storages/{}", enc(&name)),
                     &Value::Null,
                 )?;
+            }
+            StorageCmd::Adopt { name } => {
+                let v = c.post(
+                    &format!("/api/v1/storages/{}/adopt", enc(&name)),
+                    &Value::Null,
+                )?;
+                x.print(&v, |v| match v["replaced"].as_str() {
+                    Some(id) => {
+                        println!("storage {name} adopted, in place of the mark of storage id {id}")
+                    }
+                    None => println!("storage {name} adopted"),
+                });
             }
         },
         Cmd::Sync { repo, wait } => {

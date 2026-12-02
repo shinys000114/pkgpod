@@ -807,6 +807,8 @@ fn openapi_describes_what_the_api_sends() {
     let extra = s.dir.path().join("extra-storage");
     let path = json!({"path": extra.to_str().unwrap()});
     a.ok("put", "/api/v1/storages/extra", Some(path), 204);
+    let adopted = a.ok("post", "/api/v1/storages/extra/adopt", None, 200);
+    assert_eq!(adopted["replaced"], json!(null), "{adopted}");
     a.ok("delete", "/api/v1/storages/extra", None, 204);
 
     // Jobs: a sync and an import of upstreams that are not there.

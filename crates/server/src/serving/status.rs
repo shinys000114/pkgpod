@@ -37,6 +37,9 @@ pub fn status(app: &App, r: &RepoInfo, package: Option<&str>) -> Result<Value> {
         "packages": packages,
         "downloads": crate::serving::stats::total(app, &r.name, DAYS, None)?,
         "sync": Value::Null,
+        // On a storage found offline (or, a group, listing one): it
+        // answers 503 until the storage is back.
+        "offline": crate::api::storages::offline(app, r),
         "ok": true,
     });
     if group {
@@ -77,6 +80,9 @@ pub fn status(app: &App, r: &RepoInfo, package: Option<&str>) -> Result<Value> {
             "next": crate::jobs::next_run_at(app, r).map(|t| t.timestamp().as_second()),
         });
         v["ok"] = json!(ok);
+    }
+    if v["offline"] == true {
+        v["ok"] = json!(false);
     }
     if let Some(name) = package {
         let versions = if group {

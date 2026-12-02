@@ -369,6 +369,7 @@ impl Engine {
         row: &CacheRow,
         also: &[CacheRow],
     ) -> Result<Commit> {
+        self.writable_id(repo)?;
         let done = self.db().write(|tx| {
             if !live(tx, repo, upstream_gen)? {
                 return Err(Refused::Not(Commit::Stale));

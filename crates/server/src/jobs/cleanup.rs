@@ -418,6 +418,14 @@ pub fn daily(app: &App) -> Vec<Value> {
         let mut report = |state: &str, detail: String| {
             out.push(json!({"repo": r.name, "state": state, "detail": detail}));
         };
+        // Nothing is written to a storage found offline.
+        if let Some(why) = app.engine.offline(&r.storage) {
+            report(
+                "skipped",
+                format!("storage {} is offline: {why}", r.storage),
+            );
+            continue;
+        }
         let p = match propose(app, &r, "cleanup") {
             Ok(p) => p,
             Err(e) => {

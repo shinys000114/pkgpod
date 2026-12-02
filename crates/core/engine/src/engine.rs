@@ -142,6 +142,8 @@ pub struct Engine {
     pub(crate) used: Mutex<crate::cache::Used>,
     /// The last place in order given to a fetch ([`Engine::next_seq`]).
     pub(crate) seq: AtomicI64,
+    /// Storages found offline, and why ([`Engine::check_storages`]).
+    pub(crate) offline: RwLock<BTreeMap<String, String>>,
 }
 
 const REPO_COLS: &str =
@@ -157,7 +159,7 @@ impl Engine {
         signer: Arc<dyn Signer>,
     ) -> Result<Engine> {
         crate::schema::migrate(&db)?;
-        db.write(|tx| {
+        let made = db.write(|tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO storages (name, path) VALUES ('main', ?1)",
                 [default_storage.to_string_lossy()],
@@ -167,7 +169,7 @@ impl Engine {
         // now.
         let seq: i64 =
             db.read(|c| c.query_row("SELECT ifnull(max(seq), 0) FROM cache", [], |r| r.get(0)))?;
-        Ok(Engine {
+        let e = Engine {
             objects: Objects::new(db.clone()),
             db,
             format_order: formats.iter().map(|f| f.id()).collect(),
@@ -178,7 +180,13 @@ impl Engine {
             generation: AtomicU64::new(1),
             used: Mutex::new(crate::cache::Used::new()),
             seq: AtomicI64::new(seq),
-        })
+            offline: RwLock::new(BTreeMap::new()),
+        };
+        // A new data directory's storage, marked as it is made.
+        if made == 1 {
+            e.mark_if_empty("main", default_storage)?;
+        }
+        Ok(e)
     }
 
     /// Changes whenever a repository, version or label changes.
@@ -294,7 +302,9 @@ impl Engine {
                 params![name, path.to_string_lossy()],
             )
         })?;
-        Ok(())
+        // A directory with files and no mark of this storage's is left
+        // as it is: offline at the next start, until it is adopted.
+        self.mark_if_empty(name, path)
     }
 
     pub fn remove_storage(&self, name: &str) -> Result<()> {
@@ -451,6 +461,7 @@ impl Engine {
         if exists.is_none() {
             return Err(Error::Invalid(format!("no storage {storage}")));
         }
+        self.storage_writable(&storage)?;
         self.db
             .write(|tx| {
                 // Its id is one no repository had (AUTOINCREMENT).
@@ -762,6 +773,7 @@ impl Engine {
                 r.kind.as_str()
             )));
         }
+        self.writable(r)?;
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
@@ -1021,6 +1033,7 @@ impl Engine {
                 r.kind.as_str()
             )));
         }
+        self.writable(r)?;
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());

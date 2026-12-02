@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A storage's mark: the file [`MARK`] in its directory, naming it and
+//! holding its id (`storages.id`, kept when its path changes). A
+//! directory without this storage's mark (an empty mount point, another
+//! server's storage, a disk mounted at another path) is not used: the
+//! server finds the storage offline as it starts
+//! ([`Engine::check_storages`]), and nothing is written there, no
+//! version and no collected blob, until it is mounted again or adopted
+//! ([`Engine::adopt_storage`]).
+//!
+//! The mark is written where nothing else is: by [`Engine::set_storage`]
+//! into a directory that is not there or empty (a new data directory's
+//! `main` among them), and by an adoption or a restore whatever is
+//! there.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use rusqlite::OptionalExtension;
+use serde::Serialize;
+
+use crate::{Engine, Error, RepoInfo, Result};
+
+/// The mark's file name.
+pub const MARK: &str = ".pkgpod-storage";
+
+/// A storage as the server has it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Storage {
+    pub name: String,
+    pub path: PathBuf,
+    pub id: String,
+    /// Why it is offline, when the server found it so.
+    pub offline: Option<String>,
+}
+
+fn io_at(p: &Path, e: std::io::Error) -> Error {
+    Error::Base(pkgpod_base::Error::io(p, e))
+}
+
+/// The id in the mark in `dir`, if there is one.
+fn read_mark(dir: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(dir.join(MARK)) {
+        Ok(t) => Ok(Some(
+            t.lines()
+                .find_map(|l| l.strip_prefix("id "))
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes the mark of storage `name` of id `id` into `dir` (made),
+/// whole or not at all.
+fn write_mark(dir: &Path, name: &str, id: &str) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| io_at(dir, e))?;
+    let tmp = dir.join(format!("{MARK}.tmp"));
+    let text = format!(
+        "pkgpod storage: the directory of storage {name}; leave this file here\nname {name}\nid {id}\n"
+    );
+    let mut f = std::fs::File::create(&tmp).map_err(|e| io_at(&tmp, e))?;
+    f.write_all(text.as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| io_at(&tmp, e))?;
+    let path = dir.join(MARK);
+    std::fs::rename(&tmp, &path).map_err(|e| io_at(&path, e))
+}
+
+/// Whether `dir` is not there or holds nothing.
+fn empty(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(dir) {
+        Ok(mut rd) => Ok(rd.next().is_none()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Why the storage of id `id` in `dir` is not to be used, if it is not
+/// (in words that name no path).
+pub(crate) fn problem(dir: &Path, id: &str) -> Option<String> {
+    match read_mark(dir) {
+        Ok(Some(m)) if m == id => None,
+        Ok(Some(_)) => Some("its directory holds another storage's mark".into()),
+        Ok(None) => Some(match empty(dir) {
+            Ok(true) if !dir.exists() => "its directory is not there".into(),
+            Ok(true) => "its directory is empty, without its mark (not mounted?)".into(),
+            Ok(false) => "its directory holds files and no mark".into(),
+            Err(e) => format!("its directory cannot be read ({})", e.kind()),
+        }),
+        Err(e) => Some(format!("its mark cannot be read ({})", e.kind())),
+    }
+}
+
+impl Engine {
+    /// Every storage: name, directory, id, by name.
+    fn storage_rows(&self) -> Result<Vec<(String, PathBuf, String)>> {
+        self.db().read(|c| {
+            let mut st = c.prepare("SELECT name, path, id FROM storages ORDER BY name")?;
+            let v = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        PathBuf::from(r.get::<_, String>(1)?),
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(v)
+        })
+    }
+
+    /// Storage `name`'s directory and id.
+    fn storage_row(&self, name: &str) -> Result<(PathBuf, String)> {
+        self.db()
+            .read(|c| {
+                c.query_row(
+                    "SELECT path, id FROM storages WHERE name = ?1",
+                    [name],
+                    |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?)),
+                )
+                .optional()
+            })?
+            .ok_or_else(|| Error::NotFound(format!("no storage {name}")))
+    }
+
+    /// Every storage, with whether it is offline.
+    pub fn storage_list(&self) -> Result<Vec<Storage>> {
+        let off = self.offline.read().unwrap_or_else(|e| e.into_inner());
+        Ok(self
+            .storage_rows()?
+            .into_iter()
+            .map(|(name, path, id)| Storage {
+                offline: off.get(&name).cloned(),
+                name,
+                path,
+                id,
+            })
+            .collect())
+    }
+
+    /// Looks at every storage's mark, as the server starts: a storage
+    /// whose directory does not hold its mark is offline from now on,
+    /// the others online. Returns those offline.
+    pub fn check_storages(&self) -> Result<Vec<Storage>> {
+        let mut off = std::collections::BTreeMap::new();
+        let mut list = Vec::new();
+        for (name, path, id) in self.storage_rows()? {
+            if let Some(why) = problem(&path, &id) {
+                off.insert(name.clone(), why.clone());
+                list.push(Storage {
+                    name,
+                    path,
+                    id,
+                    offline: Some(why),
+                });
+            }
+        }
+        *self.offline.write().unwrap_or_else(|e| e.into_inner()) = off;
+        Ok(list)
+    }
+
+    /// Looks at storage `name`'s mark again (it was set or adopted):
+    /// offline or not as [`Engine::check_storages`] finds it. Returns
+    /// why it is offline, if it is.
+    pub fn recheck_storage(&self, name: &str) -> Result<Option<String>> {
+        let (path, id) = self.storage_row(name)?;
+        let why = problem(&path, &id);
+        let mut off = self.offline.write().unwrap_or_else(|e| e.into_inner());
+        match &why {
+            Some(w) => off.insert(name.to_string(), w.clone()),
+            None => off.remove(name),
+        };
+        Ok(why)
+    }
+
+    /// Whether any storage is offline.
+    pub fn any_offline(&self) -> bool {
+        !self
+            .offline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Why storage `name` is offline, if it is.
+    pub fn offline(&self, name: &str) -> Option<String> {
+        self.offline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// Refused when storage `name` is offline: nothing is written there.
+    pub fn storage_writable(&self, name: &str) -> Result<()> {
+        match self.offline(name) {
+            Some(why) => Err(Error::Offline(format!("storage {name} is offline: {why}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Engine::storage_writable`] of repository `r`'s storage.
+    pub fn writable(&self, r: &RepoInfo) -> Result<()> {
+        self.storage_writable(&r.storage)
+    }
+
+    /// [`Engine::storage_writable`] of the storage of the repository of
+    /// id `repo` (none offline: no query).
+    pub(crate) fn writable_id(&self, repo: i64) -> Result<()> {
+        if !self.any_offline() {
+            return Ok(());
+        }
+        let storage: Option<String> = self.db().read(|c| {
+            c.query_row("SELECT storage FROM repos WHERE id = ?1", [repo], |r| {
+                r.get(0)
+            })
+            .optional()
+        })?;
+        match storage {
+            Some(s) => self.storage_writable(&s),
+            None => Ok(()),
+        }
+    }
+
+    /// Refused when `dir` holds files and not storage `name`'s mark (none
+    /// for a storage not made yet): another server's storage, a disk
+    /// mounted at the wrong path, files of something else. A directory
+    /// not there, empty, or holding the storage's mark (its files moved
+    /// there with it) is taken.
+    pub fn check_storage_dir(&self, name: &str, dir: &Path) -> Result<()> {
+        if empty(dir).map_err(|e| io_at(dir, e))? {
+            return Ok(());
+        }
+        let id = self.storage_row(name).ok().map(|(_, id)| id);
+        let mark = read_mark(dir).map_err(|e| io_at(dir, e))?;
+        if mark.is_some() && mark == id {
+            return Ok(());
+        }
+        Err(Error::Conflict(format!(
+            "{}: holds files and no mark of storage {name} ({MARK}): give an empty directory, \
+             or move the storage's files there with its mark",
+            dir.display()
+        )))
+    }
+
+    /// Writes storage `name`'s mark into `dir` if the directory is not
+    /// there or empty (made then); leaves any other alone.
+    pub(crate) fn mark_if_empty(&self, name: &str, dir: &Path) -> Result<()> {
+        if !empty(dir).map_err(|e| io_at(dir, e))? {
+            return Ok(());
+        }
+        let (_, id) = self.storage_row(name)?;
+        write_mark(dir, name, &id)
+    }
+
+    /// Takes the files in storage `name`'s directory for its own: writes
+    /// its mark there, in place of none or of another storage's (whose
+    /// id is returned), and brings it online. The directory must be
+    /// there: a missing mount is mounted first.
+    pub fn adopt_storage(&self, name: &str) -> Result<Option<String>> {
+        let (path, id) = self.storage_row(name)?;
+        if !path.is_dir() {
+            return Err(Error::Invalid(format!(
+                "storage {name}: its directory is not there (mount it, or set another)"
+            )));
+        }
+        let was = read_mark(&path).map_err(|e| io_at(&path, e))?;
+        if was.as_deref() != Some(id.as_str()) {
+            write_mark(&path, name, &id)?;
+        }
+        self.recheck_storage(name)?;
+        Ok(was.filter(|w| *w != id))
+    }
+
+    /// Writes every storage's mark, from its id (a restore, whose copies
+    /// of the storages hold none), making the directories.
+    pub fn mark_storages(&self) -> Result<()> {
+        for (name, path, id) in self.storage_rows()? {
+            write_mark(&path, &name, &id)?;
+        }
+        Ok(())
+    }
+}

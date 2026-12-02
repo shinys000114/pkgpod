@@ -494,7 +494,9 @@ default `main`, in `<data_dir>/storages/main`). In a storage:
 - `state/`: mirrors' state between syncs (`state/<repo>/`) and
   imports' staging (`state/.<id>.import/` and
   `state/.<id>.import-cache/`, by the repository's id, with a '.' that
-  no repository name starts with).
+  no repository name starts with);
+- `.pkgpod-storage`: its mark, with its name and its id (`pkgpod
+  storage list` shows the id). Leave it there.
 
 ```sh
 install -d -o pkgpod -g pkgpod -m 0750 /srv/pkgpod
@@ -505,13 +507,56 @@ pkgpod repo create debian -k mirror --storage big ...
 
 `storage set` checks that the server can write there (`<path>: the
 server cannot write there: ...` when it cannot), making the directory
-when the server's user may. The path must be absolute. `storage delete` refuses a storage that holds
-repositories; `main` cannot be removed. The console's Server page,
-Storage, counts what each repository takes (Storage use).
+when the server's user may. The path must be absolute. It takes an
+empty directory (or one not there yet) and writes the storage's mark
+into it; it refuses one that holds other files and not this storage's
+mark (409, `holds files and no mark of storage <name>`): another
+server's storage, a disk mounted at the wrong path, someone's files.
+`storage delete` refuses a storage that holds repositories; `main`
+cannot be removed. The console's Server page, Storage, counts what
+each repository takes (Storage use).
 
 Changing a storage's path does not move its files. To move one: stop the
-server, move the directory, start the server and run `pkgpod storage set
-<name> <new path>` (its repositories cannot be read until then).
+server, move the directory with its mark, start the server and run
+`pkgpod storage set <name> <new path>` (its repositories answer 503
+until then).
+
+### A storage offline
+
+As it starts, the server reads each storage's mark. A storage whose
+directory does not hold its own (a disk not mounted, so the mount point
+is empty; another server's storage; a disk at the wrong path) is
+offline; the server starts anyway, and the other storages serve as
+ever. Until the storage is back:
+
+- its repositories answer 503, "the repository's storage is offline:
+  try again later" (`Retry-After: 300`), and so does a group that lists
+  one (a member skipped would let another answer for its names); the
+  management API refuses writes to them alike;
+- nothing is written there: no upload, version, republish, sync or new
+  repository; garbage collection and the cleanup at start leave its
+  directory alone (so an empty mount point is never taken for an empty
+  storage, nor filled);
+- `pkgpod storage list` says why (`offline: its directory is empty,
+  without its mark (not mounted?)`), a repository's status has
+  `"offline": true` (and `ok` false), `/metrics` has
+  `pkgpod_repository_offline` and, for server admins,
+  `pkgpod_storage_offline`, and the log has an error line at start
+  naming the storage, its directory and why.
+
+A disk that was not mounted: mount it, then restart the server. Files
+that are the storage's but have no mark of its own (a storage taken
+over in place by an [import](#portable-dumps), whose mark is the old
+server's; a mark removed by hand) are taken for its own by
+
+```sh
+pkgpod storage adopt <name>
+```
+
+which writes the storage's mark there, in place of none or of another's
+(it says whose), and brings it online at once. It refuses a directory
+that is not there: mount it first. Adopt only what is this storage's:
+two servers sharing one storage collect each other's blobs.
 
 ## Signing keys
 
@@ -597,8 +642,9 @@ systemctl start pkgpod
 ```
 
 The restore checks the result and prints what is missing. Every storage
-comes back under `<data_dir>/storages/<name>`; move the ones that were on
-other disks as under [Storages](#storages). Mirrors backed up without
+comes back under `<data_dir>/storages/<name>`, its mark written there
+from the database; move the ones that were on other disks as under
+[Storages](#storages). Mirrors backed up without
 `--mirrors` are synced again (`pkgpod sync <mirror>`).
 
 A restore hard-links store files (and mirrors' trees) where it can, as a
@@ -693,7 +739,12 @@ repository not taken in is left out, with a warning). The storage
 `main` is the new data directory's; the others keep the dump's paths
 (`--storage NAME=PATH` puts one elsewhere; one that was inside the old
 data directory must be given its place), so a mirror's received tree
-there is served again as it is. A hosted repository's blobs are kept
+there is served again as it is. Such a storage is a new one of the new
+server's, with an id of its own: a directory that is empty or not there
+gets its mark, one that holds the old server's files keeps the old
+server's mark, and the new server finds it offline until `pkgpod
+storage adopt <name>` (see [A storage offline](#a-storage-offline);
+stop the old server first). A hosted repository's blobs are kept
 when its storage has them, else taken from the dump's `blobs/` or the
 `--blobs-from` stores, hard-linked where they can be, otherwise copied
 and hashed. Its tree becomes one new version (its summary says which
@@ -1091,6 +1142,13 @@ Under the unit, `/usr`, `/boot` and `/etc` are read-only and `/tmp` is
 private: put storages elsewhere (`/srv`, `/var/lib`). Files made by a
 `pkgpod admin` command run as root are root's: run those commands as the
 server's user.
+
+**A repository answers 503, "the repository's storage is offline".**
+Its storage's directory did not hold the storage's mark as the server
+started: a disk not mounted, or mounted elsewhere. `pkgpod storage
+list` says why; mount the disk and restart the server, or, for files
+that are the storage's, `pkgpod storage adopt <name>` ([A storage
+offline](#a-storage-offline)).
 
 **A Debian mirror's sync fails with files gone upstream.** An upstream
 whose indexes list pool files it answers 404 or 410 for makes the sync

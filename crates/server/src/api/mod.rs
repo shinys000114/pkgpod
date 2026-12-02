@@ -17,6 +17,7 @@
 pub mod logins;
 pub mod openapi;
 pub mod secrets;
+pub(crate) mod storages;
 pub(crate) mod trust;
 
 use std::collections::HashSet;
@@ -154,6 +155,10 @@ impl App {
             e => e.into(),
         })?;
         match crate::serving::role(self, c, &r) {
+            // Nothing is written to a storage found offline.
+            Some(role) if role >= need && need >= Role::Write && storages::offline(self, &r) => {
+                Err(pkgpod_engine::Error::Offline(format!("{name}: {}", storages::OFFLINE)).into())
+            }
             Some(role) if role >= need => {
                 #[cfg(test)]
                 self.after_check(name);
@@ -562,6 +567,10 @@ pub fn router() -> Router<Arc<App>> {
         .route(
             "/api/v1/storages/{name}",
             put(storage_set).delete(storage_delete),
+        )
+        .route(
+            "/api/v1/storages/{name}/adopt",
+            post(storages::storage_adopt),
         )
         .route("/api/v1/repos/{repo}/sync", post(sync))
         .route("/api/v1/repos/{repo}/import", post(import))
@@ -3035,13 +3044,7 @@ pub(crate) async fn key_public(
 
 pub(crate) async fn storages(State(app): St, Who(c): Who) -> Result<Json<Value>> {
     app.require_admin(&c)?;
-    let v: Vec<Value> = app
-        .engine
-        .storages()?
-        .into_iter()
-        .map(|(n, p)| json!({"name": n, "path": p}))
-        .collect();
-    Ok(Json(json!(v)))
+    Ok(Json(json!(app.engine.storage_list()?)))
 }
 
 #[derive(Deserialize)]
@@ -3070,8 +3073,12 @@ pub(crate) async fn storage_set(
                     path.display()
                 ))
             })?;
+        // Files that are not the storage's (another server's storage, a
+        // disk mounted at the wrong path) are not taken for its own.
+        app.engine.check_storage_dir(&name, &path)?;
     }
     app.engine.set_storage(&name, &path)?;
+    app.engine.recheck_storage(&name)?;
     app.auth.audit(c.name(), "storage", &name, &req.path);
     Ok(StatusCode::NO_CONTENT)
 }

@@ -132,6 +132,7 @@ changed through the console, the API or the CLI.
   secrets.key               what proxies' upstream secrets are sealed with
   jobs/<id>.log             job logs
   storages/main/            the storage main, unless set elsewhere
+    .pkgpod-storage         its mark: its name and id
     store/<2 hex>/<sha256>  blobs (store/tmp: blobs being written)
     trees/<repo>/           a mirror's received tree
     state/<repo>/           what a mirror engine keeps between runs
@@ -142,7 +143,13 @@ changed through the console, the API or the CLI.
 
 A **storage** is a named directory (`pkgpod storage`); each repository
 lives in one (`main` by default), and its blobs are in that storage's
-store.
+store. Its directory holds its mark, `.pkgpod-storage`, with its id
+(`pkgpod_engine::MARK`, engine `storage.rs`): written into an empty
+directory as the storage is set, and by `storage adopt` or a restore.
+As the server starts, a storage whose directory does not hold its mark
+is offline (`Engine::check_storages`): the engine refuses writes there
+(`Error::Offline`, a 503), GC and the start's cleanup skip it, and the
+serving layer answers its repositories, and groups listing one, 503.
 
 ### The database
 

@@ -50,9 +50,13 @@ impl Engine {
         };
         let repos = self.repos()?;
         // A dry run leaves retention's versions in place but counts them,
-        // and what only they keep.
+        // and what only they keep. A repository on a storage found
+        // offline keeps them: nothing is written there.
         let mut pruned: HashSet<i64> = HashSet::new();
-        for r in repos.iter().filter(|r| r.kind.versioned()) {
+        for r in repos
+            .iter()
+            .filter(|r| r.kind.versioned() && self.offline(&r.storage).is_none())
+        {
             if dry_run {
                 pruned.extend(self.prunable(r)?);
             } else {
@@ -61,7 +65,13 @@ impl Engine {
         }
         rep.versions += pruned.len();
         let _g = self.gc_lock.write().unwrap_or_else(|e| e.into_inner());
-        let storages: HashMap<String, PathBuf> = self.storages()?.into_iter().collect();
+        // A storage found offline is not swept: its directory is not
+        // its own (an empty mount point, another server's storage).
+        let storages: HashMap<String, PathBuf> = self
+            .storages()?
+            .into_iter()
+            .filter(|(name, _)| self.offline(name).is_none())
+            .collect();
         // Objects reached, by storage: a directory two repositories on
         // different storages share is one object, but each storage keeps
         // its own copies of the blobs under it, so each walks it.

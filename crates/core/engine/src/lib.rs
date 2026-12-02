@@ -19,11 +19,13 @@ pub mod version;
 
 mod engine;
 mod gc;
+mod storage;
 
 pub use engine::{CatalogRow, Engine, Found, NewRepo, Outcome, Plan, Trust, Version};
 pub use format::{Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload};
 pub use gc::{GRACE, GcReport};
 pub use group::{Leave, Left, Listed, read_members};
+pub use storage::{MARK, Storage};
 pub use tree::{Change, Edit, Entry, Objects};
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +49,10 @@ pub enum Error {
     Deleted(String),
     #[error("corrupt data: {0}")]
     Corrupt(String),
+    /// A write to a storage the server found offline: its directory
+    /// does not hold its mark ([`Engine::check_storages`]).
+    #[error("{0}")]
+    Offline(String),
 }
 
 impl Error {

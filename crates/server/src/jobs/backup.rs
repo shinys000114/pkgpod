@@ -278,6 +278,8 @@ pub fn restore(from: &Path, data_dir: &Path, log: &mut dyn FnMut(&str)) -> Resul
     }
     let db = Arc::new(Db::open(&data_dir.join("pkgpod.db"))?);
     let engine = engine_at(db, data_dir)?;
+    // The copies of the storages hold no mark: written from their ids.
+    engine.mark_storages()?;
     log("restored; checking");
     let check = engine.check(false)?;
     let more = check.more();

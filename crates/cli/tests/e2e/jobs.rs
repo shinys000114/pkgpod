@@ -2750,6 +2750,14 @@ fn export_then_import_elsewhere() {
         &pw,
     )
     .unwrap();
+    // The storage taken over where it is holds the old server's mark:
+    // offline until it is adopted.
+    let st = s.json(&["storage", "list"]);
+    let hdd_st = st.as_array().unwrap().iter().find(|x| x["name"] == "hdd");
+    let why = hdd_st.and_then(|x| x["offline"].as_str()).unwrap_or("");
+    assert!(why.contains("another storage's mark"), "{st}");
+    assert_eq!(get(&s.url("/f/tool/latest/tool.tar.gz"), None).0, 503);
+    s.pkgpod("storage adopt hdd");
     assert_eq!(served(&s), before);
     assert_eq!(rsa_key(&s.url("/alp/")), rsa_before);
     // The trust rules are made again as the import said.
