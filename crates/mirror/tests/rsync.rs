@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
@@ -427,17 +427,37 @@ fn only_daemon_sources() {
     let _ = PathBuf::new();
 }
 
-/// Made-up names: `mirror.example` is the loopback.
+/// Made-up names: `mirror.example` is the IPv4 loopback,
+/// `mirror6.example` the IPv6 one.
 struct Loopback;
 
 impl Names for Loopback {
     fn lookup(&self, name: &str) -> Lookup {
         let ips = match name {
             "mirror.example" => vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            "mirror6.example" => vec![IpAddr::V6(Ipv6Addr::LOCALHOST)],
             _ => vec![],
         };
         Box::pin(async move { Ok(ips) })
     }
+}
+
+/// A target written as an IPv6 address (a host that resolves to one
+/// first) is a daemon source as well: a mirror runs against it.
+#[test]
+fn egress_rsync_target_of_an_ipv6_address_is_a_daemon_source() {
+    let text = "rsync://user@mirror6.example:8873/up/os/";
+    let Ok(Address::Rsync(addr)) = Address::parse(text, Use::MirrorSource { format: "deb" }) else {
+        panic!("{text}");
+    };
+    let egress = Egress::with_names(Allow::default(), None, std::sync::Arc::new(Loopback));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let target = rt
+        .block_on(egress.rsync_target(&addr, Reach::Internal))
+        .unwrap();
+    assert_eq!(target.url(), "rsync://user@[::1]:8873/up/os/");
+    let m = RsyncMirror::to(&target, Mode::Apt);
+    assert!(m.validate().is_ok(), "{}", m.source);
 }
 
 /// rsync runs against the address the Egress checked: its command line
