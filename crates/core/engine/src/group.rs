@@ -241,14 +241,31 @@ impl Engine {
                 }
             }
         }
-        self.check_deploy(format, members, deploy)
+        self.check_deploy(group, format, before, members, deploy)
     }
 
-    /// Checks `deploy`, the deploy member a group of `format` listing
-    /// `members` is to have (none if empty), as [`Engine::check_group`]
-    /// says.
-    fn check_deploy(&self, format: &str, members: &[String], deploy: &str) -> Result<()> {
+    /// Checks `deploy`, the deploy member group `group` of `format`
+    /// listing `members` (`before`, as stored) is to have (none if
+    /// empty), as [`Engine::check_group`] says. A change that keeps it
+    /// and the first member as they are does not check it again: one
+    /// taken in from a dump that is not so (read as none) does not stop
+    /// a change of the group's other settings.
+    fn check_deploy(
+        &self,
+        group: &str,
+        format: &str,
+        before: &[String],
+        members: &[String],
+        deploy: &str,
+    ) -> Result<()> {
         if deploy.is_empty() {
+            return Ok(());
+        }
+        let kept = before.first() == members.first()
+            && self
+                .repo(group)
+                .is_ok_and(|g| g.kind == Kind::Group && deploy_setting(&g.settings) == deploy);
+        if kept {
             return Ok(());
         }
         if !self.format(format)?.deploys() {

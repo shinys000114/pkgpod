@@ -2142,6 +2142,22 @@ fn deploy_member_is_the_group_s_first_and_hosted() {
     e.create_repo_imported(n, "import").unwrap();
     assert_eq!(deploy_of(&e, "gi"), None);
     assert_eq!(e.repo("gi").unwrap().settings["deploy"], "h");
+    // A change that keeps it and the first member is not refused for
+    // it; one that moves the first member is checked.
+    e.update_settings("gi", &json!({"description": "kept"}))
+        .unwrap();
+    assert_eq!(e.repo("gi").unwrap().settings["deploy"], "h");
+    let err = e
+        .update_settings("gi", &json!({"members": ["m", "px", "h"]}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("deploy: h is not the group's first member"),
+        "{err}"
+    );
+    e.update_settings("gi", &json!({"members": ["h", "m", "px"]}))
+        .unwrap();
+    assert_eq!(deploy_of(&e, "gi").as_deref(), Some("h"));
 }
 
 /// A write made through group g to its deploy member d takes no name
