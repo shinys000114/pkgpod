@@ -30789,6 +30789,19 @@ fn terraform_bug_cut_module_and_unreadable_tree() {
     };
     let versions = "/tf/v1/modules/team/greeting/null/versions";
     assert_eq!(get(&s, versions), 200);
+    // Past a module's file: not there; a name that cannot be a path is
+    // refused before it.
+    for (path, want) in [
+        ("/tf/modules/team/greeting/null/1.0.0.tar.gz/x", 404),
+        (
+            "/tf/v1/modules/team/greeting/null%2F1.0.0.tar.gz%2Fx/versions",
+            404,
+        ),
+        ("/tf/v1/providers/team/hello/versions", 404),
+        ("/tf/v1/modules/team/greeting/..%2Fx/versions", 400),
+    ] {
+        assert_eq!(get(&s, path), want, "{path}");
+    }
     // Its tree objects gone, and none kept in memory.
     sql(&s, "DELETE FROM objects");
     s.restart();
