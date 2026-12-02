@@ -14267,6 +14267,43 @@ fn group_answers_its_own_cargo_config() {
     }
 }
 
+/// cargo's config.json of a proxy and of a group is made for each
+/// request: an ETag of what is sent, a 304 to an If-None-Match that names
+/// it, asked for again each time; so is the search a group merges from
+/// its members (npm's and cargo's), asked for again each time.
+#[test]
+fn index_etag_cargo_configs_and_group_searches() {
+    let s = Server::start();
+    let dead = format!("upstream=http://127.0.0.1:{}/", dead_port());
+    let made = |name: &str, f: &str, more: &[&str]| {
+        let mut args = vec!["repo", "create", name, "-f", f, "-s", "visibility=public"];
+        args.extend_from_slice(more);
+        s.cli(&args).unwrap();
+    };
+    made("ch", "cargo", &[]);
+    made("cp", "cargo", &["-k", "proxy", "-s", &dead]);
+    made("cg", "cargo", &["-k", "group", "-s", "members=ch"]);
+    made("nh", "npm", &[]);
+    made("ngr", "npm", &["-k", "group", "-s", "members=nh"]);
+    let c = reqwest::blocking::Client::new();
+    let mut wrong = Vec::new();
+    for path in ["/cp/index/config.json", "/cg/index/config.json"] {
+        wrong.extend(index_etag_wrongs(&c, &s.url(path), "application/json"));
+    }
+    for path in ["/cg/api/v1/crates?q=hello", "/ngr/-/v1/search?text=hello"] {
+        let r = c.get(s.url(path)).send().unwrap();
+        let cc = r
+            .headers()
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap().to_string());
+        let got = (r.status().as_u16(), cc);
+        if got != (200, Some("no-cache".to_string())) {
+            wrong.push(format!("GET {path}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A group's npm and cargo search is paged after the merge: each member
 /// is asked for its hits from the first, a name keeps the first
 /// member's entry, and the caller's page is cut from the merged hits,
@@ -25372,6 +25409,41 @@ fn pypi_pages_revalidate_and_name_their_form() {
         .collect();
     if !page.iter().any(|l| l.contains(" 304")) {
         wrong.push(format!("pip's second install, its page: {page:#?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A hosted repository's simple index pages, its project list and a
+/// project's page, are asked for again each time with an ETag of what is
+/// sent, answered 304 to an If-None-Match that names it.
+#[test]
+fn pypi_index_etag_revalidates() {
+    if !have("python3") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "ph",
+        "-f",
+        "pypi",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let d = s.dir.path().join("dists");
+    std::fs::create_dir_all(&d).unwrap();
+    let w = make_dist(&d, "hello", "1.0", "wheel", "", 0);
+    s.cli(&["upload", "ph", w.to_str().unwrap()]).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let mut wrong = Vec::new();
+    for path in ["/ph/simple/", "/ph/simple/hello/"] {
+        wrong.extend(index_etag_wrongs(
+            &c,
+            &s.url(path),
+            "text/html; charset=utf-8",
+        ));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
