@@ -187,11 +187,13 @@ place; the release freezes it, and later steps are only appended.
 - Server: `users`, `teams`, `team_members` (each a member or an admin
   of the team), `grants` (on a repository by its id, dropped with its
   row, or on every repository), `trust_rules`, `tokens` (each made by
-  `token create`, `pkgpod login` or a trust rule, with its role),
-  `publish_tokens`, `oidc_seen` (OIDC tokens exchanged, until they
-  expire), `login_locks` (password logins locked after too many wrong
-  ones), `sessions`, `listeners`, `keys`, `settings` (server-wide, an
-  admin's), `state` (the server's own markers), `audit` (with what
+  `token create`, `pkgpod login` or a trust rule, with its role; a
+  trust rule's with its CI job's claims, which the versions it makes
+  keep), `publish_tokens` (with theirs too), `oidc_seen` (OIDC tokens
+  exchanged, until they expire), `login_locks` (password logins locked
+  after too many wrong ones), `sessions`, `listeners`, `keys`,
+  `settings` (server-wide, an admin's), `state` (the server's own
+  markers), `audit` (with what
   each row's target is and a repository's id, which its Activity
   selects by, and its hash in the chain), `jobs` (of a repository by
   its id, dropped with its row; an id never given again; with the job

@@ -1005,6 +1005,88 @@ fn provenance_of_deploys_by_trust_tokens() {
     assert!(!tab.contains("acme"), "{tab}");
 }
 
+/// Where a trust rule's token deploys from is kept with the token: a
+/// version it makes after the server restarted keeps it as one made
+/// before does, a user's token's (the CLI logged in with the CI's
+/// token) and a publisher token's alike.
+#[test]
+fn provenance_survives_a_restart_of_the_server() {
+    let mut s = Server::start();
+    cli_ok(&s, "repo create out -f files");
+    add_users(&s, &["ci"]);
+    cli_ok(&s, "grant set out user:ci write");
+    let (issuer, iss) = fake_issuer(release_claims());
+    for (rule, more) in [("user", "--user ci"), ("pub", "")] {
+        cli_ok(
+            &s,
+            &format!(
+                "trust add {rule} --issuer {issuer} --claim repository=org/app \
+                 --audience pkgpod --repos out {more}"
+            ),
+        );
+    }
+    let cfg = s.dir.path().join("cfg-ci");
+    let (code, out) = ci_cli(
+        &s,
+        &cfg,
+        Some(&issuer),
+        &["login", "--oidc", "--rule", "user", "--audience", "pkgpod"],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    let mut claims = release_claims();
+    claims["aud"] = json!("pkgpod");
+    claims["jti"] = json!("provenance-restart");
+    let r = reqwest::blocking::Client::new()
+        .post(format!("{}/api/v1/oidc/token", s.api))
+        .json(&json!({"token": iss.token(claims), "rule": "pub"}))
+        .send()
+        .unwrap();
+    let v: Value = r.json().unwrap();
+    let publisher = v["token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"))
+        .to_string();
+    // A file uploaded with the CLI (its user's token), one PUT with the
+    // publisher token.
+    let deploy = |s: &Server, n: u32| {
+        let f = s.dir.path().join(format!("app-{n}.tar.gz"));
+        std::fs::write(&f, format!("app 1.0.{n}")).unwrap();
+        let at = format!("path=v1.0.{n}/");
+        let args = ["upload", "out", f.to_str().unwrap(), "-s", &at];
+        let (code, out) = ci_cli(s, &cfg, None, &args);
+        assert_eq!(code, Some(0), "{out}");
+        let url = s.url(&format!("/out/v1.0.{n}/SHA256SUMS"));
+        let put = send_as(Method::PUT, &url, Who::Basic(&publisher), "sums");
+        assert_eq!(put.status, 201, "{}", put.body);
+    };
+    deploy(&s, 0);
+    s.restart();
+    deploy(&s, 1);
+    let mut want = release_claims();
+    want.as_object_mut().unwrap().remove("actor");
+    let pw = admin_password(&s);
+    let path = "/api/v1/repos/out/versions";
+    let (st, v, _) = call(&s, Method::GET, path, As::User("admin", &pw), Value::Null);
+    assert_eq!(st, 200, "{v}");
+    // The admin's own (the repository's first) aside.
+    let got: Vec<(String, Value)> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["actor"] != "admin")
+        .map(|x| (x["actor"].as_str().unwrap().into(), x["provenance"].clone()))
+        .collect();
+    let (ci, publisher) = (
+        ("ci".to_string(), want.clone()),
+        ("trust:pub".to_string(), want),
+    );
+    assert_eq!(
+        got,
+        [publisher.clone(), ci.clone(), publisher, ci],
+        "newest first"
+    );
+}
+
 /// A repository's admin, a limited token and a caller without rights
 /// keep to their own: no addresses of their choosing, no token that
 /// outlives the one making it, no other tokens, no writes from another

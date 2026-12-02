@@ -67,7 +67,9 @@ CREATE TABLE trust_rules (
 -- create, 'login' by pkgpod login, 'trust' given by the trust rule
 -- `rule` for a CI's OIDC token (it goes with the rule). `role` is the
 -- most it may do, whatever its user may: read, write, or admin (when
--- asked for, never a trust rule's).
+-- asked for, never a trust rule's). `claims` is where a trust rule's
+-- token deploys from, which the versions it writes keep: what its CI
+-- job's OIDC token said of it (JSON), NULL when it said none.
 CREATE TABLE tokens (
     id INTEGER PRIMARY KEY,
     user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -80,17 +82,22 @@ CREATE TABLE tokens (
     expires INTEGER,
     created INTEGER NOT NULL,
     used INTEGER,
+    claims TEXT,
     CHECK ((kind = 'trust') = (rule IS NOT NULL)),
-    CHECK (kind != 'trust' OR (expires IS NOT NULL AND role != 'admin'))
+    CHECK (kind != 'trust' OR (expires IS NOT NULL AND role != 'admin')),
+    CHECK (kind = 'trust' OR claims IS NULL)
 );
 CREATE INDEX tokens_user ON tokens(user);
 CREATE INDEX tokens_rule ON tokens(rule) WHERE rule IS NOT NULL;
 CREATE INDEX tokens_trust_expires ON tokens(expires) WHERE kind = 'trust';
+-- The tokens a trust rule without a user gives, checked against it
+-- each time they are used; `claims` as a trust token's.
 CREATE TABLE publish_tokens (
     hash BLOB PRIMARY KEY,
     rule INTEGER NOT NULL REFERENCES trust_rules(id) ON DELETE CASCADE,
     expires INTEGER NOT NULL,
-    created INTEGER NOT NULL
+    created INTEGER NOT NULL,
+    claims TEXT
 ) WITHOUT ROWID;
 CREATE INDEX publish_tokens_rule ON publish_tokens(rule);
 -- The OIDC tokens exchanged, until they expire, so that none is
@@ -356,6 +363,16 @@ mod tests {
         ] {
             assert!(token(n, kind, rule, role, expires).is_err(), "{why}");
         }
+        // Where a deploy comes from is a trust token's alone.
+        let claims = |n: i64, kind: &str, rule: &str| {
+            run(&format!(
+                "INSERT INTO tokens (user, name, hash, kind, rule, repos, role, expires, created, claims)
+                   VALUES (1, 't', x'{n:02x}', '{kind}', {rule}, '[]', 'read', 100, 1, '{{}}')"
+            ))
+        };
+        claims(10, "trust", "1").unwrap();
+        assert!(claims(11, "user", "NULL").is_err(), "a user token's claims");
+        run("DELETE FROM tokens WHERE hash = x'0a'").unwrap();
         // A rule's tokens go with it.
         run("DELETE FROM trust_rules WHERE id = 1").unwrap();
         let n: i64 = db

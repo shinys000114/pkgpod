@@ -179,8 +179,8 @@ pub struct Scope {
     /// stops then too.
     pub expires: Option<i64>,
     /// Where what it deploys comes from, for a token a trust rule gave:
-    /// its CI job's claims ([`Auth::remember_provenance`]), which the
-    /// versions it makes keep.
+    /// what its CI job's OIDC token said of it, kept with the token (its
+    /// row's `claims`), which the versions it makes keep.
     pub provenance: Option<Arc<serde_json::Value>>,
 }
 
@@ -371,6 +371,13 @@ fn sha(s: &str) -> Vec<u8> {
     Sha256::digest(s.as_bytes()).to_vec()
 }
 
+/// Where a token deploys from, as its row's `claims` keep it: none for
+/// none, or for a value this build does not read.
+fn provenance(claims: Option<String>) -> Option<Arc<serde_json::Value>> {
+    let v: serde_json::Value = serde_json::from_str(&claims?).ok()?;
+    v.is_object().then(|| Arc::new(v))
+}
+
 pub struct Auth {
     db: Arc<Db>,
     /// Digests of (user, hash, password) already verified: apt sends many
@@ -382,15 +389,7 @@ pub struct Auth {
     counts: lockout::Counts,
     /// The proxies `trusted_proxies` lists, once read.
     trusted: RwLock<Option<Arc<lockout::Nets>>>,
-    /// Where the tokens trust rules gave come from, by their hash, with
-    /// when they expire ([`Auth::remember_provenance`]). In memory only:
-    /// a token used after a restart deploys with none.
-    provenance: Mutex<HashMap<Vec<u8>, Provenance>>,
 }
-
-/// Where a token a trust rule gave deploys from (its CI job's claims),
-/// and when it expires.
-type Provenance = (i64, Arc<serde_json::Value>);
 
 /// What a password check found.
 enum Checked {
@@ -517,7 +516,6 @@ impl Auth {
             failed: Mutex::new(HashMap::new()),
             counts: lockout::Counts::default(),
             trusted: RwLock::new(None),
-            provenance: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1079,7 +1077,16 @@ impl Auth {
         }
         let h = sha(token);
         let t = now();
-        type Row = (User, String, String, Option<i64>, i64, Option<i64>, bool);
+        type Row = (
+            User,
+            String,
+            String,
+            Option<i64>,
+            i64,
+            Option<i64>,
+            bool,
+            Option<String>,
+        );
         // One statement, kept prepared: it runs for every request a
         // token makes.
         let found: Option<Row> = self
@@ -1087,18 +1094,18 @@ impl Auth {
             .read(|c| {
                 c.prepare_cached(
                     "SELECT u.id, u.name, u.admin, u.disabled, u.created, t.repos, t.role, t.expires, t.id, t.used,
-                            t.kind = 'trust'
+                            t.kind = 'trust', t.claims
                      FROM tokens t JOIN users u ON u.id = t.user WHERE t.hash = ?1",
                 )?
                 .query_row([&h], |r| {
                     let t = (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?);
-                    Ok((row_user(r)?, t.0, t.1, t.2, t.3, t.4, r.get(10)?))
+                    Ok((row_user(r)?, t.0, t.1, t.2, t.3, t.4, r.get(10)?, r.get(11)?))
                 })
                 .optional()
             })
             .ok()?;
         // `exchanged`: a trust rule gave it, for a CI's OIDC token.
-        let Some((user, repos, role, expires, id, used, exchanged)) = found else {
+        let Some((user, repos, role, expires, id, used, exchanged, claims)) = found else {
             return self.publisher_token(&h, t);
         };
         if user.disabled || expires.is_some_and(|e| e <= t) {
@@ -1124,7 +1131,7 @@ impl Auth {
                 exchanged,
                 publisher: None,
                 expires,
-                provenance: exchanged.then(|| self.provenance_of(&h)).flatten(),
+                provenance: provenance(claims),
             }),
         })
     }
@@ -1132,16 +1139,17 @@ impl Auth {
     /// A publisher token: what its rule gives now (a rule removed or
     /// changed takes its tokens' rights with it).
     fn publisher_token(&self, hash: &[u8], t: i64) -> Option<Caller> {
-        let (rule, repos, write, expires): (String, String, bool, i64) = self
+        type Row = (String, String, bool, i64, Option<String>);
+        let (rule, repos, write, expires, claims): Row = self
             .db
             .read(|c| {
                 c.prepare_cached(
-                    "SELECT r.name, r.repos, r.write, p.expires FROM publish_tokens p
+                    "SELECT r.name, r.repos, r.write, p.expires, p.claims FROM publish_tokens p
                      JOIN trust_rules r ON r.id = p.rule
                      WHERE p.hash = ?1 AND p.expires > ?2 AND r.user IS NULL",
                 )?
                 .query_row(params![hash, t], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })
                 .optional()
             })
@@ -1154,26 +1162,9 @@ impl Auth {
                 exchanged: true,
                 publisher: Some(format!("trust:{rule}")),
                 expires: Some(expires),
-                provenance: self.provenance_of(hash),
+                provenance: provenance(claims),
             }),
         })
-    }
-
-    /// Remembers where `token`, which a trust rule gave until `expires`,
-    /// deploys from: its CI job's claims (`provenance`), which the
-    /// versions it makes keep. What has expired is forgotten.
-    pub fn remember_provenance(&self, token: &str, provenance: serde_json::Value, expires: i64) {
-        let t = now();
-        let mut m = self.provenance.lock().unwrap_or_else(|e| e.into_inner());
-        m.retain(|_, (until, _)| *until > t);
-        m.insert(sha(token), (expires, Arc::new(provenance)));
-    }
-
-    /// Where the token of hash `h` deploys from, if a trust rule gave it
-    /// ([`Auth::remember_provenance`]).
-    fn provenance_of(&self, h: &[u8]) -> Option<Arc<serde_json::Value>> {
-        let m = self.provenance.lock().unwrap_or_else(|e| e.into_inner());
-        m.get(h).map(|(_, p)| p.clone())
     }
 
     // ---- tokens ----
@@ -1195,7 +1186,7 @@ impl Auth {
         }
         let (token, id) = self
             .db
-            .write(|tx| insert_token(tx, u.id, name, repos, role, expires, kind))?;
+            .write(|tx| insert_token(tx, u.id, name, repos, role, expires, kind, None))?;
         let info = self
             .tokens(Some(user))?
             .into_iter()
@@ -1729,7 +1720,9 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
 }
 
 /// Makes a token of user `user` in `tx`, made as `kind` says, of role
-/// `role`; returns it (shown once) and its id.
+/// `role`; returns it (shown once) and its id. `claims`: where a trust
+/// rule's token deploys from ([`Scope::provenance`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_token(
     tx: &rusqlite::Transaction,
     user: i64,
@@ -1738,11 +1731,12 @@ pub(crate) fn insert_token(
     role: Role,
     expires: Option<i64>,
     kind: TokenKind,
+    claims: Option<&serde_json::Value>,
 ) -> rusqlite::Result<(String, i64)> {
     let token = new_token();
     tx.execute(
-        "INSERT INTO tokens (user, name, hash, kind, rule, repos, role, expires, created)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO tokens (user, name, hash, kind, rule, repos, role, expires, created, claims)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             user,
             name.trim(),
@@ -1752,25 +1746,35 @@ pub(crate) fn insert_token(
             serde_json::to_string(repos).expect("list"),
             role.as_str(),
             expires,
-            now()
+            now(),
+            claims.map(serde_json::Value::to_string),
         ],
     )?;
     Ok((token, tx.last_insert_rowid()))
 }
 
-/// Makes a publisher token for a rule without a user in `tx`; returns
-/// it (shown once).
+/// Makes a publisher token for a rule without a user in `tx`, which
+/// deploys from where `claims` say ([`Scope::provenance`]); returns it
+/// (shown once).
 pub(crate) fn insert_publisher_token(
     tx: &rusqlite::Transaction,
     rule_id: i64,
     expires: i64,
+    claims: Option<&serde_json::Value>,
 ) -> rusqlite::Result<String> {
     let token = new_token();
     let now = now();
     tx.execute("DELETE FROM publish_tokens WHERE expires < ?1", [now])?;
     tx.execute(
-        "INSERT INTO publish_tokens (hash, rule, expires, created) VALUES (?1, ?2, ?3, ?4)",
-        params![sha(&token), rule_id, expires, now],
+        "INSERT INTO publish_tokens (hash, rule, expires, created, claims)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            sha(&token),
+            rule_id,
+            expires,
+            now,
+            claims.map(serde_json::Value::to_string)
+        ],
     )?;
     Ok(token)
 }
@@ -2309,7 +2313,7 @@ mod tests {
                      VALUES (1, 'ci', 'https://issuer.example.invalid', 'aud', '{}', '[]', 1, 15, 1)",
                     [],
                 )?;
-                insert_publisher_token(tx, 1, now() + 600)
+                insert_publisher_token(tx, 1, now() + 600, None)
             })
             .unwrap();
         assert!(well_formed(&p), "{p}");

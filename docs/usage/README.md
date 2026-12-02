@@ -1039,9 +1039,8 @@ by another format's own client (docker, gem, helm, NuGet and the
 others). The API's versions (`provenance`) and the console's
 Versions tab (under who made it) show it to whoever logged in; an
 anonymous reader of a public repository does not see it. The server
-keeps a token's claims in memory while the token lasts: a version it
-makes after a restart of the server keeps none (log in again for a
-new token).
+keeps them with the token, in its database: a version the token makes
+after a restart of the server keeps them too.
 
 ## Webhooks
 

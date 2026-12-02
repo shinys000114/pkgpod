@@ -784,10 +784,6 @@ pub async fn exchange(app: &Arc<App>, jwt: &str, rule: Option<&str>) -> Result<V
     let (r2, who2, c2) = (r.clone(), who.clone(), claims.clone());
     let (token, info, pinned) =
         crate::api::blocking(app, move |app| give(app, &r2, &who2, &c2)).await?;
-    // Before the token is handed out: what it deploys keeps it.
-    if let (Some(p), Some(until)) = (provenance(&claims), info) {
-        app.auth.remember_provenance(&token, p, until);
-    }
     let actor = if r.user.is_empty() {
         format!("trust:{}", r.name)
     } else {
@@ -854,8 +850,9 @@ fn pin(
 }
 
 /// Makes the token rule `r` gives for a CI's claims (`claims`, `who` as
-/// they are shown); returns it, when it expires, and what a GitHub rule
-/// was pinned to by it ([`pin`]).
+/// they are shown), which keeps where it deploys from ([`provenance`]);
+/// returns it, when it expires, and what a GitHub rule was pinned to by
+/// it ([`pin`]).
 fn give(
     app: &App,
     r: &Rule,
@@ -871,6 +868,9 @@ fn give(
         end -= 1;
     }
     name.push_str(&who[..end]);
+    // Kept with the token: what it deploys keeps it, a restart between
+    // or not.
+    let from = provenance(claims);
     let given = app.db.write(|tx| {
         // Old exchanged tokens go: one is made for every CI run.
         tx.execute(
@@ -904,11 +904,12 @@ fn give(
         };
         let token = match user {
             // A publisher token: checked against its rule when used.
-            None => crate::auth::insert_publisher_token(tx, id, expires)?,
+            None => crate::auth::insert_publisher_token(tx, id, expires, from.as_ref())?,
             Some(u) => {
                 let kind = crate::auth::TokenKind::Trust { rule: id };
                 let role = if r.write { Role::Write } else { Role::Read };
-                crate::auth::insert_token(tx, u, &name, &r.repos, role, Some(expires), kind)?.0
+                let at = Some(expires);
+                crate::auth::insert_token(tx, u, &name, &r.repos, role, at, kind, from.as_ref())?.0
             }
         };
         Ok((token, pinned))
