@@ -137,7 +137,10 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                     crate::version_doc(meta, sha, &url)
                 })
                 .collect();
-            reply(StatusCode::OK, crate::package_doc(name, &docs))
+            // Made for each request: revalidated by a strong ETag of
+            // its bytes.
+            let doc = crate::package_doc(name, &docs).to_string();
+            pkgpod_proto::reply::document(req.headers(), method == Method::HEAD, V2, doc)
         }
         (m, ["packages", name, "versions", file]) if *m == Method::GET || *m == Method::HEAD => {
             let Some(v) = &a.version else {

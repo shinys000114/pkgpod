@@ -31707,6 +31707,61 @@ fn pub_bug_unreadable_tree_is_a_500() {
     assert_eq!(get(&s), 500);
 }
 
+/// pub's package document (its versions) is made for each request: an
+/// ETag of what is sent, a 304 to an If-None-Match that names it, asked
+/// for again each time.
+#[test]
+fn pub_index_etag_revalidates() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "dart",
+        "-f",
+        "pub",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "dart", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let d = s.dir.path().join("pubetag");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("pubspec.yaml"), "name: hello_pk\nversion: 1.0.0\n").unwrap();
+    let ok = Command::new("tar")
+        .args(["czf", "a.tar.gz", "pubspec.yaml"])
+        .current_dir(&d)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let (ct, body) = form_of("file", &std::fs::read(d.join("a.tar.gz")).unwrap());
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let r = c
+        .post(s.url("/dart/api/packages/versions/upload"))
+        .bearer_auth(&tok)
+        .header("content-type", ct)
+        .body(body)
+        .send()
+        .unwrap();
+    let at = r.headers()["location"].to_str().unwrap().to_string();
+    assert!(at.contains("message=Successfully"), "{at}");
+    let wrong = index_etag_wrongs(
+        &c,
+        &s.url("/dart/api/packages/hello_pk"),
+        "application/vnd.pub.v2+json",
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 const DART_IMAGE: &str = "dart:stable";
 
 #[test]

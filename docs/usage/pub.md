@@ -4,7 +4,9 @@ A Pub repository is a hosted pub repository (API v2) for Dart and
 Flutter packages: package documents (`api/packages/<package>`), the
 archives (`packages/<package>/versions/<version>.tar.gz`), and
 publishing as `dart pub publish` does it. Retracted versions are kept
-and marked, as on pub.dev.
+and marked, as on pub.dev. A package document is made for each request
+and asked for again each time (`Cache-Control: no-cache`), with an ETag
+of what is sent: an `If-None-Match` that names it is answered 304.
 
 Repositories, versions, labels, tokens and rights are the same for every
 format: see [the common part](README.md). On this page the repository
