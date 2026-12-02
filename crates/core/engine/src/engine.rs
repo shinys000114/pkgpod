@@ -1152,20 +1152,6 @@ impl Engine {
         self.change(r, actor, |cx, e| f.ingest(cx, up, params, e))
     }
 
-    /// Takes in several files as one upload and one version; `params`
-    /// are a client's, checked by [`Engine::check_upload`].
-    pub fn upload_batch(
-        &self,
-        r: &RepoInfo,
-        ups: &[Upload],
-        params: &Value,
-        actor: &str,
-    ) -> Result<Outcome> {
-        self.check_upload(r, params)?;
-        let f = self.format(&r.format)?.clone();
-        self.change(r, actor, |cx, e| f.ingest_batch(cx, ups, params, e))
-    }
-
     /// Checks a client's upload parameters to repository `r`, as its
     /// caller found it: the format's upload fields and the file's name.
     /// (Its own protocols pass it others.)

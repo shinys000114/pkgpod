@@ -204,6 +204,20 @@ fn upload(e: &Engine, repo: &str, path: &str, content: &str) -> Option<i64> {
         .map(|v| v.seq)
 }
 
+/// Several files of repository `r` (as its caller found it) taken in as
+/// one upload and one version, as the server takes a client's: its
+/// parameters checked, then one change.
+fn upload_batch(
+    e: &Engine,
+    r: &pkgpod_engine::RepoInfo,
+    ups: &[Upload],
+    params: &Value,
+) -> pkgpod_engine::Result<pkgpod_engine::Outcome> {
+    e.check_upload(r, params)?;
+    let f = e.format(&r.format)?.clone();
+    e.change(r, "t", |cx, ed| f.ingest_batch(cx, ups, params, ed))
+}
+
 #[test]
 fn versions_labels_rollback_diff() {
     let (_d, e) = engine();
@@ -912,7 +926,7 @@ fn a_write_to_a_deleted_repository_lands_in_no_new_one() {
         refused("an upload", e.upload(&old, &up, &p, "t"));
         refused(
             "an upload of several files",
-            e.upload_batch(&old, std::slice::from_ref(&up), &p, "t"),
+            upload_batch(&e, &old, std::slice::from_ref(&up), &p),
         );
     }
     let v = e.versions("r").unwrap();
@@ -1003,7 +1017,7 @@ fn unknown_parameters_are_refused() {
         size,
         filename: Some("x_1".into()),
     }];
-    let up = |p: Value| e.upload_batch(&r, &ups, &p, "t").map(|_| ());
+    let up = |p: Value| upload_batch(&e, &r, &ups, &p).map(|_| ());
     up(json!({"path": "u/x_1", "filename": "x_1"})).unwrap();
     let err = up(json!({"dist": "u/y_1"})).unwrap_err().to_string();
     assert!(err.contains("\"dist\"") && err.contains("path"), "{err}");

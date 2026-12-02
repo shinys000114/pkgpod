@@ -350,8 +350,8 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   full, 500 for its other failures, whose words name no path (the
   server logs it; a format writing to the store itself, as the
   registry's uploads in parts, hands such a failure to
-  `Host::store_failed`). Then into a version with `engine().upload`,
-  `upload_batch` or `change`, inside `tokio::task::spawn_blocking`,
+  `Host::store_failed`). Then into a version with `engine().upload`
+  or `change`, inside `tokio::task::spawn_blocking`,
   and are recorded with `Host::audit_in`, only when the write made a
   version (`out.version.is_some()`): one that changed nothing (what
   was there already) writes no row. npm, PyPI and cargo write only
