@@ -152,6 +152,18 @@ pub struct Nuspec {
     pub project_url: String,
     /// (target framework, [(id, range)]).
     pub groups: Vec<(String, Vec<(String, String)>)>,
+    /// The names its `<packageTypes>` give (`SymbolsPackage` for a
+    /// symbol package).
+    pub package_types: Vec<String>,
+}
+
+impl Nuspec {
+    /// Whether it says it is a symbol package (.snupkg).
+    pub fn symbols(&self) -> bool {
+        self.package_types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("SymbolsPackage"))
+    }
 }
 
 fn attr(e: &quick_xml::events::BytesStart, name: &str) -> String {
@@ -204,6 +216,9 @@ pub fn parse_nuspec(xml: &[u8]) -> Result<Nuspec> {
                 if name == "group" && path.last().is_some_and(|p| p == "dependencies") {
                     group = Some((attr(&e, "targetFramework"), Vec::new()));
                 }
+                if name == "packageType" && path.last().is_some_and(|p| p == "packageTypes") {
+                    n.package_types.push(attr(&e, "name"));
+                }
                 path.push(name);
                 text.clear();
             }
@@ -217,6 +232,9 @@ pub fn parse_nuspec(xml: &[u8]) -> Result<Nuspec> {
                     }
                 } else if name == "group" && path.last().is_some_and(|p| p == "dependencies") {
                     n.groups.push((attr(&e, "targetFramework"), Vec::new()));
+                } else if name == "packageType" && path.last().is_some_and(|p| p == "packageTypes")
+                {
+                    n.package_types.push(attr(&e, "name"));
                 }
             }
             Event::Text(t) => text.push_str(&t.into_inner()),
@@ -427,8 +445,9 @@ impl Format for Nuget {
         let (n, xml) = read_nupkg(&data)?;
         drop(data);
         // A symbol package: beside its package, which must be there.
-        let symbols = params.get("symbols").and_then(Value::as_bool) == Some(true)
-            || String::from_utf8_lossy(&xml).contains("SymbolsPackage");
+        // Pushed as a package, it is one by its package type, not by
+        // words its description may hold.
+        let symbols = params.get("symbols").and_then(Value::as_bool) == Some(true) || n.symbols();
         if symbols {
             match e.get(&path(&n.id, &n.version))? {
                 Some(Entry::Blob { meta, .. })
@@ -620,5 +639,37 @@ mod tests {
         assert_eq!(path(&n.id, &n.version), "hello.pk/1.0.0.nupkg");
         assert!(read_nupkg(&zip::make(&[("x.txt", b"", false)])).is_err());
         assert!(check_id("../x").is_err());
+    }
+
+    /// A symbol package is one by its package type: a package whose
+    /// description names SymbolsPackage is a package, as one with
+    /// another type or none is.
+    #[test]
+    fn nuget_bug_symbols_by_package_type_not_by_its_words() {
+        let nuspec = |types: &str, description: &str| {
+            format!(
+                "<?xml version=\"1.0\"?><package><metadata><id>Hello.Pk</id>\
+                 <version>1.0.0</version><authors>t</authors>\
+                 <description>{description}</description>{types}</metadata></package>"
+            )
+        };
+        let symbols = |types: &str, description: &str| {
+            parse_nuspec(nuspec(types, description).as_bytes())
+                .unwrap()
+                .symbols()
+        };
+        assert!(!symbols("", "not a SymbolsPackage"));
+        assert!(!symbols(
+            "<packageTypes><packageType name=\"Dependency\" /></packageTypes>",
+            "x"
+        ));
+        assert!(symbols(
+            "<packageTypes><packageType name=\"SymbolsPackage\" /></packageTypes>",
+            "x"
+        ));
+        assert!(symbols(
+            "<packageTypes><packageType name=\"symbolspackage\"></packageType></packageTypes>",
+            "x"
+        ));
     }
 }

@@ -27693,6 +27693,100 @@ fn nuget_symbols_are_pushed_once() {
     assert_eq!(versions(), n);
 }
 
+/// The leaves registrations and search point at are there; search
+/// lists a package's authors one by one; a package whose description
+/// names SymbolsPackage is a package; symbols pushed before their
+/// package are not found (404), not a bad request.
+#[test]
+fn nuget_bug_registration_leaves_authors_and_symbols() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&["repo", "create", "feed", "-f", "nuget"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "feed", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let work = s.dir.path().join("nugetbug");
+    let make = |id: &str, kind: &str, description: &str| {
+        let d = work.join(id);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join(format!("{id}.nuspec")),
+            format!(
+                "<?xml version=\"1.0\"?><package><metadata><id>{id}</id><version>1.0</version>\
+                 <authors>t, u</authors><description>{description}</description>{kind}\
+                 </metadata></package>"
+            ),
+        )
+        .unwrap();
+        let out = work.join(format!("{id}.zip"));
+        let ok = Command::new("zip")
+            .arg("-qr")
+            .arg(&out)
+            .arg(".")
+            .current_dir(&d)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        std::fs::read(out).unwrap()
+    };
+    let c = reqwest::blocking::Client::new();
+    let push = |what: &str, data: Vec<u8>| {
+        let form = reqwest::blocking::multipart::Form::new().part(
+            "package",
+            reqwest::blocking::multipart::Part::bytes(data).file_name("p.nupkg"),
+        );
+        let r = c
+            .put(s.url(&format!("/feed/api/v2/{what}")))
+            .basic_auth("token", Some(&tok))
+            .multipart(form)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let read = |url: &str| {
+        let r = c.get(url).basic_auth("token", Some(&tok)).send().unwrap();
+        let st = r.status().as_u16();
+        (st, r.json::<Value>().unwrap_or(Value::Null))
+    };
+    let (st, out) = push("package", make("Hello.Pk", "", "says SymbolsPackage"));
+    assert_eq!(st, 201, "{out}");
+    let (st, index) = read(&s.url("/feed/registration/hello.pk/index.json"));
+    assert_eq!(st, 200);
+    let leaf = index["items"][0]["items"][0]["@id"].as_str().unwrap();
+    assert!(
+        leaf.ends_with("/feed/registration/hello.pk/1.0.0.json"),
+        "{leaf}"
+    );
+    let (st, doc) = read(leaf);
+    assert_eq!(st, 200, "{leaf}");
+    assert_eq!(doc["@id"], leaf);
+    assert_eq!(doc["catalogEntry"]["version"], "1.0.0");
+    assert!(
+        doc["packageContent"]
+            .as_str()
+            .unwrap()
+            .ends_with("/hello.pk/1.0.0/hello.pk.1.0.0.nupkg"),
+        "{doc}"
+    );
+    let (st, found) = read(&s.url("/feed/query?q=hello"));
+    assert_eq!(st, 200);
+    assert_eq!(found["data"][0]["authors"], json!(["t", "u"]));
+    let leaf = found["data"][0]["versions"][0]["@id"].as_str().unwrap();
+    assert_eq!(read(leaf).0, 200, "{leaf}");
+    assert_eq!(
+        read(&s.url("/feed/registration/hello.pk/2.0.0.json")).0,
+        404
+    );
+    let symbols = "<packageTypes><packageType name=\"SymbolsPackage\" /></packageTypes>";
+    let (st, out) = push("symbolpackage", make("Other.Pk", symbols, "x"));
+    assert_eq!(st, 404, "{out}");
+    assert!(out.contains("push the package before its symbols"), "{out}");
+}
+
 /// A token sent as NuGet's API key (X-NuGet-ApiKey, which a client may
 /// send with every request) makes the answer the key holder's, as one
 /// to Authorization is: a cache in between keeps it for no one else,

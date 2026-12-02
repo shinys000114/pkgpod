@@ -137,6 +137,17 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             }
             reply(StatusCode::OK, registration(&base, id, &vs))
         }
+        // A version's leaf, where the index and search point.
+        (["registration", id, leaf], _) if reading => {
+            let Some(ver) = leaf.strip_suffix(".json") else {
+                return not_found();
+            };
+            let vs = kept(&app, &a, id).await;
+            match vs.iter().find(|k| k.version.eq_ignore_ascii_case(ver)) {
+                Some(k) => reply(StatusCode::OK, registration_leaf(&base, k)),
+                None => not_found(),
+            }
+        }
         (["query"], _) if reading => search(&app, &a, req.uri().query().unwrap_or("")).await,
         (["api", "v2", "package"], &Method::PUT) => push(&app, &a, req, false).await,
         (["api", "v2", "symbolpackage"], &Method::PUT) => push(&app, &a, req, true).await,
@@ -230,34 +241,37 @@ fn content_url(base: &str, k: &Kept) -> String {
     format!("{base}v3-flatcontainer/{id}/{v}/{id}.{v}.nupkg")
 }
 
+/// A version as registrations give it: in the index's page, and as
+/// its own leaf document at its `@id`.
+fn registration_leaf(base: &str, k: &Kept) -> Value {
+    let reg = format!("{base}registration/{}/", k.id.to_ascii_lowercase());
+    let s = |f: &str| k.meta.get(f).cloned().unwrap_or(json!(""));
+    let leaf = format!("{reg}{}.json", k.version.to_ascii_lowercase());
+    json!({
+        "@id": leaf,
+        "catalogEntry": {
+            "@id": leaf,
+            "id": k.id,
+            "version": k.version,
+            "authors": s("authors"),
+            "description": s("description"),
+            "title": s("title"),
+            "tags": s("tags"),
+            "projectUrl": s("projectUrl"),
+            "listed": k.listed(),
+            "packageContent": content_url(base, k),
+            "dependencyGroups": k.meta.get("dependencyGroups").cloned().unwrap_or(json!([])),
+        },
+        "listed": k.listed(),
+        "packageContent": content_url(base, k),
+        "registration": format!("{reg}index.json"),
+    })
+}
+
 fn registration(base: &str, id: &str, vs: &[Kept]) -> Value {
     let lower = id.to_ascii_lowercase();
     let reg = format!("{base}registration/{lower}/");
-    let items: Vec<Value> = vs
-        .iter()
-        .map(|k| {
-            let s = |f: &str| k.meta.get(f).cloned().unwrap_or(json!(""));
-            let leaf = format!("{reg}{}.json", k.version.to_ascii_lowercase());
-            json!({
-                "@id": leaf,
-                "catalogEntry": {
-                    "@id": leaf,
-                    "id": k.id,
-                    "version": k.version,
-                    "authors": s("authors"),
-                    "description": s("description"),
-                    "title": s("title"),
-                    "tags": s("tags"),
-                    "projectUrl": s("projectUrl"),
-                    "listed": k.listed(),
-                    "packageContent": content_url(base, k),
-                    "dependencyGroups": k.meta.get("dependencyGroups").cloned().unwrap_or(json!([])),
-                },
-                "packageContent": content_url(base, k),
-                "registration": format!("{reg}index.json"),
-            })
-        })
-        .collect();
+    let items: Vec<Value> = vs.iter().map(|k| registration_leaf(base, k)).collect();
     let (lo, hi) = (
         vs.first().map_or(String::new(), |k| k.version.clone()),
         vs.last().map_or(String::new(), |k| k.version.clone()),
@@ -323,7 +337,7 @@ async fn search(app: &Arc<dyn Host>, a: &Ask, query: &str) -> Response {
             "id": top.id,
             "version": top.version,
             "description": top.meta.get("description").cloned().unwrap_or(json!("")),
-            "authors": [top.meta.get("authors").cloned().unwrap_or(json!(""))],
+            "authors": authors(&top.meta),
             "totalDownloads": 0,
             "versions": vs.iter().map(|k| json!({
                 "version": k.version,
@@ -335,6 +349,19 @@ async fn search(app: &Arc<dyn Host>, a: &Ask, query: &str) -> Response {
     let total = data.len();
     let data: Vec<Value> = data.into_iter().skip(skip).take(take).collect();
     reply(StatusCode::OK, json!({"totalHits": total, "data": data}))
+}
+
+/// The authors a .nuspec lists (one string, comma-separated), one by
+/// one, as search gives them.
+fn authors(meta: &Value) -> Vec<String> {
+    meta.get("authors")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 async fn push(app: &Arc<dyn Host>, a: &Ask, req: Request, symbols: bool) -> Response {
@@ -375,7 +402,10 @@ async fn push(app: &Arc<dyn Host>, a: &Ask, req: Request, symbols: bool) -> Resp
         Ok(Ok(o)) if o.version.is_some() => text(StatusCode::CREATED, o.summary),
         Ok(Ok(o)) => text(StatusCode::ACCEPTED, o.summary),
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::CONFLICT, m),
-        Ok(Err(pkgpod_engine::Error::Deleted(m))) => text(StatusCode::NOT_FOUND, m),
+        // Symbols of a version not here.
+        Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
+            text(StatusCode::NOT_FOUND, m)
+        }
         Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
