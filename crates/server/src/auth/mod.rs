@@ -1024,29 +1024,33 @@ impl Auth {
         }
     }
 
-    /// Gives `subject` (`user:x`, `team:y`) `role` on `repo` (or `*`).
+    /// Gives `subject` (`user:x`, `team:y`) `role` on repository `repo`
+    /// (or `*`, every repository): on the one of that name as the
+    /// write finds it, whose grant goes with it.
     pub fn grant(&self, repo: &str, subject: &str, role: Role) -> Result<()> {
         let (u, t) = self.subject_ids(subject)?;
         self.db.write(|tx| {
+            let id = grant_repo(tx, repo)?;
             tx.execute(
-                "DELETE FROM grants WHERE repo = ?1 AND user IS ?2 AND team IS ?3",
-                params![repo, u, t],
+                "DELETE FROM grants WHERE repo IS ?1 AND user IS ?2 AND team IS ?3",
+                params![id, u, t],
             )?;
             tx.execute(
                 "INSERT INTO grants (repo, user, team, role) VALUES (?1, ?2, ?3, ?4)",
-                params![repo, u, t, role.as_str()],
-            )
-        })?;
-        Ok(())
+                params![id, u, t, role.as_str()],
+            )?;
+            Ok::<_, Error>(())
+        })
     }
 
     pub fn revoke(&self, repo: &str, subject: &str) -> Result<()> {
         let (u, t) = self.subject_ids(subject)?;
         let n = self.db.write(|tx| {
-            tx.execute(
-                "DELETE FROM grants WHERE repo = ?1 AND user IS ?2 AND team IS ?3",
-                params![repo, u, t],
-            )
+            let id = grant_repo(tx, repo)?;
+            Ok::<_, Error>(tx.execute(
+                "DELETE FROM grants WHERE repo IS ?1 AND user IS ?2 AND team IS ?3",
+                params![id, u, t],
+            )?)
         })?;
         if n == 0 {
             return Err(Error::NotFound(format!("{subject} has no grant on {repo}")));
@@ -1054,13 +1058,17 @@ impl Auth {
         Ok(())
     }
 
-    /// Grants on `repo` (or all, for `None`).
+    /// Grants on repository `repo` (or `*`: those on every repository;
+    /// all, for `None`), each naming its repository (or `*`).
     pub fn grants(&self, repo: Option<&str>) -> Result<Vec<Grant>> {
         Ok(self.db.read(|c| {
             let mut st = c.prepare(
-                "SELECT g.repo, CASE WHEN g.user IS NOT NULL THEN 'user:' || u.name ELSE 'team:' || t.name END, g.role
-                 FROM grants g LEFT JOIN users u ON u.id = g.user LEFT JOIN teams t ON t.id = g.team
-                 WHERE ?1 IS NULL OR g.repo = ?1 ORDER BY g.repo, 2",
+                "SELECT ifnull(r.name, '*'),
+                        CASE WHEN g.user IS NOT NULL THEN 'user:' || u.name ELSE 'team:' || t.name END,
+                        g.role
+                 FROM grants g LEFT JOIN repos r ON r.id = g.repo
+                   LEFT JOIN users u ON u.id = g.user LEFT JOIN teams t ON t.id = g.team
+                 WHERE ?1 IS NULL OR ifnull(r.name, '*') = ?1 ORDER BY 1, 2",
             )?;
             let v = st
                 .query_map([repo], |r| {
@@ -1074,13 +1082,6 @@ impl Auth {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, rusqlite::Error>(v)
         })?)
-    }
-
-    /// Removes a deleted repository's grants.
-    pub fn forget_repo(&self, repo: &str) -> Result<()> {
-        self.db
-            .write(|tx| tx.execute("DELETE FROM grants WHERE repo = ?1", [repo]))?;
-        Ok(())
     }
 
     /// The role `c` has on `repo`, whose effective visibility is `vis`
@@ -1116,7 +1117,7 @@ impl Auth {
                 .read(|db| {
                     db.query_row(
                         "SELECT role FROM grants g
-                         WHERE (g.repo = ?1 OR g.repo = '*')
+                         WHERE (g.repo IS NULL OR g.repo = (SELECT id FROM repos WHERE name = ?1))
                            AND (g.user = ?2 OR g.team IN (SELECT team FROM team_members WHERE user = ?2))
                          ORDER BY CASE role WHEN 'admin' THEN 3 WHEN 'write' THEN 2 ELSE 1 END DESC LIMIT 1",
                         params![repo, u.id],
@@ -1315,6 +1316,18 @@ pub(crate) fn insert_publisher_token(
     Ok(token)
 }
 
+/// The id of repository `repo` as `tx` finds it, for a grant; None for
+/// `*`, every repository.
+fn grant_repo(tx: &rusqlite::Transaction, repo: &str) -> Result<Option<i64>> {
+    if repo == "*" {
+        return Ok(None);
+    }
+    tx.query_row("SELECT id FROM repos WHERE name = ?1", [repo], |r| r.get(0))
+        .optional()?
+        .map(Some)
+        .ok_or_else(|| Error::NotFound(format!("no repository {repo}")))
+}
+
 fn unique(e: rusqlite::Error, msg: &str) -> Error {
     match e {
         rusqlite::Error::SqliteFailure(f, _)
@@ -1334,7 +1347,26 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let db = Arc::new(Db::open(&d.path().join("t.db")).unwrap());
         crate::schema::migrate(&db).unwrap();
+        // The engine's tables too: grants are of its repositories.
+        pkgpod_engine::schema::migrate(&db).unwrap();
         (d, Auth::new(db))
+    }
+
+    /// Makes repository `name`'s row, as the engine does; its id.
+    fn repo(a: &Auth, name: &str) -> i64 {
+        a.db.write(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO storages (name, path) VALUES ('main', '/nonexistent')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO repos (name, format, kind, storage, settings, created)
+                 VALUES (?1, 'files', 'hosted', 'main', '{}', 0)",
+                [name],
+            )?;
+            Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
+        })
+        .unwrap()
     }
 
     /// A token's row says how it was made, and its role what `write`
@@ -1385,6 +1417,60 @@ mod tests {
         }
     }
 
+    /// A grant is of the repository its write found, by its id, and
+    /// goes with it: one made again under its name has none. A grant on
+    /// `*` is one per subject, as one on a repository is.
+    #[test]
+    fn rekey_a_grant_goes_with_its_repository() {
+        use Visibility::*;
+        let (_d, a) = auth();
+        a.create_user("dev", "password2", false).unwrap();
+        a.create_team("ci").unwrap();
+        let old = repo(&a, "hello");
+        a.grant("hello", "user:dev", Role::Admin).unwrap();
+        a.grant("hello", "user:dev", Role::Write).unwrap();
+        a.grant("hello", "team:ci", Role::Read).unwrap();
+        let dev = a.login("dev", "password2", "api").unwrap();
+        assert_eq!(a.role(&dev, "hello", Private), Some(Role::Write));
+        assert_eq!(a.grants(Some("hello")).unwrap().len(), 2);
+        let ids: Vec<Option<i64>> =
+            a.db.read(|c| {
+                let mut st = c.prepare("SELECT repo FROM grants")?;
+                st.query_map([], |r| r.get(0))?.collect()
+            })
+            .unwrap();
+        assert_eq!(ids, [Some(old), Some(old)]);
+        // Deleted (as the engine deletes it): its grants go with it.
+        a.db.write(|tx| tx.execute("DELETE FROM repos WHERE id = ?1", [old]))
+            .unwrap();
+        assert!(a.grants(None).unwrap().is_empty());
+        assert!(matches!(
+            a.grant("hello", "user:dev", Role::Read),
+            Err(Error::NotFound(_))
+        ));
+        let new = repo(&a, "hello");
+        assert_ne!(new, old);
+        assert_eq!(a.role(&dev, "hello", Private), None, "the deleted one's");
+        assert!(a.grants(Some("hello")).unwrap().is_empty());
+        // Every repository's: one a subject.
+        a.grant("*", "user:dev", Role::Write).unwrap();
+        a.grant("*", "user:dev", Role::Read).unwrap();
+        a.grant("*", "team:ci", Role::Read).unwrap();
+        let every = a.grants(Some("*")).unwrap();
+        let shown: Vec<(&str, &str, Role)> = every
+            .iter()
+            .map(|g| (g.repo.as_str(), g.subject.as_str(), g.role))
+            .collect();
+        assert_eq!(
+            shown,
+            [("*", "team:ci", Role::Read), ("*", "user:dev", Role::Read)]
+        );
+        assert_eq!(a.role(&dev, "hello", Private), Some(Role::Read));
+        a.revoke("*", "user:dev").unwrap();
+        assert!(a.revoke("*", "user:dev").is_err());
+        assert_eq!(a.grants(None).unwrap().len(), 1);
+    }
+
     #[test]
     fn roles_from_grants_teams_tokens_and_public() {
         use Visibility::*;
@@ -1394,6 +1480,7 @@ mod tests {
         a.create_user("ops", "password3", false).unwrap();
         a.create_team("ci").unwrap();
         a.set_member("ci", "ops", true).unwrap();
+        repo(&a, "ppa");
         a.grant("ppa", "user:dev", Role::Write).unwrap();
         a.grant("*", "team:ci", Role::Read).unwrap();
         let dev = a.login("dev", "password2", "api").unwrap();
@@ -1443,6 +1530,7 @@ mod tests {
         use Visibility::*;
         let (_d, a) = auth();
         a.create_user("dev", "password2", false).unwrap();
+        repo(&a, "ppa");
         a.grant("ppa", "user:dev", Role::Write).unwrap();
         let dev = a.login("dev", "password2", "api").unwrap();
         assert_eq!(a.role(&dev, "acme", Internal), Some(Role::Read));

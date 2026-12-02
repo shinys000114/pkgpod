@@ -251,9 +251,10 @@ const SERVER: &[(&str, &str)] = &[
     ),
     (
         "grants",
-        "SELECT g.repo, u.name AS user, t.name AS team, g.role FROM grants g
+        "SELECT ifnull(r.name, '*') AS repo, u.name AS user, t.name AS team, g.role
+         FROM grants g LEFT JOIN repos r ON r.id = g.repo
          LEFT JOIN users u ON u.id = g.user LEFT JOIN teams t ON t.id = g.team
-         ORDER BY g.repo, u.name, t.name",
+         ORDER BY 1, u.name, t.name",
     ),
     (
         "trust_rules",
@@ -884,9 +885,6 @@ pub(super) mod tests {
         app.auth.create_team("dev").unwrap();
         app.auth.set_member("dev", "alice", true).unwrap();
         app.auth
-            .grant("tree", "team:dev", crate::auth::Role::Write)
-            .unwrap();
-        app.auth
             .grant("*", "user:alice", crate::auth::Role::Read)
             .unwrap();
         app.auth
@@ -931,6 +929,9 @@ pub(super) mod tests {
             settings: json!({"visibility": "public"}),
         };
         let r = app.engine.create_repo(n, "test").unwrap();
+        app.auth
+            .grant("tree", "team:dev", crate::auth::Role::Write)
+            .unwrap();
         let put = |path: &'static str, body: &'static [u8]| {
             app.engine
                 .change(&r, "test", |cx, e| {

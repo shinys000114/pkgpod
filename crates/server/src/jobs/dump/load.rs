@@ -3,7 +3,8 @@
 //! Taking a dump in (`admin import`), into a new data directory, in the
 //! order things depend on each other: storages, signing keys, the
 //! server's rows (in one transaction, before any repository), then the
-//! repositories, each whole or not at all, groups after their members.
+//! repositories, each whole or not at all, groups after their members,
+//! then the grants on them (a repository's by its id here).
 //!
 //! The blobs a repository's tree names are put in its storage before
 //! the tree: kept when the store has them whole, else taken from the
@@ -31,7 +32,7 @@ use pkgpod_base::store::Store;
 use pkgpod_engine::cache::{CacheKind, CacheRow, Stamped};
 use pkgpod_engine::{Entry, Kind, NewRepo, Trust};
 use pkgpod_net::Reach;
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -356,13 +357,6 @@ pub fn import(
                 return Err(Error::Invalid(format!("team member {m}: no such team or user")));
             }
         }
-        for g in rows(&server, "grants") {
-            tx.execute(
-                "INSERT INTO grants (repo, user, team, role) VALUES (?1,
-                   (SELECT id FROM users WHERE name = ?2), (SELECT id FROM teams WHERE name = ?3), ?4)",
-                rusqlite::params_from_iter(["repo", "user", "team", "role"].map(|c| sql(g.get(c)))),
-            )?;
-        }
         for w in rows(&server, "webhooks") {
             let mut w = w.clone();
             if let Some(url) = w.get("name").and_then(|n| addrs.hooks.get(n.as_str()?)) {
@@ -481,9 +475,8 @@ pub fn import(
         ));
     }
     log(&format!(
-        "{} user(s), {} grant(s), {} listener(s){} taken in",
+        "{} user(s), {} listener(s){} taken in",
         users.len(),
-        rows(&server, "grants").len(),
         rows(&server, "listeners").len(),
         if opt.keep_listeners {
             " (the new data's kept)"
@@ -504,7 +497,8 @@ pub fn import(
                 rep.remake.extend(secrets_to_set(name, r));
             }
             Err(e) => {
-                // Not half there.
+                // Not half there (what is kept of it by its id goes
+                // with it).
                 if app.engine.repo(name).is_ok() {
                     let _ = app.engine.delete_repo(name);
                 }
@@ -513,6 +507,8 @@ pub fn import(
             }
         }
     }
+    let n = grants(app, &server, &mut rep.warnings)?;
+    log(&format!("{n} grant(s) taken in"));
 
     match internal(app, &addrs.fetched, &rep.repos) {
         Ok(v) => rep.internal = v,
@@ -693,6 +689,53 @@ fn place(
     )))
 }
 
+/// Takes in the dump's grants, once the repositories are: each on the
+/// repository of its name here (or on every one, `*`). One on a
+/// repository not taken in is left out, said in `warnings`. Returns how
+/// many were taken in.
+fn grants(app: &App, server: &Value, warnings: &mut Vec<String>) -> Result<usize> {
+    app.db.write(|tx| {
+        let mut n = 0;
+        for g in rows(server, "grants") {
+            let repo = text(g, "repo")?;
+            let id: Option<i64> = if repo == "*" {
+                None
+            } else {
+                let found = tx
+                    .query_row("SELECT id FROM repos WHERE name = ?1", [repo], |r| r.get(0))
+                    .optional()?;
+                let Some(id) = found else {
+                    warnings.push(format!(
+                        "the grant on {repo} to {} is left out: {repo} was not taken in",
+                        subject(g)
+                    ));
+                    continue;
+                };
+                Some(id)
+            };
+            tx.execute(
+                "INSERT INTO grants (repo, user, team, role) VALUES (?1,
+                   (SELECT id FROM users WHERE name = ?2), (SELECT id FROM teams WHERE name = ?3), ?4)",
+                rusqlite::params![id, sql(g.get("user")), sql(g.get("team")), sql(g.get("role"))],
+            )?;
+            n += 1;
+        }
+        Ok::<_, Error>(n)
+    })
+}
+
+/// A grant's subject as the dump names it: `user:x` or `team:y`.
+fn subject(g: &Value) -> String {
+    match (
+        g.get("user").and_then(Value::as_str),
+        g.get("team").and_then(Value::as_str),
+    ) {
+        (Some(u), _) => format!("user:{u}"),
+        (_, Some(t)) => format!("team:{t}"),
+        _ => "nobody".into(),
+    }
+}
+
 fn import_repo(
     app: &App,
     from: &Path,
@@ -705,8 +748,8 @@ fn import_repo(
     let kind = Kind::parse(text(r, "kind")?)?;
     // As the engine makes it, not as the API does (which drops what is
     // kept by the name first): the data is new, and what the dump keeps
-    // by this name, taken in above (grants, a badge token, downloads),
-    // is this repository's.
+    // by this name, taken in above (a badge token, downloads), is this
+    // repository's. Its grants come after it.
     // Its addresses as a server admin's, who imports it.
     let info = app.engine.create_repo_as(
         NewRepo {
@@ -925,6 +968,16 @@ mod tests {
         let tree = rep.repos.iter().find(|r| r.name == "tree").unwrap();
         assert_eq!(tree.same_root, Some(true));
         assert_eq!((tree.present, tree.linked, tree.copied), (3, 0, 0));
+        // A grant on a repository is on the one of its name here.
+        let on_tree: Option<i64> = new
+            .db
+            .read(|c| {
+                c.query_row("SELECT repo FROM grants WHERE team IS NOT NULL", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(on_tree, Some(new.engine.repo("tree").unwrap().id));
         let prox = rep.repos.iter().find(|r| r.name == "prox").unwrap();
         assert_eq!(
             (prox.cache_rows, prox.linked, prox.cache_skipped),
@@ -1324,6 +1377,13 @@ mod tests {
         assert_eq!(rep.failed[0].0, "tree");
         assert!(rep.failed[0].1.contains("--blobs-from"), "{:?}", rep.failed);
         assert!(new.engine.repo("tree").is_err());
+        // Its grant left out with it, said; the one on every repository
+        // taken in.
+        let grants = new.auth.grants(None).unwrap();
+        let on: Vec<&str> = grants.iter().map(|g| g.repo.as_str()).collect();
+        assert_eq!(on, ["*"], "{grants:?}");
+        let said = "the grant on tree to team:dev is left out: tree was not taken in";
+        assert!(rep.warnings.iter().any(|w| w == said), "{:?}", rep.warnings);
         // The proxy is there, its row without a blob left out.
         let prox = rep.repos.iter().find(|r| r.name == "prox").unwrap();
         assert_eq!((prox.cache_rows, prox.cache_skipped), (1, 1));

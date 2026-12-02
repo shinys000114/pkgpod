@@ -169,7 +169,8 @@ place; the release freezes it, and later steps are only appended.
   `<data_dir>/secrets.key` and bound to its repository, origin and
   kind).
 - Server: `users`, `teams`, `team_members` (each a member or an admin
-  of the team), `grants`, `trust_rules`, `tokens` (each made by
+  of the team), `grants` (on a repository by its id, dropped with its
+  row, or on every repository), `trust_rules`, `tokens` (each made by
   `token create`, `pkgpod login` or a trust rule, with its role),
   `publish_tokens`, `oidc_seen` (OIDC tokens exchanged, until they
   expire), `login_locks` (password logins locked after too many wrong

@@ -615,13 +615,12 @@ impl App {
     }
 
     /// Drops what is kept by repository name `repo` outside the engine:
-    /// its grants, its place in publisher trust rules and in groups, its
-    /// downloads, badge token and jobs. Each is tried, a failure logged;
-    /// the first is returned. (What is kept by its id, as the formats'
+    /// its place in publisher trust rules and in groups, its downloads,
+    /// badge token and jobs. Each is tried, a failure logged; the first
+    /// is returned. (What is kept by its id, its grants and the formats'
     /// state, goes with its row.)
     fn forget_name(&self, repo: &str, actor: &str) -> Result<()> {
         let dropped = [
-            ("grants", self.auth.forget_repo(repo)),
             ("place in trust rules", oidc::forget_repo(self, repo)),
             ("downloads", self.stats.forget(self, repo)),
             ("badge token", crate::serving::badge::drop_token(self, repo)),
@@ -1051,9 +1050,10 @@ mod tests {
         }
     }
 
-    /// `hello`, and all that is kept by its name: dev's grant, the group
-    /// `all` listing it, a publisher trust rule, a badge token, downloads,
-    /// a format's state and a job.
+    /// `hello`, and all that is kept of it outside the engine: by its id
+    /// dev's grant and a format's state; by its name the group `all`
+    /// listing it, a publisher trust rule, a badge token, downloads and
+    /// a job.
     fn hello_and_its_own(app: &App) -> RepoInfo {
         let r = app
             .create_repo(new("hello", Kind::Hosted, json!({})), "test")
@@ -1087,15 +1087,15 @@ mod tests {
         r
     }
 
-    /// What is kept by `hello`'s name: its grants, the trust rules naming
-    /// it, its badge token, downloads and formats' state, the groups
-    /// listing it, its jobs.
+    /// What is kept of `hello`: the grants on a repository (none is on
+    /// another), the trust rules naming it, its badge token, downloads,
+    /// the formats' state (only its), the groups listing it, its jobs.
     fn kept(app: &App) -> [i64; 7] {
         let [a, b, c, d, e, f] = app
             .db
             .read(|c| {
                 c.query_row(
-                    "SELECT (SELECT count(*) FROM grants WHERE repo = 'hello'),
+                    "SELECT (SELECT count(*) FROM grants WHERE repo IS NOT NULL),
                        (SELECT count(*) FROM trust_rules WHERE repos LIKE '%\"hello\"%'),
                        (SELECT count(*) FROM badge_tokens WHERE repo = 'hello'),
                        (SELECT count(*) FROM downloads WHERE repo = 'hello'),
@@ -1331,36 +1331,38 @@ mod tests {
         assert_eq!(kept(&app), [0; 7]);
     }
 
-    /// A delete tries every drop, though one fails (here its grants'):
-    /// the repository is deleted, and what it left is dropped before one
-    /// of its name is made, which is refused while that cannot be done.
+    /// A delete tries every drop of what is kept by the name, though
+    /// one fails (here its badge token's): the repository is deleted,
+    /// with what is kept by its id, and what it left is dropped before
+    /// one of its name is made, which is refused while that cannot be
+    /// done.
     #[test]
     fn what_a_deleted_repository_left_failing_to_drop_is_not_a_new_ones() {
         let (_d, app) = crate::serving::proxy::tests::app();
         hello_and_its_own(&app);
-        let keep_grants = |on: bool| {
+        let keep_badge = |on: bool| {
             app.db
                 .write(|tx| {
                     tx.execute_batch(if on {
-                        "CREATE TRIGGER keep_grants BEFORE DELETE ON grants
-                         BEGIN SELECT RAISE(ABORT, 'grants kept'); END;"
+                        "CREATE TRIGGER keep_badge BEFORE DELETE ON badge_tokens
+                         BEGIN SELECT RAISE(ABORT, 'badge token kept'); END;"
                     } else {
-                        "DROP TRIGGER keep_grants"
+                        "DROP TRIGGER keep_badge"
                     })
                 })
                 .unwrap()
         };
-        keep_grants(true);
+        keep_badge(true);
         let deleted = app.delete_repo("hello", "test", false);
         assert!(app.engine.repo("hello").is_err(), "hello is deleted");
         assert!(
             app.create_repo(new("hello", Kind::Hosted, json!({})), "test")
                 .is_err(),
-            "hello made again with the deleted one's grant"
+            "hello made again with the deleted one's badge token"
         );
         assert!(app.engine.repo("hello").is_err());
-        assert_eq!(kept(&app), [1, 0, 0, 0, 0, 0, 0], "the rest dropped");
-        keep_grants(false);
+        assert_eq!(kept(&app), [0, 0, 1, 0, 0, 0, 0], "the rest dropped");
+        keep_badge(false);
         let made = app
             .create_repo(new("hello", Kind::Hosted, json!({})), "test")
             .unwrap();

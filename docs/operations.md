@@ -584,7 +584,8 @@ Then it sets the storages, takes the keys in (each loaded with its
 passphrase, its fingerprint checked), then the server's rows in one
 transaction (`upstream_allow` and `egress_proxy` read again: a value
 this pkgpod refuses is left out, with a warning), then each
-repository, whole or not at all. The storage
+repository, whole or not at all, then the grants on them (one on a
+repository not taken in is left out, with a warning). The storage
 `main` is the new data directory's; the others keep the dump's paths
 (`--storage NAME=PATH` puts one elsewhere; one that was inside the old
 data directory must be given its place), so a mirror's received tree

@@ -10,12 +10,13 @@ use serde_json::{Value, json};
 use crate::common::*;
 
 /// What a deleted repository left kept by its name, a step of its
-/// delete having failed (here dropping its grants), is not that of one
-/// made again under the name: dev, granted write on the deleted one,
-/// does not see the new one; the group that listed the deleted one does
-/// not list the new one; the deleted one's publisher trust rule, badge
-/// token, downloads and formats' state are gone. While what it left
-/// cannot be dropped, the name is not made again.
+/// delete having failed (here dropping its badge token), is not that of
+/// one made again under the name: dev, granted write on the deleted
+/// one, does not see the new one (the grant went with it, as its
+/// formats' state did); the group that listed the deleted one does not
+/// list the new one; the deleted one's publisher trust rule, badge token
+/// and downloads are gone. While what it left cannot be dropped, the
+/// name is not made again.
 #[test]
 fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
     let s = Server::start();
@@ -42,7 +43,7 @@ fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
     let kept = || -> (i64, i64, i64, i64, i64) {
         let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
         c.query_row(
-            "SELECT (SELECT count(*) FROM grants WHERE repo = 'hello'),
+            "SELECT (SELECT count(*) FROM grants),
                (SELECT count(*) FROM trust_rules WHERE repos LIKE '%\"hello\"%'),
                (SELECT count(*) FROM badge_tokens WHERE repo = 'hello'),
                (SELECT count(*) FROM downloads WHERE repo = 'hello'),
@@ -57,20 +58,21 @@ fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
     let dev = || send_as(Method::GET, &url, Who::User("dev"), "").status;
     assert_eq!(dev(), 200);
 
-    // Dropping its grants fails.
+    // Dropping its badge token fails.
     sql(
         &s,
-        "CREATE TRIGGER keep_grants BEFORE DELETE ON grants
-         BEGIN SELECT RAISE(ABORT, 'grants kept'); END;",
+        "CREATE TRIGGER keep_badge BEFORE DELETE ON badge_tokens
+         BEGIN SELECT RAISE(ABORT, 'badge token kept'); END;",
     );
     let deleted = s.cli(&["repo", "delete", "hello", "-y"]);
     let show = || s.cli(&["repo", "show", "hello"]);
     assert!(show().is_err(), "hello is deleted");
+    assert_eq!(kept(), (0, 0, 1, 0, 0), "all but its badge token dropped");
     let made = s.cli(&["repo", "create", "hello", "-f", "files"]);
-    let refused = "hello made again while the deleted one's grants are there";
+    let refused = "hello made again while the deleted one's badge token is there";
     assert!(made.is_err(), "{refused}");
     assert!(show().is_err(), "{made:?}");
-    sql(&s, "DROP TRIGGER keep_grants");
+    sql(&s, "DROP TRIGGER keep_badge");
     cli_ok(&s, "repo create hello -f files");
     assert_eq!(dev(), 404, "dev's grant was the deleted hello's");
     let gone = "grants, trust rule, badge token, downloads, formats' state";

@@ -33,8 +33,10 @@ CREATE TABLE team_members (
     PRIMARY KEY (team, user)
 );
 CREATE INDEX team_members_user ON team_members(user);
+-- A user's or a team's role on a repository (`repo`, its engine id:
+-- the grant goes with it), or on every repository (`repo` NULL).
 CREATE TABLE grants (
-    repo TEXT NOT NULL,
+    repo INTEGER REFERENCES repos(id) ON DELETE CASCADE,
     user INTEGER REFERENCES users(id) ON DELETE CASCADE,
     team INTEGER REFERENCES teams(id) ON DELETE CASCADE,
     role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')),
@@ -42,6 +44,8 @@ CREATE TABLE grants (
 );
 CREATE UNIQUE INDEX grants_user ON grants(repo, user) WHERE user IS NOT NULL;
 CREATE UNIQUE INDEX grants_team ON grants(repo, team) WHERE team IS NOT NULL;
+CREATE UNIQUE INDEX grants_every_user ON grants(user) WHERE repo IS NULL AND user IS NOT NULL;
+CREATE UNIQUE INDEX grants_every_team ON grants(team) WHERE repo IS NULL AND team IS NOT NULL;
 -- Trusted publishing: which CI identities (claims of an OIDC token) get
 -- a short-lived token of which user, for which repositories; a rule
 -- without a user gives publisher tokens (its repositories only), checked
@@ -291,10 +295,16 @@ mod tests {
     fn schema_checks_refuse_bad_rows() {
         let d = tempfile::tempdir().unwrap();
         let db = Db::open(&d.path().join("s.db")).unwrap();
+        // The server's tables before the engine's, as the server makes
+        // them: rows of a repository refer to the engine's.
         super::migrate(&db).unwrap();
+        pkgpod_engine::schema::migrate(&db).unwrap();
         let run = |q: &str| db.write(|tx| tx.execute_batch(q));
         run(
-            "INSERT INTO users (id, name, password, created) VALUES (1, 'hello', 'x', 1);
+            "INSERT INTO storages (name, path) VALUES ('main', '/nonexistent');
+             INSERT INTO repos (id, name, format, kind, storage, settings, created)
+               VALUES (1, 'hello', 'files', 'hosted', 'main', '{}', 1);
+             INSERT INTO users (id, name, password, created) VALUES (1, 'hello', 'x', 1);
              INSERT INTO teams (id, name, created) VALUES (1, 'acme', 1);
              INSERT INTO trust_rules (id, name, issuer, audience, claims, user, repos, write,
                                       minutes, created)
@@ -375,8 +385,14 @@ mod tests {
         run("UPDATE team_members SET role = 'admin'").unwrap();
         assert!(run("UPDATE team_members SET role = 'owner'").is_err());
 
-        assert!(run("INSERT INTO grants (repo, user, role) VALUES ('hello', 1, 'owner')").is_err());
-        run("INSERT INTO grants (repo, team, role) VALUES ('hello', 1, 'admin')").unwrap();
+        assert!(run("INSERT INTO grants (repo, user, role) VALUES (1, 1, 'owner')").is_err());
+        run("INSERT INTO grants (repo, team, role) VALUES (1, 1, 'admin')").unwrap();
+        // One grant a subject on every repository (`repo` NULL), as on
+        // one; none on a repository that is not there.
+        run("INSERT INTO grants (repo, user, role) VALUES (NULL, 1, 'read')").unwrap();
+        assert!(run("INSERT INTO grants (repo, user, role) VALUES (NULL, 1, 'write')").is_err());
+        assert!(run("INSERT INTO grants (repo, team, role) VALUES (1, 1, 'read')").is_err());
+        assert!(run("INSERT INTO grants (repo, user, role) VALUES (2, 1, 'read')").is_err());
 
         let audit = |kind: &str| {
             run(&format!(
