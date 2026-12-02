@@ -1161,6 +1161,37 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether a server admin set repository `repo`'s upstream (or
+    /// source) last, so that address may be on an internal network.
+    pub fn addr_trusted(&self, repo: i64) -> Result<bool> {
+        self.db
+            .read(|c| {
+                c.query_row(
+                    "SELECT addr_trusted FROM repos WHERE id = ?1",
+                    [repo],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()
+            })?
+            .ok_or_else(|| Error::NotFound(format!("no repository of id {repo}")))
+    }
+
+    /// Records who set a repository's upstream (or source) last: a
+    /// server admin (`true`) or not.
+    pub fn set_addr_trusted(&self, repo: &str, trusted: bool) -> Result<()> {
+        let n = self.db.write(|tx| {
+            tx.execute(
+                "UPDATE repos SET addr_trusted = ?2 WHERE name = ?1",
+                params![repo, trusted],
+            )
+        })?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no repository {repo}")));
+        }
+        self.bump();
+        Ok(())
+    }
+
     /// Catalog rows of one repository's current version.
     pub fn catalog_count(&self, repo: &str) -> Result<i64> {
         Ok(self.db.read(|c| {

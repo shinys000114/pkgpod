@@ -140,8 +140,10 @@ opened. Before the first release the list is one baseline, edited in
 place; the release freezes it, and later steps are only appended.
 
 - Engine: `storages`, `repos` (name, format, kind, storage, settings as
-  JSON, current version), `versions`, `labels`, `objects` (tree
-  objects), `catalog`, `cache` (proxy caches).
+  JSON, current version, whether a server admin set its address last),
+  `versions`, `labels`, `objects` (tree objects), `catalog`, `cache`
+  (proxy caches), `upstream_secrets` (what a proxy logs in to its
+  upstream with, sealed).
 - Server: `users`, `teams`, `team_members`, `grants`, `tokens`,
   `sessions`, `listeners`, `keys`, `settings` (server-wide), `audit`,
   `jobs`, `format_state` (formats' own state of their repositories),

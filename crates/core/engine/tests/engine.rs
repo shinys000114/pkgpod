@@ -132,6 +132,20 @@ fn hosted(e: &Engine, name: &str) {
     .unwrap();
 }
 
+fn proxy(e: &Engine, name: &str) -> pkgpod_engine::RepoInfo {
+    e.create_repo(
+        NewRepo {
+            name: name.into(),
+            format: "toy".into(),
+            kind: Kind::Proxy,
+            storage: None,
+            settings: json!({"upstream": "https://up.example.org/"}),
+        },
+        "test",
+    )
+    .unwrap()
+}
+
 fn upload(e: &Engine, repo: &str, path: &str, content: &str) -> Option<i64> {
     let r = e.repo(repo).unwrap();
     let (sha256, size) = r.store().put_bytes(content.as_bytes()).unwrap();
@@ -899,4 +913,38 @@ fn errors_name_what_is_taken() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("greeting"), "{err}");
+}
+
+/// Whether a server admin set the address last: not at first, as
+/// recorded after. The flag and the upstream secret go with their
+/// repository.
+#[test]
+fn schema_addr_trusted_and_upstream_secrets_go_with_the_repository() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    assert!(!e.addr_trusted(r.id).unwrap());
+    e.set_addr_trusted("px", true).unwrap();
+    assert!(e.addr_trusted(r.id).unwrap());
+    e.set_addr_trusted("px", false).unwrap();
+    assert!(!e.addr_trusted(r.id).unwrap());
+    e.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO upstream_secrets (repo, origin, username, secret, updated, actor)
+                 VALUES (?1, 'https://up.example.org:443', 'acme', x'00', 1, 'admin')",
+                [r.id],
+            )
+        })
+        .unwrap();
+    e.delete_repo("px").unwrap();
+    let left: i64 = e
+        .db()
+        .read(|c| c.query_row("SELECT count(*) FROM upstream_secrets", [], |x| x.get(0)))
+        .unwrap();
+    assert_eq!(left, 0);
+    assert!(matches!(e.addr_trusted(r.id), Err(Error::NotFound(_))));
+    assert!(matches!(
+        e.set_addr_trusted("px", true),
+        Err(Error::NotFound(_))
+    ));
 }

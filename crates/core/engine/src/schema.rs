@@ -21,7 +21,10 @@ CREATE TABLE repos (
     storage TEXT NOT NULL REFERENCES storages(name),
     settings TEXT NOT NULL,
     current INTEGER,
-    created INTEGER NOT NULL
+    created INTEGER NOT NULL,
+    -- Whether a server admin set its upstream (or source) last: then
+    -- that address may be on an internal network.
+    addr_trusted INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE versions (
     id INTEGER PRIMARY KEY,
@@ -84,6 +87,16 @@ CREATE TABLE cache (
     version TEXT NOT NULL,
     PRIMARY KEY (repo, path)
 ) WITHOUT ROWID;
+-- What a proxy logs in to its upstream with, given for that origin
+-- (scheme://host:port) only; the secret is sealed.
+CREATE TABLE upstream_secrets (
+    repo INTEGER PRIMARY KEY REFERENCES repos(id) ON DELETE CASCADE,
+    origin TEXT NOT NULL,
+    username TEXT NOT NULL,
+    secret BLOB NOT NULL,
+    updated INTEGER NOT NULL,
+    actor TEXT NOT NULL
+);
 "];
 
 pub fn migrate(db: &Db) -> pkgpod_base::Result<()> {

@@ -436,8 +436,8 @@ taken first) and goes into a directory that is not there or is empty
   settings, listeners, badge tokens, keys; API tokens with `--tokens`;
 - `keys/` and `rsa/`: the signing keys' files;
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
-  settings, its `visibility` among them, current version, the labels
-  on it), `tree.jsonl` (each
+  settings, its `visibility` among them, whether a server admin set its
+  address last, current version, the labels on it), `tree.jsonl` (each
   entry of its current tree, with when it came in, which cleanup rules
   go by) and, for a proxy, `cache.jsonl`;
 - with `--downloads` and `--audit`, the download counts and the audit
@@ -447,7 +447,8 @@ Left out on purpose: sessions, jobs and their logs, versions before the
 current one and labels on them (listed as warnings), uploads under way
 and what formats keep of their repositories outside their versions
 (OCI's record of blobs uploaded before a manifest names them), webhook
-deliveries. A mirror's received tree stays in its storage.
+deliveries, proxies' upstream secrets. A mirror's received tree stays
+in its storage.
 
 `--blobs none` (the default) writes no blob: they stay in the stores.
 `--blobs link` hard-links them in (refused across filesystems, never a

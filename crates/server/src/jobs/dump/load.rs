@@ -537,6 +537,9 @@ fn import_repo(
     if let Some(t) = r.get("created").and_then(Value::as_i64) {
         app.engine.set_created(name, t)?;
     }
+    if r.get("addr_trusted").and_then(Value::as_bool) == Some(true) {
+        app.engine.set_addr_trusted(name, true)?;
+    }
     let mut out = RepoReport {
         name: name.into(),
         kind: kind.as_str().into(),
@@ -789,6 +792,14 @@ mod tests {
             assert_eq!(a[k], b[k], "{k}");
         }
         assert_eq!(a["current"]["root"], b["current"]["root"]);
+        let (pa, pb) = (
+            json_file(&one.join("repos/prox/repo.json")),
+            json_file(&two.join("repos/prox/repo.json")),
+        );
+        for k in ["settings", "addr_trusted"] {
+            assert_eq!(pa[k], pb[k], "prox {k}");
+        }
+        assert_eq!(pb["addr_trusted"], true);
         let label = |r: &Value| {
             r["labels"]
                 .as_array()

@@ -10,7 +10,8 @@
 //! catalog row came in), each proxy's cache rows. Not in a dump, on
 //! purpose: sessions, jobs and their logs, formats' state of their
 //! repositories (as OCI's uploads), webhook deliveries, publish tokens,
-//! versions before the current one and the labels on them; tokens,
+//! proxies' upstream secrets (given again after an import), versions
+//! before the current one and the labels on them; tokens,
 //! downloads and the audit log only when asked.
 //! A mirror's received tree stays where it is: a repository of the same
 //! name on the same storage serves it again.
@@ -30,7 +31,8 @@
 //! keys/ rsa/                the signing keys' files, as in the data directory
 //! storages.json             [{name, path}]
 //! repos/<name>/repo.json    format, kind, storage, settings, created,
-//!                           current version, its labels
+//!                           whether its address is trusted, current
+//!                           version, its labels
 //! repos/<name>/tree.jsonl   a line per entry of the current state tree
 //! repos/<name>/cache.jsonl  a proxy's cache, a line per row
 //! downloads.jsonl           with --downloads
@@ -312,6 +314,7 @@ pub const LEFT_OUT: &[&str] = &[
     "format_state",
     "webhook_deliveries",
     "publish_tokens",
+    "upstream_secrets",
 ];
 
 /// Copies the regular files under `from` (if it exists) into `to`, each
@@ -395,6 +398,7 @@ struct Repo {
     settings: String,
     current: Option<i64>,
     created: i64,
+    addr_trusted: bool,
 }
 
 /// Writes a dump of `app`'s data into `to`, which must not exist or be
@@ -501,7 +505,7 @@ pub fn export(
         .collect();
     let repos: Vec<Repo> = {
         let mut st = c.prepare(
-            "SELECT id, name, format, kind, storage, settings, current, created
+            "SELECT id, name, format, kind, storage, settings, current, created, addr_trusted
              FROM repos ORDER BY name",
         )?;
         st.query_map([], |r| {
@@ -514,6 +518,7 @@ pub fn export(
                 settings: r.get(5)?,
                 current: r.get(6)?,
                 created: r.get(7)?,
+                addr_trusted: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?
@@ -596,6 +601,7 @@ pub fn export(
                 "storage": r.storage,
                 "settings": settings,
                 "created": r.created,
+                "addr_trusted": r.addr_trusted,
                 "versions": versions,
                 "current": cur,
                 "labels": labels,
@@ -924,6 +930,8 @@ pub(super) mod tests {
             settings: json!({"upstream": "http://127.0.0.1:9/", "visibility": "internal"}),
         };
         let prox = app.engine.create_repo(n, "test").unwrap();
+        // Its address set by a server admin.
+        app.engine.set_addr_trusted("prox", true).unwrap();
         let (sha, size) = prox.store().put_bytes(b"cached").unwrap();
         let row = |path: &str, sha256: Option<Digest>, kind| pkgpod_engine::cache::CacheRow {
             path: path.into(),
@@ -1056,6 +1064,7 @@ pub(super) mod tests {
         let r = json_file(&to.join("repos/tree/repo.json"));
         assert_eq!(r["storage"], "slow");
         assert_eq!(r["settings"]["visibility"], "public");
+        assert_eq!(r["addr_trusted"], false);
         // The empty first version, then the three puts.
         assert_eq!(r["versions"], 4);
         assert_eq!(r["current"]["seq"], 4);
@@ -1093,7 +1102,10 @@ pub(super) mod tests {
         }
         assert_eq!(json!(e.finish().unwrap()), r["current"]["root"]);
 
-        // The proxy's rows, a miss with no blob.
+        // The proxy: whose address is trusted; its rows, a miss with no
+        // blob.
+        let p = json_file(&to.join("repos/prox/repo.json"));
+        assert_eq!(p["addr_trusted"], true);
         let cache = lines(&to.join("repos/prox/cache.jsonl"));
         assert_eq!(cache.len(), 2);
         assert_eq!(cache[0]["path"], "nope.img");
