@@ -151,8 +151,10 @@ CREATE TABLE state (
 -- Who did what to what. `kind` is what `target` names: a repository,
 -- a user, a team, a host, a webhook, a trust rule, a listener, a key, a
 -- storage, or the server (target ''); `repo` that repository's id (no
--- reference: rows outlive it). `hash` chains each row to the one
--- before, so that a changed row is found.
+-- reference: rows outlive it), NULL when no repository had the name
+-- (`*`, every repository's grant). A repository's Activity is its
+-- rows by id. `hash` chains each row to the one before, so that a
+-- changed row is found.
 CREATE TABLE audit (
     id INTEGER PRIMARY KEY,
     time INTEGER NOT NULL,
@@ -166,6 +168,7 @@ CREATE TABLE audit (
     hash BLOB
 );
 CREATE INDEX audit_target ON audit(target, id);
+CREATE INDEX audit_repo ON audit(repo, id);
 -- Jobs (a sync, an import, ...) of a repository (`repo`, its engine
 -- id: they go with it) and how each ended: 'stopped' when the server
 -- stopped under it; `retry_of` is the job it runs again. An id is never

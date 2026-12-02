@@ -60,9 +60,10 @@ impl Host for App {
     /// was deleted meanwhile, with what was done in it) is in the server's
     /// log instead: no write goes unrecorded.
     fn audit_in(&self, actor: &str, action: &str, repo: &pkgpod_engine::RepoInfo, detail: &str) {
-        let wrote = self
-            .engine
-            .while_there(repo, || self.audit(actor, action, &repo.name, detail));
+        let wrote = self.engine.while_there(repo, || {
+            self.auth
+                .audit_repo(actor, action, repo.id, &repo.name, detail)
+        });
         if let Err(e) = wrote {
             tracing::warn!(
                 "not in the audit log: {actor} {action} in {} (id {}): {detail} ({e})",

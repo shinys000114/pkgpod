@@ -3056,7 +3056,7 @@ pub(crate) mod tests {
         *app.checked.lock().unwrap() = None;
         assert!(res.is_ok(), "{res:?}");
         let again = again.lock().unwrap().clone().expect("p made again");
-        let shown = app.auth.audit_for("p", again.created, 50).unwrap();
+        let shown = app.auth.audit_for(again.id, 50).unwrap();
         assert!(
             shown.iter().all(|r| r["action"] != "cache prefetch"),
             "the deleted p's prefetch is in the new p's Activity: {shown:?}"

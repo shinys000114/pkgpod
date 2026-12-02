@@ -4122,7 +4122,7 @@ mod tests {
         *app.changed.lock().unwrap() = None;
         assert_eq!(res.status(), StatusCode::CREATED);
         let made = made.lock().unwrap().clone().expect("hello made again");
-        let shown = app.auth.audit_for("hello", made.created, 50).unwrap();
+        let shown = app.auth.audit_for(made.id, 50).unwrap();
         assert!(
             shown.iter().all(|r| r["action"] != "upload"),
             "the deleted hello's upload is in the new hello's Activity: {shown:?}"

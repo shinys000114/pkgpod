@@ -1142,21 +1142,40 @@ impl Auth {
 
     // ---- audit ----
 
-    /// Writes an audit row: `actor` did `action` to `target`. A row the
-    /// database does not take (busy, disk full) is in the server's log
-    /// instead, as one of a deleted repository's is
+    /// Writes an audit row: `actor` did `action` to `target`, of the kind
+    /// the action says ([`audit_kind`]); one done to a repository names
+    /// the repository of that name as the write finds it, by its id. A
+    /// row the database does not take (busy, disk full) is in the
+    /// server's log instead, as one of a deleted repository's is
     /// ([`pkgpod_proto::host::Host::audit_in`]): no action goes
     /// unrecorded, and what was done is neither undone nor refused.
     pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &str) {
         let wrote = self.db.write(|tx| {
             tx.execute(
-                "INSERT INTO audit (time, actor, action, kind, target, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO audit (time, actor, action, kind, target, repo, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5,
+                         CASE ?4 WHEN 'repo' THEN (SELECT id FROM repos WHERE name = ?5) END, ?6)",
                 params![now(), actor, action, audit_kind(action), target, detail],
             )
         });
         if let Err(e) = wrote {
             not_in_log(actor, action, target, detail, &e);
+        }
+    }
+
+    /// Writes an audit row of what `actor` did to repository `name` of
+    /// id `repo`, there or deleted (its delete's own row): [`Auth::audit`]
+    /// for a repository its caller holds.
+    pub fn audit_repo(&self, actor: &str, action: &str, repo: i64, name: &str, detail: &str) {
+        let wrote = self.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO audit (time, actor, action, kind, target, repo, detail)
+                 VALUES (?1, ?2, ?3, 'repo', ?4, ?5, ?6)",
+                params![now(), actor, action, name, repo, detail],
+            )
+        });
+        if let Err(e) = wrote {
+            not_in_log(actor, action, name, detail, &e);
         }
     }
 
@@ -1168,32 +1187,14 @@ impl Auth {
         )
     }
 
-    /// What was done to repository `repo`, made at `created` (its
-    /// `repos.created`), newest first. Rows are kept by name, whatever
-    /// the name is of, and outlive what they name: the repository's are
-    /// neither those of an action on anything else of its name (a user,
-    /// a webhook: [`NOT_A_REPOSITORYS`]) nor those from before it was
-    /// made (a deleted repository's of its name). It was made in second
-    /// `created`, at its "repo create" row, written while no repository
-    /// is made or deleted: rows of that second before the row are a
-    /// deleted one's. One made without that row (by an import) has the
-    /// rows from its second on.
-    pub fn audit_for(
-        &self,
-        repo: &str,
-        created: i64,
-        limit: usize,
-    ) -> Result<Vec<serde_json::Value>> {
-        let others: Vec<&str> = NOT_A_REPOSITORYS.iter().map(|(a, _)| *a).collect();
-        let others = serde_json::to_string(&others).expect("list");
+    /// What was done to the repository of id `repo`, newest first: its
+    /// rows alone, by its id, which no other repository has, and of
+    /// nothing else of its name (a user, a webhook).
+    pub fn audit_for(&self, repo: i64, limit: usize) -> Result<Vec<serde_json::Value>> {
         self.audit_rows(
             "SELECT time, actor, action, target, detail FROM audit
-             WHERE target = ?2 AND time >= ?3
-               AND action NOT IN (SELECT value FROM json_each(?4))
-               AND id >= ifnull((SELECT max(id) FROM audit
-                                 WHERE target = ?2 AND action = 'repo create'), 0)
-             ORDER BY id DESC LIMIT ?1",
-            rusqlite::params![limit as i64, repo, created, others],
+             WHERE repo = ?2 AND kind = 'repo' ORDER BY id DESC LIMIT ?1",
+            rusqlite::params![limit as i64, repo],
         )
     }
 
@@ -1216,54 +1217,25 @@ impl Auth {
     }
 }
 
-/// The audit actions done to something other than a repository, with
-/// what that is (an audit row's `kind`): a user (its target is the
-/// user's name), a team, a host's page, a webhook, a trust rule, a
-/// listener, a key, a storage, or the server (target "").
-/// Every other action, a format's included, is done to the repository
-/// its target names. Names are shared across kinds: an action on
-/// anything else than a repository is listed here, or a repository of
-/// its target's name shows it in its Activity ([`Auth::audit_for`]).
-pub(crate) const NOT_A_REPOSITORYS: &[(&str, &str)] = &[
-    ("user create", "user"),
-    ("user change", "user"),
-    ("user delete", "user"),
-    ("password", "user"),
-    ("login", "user"),
-    ("login failed", "user"),
-    ("logout", "user"),
-    ("token create", "user"),
-    ("token delete", "user"),
-    ("team create", "team"),
-    ("team delete", "team"),
-    ("team member", "team"),
-    ("host page", "host"),
-    ("host page remove", "host"),
-    ("webhook", "webhook"),
-    ("webhook remove", "webhook"),
-    // A token given by a trust rule names the rule.
-    ("trust rule", "trust"),
-    ("trust rule remove", "trust"),
-    ("trust token", "trust"),
-    ("listener", "listener"),
-    ("listener delete", "listener"),
-    ("key import", "key"),
-    ("key generate", "key"),
-    ("key default", "key"),
-    ("key delete", "key"),
-    ("storage", "storage"),
-    ("storage delete", "storage"),
-    ("settings", "server"),
-    ("gc", "server"),
-    ("jobs pruned", "server"),
-];
-
-/// What an audit row of `action` is done to (its `kind`).
-fn audit_kind(action: &str) -> &'static str {
-    NOT_A_REPOSITORYS
-        .iter()
-        .find(|(a, _)| *a == action)
-        .map_or("repo", |(_, k)| *k)
+/// What an audit row of `action` is done to (its `kind`): a user (its
+/// target is the user's name), a team, a host's page, a webhook, a
+/// trust rule (a token given by one names the rule), a listener, a key,
+/// a storage, or the server (target ""). Every other action, a
+/// format's included, is done to the repository its target names.
+pub(crate) fn audit_kind(action: &str) -> &'static str {
+    match action {
+        "user create" | "user change" | "user delete" | "password" | "login" | "login failed"
+        | "logout" | "token create" | "token delete" => "user",
+        "team create" | "team delete" | "team member" => "team",
+        "host page" | "host page remove" => "host",
+        "webhook" | "webhook remove" => "webhook",
+        "trust rule" | "trust rule remove" | "trust token" => "trust",
+        "listener" | "listener delete" => "listener",
+        "key import" | "key generate" | "key default" | "key delete" => "key",
+        "storage" | "storage delete" => "storage",
+        "settings" | "gc" | "jobs pruned" => "server",
+        _ => "repo",
+    }
 }
 
 /// Makes a token of user `user` in `tx`, made as `kind` says; returns
@@ -1370,9 +1342,9 @@ mod tests {
     }
 
     /// A token's row says how it was made, and its role what `write`
-    /// says; an audit row what its action is done to.
+    /// says.
     #[test]
-    fn schema_token_and_audit_rows_say_what_they_are() {
+    fn schema_token_rows_say_what_they_are() {
         let (_d, a) = auth();
         a.create_user("hello", "password1", false).unwrap();
         a.create_token("hello", "made", &[], false, None, TokenKind::User)
@@ -1391,30 +1363,75 @@ mod tests {
             rows,
             [want("made", "user", "read"), want("cli", "login", "write")]
         );
+    }
 
-        a.audit("admin", "user create", "hello", "");
-        a.audit("admin", "repo create", "hello", "");
-        a.audit("admin", "settings", "", "");
+    /// An audit row says what its action is done to (its kind), and one
+    /// done to a repository which one, by its id: the one of its name
+    /// as the row is written, or the one its writer holds (a deleted
+    /// repository's own delete). Names are shared across kinds.
+    #[test]
+    fn rekey_an_audit_row_says_what_it_is_done_to() {
+        let (_d, a) = auth();
+        let hello = repo(&a, "hello");
+        a.create_user("hello", "password1", false).unwrap();
+        for (action, target) in [
+            ("user create", "hello"),
+            ("team member", "hello"),
+            ("host page", "hello.example.invalid"),
+            ("webhook", "hello"),
+            ("trust token", "hello"),
+            ("listener", "hello"),
+            ("key generate", "hello"),
+            ("storage", "hello"),
+            ("settings", ""),
+            ("gc", ""),
+            ("repo create", "hello"),
+            ("upload", "hello"),
+            ("grant", "*"),
+            ("upload", "acme"),
+        ] {
+            a.audit("admin", action, target, "");
+        }
+        a.audit_repo("admin", "repo delete", hello, "hello", "");
         assert!(a.login("hello", "wrong-password", "api").is_none());
-        let kinds: Vec<(String, String)> =
+        let rows: Vec<(String, String, Option<i64>)> =
             a.db.read(|c| {
-                let mut st = c.prepare("SELECT action, kind FROM audit ORDER BY id")?;
-                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+                let mut st = c.prepare("SELECT action, kind, repo FROM audit ORDER BY id")?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect()
             })
             .unwrap();
-        let k = |x: &str, y: &str| (x.to_string(), y.to_string());
+        let k = |x: &str, y: &str, r: Option<i64>| (x.to_string(), y.to_string(), r);
         assert_eq!(
-            kinds,
+            rows,
             [
-                k("user create", "user"),
-                k("repo create", "repo"),
-                k("settings", "server"),
-                k("login failed", "user")
+                k("user create", "user", None),
+                k("team member", "team", None),
+                k("host page", "host", None),
+                k("webhook", "webhook", None),
+                k("trust token", "trust", None),
+                k("listener", "listener", None),
+                k("key generate", "key", None),
+                k("storage", "storage", None),
+                k("settings", "server", None),
+                k("gc", "server", None),
+                k("repo create", "repo", Some(hello)),
+                k("upload", "repo", Some(hello)),
+                // Every repository's grant, and a name no repository has.
+                k("grant", "repo", None),
+                k("upload", "repo", None),
+                k("repo delete", "repo", Some(hello)),
+                k("login failed", "user", None),
             ]
         );
-        for (action, kind) in NOT_A_REPOSITORYS {
-            assert_ne!(*kind, "repo", "{action}");
-        }
+        // hello's Activity: its own rows, not the user hello's.
+        let shown: Vec<String> = a
+            .audit_for(hello, 50)
+            .unwrap()
+            .iter()
+            .map(|r| r["action"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(shown, ["repo delete", "upload", "repo create"]);
     }
 
     /// A grant is of the repository its write found, by its id, and

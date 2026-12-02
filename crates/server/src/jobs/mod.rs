@@ -815,7 +815,7 @@ pub fn start(
             }
             // Its row too, while it runs here: its repository's delete,
             // refused until it ends, comes after it.
-            app2.auth.audit(&actor2, &kind2, &r.name, state);
+            app2.auth.audit_repo(&actor2, &kind2, r.id, &r.name, state);
             app2.jobs.end(&r.name);
         })
         .map_err(|e| Error::Invalid(format!("starting the job: {e}")))?;
@@ -1535,7 +1535,7 @@ mod tests {
             at("test") > at("repo delete"),
             "the deleted m's job ended after its delete: {rows:?}"
         );
-        let shown = app.auth.audit_for("m", again.created, 50).unwrap();
+        let shown = app.auth.audit_for(again.id, 50).unwrap();
         assert!(
             shown.iter().all(|r| r["action"] != "test"),
             "the deleted m's job end is in the new m's Activity: {shown:?}"
@@ -1636,7 +1636,7 @@ mod tests {
         *app.jobs.cancelled.lock().unwrap() = None;
         assert!(res.is_ok(), "{res:?}");
         let again = again.lock().unwrap().clone().expect("m made again");
-        let shown = app.auth.audit_for("m", again.created, 50).unwrap();
+        let shown = app.auth.audit_for(again.id, 50).unwrap();
         assert!(
             shown.iter().all(|r| r["action"] != "sync cancel"),
             "the deleted m's job cancel is in the new m's Activity: {shown:?}"

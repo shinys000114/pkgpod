@@ -394,9 +394,7 @@ impl App {
     /// outside the engine is an earlier repository's of that name: what
     /// a delete of one left (a drop of it failed) is dropped first, or
     /// the repository is not made. Repositories are made and deleted one
-    /// at a time, so no delete of the name comes between the two, and
-    /// its "repo create" audit row comes after every row of a deleted
-    /// one's delete: its Activity begins there ([`auth::Auth::audit_for`]).
+    /// at a time, so no delete of the name comes between the two.
     /// The addresses it fetches from are not trusted, as the engine
     /// makes them; the API's create trusts a server admin's.
     pub fn create_repo(&self, n: pkgpod_engine::NewRepo, actor: &str) -> Result<RepoInfo> {
@@ -426,9 +424,10 @@ impl App {
             Err(e) => return Err(e.into()),
         }
         let r = self.engine.create_repo_as(n, actor, trust)?;
-        self.auth.audit(
+        self.auth.audit_repo(
             actor,
             "repo create",
+            r.id,
             &r.name,
             &format!("{} {}", r.format, r.kind.as_str()),
         );
@@ -608,7 +607,9 @@ impl App {
                 }
                 _ => (String::new(), Ok(false)),
             };
-            self.auth.audit(actor, "repo delete", repo, &detail);
+            // By its id: the name is no repository's now.
+            self.auth
+                .audit_repo(actor, "repo delete", r.id, repo, &detail);
             aside?.then(|| r.storage_path.join("trees"))
         };
         if let Some(trees) = trees {
@@ -648,7 +649,7 @@ impl App {
                 self.engine
                     .update_settings(&g.name, &serde_json::json!({"members": left}))?;
                 self.auth
-                    .audit(actor, "repo settings", &g.name, &member_deleted(repo));
+                    .audit_repo(actor, "repo settings", g.id, &g.name, &member_deleted(repo));
             }
         }
         Ok(())
@@ -1830,7 +1831,7 @@ mod tests {
         Host::audit_in(&*app, "ann", "upload", &made, "hello-1.0.1.txt");
         let shown: Vec<_> = app
             .auth
-            .audit_for("hello", made.created, 50)
+            .audit_for(made.id, 50)
             .unwrap()
             .into_iter()
             .filter(|r| r["action"] == "upload")

@@ -323,6 +323,89 @@ fn a_deleted_repositorys_jobs_status_and_activity_are_not_a_new_ones() {
     assert!(!page.contains("old-source"), "{page}");
 }
 
+/// A repository deleted and made again under its name gets nothing of
+/// the deleted one's kept by its id: no grant (dev, a writer of the
+/// deleted one, does not see the new one), no job, no formats' state,
+/// no Activity row. Each audit row says what it was done to: those of
+/// the user hello are not the repository's, and the deleted one's rows
+/// name its id, not the new one's.
+#[test]
+fn rekey_a_repository_made_again_has_nothing_of_the_deleted_one() {
+    let s = Server::start();
+    add_users(&s, &["dev", "hello"]);
+    let src = format!("http://127.0.0.1:{}/old-source/", dead_port());
+    cli_ok(
+        &s,
+        &format!("repo create hello -k mirror -s source={src} -s dists=x"),
+    );
+    cli_ok(&s, "grant set hello user:dev write");
+    assert!(s.cli(&["sync", "hello", "--wait"]).is_err());
+    sql(
+        &s,
+        "INSERT INTO format_state (format, repo, key, value, created)
+           VALUES ('files', (SELECT id FROM repos WHERE name = 'hello'), 'hello', x'', 0);",
+    );
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    let one = |q: &str| -> i64 { c.query_row(q, [], |r| r.get(0)).unwrap() };
+    let old = one("SELECT id FROM repos WHERE name = 'hello'");
+    let of = |id: i64| {
+        one(&format!(
+            "SELECT (SELECT count(*) FROM grants WHERE repo = {id})
+               + (SELECT count(*) FROM jobs WHERE repo = {id})
+               + (SELECT count(*) FROM format_state WHERE repo = {id})"
+        ))
+    };
+    assert_eq!(of(old), 3, "a grant, a job, a formats' state row");
+    let url = format!("{}/api/v1/repos/hello", s.api);
+    let dev = || send_as(Method::GET, &url, Who::User("dev"), "").status;
+    assert_eq!(dev(), 200);
+
+    cli_ok(&s, "repo delete hello -y");
+    assert_eq!(of(old), 0, "gone with the deleted hello");
+    cli_ok(&s, "repo create hello -f files");
+    let new = one("SELECT id FROM repos WHERE name = 'hello'");
+    assert_ne!(new, old);
+    assert_eq!(of(new), 0, "the new hello's");
+    assert_eq!(dev(), 404, "dev's grant was the deleted hello's");
+    assert_eq!(s.json(&["jobs", "hello"]), json!([]), "hello's jobs");
+    // The user hello's rows.
+    let (st, v, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/tokens",
+        As::User("hello", "hello-password"),
+        json!({"name": "ci"}),
+    );
+    assert_eq!(st, 201, "{v}");
+    let (actions, page) = activity_actions(&s, "hello");
+    assert_eq!(actions, ["repo create"], "hello's Activity: {page}");
+
+    let mut st = c
+        .prepare("SELECT action, kind, repo FROM audit WHERE target = 'hello' ORDER BY id")
+        .unwrap();
+    let mut rows: Vec<(String, String, Option<i64>)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    // A sync's start and end rows in either order (it fails at once).
+    rows.sort();
+    let k = |a: &str, kind: &str, repo: Option<i64>| (a.to_string(), kind.to_string(), repo);
+    let mut want = [
+        k("user create", "user", None),
+        k("repo create", "repo", Some(old)),
+        k("grant", "repo", Some(old)),
+        k("sync start", "repo", Some(old)),
+        k("sync", "repo", Some(old)),
+        k("repo delete", "repo", Some(old)),
+        k("repo create", "repo", Some(new)),
+        k("token create", "user", None),
+    ];
+    want.sort();
+    assert_eq!(rows, want);
+}
+
 /// A repository's id is never given again, not even after the server
 /// started again: one made after the repository with the largest id was
 /// deleted gets a new one, so nothing the deleted one left by its id (a

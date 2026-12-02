@@ -352,14 +352,13 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
 
 /// What was done to repository `r`, newest first, at most `limit` rows,
 /// as caller `c` is shown it. A row of a change of its settings names
-/// members and addresses as [`shown_settings`] shows them: rows are
-/// kept by the repository's name and may name a group's members,
-/// whatever `r` is now. A member taken out as it was deleted is named
+/// members and addresses as [`shown_settings`] shows them: rows may
+/// name a group's members, whatever `r` is now. A member taken out as it was deleted is named
 /// only to those who see it; a settings row that reads as neither says
 /// nothing. A change's row names a promote's source as its version's
 /// summary does ([`shown_summary`]).
 pub(crate) fn repo_audit(app: &App, c: &Caller, r: &RepoInfo, limit: usize) -> Result<Vec<Value>> {
-    let mut rows = app.auth.audit_for(&r.name, r.created, limit)?;
+    let mut rows = app.auth.audit_for(r.id, limit)?;
     for a in &mut rows {
         let detail = a["detail"].as_str().unwrap_or_default();
         if a["action"] == "repo settings" {
