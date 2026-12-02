@@ -652,12 +652,31 @@ through a team:
 
 ```sh
 pkgpod user add dev                           # asks for the password (--password-stdin, --admin)
-pkgpod team add builders
+pkgpod team add builders --admin lead         # its first admin (optional)
 pkgpod team join builders dev
 pkgpod grant set ppa team:builders write      # or user:<name>; role read, write or admin
 pkgpod grant set '*' user:dev read            # every repository (server admins)
 pkgpod grant list ppa
 pkgpod grant revoke ppa team:builders
+```
+
+A team has **admins**: server admins make and delete teams and name a
+new team's first admin; a team's admins add users there are to it
+(`team join`), take members out (`team leave`), make members admins of
+it (`team admin`) and members again (`team unadmin`). They make no user,
+and the team's rights are still given by the repositories' admins (and
+on `*` by server admins); a team admin reads what the team reaches with
+`pkgpod team show <team>`. The last admin of a team is taken away (out,
+or made a member) by a server admin only. A team admin changes the team
+with a password, a console session or a token of role admin naming no
+repository (`pkgpod login --admin`); the write token `pkgpod login`
+makes changes no team. Every change of a team's members is in the
+server's audit log (`team member`).
+
+```sh
+pkgpod team admin builders dev                # a team admin or a server admin
+pkgpod team show builders                     # its members, roles and grants
+pkgpod team list                              # all (server admins), or yours
 ```
 
 A repository is **private** unless its `visibility` says otherwise:
@@ -1094,7 +1113,9 @@ name, then the settings). Search finds
 packages across repositories. Schedules shows every mirror's schedule
 on one page, with the syncs of the next day (see
 [operations](../operations.md#scheduled-mirror-syncs)). Account holds
-your tokens and password;
+your tokens and password; Teams the teams you are in, with their roles,
+and for a team you are an admin of what it reaches and the buttons to
+change its members (a server admin has them in Users & teams);
 server admins also have Users & teams (users, teams, grants on `*`) and
 Server, in sections: Overview (at a glance, recent changes), Jobs (every
 repository's, filtered), Logs (the server's recent events), Listeners &
@@ -1168,7 +1189,8 @@ The main routes:
 | `GET, POST /api/v1/tokens`, `DELETE /api/v1/tokens/<id>` | Tokens. |
 | `GET /api/v1/repos/<repo>/key` | The public key the repository signs with. |
 | `GET /api/v1/repos/<repo>/status`, `.../downloads`, `.../cache`, `.../badge-token` | State, downloads, a proxy's cache, the badge token. |
-| `/api/v1/users`, `/teams`, `/keys`, `/listeners`, `/storages`, `/settings`, `/gc`, `/cleanup`, `/audit` | Server administration. |
+| `GET, POST /api/v1/teams`, `GET, DELETE .../teams/<team>`, `PUT, DELETE .../teams/<team>/members/<user>`, `PUT, DELETE .../teams/<team>/admins/<user>` | Teams: listed (all to server admins, their own to others), made with `{name, admin?}` and deleted by server admins; read with what they reach, and their members added, taken out, made admins and members again, by server admins and the team's admins. |
+| `/api/v1/users`, `/keys`, `/listeners`, `/storages`, `/settings`, `/gc`, `/cleanup`, `/audit` | Server administration. |
 
 Uploads through the API go to the management listener; package
 clients upload to the repository's own address (see each format's

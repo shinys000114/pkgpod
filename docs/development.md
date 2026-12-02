@@ -178,9 +178,9 @@ Some tests check the tree rather than the code:
   in its first three lines, except Markdown, `Cargo.toml` files and the
   few others it names.
 - `crates/server/src/api/openapi.rs`: every API route (the routers of
-  `api/mod.rs` and `api/secrets.rs`) is in the OpenAPI description and
-  nothing else is, every reference resolves and every operation is
-  complete. A new route needs its entry there.
+  `api/mod.rs`, `api/secrets.rs` and `api/teams.rs`) is in the OpenAPI
+  description and nothing else is, every reference resolves and every
+  operation is complete. A new route needs its entry there.
 
 ## Lints and formatting
 
@@ -398,7 +398,7 @@ end-to-end tests with its real client. See
 | Starting, stopping, daily cleanup and GC | `crates/server/src/lib.rs` (`App::open`, `run`) |
 | Which repository a request is for | `crates/server/src/routes.rs`; serving it: `serving/mod.rs` |
 | The formats compiled in, and what the server asks of each | `crates/server/src/registry.rs` |
-| The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from; a proxy's upstream secrets: `secrets.rs`; login locks lifted: `logins.rs`) |
+| The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from; a proxy's upstream secrets: `secrets.rs`; login locks lifted: `logins.rs`; teams and their admins: `teams.rs`) |
 | The API's and the console's error envelope, its id and log line | `crates/server/src/envelope.rs`; `Error` in `crates/server/src/lib.rs` |
 | The console | `crates/server/src/console/`, `templates/`, `assets/` |
 | Users, teams, rights, tokens, sessions; login locks; trusted publishing; signing keys and server settings; sealing upstream secrets | `crates/server/src/auth/` (`mod.rs`, `lockout.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`, `seal.rs`) |

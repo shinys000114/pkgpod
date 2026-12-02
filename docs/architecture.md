@@ -22,7 +22,8 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   tasks of its own that a stopping server aborts (`fetch/`: `mod.rs`,
   `flight.rs`, `follow.rs`, and `backend.rs`, its side in the server),
   the management listener with the API (`api/mod.rs`, `openapi.rs`,
-  `secrets.rs`, `logins.rs`; its errors' envelope, `envelope.rs`) and
+  `secrets.rs`, `logins.rs`, `teams.rs`; its errors' envelope,
+  `envelope.rs`) and
   the console (`console/`, askama templates, htmx), rights, login
   locks, trusted publishing, signing keys and proxies' sealed upstream
   secrets (`auth/`: `mod.rs`, `lockout.rs`, `oidc.rs`, `keys.rs`,
@@ -691,6 +692,9 @@ console, the API, the CLI and every client.
 - Others get a role per repository, `read`, `write` or `admin`, from
   grants to themselves or their teams; a grant on `*` covers every
   repository. The highest applies.
+- A team's admins (`team_members.role`) change its members and their
+  roles (`api/teams.rs`, `Auth::change_member`, whose write checks
+  that a team admin leaves the team an admin); they give it no grant.
 - A repository's `visibility` gives every caller's role a floor: a
   `public` one may be read by anyone, an `internal` one by every caller
   with a user (a session, a password, a user's token within its scope;

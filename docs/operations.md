@@ -1257,6 +1257,17 @@ has what failed, with its path. An API error's `id` is in its log line
   pkgpod user set <user> --admin true
   ```
 
+- A team's admins manage its members: they add users there are, take
+  members out and make them admins of the team or members again (`pkgpod
+  team join|leave|admin|unadmin`, the console's Teams), with a password,
+  a session or a token of role admin naming no repository. Server admins
+  make and delete teams, name a new team's first admin (`pkgpod team add
+  <team> --admin <user>`) and alone take a team's last admin away. A team
+  admin makes no user and gives the team no right; it reads what the
+  team reaches (`pkgpod team show <team>`). Each change is an audit row
+  (`team member`: `+dev`, `-dev`, `+dev admin`, `dev admin`, `dev
+  member`).
+
 - A token acts for its user, limited to the repositories it names (all
   if none) and to its role: read (the default), write, or admin, which
   any user may ask for (`--admin`). On a repository it does the least
