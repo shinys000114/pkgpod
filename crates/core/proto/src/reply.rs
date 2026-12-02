@@ -10,6 +10,7 @@ use http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde_json::Value;
 
 use crate::body::{self, Response};
+use crate::cache::{self, Class};
 
 /// A status, no body.
 pub fn status(st: StatusCode) -> Response {
@@ -43,11 +44,10 @@ pub fn json(st: StatusCode, v: &Value) -> Response {
 /// A document made anew for each request (an npm packument, a pypi
 /// project page, cargo's config of a group or a proxy), `body` of type
 /// `ct`, as the answer to a request with headers `h`, a HEAD if `head`:
-/// asked for again each time (`Cache-Control: no-cache`), with an ETag
+/// an index ([`Class::Index`]: asked for again each time), with an ETag
 /// of the bytes sent. An If-None-Match that names it, weakly too, or
-/// `*` is answered 304 with that ETag and Cache-Control (a cache takes
-/// a 304's in place of what it kept) and no body nor a body's headers;
-/// else the document, its type and length, a HEAD's without the bytes.
+/// `*` is answered with its 304 ([`not_modified`]); else the document,
+/// its type and length, a HEAD's without the bytes.
 pub fn document(h: &HeaderMap, head: bool, ct: &'static str, body: impl Into<Bytes>) -> Response {
     let body = body.into();
     let etag = format!("\"{}\"", pkgpod_base::Digest::of(&body).hex());
@@ -55,25 +55,29 @@ pub fn document(h: &HeaderMap, head: bool, ct: &'static str, body: impl Into<Byt
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| crate::cache::inm_matches(v, &etag));
-    let mut r = if fresh {
-        status(StatusCode::NOT_MODIFIED)
+    let len = body.len();
+    let mut r = Response::new(if head {
+        body::empty()
     } else {
-        let len = body.len();
-        let mut r = Response::new(if head {
-            body::empty()
-        } else {
-            body::full(body)
-        });
-        let h = r.headers_mut();
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
-        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        r
-    };
+        body::full(body)
+    });
     let h = r.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    cache::set(h, Class::Index, StatusCode::OK);
     if let Ok(v) = HeaderValue::from_str(&etag) {
         h.insert(header::ETAG, v);
     }
+    if fresh { not_modified(r) } else { r }
+}
+
+/// The 304 of answer `ok` (its 200 to the same request, which a cache
+/// kept): the Cache-Control, ETag and Vary it has (a cache takes a
+/// 304's in place of what it kept), its other validators, and no body
+/// nor a body's headers ([`cache::not_modified`]).
+pub fn not_modified<B>(ok: http::Response<B>) -> Response {
+    let mut r = status(StatusCode::NOT_MODIFIED);
+    *r.headers_mut() = cache::not_modified(ok.headers());
     r
 }
 

@@ -4,8 +4,8 @@
 //! may do what ([`gate`]) and how long an answer may be kept
 //! ([`cache`]), pure tables, so that the formats that ask them answer
 //! alike and a format's own tests can run them (some formats ask the
-//! rights rule so far; the cache table is planned, and none asks it
-//! yet); what each of its routes declares to the rule ([`route`]) and
+//! rights rule so far; every answer's Cache-Control is its cache
+//! class's); what each of its routes declares to the rule ([`route`]) and
 //! the words of its refusals ([`refuse`]); the bodies its requests and
 //! replies carry ([`body`]) and the replies every format gives
 //! ([`reply`]), how its query and its upload forms are read ([`query`],

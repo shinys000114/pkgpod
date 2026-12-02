@@ -1,50 +1,54 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! How long an answer may be kept. [`inm_matches`] is how the server
-//! and the formats moved out of it compare an If-None-Match today. The
-//! rest is the planned table, which nothing uses yet: a format would
-//! say what kind of answer it gives (its [`Class`]) and the header would
-//! come from here, the same for every format ([`cache_control`]); an
-//! answer that depends on who asked would be kept by nobody but that
-//! client ([`Shared`], [`private`]). Today the server's serving module
-//! and the formats give these headers themselves, the server by its
-//! rules for file names and its own `private()`, which differs from
-//! [`private`] as that says.
+//! How long an answer may be kept. Every answer's Cache-Control comes
+//! from what kind of answer it is, its [`Class`], picked where the
+//! answer is made, the same for every format ([`set`]); a 304 carries
+//! the Cache-Control, ETag and Vary its 200 would have, and nothing of
+//! a body ([`not_modified`]). The server then keeps an answer that is
+//! not the same to every caller out of shared caches (its serving
+//! module's `private()`, with `Vary: Authorization`).
+
+use http::{HeaderMap, HeaderValue, StatusCode, header};
 
 /// What an answer is, for caching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// A stored version's file at a name (a tarball, a tree file of a
-    /// hosted repository): it changes when a new version names another,
-    /// so it is revalidated.
+    /// A stored version's file at a name (a tarball, a gem, a chart, a
+    /// tree file of a hosted repository): a replace, a removal and a new
+    /// upload, or a rollback puts other content at the name, so it is
+    /// revalidated.
     Stored,
-    /// Named by its content (apt's by-hash files): it never changes. OCI
-    /// blobs and manifests by digest are named so too, but the server's
-    /// rules serve them today: a blob is kept an hour (the rule for any
-    /// other name), a manifest revalidated.
-    Immutable,
+    /// Named by its content, as its format's rule says (apt's by-hash
+    /// files, rpm's `<sha256>-*` repodata): the name never holds other
+    /// content, so it is kept a year and never revalidated.
+    Content,
     /// Made per request (packuments, tags lists, index lines, an index
-    /// page): revalidated.
+    /// page, a listing): revalidated, by an ETag where it has one.
     Index,
-    /// A tree file whose rule the format gives by its name.
+    /// A file of a tree no version holds (a mirror's received tree),
+    /// kept as its format's rows say for its path.
     Tree(&'static str),
-    /// A proxy's copy of its upstream's: metadata revalidated, files by
-    /// the rule given.
+    /// A proxy's copy of its upstream's: metadata revalidated (it
+    /// changes upstream), files kept as `file` says (the proxy's format's
+    /// rows, by the file's name).
     Upstream { meta: bool, file: &'static str },
-    /// How to use an address, as text.
+    /// How to use an address, as text: revalidated.
     Note,
     /// The answer to a write or another request that does something.
     Answer,
-    /// About the caller (who am I, a token shown once).
+    /// About the caller (who am I, a token given back): kept by no
+    /// cache.
     Personal,
+    /// A refusal or a failure.
+    Error,
 }
 
 /// Kept for a year and never revalidated.
 pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 /// The Cache-Control of an answer of class `c` with `status`. Errors are
-/// revalidated, except a file lost from the store (`lost`), which no
-/// cache keeps.
+/// revalidated, whatever answer they stand in for, except a file lost
+/// from the store (`lost`), which no cache keeps, nor what is personal.
 pub fn cache_control(c: Class, status: u16, lost: bool) -> &'static str {
     if c == Class::Personal || lost {
         return "no-store";
@@ -53,16 +57,58 @@ pub fn cache_control(c: Class, status: u16, lost: bool) -> &'static str {
         return "no-cache";
     }
     match c {
-        Class::Immutable => IMMUTABLE,
+        Class::Content => IMMUTABLE,
         Class::Tree(rule) => rule,
         Class::Upstream { meta: false, file } => file,
         Class::Stored
         | Class::Index
         | Class::Upstream { meta: true, .. }
         | Class::Note
-        | Class::Answer => "no-cache",
+        | Class::Answer
+        | Class::Error => "no-cache",
         Class::Personal => "no-store",
     }
+}
+
+/// Puts the Cache-Control of an answer of class `c` with `status` in
+/// its headers `h` ([`cache_control`]), in place of any there.
+pub fn set(h: &mut HeaderMap, c: Class, status: StatusCode) {
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control(c, status.as_u16(), false)),
+    );
+}
+
+/// Puts `no-store` in headers `h`: the answer for a file its tree names
+/// but the store has lost (a disk missing, a damaged store), which is
+/// not an answer to keep.
+pub fn lost(h: &mut HeaderMap) {
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control(Class::Error, 500, true)),
+    );
+}
+
+/// The headers of a 304 answering a request whose 200 would have the
+/// headers `ok`: its Cache-Control, ETag and Vary (a cache takes a
+/// 304's in place of what it kept), Last-Modified, Expires and
+/// Content-Location where it has them (RFC 9110, 15.4.5), and nothing
+/// of a body (no Content-Type, Content-Length or Content-Encoding).
+pub fn not_modified(ok: &HeaderMap) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for name in [
+        header::CACHE_CONTROL,
+        header::ETAG,
+        header::VARY,
+        header::LAST_MODIFIED,
+        header::EXPIRES,
+        header::CONTENT_LOCATION,
+    ] {
+        for v in ok.get_all(&name) {
+            h.append(name.clone(), v.clone());
+        }
+    }
+    h
 }
 
 /// Whether an If-None-Match value names `etag` (quoted), compared
@@ -78,84 +124,80 @@ pub fn inm_matches(inm: &str, etag: &str) -> bool {
         .any(|t| t == "*" || weak(t) == weak(etag))
 }
 
-/// Whether an answer may be shared by caches between clients.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Shared {
-    /// The request carried credentials.
-    pub authorized: bool,
-    /// What it asks for is effectively public
-    /// ([`crate::gate::visibility`]): an internal repository's answers
-    /// are not shared, nor a group's with a member that is not public.
-    pub public: bool,
-    /// The answer is the caller's own.
-    pub personal: bool,
-}
-
-impl Shared {
-    /// No cache between client and server may keep it for another.
-    pub fn is_private(&self) -> bool {
-        self.authorized || !self.public || self.personal
-    }
-}
-
-/// The Cache-Control of an answer only its client may keep: `no-cache`
-/// becomes `private, no-cache`; `no-store` and what is private already
-/// stay; anything else is made private, a `public` dropped wherever it
-/// is. `Vary: Authorization` is to go with it; this gives the
-/// Cache-Control only.
-///
-/// The server's `private()` (in its serving module) differs today: it
-/// rewrites only a `public` the value begins with, even beside a
-/// `no-store`, and keeps the rest of the value as it is (here the
-/// directives are trimmed and joined again); otherwise it leaves alone
-/// a value with `private` or `no-store` anywhere in it, as cased (here
-/// a whole directive, in any case); without a Cache-Control it puts
-/// `private` on a 2xx answer only; and it adds the Vary itself.
-pub fn private(cache_control: &str) -> String {
-    let cc = cache_control.trim();
-    if cc.split(',').any(|d| {
-        let d = d.trim();
-        d.eq_ignore_ascii_case("private") || d.eq_ignore_ascii_case("no-store")
-    }) {
-        return cc.to_string();
-    }
-    let public_dropped: Vec<&str> = cc
-        .split(',')
-        .map(str::trim)
-        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("public"))
-        .collect();
-    if public_dropped.is_empty() {
-        "private".into()
-    } else {
-        format!("private, {}", public_dropped.join(", "))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Each class's Cache-Control, on a 200 and a 304, and on an error.
     #[test]
-    fn classes_give_their_headers() {
-        assert_eq!(cache_control(Class::Stored, 200, false), "no-cache");
-        assert_eq!(cache_control(Class::Index, 304, false), "no-cache");
-        assert_eq!(cache_control(Class::Immutable, 200, false), IMMUTABLE);
-        assert_eq!(cache_control(Class::Immutable, 404, false), "no-cache");
-        assert_eq!(
-            cache_control(Class::Tree("public, max-age=300"), 200, false),
-            "public, max-age=300"
-        );
+    fn cache_class_headers() {
         let up = |meta| Class::Upstream {
             meta,
-            file: "public, max-age=86400",
+            file: "public, max-age=3600",
         };
-        assert_eq!(cache_control(up(true), 200, false), "no-cache");
-        assert_eq!(
-            cache_control(up(false), 200, false),
-            "public, max-age=86400"
-        );
-        assert_eq!(cache_control(Class::Personal, 200, false), "no-store");
-        assert_eq!(cache_control(Class::Stored, 500, true), "no-store");
+        for (c, want) in [
+            (Class::Stored, "no-cache"),
+            (Class::Content, IMMUTABLE),
+            (Class::Index, "no-cache"),
+            (Class::Tree("public, max-age=300"), "public, max-age=300"),
+            (up(true), "no-cache"),
+            (up(false), "public, max-age=3600"),
+            (Class::Note, "no-cache"),
+            (Class::Answer, "no-cache"),
+            (Class::Personal, "no-store"),
+            (Class::Error, "no-cache"),
+        ] {
+            for st in [200, 201, 304] {
+                assert_eq!(cache_control(c, st, false), want, "{c:?} {st}");
+            }
+            // An error is revalidated, whatever it stands in for; what
+            // is about the caller is never kept, nor a lost file.
+            let err = if c == Class::Personal {
+                "no-store"
+            } else {
+                "no-cache"
+            };
+            for st in [400, 404, 500] {
+                assert_eq!(cache_control(c, st, false), err, "{c:?} {st}");
+                assert_eq!(cache_control(c, st, true), "no-store", "{c:?} {st}");
+            }
+        }
+        let mut h = HeaderMap::new();
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("x"));
+        set(&mut h, Class::Content, StatusCode::OK);
+        assert_eq!(h[header::CACHE_CONTROL], IMMUTABLE);
+        set(&mut h, Class::Content, StatusCode::NOT_FOUND);
+        assert_eq!(h[header::CACHE_CONTROL], "no-cache");
+        lost(&mut h);
+        assert_eq!(h[header::CACHE_CONTROL], "no-store");
+    }
+
+    /// A 304's headers are the 200's validators and cache headers, every
+    /// Vary line of them, and none of a body's.
+    #[test]
+    fn cache_class_304_keeps_validators_only() {
+        let mut ok = HeaderMap::new();
+        for (k, v) in [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CONTENT_LENGTH, "12"),
+            (header::CONTENT_ENCODING, "gzip"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::ETAG, "\"abc\""),
+            (header::LAST_MODIFIED, "Thu, 01 Jan 2026 00:00:00 GMT"),
+            (header::CONTENT_SECURITY_POLICY, "sandbox"),
+        ] {
+            ok.insert(k, HeaderValue::from_static(v));
+        }
+        ok.append(header::VARY, HeaderValue::from_static("Accept"));
+        ok.append(header::VARY, HeaderValue::from_static("Authorization"));
+        let h = not_modified(&ok);
+        let mut names: Vec<&str> = h.keys().map(|k| k.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["cache-control", "etag", "last-modified", "vary"]);
+        assert_eq!(h[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(h[header::ETAG], "\"abc\"");
+        let vary: Vec<_> = h.get_all(header::VARY).iter().collect();
+        assert_eq!(vary, ["Accept", "Authorization"]);
     }
 
     #[test]
@@ -184,29 +226,5 @@ mod tests {
         ] {
             assert!(!inm_matches(inm, e), "{inm}");
         }
-    }
-
-    /// On these four the server's `private()` gives the same value today
-    /// (where it differs, [`private`] says).
-    #[test]
-    fn private_keeps_no_store_and_what_is_private() {
-        assert_eq!(private("no-cache"), "private, no-cache");
-        assert_eq!(private("no-store"), "no-store");
-        assert_eq!(private("private, max-age=60"), "private, max-age=60");
-        assert_eq!(private(IMMUTABLE), "private, max-age=31536000, immutable");
-        let s = Shared {
-            authorized: false,
-            public: true,
-            personal: false,
-        };
-        assert!(!s.is_private());
-        assert!(
-            Shared {
-                authorized: true,
-                ..s
-            }
-            .is_private()
-        );
-        assert!(Shared { public: false, ..s }.is_private());
     }
 }
