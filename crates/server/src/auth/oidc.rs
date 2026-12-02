@@ -349,7 +349,8 @@ struct Jwk {
     y: String,
 }
 
-/// Issuers' keys and the tokens already exchanged.
+/// Issuers' keys (the tokens already exchanged are in the database:
+/// [`seen_before`]).
 #[derive(Default)]
 pub struct Verifier {
     keys: Mutex<HashMap<String, (Instant, Vec<Jwk>)>>,
@@ -360,7 +361,6 @@ pub struct Verifier {
     /// One asking at a time per issuer: who comes meanwhile without
     /// fresh keys waits, then takes what it got.
     asking: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    seen: Mutex<HashMap<String, i64>>,
 }
 
 /// A client issuers are asked by at `scope`: the server's Egress, held
@@ -579,15 +579,28 @@ impl Verifier {
         }
         Ok(claims)
     }
+}
 
-    /// Whether a token (by its issuer and what it signs, or its jti) was
-    /// exchanged before; remembers it until it expires.
-    fn used_before(&self, id: &str, exp: i64) -> bool {
-        let now = pkgpod_base::now();
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.retain(|_, e| *e + LEEWAY >= now);
-        seen.insert(id.to_string(), exp).is_some()
-    }
+/// Whether an OIDC token, by any of its `ids` (its issuer and what it
+/// signs, its issuer and jti), was exchanged before; remembers every
+/// one (`oidc_seen`, by its sha256) until `expires`, whichever was seen,
+/// in one write that is kept either way. The rows of tokens expired go
+/// with it. In the database, so that a restart forgets none.
+fn seen_before(app: &App, ids: &[String], expires: i64) -> Result<bool> {
+    let now = pkgpod_base::now();
+    Ok(app.db.write(|tx| {
+        tx.execute("DELETE FROM oidc_seen WHERE expires < ?1", [now])?;
+        let mut seen = false;
+        for id in ids {
+            let h = sha2::Sha256::digest(id.as_bytes()).to_vec();
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO oidc_seen (id, expires) VALUES (?1, ?2)",
+                params![h, expires],
+            )?;
+            seen |= n == 0;
+        }
+        Ok::<_, rusqlite::Error>(seen)
+    })?)
 }
 
 /// Whether `sig` is `alg`'s signature of `input` by key `k`.
@@ -701,9 +714,10 @@ pub async fn exchange(app: &Arc<App>, jwt: &str, rule: Option<&str>) -> Result<V
     if let Some(j) = claims["jti"].as_str() {
         ids.push(format!("{iss} jti {j}"));
     }
-    // Every id is remembered, whichever was seen.
-    let seen: Vec<bool> = ids.iter().map(|i| app.oidc.used_before(i, exp)).collect();
-    if seen.contains(&true) {
+    // Remembered before the token is given: one whose giving fails is
+    // used up all the same.
+    let until = exp + LEEWAY;
+    if crate::api::blocking(app, move |app| seen_before(app, &ids, until)).await? {
         return Err(Error::Forbidden(
             "this OIDC token was exchanged already: ask the CI for a new one".into(),
         ));
@@ -1116,6 +1130,45 @@ mod tests {
         let seen = put_rule(&app, publ).unwrap();
         let (t, _) = give(&app, &seen, "").unwrap();
         assert!(app.auth.token(&t).is_some());
+    }
+
+    /// The OIDC tokens exchanged are remembered in the database by
+    /// their ids' digests until they expire: one seen by any id is
+    /// refused, after a restart too, and every id is remembered; the
+    /// expired go.
+    #[test]
+    fn oidc_seen_kept_in_the_database() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            App::open(crate::config::Config {
+                data_dir: d.path().join("data"),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let app = open();
+        let now = pkgpod_base::now();
+        let ids = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        let signed = ids(&["https://ci.example signed-a", "https://ci.example jti 1"]);
+        assert!(!seen_before(&app, &signed, now + 300).unwrap());
+        assert!(seen_before(&app, &signed, now + 300).unwrap());
+        // Signed otherwise, the same jti: refused, and remembered.
+        let other = ids(&["https://ci.example signed-b", "https://ci.example jti 1"]);
+        assert!(seen_before(&app, &other, now + 300).unwrap());
+        assert!(seen_before(&app, &other[..1], now + 300).unwrap());
+        drop(app);
+        let app = open();
+        assert!(seen_before(&app, &signed[..1], now + 300).unwrap());
+        let rows = || -> i64 {
+            app.db
+                .read(|c| c.query_row("SELECT count(*) FROM oidc_seen", [], |r| r.get(0)))
+                .unwrap()
+        };
+        assert_eq!(rows(), 3);
+        assert!(!seen_before(&app, &ids(&["https://ci.example old"]), now - 1).unwrap());
+        assert_eq!(rows(), 4);
+        assert!(!seen_before(&app, &ids(&["https://ci.example new"]), now + 300).unwrap());
+        assert_eq!(rows(), 4, "the expired one went");
     }
 
     /// An issuer is asked through the Egress: though a server admin set

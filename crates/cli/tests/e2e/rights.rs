@@ -1139,6 +1139,28 @@ fn trust_tokens_go_with_their_rule() {
     assert!(matches!(put(&tok, "four.txt"), 401 | 403));
 }
 
+/// An OIDC token exchanged is refused again after the server restarts:
+/// what was exchanged is in the database, not in memory alone.
+#[test]
+fn oidc_seen_refused_again_after_a_restart() {
+    let mut s = Server::start();
+    cli_ok(&s, "repo create out -f files");
+    let (_, iss) = trust_rule(&s, "rel", "--repos out");
+    let t = iss.token(ci_claims("once"));
+    let (st, v) = exchange(&s, &t);
+    assert_eq!(st, 200, "{v}");
+    s.restart();
+    let (st, v) = exchange(&s, &t);
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("exchanged already"),
+        "{v}"
+    );
+    // Another of the same job's, by its jti too.
+    let (st, v) = exchange(&s, &iss.token(ci_claims("once-more")));
+    assert_eq!(st, 200, "{v}");
+}
+
 /// Each way a token is made gives a row of its kind: `pkgpod login`'s
 /// (the admin's, as the server started, of role admin as it asked),
 /// `token create`'s, and a trust rule's, of that rule; its role as it

@@ -698,9 +698,11 @@ audience `pkgpod` (`--audience` otherwise; the rule names the same),
 sends it to `POST /api/v1/oidc/token` and saves the token it gets.
 Elsewhere, put the CI's token in `PKGPOD_OIDC_TOKEN`. The server checks
 the token's signature with its issuer's published keys, its issuer,
-audience and expiry, and takes each token once. Each exchange is in
-the audit log under the rule's user, with the job's repository and
-ref.
+audience and expiry, and takes each token once: what it took is kept
+in its database until the token expires, so a restart forgets none
+(each is told by its issuer and what it signs, and by its `jti`).
+Each exchange is in the audit log under the rule's user, with the
+job's repository and ref.
 
 ## Webhooks
 
