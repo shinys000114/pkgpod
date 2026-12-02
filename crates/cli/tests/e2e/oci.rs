@@ -2791,3 +2791,68 @@ fn fallback_an_oci_blob_comes_from_a_fallback_registry() {
     assert_eq!(r.status, 200);
     assert_eq!(fb_asked.lock().unwrap().len(), 2);
 }
+
+/// An OCI group's reserved images (`reserve`) come from no proxy, by tag
+/// and by digest, and its blocked ones (`block`) from no member; a proxy
+/// with an `include` list is asked only for the images it lists. None
+/// of these asks an upstream; another image comes from the proxy as
+/// before.
+#[test]
+fn choose_an_oci_group_asks_no_upstream_for_kept_or_blocked_images() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public");
+    let tok = s.mktoken("ci --repos img --write");
+    Reg::of(&s, Some(&tok)).push_image("img/evil", "1", b"evil layer");
+    let (up, asked) = stand_in(|_, _| {
+        (
+            "404 Not Found",
+            String::new(),
+            oci_error("MANIFEST_UNKNOWN"),
+        )
+    });
+    s.mkrepo(&format!(
+        "px -f oci -k proxy -s upstream={up}/x -s visibility=public"
+    ));
+    s.mkrepo(&format!(
+        "pv -f oci -k proxy -s upstream={up}/v -s visibility=public -s include=vendor/*"
+    ));
+    s.mkrepo(
+        "g -f oci -k group -s members=img,px -s visibility=public -s reserve=acme/* -s block=evil",
+    );
+    s.mkrepo("gv -f oci -k group -s members=img,pv -s visibility=public");
+    let digest = format!("sha256:{}", "1".repeat(64));
+    let kept = "kept for this group's own members; not looked up upstream";
+    for (p, want) in [
+        (
+            "/v2/g/acme/app/manifests/1".to_string(),
+            format!("g: acme/app: {kept}"),
+        ),
+        (
+            format!("/v2/g/acme/app/blobs/{digest}"),
+            format!("g: acme/app: {kept}"),
+        ),
+        (
+            "/v2/g/evil/manifests/1".to_string(),
+            "g: evil: blocked in this group".to_string(),
+        ),
+    ] {
+        let said = oci_said(&s, Method::GET, &p);
+        assert_eq!(said, (404, "NAME_UNKNOWN".into(), want), "{p}");
+    }
+    assert_eq!(oci_said(&s, Method::GET, "/v2/gv/hello/manifests/1").0, 404);
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "{:?}",
+        asked.lock().unwrap()
+    );
+    assert_eq!(oci_said(&s, Method::GET, "/v2/g/hello/manifests/1").0, 404);
+    assert_eq!(
+        oci_said(&s, Method::GET, "/v2/gv/vendor/kit/manifests/1").0,
+        404
+    );
+    let paths: Vec<String> = asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+    assert_eq!(
+        paths,
+        ["/v2/x/hello/manifests/1", "/v2/v/vendor/kit/manifests/1"]
+    );
+}
