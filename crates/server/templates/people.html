@@ -27,20 +27,7 @@
   </form>
   </div>
 </div>
-<div class="card">
-  <div class="card-head"><h2>Teams</h2></div>
-  {% if teams.is_empty() %}<p class="empty">No teams.</p>{% else %}
-  <div class="table-wrap"><table><thead><tr><th>Team</th><th>Members</th><th></th></tr></thead><tbody>
-  {% for t in teams %}<tr>
-    <td><b>{{ t.name }}</b></td>
-    <td>{% for mbr in t.members %}<span class="tag">{{ mbr }}</span><button class="link danger" hx-post="/c/teams/{{ t.name|urlencode }}/members" hx-vals='{"user": "{{ mbr }}", "remove": "1"}' hx-target="#people-result">×</button> {% endfor %}
-      <form class="inline" hx-post="/c/teams/{{ t.name|urlencode }}/members" hx-target="#people-result"><select name="user">{% for u in users %}<option>{{ u.name }}</option>{% endfor %}</select><button class="link" type="submit">add</button></form></td>
-    <td class="acts"><button class="link danger" hx-post="/c/teams/{{ t.name|urlencode }}/delete" hx-target="#people-result" hx-confirm="Delete team {{ t.name }} and its grants?">delete</button></td>
-  </tr>{% endfor %}
-  </tbody></table></div>
-  {% endif %}
-  <div class="card-body"><form class="inline" hx-post="/c/teams" hx-target="#people-result"><input name="name" placeholder="team name" required autocomplete="off" autocapitalize="off" spellcheck="false"> <button type="submit">Add team</button></form></div>
-</div>
+{% include "team_card.html" %}
 <div class="card">
   <div class="card-head"><h2>Rights on every repository (*)</h2></div>
   {% if global.is_empty() %}<p class="empty">None.</p>{% else %}

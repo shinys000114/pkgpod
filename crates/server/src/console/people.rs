@@ -17,7 +17,14 @@ pub struct UserRow {
 
 pub struct TeamRow {
     pub name: String,
-    pub members: Vec<String>,
+    /// Its members, and whether each is an admin of it.
+    pub members: Vec<(String, bool)>,
+    /// Whether the viewer changes its members: a server admin, or one
+    /// of its admins.
+    pub manage: bool,
+    /// What it reaches (to those who manage it): a repository, or `*`,
+    /// and the role.
+    pub reaches: Vec<(String, String)>,
 }
 
 #[derive(Template)]
@@ -28,7 +35,79 @@ pub(crate) struct PeoplePage {
     pub(crate) grantable: bool,
     pub(crate) users: Vec<UserRow>,
     pub(crate) teams: Vec<TeamRow>,
+    /// Users to add to a team, picked from a list (a server admin's).
+    pub(crate) pick: Vec<String>,
     pub(crate) global: Vec<GrantRow>,
+}
+
+/// The teams of a user who is not a server admin: theirs, and the
+/// buttons of those they are an admin of.
+#[derive(Template)]
+#[template(path = "teams.html")]
+pub(crate) struct TeamsPage {
+    pub(crate) s: Shell,
+    pub(crate) teams: Vec<TeamRow>,
+    /// None: a team admin names the user to add (the list of users is
+    /// the server admins').
+    pub(crate) pick: Vec<String>,
+}
+
+/// The rows of `teams`, as the viewer `me` sees them (all managed by a
+/// server admin, None).
+fn team_rows(app: &App, teams: Vec<crate::auth::Team>, me: Option<&str>) -> Result<Vec<TeamRow>> {
+    teams
+        .into_iter()
+        .map(|t| {
+            let manage = me.is_none_or(|me| t.admins.iter().any(|a| a == me));
+            let reaches = if manage {
+                app.auth
+                    .team_grants(&t.name)?
+                    .into_iter()
+                    .map(|g| (g.repo, g.role.as_str().to_string()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(TeamRow {
+                members: t
+                    .members
+                    .iter()
+                    .map(|m| (m.clone(), t.admins.contains(m)))
+                    .collect(),
+                name: t.name,
+                manage,
+                reaches,
+            })
+        })
+        .collect()
+}
+
+/// The teams page: a server admin's is Users & teams.
+pub(crate) async fn teams_page(st: St, v: Viewer) -> Response {
+    if v.caller.is_admin() {
+        return Redirect::to("/admin/people").into_response();
+    }
+    let s = v.shell("teams");
+    page(s, teams_page_of(st, v).await)
+}
+
+async fn teams_page_of(State(app): St, v: Viewer) -> Result<Response> {
+    let me = v.s.user.clone();
+    let teams = api::blocking(&app, move |app| {
+        let mine: Vec<_> = app
+            .auth
+            .teams()?
+            .into_iter()
+            .filter(|t| t.members.contains(&me))
+            .collect();
+        team_rows(app, mine, Some(&me))
+    })
+    .await?;
+    Ok(render(&TeamsPage {
+        s: v.shell("teams"),
+        teams,
+        pick: Vec::new(),
+    }))
 }
 
 pub(crate) async fn people_page(st: St, v: Viewer) -> Response {
@@ -65,15 +144,7 @@ async fn people_page_of(State(app): St, v: Viewer) -> Result<Response> {
             created: when(Some(u.created)),
         })
         .collect();
-    let teams: Vec<TeamRow> = app
-        .auth
-        .teams()?
-        .into_iter()
-        .map(|t| TeamRow {
-            name: t.name,
-            members: t.members,
-        })
-        .collect();
+    let teams = team_rows(&app, app.auth.teams()?, None)?;
     let global = app
         .auth
         .grants(Some("*"))?
@@ -86,6 +157,7 @@ async fn people_page_of(State(app): St, v: Viewer) -> Result<Response> {
     Ok(render(&PeoplePage {
         s: v.shell("people"),
         grantable: users.iter().any(|u: &UserRow| !u.admin) || !teams.is_empty(),
+        pick: users.iter().map(|u| u.name.clone()).collect(),
         users,
         teams,
         global,
@@ -154,7 +226,7 @@ pub(crate) async fn team_create(
 ) -> Response {
     let req = api::teams::TeamReq {
         name: form_get(&form, "name").trim().to_string(),
-        admin: None,
+        admin: Some(form_get(&form, "admin").to_string()),
     };
     match api::teams::team_create(State(app), v.who(), Json(req)).await {
         Ok(_) => refresh(),
@@ -169,17 +241,23 @@ pub(crate) async fn team_delete(State(app): St, v: Viewer, Path(team): Path<Stri
     }
 }
 
+/// A change of a team's members: `user` added, taken out (`remove`),
+/// or made an admin of it or a member again (`role`).
 pub(crate) async fn member(
     State(app): St,
     v: Viewer,
     Path(team): Path<String>,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
-    let user = form_get(&form, "user").to_string();
-    let r = if form_get(&form, "remove") == "1" {
-        api::teams::member_remove(State(app), v.who(), Path((team, user))).await
-    } else {
-        api::teams::member_add(State(app), v.who(), Path((team, user))).await
+    use api::teams::{admin_add, admin_remove, member_add, member_remove};
+    let user = form_get(&form, "user").trim().to_string();
+    let at = Path((team, user));
+    let (st, who) = (State(app), v.who());
+    let r = match (form_get(&form, "remove"), form_get(&form, "role")) {
+        ("1", _) => member_remove(st, who, at).await,
+        (_, "admin") => admin_add(st, who, at).await,
+        (_, "member") => admin_remove(st, who, at).await,
+        _ => member_add(st, who, at).await,
     };
     match r {
         Ok(_) => refresh(),

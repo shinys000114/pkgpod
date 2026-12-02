@@ -154,6 +154,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/tokens", post(token_create))
         .route("/c/tokens/{id}/delete", post(token_delete))
         .route("/admin/people", get(people_page))
+        .route("/teams", get(teams_page))
         .route("/c/users", post(user_create))
         .route("/c/users/{user}", post(user_change))
         .route("/c/users/{user}/delete", post(user_delete))

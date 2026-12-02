@@ -1,0 +1,19 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# The teams card: of Users & teams (every team, a server admin's), and of Teams (the viewer's own). #}
+<div class="card">
+  <div class="card-head"><h2>Teams</h2><span class="hint">a team's admins add users to it, take them out and make them admins; repositories' admins give it rights</span></div>
+  {% if teams.is_empty() %}<p class="empty">{% if s.admin %}No teams.{% else %}You are in no team.{% endif %}</p>{% else %}
+  <div class="table-wrap"><table><thead><tr><th>Team</th><th>Members</th><th>Reaches</th><th></th></tr></thead><tbody>
+  {% for t in teams %}<tr>
+    <td><b>{{ t.name }}</b></td>
+    <td>{% for (mbr, adm) in t.members %}<div class="nowrap"><span class="tag">{{ mbr }}</span>{% if *adm %} <span class="tag">admin</span>{% endif %}{% if t.manage %}
+      <button class="link small" hx-post="/c/teams/{{ t.name|urlencode }}/members" hx-vals='{"user": "{{ mbr }}", "role": "{% if *adm %}member{% else %}admin{% endif %}"}' hx-target="#people-result">{% if *adm %}make member{% else %}make admin{% endif %}</button>
+      <button class="link danger small" hx-post="/c/teams/{{ t.name|urlencode }}/members" hx-vals='{"user": "{{ mbr }}", "remove": "1"}' hx-target="#people-result" title="take {{ mbr }} out of {{ t.name }}">×</button>{% endif %}</div>{% endfor %}
+      {% if t.manage %}<form class="inline" hx-post="/c/teams/{{ t.name|urlencode }}/members" hx-target="#people-result">{% if pick.is_empty() %}<input name="user" placeholder="user name" required size="12" autocomplete="off" autocapitalize="off" spellcheck="false">{% else %}<select name="user">{% for u in pick %}<option>{{ u }}</option>{% endfor %}</select>{% endif %}<button class="link" type="submit">add</button></form>{% endif %}</td>
+    <td>{% if t.manage %}{% if t.reaches.is_empty() %}<span class="muted">nothing yet</span>{% else %}{% for (r, role) in t.reaches %}<div>{% if r == "*" %}every repository{% else %}<a href="/r/{{ r }}">{{ r }}</a>{% endif %} <span class="tag">{{ role }}</span></div>{% endfor %}{% endif %}{% endif %}</td>
+    <td class="acts">{% if s.admin %}<button class="link danger" hx-post="/c/teams/{{ t.name|urlencode }}/delete" hx-target="#people-result" hx-confirm="Delete team {{ t.name }} and its grants?">delete</button>{% endif %}</td>
+  </tr>{% endfor %}
+  </tbody></table></div>
+  {% endif %}
+  {% if s.admin %}<div class="card-body"><form class="inline" hx-post="/c/teams" hx-target="#people-result"><input name="name" placeholder="team name" required autocomplete="off" autocapitalize="off" spellcheck="false"> <label>first admin <select name="admin"><option value="">none</option>{% for u in pick %}<option>{{ u }}</option>{% endfor %}</select></label> <button type="submit">Add team</button></form></div>{% endif %}
+</div>
