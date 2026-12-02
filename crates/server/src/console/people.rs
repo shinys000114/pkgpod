@@ -152,17 +152,18 @@ pub(crate) async fn team_create(
     v: Viewer,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
-    let req = api::NameReq {
+    let req = api::teams::TeamReq {
         name: form_get(&form, "name").trim().to_string(),
+        admin: None,
     };
-    match api::team_create(State(app), v.who(), Json(req)).await {
+    match api::teams::team_create(State(app), v.who(), Json(req)).await {
         Ok(_) => refresh(),
         Err(e) => err_part(e),
     }
 }
 
 pub(crate) async fn team_delete(State(app): St, v: Viewer, Path(team): Path<String>) -> Response {
-    match api::team_delete(State(app), v.who(), Path(team)).await {
+    match api::teams::team_delete(State(app), v.who(), Path(team)).await {
         Ok(_) => refresh(),
         Err(e) => err_part(e),
     }
@@ -176,9 +177,9 @@ pub(crate) async fn member(
 ) -> Response {
     let user = form_get(&form, "user").to_string();
     let r = if form_get(&form, "remove") == "1" {
-        api::member_remove(State(app), v.who(), Path((team, user))).await
+        api::teams::member_remove(State(app), v.who(), Path((team, user))).await
     } else {
-        api::member_add(State(app), v.who(), Path((team, user))).await
+        api::teams::member_add(State(app), v.who(), Path((team, user))).await
     };
     match r {
         Ok(_) => refresh(),

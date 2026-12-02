@@ -18,6 +18,7 @@ pub mod logins;
 pub mod openapi;
 pub mod secrets;
 pub(crate) mod storages;
+pub mod teams;
 pub(crate) mod trust;
 
 use std::collections::HashSet;
@@ -547,12 +548,6 @@ pub fn router() -> Router<Arc<App>> {
             axum::routing::patch(user_patch).delete(user_delete),
         )
         .route("/api/v1/users/{user}/locks", delete(logins::user_unlock))
-        .route("/api/v1/teams", get(teams).post(team_create))
-        .route("/api/v1/teams/{team}", delete(team_delete))
-        .route(
-            "/api/v1/teams/{team}/members/{user}",
-            put(member_add).delete(member_remove),
-        )
         .route("/api/v1/tokens", get(tokens).post(token_create))
         .route("/api/v1/tokens/{id}", delete(token_delete))
         .route("/api/v1/trust", get(trust_rules).post(trust_put))
@@ -2252,68 +2247,6 @@ pub(crate) async fn user_delete(
     app.require_admin(&c)?;
     app.auth.delete_user(&user)?;
     app.auth.audit(c.name(), "user delete", &user, "");
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Teams: all for server admins; for others, their own.
-pub(crate) async fn teams(State(app): St, Who(c): Who) -> Result<Json<Value>> {
-    let u = app.require_user(&c)?;
-    let mut all = app.auth.teams()?;
-    if !c.is_admin() {
-        all.retain(|t| t.members.contains(&u.name));
-    }
-    Ok(Json(json!(all)))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct NameReq {
-    pub(crate) name: String,
-}
-
-pub(crate) async fn team_create(
-    State(app): St,
-    Who(c): Who,
-    Json(req): Json<NameReq>,
-) -> Result<StatusCode> {
-    app.require_admin(&c)?;
-    app.auth.create_team(&req.name)?;
-    app.auth.audit(c.name(), "team create", &req.name, "");
-    Ok(StatusCode::CREATED)
-}
-
-pub(crate) async fn team_delete(
-    State(app): St,
-    Who(c): Who,
-    Path(team): Path<String>,
-) -> Result<StatusCode> {
-    app.require_admin(&c)?;
-    app.auth.delete_team(&team)?;
-    app.auth.audit(c.name(), "team delete", &team, "");
-    Ok(StatusCode::NO_CONTENT)
-}
-
-pub(crate) async fn member_add(
-    State(app): St,
-    Who(c): Who,
-    Path((team, user)): Path<(String, String)>,
-) -> Result<StatusCode> {
-    app.require_admin(&c)?;
-    app.auth.set_member(&team, &user, true)?;
-    app.auth
-        .audit(c.name(), "team member", &team, &format!("+{user}"));
-    Ok(StatusCode::NO_CONTENT)
-}
-
-pub(crate) async fn member_remove(
-    State(app): St,
-    Who(c): Who,
-    Path((team, user)): Path<(String, String)>,
-) -> Result<StatusCode> {
-    app.require_admin(&c)?;
-    app.auth.set_member(&team, &user, false)?;
-    app.auth
-        .audit(c.name(), "team member", &team, &format!("-{user}"));
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -885,8 +885,10 @@ pub(super) mod tests {
         app.auth
             .create_user("alice", "a long password", false)
             .unwrap();
-        app.auth.create_team("dev").unwrap();
-        app.auth.set_member("dev", "alice", true).unwrap();
+        app.auth.create_team("dev", None).unwrap();
+        app.auth
+            .change_member("dev", "alice", crate::auth::MemberChange::Join, true)
+            .unwrap();
         app.auth
             .grant("*", "user:alice", crate::auth::Role::Read)
             .unwrap();

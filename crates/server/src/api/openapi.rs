@@ -53,6 +53,11 @@ fn strings() -> Value {
     array(string())
 }
 
+/// A list of names, described.
+fn text_strings(desc: &str) -> Value {
+    json!({"type": "array", "items": string(), "description": desc})
+}
+
 /// Anything JSON.
 fn any(desc: &str) -> Value {
     json!({"description": desc})
@@ -702,8 +707,43 @@ fn schemas() -> Value {
             "Team",
             object(
                 "",
-                vec![("name", string()), ("members", strings())],
-                &["name", "members"],
+                vec![
+                    ("name", string()),
+                    (
+                        "members",
+                        text_strings("Its members, its admins among them."),
+                    ),
+                    (
+                        "admins",
+                        text_strings(
+                            "Those of its members who manage its members and their roles.",
+                        ),
+                    ),
+                ],
+                &["name", "members", "admins"],
+            ),
+        ),
+        (
+            "TeamDetail",
+            object(
+                "A team and what it reaches.",
+                vec![
+                    ("name", string()),
+                    (
+                        "members",
+                        text_strings("Its members, its admins among them."),
+                    ),
+                    ("admins", text_strings("Its admins.")),
+                    (
+                        "grants",
+                        array(object(
+                            "A role the team has on a repository (* for all), given by its admins.",
+                            vec![("repo", string()), ("role", sref("Role"))],
+                            &["repo", "role"],
+                        )),
+                    ),
+                ],
+                &["name", "members", "admins", "grants"],
             ),
         ),
         (
@@ -1531,7 +1571,17 @@ fn schemas() -> Value {
         ),
         (
             "TeamCreate",
-            object("", vec![("name", string())], &["name"]),
+            object(
+                "",
+                vec![
+                    ("name", string()),
+                    (
+                        "admin",
+                        nullable("string", "Its first admin: a user there is."),
+                    ),
+                ],
+                &["name"],
+            ),
         ),
         (
             "TokenCreate",
@@ -1949,15 +1999,21 @@ fn ops() -> Vec<Op> {
             .reply(200, "How many locks were lifted.", json!({"type": "object", "properties": {"user": string(), "unlocked": {"type": "integer"}}, "required": ["user", "unlocked"]})),
         op("get", "/api/v1/teams", "teams", "Teams: all for server admins, the caller's own for others.")
             .reply(200, "The teams.", array(sref("Team"))),
-        op("post", "/api/v1/teams", "team_create", "Create {name} (server admin).")
+        op("post", "/api/v1/teams", "team_create", "Create {name, admin?} (server admin); admin names its first admin.")
             .body("TeamCreate")
             .empty(201, "Created (no body)."),
+        op("get", "/api/v1/teams/{team}", "team_get", "A team with what it reaches, its grants (server admins and the team's admins).")
+            .reply(200, "The team.", sref("TeamDetail")),
         op("delete", "/api/v1/teams/{team}", "team_delete", "Delete a team (server admin).")
             .empty(204, "Deleted."),
-        op("put", "/api/v1/teams/{team}/members/{user}", "member_add", "Add a member (server admin).")
-            .empty(204, "Added."),
-        op("delete", "/api/v1/teams/{team}/members/{user}", "member_remove", "Remove a member (server admin).")
-            .empty(204, "Removed."),
+        op("put", "/api/v1/teams/{team}/members/{user}", "member_add", "Add a user there is as a member (server admins and the team's admins); one in the team keeps their role. A team's admin changes it with a password, a session or a token of role admin naming no repository.")
+            .empty(204, "Added, or in it already."),
+        op("delete", "/api/v1/teams/{team}/members/{user}", "member_remove", "Take a member out, an admin too (server admins and the team's admins; its last admin: server admins only).")
+            .empty(204, "Removed, or not in it."),
+        op("put", "/api/v1/teams/{team}/admins/{user}", "admin_add", "Make a user an admin of the team, adding them if not in it (server admins and the team's admins).")
+            .empty(204, "An admin of it."),
+        op("delete", "/api/v1/teams/{team}/admins/{user}", "admin_remove", "Make an admin of the team a member again (server admins and the team's admins; its last admin: server admins only).")
+            .empty(204, "A member of it."),
         op("get", "/api/v1/tokens", "tokens", "The caller's tokens (?all=1: everyone's, server admin); not to a token limited to repositories, of role read, or given by a trust rule.")
             .query("all", string(), "Everyone's tokens (server admin); any value counts.")
             .reply(200, "The tokens.", array(sref("Token"))),
@@ -2181,7 +2237,11 @@ mod tests {
     /// routers.
     fn routed() -> BTreeSet<(String, String, String)> {
         let mut out = BTreeSet::new();
-        for src in [include_str!("mod.rs"), include_str!("secrets.rs")] {
+        for src in [
+            include_str!("mod.rs"),
+            include_str!("secrets.rs"),
+            include_str!("teams.rs"),
+        ] {
             routes_of(src, &mut out);
         }
         out
@@ -2325,6 +2385,7 @@ mod tests {
                             "republish"
                                 | "plan_apply"
                                 | "member_add"
+                                | "admin_add"
                                 | "key_default"
                                 | "sync"
                                 | "job_cancel"

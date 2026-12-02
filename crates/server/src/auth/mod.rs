@@ -81,7 +81,31 @@ pub struct User {
 #[derive(Debug, Clone, Serialize)]
 pub struct Team {
     pub name: String,
+    /// Its members, its admins among them.
     pub members: Vec<String>,
+    /// Those of its members who manage it: its members and their roles.
+    pub admins: Vec<String>,
+}
+
+/// What a member is to a team.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamRole {
+    Member,
+    /// Manages the team's members and their roles.
+    Admin,
+}
+
+/// A change of a team's members ([`Auth::change_member`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberChange {
+    /// In the team as a member; one in it already keeps their role.
+    Join,
+    /// Out of the team, an admin of it too.
+    Leave,
+    /// An admin of the team, put in it if not yet.
+    Admin,
+    /// A member of the team, no longer an admin; must be in it.
+    Unadmin,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1274,20 +1298,46 @@ impl Auth {
     // ---- teams ----
 
     pub fn teams(&self) -> Result<Vec<Team>> {
+        self.teams_named(None)
+    }
+
+    /// The team named `name`.
+    pub fn team(&self, name: &str) -> Result<Team> {
+        self.teams_named(Some(name))?
+            .pop()
+            .ok_or_else(|| Error::NotFound(format!("no team {name}")))
+    }
+
+    fn teams_named(&self, name: Option<&str>) -> Result<Vec<Team>> {
+        const COLS: &str = "SELECT t.name,
+                (SELECT group_concat(u.name, ' ') FROM team_members m
+                   JOIN users u ON u.id = m.user WHERE m.team = t.id),
+                (SELECT group_concat(u.name, ' ') FROM team_members m
+                   JOIN users u ON u.id = m.user WHERE m.team = t.id AND m.role = 'admin')
+             FROM teams t";
+        // A statement each, which SQLite plans with its index.
+        let (q, p): (String, Vec<&str>) = match name {
+            Some(n) => (format!("{COLS} WHERE t.name = ?1"), vec![n]),
+            None => (format!("{COLS} ORDER BY t.name"), vec![]),
+        };
         Ok(self.db.read(|c| {
-            let mut st = c.prepare(
-                "SELECT t.name, (SELECT group_concat(u.name, ' ') FROM team_members m JOIN users u ON u.id = m.user WHERE m.team = t.id)
-                 FROM teams t ORDER BY t.name",
-            )?;
+            let mut st = c.prepare_cached(&q)?;
+            let names = |m: Option<String>| {
+                let mut v: Vec<String> = m
+                    .unwrap_or_default()
+                    .split(' ')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                v.sort();
+                v
+            };
             let v = st
-                .query_map([], |r| {
-                    let m: Option<String> = r.get(1)?;
-                    let mut members: Vec<String> =
-                        m.unwrap_or_default().split(' ').filter(|s| !s.is_empty()).map(String::from).collect();
-                    members.sort();
+                .query_map(rusqlite::params_from_iter(p), |r| {
                     Ok(Team {
                         name: r.get(0)?,
-                        members,
+                        members: names(r.get(1)?),
+                        admins: names(r.get(2)?),
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1295,17 +1345,53 @@ impl Auth {
         })?)
     }
 
-    pub fn create_team(&self, name: &str) -> Result<()> {
-        check_user_name(name)?;
-        self.db
-            .write(|tx| {
-                tx.execute(
-                    "INSERT INTO teams (name, created) VALUES (?1, ?2)",
-                    params![name, now()],
+    /// What user `user` (an id) is to team `team`: nothing when not in
+    /// it.
+    pub fn team_role(&self, team: &str, user: i64) -> Result<Option<TeamRole>> {
+        self.db.read(|c| {
+            let t = team_id(c, team)?;
+            let role: Option<String> = c
+                .query_row(
+                    "SELECT role FROM team_members WHERE team = ?1 AND user = ?2",
+                    params![t, user],
+                    |r| r.get(0),
                 )
-            })
+                .optional()?;
+            Ok(role.map(|r| match r.as_str() {
+                "admin" => TeamRole::Admin,
+                _ => TeamRole::Member,
+            }))
+        })
+    }
+
+    /// Team `team`'s grants: what it reaches, a repository or `*` and
+    /// the role on it, by repository name.
+    pub fn team_grants(&self, team: &str) -> Result<Vec<Grant>> {
+        Ok(self
+            .grants(None)?
+            .into_iter()
+            .filter(|g| g.subject.strip_prefix("team:") == Some(team))
+            .collect())
+    }
+
+    /// Makes team `name`, with `admin` as its first admin if given.
+    pub fn create_team(&self, name: &str, admin: Option<&str>) -> Result<()> {
+        check_user_name(name)?;
+        self.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO teams (name, created) VALUES (?1, ?2)",
+                params![name, now()],
+            )
             .map_err(|e| unique(e, &format!("team {name} exists")))?;
-        Ok(())
+            if let Some(a) = admin {
+                let u = user_id(tx, a)?;
+                tx.execute(
+                    "INSERT INTO team_members (team, user, role) VALUES (?1, ?2, 'admin')",
+                    params![tx.last_insert_rowid(), u],
+                )?;
+            }
+            Ok::<_, Error>(())
+        })
     }
 
     pub fn delete_team(&self, name: &str) -> Result<()> {
@@ -1318,29 +1404,81 @@ impl Auth {
         Ok(())
     }
 
-    pub fn set_member(&self, team: &str, user: &str, member: bool) -> Result<()> {
-        let u = self.user(user)?;
-        let t: i64 = self
-            .db
-            .read(|c| {
-                c.query_row("SELECT id FROM teams WHERE name = ?1", [team], |r| r.get(0))
-                    .optional()
-            })?
-            .ok_or_else(|| Error::NotFound(format!("no team {team}")))?;
+    /// Changes `user`'s place in team `team`, in one write with the
+    /// check: the team's last admin is taken away (out, or made a
+    /// member) only `by_server_admin`. Returns what changed, as its
+    /// audit row says it (`+dev`, `-dev`, `+dev admin`, `dev admin`,
+    /// `dev member`), or nothing when nothing did.
+    pub fn change_member(
+        &self,
+        team: &str,
+        user: &str,
+        change: MemberChange,
+        by_server_admin: bool,
+    ) -> Result<Option<String>> {
+        use MemberChange::*;
         self.db.write(|tx| {
-            if member {
-                tx.execute(
-                    "INSERT OR IGNORE INTO team_members (team, user) VALUES (?1, ?2)",
-                    params![t, u.id],
+            let t = team_id(tx, team)?;
+            let u = user_id(tx, user)?;
+            let role: Option<String> = tx
+                .query_row(
+                    "SELECT role FROM team_members WHERE team = ?1 AND user = ?2",
+                    params![t, u],
+                    |r| r.get(0),
                 )
-            } else {
-                tx.execute(
-                    "DELETE FROM team_members WHERE team = ?1 AND user = ?2",
-                    params![t, u.id],
-                )
+                .optional()?;
+            let admin = role.as_deref() == Some("admin");
+            if admin && matches!(change, Leave | Unadmin) && !by_server_admin {
+                let admins: i64 = tx.query_row(
+                    "SELECT count(*) FROM team_members WHERE team = ?1 AND role = 'admin'",
+                    [t],
+                    |r| r.get(0),
+                )?;
+                if admins == 1 {
+                    return Err(Error::Forbidden(format!(
+                        "{user} is the last admin of team {team}: only a server admin takes that away"
+                    )));
+                }
             }
-        })?;
-        Ok(())
+            let set = |role: &str| {
+                tx.execute(
+                    "INSERT INTO team_members (team, user, role) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (team, user) DO UPDATE SET role = excluded.role",
+                    params![t, u, role],
+                )
+            };
+            Ok(match (change, role.is_some(), admin) {
+                (Join, false, _) => {
+                    set("member")?;
+                    Some(format!("+{user}"))
+                }
+                (Leave, true, _) => {
+                    tx.execute(
+                        "DELETE FROM team_members WHERE team = ?1 AND user = ?2",
+                        params![t, u],
+                    )?;
+                    Some(format!("-{user}"))
+                }
+                (Admin, false, _) => {
+                    set("admin")?;
+                    Some(format!("+{user} admin"))
+                }
+                (Admin, true, false) => {
+                    set("admin")?;
+                    Some(format!("{user} admin"))
+                }
+                (Unadmin, false, _) => {
+                    return Err(Error::NotFound(format!("{user} is not in team {team}")));
+                }
+                (Unadmin, true, true) => {
+                    set("member")?;
+                    Some(format!("{user} member"))
+                }
+                (Join, true, _) | (Leave, false, _) | (Admin, true, true) | (Unadmin, true, false) => {
+                    None
+                }
+            })
+        })
     }
 
     // ---- grants ----
@@ -1649,6 +1787,20 @@ fn grant_repo(tx: &rusqlite::Transaction, repo: &str) -> Result<Option<i64>> {
         .ok_or_else(|| Error::NotFound(format!("no repository {repo}")))
 }
 
+/// The id of team `team` as `c` finds it.
+fn team_id(c: &rusqlite::Connection, team: &str) -> Result<i64> {
+    c.query_row("SELECT id FROM teams WHERE name = ?1", [team], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| Error::NotFound(format!("no team {team}")))
+}
+
+/// The id of user `user` as `c` finds it.
+fn user_id(c: &rusqlite::Connection, user: &str) -> Result<i64> {
+    c.query_row("SELECT id FROM users WHERE name = ?1", [user], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| Error::NotFound(format!("no user {user}")))
+}
+
 fn unique(e: rusqlite::Error, msg: &str) -> Error {
     match e {
         rusqlite::Error::SqliteFailure(f, _)
@@ -1688,6 +1840,108 @@ mod tests {
             Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
         })
         .unwrap()
+    }
+
+    /// Each change of a team's members says what it did, and a change
+    /// that did nothing says nothing: joining keeps an admin's role,
+    /// leaving is of one in the team, a first admin comes with the team.
+    #[test]
+    fn teams_member_changes_say_what_they_did() {
+        use MemberChange::*;
+        let (_d, a) = auth();
+        for u in ["hello", "dev"] {
+            a.create_user(u, "password1", false).unwrap();
+        }
+        assert!(matches!(
+            a.create_team("acme", Some("nobody")),
+            Err(Error::NotFound(_))
+        ));
+        assert!(a.teams().unwrap().is_empty(), "made with its admin or not");
+        a.create_team("acme", Some("hello")).unwrap();
+        let hello = a.user("hello").unwrap().id;
+        let dev = a.user("dev").unwrap().id;
+        assert_eq!(a.team_role("acme", hello).unwrap(), Some(TeamRole::Admin));
+        let did = |u: &str, c: MemberChange| a.change_member("acme", u, c, false).unwrap();
+        assert_eq!(did("dev", Join).as_deref(), Some("+dev"));
+        assert_eq!(did("dev", Join), None);
+        assert_eq!(did("dev", Admin).as_deref(), Some("dev admin"));
+        assert_eq!(did("dev", Admin), None);
+        assert_eq!(did("dev", Join), None, "an admin stays one");
+        assert_eq!(a.team_role("acme", dev).unwrap(), Some(TeamRole::Admin));
+        assert_eq!(did("dev", Unadmin).as_deref(), Some("dev member"));
+        assert_eq!(did("dev", Unadmin), None);
+        assert_eq!(did("dev", Leave).as_deref(), Some("-dev"));
+        assert_eq!(did("dev", Leave), None);
+        assert_eq!(a.team_role("acme", dev).unwrap(), None);
+        assert_eq!(did("dev", Admin).as_deref(), Some("+dev admin"));
+        let t = a.team("acme").unwrap();
+        let both = vec!["dev".to_string(), "hello".to_string()];
+        assert_eq!((t.members, t.admins), (both.clone(), both));
+        for (team, user, said) in [
+            ("acme", "nobody", "no user nobody"),
+            ("nosuch", "dev", "no team nosuch"),
+        ] {
+            let e = a.change_member(team, user, Join, true).unwrap_err();
+            assert_eq!(e.to_string(), said);
+        }
+        a.change_member("acme", "dev", Leave, true).unwrap();
+        let e = a.change_member("acme", "dev", Unadmin, true).unwrap_err();
+        assert_eq!(e.to_string(), "dev is not in team acme");
+        assert!(matches!(
+            a.team_role("nosuch", dev),
+            Err(Error::NotFound(_))
+        ));
+    }
+
+    /// The last admin of a team is taken away (out, or made a member)
+    /// by a server admin only; with another admin, by a team admin too.
+    #[test]
+    fn teams_the_last_admin_is_a_server_admins_to_take_away() {
+        use MemberChange::*;
+        let (_d, a) = auth();
+        for u in ["hello", "dev"] {
+            a.create_user(u, "password1", false).unwrap();
+        }
+        a.create_team("acme", Some("hello")).unwrap();
+        for c in [Leave, Unadmin] {
+            let e = a.change_member("acme", "hello", c, false).unwrap_err();
+            let said = "hello is the last admin of team acme: only a server admin takes that away";
+            assert!(matches!(&e, Error::Forbidden(m) if m == said), "{e}");
+        }
+        assert_eq!(a.team("acme").unwrap().admins, ["hello"]);
+        a.change_member("acme", "dev", Admin, false).unwrap();
+        a.change_member("acme", "hello", Unadmin, false).unwrap();
+        assert!(a.change_member("acme", "dev", Leave, false).is_err());
+        a.change_member("acme", "dev", Leave, true).unwrap();
+        let t = a.team("acme").unwrap();
+        assert_eq!((t.members, t.admins), (vec!["hello".to_string()], vec![]));
+    }
+
+    /// What a team reaches: its grants, on a repository or on all, and
+    /// no other subject's.
+    #[test]
+    fn teams_what_a_team_reaches_is_its_grants() {
+        let (_d, a) = auth();
+        a.create_user("hello", "password1", false).unwrap();
+        a.create_team("acme", None).unwrap();
+        a.create_team("ci", None).unwrap();
+        repo(&a, "web");
+        repo(&a, "tools");
+        a.grant("web", "team:acme", Role::Write).unwrap();
+        a.grant("*", "team:acme", Role::Read).unwrap();
+        a.grant("tools", "team:ci", Role::Admin).unwrap();
+        a.grant("tools", "user:hello", Role::Admin).unwrap();
+        let reach: Vec<(String, Role)> = a
+            .team_grants("acme")
+            .unwrap()
+            .into_iter()
+            .map(|g| (g.repo, g.role))
+            .collect();
+        let want = [
+            ("*".to_string(), Role::Read),
+            ("web".to_string(), Role::Write),
+        ];
+        assert_eq!(reach, want);
     }
 
     /// A token's row says how it was made, and its role what `write`
@@ -1791,7 +2045,7 @@ mod tests {
         use Visibility::*;
         let (_d, a) = auth();
         a.create_user("dev", "password2", false).unwrap();
-        a.create_team("ci").unwrap();
+        a.create_team("ci", None).unwrap();
         let old = repo(&a, "hello");
         a.grant("hello", "user:dev", Role::Admin).unwrap();
         a.grant("hello", "user:dev", Role::Write).unwrap();
@@ -1844,8 +2098,9 @@ mod tests {
         a.create_user("root", "password1", true).unwrap();
         a.create_user("dev", "password2", false).unwrap();
         a.create_user("ops", "password3", false).unwrap();
-        a.create_team("ci").unwrap();
-        a.set_member("ci", "ops", true).unwrap();
+        a.create_team("ci", None).unwrap();
+        a.change_member("ci", "ops", MemberChange::Join, true)
+            .unwrap();
         repo(&a, "ppa");
         a.grant("ppa", "user:dev", Role::Write).unwrap();
         a.grant("*", "team:ci", Role::Read).unwrap();
