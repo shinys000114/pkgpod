@@ -12,7 +12,7 @@ use pkgpod_engine::cache::{CacheKind, CacheRow, Commit};
 use pkgpod_engine::format::{NoSigner, OpSpec};
 use pkgpod_engine::settings::Field;
 use pkgpod_engine::tree::{Edit, Entry};
-use pkgpod_engine::{Cx, Engine, Error, Format, Item, Kind, NewRepo, PublishCx, Upload};
+use pkgpod_engine::{Cx, Engine, Error, Format, Item, Kind, NewRepo, PublishCx, Trust, Upload};
 use serde_json::{Value, json};
 
 struct Toy;
@@ -964,6 +964,88 @@ fn schema_addr_trusted_and_upstream_secrets_go_with_the_repository() {
         e.set_addr_trusted("px", true),
         Err(Error::NotFound(_))
     ));
+}
+
+/// The trust in an address fetched from follows who set it, written
+/// with it: a server admin's is trusted, anyone else's is not, and one
+/// left as it was (written another way too, or other settings changed)
+/// keeps its trust, whoever saves the repository (A24, A24b). A mark
+/// sets it whatever changed.
+#[test]
+fn addr_trust_follows_who_set_the_address() {
+    let (_d, e) = engine();
+    let trusted = |name: &str| e.addr_trusted(e.repo(name).unwrap().id).unwrap();
+    let new = |name: &str, kind, settings| NewRepo {
+        name: name.into(),
+        format: "toy".into(),
+        kind,
+        storage: None,
+        settings,
+    };
+    // Made: as the maker is.
+    proxy(&e, "px");
+    assert!(!trusted("px"), "the engine's own make trusts nothing");
+    let up = json!({"upstream": "https://up.example.org/"});
+    e.create_repo_as(new("pa", Kind::Proxy, up), "admin", Trust::Admin)
+        .unwrap();
+    assert!(trusted("pa"));
+    let m = json!({"source": "rsync://mirror.example.org/toy/"});
+    e.create_repo_as(new("m", Kind::Mirror, m), "admin", Trust::Admin)
+        .unwrap();
+    assert!(trusted("m"));
+
+    // pa: (patch, who, trusted after).
+    let other = json!({"upstream": "https://other.example.org/"});
+    for (patch, who, want) in [
+        // Left as it was: kept, whoever saves.
+        (json!({"metadata_minutes": 5}), Trust::Other, true),
+        (
+            json!({"upstream": "HTTPS://Up.Example.org:443"}),
+            Trust::Other,
+            true,
+        ),
+        // Changed by anyone else: not trusted.
+        (other.clone(), Trust::Other, false),
+        // A server admin saves other settings, or the same address: no
+        // trust given (A24b).
+        (json!({"metadata_minutes": 6}), Trust::Admin, false),
+        (other.clone(), Trust::Admin, false),
+        // A server admin's mark, the address unchanged.
+        (json!({}), Trust::Set(true), true),
+        // Changed by anyone else again; then by a server admin.
+        (
+            json!({"upstream": "https://up.example.org/"}),
+            Trust::Other,
+            false,
+        ),
+        (other.clone(), Trust::Admin, true),
+        (json!({}), Trust::Set(false), false),
+    ] {
+        e.update_settings_as("pa", &patch, who).unwrap();
+        assert_eq!(trusted("pa"), want, "{patch} by {who:?}");
+    }
+    // A patch refused changes nothing.
+    e.update_settings_as("pa", &json!({}), Trust::Set(true))
+        .unwrap();
+    let bad = json!({"upstream": "ftp://up.example.org/"});
+    e.update_settings_as("pa", &bad, Trust::Other).unwrap_err();
+    assert!(trusted("pa"));
+    // update_settings is anyone else's.
+    e.update_settings("pa", &json!({"upstream": "https://up.example.org/"}))
+        .unwrap();
+    assert!(!trusted("pa"));
+
+    // A mirror's source alike; its other settings are no address.
+    e.update_settings("m", &json!({"greeting": "hi"})).unwrap();
+    assert!(trusted("m"));
+    let other = json!({"source": "mirror.example.org::toy/b"});
+    e.update_settings("m", &other).unwrap();
+    assert!(!trusted("m"));
+    e.update_settings_as("m", &other, Trust::Admin).unwrap();
+    assert!(!trusted("m"));
+    let back = json!({"source": "rsync://mirror.example.org/toy/"});
+    e.update_settings_as("m", &back, Trust::Admin).unwrap();
+    assert!(trusted("m"));
 }
 
 /// What fetch `seq` of `body` at `path` brings (`Miss`: a 404).

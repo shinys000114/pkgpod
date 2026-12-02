@@ -940,11 +940,14 @@ pub(super) mod tests {
             settings: json!({"upstream": "http://127.0.0.1:9/", "visibility": "internal"}),
         };
         let prox = app.engine.create_repo(n, "test").unwrap();
-        // Its address set by a server admin, changed once (the rows are
-        // the second upstream's).
-        app.engine.set_addr_trusted("prox", true).unwrap();
+        // Its address changed once (the rows are the second upstream's),
+        // by a server admin.
         app.engine
-            .update_settings("prox", &json!({"upstream": "http://127.0.0.1:10/"}))
+            .update_settings_as(
+                "prox",
+                &json!({"upstream": "http://127.0.0.1:10/"}),
+                pkgpod_engine::Trust::Admin,
+            )
             .unwrap();
         let (sha, size) = prox.store().put_bytes(b"cached").unwrap();
         let row = |path: &str, sha256: Option<Digest>, kind| pkgpod_engine::cache::CacheRow {

@@ -55,6 +55,44 @@ pub struct NewRepo {
     pub settings: Value,
 }
 
+/// What a repository made, or a change of its settings, makes of the
+/// trust in the addresses it fetches from (a mirror's `source`, a
+/// proxy's `upstream`): a trusted one's host may be on an internal
+/// network. The trust follows who set the address, not who saved the
+/// repository last: an address left as it was keeps its trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// A server admin's: an address set is trusted.
+    Admin,
+    /// Anyone else's: an address set is not.
+    Other,
+    /// Trusted, or not, whether the address changed or not: a server
+    /// admin's mark of the address as it is, a change taken back.
+    Set(bool),
+}
+
+impl Trust {
+    /// The trust after a change of an address that was trusted
+    /// (`was`), the address `changed` or not.
+    fn after(self, changed: bool, was: bool) -> bool {
+        match self {
+            Trust::Set(t) => t,
+            _ if !changed => was,
+            Trust::Admin => true,
+            Trust::Other => false,
+        }
+    }
+}
+
+/// Whether `f` holds an address fetched from, whose trust is kept
+/// ([`Trust`]): a mirror's source, a proxy's upstream.
+fn fetched_from(f: &Field) -> bool {
+    matches!(
+        f.addr,
+        Some(Use::MirrorSource { .. } | Use::ProxyUpstream { .. })
+    )
+}
+
 /// A change computed but not applied: what it would do.
 #[derive(Debug, Clone, Serialize)]
 pub struct Plan {
@@ -343,7 +381,15 @@ impl Engine {
         Ok(self.fill(r))
     }
 
+    /// Makes a repository, the addresses it fetches from not trusted
+    /// ([`Engine::create_repo_as`]).
     pub fn create_repo(&self, n: NewRepo, actor: &str) -> Result<RepoInfo> {
+        self.create_repo_as(n, actor, Trust::Other)
+    }
+
+    /// Makes a repository, the addresses it fetches from trusted as
+    /// `trust` says.
+    pub fn create_repo_as(&self, n: NewRepo, actor: &str, trust: Trust) -> Result<RepoInfo> {
         check_name("repository", &n.name)?;
         if n.name == "v2" {
             // /v2/ is the OCI registry's at a host root.
@@ -386,9 +432,10 @@ impl Engine {
                 // raised it.
                 let deleted = self.deleted_id.load(Ordering::Acquire);
                 tx.execute(
-                    "INSERT INTO repos (id, name, format, kind, storage, settings, created)
+                    "INSERT INTO repos (id, name, format, kind, storage, settings, created,
+                                        addr_trusted)
                      VALUES (max(?7, (SELECT ifnull(max(id), 0) FROM repos)) + 1,
-                             ?1, ?2, ?3, ?4, ?5, ?6)",
+                             ?1, ?2, ?3, ?4, ?5, ?6, ?8)",
                     params![
                         n.name,
                         n.format,
@@ -396,7 +443,8 @@ impl Engine {
                         storage,
                         settings.to_string(),
                         now(),
-                        deleted
+                        deleted,
+                        trust.after(true, false)
                     ],
                 )
             })
@@ -457,8 +505,18 @@ impl Engine {
         settings::read(&fields, settings)
     }
 
-    /// Changes settings: fields in `patch` replace the stored ones.
+    /// Changes settings: fields in `patch` replace the stored ones. An
+    /// address fetched from that changes is not trusted after
+    /// ([`Engine::update_settings_as`]).
     pub fn update_settings(&self, name: &str, patch: &Value) -> Result<RepoInfo> {
+        self.update_settings_as(name, patch, Trust::Other)
+    }
+
+    /// Changes settings: fields in `patch` replace the stored ones. The
+    /// addresses fetched from are trusted after as `trust` says, written
+    /// with the settings: no fetch sees a new address with the trust of
+    /// the one before.
+    pub fn update_settings_as(&self, name: &str, patch: &Value, trust: Trust) -> Result<RepoInfo> {
         let r = self.repo(name)?;
         let fields = self.fields(&r.format, r.kind)?;
         mirror_only(&fields, r.kind, patch)?;
@@ -468,25 +526,28 @@ impl Engine {
             self.format(&r.format)?.check_settings(r.kind, &s, &addrs)?;
         }
         self.db.write(|tx| {
+            let (was, trusted): (String, bool) = tx.query_row(
+                "SELECT settings, addr_trusted FROM repos WHERE id = ?1",
+                [r.id],
+                |x| Ok((x.get(0)?, x.get(1)?)),
+            )?;
+            let was: Value = serde_json::from_str(&was).unwrap_or(Value::Null);
+            // Addresses are kept in their normal form: the same address
+            // written another way is no change of it.
+            let changed = |f: &Field| was.get(f.name) != s.get(f.name);
             // Another upstream: a fetch sent to the one before is not
             // kept after this (see cache_commit). What is kept stays;
             // the caller forgets it.
-            if r.kind == Kind::Proxy {
-                let was: String =
-                    tx.query_row("SELECT settings FROM repos WHERE id = ?1", [r.id], |x| {
-                        x.get(0)
-                    })?;
-                let was: Value = serde_json::from_str(&was).unwrap_or(Value::Null);
-                if was.get("upstream") != s.get("upstream") {
-                    tx.execute(
-                        "UPDATE repos SET upstream_gen = upstream_gen + 1 WHERE id = ?1",
-                        [r.id],
-                    )?;
-                }
+            if r.kind == Kind::Proxy && was.get("upstream") != s.get("upstream") {
+                tx.execute(
+                    "UPDATE repos SET upstream_gen = upstream_gen + 1 WHERE id = ?1",
+                    [r.id],
+                )?;
             }
+            let address_changed = fields.iter().any(|f| fetched_from(f) && changed(f));
             tx.execute(
-                "UPDATE repos SET settings = ?1 WHERE id = ?2",
-                params![s.to_string(), r.id],
+                "UPDATE repos SET settings = ?1, addr_trusted = ?2 WHERE id = ?3",
+                params![s.to_string(), trust.after(address_changed, trusted), r.id],
             )
         })?;
         self.bump();
