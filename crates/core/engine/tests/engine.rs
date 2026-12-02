@@ -97,6 +97,10 @@ impl Format for Toy {
             extra: path.into(),
         })
     }
+    /// A package's name lower-case: `Foo` and `foo` are one package.
+    fn name_key(&self, name: &str) -> Option<String> {
+        Some(name.to_ascii_lowercase())
+    }
 }
 
 /// Another format, of hosted repositories that take nothing.
@@ -1681,4 +1685,55 @@ fn group_check_takes_an_imported_list_as_it_is_read() {
     let n = new_repo("og", "other", Kind::Group, json!({"members": ["o"]}));
     let err = e.create_repo_imported(n, "import").unwrap_err().to_string();
     assert_eq!(err, "other repositories have no groups (yet): toy");
+}
+
+/// The names rows of repository `repo`: (name, first, origin), by name.
+fn names(e: &Engine, repo: &str) -> Vec<(String, i64, String)> {
+    let id = e.repo(repo).unwrap().id;
+    e.db()
+        .read(|c| {
+            c.prepare("SELECT name, first, origin FROM names WHERE repo = ?1 ORDER BY name")?
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap()
+}
+
+/// Its names alone.
+fn held(e: &Engine, repo: &str) -> Vec<String> {
+    names(e, repo).into_iter().map(|n| n.0).collect()
+}
+
+/// Every name a hosted repository's versions hold is recorded, by the
+/// format's key of it (`Foo` and `foo` one), from the first version that
+/// holds it on: a package removed, and a rollback to before it was
+/// there, leave it recorded, its first time kept. A name held again is
+/// not recorded again. A proxy and a mirror record none.
+#[test]
+fn names_a_hosted_repository_keeps_every_name_it_held() {
+    let (_d, e) = engine();
+    hosted(&e, "h");
+    assert!(held(&e, "h").is_empty());
+    upload(&e, "h", "a/Foo_1.0", "foo 1");
+    upload(&e, "h", "a/bar_1.0", "bar 1");
+    let first = names(&e, "h");
+    assert_eq!(held(&e, "h"), ["bar", "foo"]);
+    assert!(first.iter().all(|n| n.1 > 0 && n.2.is_empty()), "{first:?}");
+    // Removed, the name stays held.
+    let plan = e.plan_remove("h", &["a/Foo_1.0".into()], "test").unwrap();
+    e.apply(&plan, "test").unwrap();
+    assert!(e.catalog_rows("h").unwrap().iter().all(|c| c.name != "Foo"));
+    assert_eq!(names(&e, "h"), first);
+    // Back to before either was there, then foo again, as another
+    // spelling: the same name, its first time as it was.
+    let plan = e.plan_rollback("h", 1, "test").unwrap();
+    e.apply(&plan, "test").unwrap();
+    assert!(e.catalog_rows("h").unwrap().is_empty());
+    upload(&e, "h", "b/foo_2.0", "foo 2");
+    assert_eq!(names(&e, "h"), first);
+    // A proxy and a mirror hold none.
+    proxy(&e, "px");
+    let m = new_repo("m", "toy", Kind::Mirror, json!({}));
+    e.create_repo(m, "test").unwrap();
+    assert!(held(&e, "px").is_empty() && held(&e, "m").is_empty());
 }

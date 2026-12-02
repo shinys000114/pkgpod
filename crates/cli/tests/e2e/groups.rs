@@ -1458,3 +1458,89 @@ fn group_search_pages_after_the_merge() {
         assert_eq!(got, (200, Some("no-cache".into())), "cargo HEAD {q}");
     }
 }
+
+/// The names repository `repo` holds, as the server keeps them: (name,
+/// origin), by name.
+fn names_of(s: &Server, repo: &str) -> Vec<(String, String)> {
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let mut st = c
+        .prepare(
+            "SELECT n.name, n.origin FROM names n JOIN repos r ON r.id = n.repo
+             WHERE r.name = ?1 ORDER BY n.name",
+        )
+        .unwrap();
+    st.query_map([repo], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// `names` as [`names_of`] gives them, each of `origin`.
+fn names_from(names: &[&str], origin: &str) -> Vec<(String, String)> {
+    names
+        .iter()
+        .map(|n| (n.to_string(), origin.to_string()))
+        .collect()
+}
+
+/// Publishes npm package `name` 1.0.0 to `repo` with write token `w`.
+fn npm_publish(s: &Server, w: &str, repo: &str, name: &str) {
+    let tgz = format!("{name} 1.0.0").into_bytes();
+    let file = format!("{}-1.0.0.tgz", name.rsplit('/').next().unwrap());
+    let doc = json!({
+        "name": name,
+        "versions": {"1.0.0": {"name": name, "version": "1.0.0"}},
+        "dist-tags": {"latest": "1.0.0"},
+        "_attachments": {file: {"data": b64(&tgz), "length": tgz.len()}},
+    });
+    let url = s.url(&format!("/{repo}/{}", name.replace('/', "%2f")));
+    let r = reqwest::blocking::Client::new()
+        .put(url)
+        .bearer_auth(w)
+        .json(&doc)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201, "{name}: {}", r.text().unwrap());
+}
+
+/// A hosted repository keeps every name it has held, by its format's
+/// key of it (a scope with an npm package's name, a crate's name lower
+/// case with `-` as `_`): a package removed, and a rollback to before
+/// it was published, leave it held.
+#[test]
+fn names_a_hosted_repository_keeps_every_name_it_held() {
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create js -f npm
+         repo create crates -f cargo",
+    );
+    let w = cli_token(&s, "w --repos js,crates --write");
+    npm_publish(&s, &w, "js", "hello");
+    npm_publish(&s, &w, "js", "@acme/hello");
+    let held = names_from(&["@acme/hello", "hello"], "");
+    assert_eq!(names_of(&s, "js"), held);
+    cli_ok(&s, "rm js hello -y");
+    assert_eq!(names_of(&s, "js"), held, "removed");
+    cli_ok(&s, "rollback js 1 -y");
+    assert!(
+        s.json(&["repo", "packages", "js"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(names_of(&s, "js"), held, "rolled back");
+    if !have("tar") {
+        return;
+    }
+    let body = crate_publish_body(&s.dir.path().join("crates"), "Hello-World", "1.0.0");
+    let r = reqwest::blocking::Client::new()
+        .put(s.url("/crates/api/v1/crates/new"))
+        .header("authorization", &w)
+        .body(body)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().unwrap());
+    assert_eq!(names_of(&s, "crates"), names_from(&["hello_world"], ""));
+}

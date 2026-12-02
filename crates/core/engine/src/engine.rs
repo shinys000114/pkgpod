@@ -837,6 +837,11 @@ impl Engine {
                 "INSERT OR REPLACE INTO catalog (repo, path, name, version, extra, sha256, size, added)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
+            // Every name it holds, from the first version that has it
+            // on: a package removed, rolled back or cleaned up away
+            // stays held (see the names table).
+            let mut held =
+                tx.prepare_cached("INSERT OR IGNORE INTO names (repo, name, first) VALUES (?1, ?2, ?3)")?;
             for c in &changes {
                 del.execute(params![r.id, c.path])?;
                 if let Some(e) = &c.new
@@ -849,6 +854,9 @@ impl Engine {
                     ins.execute(params![
                         r.id, c.path, it.name, it.version, it.extra, sha, size, created
                     ])?;
+                    if let Some(key) = f.name_key(&it.name).filter(|k| !k.is_empty()) {
+                        held.execute(params![r.id, key, created])?;
+                    }
                 }
             }
             Ok::<_, Error>(id)
