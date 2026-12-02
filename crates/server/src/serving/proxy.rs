@@ -38,7 +38,7 @@ use crate::{App, Error, Result, Served};
 /// (`Format::proxy`), and a test holds the two sets the same.
 pub(crate) const LISTED: &[&str] = &["go", "maven", "npm", "pypi", "cargo", "oci", "files"];
 
-pub use pkgpod_proto::rules::{Asked, Expect, MAX_FILE};
+pub use pkgpod_proto::rules::{Asked, Expect, MAX_FILE, MAX_PEEK};
 
 /// The rules format `format` gives for its proxies: none where this
 /// module serves none of its proxies.
@@ -135,15 +135,18 @@ impl ProxyCx for Cx<'_> {
 
     fn peek<'b>(&'b self, path: &'b str) -> futures_util::future::BoxFuture<'b, Option<String>> {
         Box::pin(async move {
-            let resp = client()
-                .get(format!("{}{path}", self.up.base))
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
+            // As a request for it is read ([`get`]): the same row, and
+            // the upstream not asked again for it while it is kept.
+            let rel = crate::serving::segments(path)?;
+            let a = rules(&self.r.format)?.classify(&rel)?;
+            let max = limit(self.r, &a).min(MAX_PEEK);
+            let Ok(Got::Row(row)) = get_up_to(self.app, self.r, self.up, &a, max).await else {
+                return None;
+            };
+            if row.size > MAX_PEEK {
                 return None;
             }
-            resp.text().await.ok()
+            String::from_utf8(read_bytes(self.r, &row).await?).ok()
         })
     }
 }
@@ -623,7 +626,17 @@ async fn get(
     up: &Upstream,
     a: &Asked,
 ) -> std::result::Result<Got, Failed> {
-    let max = limit(r, a);
+    get_up_to(app, r, up, a, limit(r, a)).await
+}
+
+/// [`get`], of at most `max` bytes fetched.
+async fn get_up_to(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    up: &Upstream,
+    a: &Asked,
+    max: u64,
+) -> std::result::Result<Got, Failed> {
     let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
     let have = tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
         .await
@@ -3345,6 +3358,61 @@ pub(crate) mod tests {
                 "{p}"
             );
         }
+    }
+
+    /// A maven proxy reads the `.sha1` beside a file as a request for it
+    /// reads it, up to 4 KiB: kept, so that a request for it then asks
+    /// the upstream nothing. 4 KiB that names another digest refuses the
+    /// file; one larger, its length not said, is read no further and
+    /// kept nowhere, and the file is fetched as it comes, as where the
+    /// upstream has no `.sha1` (a request for it is the proxy's 502).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn caps_a_maven_sha1_is_peeked_up_to_4_kib_through_the_cache() {
+        use sha1::Digest as _;
+        let (_d, app) = app();
+        let jar = b"hello jar".to_vec();
+        let good: String = sha1::Sha1::digest(&jar)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (asked2, jar2) = (asked.clone(), jar.clone());
+        let up = stub(move |_, path, c| {
+            asked2.lock().unwrap().push(path.to_string());
+            let a = path.split('/').nth(3).unwrap_or("");
+            if path.ends_with(".jar") {
+                return reply(c, "200 OK", &jar2);
+            }
+            if !path.ends_with(".jar.sha1") {
+                return reply(c, "404 Not Found", b"");
+            }
+            let mut sum = match a {
+                "good" => format!("{good}  good-1.0.0.jar\n"),
+                _ => "0".repeat(40),
+            }
+            .into_bytes();
+            let size = match a {
+                "big" => MAX_PEEK + 1,
+                "fit" => MAX_PEEK,
+                _ => sum.len() as u64,
+            };
+            sum.resize(size as usize, b' ');
+            reply_unsized(c, &sum)
+        });
+        proxy_repo(&app, "capsha", "maven", &up);
+        let p = |a: &str, ext: &str| format!("org/acme/{a}/1.0.0/{a}-1.0.0.{ext}");
+        let at = |a: &str, ext: &str| format!("/capsha/{}", p(a, ext));
+        assert_eq!(get(&app, &at("good", "jar")).await, (200, jar.clone()));
+        let kept = app.engine.cache_get("capsha", &p("good", "jar.sha1"));
+        assert_eq!(kept.unwrap().unwrap().kind, CacheKind::File);
+        let n = asked.lock().unwrap().len();
+        assert_eq!(get(&app, &at("good", "jar.sha1")).await.0, 200);
+        assert_eq!(asked.lock().unwrap().len(), n, "asked again");
+        assert_eq!(get(&app, &at("fit", "jar")).await.0, 502);
+        assert_eq!(get(&app, &at("big", "jar")).await, (200, jar.clone()));
+        let big = app.engine.cache_get("capsha", &p("big", "jar.sha1"));
+        assert!(big.unwrap().is_none());
+        assert_eq!(get(&app, &at("big", "jar.sha1")).await.0, 502);
     }
 
     /// What the upstream sends late for a kept file that could not be

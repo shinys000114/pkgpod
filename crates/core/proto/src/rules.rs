@@ -45,6 +45,10 @@ pub const MAX_META: u64 = 256 << 20;
 /// Largest file a proxy fetches.
 pub const MAX_FILE: u64 = 4 << 30;
 
+/// Largest text a format's rules peek at ([`ProxyCx::peek`]): maven's
+/// `.sha1` beside a file.
+pub const MAX_PEEK: u64 = 4 << 10;
+
 /// The most a proxy fetches of `kind`, where its format's rules say no
 /// other ([`ProxyRules::limit`]): a document [`MAX_META`], a file
 /// [`MAX_FILE`].
@@ -74,10 +78,12 @@ pub trait ProxyCx: Send + Sync {
     /// the upstream has none. An error is the upstream's or the
     /// server's, in words the proxy's answer gives.
     fn doc<'a>(&'a self, a: &'a Asked) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>>;
-    /// The text the upstream answers a GET of `path` under its base
-    /// with, where it answers 2xx (maven's `.sha1` beside a file): asked
-    /// once, kept nowhere, any failure `None`. A proxy that has no
-    /// upstream to ask (a test's) answers `None`.
+    /// The text at `path` under the upstream's base (maven's `.sha1`
+    /// beside a file), read as a request for `path` reads it: kept as
+    /// that keeps it, and from what is kept. `None` where the upstream
+    /// has none, it is not text or larger than [`MAX_PEEK`], or it
+    /// could not be had. A proxy that has no upstream to ask (a test's)
+    /// answers `None`.
     fn peek<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Option<String>> {
         Box::pin(async { None })
     }

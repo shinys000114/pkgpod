@@ -10,7 +10,8 @@
 use pkgpod_base::percent::percent_encode;
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::rules::{
-    Asked, BoxFuture, Expect, GroupAsk, GroupRules, MAX_FILE, ProxyCx, ProxyRules, limit_of,
+    Asked, BoxFuture, Expect, GroupAsk, GroupRules, MAX_FILE, MAX_PEEK, ProxyCx, ProxyRules,
+    limit_of,
 };
 
 /// Maven's rules, for its proxies and its groups.
@@ -18,6 +19,10 @@ pub struct Rules;
 
 /// The checksums and signature beside a file: none has one of its own.
 const CHECKSUMS: &[&str] = &[".sha1", ".md5", ".sha256", ".sha512", ".asc"];
+
+/// The checksums beside a file: a digest's hex, as long as a peek reads
+/// at most ([`MAX_PEEK`]).
+const DIGESTS: &[&str] = &[".sha1", ".md5", ".sha256", ".sha512"];
 
 /// `rel`'s segments each encoded, joined by `/`.
 fn joined(rel: &[String]) -> String {
@@ -143,12 +148,16 @@ impl ProxyRules for Rules {
         })
     }
 
-    /// A SNAPSHOT's file is asked for again as a document is, but may be
+    /// A checksum beside a file is a digest's hex, as a peek reads it. A
+    /// SNAPSHOT's file is asked for again as a document is, but may be
     /// as large as a release's.
     fn limit(&self, a: &Asked) -> u64 {
-        match a.kind == CacheKind::Meta && !is_metadata(&a.path) {
-            true => MAX_FILE,
-            false => limit_of(a.kind),
+        if DIGESTS.iter().any(|c| a.path.ends_with(c)) {
+            MAX_PEEK
+        } else if a.kind == CacheKind::Meta && !is_metadata(&a.path) {
+            MAX_FILE
+        } else {
+            limit_of(a.kind)
         }
     }
 
@@ -228,16 +237,25 @@ mod tests {
 
     /// The most a proxy fetches for a path: metadata as a document, a
     /// release's file and a SNAPSHOT's alike as a file (a SNAPSHOT's is
-    /// asked for again as a document is, but may be as large).
+    /// asked for again as a document is, but may be as large), and a
+    /// checksum beside either as a peek reads it, 4 KiB; a signature as
+    /// a file.
     #[test]
-    fn caps_a_snapshot_s_file_is_held_as_a_file() {
+    fn caps_what_a_proxy_fetches_by_path() {
         use pkgpod_proto::rules::MAX_META;
         let snap = "org/acme/up/1.0-SNAPSHOT";
+        let jar = "org/acme/up/1.0.0/up-1.0.0.jar";
         for (p, max) in [
             ("org/acme/up/maven-metadata.xml", MAX_META),
+            ("org/acme/up/maven-metadata.xml.sha1", 4 << 10),
             (&format!("{snap}/maven-metadata.xml"), MAX_META),
             (&format!("{snap}/up-1.0-20261202.1-1.jar"), MAX_FILE),
-            ("org/acme/up/1.0.0/up-1.0.0.jar", MAX_FILE),
+            (&format!("{snap}/up-1.0-20261202.1-1.jar.md5"), 4 << 10),
+            (jar, MAX_FILE),
+            (&format!("{jar}.sha1"), 4 << 10),
+            (&format!("{jar}.sha256"), 4 << 10),
+            (&format!("{jar}.sha512"), 4 << 10),
+            (&format!("{jar}.asc"), MAX_FILE),
         ] {
             let a = Rules.classify(&rel(p)).unwrap();
             assert_eq!(Rules.limit(&a), max, "{p}");
