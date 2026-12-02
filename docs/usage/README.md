@@ -925,7 +925,7 @@ else the saved login's token when the URL is the saved login's server
 of tables. `pkgpod <command> --help` describes every command.
 
 ```sh
-pkgpod login --url https://pkg.example.org:8090 -u admin   # asks for the password
+pkgpod login --url https://pkg.example.org:8090 -u admin --admin   # asks for the password
 ```
 
 `login` makes a write token for you and saves it, with the URL, in

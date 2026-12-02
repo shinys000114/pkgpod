@@ -426,7 +426,7 @@ nothing. In the console: Upload & change, Import.
 ## Example
 
 ```sh
-pkgpod login --url https://pkg.example.org:8090 -u admin
+pkgpod login --url https://pkg.example.org:8090 -u admin --admin
 pkgpod key generate main "Team packages <packages@example.invalid>"   # once per server (then 409; --replace)
 pkgpod repo create ppa -s urls=https://pkg.example.org/ppa/
 pkgpod op ppa dist-set name=noble components=main -y

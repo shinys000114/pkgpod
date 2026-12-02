@@ -2,7 +2,8 @@
 
 How to install, configure, back up, upgrade and watch a pkgpod server.
 Commands that talk to the server (`pkgpod repo`, `pkgpod listener`, ...)
-need a login (`pkgpod login`); those under `pkgpod admin` open the
+need a login (`pkgpod login`; a server admin's commands `pkgpod login
+--admin`); those under `pkgpod admin` open the
 database directly. `pkgpod <command> --help` lists every command and
 flag.
 
@@ -197,7 +198,7 @@ to `<data_dir>/admin-password` (mode 0600) and says so in its log. It
 also makes one serving listener, `default`, on `127.0.0.1:8080`.
 
 ```sh
-sudo cat /var/lib/pkgpod/admin-password | pkgpod login -u admin --password-stdin
+sudo cat /var/lib/pkgpod/admin-password | pkgpod login -u admin --admin --password-stdin
 pkgpod user passwd
 sudo rm /var/lib/pkgpod/admin-password
 ```
