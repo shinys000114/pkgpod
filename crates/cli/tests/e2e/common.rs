@@ -1652,3 +1652,93 @@ pub(crate) fn put_as(
     let r = r.send().unwrap();
     (r.status().as_u16(), r.text().unwrap_or_default())
 }
+
+// ---- fixtures (lane c)
+
+impl Server {
+    /// `repo create` with the rest of its arguments as typed, split at
+    /// spaces: `s.mkrepo("f -f files -s visibility=public")`.
+    pub(crate) fn mkrepo(&self, args: &str) {
+        let mut a = vec!["repo", "create"];
+        a.extend(args.split_whitespace());
+        if let Err(e) = self.cli(&a) {
+            panic!("repo create {args}: {e}");
+        }
+    }
+
+    /// `token create` with the rest of its arguments, split at spaces:
+    /// the token.
+    pub(crate) fn mktoken(&self, args: &str) -> String {
+        let mut a = vec!["token", "create"];
+        a.extend(args.split_whitespace());
+        let out = self.cli(&a);
+        out.unwrap_or_else(|e| panic!("token create {args}: {e}"))
+            .trim()
+            .to_string()
+    }
+
+    /// `body` uploaded with the CLI as the file `path` of `repo`.
+    pub(crate) fn upload_text(&self, repo: &str, path: &str, body: &str) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = self.dir.path().join(format!("upload-{n}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(path.rsplit('/').next().unwrap());
+        std::fs::write(&f, body).unwrap();
+        let f = f.to_str().unwrap();
+        let path = format!("path={path}");
+        if let Err(e) = self.cli(&["upload", repo, f, "-s", &path]) {
+            panic!("upload {repo} {path}: {e}");
+        }
+    }
+}
+
+/// A PUT of `body` at `url` with Basic credentials: (status, body).
+pub(crate) fn put_with(url: &str, auth: (&str, &str), body: impl Into<Vec<u8>>) -> (u16, String) {
+    let r = reqwest::blocking::Client::new()
+        .put(url)
+        .basic_auth(auth.0, Some(auth.1))
+        .body(body.into())
+        .send()
+        .unwrap();
+    (r.status().as_u16(), r.text().unwrap_or_default())
+}
+
+/// Every header of `r` but its Date, sorted.
+pub(crate) fn headers_but_date(r: &reqwest::blocking::Response) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = r
+        .headers()
+        .iter()
+        .filter(|(k, _)| *k != "date")
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// The console as a browser has it: a session of an admin made for it.
+pub(crate) struct Browser<'a> {
+    pub(crate) s: &'a Server,
+    pub(crate) c: reqwest::blocking::Client,
+    pub(crate) sid: String,
+}
+
+impl<'a> Browser<'a> {
+    /// A session of `user`, made an admin with `password`.
+    pub(crate) fn admin(s: &'a Server, user: &str, password: &str) -> Browser<'a> {
+        let (c, sid, _) = console_session(s, user, password);
+        Browser { s, c, sid }
+    }
+
+    /// A GET of the console's `path`, with the session's cookie.
+    pub(crate) fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+        self.c
+            .get(format!("{}{path}", self.s.api))
+            .header("cookie", format!("pkgpod_session={}", self.sid))
+    }
+
+    /// The console's page at `path`.
+    pub(crate) fn page(&self, path: &str) -> String {
+        self.get(path).send().unwrap().text().unwrap()
+    }
+}

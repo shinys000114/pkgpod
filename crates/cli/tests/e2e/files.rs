@@ -22,25 +22,10 @@ fn files_proxy_listing_read_is_marked_used() {
             b"<html><body><a href=\"a.txt\">a.txt</a></body></html>\n".to_vec(),
         )],
     );
-    for (name, kind, setting) in [
-        ("fp", "proxy", format!("upstream=http://127.0.0.1:{port}/")),
-        ("fg", "group", "members=fp".to_string()),
-    ] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            "files",
-            "-k",
-            kind,
-            "-s",
-            &setting,
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
+    s.mkrepo(&format!(
+        "fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+    ));
+    s.mkrepo("fg -f files -k group -s members=fp -s visibility=public");
     // The root's row (fetched, used), as the cache lists it (the marks
     // of use are written then).
     let row = || {
@@ -86,47 +71,32 @@ fn files_proxy_listing_read_is_marked_used() {
 #[test]
 fn files_hosted() {
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "f",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "f", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    s.mkrepo("f -f files -s visibility=public");
+    let tok = s.mktoken("ci --repos f --write");
     let c = reqwest::blocking::Client::new();
-    let put = |path: &str, body: &'static [u8]| {
-        let r = c
-            .put(s.url(&format!("/f/{path}")))
-            .basic_auth("token", Some(&tok))
-            .body(body)
-            .send()
-            .unwrap();
-        let st = r.status().as_u16();
-        (st, r.text().unwrap())
+    let put =
+        |path: &str, body: &[u8]| put_with(&s.url(&format!("/f/{path}")), ("token", &tok), body);
+    let tool = s.url("/f/tools/v1/tool.tar.gz");
+    let etag = || c.head(&tool).send().unwrap().headers()["etag"].clone();
+    // A GET of the tool with these headers: (status, body).
+    let ask = |h: &[(&str, &str)]| {
+        let mut r = c.get(&tool);
+        for (k, v) in h {
+            r = r.header(*k, *v);
+        }
+        let r = r.send().unwrap();
+        (r.status().as_u16(), r.bytes().unwrap().to_vec())
     };
     let (st, body) = put("tools/v1/tool.tar.gz", b"tool one");
     assert_eq!(st, 201, "{body}");
-    let r = c.get(s.url("/f/tools/v1/tool.tar.gz")).send().unwrap();
+    let r = c.get(&tool).send().unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.headers()["content-security-policy"], "sandbox");
     assert_eq!(r.headers()["cache-control"], "no-cache");
     let lm = r.headers()["last-modified"].to_str().unwrap().to_string();
     assert_eq!(r.bytes().unwrap().as_ref(), b"tool one");
     // Since then: not modified, by our time.
-    let r = c
-        .get(s.url("/f/tools/v1/tool.tar.gz"))
-        .header("if-modified-since", &lm)
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 304);
+    assert_eq!(ask(&[("if-modified-since", &lm)]).0, 304);
 
     // The same again changes nothing; other content needs replace.
     let n = s.json(&["versions", "f"]).as_array().unwrap().len();
@@ -136,50 +106,21 @@ fn files_hosted() {
     assert_eq!(s.json(&["versions", "f"]).as_array().unwrap().len(), n);
     let (st, body) = put("tools/v1/tool.tar.gz", b"tool one, changed");
     assert_eq!(st, 409, "{body}");
-    let old_etag = c
-        .head(s.url("/f/tools/v1/tool.tar.gz"))
-        .send()
-        .unwrap()
-        .headers()["etag"]
-        .to_str()
-        .unwrap()
-        .to_string();
+    let old_etag = etag();
     let (st, _) = put("tools/v1/tool.tar.gz?replace=1", b"tool one, changed");
     assert_eq!(st, 201);
     // A download resumed across the change gets the new file whole.
-    for cond in [&old_etag, &lm] {
-        let r = c
-            .get(s.url("/f/tools/v1/tool.tar.gz"))
-            .header("range", "bytes=4-")
-            .header("if-range", cond.as_str())
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 200, "If-Range {cond}");
-        assert_eq!(r.bytes().unwrap().as_ref(), b"tool one, changed");
+    for cond in [old_etag.to_str().unwrap(), lm.as_str()] {
+        let got = ask(&[("range", "bytes=4-"), ("if-range", cond)]);
+        assert_eq!(got, (200, b"tool one, changed".to_vec()), "If-Range {cond}");
     }
-    let r = c
-        .get(s.url("/f/tools/v1/tool.tar.gz"))
-        .header("range", "bytes=5-")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 206);
-    assert_eq!(r.bytes().unwrap().as_ref(), b"one, changed");
-    let etag = c
-        .head(s.url("/f/tools/v1/tool.tar.gz"))
-        .send()
-        .unwrap()
-        .headers()["etag"]
-        .to_str()
-        .unwrap()
-        .to_string();
-    let r = c
-        .get(s.url("/f/tools/v1/tool.tar.gz"))
-        .header("range", "bytes=5-")
-        .header("if-range", etag.as_str())
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 206, "the same content: the range");
-    assert_eq!(r.bytes().unwrap().as_ref(), b"one, changed");
+    let part = (206, b"one, changed".to_vec());
+    assert_eq!(ask(&[("range", "bytes=5-")]), part);
+    let same = ask(&[
+        ("range", "bytes=5-"),
+        ("if-range", etag().to_str().unwrap()),
+    ]);
+    assert_eq!(same, part, "the same content: the range");
     // Never over a directory, nor at a label's address (one not there:
     // not found), nor elsewhere than the URL says.
     assert_eq!(put("tools", b"x").0, 409);
@@ -188,26 +129,21 @@ fn files_hosted() {
     assert_eq!(put("a/b?path=c/d", b"x").0, 400);
     // A write from a page of another site (a browser sends the credentials
     // it has, and where the page came from) is refused.
-    let r = c
-        .put(s.url("/f/from-elsewhere.txt"))
-        .basic_auth("token", Some(&tok))
-        .header("origin", "http://evil.example")
-        .body("x")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 403);
-    let r = c
-        .put(s.url("/f/from-here.txt"))
-        .basic_auth("token", Some(&tok))
-        .header("origin", s.url("").trim_end_matches('/'))
-        .body("x")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
-    assert_eq!(
-        get(&s.url("/f/tools/v1/tool.tar.gz"), None).1,
-        "tool one, changed"
-    );
+    let here = s.url("");
+    for (file, origin, want) in [
+        ("from-elsewhere.txt", "http://evil.example", 403),
+        ("from-here.txt", here.trim_end_matches('/'), 201),
+    ] {
+        let r = c
+            .put(s.url(&format!("/f/{file}")))
+            .basic_auth("token", Some(&tok))
+            .header("origin", origin)
+            .body("x")
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), want, "{origin}");
+    }
+    assert_eq!(get(&tool, None).1, "tool one, changed");
 
     // A listing, several files as one version, a move, a label.
     let (st, list) = get(&s.url("/f/tools/"), None);
@@ -248,20 +184,9 @@ fn files_hosted() {
 fn files_proxy_shared_and_grouped() {
     let s = Server::start();
     let (up, asked) = slow_files_counted(Duration::from_millis(1500));
-    s.cli(&[
-        "repo",
-        "create",
-        "p",
-        "-f",
-        "files",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream={up}/"),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    s.mkrepo(&format!(
+        "p -f files -k proxy -s upstream={up}/ -s visibility=public"
+    ));
     // Three at once: one upstream fetch, three answers.
     let got: Vec<(u16, String)> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..3)
@@ -278,13 +203,8 @@ fn files_proxy_shared_and_grouped() {
     for (st, body) in &got {
         assert_eq!((*st, body.as_str()), (200, "x"), "{got:?}");
     }
-    let n = asked
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|p| *p == "/a/x.txt")
-        .count();
-    assert_eq!(n, 1, "{:?}", asked.lock().unwrap());
+    let fetched = |path: &str| asked.lock().unwrap().iter().filter(|p| *p == path).count();
+    assert_eq!(fetched("/a/x.txt"), 1, "{:?}", asked.lock().unwrap());
     assert!(s.cli(&["cache", "p"]).unwrap().contains("a/x.txt"));
     // A large one arriving slowly: those who come while it does read it
     // as it is written, whole.
@@ -311,44 +231,13 @@ fn files_proxy_shared_and_grouped() {
     for b in &bodies {
         assert!(b.len() == want.len() && *b == want, "{} bytes", b.len());
     }
-    let big = asked
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|p| *p == "/big.bin")
-        .count();
-    assert_eq!(big, 1, "{:?}", asked.lock().unwrap());
+    assert_eq!(fetched("/big.bin"), 1, "{:?}", asked.lock().unwrap());
 
     // In a group, after a hosted repository: what that has comes from it,
     // the rest from the upstream; listings show both.
-    s.cli(&[
-        "repo",
-        "create",
-        "h",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let f = s.dir.path().join("own.txt");
-    std::fs::write(&f, "own").unwrap();
-    s.cli(&["upload", "h", f.to_str().unwrap(), "-s", "path=a/own.txt"])
-        .unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "g",
-        "-f",
-        "files",
-        "-k",
-        "group",
-        "-s",
-        "members=h,p",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    s.mkrepo("h -f files -s visibility=public");
+    s.upload_text("h", "a/own.txt", "own");
+    s.mkrepo("g -f files -k group -s members=h,p -s visibility=public");
     assert_eq!(get(&s.url("/g/a/own.txt"), None).1, "own");
     assert_eq!(get(&s.url("/g/a/x.txt"), None).1, "x");
     let (st, l) = get(&s.url("/g/a/"), None);
@@ -363,14 +252,7 @@ fn files_proxy_shared_and_grouped() {
         "the upstream answers every file here"
     );
     // The repository list says what a proxy keeps and a group reads.
-    let (c, sid, _) = console_session(&s, "ops", "ops-password");
-    let home = c
-        .get(format!("{}/", s.api))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .send()
-        .unwrap()
-        .text()
-        .unwrap();
+    let home = Browser::admin(&s, "ops", "ops-password").page("/");
     assert!(home.contains(" files kept · "), "{home}");
     assert!(home.contains("2 members"), "{home}");
 }
@@ -380,16 +262,11 @@ fn files_proxy_shared_and_grouped() {
 #[test]
 fn files_links_and_cleanup() {
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "b",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    s.mkrepo("b -f files -s visibility=public");
+    let link = |path: &str, to: &str| {
+        let (path, to) = (format!("path={path}"), format!("to={to}"));
+        s.cli(&["op", "b", "link", &path, &to, "-y"])
+    };
     let w = s.dir.path().join("w");
     std::fs::create_dir_all(&w).unwrap();
     let build = |run: &str| {
@@ -436,81 +313,47 @@ fn files_links_and_cleanup() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 308);
     // Another link by hand; nothing is uploaded through a link.
-    s.cli(&[
-        "op",
-        "b",
-        "link",
-        "path=master/stable",
-        "to=master/r1",
-        "-y",
-    ])
-    .unwrap();
+    link("master/stable", "master/r1").unwrap();
     assert_eq!(get(&s.url("/b/master/stable/app.bin"), None).1, "app r1");
     // Browsed: a link says where it leads in this tree, and is followed
     // there (a directory opened, a file downloaded); one whose target
     // went is shown as such; one naming .. is refused when made.
-    let tmp = w.join("x.txt");
-    std::fs::write(&tmp, "x").unwrap();
-    s.cli(&["upload", "b", tmp.to_str().unwrap(), "-s", "path=tmp/x/"])
-        .unwrap();
-    for (path, to) in [("links/app", "master/r1/app.bin"), ("links/gone", "tmp/x")] {
-        s.cli(&[
-            "op",
-            "b",
-            "link",
-            &format!("path={path}"),
-            &format!("to={to}"),
-            "-y",
-        ])
-        .unwrap();
-    }
+    s.upload_text("b", "tmp/x/x.txt", "x");
+    link("links/app", "master/r1/app.bin").unwrap();
+    link("links/gone", "tmp/x").unwrap();
     s.cli(&["op", "b", "move", "from=tmp/x", "to=tmp/y", "-y"])
         .unwrap();
-    assert!(
-        s.cli(&["op", "b", "link", "path=links/up", "to=../x", "-y"])
-            .is_err()
-    );
-    let tree_of = |p: &str| -> Value {
-        reqwest::blocking::get(format!("{}/api/v1/repos/b/tree?path={p}", s.api))
-            .unwrap()
-            .json()
-            .unwrap()
-    };
-    let entry = |t: &Value, n: &str| {
-        t["entries"]
+    assert!(link("links/up", "../x").is_err());
+    // The API's entry of `name` in directory `dir`.
+    let entry = |dir: &str, name: &str| {
+        let url = format!("{}/api/v1/repos/b/tree?path={dir}", s.api);
+        let t: Value = reqwest::blocking::get(url).unwrap().json().unwrap();
+        let e = t["entries"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|e| e["name"] == n)
-            .unwrap()
-            .clone()
+            .find(|e| e["name"] == name);
+        e.unwrap_or_else(|| panic!("{dir}/{name}: {t}")).clone()
     };
-    let m = tree_of("master");
+    let latest = entry("master", "latest");
     assert_eq!(
-        (
-            entry(&m, "latest")["to"].clone(),
-            entry(&m, "latest")["resolved"].clone()
-        ),
-        (json!("dir"), json!("master/r4"))
+        (&latest["to"], &latest["resolved"]),
+        (&json!("dir"), &json!("master/r4"))
     );
-    let l = tree_of("links");
-    assert_eq!(entry(&l, "app")["to"], "file");
-    assert!(entry(&l, "gone")["to"].is_null(), "{l}");
-    let (c, sid, _) = console_session(&s, "ops", "ops-password");
-    let page = |p: &str| {
-        c.get(format!("{}{p}", s.api))
-            .header("cookie", format!("pkgpod_session={sid}"))
-            .send()
-            .unwrap()
-    };
-    let tree = page("/r/b/tree?path=master").text().unwrap();
+    assert_eq!(entry("links", "app")["to"], "file");
+    assert!(entry("links", "gone")["to"].is_null());
+    let console = Browser::admin(&s, "ops", "ops-password");
+    let tree = console.page("/r/b/tree?path=master");
     assert!(
         tree.contains("tree?path=master/r4&version=") && tree.contains("🔗 latest/"),
         "{tree}"
     );
-    let links = page("/r/b/tree?path=links").text().unwrap();
+    let links = console.page("/r/b/tree?path=links");
     assert!(links.contains("→ tmp/x (not there)"), "{links}");
-    let d = page("/r/b/file?path=links%2Fapp&served=1");
+    let d = console
+        .get("/r/b/file?path=links%2Fapp&served=1")
+        .send()
+        .unwrap();
     assert_eq!(d.status().as_u16(), 200);
     assert_eq!(d.text().unwrap(), "app r1");
     let e = s
@@ -523,13 +366,9 @@ fn files_links_and_cleanup() {
         ])
         .unwrap_err();
     assert!(e.contains("is a link"), "{e}");
-    let e = s
-        .cli(&["op", "b", "link", "path=master/r2", "to=master/r1", "-y"])
-        .unwrap_err();
+    let e = link("master/r2", "master/r1").unwrap_err();
     assert!(e.contains("not a link"), "{e}");
-    let e = s
-        .cli(&["op", "b", "link", "path=x", "to=nowhere", "-y"])
-        .unwrap_err();
+    let e = link("x", "nowhere").unwrap_err();
     assert!(e.contains("is not there"), "{e}");
 
     // Cleanup keeps the newest two and what a link points at.
@@ -556,20 +395,19 @@ fn files_links_and_cleanup() {
         &s,
         "UPDATE catalog SET added = added - 3 * 86400 WHERE path LIKE 'master/r3/%' OR path LIKE 'master/r4/%'",
     );
-    s.cli(&[
+    let older = [
         "repo",
         "set",
         "b",
         "cleanup_keep_last=0",
         "cleanup_older_days=1",
-    ])
-    .unwrap();
+    ];
+    s.cli(&older).unwrap();
     s.cli(&["cleanup", "b", "-y"]).unwrap();
     assert_eq!(get(&s.url("/b/master/r3/app.bin"), None).0, 404);
     assert_eq!(get(&s.url("/b/master/latest/app.bin"), None).1, "app r4");
     // A removed link stops serving; its target stays.
-    s.cli(&["op", "b", "link", "path=master/stable", "to=", "-y"])
-        .unwrap();
+    link("master/stable", "").unwrap();
     assert_eq!(get(&s.url("/b/master/stable/app.bin"), None).0, 404);
     assert_eq!(get(&s.url("/b/master/r1/app.bin"), None).1, "app r1");
 }
@@ -580,30 +418,12 @@ fn files_links_and_cleanup() {
 #[test]
 fn files_proxy() {
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "src",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "src", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    s.mkrepo("src -f files -s visibility=public");
+    let tok = s.mktoken("ci --repos src --write");
     let c = reqwest::blocking::Client::new();
     let put = |path: &str, body: Vec<u8>| {
-        let r = c
-            .put(s.url(&format!("/src/{path}?replace=1")))
-            .basic_auth("token", Some(&tok))
-            .body(body)
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201, "{path}");
+        let at = s.url(&format!("/src/{path}?replace=1"));
+        assert_eq!(put_with(&at, ("token", &tok), body).0, 201, "{path}");
     };
     let image: Vec<u8> = (0..(3u32 << 20)).map(|i| (i % 251) as u8).collect();
     put("img/disk.qcow2", image.clone());
@@ -614,22 +434,10 @@ fn files_proxy() {
         .cli(&["repo", "create", "nop", "-f", "files", "-k", "proxy"])
         .unwrap_err();
     assert!(e.contains("needs upstream"), "{e}");
-    s.cli(&[
-        "repo",
-        "create",
-        "p",
-        "-f",
-        "files",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream={}", s.url("/src/")),
-        "-s",
-        "visibility=public",
-        "-s",
-        "metadata_minutes=0",
-    ])
-    .unwrap();
+    s.mkrepo(&format!(
+        "p -f files -k proxy -s upstream={} -s visibility=public -s metadata_minutes=0",
+        s.url("/src/")
+    ));
 
     // Listed as the upstream lists it; nothing kept yet, so no sizes.
     let (st, root) = get(&s.url("/p/"), None);
@@ -679,26 +487,14 @@ fn files_proxy() {
     assert_eq!(get(&s.url("/p/img/latest/SHA256SUMS"), None).1, "two");
     assert_eq!(get(&s.url("/p/img/latest/SHA256SUMS"), None).1, "two");
     // Dropped upstream: gone here too.
-    s.cli(&[
-        "op",
-        "src",
-        "move",
-        "from=img/latest/SHA256SUMS",
-        "to=old/SHA256SUMS",
-        "-y",
-    ])
-    .unwrap();
+    let from = "from=img/latest/SHA256SUMS";
+    s.cli(&["op", "src", "move", from, "to=old/SHA256SUMS", "-y"])
+        .unwrap();
     assert_eq!(get(&s.url("/p/img/latest/SHA256SUMS"), None).0, 404);
     assert_eq!(get(&s.url("/p/nowhere/x"), None).0, 404);
     assert_eq!(get(&s.url("/p/nowhere/"), None).0, 404);
     // Read only.
-    let r = c
-        .put(s.url("/p/x"))
-        .basic_auth("token", Some(&tok))
-        .body("x")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 405);
+    assert_eq!(put_with(&s.url("/p/x"), ("token", &tok), "x").0, 405);
     // Downloads counted by path.
     let d = s.json(&["downloads", "p"]);
     assert!(d.to_string().contains("img/disk.qcow2"), "{d}");
@@ -722,32 +518,11 @@ fn files_proxy_head_says_what_its_get_does() {
             ("/a.bin".into(), b"hello bytes\n".to_vec()),
         ],
     );
-    s.cli(&[
-        "repo",
-        "create",
-        "fp",
-        "-f",
-        "files",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream=http://127.0.0.1:{port}/"),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    s.mkrepo(&format!(
+        "fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+    ));
     let c = reqwest::blocking::Client::new();
-    // Every header but the date, in order.
-    let headers = |r: &reqwest::blocking::Response| {
-        let mut v: Vec<(String, String)> = r
-            .headers()
-            .iter()
-            .filter(|(k, _)| *k != "date")
-            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
-            .collect();
-        v.sort();
-        v
-    };
+    let headers = headers_but_date;
     let r = c.head(s.url("/fp/a.bin")).send().unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let head = headers(&r);
@@ -838,32 +613,11 @@ fn files_proxy_follower_has_the_first_get_s_headers() {
             });
         }
     });
-    s.cli(&[
-        "repo",
-        "create",
-        "fp",
-        "-f",
-        "files",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream=http://127.0.0.1:{port}/"),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    s.mkrepo(&format!(
+        "fp -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public"
+    ));
     let c = reqwest::blocking::Client::new();
-    // Every header but the date, in order.
-    let headers = |r: &reqwest::blocking::Response| {
-        let mut v: Vec<(String, String)> = r
-            .headers()
-            .iter()
-            .filter(|(k, _)| *k != "date")
-            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
-            .collect();
-        v.sort();
-        v
-    };
+    let headers = headers_but_date;
     let url = s.url("/fp/big.bin");
     let r = c.head(&url).send().unwrap();
     assert_eq!(r.status().as_u16(), 200, "HEAD");
@@ -904,30 +658,13 @@ fn files_proxy_follower_has_the_first_get_s_headers() {
 #[test]
 fn files_directory_notes() {
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "f",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "f", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    s.mkrepo("f -f files -s visibility=public");
+    let tok = s.mktoken("ci --repos f --write");
     let c = reqwest::blocking::Client::new();
     let put = |path: &str, body: Vec<u8>| {
-        let r = c
-            .put(s.url(&format!("/f/{path}?replace=1")))
-            .basic_auth("token", Some(&tok))
-            .body(body)
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201, "{path}: {}", r.text().unwrap());
+        let at = s.url(&format!("/f/{path}?replace=1"));
+        let (st, out) = put_with(&at, ("token", &tok), body);
+        assert_eq!(st, 201, "{path}: {out}");
     };
     let page = |path: &str| {
         let r = c.get(s.url(path)).send().unwrap();
@@ -976,11 +713,6 @@ fn files_directory_notes() {
     assert!(h.contains(">tool.tar.gz<"), "{h}");
     let (st, raw) = get(&s.url("/f/.FOOTER.md"), None);
     assert_eq!((st, raw.as_str()), (200, "Questions: *the team*"));
-    // HEAD sends no body, and the length of the GET's page, notes and
-    // all.
-    let r = c.head(s.url("/f/")).send().unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(r.headers()["content-length"], h.len().to_string());
 
     // A directory's own notes; another directory's are not inherited.
     put("docs/.HEADER.md", b"## Docs".to_vec());
@@ -1015,34 +747,10 @@ fn files_directory_notes() {
 #[test]
 fn listing_head_says_the_get_length() {
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "h",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let f = s.dir.path().join("hello.txt");
-    std::fs::write(&f, "hello").unwrap();
-    let note = s.dir.path().join("note.md");
-    std::fs::write(&note, "# Acme files\n\nThe *team's* builds.\n").unwrap();
-    for (file, path) in [
-        (&f, "hello.txt"),
-        (&f, "a/hello.txt"),
-        (&note, ".HEADER.md"),
-    ] {
-        s.cli(&[
-            "upload",
-            "h",
-            file.to_str().unwrap(),
-            "-s",
-            &format!("path={path}"),
-        ])
-        .unwrap();
-    }
+    s.mkrepo("h -f files -s visibility=public");
+    s.upload_text("h", "hello.txt", "hello");
+    s.upload_text("h", "a/hello.txt", "hello");
+    s.upload_text("h", ".HEADER.md", "# Acme files\n\nThe *team's* builds.\n");
     let up = stub_upstream_on(
         0,
         vec![(
@@ -1050,52 +758,18 @@ fn listing_head_says_the_get_length() {
             b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
         )],
     );
-    s.cli(&[
-        "repo",
-        "create",
-        "p",
-        "-f",
-        "files",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream=http://127.0.0.1:{up}/"),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "m",
-        "-f",
-        "files",
-        "-k",
-        "mirror",
-        "-s",
-        &format!("source={}", s.url("/h/")),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    s.mkrepo(&format!(
+        "p -f files -k proxy -s upstream=http://127.0.0.1:{up}/ -s visibility=public"
+    ));
+    let source = s.url("/h/");
+    s.mkrepo(&format!(
+        "m -f files -k mirror -s source={source} -s visibility=public"
+    ));
     let out = s.cli(&["sync", "m", "--wait"]).unwrap();
     assert!(out.contains("2 file(s) transferred"), "{out}");
     let tree = s.dir.path().join("data/storages/main/trees/m");
     std::fs::write(tree.join(".HEADER.md"), "# Mirrored *files*").unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "g",
-        "-f",
-        "files",
-        "-k",
-        "group",
-        "-s",
-        "members=h,m,p",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    s.mkrepo("g -f files -k group -s members=h,m,p -s visibility=public");
     let c = reqwest::blocking::Client::new();
     let same = |path: &str| {
         let r = c.get(s.url(path)).send().unwrap();
