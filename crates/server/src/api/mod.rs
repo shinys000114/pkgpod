@@ -1188,6 +1188,17 @@ pub(crate) fn patch_held(
             ));
         }
     }
+    // The signing key names one of the server's keys, any of which a
+    // repository could otherwise sign with: server admins choose it. The
+    // one it has may come back as it is (the console sends every field).
+    if !c.is_admin()
+        && let Some(k) = req.settings.get("key")
+        && k.as_str().unwrap_or("").trim() != r0.setting_str("key").trim()
+    {
+        return Err(Error::Forbidden(
+            "the signing key is chosen by server admins".into(),
+        ));
+    }
     app.check_urls(repo, &req.settings)?;
     // The settings as they would be, their addresses parsed as they
     // would be kept: what is checked is what is used.
@@ -2160,9 +2171,11 @@ pub(crate) struct AllQ {
 fn unlimited(app: &App, c: &Caller) -> Result<()> {
     app.require_user(c)?;
     match &c.scope {
-        Some(s) if !s.repos.is_empty() || !s.write || s.exchanged => Err(Error::Forbidden(
-            "a limited token manages no tokens: use a password or an unlimited token".into(),
-        )),
+        Some(s) if !s.repos.is_empty() || s.role < Role::Write || s.exchanged => {
+            Err(Error::Forbidden(
+                "a limited token manages no tokens: use a password or an unlimited token".into(),
+            ))
+        }
         _ => Ok(()),
     }
 }
@@ -2187,8 +2200,10 @@ pub(crate) struct TokenReq {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) repos: Vec<String>,
+    /// The most it may do: read (the default), write, or admin (a
+    /// server admin's, who asks for it: the only token that acts as one).
     #[serde(default)]
-    pub(crate) write: bool,
+    pub(crate) role: Role,
     #[serde(default)]
     pub(crate) expires_days: Option<i64>,
     /// Made by `pkgpod login`.
@@ -2220,10 +2235,12 @@ pub(crate) async fn token_create(
                 "a token a trust rule gave makes no token: it would outlast the rule".into(),
             ));
         }
-        if req.write && !s.write {
-            return Err(Error::Forbidden(
-                "a read-only token cannot make a writing one".into(),
-            ));
+        if req.role > s.role {
+            return Err(Error::Forbidden(format!(
+                "a token of role {} cannot make one of role {}",
+                s.role.as_str(),
+                req.role.as_str()
+            )));
         }
         if !s.repos.is_empty()
             && (req.repos.is_empty() || req.repos.iter().any(|r| !s.repos.contains(r)))
@@ -2232,6 +2249,13 @@ pub(crate) async fn token_create(
                 "a token cannot make one for other repositories".into(),
             ));
         }
+    }
+    // Of role admin: a server admin's, who acts as one now (a session,
+    // a password, an admin token).
+    if req.role == Role::Admin && !c.is_admin() {
+        return Err(Error::Forbidden(
+            "a token of role admin is made by a server admin only".into(),
+        ));
     }
     // Left out, the token never expires. A number counts days: 0 or
     // less is a mistake, not "never" (it was read as that).
@@ -2259,7 +2283,7 @@ pub(crate) async fn token_create(
     };
     let (token, info) = app
         .auth
-        .create_token(&u.name, &req.name, &req.repos, req.write, expires, kind)?;
+        .create_token(&u.name, &req.name, &req.repos, req.role, expires, kind)?;
     app.auth.audit(c.name(), "token create", &u.name, &req.name);
     Ok((
         StatusCode::CREATED,

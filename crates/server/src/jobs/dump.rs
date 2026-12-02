@@ -287,7 +287,7 @@ const SERVER: &[(&str, &str)] = &[
 ];
 
 const TOKENS: &str =
-    "SELECT u.name AS user, k.name, k.hash, k.repos, k.write, k.expires, k.created, k.used
+    "SELECT u.name AS user, k.name, k.hash, k.kind, k.repos, k.role, k.expires, k.created, k.used
      FROM tokens k JOIN users u ON u.id = k.user ORDER BY k.id";
 
 /// Tables a dump carries (some only in part, or when asked) and tables
@@ -892,7 +892,7 @@ pub(super) mod tests {
                 "alice",
                 "laptop",
                 &["tree".into()],
-                false,
+                crate::auth::Role::Read,
                 None,
                 crate::auth::TokenKind::User,
             )

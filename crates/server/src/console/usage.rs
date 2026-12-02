@@ -1471,7 +1471,7 @@ pub(crate) async fn use_token(
     let req = api::TokenReq {
         name: name.clone(),
         repos: vec![repo.clone()],
-        write,
+        role: if write { Role::Write } else { Role::Read },
         expires_days: Some(days).filter(|d| *d > 0),
         login: false,
     };

@@ -488,7 +488,8 @@ server, move the directory, start the server and run `pkgpod storage set
 
 pkgpod keeps its OpenPGP keys itself (no gpg). Debian, RPM, Arch and
 Terraform repositories sign with them: with the default key, or with the
-one a repository's `key` setting names.
+one a repository's `key` setting names, which server admins choose (a
+repository's admin may send it back unchanged, not name another key).
 
 ```sh
 pkgpod key generate main "Team packages <packages@example.org>"   # Ed25519, no passphrase
@@ -1075,7 +1076,9 @@ has what failed, with its path. An API error's `id` is in its log line
 - Server admins may do everything: users and teams, listeners, storages,
   keys, server settings, making and deleting repositories, garbage
   collection, and reading directories on the server's disk (imports, a
-  mirror's source). Others get a role per repository from grants to them
+  mirror's source). They do it with a console session, a password, or
+  a token of role admin (`pkgpod login --admin`, `pkgpod token create
+  --admin`); a server admin's write token writes, as anyone's does. Others get a role per repository from grants to them
   or their teams: `read`, `write` (upload, sync, import, cleanup) or
   `admin` (its settings, grants and badge token). A grant on `*` covers
   every repository and is given by server admins.
@@ -1086,7 +1089,12 @@ has what failed, with its path. An API error's `id` is in its log line
   ```
 
 - A token acts for its user, limited to the repositories it names (all
-  if none) and to reading unless it may write. It is printed once. Give
+  if none) and to its role: read (the default), write, or admin. Only a
+  server admin makes a token of role admin, and only one of them that
+  names no repository acts as a server admin; any other user's token
+  writes at most (a repository's admin changes its settings and grants
+  with a password or in the console). A user who stops being a server
+  admin has its admin tokens lowered to write. It is printed once. Give
   CI and clients tokens limited to what they need:
 
   ```sh

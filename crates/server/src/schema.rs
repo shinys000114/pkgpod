@@ -66,8 +66,8 @@ CREATE TABLE trust_rules (
 -- A user's API tokens. `kind` is how it was made: 'user' by token
 -- create, 'login' by pkgpod login, 'trust' given by the trust rule
 -- `rule` for a CI's OIDC token (it goes with the rule). `role` is the
--- most it may do, whatever its user may: read, write, or admin (never
--- a trust rule's).
+-- most it may do, whatever its user may: read, write, or admin (only
+-- a server admin's that asked for it, never a trust rule's).
 CREATE TABLE tokens (
     id INTEGER PRIMARY KEY,
     user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -76,7 +76,6 @@ CREATE TABLE tokens (
     kind TEXT NOT NULL CHECK (kind IN ('user', 'login', 'trust')),
     rule INTEGER REFERENCES trust_rules(id) ON DELETE CASCADE,
     repos TEXT NOT NULL,
-    write INTEGER NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')),
     expires INTEGER,
     created INTEGER NOT NULL,
@@ -318,8 +317,8 @@ mod tests {
         .unwrap();
         let token = |n: i64, kind: &str, rule: &str, role: &str, expires: &str| {
             run(&format!(
-                "INSERT INTO tokens (user, name, hash, kind, rule, repos, write, role, expires, created)
-                   VALUES (1, 't', x'{n:02x}', '{kind}', {rule}, '[]', 0, '{role}', {expires}, 1)"
+                "INSERT INTO tokens (user, name, hash, kind, rule, repos, role, expires, created)
+                   VALUES (1, 't', x'{n:02x}', '{kind}', {rule}, '[]', '{role}', {expires}, 1)"
             ))
         };
         // As they are made: by token create, pkgpod login, a trust rule.

@@ -210,6 +210,11 @@ pub enum TokenCmd {
         /// May change repositories (default: read only).
         #[arg(long)]
         write: bool,
+        /// Of role admin (server admins only): without --repos it acts as
+        /// a server admin (users, keys, settings), with them as those
+        /// repositories' admin. Otherwise a token writes at most.
+        #[arg(long)]
+        admin: bool,
         /// Days until it stops working (default: never).
         #[arg(long)]
         expires_days: Option<i64>,
@@ -608,6 +613,7 @@ pub fn run(
     if let Cmd::Login {
         user,
         password_stdin,
+        admin,
         oidc,
         audience,
         rule,
@@ -616,7 +622,12 @@ pub fn run(
         if *oidc {
             return login_oidc(&url, audience, rule.as_deref());
         }
-        return login(&url, user.as_deref().unwrap_or_default(), *password_stdin);
+        return login(
+            &url,
+            user.as_deref().unwrap_or_default(),
+            *password_stdin,
+            *admin,
+        );
     }
     // The saved token goes only to the server it was made by: another
     // --url or PKGPOD_URL may be anyone's.
@@ -1010,7 +1021,7 @@ pub fn run(
                         "USER".into(),
                         "NAME".into(),
                         "REPOS".into(),
-                        "WRITE".into(),
+                        "ROLE".into(),
                         "EXPIRES".into(),
                         "USED".into(),
                     ]];
@@ -1026,7 +1037,7 @@ pub fn run(
                             } else {
                                 repos.join(",")
                             },
-                            s(&t["write"]),
+                            s(&t["role"]),
                             when(t["expires"].as_i64()),
                             when(t["used"].as_i64()),
                         ]);
@@ -1038,11 +1049,17 @@ pub fn run(
                 name,
                 repos,
                 write,
+                admin,
                 expires_days,
             } => {
+                let role = match (admin, write) {
+                    (true, _) => "admin",
+                    (false, true) => "write",
+                    _ => "read",
+                };
                 let v = c.post(
                     "/api/v1/tokens",
-                    &json!({"name": name, "repos": repos, "write": write, "expires_days": expires_days}),
+                    &json!({"name": name, "repos": repos, "role": role, "expires_days": expires_days}),
                 )?;
                 x.print(&v, |v| println!("{}", s(&v["token"])));
             }
@@ -2644,7 +2661,7 @@ fn login_oidc(url: &str, audience: &str, rule: Option<&str>) -> Result<(), CliEr
     Ok(())
 }
 
-fn login(url: &str, user: &str, stdin: bool) -> Result<(), CliError> {
+fn login(url: &str, user: &str, stdin: bool, admin: bool) -> Result<(), CliError> {
     let pw = if stdin {
         term::read_stdin_line()
     } else {
@@ -2656,9 +2673,10 @@ fn login(url: &str, user: &str, stdin: bool) -> Result<(), CliError> {
     .map_err(|e| CliError::other(format!("reading the password: {e}")))?;
     let c = Client::new(url, Some((user.to_string(), Some(pw))))?;
     let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+    let role = if admin { "admin" } else { "write" };
     let v = c.post(
         "/api/v1/tokens",
-        &json!({"name": format!("cli {}", host.trim()), "write": true, "login": true}),
+        &json!({"name": format!("cli {}", host.trim()), "role": role, "login": true}),
     )?;
     let token = v["token"]
         .as_str()
@@ -2667,6 +2685,10 @@ fn login(url: &str, user: &str, stdin: bool) -> Result<(), CliError> {
         url: c.base.clone(),
         token: token.to_string(),
     })?;
-    println!("logged in as {user}; token saved in {}", p.display());
+    println!(
+        "logged in as {user}{}; token saved in {}",
+        if admin { " (server admin)" } else { "" },
+        p.display()
+    );
     Ok(())
 }

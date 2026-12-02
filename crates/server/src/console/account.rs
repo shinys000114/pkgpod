@@ -10,7 +10,8 @@ pub struct TokenRow {
     pub id: i64,
     pub name: String,
     pub repos: String,
-    pub write: bool,
+    /// read, write or admin.
+    pub role: String,
     pub expires: String,
     pub used: String,
 }
@@ -39,7 +40,7 @@ pub(crate) fn token_rows(v: &Value) -> Vec<TokenRow> {
                     r.join(", ")
                 }
             },
-            write: t["write"] == json!(true),
+            role: s(&t["role"]),
             expires: when(t["expires"].as_i64()),
             used: when(t["used"].as_i64()),
         })
@@ -105,7 +106,13 @@ pub(crate) async fn token_create(
     let req = api::TokenReq {
         name: form_get(&form, "name").to_string(),
         repos,
-        write: form_get(&form, "write") == "on",
+        role: match form_get(&form, "role") {
+            "" => Role::Read,
+            r => match Role::parse(r) {
+                Ok(r) => r,
+                Err(e) => return err_part(e),
+            },
+        },
         expires_days: form_get(&form, "expires_days").parse().ok(),
         login: false,
     };

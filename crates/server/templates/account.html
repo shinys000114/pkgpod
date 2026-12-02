@@ -6,8 +6,8 @@
 <div class="card">
   <div class="card-head"><h2>Tokens</h2><span class="hint">a token is a password for programs; give it only the repositories and rights it needs</span></div>
   {% if tokens.is_empty() %}<p class="empty">No tokens.</p>{% else %}
-  <div class="table-wrap"><table><thead><tr><th>Name</th><th>Repositories</th><th>Write</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>
-  {% for t in tokens %}<tr><td>{{ t.name }}</td><td>{{ t.repos }}</td><td>{% if t.write %}yes{% else %}no{% endif %}</td><td>{{ t.expires }}</td><td>{{ t.used }}</td>
+  <div class="table-wrap"><table><thead><tr><th>Name</th><th>Repositories</th><th>Role</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>
+  {% for t in tokens %}<tr><td>{{ t.name }}</td><td>{{ t.repos }}</td><td>{{ t.role }}</td><td>{{ t.expires }}</td><td>{{ t.used }}</td>
     <td class="acts"><button class="link danger" hx-post="/c/tokens/{{ t.id }}/delete" hx-target="closest tr" hx-swap="outerHTML" hx-confirm="Delete token {{ t.name }}?">delete</button></td></tr>{% endfor %}
   </tbody></table></div>
   {% endif %}
@@ -16,7 +16,7 @@
     <div class="fields">
       <label class="field"><span>Name</span><input name="name" required placeholder="ci, laptop apt" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
       <label class="field"><span>Expires in days</span><input type="number" name="expires_days" placeholder="never" min="1"></label>
-      <label class="check field"><span class="check-line"><input type="checkbox" name="write"> <span>May write</span></span><small>Upload and change; otherwise read only.</small></label>
+      <label class="field"><span>Role</span><select name="role"><option value="read">read</option><option value="write">write</option>{% if s.admin %}<option value="admin">admin</option>{% endif %}</select><small>The most it may do: read; write uploads and changes{% if s.admin %}; admin acts as a server admin{% endif %}.</small></label>
       <fieldset class="field wide dist-pick"><legend>Repositories</legend>{% if repos.is_empty() %}<span class="muted">none yet</span>{% endif %}<div class="check-row pick-box">{% for r in repos %}<label class="check"><input type="checkbox" name="repos" value="{{ r }}"> {{ r }}</label>{% endfor %}</div><small>None ticked: every one you may use, now and later.</small></fieldset>
     </div>
     <div class="form-foot"><button type="submit">Make token</button></div>

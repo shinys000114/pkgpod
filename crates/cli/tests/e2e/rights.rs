@@ -926,7 +926,7 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
         assert_eq!(st, 201, "{v}");
         v
     };
-    let w = mk(bob, json!({"name": "w", "write": true}));
+    let w = mk(bob, json!({"name": "w", "role": "write"}));
     let ro = mk(bob, json!({"name": "ro", "repos": ["bobs"]}));
     let ro = As::Token(ro["token"].as_str().unwrap());
     assert_eq!(
@@ -937,13 +937,13 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
     assert_eq!(call(&s, Method::DELETE, &del, ro, Value::Null).0, 403);
     let short = mk(
         bob,
-        json!({"name": "short", "write": true, "expires_days": 1}),
+        json!({"name": "short", "role": "write", "expires_days": 1}),
     );
     let until = short["info"]["expires"].as_i64().unwrap();
     let short_tok = As::Token(short["token"].as_str().unwrap());
     for body in [
-        json!({"name": "child", "write": true}),
-        json!({"name": "child", "write": true, "expires_days": 30}),
+        json!({"name": "child", "role": "write"}),
+        json!({"name": "child", "role": "write", "expires_days": 30}),
     ] {
         let v = mk(short_tok, body);
         let within = v["info"]["expires"].as_i64().is_some_and(|e| e <= until);
@@ -1136,7 +1136,7 @@ fn trust_tokens_go_with_their_rule() {
     // It writes, but makes no token (that one would outlast it, and
     // could change trust rules).
     assert_eq!(put(&tok, "one.txt"), 201);
-    let body = json!({"name": "forever", "repos": ["out"], "write": true});
+    let body = json!({"name": "forever", "repos": ["out"], "role": "write"});
     let (st, ..) = call(&s, Method::POST, "/api/v1/tokens", As::Token(&tok), body);
     assert_eq!(st, 403);
     // The rule saved again, or removed, takes its tokens.
@@ -1151,8 +1151,9 @@ fn trust_tokens_go_with_their_rule() {
 }
 
 /// Each way a token is made gives a row of its kind: `pkgpod login`'s
-/// (the admin's, as the server started), `token create`'s, and a trust
-/// rule's, of that rule; its role as it writes or reads.
+/// (the admin's, as the server started, of role admin as it asked),
+/// `token create`'s, and a trust rule's, of that rule; its role as it
+/// writes or reads.
 #[test]
 fn schema_tokens_are_rows_of_their_kind_and_role() {
     let s = Server::start();
@@ -1185,12 +1186,118 @@ fn schema_tokens_are_rows_of_their_kind_and_role() {
     assert_eq!(
         rows,
         [
-            row("admin", "login", None, "write"),
+            row("admin", "login", None, "admin"),
             row("dev", "user", None, "read"),
             row("admin", "user", None, "write"),
             row("ci", "trust", Some(rule), "write"),
         ]
     );
+}
+
+/// `pkgpod login -u <user>` with the password `<user>-password` and
+/// `args`, saved in a configuration of its own: the token it saved.
+fn tokens_login(s: &Server, user: &str, args: &[&str]) -> Result<String, String> {
+    use std::io::Write;
+    let cfg = s.dir.path().join(format!("cfg-{user}"));
+    let mut c = s.cmd();
+    c.env("XDG_CONFIG_HOME", &cfg)
+        .args(["login", "-u", user, "--password-stdin"])
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut ch = c.spawn().unwrap();
+    let pw = format!("{user}-password\n");
+    let _ = ch.stdin.take().unwrap().write_all(pw.as_bytes());
+    let out = ch.wait_with_output().unwrap();
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    let saved = std::fs::read_to_string(cfg.join("pkgpod/client.json")).unwrap();
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    Ok(saved["token"].as_str().unwrap().to_string())
+}
+
+/// A token's role is its ceiling: one that writes is refused at a
+/// server admin's calls, whoever made it, and only a server admin makes
+/// one of role admin (`token create --admin`, `login --admin`), which
+/// acts as one; one a user no longer a server admin made writes at most.
+/// A repository's admin does not choose its signing key.
+#[test]
+fn tokens_role_is_a_ceiling_and_admin_a_server_admin_s() {
+    let s = Server::start();
+    add_users(&s, &["dev", "root2"]);
+    cli_ok(&s, "repo create ppa -f deb");
+    cli_ok(&s, "grant set ppa user:dev admin");
+    let get = |path: &str, who: As| call(&s, Method::GET, path, who, Value::Null);
+    let write = cli_token(&s, "w --write");
+    let admin = cli_token(&s, "a --admin");
+    for path in ["/api/v1/users", "/api/v1/settings", "/api/v1/audit"] {
+        assert_eq!(get(path, As::Token(&write)).0, 403, "{path}");
+        assert_eq!(get(path, As::Token(&admin)).0, 200, "{path}");
+    }
+    let body = json!({"name": "x", "password": "a long password"});
+    let (st, ..) = call(&s, Method::POST, "/api/v1/users", As::Token(&write), body);
+    assert_eq!(st, 403);
+    assert_eq!(get("/api/v1/status", As::Token(&write)).1["admin"], false);
+    assert_eq!(get("/api/v1/status", As::Token(&admin)).1["admin"], true);
+    // A write token writes, as its user may.
+    let (st, v, _) = get("/api/v1/repos/ppa/grants", As::Token(&write));
+    assert_eq!(st, 403, "{v}");
+    // Of role admin: a server admin's alone, asked by itself.
+    let mk = |who: As, role: &str| {
+        let body = json!({"name": "t", "role": role});
+        call(&s, Method::POST, "/api/v1/tokens", who, body).0
+    };
+    let dev = As::User("dev", "dev-password");
+    assert_eq!(mk(dev, "admin"), 403);
+    assert_eq!(mk(dev, "write"), 201);
+    assert_eq!(mk(As::Token(&write), "admin"), 403);
+    assert_eq!(mk(As::Token(&admin), "admin"), 201);
+    let e = tokens_login(&s, "dev", &["--admin"]).unwrap_err();
+    assert!(e.contains("server admin"), "{e}");
+    let dev_login = tokens_login(&s, "dev", &[]).unwrap();
+    assert_eq!(get("/api/v1/repos/ppa", As::Token(&dev_login)).0, 200);
+    // Not even a repository's admin by its token: it writes at most.
+    let (st, v, _) = get("/api/v1/repos/ppa/grants", As::Token(&dev_login));
+    assert_eq!(st, 403, "{v}");
+    cli_ok(&s, "user set root2 --admin true");
+    let root2 = tokens_login(&s, "root2", &["--admin"]).unwrap();
+    assert_eq!(get("/api/v1/users", As::Token(&root2)).0, 200);
+    cli_ok(&s, "user set root2 --admin false");
+    assert_eq!(get("/api/v1/users", As::Token(&root2)).0, 403);
+    let all = s.json(&["token", "list", "--all"]);
+    let roles: Vec<&str> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["user"] == "root2")
+        .map(|t| t["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["write"]);
+
+    // The signing key: a server admin's choice, sent back as it is by
+    // the repository's admin (the console sends every field).
+    s.cli(&["key", "generate", "k", "K <k@example.invalid>"])
+        .unwrap();
+    let patch = |settings: Value| {
+        let body = json!({ "settings": settings });
+        call(&s, Method::PATCH, "/api/v1/repos/ppa", dev, body)
+    };
+    let (st, v, _) = patch(json!({"key": "k"}));
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("server admins"),
+        "{v}"
+    );
+    let (st, v, _) = patch(json!({"key": "", "description": "one"}));
+    assert_eq!(st, 200, "{v}");
+    cli_ok(&s, "repo set ppa key=k");
+    let (st, v, _) = patch(json!({"key": "k", "description": "two"}));
+    assert_eq!(st, 200, "{v}");
+    let (st, v, _) = patch(json!({"key": ""}));
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(s.json(&["repo", "show", "ppa"])["settings"]["key"], "k");
 }
 
 /// A write to a public proxy or group, or to a private proxy, names no
@@ -2072,8 +2179,9 @@ fn trusted_publishing_without_a_user() {
 
 /// A repository's admin is shown the trust rules naming it, but of
 /// their repositories only those they may read, the others counted, as
-/// a group's members are: the API's rules, the CLI's list and the
-/// console's Access tab. A server admin is shown all of them.
+/// a group's members are: the API's rules and the console's Access tab.
+/// Its token, which writes at most, is shown none (the CLI's list). A
+/// server admin is shown all of them.
 #[test]
 fn trust_rule_names() {
     let s = Server::start();
@@ -2099,14 +2207,14 @@ fn trust_rule_names() {
     let (repos, hidden, _) = rules(As::User("admin", &pw));
     let every = json!(["zqmine", "zqread", "zqhidden"]);
     assert_eq!((repos, hidden), (every, json!(0)));
-    // The CLI, with lead's token.
+    // The CLI, with lead's token: it admins nothing.
     let tok = token_of(&s, "lead", "lead-password");
     let mut cli = s.cmd();
     let out = cli.env("PKGPOD_TOKEN", &tok).args(["trust", "list"]);
     let out = out.output().unwrap();
     let list = String::from_utf8_lossy(&out.stdout);
-    let shown = list.contains("zqmine,zqread (+1 not shown)") && !list.contains("zqhidden");
-    assert!(out.status.success() && shown, "{list}");
+    let none = list.lines().count() == 1 && !list.contains("wide");
+    assert!(out.status.success() && none, "{list}");
     // The console's Access tab.
     let page = ConsoleUser::login(&s, "lead", "lead-password").page("/r/zqmine/access");
     let shown = page.contains("zqmine, zqread and 1 other repository");

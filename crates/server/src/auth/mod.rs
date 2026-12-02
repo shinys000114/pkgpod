@@ -7,7 +7,8 @@
 //! teams; a grant on `*` covers every repository. A public repository
 //! may be read by anyone, an internal one by every caller with a user.
 //! A token acts for its user, limited to the repositories it names (all
-//! if none) and to reading unless it may write.
+//! if none) and to its role: read, write, or admin (a server admin's
+//! that asked for it; the only token that acts as a server admin).
 
 pub mod keys;
 pub mod oidc;
@@ -30,9 +31,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{Error, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    #[default]
     Read,
     Write,
     Admin,
@@ -92,7 +94,8 @@ pub struct TokenInfo {
     pub name: String,
     /// Repositories it may be used for; empty: all the user's.
     pub repos: Vec<String>,
-    pub write: bool,
+    /// The most it may do, whatever its user may.
+    pub role: Role,
     pub expires: Option<i64>,
     pub created: i64,
     pub used: Option<i64>,
@@ -130,7 +133,9 @@ impl TokenKind {
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
     pub repos: Vec<String>,
-    pub write: bool,
+    /// The most it may do on a repository, whatever its user may; only
+    /// one of `admin` acts as a server admin.
+    pub role: Role,
     /// Given for a CI job's OIDC token (a trust rule): it changes no
     /// trust rule, whatever its user may.
     pub exchanged: bool,
@@ -186,13 +191,14 @@ impl Caller {
         })
     }
 
-    /// A server admin, not limited by a token.
+    /// A server admin, not limited by a token: a session or a password
+    /// of one, or a token of role admin that names no repository.
     pub fn is_admin(&self) -> bool {
         self.user.as_ref().is_some_and(|u| u.admin)
             && self
                 .scope
                 .as_ref()
-                .is_none_or(|s| s.repos.is_empty() && s.write)
+                .is_none_or(|s| s.repos.is_empty() && s.role == Role::Admin)
     }
 }
 
@@ -460,6 +466,13 @@ impl Auth {
             )?;
             if disabled {
                 tx.execute("DELETE FROM sessions WHERE user = ?1", [u.id])?;
+            }
+            // A user no longer a server admin has no admin token.
+            if !admin {
+                tx.execute(
+                    "UPDATE tokens SET role = 'write' WHERE user = ?1 AND role = 'admin'",
+                    [u.id],
+                )?;
             }
             Ok::<_, rusqlite::Error>(())
         })?;
@@ -742,12 +755,12 @@ impl Auth {
     pub fn token(&self, token: &str) -> Option<Caller> {
         let h = sha(token);
         let t = now();
-        type Row = (User, String, bool, Option<i64>, i64, Option<i64>);
+        type Row = (User, String, String, Option<i64>, i64, Option<i64>);
         let found: Option<Row> = self
             .db
             .read(|c| {
                 c.query_row(
-                    "SELECT u.id, u.name, u.admin, u.disabled, u.created, t.repos, t.write, t.expires, t.id, t.used
+                    "SELECT u.id, u.name, u.admin, u.disabled, u.created, t.repos, t.role, t.expires, t.id, t.used
                      FROM tokens t JOIN users u ON u.id = t.user WHERE t.hash = ?1",
                     [&h],
                     |r| Ok((row_user(r)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
@@ -755,12 +768,20 @@ impl Auth {
                 .optional()
             })
             .ok()?;
-        let Some((user, repos, write, expires, id, used)) = found else {
+        let Some((user, repos, role, expires, id, used)) = found else {
             return self.publisher_token(&h, t);
         };
         if user.disabled || expires.is_some_and(|e| e <= t) {
             return None;
         }
+        // An admin token of a user no longer a server admin writes at
+        // most (its row is lowered as the user is: this is the backstop).
+        let role = Role::parse(&role).ok()?;
+        let role = if user.admin {
+            role
+        } else {
+            role.min(Role::Write)
+        };
         // "Last used" to the minute: no write on every request apt makes,
         // and none while another write holds the database (the request
         // would wait for it).
@@ -783,7 +804,7 @@ impl Auth {
             user: Some(user),
             scope: Some(Scope {
                 repos: serde_json::from_str(&repos).unwrap_or_default(),
-                write,
+                role,
                 exchanged,
                 publisher: None,
                 expires,
@@ -811,7 +832,7 @@ impl Auth {
             user: None,
             scope: Some(Scope {
                 repos: serde_json::from_str(&repos).unwrap_or_default(),
-                write,
+                role: if write { Role::Write } else { Role::Read },
                 exchanged: true,
                 publisher: Some(format!("trust:{rule}")),
                 expires: Some(expires),
@@ -821,14 +842,15 @@ impl Auth {
 
     // ---- tokens ----
 
-    /// Makes a token, made as `kind` says (a trust rule's are given by
-    /// [`oidc`]); returns it (shown once) and its record.
+    /// Makes a token of role `role`, made as `kind` says (a trust rule's
+    /// are given by [`oidc`]); returns it (shown once) and its record.
+    /// Only a server admin's token may be of role admin.
     pub fn create_token(
         &self,
         user: &str,
         name: &str,
         repos: &[String],
-        write: bool,
+        role: Role,
         expires: Option<i64>,
         kind: TokenKind,
     ) -> Result<(String, TokenInfo)> {
@@ -836,9 +858,14 @@ impl Auth {
         if name.trim().is_empty() {
             return Err(Error::Invalid("a token needs a name".into()));
         }
+        if role == Role::Admin && !u.admin {
+            return Err(Error::Forbidden(format!(
+                "{user} is no server admin: a token of role admin is a server admin's"
+            )));
+        }
         let (token, id) = self
             .db
-            .write(|tx| insert_token(tx, u.id, name, repos, write, expires, kind))?;
+            .write(|tx| insert_token(tx, u.id, name, repos, role, expires, kind))?;
         let info = self
             .tokens(Some(user))?
             .into_iter()
@@ -851,19 +878,20 @@ impl Auth {
     pub fn tokens(&self, user: Option<&str>) -> Result<Vec<TokenInfo>> {
         Ok(self.db.read(|c| {
             let mut st = c.prepare(
-                "SELECT t.id, u.name, t.name, t.repos, t.write, t.expires, t.created, t.used
+                "SELECT t.id, u.name, t.name, t.repos, t.role, t.expires, t.created, t.used
                  FROM tokens t JOIN users u ON u.id = t.user
                  WHERE ?1 IS NULL OR u.name = ?1 ORDER BY u.name, t.created",
             )?;
             let v = st
                 .query_map([user], |r| {
                     let repos: String = r.get(3)?;
+                    let role: String = r.get(4)?;
                     Ok(TokenInfo {
                         id: r.get(0)?,
                         user: r.get(1)?,
                         name: r.get(2)?,
                         repos: serde_json::from_str(&repos).unwrap_or_default(),
-                        write: r.get(4)?,
+                        role: Role::parse(&role).unwrap_or(Role::Read),
                         expires: r.get(5)?,
                         created: r.get(6)?,
                         used: r.get(7)?,
@@ -1095,7 +1123,7 @@ impl Auth {
         // internal repository is not one of them by being internal.
         if let Some(s) = c.scope.as_ref().filter(|s| s.publisher.is_some()) {
             let mine = s.repos.iter().any(|r| r == repo);
-            let role = mine.then_some(if s.write { Role::Write } else { Role::Read });
+            let role = mine.then_some(s.role.min(Role::Write));
             return role.max(floor);
         }
         let Some(u) = &c.user else {
@@ -1129,13 +1157,12 @@ impl Auth {
                 .flatten();
             best.and_then(|r| Role::parse(&r).ok())
         };
+        // A token's role is its ceiling.
         if let Some(s) = &c.scope {
             if !in_scope {
                 role = None;
             }
-            if !s.write {
-                role = role.map(|r| r.min(Role::Read));
-            }
+            role = role.map(|r| r.min(s.role));
         }
         role.max(floor)
     }
@@ -1238,23 +1265,21 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
     }
 }
 
-/// Makes a token of user `user` in `tx`, made as `kind` says; returns
-/// it (shown once) and its id. Its role is write or read, as `write`
-/// says.
+/// Makes a token of user `user` in `tx`, made as `kind` says, of role
+/// `role`; returns it (shown once) and its id.
 pub(crate) fn insert_token(
     tx: &rusqlite::Transaction,
     user: i64,
     name: &str,
     repos: &[String],
-    write: bool,
+    role: Role,
     expires: Option<i64>,
     kind: TokenKind,
 ) -> rusqlite::Result<(String, i64)> {
     let token = format!("{TOKEN_PREFIX}{}", random_hex(20));
-    let role = if write { Role::Write } else { Role::Read };
     tx.execute(
-        "INSERT INTO tokens (user, name, hash, kind, rule, repos, write, role, expires, created)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO tokens (user, name, hash, kind, rule, repos, role, expires, created)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             user,
             name.trim(),
@@ -1262,7 +1287,6 @@ pub(crate) fn insert_token(
             kind.as_str(),
             kind.rule(),
             serde_json::to_string(repos).expect("list"),
-            write,
             role.as_str(),
             expires,
             now()
@@ -1347,9 +1371,9 @@ mod tests {
     fn schema_token_rows_say_what_they_are() {
         let (_d, a) = auth();
         a.create_user("hello", "password1", false).unwrap();
-        a.create_token("hello", "made", &[], false, None, TokenKind::User)
+        a.create_token("hello", "made", &[], Role::Read, None, TokenKind::User)
             .unwrap();
-        a.create_token("hello", "cli", &[], true, None, TokenKind::Login)
+        a.create_token("hello", "cli", &[], Role::Write, None, TokenKind::Login)
             .unwrap();
         let rows: Vec<(String, String, Option<i64>, String)> =
             a.db.read(|c| {
@@ -1514,23 +1538,68 @@ mod tests {
 
         // A read-only token for one repository.
         let (tok, info) = a
-            .create_token("dev", "ci", &["ppa".into()], false, None, TokenKind::User)
+            .create_token(
+                "dev",
+                "ci",
+                &["ppa".into()],
+                Role::Read,
+                None,
+                TokenKind::User,
+            )
             .unwrap();
-        assert!(!info.write);
+        assert_eq!(info.role, Role::Read);
         let t = a.login("", &tok, "api").unwrap();
         assert_eq!(a.role(&t, "ppa", Private), Some(Role::Read));
         assert_eq!(a.role(&t, "other", Public), Some(Role::Read));
         assert_eq!(a.role(&t, "other", Private), None);
         assert!(a.login("someone-else", &tok, "api").is_none());
-        // An admin's scoped token is no server admin.
+        // An admin's scoped token is no server admin, nor is one that
+        // writes: only one of role admin for every repository is.
         let (rt, _) = a
-            .create_token("root", "x", &["ppa".into()], true, None, TokenKind::User)
+            .create_token(
+                "root",
+                "x",
+                &["ppa".into()],
+                Role::Admin,
+                None,
+                TokenKind::User,
+            )
             .unwrap();
         assert!(!a.token(&rt).unwrap().is_admin());
         assert!(root.is_admin());
+        let (wt, _) = a
+            .create_token("root", "w", &[], Role::Write, None, TokenKind::User)
+            .unwrap();
+        let wt = a.token(&wt).unwrap();
+        assert!(!wt.is_admin());
+        assert_eq!(a.role(&wt, "ppa", Private), Some(Role::Write));
+        let (at, _) = a
+            .create_token("root", "a", &[], Role::Admin, None, TokenKind::User)
+            .unwrap();
+        assert!(a.token(&at).unwrap().is_admin());
+        // A user's token is never above write unless the user is a
+        // server admin; one made admin's goes down with the user.
+        assert!(matches!(
+            a.create_token("dev", "a", &[], Role::Admin, None, TokenKind::User),
+            Err(Error::Forbidden(_))
+        ));
+        a.create_user("root2", "password4", true).unwrap();
+        a.set_flags("root", Some(false), None).unwrap();
+        let down = a.token(&at).unwrap();
+        assert!(!down.is_admin());
+        let role_of = |id: &str| -> String {
+            a.db.read(|c| {
+                c.query_row("SELECT role FROM tokens WHERE name = ?1", [id], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap()
+        };
+        assert_eq!(role_of("a"), "write");
+        assert_eq!(down.scope.as_ref().unwrap().role, Role::Write);
         // Expired tokens do not work.
         let (old, _) = a
-            .create_token("dev", "old", &[], true, Some(1), TokenKind::User)
+            .create_token("dev", "old", &[], Role::Write, Some(1), TokenKind::User)
             .unwrap();
         assert!(a.token(&old).is_none());
         a.delete_token(info.id, Some("dev")).unwrap();
@@ -1559,12 +1628,19 @@ mod tests {
         );
         // A token for every repository of its user, and one for ppa.
         let (all, _) = a
-            .create_token("dev", "all", &[], false, None, TokenKind::User)
+            .create_token("dev", "all", &[], Role::Read, None, TokenKind::User)
             .unwrap();
         let all = a.token(&all).unwrap();
         assert_eq!(a.role(&all, "acme", Internal), Some(Role::Read));
         let (one, _) = a
-            .create_token("dev", "one", &["ppa".into()], true, None, TokenKind::User)
+            .create_token(
+                "dev",
+                "one",
+                &["ppa".into()],
+                Role::Write,
+                None,
+                TokenKind::User,
+            )
             .unwrap();
         let one = a.token(&one).unwrap();
         assert_eq!(a.role(&one, "ppa", Internal), Some(Role::Write));
@@ -1575,7 +1651,7 @@ mod tests {
             user: None,
             scope: Some(Scope {
                 repos: vec!["ppa".into()],
-                write,
+                role: if write { Role::Write } else { Role::Read },
                 publisher: Some("trust:ci".into()),
                 ..Scope::default()
             }),

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
+use crate::auth::Role;
 use crate::{App, Error, Result};
 
 /// GitHub Actions' issuer.
@@ -781,7 +782,8 @@ fn give(app: &App, r: &Rule, who: &str) -> Result<(String, Option<i64>)> {
             None => crate::auth::insert_publisher_token(tx, id, expires)?,
             Some(u) => {
                 let kind = crate::auth::TokenKind::Trust { rule: id };
-                crate::auth::insert_token(tx, u, &name, &r.repos, r.write, Some(expires), kind)?.0
+                let role = if r.write { Role::Write } else { Role::Read };
+                crate::auth::insert_token(tx, u, &name, &r.repos, role, Some(expires), kind)?.0
             }
         })
     })?;

@@ -258,7 +258,7 @@ fn cleanup_rules_with_apt() {
     let out = s.pkgpod("cleanup");
     assert!(out.contains("ppa: held would remove 2 versions"), "{out}");
     assert_eq!(packages("noble"), ["3.0", "3.1", "3.2"]);
-    let au = s.add_token("au --write");
+    let au = s.add_token("au --admin");
     let (_, audit, _) = call(
         &s,
         Method::GET,
@@ -2525,8 +2525,11 @@ fn export_then_import_elsewhere() {
     s.wait_api();
     s.wait_listening(s.serve_port, Some("default"));
     let pw = admin_password(&s);
-    s.cli_in(&["login", "-u", "admin", "--password-stdin"], &pw)
-        .unwrap();
+    s.cli_in(
+        &["login", "-u", "admin", "--admin", "--password-stdin"],
+        &pw,
+    )
+    .unwrap();
     assert_eq!(served(&s), before);
     assert_eq!(rsa_key(&s.url("/alp/")), rsa_before);
     // The trust rules are made again as the import said.

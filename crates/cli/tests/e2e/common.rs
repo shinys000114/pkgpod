@@ -129,8 +129,13 @@ impl Server {
         };
         s.wait_api();
         let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-        s.cli_in(&["login", "-u", "admin", "--password-stdin"], pw.trim())
-            .unwrap();
+        // The admin's commands act as a server admin: a token of role
+        // admin, which only --admin makes.
+        s.cli_in(
+            &["login", "-u", "admin", "--admin", "--password-stdin"],
+            pw.trim(),
+        )
+        .unwrap();
         s.cli(&["listener", "set", "default", &format!("127.0.0.1:{sport}")])
             .unwrap();
         s.wait_listening(sport, Some("default"));
@@ -793,7 +798,7 @@ pub(crate) fn token_of(s: &Server, user: &str, password: &str) -> String {
     let v: Value = reqwest::blocking::Client::new()
         .post(format!("{}/api/v1/tokens", s.api))
         .basic_auth(user, Some(password))
-        .json(&json!({"name": "t", "write": true}))
+        .json(&json!({"name": "t", "role": "write"}))
         .send()
         .unwrap()
         .json()
@@ -1381,7 +1386,7 @@ pub(crate) fn audited_rows(s: &Server, target: &str, action: &str) -> Vec<String
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let admin = s
-        .cli(&["token", "create", &name, "--write"])
+        .cli(&["token", "create", &name, "--admin"])
         .unwrap()
         .trim()
         .to_string();

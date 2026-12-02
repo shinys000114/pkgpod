@@ -68,9 +68,13 @@ pub(crate) enum Cmd {
         /// Read the password from stdin.
         #[arg(long)]
         password_stdin: bool,
+        /// A token that acts as a server admin (server admins only):
+        /// users, keys, settings. Without it the token writes at most.
+        #[arg(long)]
+        admin: bool,
         /// Exchange the CI's OIDC token (GitHub Actions', or the one in
         /// $PKGPOD_OIDC_TOKEN) for a short-lived token.
-        #[arg(long, conflicts_with_all = ["user", "password_stdin"])]
+        #[arg(long, conflicts_with_all = ["user", "password_stdin", "admin"])]
         oidc: bool,
         /// The audience to ask the CI's token for (as the trust rule says).
         #[arg(long, default_value = "pkgpod", requires = "oidc")]

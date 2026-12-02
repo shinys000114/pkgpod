@@ -699,13 +699,16 @@ fn schemas() -> Value {
                         "repos",
                         json!({"type": "array", "items": {"type": "string"}, "description": "Repositories it may be used for; empty: all the user's."}),
                     ),
-                    ("write", boolean()),
+                    (
+                        "role",
+                        json!({"$ref": "#/components/schemas/Role", "description": "The most it may do, whatever its user may; only a token of role admin naming no repository acts as a server admin."}),
+                    ),
                     ("expires", nullable("integer", "Unix time; null: never.")),
                     ("created", integer()),
                     ("used", nullable("integer", "Last use.")),
                 ],
                 &[
-                    "id", "user", "name", "repos", "write", "expires", "created", "used",
+                    "id", "user", "name", "repos", "role", "expires", "created", "used",
                 ],
             ),
         ),
@@ -1450,7 +1453,10 @@ fn schemas() -> Value {
                         "repos",
                         json!({"type": "array", "items": {"type": "string"}, "description": "Empty: all the user's; else repositories the user may read."}),
                     ),
-                    ("write", boolean()),
+                    (
+                        "role",
+                        json!({"$ref": "#/components/schemas/Role", "description": "The most it may do (default read); admin only by a server admin, for a token that acts as one."}),
+                    ),
                     (
                         "login",
                         json!({"type": "boolean", "description": "Made by pkgpod login."}),
@@ -1859,10 +1865,10 @@ fn ops() -> Vec<Op> {
             .empty(204, "Added."),
         op("delete", "/api/v1/teams/{team}/members/{user}", "member_remove", "Remove a member (server admin).")
             .empty(204, "Removed."),
-        op("get", "/api/v1/tokens", "tokens", "The caller's tokens (?all=1: everyone's, server admin); not to a token limited to repositories, read-only, or given by a trust rule.")
+        op("get", "/api/v1/tokens", "tokens", "The caller's tokens (?all=1: everyone's, server admin); not to a token limited to repositories, of role read, or given by a trust rule.")
             .query("all", string(), "Everyone's tokens (server admin); any value counts.")
             .reply(200, "The tokens.", array(sref("Token"))),
-        op("post", "/api/v1/tokens", "token_create", "Create {name, repos?, write?, expires_days?, login?}; the token is shown once. A token makes none that does more or lasts longer than itself, and one a trust rule gave makes none; names beginning with trust: are the rules' own.")
+        op("post", "/api/v1/tokens", "token_create", "Create {name, repos?, role?, expires_days?, login?}; the token is shown once. A token makes none that does more or lasts longer than itself, and one a trust rule gave makes none; role admin is made by a server admin only; names beginning with trust: are the rules' own.")
             .body("TokenCreate")
             .reply(201, "The token and its description.", sref("TokenCreated")),
         op("delete", "/api/v1/tokens/{id}", "token_delete", "Delete a token (not with a limited token, as for the list).")

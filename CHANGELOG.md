@@ -178,14 +178,20 @@ sent as JSON (signed when the hook has a secret), a GitHub
 `repository_dispatch` or a Slack line, retried after 1, 5 and 30
 minutes and 2 hours, with a delivery log kept 30 days.
 
-Rights: a token does at most what its user may, and a token it makes
-neither more nor for longer (one a trust rule gave makes none); only a
+Rights: a token does at most what its user may, and at most its role:
+read, write, or admin, which only a server admin gives a token (`token
+create --admin`, `login --admin`) and only such a token naming no
+repository acts as a server admin (any other user's token writes at
+most; a user no longer a server admin has its admin tokens lowered to
+write); a token it makes does neither more nor lasts longer (one a
+trust rule gave makes none); only a
 token without limits manages its user's tokens; `token create` names
 only repositories its user may read (another name is a 404, as one
 that is not there) and takes `--expires-days` from 1 to 36500 (left
 out, the token never expires; anything else is a 400); a repository's
 addresses (`urls`) are set by server admins, as an address takes the
-paths under it. A caller without a right to a repository gets 404, an
+paths under it, and so is its signing key (`key`), as any of the
+server's keys could be named. A caller without a right to a repository gets 404, an
 anonymous one 401, from every protocol, whatever the request names (an
 `@label` too) and whatever its method (twine's upload too); 403 is for
 a reader who may not write. Search looks only in the repositories the

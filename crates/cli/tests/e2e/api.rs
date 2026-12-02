@@ -695,7 +695,7 @@ fn openapi_describes_what_the_api_sends() {
     assert_eq!(len(&a.get(grants)), 1);
     a.ok("delete", "/api/v1/repos/web/grants/team:devs", None, 204);
     let tokens = "/api/v1/tokens";
-    let ci = json!({"name": "ci", "repos": ["web"], "write": true, "expires_days": 30});
+    let ci = json!({"name": "ci", "repos": ["web"], "role": "write", "expires_days": 30});
     let v = a.ok("post", tokens, Some(ci), 201);
     let tid = v["info"]["id"].as_i64().unwrap();
     assert!(v["info"]["expires"].is_i64(), "{v}");
