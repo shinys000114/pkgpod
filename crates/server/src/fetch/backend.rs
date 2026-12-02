@@ -642,6 +642,69 @@ mod tests {
         );
     }
 
+    /// A proxy's fallbacks are reached as its upstream is: a server
+    /// admin's on their own internal hosts (a fallback at localhost while
+    /// the upstream is at 127.0.0.1), any other internal host refused
+    /// (one a fallback's documents could name), and none of them once
+    /// the addresses are not trusted. The secret for each origin goes to
+    /// that origin alone: the fallback's to the fallback, the upstream's
+    /// to the upstream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fallback_a_proxy_s_fallbacks_are_reached_as_its_upstream_is() {
+        let (_d, app) = app();
+        let (at, seen) = upstream();
+        let (fb, fb_seen) = upstream();
+        let fb = fb.replace("127.0.0.1", "localhost");
+        let r = proxy_repo(&app, "mfb", "npm", &at);
+        app.engine
+            .update_settings_as(
+                "mfb",
+                &serde_json::json!({ "fallbacks": [fb.clone()] }),
+                pkgpod_engine::Trust::Admin,
+            )
+            .unwrap();
+        let origin = |text: &str| {
+            Address::parse(text, Use::ProxyUpstream { format: "npm" })
+                .unwrap()
+                .origin()
+                .unwrap()
+        };
+        let secret = |v: &str| Secret::new(SecretKind::Bearer, None, v).unwrap();
+        app.set_upstream_secret(r.id, &origin(&at), &secret("hello"), "test")
+            .unwrap();
+        app.set_upstream_secret(r.id, &origin(&fb), &secret("acme"), "test")
+            .unwrap();
+        let up = app.fetch.upstream(r.id, 0).await.unwrap();
+        assert_eq!(ask(&up, &format!("{at}hello")).await, Ok(StatusCode::OK));
+        assert_eq!(ask(&up, &format!("{fb}hello")).await, Ok(StatusCode::OK));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("/hello".to_string(), "Bearer hello".to_string())]
+        );
+        assert_eq!(
+            *fb_seen.lock().unwrap(),
+            [("/hello".to_string(), "Bearer acme".to_string())]
+        );
+        let third = ask(&up, "http://127.0.0.2:9/hello").await.unwrap_err();
+        assert!(
+            matches!(&third, UpError::Refused(w) if w.contains("server admins")),
+            "{third:?}"
+        );
+        // Not trusted: neither internal host is reached.
+        app.engine.set_addr_trusted("mfb", false).unwrap();
+        for url in [format!("{at}acme"), format!("{fb}acme")] {
+            let e = ask(&up, &url).await.unwrap_err();
+            assert!(
+                matches!(&e, UpError::Refused(w) if w.contains("server admins")),
+                "{url}: {e:?}"
+            );
+        }
+        assert_eq!(
+            seen.lock().unwrap().len() + fb_seen.lock().unwrap().len(),
+            2
+        );
+    }
+
     /// A file the coordinator keeps for a proxy shrinks its cache to its
     /// `max_mib` as it is kept, whether a request still follows it or
     /// not: its least recently used unpinned files go.

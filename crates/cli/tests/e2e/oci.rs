@@ -2038,10 +2038,12 @@ fn oci_fetch_a_secret_goes_to_the_registry_s_own_realm_only() {
 /// digest, comes from one where the upstream fails (a 503), under the
 /// fallback's own name for the image, and is kept; a tag's manifest
 /// from the upstream alone, and nothing the upstream has not (a 404)
-/// is asked of a fallback. A fallback's secret goes to its own origin.
+/// is asked of a fallback. A fallback a server admin set is reached on
+/// its own internal host (localhost, the upstream being at 127.0.0.1),
+/// and its secret goes to its own origin.
 #[test]
 fn fallback_an_oci_blob_comes_from_a_fallback_registry() {
-    let s = Server::start();
+    let s = Server::start_without_allow();
     let layer = b"hello layer".to_vec();
     let d = digest_of(&layer);
     let m = image_manifest(&d, &[(&d, layer.len())], None);
@@ -2076,6 +2078,7 @@ fn fallback_an_oci_blob_comes_from_a_fallback_registry() {
             oci_error("MANIFEST_UNKNOWN"),
         )
     });
+    let fb = fb.replace("127.0.0.1", "localhost");
     s.mkrepo(&format!(
         "op -f oci -k proxy -s upstream={up}/x -s fallbacks={fb}/y -s visibility=public"
     ));

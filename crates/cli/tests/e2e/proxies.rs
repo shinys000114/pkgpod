@@ -1075,10 +1075,11 @@ fn cached(s: &Server, repo: &str) -> Vec<String> {
 /// its path under the fallback's address, and kept. The fallbacks are
 /// asked for no document, and for no tarball the upstream has not (a
 /// 404); a fallback whose bytes are not of their digest is not kept
-/// from (a 502).
+/// from (a 502). A fallback a server admin set is reached on its own
+/// internal host (localhost, the upstream being at 127.0.0.1).
 #[test]
 fn fallback_a_tarball_comes_from_one_where_the_upstream_fails() {
-    let s = Server::start();
+    let s = Server::start_without_allow();
     let tgz = b"hello tarball".to_vec();
     let (cdn, cdn_noted) = noting(|_, path| match path {
         "/acme-1.0.0.tgz" => None,
@@ -1097,7 +1098,7 @@ fn fallback_a_tarball_comes_from_one_where_the_upstream_fails() {
         "/bad/-/bad-1.0.0.tgz" => Some(("200 OK".into(), b"not hello".to_vec())),
         _ => None,
     });
-    let fallbacks = format!("-s fallbacks=http://127.0.0.1:{fb0}/,http://127.0.0.1:{fb1}/");
+    let fallbacks = format!("-s fallbacks=http://127.0.0.1:{fb0}/,http://localhost:{fb1}/");
     proxy(
         &s,
         "np",
@@ -1108,7 +1109,7 @@ fn fallback_a_tarball_comes_from_one_where_the_upstream_fails() {
     let shown = s.json(&["repo", "show", "np"])["settings"]["fallbacks"].clone();
     let both = [
         format!("http://127.0.0.1:{fb0}/"),
-        format!("http://127.0.0.1:{fb1}/"),
+        format!("http://localhost:{fb1}/"),
     ];
     assert_eq!(shown, json!(both));
     let ask = |p: &str| get(&s.url(p), None);
@@ -1230,6 +1231,39 @@ fn fallback_a_crate_is_where_the_fallback_s_config_says() {
     let r = get(&s.url("/cp/api/v1/crates/hello/1.0.0/download"), None);
     assert_eq!((r.0, r.1.as_bytes()), (200, &krate[..]));
     assert_eq!(paths(&fb_noted), ["/index/config.json", "/dl/hello/1.0.0"]);
+}
+
+/// A maven release's file comes from a fallback where the upstream has a
+/// `.sha1` beside it (what it must hash to) and fails for the file: at
+/// its path under the fallback. One with no `.sha1` upstream comes from
+/// the upstream alone, whose failure is the proxy's 502.
+#[test]
+fn fallback_a_maven_file_with_a_sha1_comes_from_one() {
+    let s = Server::start();
+    let jar = b"hello jar".to_vec();
+    let sha1 = pkgpod_deb::hash::hash_bytes(&jar).sha1;
+    let dir = "/org/acme/hello/1.0.0";
+    let (up, _) = noting(move |_, path| match path.strip_prefix(dir) {
+        Some("/hello-1.0.0.jar.sha1") => Some(("200 OK".into(), sha1.clone().into_bytes())),
+        Some("/hello-1.0.0.jar" | "/hello-1.0.0.pom") => {
+            Some(("503 Service Unavailable".into(), vec![]))
+        }
+        _ => None,
+    });
+    let j = jar.clone();
+    let (fb, fb_noted) = noting(move |_, path| {
+        path.starts_with("/maven2/")
+            .then(|| ("200 OK".to_string(), j.clone()))
+    });
+    let more = format!("-s fallbacks=http://127.0.0.1:{fb}/maven2/");
+    proxy(&s, "mp", "maven", &format!("http://127.0.0.1:{up}/"), &more);
+    let r = get(&s.url(&format!("/mp{dir}/hello-1.0.0.jar")), None);
+    assert_eq!((r.0, r.1.as_bytes()), (200, &jar[..]));
+    assert_eq!(paths(&fb_noted), [format!("/maven2{dir}/hello-1.0.0.jar")]);
+    let failed = "mp: its upstream could not be asked\n".to_string();
+    let r = get(&s.url(&format!("/mp{dir}/hello-1.0.0.pom")), None);
+    assert_eq!(r, (502, failed));
+    assert_eq!(paths(&fb_noted).len(), 1);
 }
 
 /// Fallbacks are set as the upstream is: parsed for the format's
