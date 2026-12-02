@@ -1474,11 +1474,11 @@ fn anon_reader_write_is_asked_to_log_in_in_the_format_s_words() {
 }
 
 /// Who logged in without a role on a private Swift or Galaxy repository
-/// finds it not there in the API's own words (its 404 of anything not
-/// there), not in the server's plain text; and a write to a cargo proxy
-/// or group is told it is read through in cargo's JSON errors, which
-/// cargo shows, with the methods it takes, as a hosted registry's
-/// refusals are in.
+/// finds it not there in the server's plain text, as a path no
+/// repository holds (the API's own 404 would tell it is there); and a
+/// write to a cargo proxy or group is told it is read through in
+/// cargo's JSON errors, which cargo shows, with the methods it takes,
+/// as a hosted registry's refusals are in.
 #[test]
 fn anon_reader_write_neighbours_are_refused_in_the_format_s_words() {
     let s = Server::start();
@@ -1507,31 +1507,15 @@ fn anon_reader_write_neighbours_are_refused_in_the_format_s_words() {
         (r.status, seen, r.body)
     };
     let some = |v: &str| Some(v.to_string());
-    let (problem, json_type) = (some("application/problem+json"), some("application/json"));
-    let swift_404 = json!({"detail": "not found"}).to_string();
-    let galaxy_404 =
-        json!({"errors": [{"status": "404", "code": "not_found", "title": "not found"}]})
-            .to_string();
+    let json_type = some("application/json");
+    let plain = (some("text/plain; charset=utf-8"), None, None, None);
     for (m, p) in [
         (Method::GET, "/swpriv/identifiers?url=x"),
         (Method::PUT, "/swpriv/team/hello/1.0.0"),
-    ] {
-        let want = (
-            404,
-            (problem.clone(), some("1"), None, None),
-            swift_404.clone(),
-        );
-        assert_eq!(ask(&m, p), want, "{m} {p}");
-    }
-    for (m, p) in [
         (Method::GET, "/galpriv/api/"),
         (Method::POST, "/galpriv/api/v3/artifacts/collections/"),
     ] {
-        let want = (
-            404,
-            (json_type.clone(), None, None, None),
-            galaxy_404.clone(),
-        );
+        let want = (404, plain.clone(), "Not Found".to_string());
         assert_eq!(ask(&m, p), want, "{m} {p}");
     }
     let cargo_err = |m: &str| json!({"errors": [{"detail": m}]}).to_string();
@@ -1595,8 +1579,7 @@ fn no_repository_headers() {
         hd.sort();
         (st, hd, r.text().unwrap())
     };
-    // NuGet's key alone, at a feed it has no role on: the feed's words
-    // are its own, the headers those of a path of none.
+    // What an answer varies on, and whether a cache may keep it.
     let varies = |(st, hd, _): Heads| -> (u16, Vec<(String, String)>) {
         let hd = hd
             .into_iter()
@@ -1624,16 +1607,129 @@ fn no_repository_headers() {
             none.1.contains(&pair("vary", "Authorization")),
             "{m}: {none:?}"
         );
-        let private = varies(ask(&m, "/feed/index.json", "key"));
-        let none = varies(ask(&m, "/nofeed/index.json", "key"));
+        // NuGet's key alone, at a feed it has no role on.
+        let private = ask(&m, "/feed/index.json", "key");
+        let none = ask(&m, "/nofeed/index.json", "key");
         assert_eq!(private.0, 404, "{m}: {private:?}");
         assert_eq!(none, private, "{m}");
-        assert_eq!(none.1, both, "{m}");
+        assert_eq!(varies(none).1, both, "{m}");
         // No credentials: a path of none is the same 404 to everyone.
         let (st, hd, _) = ask(&m, "/fnone/a.txt", "");
         assert_eq!(st, 404, "{m}");
         assert!(!hd.iter().any(|(k, _)| k == "vary"), "{m}: {hd:?}");
         assert_eq!(ask(&m, "/fpriv/a.txt", "").0, 401, "{m}");
+    }
+}
+
+/// A caller who logged in without a role on a private repository is
+/// answered as at a path no repository holds, byte for byte but the
+/// date, in every format: at the repository's address, its index and
+/// its upload, whatever the method, with a password, a token or NuGet's
+/// key alone, at an npm and a cargo proxy and group too. Both are the
+/// server's plain 404: the format's words would tell that a repository
+/// is there. OCI's registry answers both in its own words, which name
+/// the image asked.
+#[test]
+fn hidden_like_nothing_in_every_format() {
+    let s = Server::start();
+    add_users(&s, &["dev"]);
+    cli_ok(&s, "repo create open -f files -s visibility=public");
+    // A token that may read another repository only: no role here.
+    let tok = cli_token(&s, "other --repos open");
+    let up = format!("upstream=http://127.0.0.1:{}/", dead_port());
+    // (format, private repository, its paths); a name no repository
+    // holds is its name with an `n` for its first letter.
+    let mut repos: Vec<(String, String, Vec<String>)> = Vec::new();
+    for line in PROTOS.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let [format, index, _, _, upload] = f[..] else {
+            continue;
+        };
+        let mut made = vec![("p", format!("-f {format}"))];
+        if format == "deb" {
+            made[0].1.push_str(" -s sign=false");
+        }
+        if format == "npm" || format == "cargo" {
+            made.push(("pp", format!("-f {format} -k proxy -s {up}")));
+            made.push(("pg", format!("-f {format} -k group -s members=p-{format}")));
+        }
+        for (prefix, spec) in made {
+            let r = format!("{prefix}-{format}");
+            cli_ok(&s, &format!("repo create {r} {spec}"));
+            let paths = vec![
+                format!("/{r}/"),
+                index.replace("{r}", &r),
+                upload.replace("{r}", &r),
+            ];
+            repos.push((format.to_string(), r, paths));
+        }
+    }
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    // (status, the headers but Date, sorted, the body)
+    type Said = (u16, Vec<(String, String)>, String);
+    let ask = |m: &Method, p: &str, who: &str| -> Said {
+        let mut b = c.request(m.clone(), s.url(p));
+        if *m == Method::PUT || *m == Method::POST {
+            b = b.body("hello");
+        }
+        b = match who {
+            "dev" => b.basic_auth("dev", Some("dev-password")),
+            "token" => b.bearer_auth(&tok),
+            _ => b.header("X-NuGet-ApiKey", &tok),
+        };
+        let r = b.send().unwrap();
+        let mut hd: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| k.as_str() != "date")
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        hd.sort();
+        (r.status().as_u16(), hd, r.text().unwrap())
+    };
+    let methods = [
+        Method::GET,
+        Method::HEAD,
+        Method::PUT,
+        Method::POST,
+        Method::DELETE,
+    ];
+    let plain = (
+        "content-type".to_string(),
+        "text/plain; charset=utf-8".into(),
+    );
+    for (format, r, paths) in &repos {
+        let none = format!("n{}", &r[1..]);
+        for p in paths {
+            let elsewhere = p.replace(r.as_str(), &none);
+            for m in &methods {
+                // A password's check is slow on purpose: a GET with it.
+                let mut whos = vec!["token"];
+                if *m == Method::GET {
+                    whos.push("dev");
+                }
+                if format == "nuget" {
+                    whos.push("key");
+                }
+                for who in whos {
+                    let at = ask(m, p, who);
+                    let mut nothing = ask(m, &elsewhere, who);
+                    let what = format!("{m} {p} {who}: {at:?}");
+                    assert_eq!(at.0, 404, "{what}");
+                    if format == "oci" && p.starts_with("/v2/") {
+                        nothing.2 = nothing.2.replace(&none, r);
+                    } else {
+                        assert!(at.1.contains(&plain), "{what}");
+                        let body = if *m == Method::HEAD { "" } else { "Not Found" };
+                        assert_eq!(at.2, body, "{what}");
+                    }
+                    assert_eq!(at, nothing, "{m} {p} {who}");
+                }
+            }
+        }
     }
 }
 

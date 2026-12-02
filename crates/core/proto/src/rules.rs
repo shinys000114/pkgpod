@@ -202,6 +202,12 @@ pub trait ProxyRules: Send + Sync {
     fn own_write(&self, _rel: &[String]) -> Option<Response> {
         None
     }
+    /// What the proxy tells a reader of what it has not, in the format's
+    /// words where it has some (npm's JSON, as its hosted registry's
+    /// 404); none: the server's 404.
+    fn not_found(&self) -> Option<Response> {
+        None
+    }
     /// Whether a proxy's settings, as they are set, are the format's:
     /// else the words of the refusal. (Whether its upstream is an
     /// address the proxy reads is the server's, asked after.)
@@ -276,6 +282,12 @@ pub trait GroupRules: Send + Sync {
     /// caller who logged in: an anonymous one is asked to log in first);
     /// else the group's refusal.
     fn own_write(&self, _rel: &[String]) -> Option<Response> {
+        None
+    }
+    /// What the group tells a reader of what it has not, in the format's
+    /// words where it has some (npm's JSON, as its hosted registry's
+    /// 404); none: the server's 404.
+    fn not_found(&self) -> Option<Response> {
         None
     }
     /// The list of packages `names` (sorted, each once) as the format

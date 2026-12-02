@@ -406,8 +406,9 @@ fn npm_refused_bodies_are_read_off() {
 /// not (through a group too), one the proxy excludes, dist-tags its
 /// packument has not, npm's endpoint: the hosted registry's 404, its
 /// headers alike. To a caller who may not read them, at their address
-/// too: the hosted registry's 401 and 404, their Basic challenge kept
-/// (one). A write: to an anonymous caller the hosted registry's 401, at
+/// too: the hosted registry's 401, their Basic challenge kept (one), and
+/// the server's 404, as a hosted registry's and a path of no repository
+/// answer. A write: to an anonymous caller the hosted registry's 401, at
 /// a public one too; to one who logged in their 405 in their own words,
 /// Allow kept. A HEAD has the GET's headers. A group and a proxy of
 /// another format answer as before.
@@ -470,15 +471,19 @@ fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
         ("content-length", "21"),
     ];
     assert_eq!(lost, (404, h(&open), NOT_FOUND.into()));
+    let plain = [
+        ("content-type", "text/plain; charset=utf-8"),
+        ("content-length", "9"),
+        ("vary", "Authorization"),
+    ];
+    assert_eq!(hidden, (404, h(&plain), "Not Found".into()));
+    assert_eq!(ask(&M::GET, "/nnone/hello", Some(o.as_str())), hidden);
     let private = [
         json,
         ("cache-control", "private, no-cache"),
         ("vary", "Authorization"),
     ];
     let mut want = private.to_vec();
-    want.push(("content-length", "21"));
-    assert_eq!(hidden, (404, h(&want), NOT_FOUND.into()));
-    want.pop();
     want.extend([
         ("content-length", "35"),
         ("www-authenticate", "Bearer realm=\"pkgpod\""),

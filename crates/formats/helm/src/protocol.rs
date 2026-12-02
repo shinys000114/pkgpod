@@ -58,8 +58,9 @@ pub fn route(method: &Method) -> Route {
     })
 }
 
-/// The API's words for the gate's refusals: one for all, and a 401
-/// with the server's challenge (helm cm-push logs in with Basic).
+/// The API's words for the gate's refusals: one for all (but a caller
+/// hidden the repository, told the server's 404), and a 401 with the
+/// server's challenge (helm cm-push logs in with Basic).
 pub struct Refusals;
 
 impl Refuse for Refusals {

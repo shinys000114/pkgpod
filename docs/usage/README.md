@@ -382,11 +382,14 @@ pkgpod grant revoke ppa team:builders
 A repository is **private** unless its `visibility` says otherwise:
 without credentials its clients get 401 (and a repository the caller
 may not read answers as one that does not exist, whatever the
-request's method). Search looks only in the repositories the caller
-may read. A `public` repository is read by anyone; writing still needs
-a token. An `internal` one is read by every user who logs in (a
-session, a password, a token of theirs that names the repository or
-no repository), not by an anonymous caller (401) and not by a trust
+request's method: the server's plain `404 Not Found` in every
+format, headers and all; OCI's registry answers both as a name no
+repository holds, in its own JSON). Search looks only in the
+repositories the caller may read. A `public` repository is read by
+anyone; writing still needs a token. An `internal` one is read by
+every user who logs in (a session, a password, a token of theirs that
+names the repository or no repository), not by an anonymous caller
+(401) and not by a trust
 rule's token without a user unless its rule names the repository.
 Answers of an internal repository are the caller's alone
 (`Cache-Control: private`, `Vary: Authorization`), and a host page

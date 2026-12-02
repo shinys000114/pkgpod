@@ -329,10 +329,11 @@ fn nuget_key_label_is_taken_with_the_key_s_role() {
     for key in [&write, &read] {
         assert_eq!(push("/feed/@first/api/v2/package", key), read_only);
     }
-    // No key, or one that may not read the feed: as before.
+    // No key: asked for one; one that may not read the feed: the
+    // server's 404, as of a path no repository holds.
     let at = "/feed/@first/index.json";
     assert_eq!(get(at, None), (401, "authentication required".to_string()));
-    assert_eq!(get(at, Some(&elsewhere)), (404, "not found".to_string()));
+    assert_eq!(get(at, Some(&elsewhere)), (404, "Not Found".to_string()));
 
     // The feed's address: the key's caller.
     let (st, note) = get("/feed/", Some(&read));

@@ -5,7 +5,10 @@
 //! ([`Server`]) but where the format says otherwise; each with its
 //! refusal's status, and a 401 with the format's challenge, whatever
 //! the words say ([`refuse`]; [`refuse_at`] where the challenge names
-//! the address the request reached).
+//! the address the request reached). A caller hidden a repository
+//! ([`Refusal::Hidden`]) is told the server's 404 in every format, the
+//! one a path no repository holds answers: else the format's words
+//! would tell it that a repository is there.
 
 use http::{HeaderValue, StatusCode, header};
 use pkgpod_engine::{Kind, RepoInfo};
@@ -44,7 +47,8 @@ pub trait Refuse: Send + Sync {
     }
     /// The answer to `r`: its body and headers, but its status, which is
     /// its refusal's, and its challenge, which is
-    /// [`Refuse::challenge`]'s.
+    /// [`Refuse::challenge`]'s. Never asked of a [`Refusal::Hidden`],
+    /// which [`refuse`] answers in the server's words.
     fn refusal(&self, r: &Refused<'_>) -> Response {
         server(r)
     }
@@ -104,9 +108,14 @@ pub fn refuse_at(words: &dyn Refuse, r: &Refused<'_>, address: &str) -> Response
 }
 
 /// The answer to `r` in `words`: their body and headers, with `r`'s
-/// status, and on a 401 their challenge (no other refusal has one).
+/// status, and on a 401 their challenge (no other refusal has one); a
+/// [`Refusal::Hidden`] in the server's words, whatever the format's,
+/// alike to a path no repository holds (the gate's rule 2).
 pub fn refuse(words: &dyn Refuse, r: &Refused<'_>) -> Response {
-    let mut res = words.refusal(r);
+    let mut res = match r.why {
+        Refusal::Hidden => server(r),
+        _ => words.refusal(r),
+    };
     *res.status_mut() = status(r.why);
     let h = res.headers_mut();
     h.remove(header::WWW_AUTHENTICATE);
@@ -320,7 +329,8 @@ mod tests {
     }
 
     /// Whatever its words say, a refusal's status is its own, and only a
-    /// 401 has a challenge, the format's.
+    /// 401 has a challenge, the format's; a caller hidden the repository
+    /// is told the server's 404, not the format's words.
     #[test]
     fn rights_a_format_words_its_refusals_but_not_their_status() {
         let hosted = repo("npub", Kind::Hosted);
@@ -342,7 +352,6 @@ mod tests {
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         assert!(!r.headers().contains_key(header::WWW_AUTHENTICATE));
         for why in [
-            Refusal::Hidden,
             Refusal::Forbidden,
             Refusal::ReadThrough,
             Refusal::LabelReadOnly,
@@ -355,6 +364,14 @@ mod tests {
             );
             let (_, _, body) = seen(r);
             assert_eq!(body, format!("{{\"error\":\"{why:?}\"}}"));
+        }
+        let plain = hdrs(&[
+            ("content-length", "9"),
+            ("content-type", "text/plain; charset=utf-8"),
+        ]);
+        for repo in [&hosted, &group] {
+            let r = refuse(&Words, &at(Refusal::Hidden, repo));
+            assert_eq!(seen(r), (404, plain.clone(), "Not Found".into()));
         }
         // The server's challenge is Basic, at every kind.
         for kind in [Kind::Hosted, Kind::Mirror, Kind::Proxy, Kind::Group] {

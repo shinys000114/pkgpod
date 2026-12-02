@@ -999,17 +999,22 @@ fn refused(
     .map(Body::new)
 }
 
-/// A proxy's or a group's 404 of what it has not, in its format's
-/// words: the same as its gate's to a caller it hides it from (npm's
-/// JSON at an npm proxy or group).
+/// A proxy's or a group's 404 of what it has not, to a reader: in its
+/// format's words where it has some (npm's JSON, as a hosted npm
+/// registry's), else the server's.
 pub(crate) fn not_found_in(app: &App, repo: &pkgpod_engine::RepoInfo) -> Response {
-    refused(
-        app,
-        repo,
-        pkgpod_proto::route::Words::Format,
-        pkgpod_proto::Refusal::Hidden,
-        None,
-    )
+    let own = match repo.kind {
+        Kind::Group => app
+            .registry
+            .group_rules(&repo.format)
+            .and_then(|r| r.not_found()),
+        Kind::Proxy => app
+            .registry
+            .proxy_rules(&repo.format)
+            .and_then(|r| r.not_found()),
+        Kind::Hosted | Kind::Mirror => None,
+    };
+    own.map_or_else(|| status(StatusCode::NOT_FOUND), |r| r.map(Body::new))
 }
 
 /// A refusal of a write that proxy or group `repo` reads through, in
@@ -3123,9 +3128,10 @@ mod tests {
     /// the answer may not be shared): a 401 with the format's challenge
     /// or none (conan's), pub's naming the repository's address as the
     /// request reached it (here `http://127.0.0.1/<repo>/`); a logged-in
-    /// caller without a role told the format's 404 (Galaxy's and Swift's
-    /// too, R2); cargo's proxies and groups the server's words, but that
-    /// a write is read through, in cargo's errors.
+    /// caller without a role told the server's 404 in every format, as
+    /// at a path no repository holds (R2); cargo's proxies and groups
+    /// the server's words, but that a write is read through, in cargo's
+    /// errors.
     #[test]
     fn rights_formats_word_their_refusals_as_today() {
         use pkgpod_proto::Refusal::*;
@@ -3133,7 +3139,7 @@ mod tests {
         // the length | body (`\n` a newline)
         const ROWS: &str = r#"
             cargo cpriv/index/config.json anon | Unauthenticated | cpriv | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Cargo | {"errors":[{"detail":"authentication required"}]}
-            cargo cpriv HEAD noone | Hidden | cpriv | hosted | 404 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"not found"}]}
+            cargo cpriv HEAD noone | Hidden | cpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
             cargo publish cpub noone | Forbidden | cpub | hosted | 403 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"no write access to cpub"}]}
             cargo publishes refused anon | Unauthenticated | cpub | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Cargo | {"errors":[{"detail":"authentication required"}]}
             cargo publishes refused noone | LabelReadOnly | cpub | hosted | 405 | cache-control: no-cache; content-type: application/json | {"errors":[{"detail":"a labelled version is read-only"}]}
@@ -3145,25 +3151,25 @@ mod tests {
             conan kpriv/@first anon | Unauthenticated | kpriv | hosted | 401 | content-type: text/plain | log in: conan remote login <remote> token -p <token>
             conan upload kpub noone | Forbidden | kpub | hosted | 403 | content-type: text/plain | no write access to kpub
             galaxy galpriv anon | Unauthenticated | galpriv | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Token realm="pkgpod" | {"errors":[{"status":"401","code":"invalid","title":"authentication required"}]}
-            galaxy galpriv/@first/api/ noone | Hidden | galpriv | hosted | 404 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"404","code":"not_found","title":"not found"}]}
+            galaxy galpriv/@first/api/ noone | Hidden | galpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
             galaxy publish galpub noone | Forbidden | galpub | hosted | 403 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"403","code":"invalid","title":"no write access to galpub"}]}
             galaxy labelled noone | LabelReadOnly | galpub | hosted | 405 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"405","code":"invalid","title":"a labelled version is read-only"}]}
             gems push gempub anon | Unauthenticated | gempub | hosted | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | authentication required
-            gems push gempriv noone | Hidden | gempriv | hosted | 404 | content-type: text/plain; charset=utf-8 | not found
+            gems push gempriv noone | Hidden | gempriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
             gems push gempub noone | Forbidden | gempub | hosted | 403 | content-type: text/plain; charset=utf-8 | no write access to gempub
             helm hpriv/api/charts anon | Unauthenticated | hpriv | hosted | 401 | content-type: application/json; www-authenticate: Basic realm="pkgpod" | {"error":"not allowed"}
-            helm hpriv/api/charts noone | Hidden | hpriv | hosted | 404 | content-type: application/json | {"error":"not allowed"}
+            helm hpriv/api/charts noone | Hidden | hpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
             helm push hpub noone | Forbidden | hpub | hosted | 403 | content-type: application/json | {"error":"not allowed"}
             nuget nupriv/index.json anon | Unauthenticated | nupriv | hosted | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | authentication required
-            nuget nupriv/index.json noone | Hidden | nupriv | hosted | 404 | content-type: text/plain; charset=utf-8 | not found
+            nuget nupriv/index.json noone | Hidden | nupriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
             nuget push nupub noone | Forbidden | nupub | hosted | 403 | content-type: text/plain; charset=utf-8 | no write access to nupub
             nuget labelled push nupub noone | LabelReadOnly | nupub | hosted | 405 | content-type: text/plain; charset=utf-8 | a labelled version is read-only
             pub dartpriv/api/packages/hello_pk anon | Unauthenticated | dartpriv | hosted | 401 | cache-control: no-cache; content-type: application/vnd.pub.v2+json; www-authenticate: Bearer realm="pub", message="use a pkgpod token: dart pub token add http://127.0.0.1/dartpriv/" | {"error":{"code":"401","message":"authentication required"}}
-            pub dartpriv/api/packages/hello_pk noone | Hidden | dartpriv | hosted | 404 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"404","message":"not found"}}
+            pub dartpriv/api/packages/hello_pk noone | Hidden | dartpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
             pub dartpub/api/packages/versions/new noone | Forbidden | dartpub | hosted | 403 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"403","message":"no write access to dartpub"}}
             pub dartpub/@first/api/packages/versions/new noone | LabelReadOnly | dartpub | hosted | 405 | cache-control: no-cache; content-type: application/vnd.pub.v2+json | {"error":{"code":"405","message":"a labelled version is read-only"}}
             swift swpriv/@first/ anon | Unauthenticated | swpriv | hosted | 401 | content-type: application/problem+json; content-version: 1; www-authenticate: Bearer realm="pkgpod" | {"detail":"authentication required"}
-            swift swpriv/@first/identifiers noone | Hidden | swpriv | hosted | 404 | content-type: application/problem+json; content-version: 1 | {"detail":"not found"}
+            swift swpriv/@first/identifiers noone | Hidden | swpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
             swift publish swpub noone | Forbidden | swpub | hosted | 403 | content-type: application/problem+json; content-version: 1 | {"detail":"no write access to swpub"}
             swift publish labelled swpub anon | Unauthenticated | swpub | hosted | 401 | content-type: application/problem+json; content-version: 1; www-authenticate: Bearer realm="pkgpod" | {"detail":"authentication required"}
             swift publish labelled swpub noone | LabelReadOnly | swpub | hosted | 405 | content-type: application/problem+json; content-version: 1 | {"detail":"a labelled version is read-only"}
@@ -3229,7 +3235,8 @@ mod tests {
 
     /// A declared route of a format's protocol, through the dispatch:
     /// the gate refuses in the format's words, with its challenge, but
-    /// where the route says the server's; a label is taken for a caller
+    /// where the route says the server's and to a caller hidden the
+    /// repository (the server's 404); a label is taken for a caller
     /// with a role, its version handed on, and one not there is not
     /// found; a write to a label is refused before the role. A signed
     /// URL lets a caller without a role read what it signs, its label
@@ -3302,7 +3309,7 @@ mod tests {
                 "a",
                 404,
                 None,
-                "probe Hidden",
+                "Not Found",
             ),
             (
                 "no role: the label stays, unread",
@@ -3452,7 +3459,7 @@ mod tests {
                 "signed/a?sig=",
                 404,
                 None,
-                "probe Hidden",
+                "Not Found",
             ),
             (
                 "signed at a label",

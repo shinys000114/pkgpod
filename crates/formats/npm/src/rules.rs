@@ -226,6 +226,10 @@ impl ProxyRules for Rules {
     fn own_write(&self, rel: &[String]) -> Option<Response> {
         own_write(rel)
     }
+
+    fn not_found(&self) -> Option<Response> {
+        Some(crate::protocol::not_found())
+    }
 }
 
 /// A query's value as npm's search decodes it (`+` a space).
@@ -296,6 +300,10 @@ impl GroupRules for Rules {
 
     fn own_write(&self, rel: &[String]) -> Option<Response> {
         own_write(rel)
+    }
+
+    fn not_found(&self) -> Option<Response> {
+        Some(crate::protocol::not_found())
     }
 
     /// The caller's query without its paging (the parts

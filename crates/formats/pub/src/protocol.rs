@@ -85,10 +85,9 @@ impl Refuse for Refusals {
         let st = pkgpod_proto::refuse::status(r.why);
         match r.why {
             Refusal::Unauthenticated => error(st, "authentication required"),
-            Refusal::Hidden => error(st, "not found"),
             Refusal::Forbidden => error(st, format!("no write access to {}", r.repo.name)),
             Refusal::LabelReadOnly => error(st, "a labelled version is read-only"),
-            Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
+            Refusal::Hidden | Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
         }
     }
 }

@@ -340,10 +340,12 @@ mod tests {
             "R4"
         );
 
-        // R2 (done): at Swift and Galaxy, a logged-in caller without a
-        // role is answered in the format's words (its 404), as an
-        // anonymous one is (its 401 and challenge), no longer in the
-        // server's plain 404; the status the same.
+        // R2 (done): a logged-in caller without a role is answered the
+        // server's plain 404 in every format, Swift's and Galaxy's too,
+        // as a path no repository holds is (the gate's rule 2): the
+        // format's words would tell it a repository is there. An
+        // anonymous one is answered in the format's words (its 401 and
+        // challenge).
         let at = repo("swpriv", Hosted);
         let swift = Own {
             challenge: |_| Some(BEARER),
@@ -351,7 +353,7 @@ mod tests {
         let format = r#"{"error":"not allowed"}"#.to_string();
         assert_eq!(
             refused(Words::Format.of(&swift), Refusal::Hidden, &at),
-            (404, None, format.clone()),
+            (404, None, "Not Found".to_string()),
             "R2 swift swpriv/@first/ noone"
         );
         assert_eq!(

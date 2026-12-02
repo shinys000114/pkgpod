@@ -6,7 +6,10 @@
 //! which format answers:
 //!
 //! 1. no role, anonymous: authentication required (401);
-//! 2. no role, logged in: as if the repository were not there (404);
+//! 2. no role, logged in: as if the repository were not there (404:
+//!    the server's, which a path no repository holds answers, in every
+//!    format but OCI's, whose registry answers it as an image name no
+//!    repository holds; see [`crate::refuse::refuse`]);
 //! 3. the route needs a login and the caller is anonymous: 401;
 //! 4. a role below the route's, anonymous: 401 (clients send their
 //!    credentials only after one), before a write is told what is
@@ -167,7 +170,9 @@ pub struct Gate {
 pub enum Refusal {
     /// 401, with the format's challenge.
     Unauthenticated,
-    /// 404: a caller with no role is not told the repository is there.
+    /// 404: a caller with no role is not told the repository is there:
+    /// the server's, as at a path no repository holds (OCI's registry:
+    /// its own, as at a name no repository holds).
     Hidden,
     /// 405: proxies and groups are read through.
     ReadThrough,

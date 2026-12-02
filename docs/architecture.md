@@ -511,9 +511,11 @@ console, the API, the CLI and every client.
   session's CSRF token.
 - A caller without a right to a repository gets 404, as if it were not
   there, whatever the method; an anonymous one gets 401, so clients
-  send credentials. A path no repository holds gets the same 404, its
-  headers alike: to a request with credentials (Authorization, a
-  NuGet key) it says `Vary` on them as a private repository's does.
+  send credentials. A path no repository holds gets the same 404, byte
+  for byte, in every format: the server's, never the format's words
+  (OCI's registry answers both in its own, as a name no repository
+  holds). To a request with credentials (Authorization, a NuGet key)
+  it says `Vary` on them as a private repository's does.
 
 Changes are written to the `audit` table. Failed logins are counted
 in one row per user (unknown users share one, tokens another) and

@@ -126,10 +126,9 @@ impl Refuse for Refusals {
             Refusal::Unauthenticated => {
                 text(st, "log in: conan remote login <remote> token -p <token>")
             }
-            Refusal::Hidden => text(st, "not found"),
             Refusal::Forbidden => text(st, format!("no write access to {}", r.repo.name)),
             Refusal::LabelReadOnly => text(st, "a labelled version is read-only"),
-            Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
+            Refusal::Hidden | Refusal::ReadThrough => pkgpod_proto::refuse::server(r),
         }
     }
 }

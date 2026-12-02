@@ -30,8 +30,8 @@ fn reply(st: StatusCode, v: Value) -> Response {
 }
 
 /// The registry's 404, in the JSON npm reads a registry's error from:
-/// what a name, version or endpoint it does not have answers, a write
-/// to its own endpoints under `-/` at a group or a proxy too.
+/// what a name, version or endpoint it does not have answers, at a
+/// group or a proxy too, and a write to their own endpoints under `-/`.
 pub fn not_found() -> Response {
     reply(StatusCode::NOT_FOUND, json!({"error": "Not found"}))
 }
@@ -74,7 +74,7 @@ impl Refuse for Refusals {
     fn refusal(&self, r: &Refused<'_>) -> Response {
         match r.why {
             Refusal::Unauthenticated => unauthorized(),
-            Refusal::Hidden => not_found(),
+            Refusal::Hidden => pkgpod_proto::refuse::server(r),
             Refusal::Forbidden => err(
                 StatusCode::FORBIDDEN,
                 format!("no write access to {}", r.repo.name),
@@ -783,7 +783,8 @@ mod tests {
     /// a private Cache-Control where the answer may not be shared): at a
     /// group and a proxy, the hosted registry's errors with the server's
     /// challenge and its words of a write; at a hosted repository, its
-    /// own gate's.
+    /// own gate's. A caller hidden the repository is told the server's
+    /// 404, as at a path no repository holds.
     #[tokio::test]
     async fn rights_npm_words_are_today_s() {
         let json = "application/json";
@@ -836,11 +837,10 @@ mod tests {
                 Kind::Group,
                 404,
                 &[
-                    ("cache-control", "no-cache"),
-                    ("content-length", "21"),
-                    ("content-type", json),
+                    ("content-length", "9"),
+                    ("content-type", "text/plain; charset=utf-8"),
                 ],
-                r#"{"error":"Not found"}"#,
+                "Not Found",
             ),
             (
                 "npm publish nproxy noone",
