@@ -15,8 +15,8 @@ them. A repository serves a blob only when one of its manifests
 references it or it was uploaded (or mounted) to it in the last day,
 as long as garbage collection keeps a blob nothing names: push the
 manifest within the day, or upload its blobs again. An upload the
-server could not record is answered 500 (`UNKNOWN`), not 201, and the
-blob is not served. An upload in progress is kept in the server's
+server could not record is answered 500 (`UNKNOWN`; 507 when its disk
+is full), not 201, and the blob is not served. An upload in progress is kept in the server's
 memory for a day, for the repository it began in: a restart, or the
 repository's deletion (one made again under its name does not know
 it), loses it, and the client starts it again.
