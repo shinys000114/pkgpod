@@ -231,8 +231,10 @@ A name the group holds, one a hosted member it lists has held or one a
 member that left it held, never comes from a proxy member: where no
 hosted or mirror member has it, the group answers 404, `<group>:
 <name>: kept for this group's own members; not looked up upstream`
-(npm's JSON error at an npm group, `NAME_UNKNOWN` at an OCI group, for
-a tag and a digest alike), and no proxy's upstream is asked for it. A
+(npm's JSON error at an npm group; at an OCI group `NAME_UNKNOWN`, for
+a tag and a digest alike, or, where a hosted member has the image but
+not the digest, that member's 404), and no proxy's upstream is asked
+for it. A
 go group answers it 403, so that go stops there rather than ask the
 next entry of a `GOPROXY` list (`,direct`, the source). A go module
 nested in one the group holds (`example.com/acme/tool/sub` of
@@ -246,8 +248,9 @@ takes for a package is the same:
   answers for one before you publish it.
 - `block`: names or prefixes no member answers, a hosted one neither:
   the group answers 404 (403 at a go group), `<group>: <name>: blocked
-  in this group`, and its listings, pypi's project list and npm's and
-  cargo's search leave them out.
+  in this group`, and pypi's project list, npm's and cargo's search
+  and a files group's listings leave them out (a maven group's
+  directory listings do not).
 - `release`: exact names (no `*`) that come from a proxy member again
   where no hosted or mirror member has them, though the group holds or
   reserves them: a package your team gave back to a public registry.

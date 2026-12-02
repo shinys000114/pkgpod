@@ -224,9 +224,12 @@ upstream does not have the image goes on to the next member. One whose
 upstream could not be asked ends the search for a tag with its 502, as a
 later member's image of the same name is not served instead. A digest (a
 manifest by digest, a blob) is the same wherever it is found: the next
-member is asked where a proxy failed or a member does not have it (a
-hosted one that has the image too), and the group answers 502 only when
-no member has it and a proxy failed.
+member is asked where a proxy failed or a member does not have it, and
+the group answers 502 only when no member has it and a proxy failed.
+An image a hosted member has, or has had, is the group's own: a digest
+of it that the hosted members lack is their 404, and no proxy is asked
+for it, nor for an image the group reserves (`reserve`); one it blocks
+(`block`) no member answers (see [Repositories](README.md#repositories)).
 
 ```sh
 pkgpod repo create all -f oci -k group -s members=img,hub -s visibility=public
