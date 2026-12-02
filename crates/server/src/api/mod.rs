@@ -466,6 +466,15 @@ pub(crate) fn shown_summary(app: &App, c: &Caller, summary: &str) -> String {
     }
 }
 
+/// Where version `v`'s deploy came from (its CI job's claims), as caller
+/// `c` is shown it: to a caller who logged in, not to an anonymous
+/// reader of a public repository.
+fn shown_provenance(c: &Caller, v: &mut pkgpod_engine::Version) {
+    if c.is_anonymous() {
+        v.provenance = None;
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub struct ApplyQ {
     #[serde(default)]
@@ -1408,6 +1417,7 @@ pub(crate) async fn versions(
         let mut list = app.engine.versions(&repo)?;
         for v in &mut list {
             v.summary = shown_summary(app, &c, &v.summary);
+            shown_provenance(&c, v);
         }
         Ok(Json(json!(list)))
     })
@@ -1423,6 +1433,7 @@ pub(crate) async fn version(
         app.repo_for(&c, &repo, Role::Read)?;
         let mut v = app.engine.resolve(&repo, &seq)?;
         v.summary = shown_summary(app, &c, &v.summary);
+        shown_provenance(&c, &mut v);
         Ok(Json(json!(v)))
     })
     .await

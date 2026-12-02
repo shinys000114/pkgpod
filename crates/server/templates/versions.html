@@ -18,7 +18,7 @@
     {% for v in rows %}<tr>
       <td class="pick"><input type="checkbox" class="ver-pick" value="{{ v.seq }}" aria-label="choose version {{ v.seq }}"></td>
       <td class="num"><b>{{ v.seq }}</b>{% if v.current %} <span class="tag accent">current</span>{% endif %}</td>
-      <td class="nowrap">{{ v.when }}</td><td>{{ v.actor }}</td><td class="wrap">{{ v.summary }}</td>
+      <td class="nowrap">{{ v.when }}</td><td>{{ v.actor }}{% if !v.provenance.is_empty() %}<div class="muted small mono-wrap" title="where the deploy came from, as its CI job's token said">{{ v.provenance }}</div>{% endif %}</td><td class="wrap">{{ v.summary }}</td>
       <td>{% for l in v.labels %}<span class="tag">{{ l }}</span>{% if can_write %}<button class="link danger" hx-post="/c/r/{{ repo }}/labels/{{ l|urlencode }}/delete" hx-target="#ver-result" hx-confirm="Remove label {{ l }}?">×</button>{% endif %} {% endfor %}</td>
       <td class="acts nowrap">
         <button class="link" hx-get="/r/{{ repo }}/changes?from={{ v.seq }}" hx-target="#ver-result">changes</button>

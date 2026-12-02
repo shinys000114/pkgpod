@@ -287,6 +287,21 @@ fn schemas() -> Value {
                         ),
                     ),
                     ("labels", strings()),
+                    (
+                        "provenance",
+                        object(
+                            "Where a deploy came from, as the CI job's token that made it said (those of its claims it has, as text); there only for a version such a token made, and to a caller who logged in.",
+                            vec![
+                                ("repository", string()),
+                                ("workflow", string()),
+                                ("workflow_ref", string()),
+                                ("ref", string()),
+                                ("sha", string()),
+                                ("run_id", string()),
+                            ],
+                            &[],
+                        ),
+                    ),
                 ],
                 &[
                     "seq", "root", "view", "parent", "created", "actor", "summary", "labels",

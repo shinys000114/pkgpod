@@ -11,6 +11,20 @@ pub struct VersionRow {
     pub summary: String,
     pub labels: Vec<String>,
     pub current: bool,
+    /// Where its deploy came from ([`provenance_line`]); empty for none,
+    /// or not shown.
+    pub provenance: String,
+}
+
+/// A version's provenance, the claims its CI job's token said, as its
+/// row shows it: `name value` each, in their order.
+fn provenance_line(p: &Value) -> String {
+    p.as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| format!("{k} {}", s(v)))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 #[derive(Template)]
@@ -46,6 +60,7 @@ pub(crate) async fn versions_part(
             summary: s(&x["summary"]),
             labels: strs(&x["labels"]),
             current: i == 0,
+            provenance: provenance_line(&x["provenance"]),
         })
         .collect();
     let can_write = app
