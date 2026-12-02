@@ -371,7 +371,12 @@ upstream is waited for 5 s (`proxy::waited`), and after it did not
 answer in time the proxy serves what it keeps without asking it for a
 minute (`proxy::is_quiet`); a files proxy's files and an OCI proxy's
 tags are renewed the same way. A **miss** records that the upstream
-had nothing there. Names in `exclude` are never asked for upstream. A
+had nothing there. A fetch is held to the limit the format's rules
+give (`ProxyRules::limit`: a document 256 MiB, a file 4 GiB, cargo's
+upstream `config.json` 64 KiB, a maven checksum 4 KiB); past it the
+body is read no further and nothing is kept. Maven's `.sha1` beside a
+file is read through the same path (`ProxyCx::peek`), as a request for
+it would be. Names in `exclude` are never asked for upstream. A
 files proxy renews its files as metadata (a file server replaces files
 under the same name), lists directories from the upstream's HTML
 listings, and streams a file not kept yet to the client while it is
@@ -414,7 +419,9 @@ and served while the upstream cannot be asked; or failed, logged and
 answered 502 unless a tag's manifest is kept. What the proxy could not
 store is the server's failure (500, or 507 on a full disk), and a
 manifest reference that is neither a tag nor a digest is answered 400
-before anything is sent.
+before anything is sent. The port is asked for a blob of at most
+`MAX_BLOB` (16 GiB, as an upload), and the client reads a manifest up
+to 4 MiB and a token reply up to 64 KiB.
 
 ## Group repositories
 
