@@ -441,6 +441,14 @@ impl Format for Maven {
         Ok(format!("added {path}"))
     }
 
+    /// A file of an artifact is of that artifact, its pom or not: a
+    /// jar deployed through a group before its pom is guarded as the
+    /// pom is.
+    fn package_of(&self, path: &str, _: &Entry) -> Option<String> {
+        let c = coord(path).ok()?;
+        Some(format!("{}:{}", c.group, c.artifact))
+    }
+
     fn catalog(&self, path: &str, entry: &Entry) -> Option<Item> {
         if !path.ends_with(".pom") {
             return None;

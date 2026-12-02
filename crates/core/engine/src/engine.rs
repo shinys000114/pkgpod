@@ -910,6 +910,15 @@ impl Engine {
                 tx.prepare_cached("INSERT OR IGNORE INTO names (repo, name, first) VALUES (?1, ?2, ?3)")?;
             for c in &changes {
                 del.execute(params![r.id, c.path])?;
+                // Written through a group: guarded by the package of
+                // any file of it, before the package's row is written.
+                if let Some(g) = &guard
+                    && let Some(e) = &c.new
+                    && let Some(name) = f.package_of(&c.path, e)
+                    && let Some(key) = f.name_key(&name).filter(|k| !k.is_empty())
+                {
+                    g.check(tx, r.id, &name, &key, f.as_ref())?;
+                }
                 if let Some(e) = &c.new
                     && let Some(it) = f.catalog(&c.path, e)
                 {
@@ -921,9 +930,6 @@ impl Engine {
                         r.id, c.path, it.name, it.version, it.extra, sha, size, created
                     ])?;
                     if let Some(key) = f.name_key(&it.name).filter(|k| !k.is_empty()) {
-                        if let Some(g) = &guard {
-                            g.check(tx, r.id, &it.name, &key, f.as_ref())?;
-                        }
                         held.execute(params![r.id, key, created])?;
                     }
                 }

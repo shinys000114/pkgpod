@@ -130,6 +130,7 @@ default. Types are in `pkgpod_engine` (`Cx`, `Upload`, `PublishCx`,
 | `cleanup_place(path, extra)` | `""` | Where clients pick a package's versions from (deb: dist, component and architecture); cleanup keeps each place's newest. |
 | `remove_version(edit, path)` | removes `path` | Removes the package version at a catalog row's path with what goes with it (deb: a source package's whole directory). |
 | `catalog(path, entry)` | `None` | The catalog row (`Item`: name, version, `extra`) of a state-tree leaf that is a package. |
+| `package_of(path, entry)` | its `catalog` row's name | The package a state-tree leaf is a file of, by its catalog name: what a write through a group to its deploy member is guarded by. A format whose catalog names a package by one of its files names it by the others too (maven's jar, which `mvn deploy` sends before the pom). |
 | `references(entry, store)` | none | Further blobs a blob entry names (OCI layers, a wheel's `.metadata`); garbage collection keeps them while the entry is kept, and promotion copies them. |
 | `check_copy(edit, paths)` | `Ok` | Checks a promotion or copy of `paths` into this tree; formats with rules across paths refuse here (deb: one content per pool file). |
 

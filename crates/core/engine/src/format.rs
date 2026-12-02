@@ -336,6 +336,15 @@ pub trait Format: Send + Sync {
         let _ = (path, entry);
         None
     }
+    /// The package a leaf of a state tree is a file of, by the name its
+    /// catalog row gives the package: what a write through a group is
+    /// guarded by ([`crate::group::Via`]). Its own row's name where it
+    /// has one; a format whose catalog names a package by one of its
+    /// files names it by the others too (maven's jar, of the artifact
+    /// its pom names), which a client may send first.
+    fn package_of(&self, path: &str, entry: &Entry) -> Option<String> {
+        self.catalog(path, entry).map(|it| it.name)
+    }
     /// Further blobs a blob entry references (an OCI manifest's layers),
     /// kept by garbage collection while the entry is.
     fn references(&self, entry: &Entry, store: &Store) -> Vec<Digest> {

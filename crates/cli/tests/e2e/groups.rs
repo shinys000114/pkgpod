@@ -2097,6 +2097,38 @@ fn deploy_guard_refuses_a_name_another_member_holds_in_each_format() {
     assert_eq!(deploy_publish(&s, "npm", "xd", "hello", &x).0, 201);
 }
 
+/// Maven sends an artifact's jar before its pom, whose catalog row
+/// names the artifact: a jar through a group is guarded as its pom is,
+/// so a refused deploy leaves nothing of the artifact in the deploy
+/// member, and the group still answers it from the member that has it.
+#[test]
+fn deploy_guard_takes_no_maven_file_before_its_pom() {
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create md -f maven
+         repo create mh -f maven
+         repo create mg -f maven -k group -s members=md,mh -s deploy=md",
+    );
+    let w = s.add_token("w --repos md,mh,mg --write");
+    assert_eq!(deploy_publish(&s, "maven", "mh", "hello", &w).0, 201);
+    let dir = "org/acme/hello/1.0.0";
+    for (file, body) in [("hello-1.0.0.jar", "a jar"), ("hello-1.0.0.pom", "a pom")] {
+        let url = s.url(&format!("/mg/{dir}/{file}"));
+        let r = send_as(Method::PUT, &url, Who::Basic(&w), body);
+        let why = "org.acme:hello: group mg has this name from another of its members";
+        assert!(r.status == 409 && r.body.contains(why), "{file}: {r:?}");
+    }
+    let get = |p: &str| send_as(Method::GET, &s.url(p), Who::Basic(&w), "");
+    assert_eq!(get(&format!("/md/{dir}/hello-1.0.0.jar")).status, 404);
+    let meta = get("/mg/org/acme/hello/maven-metadata.xml");
+    assert!(
+        meta.status == 200 && meta.body.contains("1.0.0"),
+        "{meta:?}"
+    );
+    assert_eq!(s.json(&["versions", "md"]).as_array().unwrap().len(), 1);
+}
+
 /// A publish through a group takes no name new to its deploy member
 /// that a proxy member of the group keeps, but one the proxy found
 /// missing upstream, or one the group reserves; the proxy's upstream is
