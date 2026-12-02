@@ -35,7 +35,7 @@ done
 [ -n "$up" ] || fail "server did not come up"
 [ -f /var/lib/pkgpod/admin-password ] || fail "no first admin password"
 [ "$(stat -c '%a' /var/lib/pkgpod/admin-password)" = 600 ] || fail "admin-password: $(stat -c '%a' /var/lib/pkgpod/admin-password)"
-pkgpod login -u admin --password-stdin </var/lib/pkgpod/admin-password
+pkgpod login -u admin --admin --password-stdin </var/lib/pkgpod/admin-password
 [ "$(stat -c '%a' /var/lib/pkgpod/pkgpod.db)" = 640 ] || fail "database: $(stat -c '%a' /var/lib/pkgpod/pkgpod.db)"
 
 pkgpod repo create t -s visibility=public -s sign=false
