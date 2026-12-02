@@ -189,7 +189,9 @@ its members named to each viewer as above. Anything else from one who
 is not the group's admin is refused as before, 404 `no repository
 <group>` to one who may not read it and 403 to one who may: another
 member taken out, one added or moved, a member named they may not read,
-nothing changed, or another setting given, even as it is.
+nothing changed, or another setting given, even as it is. A token
+limited to some repositories (`--repos`) leaves only a group it names
+too.
 
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless

@@ -9913,6 +9913,66 @@ fn group_leave_is_not_for_a_members_writer() {
     assert_eq!(r.text().unwrap(), "from acme");
 }
 
+/// A token limited to some repositories leaves only a group it names:
+/// one limited to the member its user administers, or to that member
+/// and another, is refused the leave as any change of a repository out
+/// of its reach (404 `no repository g`), and g keeps its members. One
+/// that names g too leaves, as one limited to nothing does.
+#[test]
+fn group_leave_scope_a_limited_token_leaves_only_a_group_it_names() {
+    use reqwest::Method;
+    let (s, _) = group_leave_server(&["lea", "ler"]);
+    s.cli(&["grant", "set", "acme", "user:lea", "admin"])
+        .unwrap();
+    for r in ["tools", "more"] {
+        s.cli(&["grant", "set", r, "user:ler", "admin"]).unwrap();
+    }
+    s.cli(&["grant", "set", "g", "user:ler", "read"]).unwrap();
+    let token = |user: &str, repos: &[&str]| -> String {
+        let v: Value = reqwest::blocking::Client::new()
+            .post(format!("{}/api/v1/tokens", s.api))
+            .basic_auth(user, Some(format!("{user}-password")))
+            .json(&json!({"name": "t", "repos": repos, "write": true}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        v["token"].as_str().expect("a token").to_string()
+    };
+    let stored = || s.json(&["repo", "show", "g"])["settings"]["members"].clone();
+    let leave = |tok: &str, members: &[&str]| {
+        let (st, v, _) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/repos/g",
+            As::Token(tok),
+            json!({"settings": {"members": members}}),
+        );
+        (st, v)
+    };
+    let all = json!(["hello", "secret", "acme", "tools"]);
+    // Each is shown hello and the member it administers.
+    for (user, repos) in [
+        ("lea", vec!["acme"]),
+        ("ler", vec!["tools"]),
+        ("ler", vec!["tools", "more"]),
+    ] {
+        let (st, v) = leave(&token(user, &repos), &["hello"]);
+        assert_eq!(
+            (st, v["error"].as_str()),
+            (404, Some("no repository g")),
+            "{user} {repos:?}"
+        );
+        assert_eq!(stored(), all, "{user} {repos:?}");
+    }
+    let (st, v) = leave(&token("ler", &["tools", "g"]), &["hello"]);
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(stored(), json!(["hello", "secret", "acme"]));
+    let (st, v) = leave(&token("lea", &[]), &["hello"]);
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(stored(), json!(["hello", "secret"]));
+}
+
 /// Two public groups of files repositories: `pkgs` of hello (public)
 /// and acme (made private after), `lone` of acme alone; neither is
 /// public to anyone, a member not being. Users: gr reads the groups

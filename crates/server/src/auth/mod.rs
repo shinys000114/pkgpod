@@ -148,6 +148,15 @@ impl Caller {
         }
     }
 
+    /// Whether the caller's token, if it is limited to some
+    /// repositories, names `repo`: one that names none reaches every
+    /// repository, but a publisher token's (a trust rule's) reaches none.
+    pub fn in_scope(&self, repo: &str) -> bool {
+        self.scope.as_ref().is_none_or(|s| {
+            s.repos.iter().any(|r| r == repo) || (s.repos.is_empty() && s.publisher.is_none())
+        })
+    }
+
     /// A server admin, not limited by a token.
     pub fn is_admin(&self) -> bool {
         self.user.as_ref().is_some_and(|u| u.admin)
@@ -1061,10 +1070,7 @@ impl Auth {
         };
         // A token is limited to the repositories it names (all if none):
         // out of them it reads what anyone may, an internal one not.
-        let in_scope = c
-            .scope
-            .as_ref()
-            .is_none_or(|s| s.repos.is_empty() || s.repos.iter().any(|r| r == repo));
+        let in_scope = c.in_scope(repo);
         let floor = if vis == Visibility::Internal && in_scope {
             Some(Role::Read)
         } else {

@@ -919,15 +919,21 @@ fn check_visibility(
 /// names `members` alone, the list as `who` is shown it
 /// ([`sees_member`]) less one or more members it has admin on, in its
 /// order: members it is not shown stay where they are, and naming one
-/// makes it another change. Returns the group and the change to make,
-/// the stored list less those members; `None` for any other change,
-/// which the caller refuses as it would without this.
+/// makes it another change. A token limited to some repositories leaves
+/// only a group it names. Returns the group and the change to make, the
+/// stored list less those members; `None` for any other change, which
+/// the caller refuses as it would without this.
 pub fn leaving(
     app: &App,
     who: &crate::auth::Caller,
     group: &str,
     settings: &Value,
 ) -> Option<(pkgpod_engine::RepoInfo, Value)> {
+    // A token limited to some repositories changes no group it does
+    // not name, a leave as any other change.
+    if !who.in_scope(group) {
+        return None;
+    }
     let s = settings.as_object().filter(|s| s.len() == 1)?;
     // Text is split as the engine splits any list it stores.
     let sent: Vec<&str> = match s.get("members")? {
