@@ -147,16 +147,35 @@ Tags are asked for again when older than `metadata_minutes`; while
 the upstream is not there, what a tag named is served (an upstream
 that does not answer is waited for 5 seconds, and then not asked again
 for what is kept for a minute). A pinned tag keeps its manifests and
-layers over the size limit. Nothing is pushed to a proxy. A blob the
-upstream could not give is answered 502 `BLOB_UNKNOWN`, `the proxy's
-upstream could not be asked`, which names no registry address (the
-server's log has it and why).
+layers over the size limit. Nothing is pushed to a proxy.
+
+What the upstream does not have is not there: a 404 (`MANIFEST_UNKNOWN`
+or `BLOB_UNKNOWN`). The upstream says so with a 404 or 410, an error
+code that says the name, manifest or blob is unknown, or, to a proxy
+that holds no credentials, a 401 or 403 that says `DENIED` or
+`UNAUTHORIZED` (as anonymous Docker Hub answers for a repository it
+does not have). That a tag is not there is kept like what a tag names,
+and is still a 404 while the upstream cannot be asked (docker asks
+such tags as it pulls). An upstream that could not be asked (not
+there, not in time, a server error, 429, a refusal of credentials) is
+the proxy's 502, `UNKNOWN` for a manifest and `BLOB_UNKNOWN` for a
+blob, `the proxy's upstream could not be asked`, unless a tag's
+manifest is kept; it names no registry address (the server's log has
+it and why). What the proxy fetched but could not store is the
+server's failure: 500, or 507 when its disk is full. A reference that
+is neither a tag nor a `sha256:` digest is answered 400 and never sent
+upstream.
 
 ## Groups
 
 A group reads its members in order: for each image, the first member
 that has it answers. A proxy as the last member gives one address for
-your own images and the upstream's.
+your own images and the upstream's. A proxy whose upstream does not
+have the image goes on to the next member. One whose upstream could
+not be asked ends the search for a tag with its 502, as a later
+member's image of the same name is not served instead; for a digest
+(a manifest by digest, a blob), the next member is asked, and the
+group answers 502 only when no member has it and a proxy failed.
 
 ```sh
 pkgpod repo create all -f oci -k group -s members=img,hub -s visibility=public

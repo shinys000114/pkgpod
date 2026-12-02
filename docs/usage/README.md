@@ -76,7 +76,9 @@ upstream fails (not there, or an error) and that keeps nothing for the
 name ends the search: the group answers 502 for it, rather than serve
 a later member's package of the same name. A server error of the
 member that has the package is answered with that 502 too, and no
-later member is asked. What names no package (a file of a files
+later member is asked. An OCI group asks on past such a proxy for what
+a digest names, which is the same wherever it is found (see
+[OCI](oci.md#groups)). What names no package (a file of a files
 repository) comes from the first member that has it, and a member that
 answers it with a server error ends the search the same way. An npm,
 pypi, cargo, go, maven or files group's 502 is its own, `<group>: a

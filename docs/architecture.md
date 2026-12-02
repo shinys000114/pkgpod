@@ -48,7 +48,8 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   what they share in `pkgs.rs`), rsync (`rsync.rs`, which runs the
   rsync program), plain trees from HTTP directory listings
   (`files.rs`), the known hashes of received files (`cache.rs`), and a
-  registry client for importing OCI images (`oci.rs`).
+  registry client for importing OCI images and for OCI proxies
+  (`oci.rs`).
 - **One crate per format**: `pkgpod-deb`, `pkgpod-files`, `pkgpod-oci`,
   `pkgpod-pypi`, `pkgpod-npm`, `pkgpod-cargo`, `pkgpod-go`,
   `pkgpod-apk`, `pkgpod-rpm`, `pkgpod-helm`, `pkgpod-maven`,
@@ -401,6 +402,20 @@ it (`serving::sees_upstream`): the host index, the API's repository
 (`hidden`), the console's pages and a mirror's syncs ([Jobs](#jobs))
 ask it.
 
+An OCI proxy asks its upstream through the registry's `Upstream` port
+(`pkgpod_oci::protocol`), which the server fills with pkgpod-mirror's
+client, one for each proxy (by id) and upstream, so a Bearer token
+never goes to another upstream; a client keeps its tokens by realm and
+scope. What the port gives is one of three (`Got`): found; missing
+(`pkgpod_mirror::oci::missing`: 404 or 410, a client error whose code
+says unknown, and to a proxy that holds no credentials a 401 or 403
+that says DENIED or UNAUTHORIZED), a 404, kept as a miss for a tag
+and served while the upstream cannot be asked; or failed, logged and
+answered 502 unless a tag's manifest is kept. What the proxy could not
+store is the server's failure (500, or 507 on a full disk), and a
+manifest reference that is neither a tag nor a digest is answered 400
+before anything is sent.
+
 ## Group repositories
 
 A group (`serving/group.rs`; OCI's in
@@ -410,7 +425,10 @@ package, the first member that has it answers alone: versions are not
 merged, so a public package of the same name further down never adds
 to or outranks yours. A proxy member whose upstream fails while it
 keeps nothing for the name ends the search with a 502, rather than let
-a later member answer for it. A group is read through: its readers
+a later member answer for it. An OCI group reads what its proxy's
+answer says (`Said`): by tag, as above; by digest, a failing proxy
+goes on to the next member, and the group answers 502 only when no
+member has it and a proxy failed. A group is read through: its readers
 read every member through it (a group is read as open as its least
 open member: `pkgpod_proto::gate::visibility`, which the server asks
 as `serving::visibility`), downloads count on the member, and writes are
