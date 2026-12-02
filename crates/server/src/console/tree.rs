@@ -81,7 +81,7 @@ pub(crate) async fn tree_part(
     let (t, note) = match json_of(res) {
         Ok(t) => (t, String::new()),
         Err(e) => match app.repo_for(&v.caller, &repo, Role::Read) {
-            Ok(_) => (Value::Null, e.to_string()),
+            Ok(_) => (Value::Null, told(e)),
             Err(_) => return err_part(e),
         },
     };
@@ -372,7 +372,7 @@ pub(crate) async fn pkg_detail(
     match res {
         Ok(Ok(d)) => render(&d),
         Ok(Err(e)) => err_part(e),
-        Err(e) => msg(false, e.to_string()),
+        Err(_) => msg(false, panicked()),
     }
 }
 

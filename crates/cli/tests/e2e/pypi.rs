@@ -116,6 +116,22 @@ fn heads(r: &Response) -> Heads {
 /// A group of PyPI repositories with pip: each project from the first
 /// member that has it, its project list both members'; an upload there
 /// is refused.
+/// The server's own failure is told in words that name nothing of the
+/// server: an upload the database does not record answers 500
+/// "internal error".
+#[test]
+fn pypi_error_bodies_name_no_path() {
+    if !have("python3") {
+        return;
+    }
+    let s = Server::start();
+    let w = repo_token(&s, "py -f pypi");
+    let f = make_dist(&dists(&s, "py"), "hello", "1.0.0", "wheel", "", 0);
+    no_versions(&s);
+    let said = twine_upload(&s.url("/py/"), Some(("__token__", &w)), &f);
+    assert_eq!(said, (500, "internal error".to_string()));
+}
+
 #[test]
 fn group_of_pypi_repositories() {
     if !have_pip() {

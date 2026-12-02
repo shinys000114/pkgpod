@@ -21,7 +21,7 @@ use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::form::Form;
 use pkgpod_proto::host::Host;
 use pkgpod_proto::route::{Label, Route, unlabelled};
-use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused};
+use pkgpod_proto::{Caller, Failed, Need, Refusal, Refuse, Refused};
 use serde_json::{Value, json};
 
 const V2: &str = "application/vnd.pub.v2+json";
@@ -124,7 +124,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         (m, ["api", "packages", name]) if *m == Method::GET || *m == Method::HEAD => {
             let vs = match versions(&app, &a, name).await {
                 Ok(vs) => vs,
-                Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                Err(f) => return error(f.status(), f.to_string()),
             };
             if vs.is_empty() {
                 return error(StatusCode::NOT_FOUND, format!("package {name} not found"));
@@ -163,12 +163,12 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
 
 /// The versions of `name`: (version, sha256, metadata); none for a name
 /// that is not a package's. A tree that cannot be read is an error, not
-/// a package without versions.
+/// a package without versions, told in words that name no path.
 async fn versions(
     app: &Arc<dyn Host>,
     a: &Ask,
     name: &str,
-) -> Result<Vec<(String, pkgpod_base::Digest, Value)>, String> {
+) -> Result<Vec<(String, pkgpod_base::Digest, Value)>, Failed> {
     let Some(v) = a.version.clone() else {
         return Ok(Vec::new());
     };
@@ -182,7 +182,7 @@ async fn versions(
             .engine()
             .objects()
             .walk(&v.root, &name)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| app2.failed(&e).unwrap_or_default())?
         {
             if let Entry::Blob { sha256, meta, .. } = e
                 && let Some(ver) = meta.get("version").and_then(Value::as_str)
@@ -193,7 +193,7 @@ async fn versions(
         Ok(out.into_iter().map(|(v, (d, m))| (v, d, m)).collect())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .unwrap_or_else(|_| Err(Failed::default()))
 }
 
 async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
@@ -254,8 +254,16 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
         // Not at the finalizing URL, an address of the repository now
         // of that name.
         Ok(Err(pkgpod_engine::Error::Deleted(m))) => return error(StatusCode::NOT_FOUND, m),
-        Ok(Err(e)) => ("error", e.to_string()),
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        // The server's own failure, not at the finalizing URL (it would
+        // say it as the client's), in words that name no path.
+        Ok(Err(e)) => match app.failed(&e) {
+            Some(f) => return error(f.status(), f.to_string()),
+            None => ("error", e.to_string()),
+        },
+        Err(_) => {
+            let f = Failed::default();
+            return error(f.status(), f.to_string());
+        }
     };
     let mut q = String::new();
     for b in text.bytes() {

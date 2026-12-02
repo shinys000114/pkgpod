@@ -246,7 +246,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                         .await
                         {
                             Ok(here) => Some(here),
-                            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                            Err(_) => return internal(),
                         }
                     }
                     None => None,
@@ -296,7 +296,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                     match doc {
                         Ok(None) => publish(&app, &a, &name, body).await,
                         Ok(Some(doc)) => update(&app, &a, &name, doc, unpublish).await,
-                        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                        Err(_) => internal(),
                     }
                 }
                 Change::DeleteAll => remove(&app, &a, &name, None).await,
@@ -526,8 +526,8 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
         Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
             err(StatusCode::NOT_FOUND, m)
         }
-        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(Err(e)) => engine_err(&**app, e),
+        Err(_) => internal(),
     }
 }
 
@@ -562,8 +562,8 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String
         Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
             err(StatusCode::NOT_FOUND, m)
         }
-        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(Err(e)) => engine_err(&**app, e),
+        Err(_) => internal(),
     }
 }
 
@@ -578,10 +578,10 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
         let p = crate::parse_publish(&name2, &body)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         drop(body);
-        let (sha, size) = r
-            .store()
-            .put_bytes(&p.tarball)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let (sha, size) = r.store().put_bytes(&p.tarball).map_err(|e| {
+            let e = app2.store_failed(&e);
+            (e.status(), e.to_string())
+        })?;
         let meta = VersionMeta {
             manifest: p.manifest.clone(),
             shasum: p.shasum.clone(),
@@ -622,7 +622,10 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
             }
             Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::FORBIDDEN, m)),
             Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
-            Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+            Err(e) => Err(match app2.failed(&e) {
+                Some(f) => (f.status(), f.to_string()),
+                None => (StatusCode::BAD_REQUEST, e.to_string()),
+            }),
         }
     })
     .await;
@@ -632,8 +635,24 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
             json!({"ok": true, "id": name, "summary": s}),
         ),
         Ok(Err((st, m))) => err(st, m),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(_) => internal(),
     }
+}
+
+/// An error of the engine not answered by its kind: the server's own
+/// failure (its store, its database) in words that name no path
+/// ([`Host::failed`]), the client's refused (400) in its words.
+fn engine_err(app: &dyn Host, e: pkgpod_engine::Error) -> Response {
+    match app.failed(&e) {
+        Some(f) => err(f.status(), f.to_string()),
+        None => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// A task that panicked (the server logged it).
+fn internal() -> Response {
+    let f = pkgpod_proto::Failed::default();
+    err(f.status(), f.to_string())
 }
 
 /// `/-/package/<name>/dist-tags[/<tag>]`: list, set (the body is the
@@ -702,8 +721,8 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
                 Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
                     err(StatusCode::NOT_FOUND, m)
                 }
-                Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
-                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                Ok(Err(e)) => engine_err(&**app, e),
+                Err(_) => internal(),
             }
         }
         _ => not_found(),

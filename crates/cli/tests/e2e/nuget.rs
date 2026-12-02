@@ -51,6 +51,34 @@ fn basic(tok: &str) -> String {
     format!("Basic {}", b64(format!("token:{tok}").as_bytes()))
 }
 
+/// The server's own failures are told in words that name nothing of
+/// the server: a push and an unlisting the database does not record
+/// answer 500 "internal error".
+#[test]
+fn nuget_error_bodies_name_no_path() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "feed -f nuget");
+    let key = basic(&tok);
+    let work = s.dir.path().join("nugetfail");
+    let push = |v: &str| {
+        let data = nupkg(&work.join(v), "Hello.Fail", v, "test", "", v);
+        push(&s, "/feed/api/v2/package", ("authorization", &key), data)
+    };
+    answered(201, push("1.0.0"));
+    no_versions(&s);
+    let failed = (500, "internal error".to_string());
+    assert_eq!(push("1.1.0"), failed);
+    let r = reqwest::blocking::Client::new()
+        .delete(s.url("/feed/api/v2/package/Hello.Fail/1.0.0"))
+        .header("authorization", &key)
+        .send()
+        .unwrap();
+    assert_eq!((r.status().as_u16(), r.text().unwrap()), failed);
+}
+
 #[test]
 fn nuget_with_dotnet() {
     if images_here(&[DOTNET_IMAGE]).is_empty() {

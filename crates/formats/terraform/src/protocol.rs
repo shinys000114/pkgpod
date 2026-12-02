@@ -18,9 +18,9 @@ use std::sync::Arc;
 use http::{HeaderValue, StatusCode};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
-use pkgpod_proto::Need;
 use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::route::{Credential, Label, Route, Words};
+use pkgpod_proto::{Failed, Need};
 use serde_json::{Value, json};
 
 /// What a read declares to the server's rights gate: read, or a signed
@@ -153,21 +153,22 @@ pub async fn read(
     let r: Vec<&str> = rel.iter().map(String::as_str).collect();
     let (app2, root) = (app.clone(), v.root);
     // A path that cannot be a tree's holds nothing; a tree that cannot
-    // be read is an error, not a registry without the package.
+    // be read is an error, not a registry without the package, told in
+    // words that name no path.
     let leaves = move |prefix: String| {
         let app2 = app2.clone();
         async move {
             tokio::task::spawn_blocking(move || {
                 match app2.engine().objects().walk(&root, &prefix) {
                     Err(pkgpod_engine::Error::Invalid(_)) => Ok(Vec::new()),
-                    r => r.map_err(|e| e.to_string()),
+                    r => r.map_err(|e| app2.failed(&e).unwrap_or_default()),
                 }
             })
             .await
-            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|_| Err(Failed::default()))
         }
     };
-    let failed = |e: String| reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"errors": [e]}));
+    let failed = |f: Failed| reply(f.status(), json!({"errors": [f.to_string()]}));
     let s = |m: &Value, k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match r.as_slice() {
         ["v1", "providers", ns, typ, "versions"] => {
@@ -223,11 +224,12 @@ pub async fn read(
                     let id = fpr[fpr.len().saturating_sub(16)..].to_ascii_uppercase();
                     (String::from_utf8_lossy(&a).into_owned(), id)
                 }
+                // The key's error may name its file (the server's
+                // own, whatever kind the signer gives it): logged, and
+                // told in fixed words.
                 Err(e) => {
-                    return reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"errors": [e.to_string()]}),
-                    );
+                    let why = pkgpod_engine::Error::Corrupt(format!("the signing key: {e}"));
+                    return failed(app.failed(&why).unwrap_or_default());
                 }
             };
             reply(
@@ -284,12 +286,11 @@ pub async fn read(
             let found = tokio::task::spawn_blocking(move || {
                 match app2.engine().objects().resolve(&view, &path) {
                     Err(pkgpod_engine::Error::Invalid(_)) => Ok(None),
-                    r => r.map_err(|e| e.to_string()),
+                    r => r.map_err(|e| app2.failed(&e).unwrap_or_default()),
                 }
             })
             .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
+            .unwrap_or_else(|_| Err(Failed::default()));
             let found = match found {
                 Ok(f) => f,
                 Err(e) => return failed(e),

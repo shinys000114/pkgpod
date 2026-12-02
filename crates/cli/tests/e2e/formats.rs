@@ -232,9 +232,9 @@ fn index_documents_revalidate_by_their_etag() {
 /// packages or a package not there: composer's packages.json and p2
 /// document, pub's package document, ChartMuseum's charts and a chart's
 /// versions, a terraform module's versions and download, and a
-/// provider's versions.
+/// provider's versions. It says "internal error", not what failed.
 #[test]
-fn unreadable_tree_is_a_500() {
+fn unreadable_tree_error_bodies_name_no_path() {
     let mut s = Server::start();
     repos(
         &s,
@@ -287,25 +287,29 @@ fn unreadable_tree_is_a_500() {
             ("/tf/v1/providers/team/hello/versions", false, Some(404)),
         ]);
     }
-    let status = |s: &Server, path: &str, bearer: bool| {
+    let answer = |s: &Server, path: &str, bearer: bool| {
         let r = reqwest::blocking::Client::new().get(s.url(path));
         let r = if bearer {
             r.bearer_auth(&tok)
         } else {
             r.basic_auth("token", Some(&tok))
         };
-        r.send().unwrap().status().as_u16()
+        let r = r.send().unwrap();
+        (r.status().as_u16(), r.text().unwrap())
     };
     for (path, bearer, before) in &rows {
         if let Some(want) = before {
-            assert_eq!(status(&s, path, *bearer), *want, "{path} before");
+            assert_eq!(answer(&s, path, *bearer).0, *want, "{path} before");
         }
     }
     // Its tree objects gone, and none kept in memory.
     sql(&s, "DELETE FROM objects");
     s.restart();
     for (path, bearer, _) in rows {
-        assert_eq!(status(&s, path, bearer), 500, "{path}");
+        let (st, body) = answer(&s, path, bearer);
+        assert_eq!(st, 500, "{path}");
+        let fixed = body.contains("internal error") && !body.contains("tree object");
+        assert!(fixed, "{path}: {body}");
     }
 }
 

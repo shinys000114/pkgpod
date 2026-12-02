@@ -91,6 +91,35 @@ fn put_packument(s: &Server, path: &str, who: As, name: &str, version: &str) -> 
     (r.status().as_u16(), r.text().unwrap())
 }
 
+/// The server's own failures are told in words that name nothing of
+/// the server: a publish and a dist-tag the database does not record
+/// answer 500 "internal error", a publish whose tarball cannot be
+/// stored (the store's error names its path) the store's words.
+#[test]
+fn npm_error_bodies_name_no_path() {
+    let s = Server::start();
+    let tok = repo_token(&s, "js -f npm");
+    let publish = |v: &str| {
+        let (st, out) = put_packument(&s, "/js/hello", As::Token(&tok), "hello", v);
+        (st, serde_json::from_str::<Value>(&out).unwrap())
+    };
+    assert_eq!(publish("1.0.0").0, 201);
+    no_versions(&s);
+    let failed = (500, json!({"error": "internal error"}));
+    assert_eq!(publish("1.1.0"), failed);
+    let r = reqwest::blocking::Client::new()
+        .put(s.url("/js/-/package/hello/dist-tags/beta"))
+        .bearer_auth(&tok)
+        .json(&"1.0.0")
+        .send()
+        .unwrap();
+    assert_eq!((r.status().as_u16(), r.json::<Value>().unwrap()), failed);
+    versions_again(&s);
+    store_unwritable(&s);
+    let not_stored = json!({"error": "the server could not store the upload"});
+    assert_eq!(publish("1.2.0"), (500, not_stored));
+}
+
 /// sha1 hex and sha512 integrity of a tarball, as npm computes them
 /// (with the system's tools, so the test does not share the server's
 /// code).

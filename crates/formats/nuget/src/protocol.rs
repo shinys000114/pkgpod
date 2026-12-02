@@ -163,8 +163,8 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
                     text(StatusCode::NOT_FOUND, m)
                 }
-                Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e.to_string()),
-                Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                Ok(Err(e)) => engine_err(&*app, e),
+                Err(_) => internal(),
             }
         }
         _ => not_found(),
@@ -404,7 +404,23 @@ async fn push(app: &Arc<dyn Host>, a: &Ask, req: Request, symbols: bool) -> Resp
         Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
             text(StatusCode::NOT_FOUND, m)
         }
-        Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e.to_string()),
-        Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(Err(e)) => engine_err(&**app, e),
+        Err(_) => internal(),
     }
+}
+
+/// An error of the engine not answered by its kind: the server's own
+/// failure (its store, its database) in words that name no path
+/// ([`Host::failed`]), the client's refused (400) in its words.
+fn engine_err(app: &dyn Host, e: pkgpod_engine::Error) -> Response {
+    match app.failed(&e) {
+        Some(f) => text(f.status(), f.to_string()),
+        None => text(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// A task that panicked (the server logged it).
+fn internal() -> Response {
+    let f = pkgpod_proto::Failed::default();
+    text(f.status(), f.to_string())
 }

@@ -45,6 +45,31 @@ pub(crate) fn post_chart(
     (r.status().as_u16(), r.text().unwrap())
 }
 
+/// The server's own failures are told in words that name nothing of
+/// the server: a chart's push and its delete the database does not
+/// record answer 500 "internal error".
+#[test]
+fn helm_error_bodies_name_no_path() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "hc -f helm");
+    let work = s.dir.path().join("helmfail");
+    let push = |v: &str| {
+        let data = chart(&work.join(v), v, "one");
+        let (st, out) = post_chart(&s, "hc", &tok, "", "application/gzip", data);
+        (st, serde_json::from_str::<Value>(&out).unwrap())
+    };
+    assert_eq!(push("0.1.0").0, 201);
+    no_versions(&s);
+    let failed = (500, serde_json::json!({"error": "internal error"}));
+    assert_eq!(push("0.2.0"), failed);
+    let r = reqwest::blocking::Client::new().delete(s.url("/hc/api/charts/web/0.1.0"));
+    let r = r.basic_auth("token", Some(&tok)).send().unwrap();
+    assert_eq!((r.status().as_u16(), r.json::<Value>().unwrap()), failed);
+}
+
 /// helm (ChartMuseum's API): ?force=false and ?force=0 do not replace a
 /// chart, ?force does; a form is a form whatever the case of its type;
 /// the same chart again writes no audit row; a chart's versions are

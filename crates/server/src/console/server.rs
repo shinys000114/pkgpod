@@ -319,7 +319,7 @@ pub(crate) async fn usage_part(State(app): St, v: Viewer) -> Response {
     match res {
         Ok(Ok(u)) => render(&u),
         Ok(Err(e)) => err_part(e),
-        Err(e) => msg(false, e.to_string()),
+        Err(_) => msg(false, panicked()),
     }
 }
 

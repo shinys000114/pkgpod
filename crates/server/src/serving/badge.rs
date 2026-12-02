@@ -110,9 +110,16 @@ pub fn serve(
         return missing();
     }
     let package = query(query_s, "package");
+    // The server's own failure is logged and told in fixed words, which
+    // name no path ([`crate::Error::told`]).
     let st = match crate::serving::status::status(app, &r, package.as_deref()) {
         Ok(s) => s,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), public),
+        Err(e) => {
+            if e.status().is_server_error() {
+                tracing::error!("{e}");
+            }
+            return error(e.status(), &e.told(), public);
+        }
     };
     let label = query(query_s, "label");
     let (l, v, colour) = match kind {
@@ -374,6 +381,25 @@ mod tests {
         // caches.
         assert_eq!(r.headers()[header::CACHE_CONTROL], "no-cache");
         assert!(!r.headers().contains_key(header::VARY));
+    }
+
+    /// The server's own failure to read a badge's state is told in
+    /// fixed words, which name nothing of the server (an I/O error's
+    /// path, the database's words).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_badge_s_error_bodies_name_no_path() {
+        use crate::serving::status::tests::repo;
+        use serde_json::json;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        repo(&app, "open", Kind::Hosted, json!({"visibility": "public"}));
+        app.db
+            .write(|tx| tx.execute_batch("ALTER TABLE catalog RENAME TO catalog_gone"))
+            .unwrap();
+        let rest = ["open".to_string(), "packages.svg".to_string()];
+        let r = serve(&app, &Caller::anonymous(), &rest, "", None);
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(body, "internal error\n");
     }
 
     /// A badge not there, one the caller may not read and a kind not

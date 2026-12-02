@@ -17,10 +17,10 @@ use std::sync::Arc;
 use http::{Method, StatusCode};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
-use pkgpod_proto::Need;
 use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::host::Host;
 use pkgpod_proto::route::{Label, Route, Words};
+use pkgpod_proto::{Failed, Need};
 use serde_json::{Value, json};
 
 /// What a read declares to the server's rights gate: read, a leading
@@ -44,11 +44,12 @@ fn not_found() -> Response {
     )
 }
 
-/// The repository's tree could not be read: not an empty repository.
-fn failed(m: String) -> Response {
+/// The repository's tree could not be read: not an empty repository,
+/// told in words that name no path.
+fn failed(f: Failed) -> Response {
     pkgpod_proto::reply::json(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        &json!({"status": "error", "message": m}),
+        f.status(),
+        &json!({"status": "error", "message": f.to_string()}),
     )
 }
 
@@ -75,10 +76,10 @@ pub async fn read(
                 app2.engine()
                     .objects()
                     .walk(&root, &prefix)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| app2.failed(&e).unwrap_or_default())
             })
             .await
-            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|_| Err(Failed::default()))
         }
     };
     match r.as_slice() {

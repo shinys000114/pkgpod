@@ -43,7 +43,10 @@ pub fn redirect(rel: &[String], raw_path: &str) -> Option<Response> {
             r.headers_mut().insert(header::LOCATION, location);
             r
         }
-        Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(_) => {
+            let f = pkgpod_proto::Failed::default();
+            text(f.status(), f.to_string())
+        }
     })
 }
 
@@ -421,8 +424,15 @@ pub async fn upload(app: Arc<dyn Host>, repo: RepoInfo, caller: Caller, req: Req
         // twine --skip-existing looks for "already exists".
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::BAD_REQUEST, m),
         Ok(Err(pkgpod_engine::Error::Deleted(m))) => text(StatusCode::NOT_FOUND, m),
-        Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e.to_string()),
-        Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        // The server's own failure is told in words that name no path.
+        Ok(Err(e)) => match app.failed(&e) {
+            Some(f) => text(f.status(), f.to_string()),
+            None => text(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        Err(_) => {
+            let f = pkgpod_proto::Failed::default();
+            text(f.status(), f.to_string())
+        }
     }
 }
 

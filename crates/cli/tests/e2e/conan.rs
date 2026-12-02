@@ -20,6 +20,32 @@ fn put(s: &Server, tok: &str, path: &str, body: &[u8]) -> (u16, String) {
     (r.status().as_u16(), r.text().unwrap())
 }
 
+/// The server's own failures are told in words that name nothing of
+/// the server: a revision's manifest and a revision's removal the
+/// database does not record answer 500 "internal error".
+#[test]
+fn conan_error_bodies_name_no_path() {
+    let s = Server::start();
+    s.mkrepo("cpp -f conan");
+    let tok = s.mktoken("ci --repos cpp --write");
+    let at = |rev: &str| format!("/cpp/v2/conans/hello/1.0/_/_/revisions/{rev}");
+    let recipe = |rev: &str| {
+        let files = format!("{}/files", at(rev));
+        assert_eq!(
+            put(&s, &tok, &format!("{files}/conanfile.py"), b"# hi\n").0,
+            201
+        );
+        put(&s, &tok, &format!("{files}/conanmanifest.txt"), b"1\n")
+    };
+    assert_eq!(recipe("aaaa").0, 201);
+    no_versions(&s);
+    let failed = (500, "internal error".to_string());
+    assert_eq!(recipe("bbbb"), failed);
+    let r = reqwest::blocking::Client::new().delete(s.url(&at("aaaa")));
+    let r = r.bearer_auth(&tok).send().unwrap();
+    assert_eq!((r.status().as_u16(), r.text().unwrap()), failed);
+}
+
 /// Conan files put before their revision's manifest wait in their
 /// repository only while it lives: one made again under its name does
 /// not take what was put to the deleted one, whether its manifest comes

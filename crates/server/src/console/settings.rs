@@ -118,7 +118,7 @@ pub(crate) async fn cache_change(
         },
         // Said in the card, which the answer replaces: one line in its
         // place would leave no list and no form to try again.
-        Err(e) => e.to_string(),
+        Err(e) => told(e),
     };
     cache_view(&app, &v, repo, String::new(), note)
 }
@@ -297,7 +297,7 @@ pub(crate) async fn badge_token_new(
 ) -> Response {
     let error = match api::badge_token_new(State(app.clone()), v.who(), Path(repo.clone())).await {
         Ok(_) => String::new(),
-        Err(e) => e.to_string(),
+        Err(e) => told(e),
     };
     badges_view(&app, &v, repo, &headers, error)
 }
@@ -310,7 +310,7 @@ pub(crate) async fn badge_token_drop(
 ) -> Response {
     let error = match api::badge_token_drop(State(app.clone()), v.who(), Path(repo.clone())).await {
         Ok(_) => String::new(),
-        Err(e) => e.to_string(),
+        Err(e) => told(e),
     };
     badges_view(&app, &v, repo, &headers, error)
 }

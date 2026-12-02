@@ -502,9 +502,10 @@ pub(crate) async fn repo_create(
                 match made {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => {
+                        let e = told(e);
                         return msg(false, format!("created {name}, but not its dists: {e}"));
                     }
-                    Err(e) => return msg(false, e.to_string()),
+                    Err(_) => return msg(false, panicked()),
                 }
             }
             let mut resp = msg(true, format!("created {name}"));
@@ -578,8 +579,11 @@ pub(crate) async fn repo_copy(
         .await;
         match made {
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => return msg(false, format!("created {name}, but not its dists: {e}")),
-            Err(e) => return msg(false, e.to_string()),
+            Ok(Err(e)) => {
+                let e = told(e);
+                return msg(false, format!("created {name}, but not its dists: {e}"));
+            }
+            Err(_) => return msg(false, panicked()),
         }
     }
     let mut resp = msg(true, format!("created {name} like {repo}"));

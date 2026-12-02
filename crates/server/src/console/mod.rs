@@ -404,13 +404,25 @@ fn to_tab(mut r: Response) -> Response {
     r
 }
 
-/// A form's error beside it: the server's own failure in fixed words,
-/// logged ([`Error::told`]).
-fn err_part(e: Error) -> Response {
+/// What a form is told of error `e`: the server's own failure in fixed
+/// words, logged ([`Error::told`]); the client's in its own.
+fn told(e: impl Into<Error>) -> String {
+    let e = e.into();
     if e.status().is_server_error() {
         tracing::error!("{e}");
     }
-    let mut r = msg(false, e.told());
+    e.told()
+}
+
+/// What a form is told of a task that panicked (the server logged it).
+fn panicked() -> String {
+    pkgpod_proto::Failed::default().to_string()
+}
+
+/// A form's error beside it: the server's own failure in fixed words,
+/// logged ([`Error::told`]).
+fn err_part(e: Error) -> Response {
+    let mut r = msg(false, told(e));
     // htmx swaps error responses only if told; keep 200 for parts.
     *r.status_mut() = StatusCode::OK;
     r
@@ -444,6 +456,16 @@ mod tests {
             let body = String::from_utf8(body.to_vec()).unwrap();
             assert!(body.contains(said) && !body.contains(not), "{body}");
         }
+        // What a form says in its own line (a repository made without
+        // its dists, a card's note): the engine's errors alike, and a
+        // task that panicked in fixed words.
+        let io = pkgpod_base::Error::io(at, std::io::ErrorKind::NotADirectory.into());
+        assert_eq!(told(pkgpod_engine::Error::Base(io)), "internal error");
+        let db = pkgpod_engine::Error::Db(rusqlite::Error::InvalidQuery);
+        assert_eq!(told(db), "internal error");
+        let client = pkgpod_engine::Error::Invalid("no dist named x".into());
+        assert_eq!(told(client), "no dist named x");
+        assert_eq!(panicked(), "internal error");
     }
 
     #[test]

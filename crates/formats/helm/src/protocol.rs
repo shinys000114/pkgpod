@@ -23,7 +23,7 @@ use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::form::Form;
 use pkgpod_proto::host::Host;
 use pkgpod_proto::route::Route;
-use pkgpod_proto::{Caller, Need, Refuse, Refused};
+use pkgpod_proto::{Caller, Failed, Need, Refuse, Refused};
 use serde_json::{Map, Value, json};
 
 fn reply(st: StatusCode, v: Value) -> Response {
@@ -121,18 +121,18 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             let prefix = path.first().map(|s| s.to_string()).unwrap_or_default();
             // A name that cannot be a path holds no chart; a tree that
             // cannot be read is an error, not a repository without charts.
+            // Its failure is told in words that name no path.
             let leaves = tokio::task::spawn_blocking(move || {
                 match app2.engine().objects().walk(&v.root, &prefix) {
                     Err(pkgpod_engine::Error::Invalid(_)) => Ok(Vec::new()),
-                    r => r.map_err(|e| e.to_string()),
+                    r => r.map_err(|e| app2.failed(&e).unwrap_or_default()),
                 }
             })
             .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
+            .unwrap_or_else(|_| Err(Failed::default()));
             let leaves = match leaves {
                 Ok(l) => l,
-                Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                Err(f) => return error(f.status(), f.to_string()),
             };
             let mut by: BTreeMap<String, Vec<(semver::Version, Value)>> = BTreeMap::new();
             for (p, e) in &leaves {
@@ -196,8 +196,8 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
                     error(StatusCode::NOT_FOUND, m)
                 }
-                Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                Ok(Err(e)) => engine_err(&*app, e),
+                Err(_) => internal(),
             }
         }
         _ => error(StatusCode::NOT_FOUND, "not found"),
@@ -287,8 +287,23 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
         }
         Ok(Err(pkgpod_engine::Error::Deleted(m))) => error(StatusCode::NOT_FOUND, m),
         Ok(Err(pkgpod_engine::Error::Invalid(m))) => error(StatusCode::BAD_REQUEST, m),
-        // The server's own failures (its store, its database).
-        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(Err(e)) => engine_err(&**app, e),
+        Err(_) => internal(),
     }
+}
+
+/// An error of the engine not answered by its kind: the server's own
+/// failure (its store, its database) in words that name no path
+/// ([`Host::failed`]), the client's refused (400) in its words.
+fn engine_err(app: &dyn Host, e: pkgpod_engine::Error) -> Response {
+    match app.failed(&e) {
+        Some(f) => error(f.status(), f.to_string()),
+        None => error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// A task that panicked (the server logged it).
+fn internal() -> Response {
+    let f = Failed::default();
+    error(f.status(), f.to_string())
 }

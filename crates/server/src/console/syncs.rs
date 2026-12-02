@@ -241,10 +241,13 @@ pub(crate) async fn job_allow_missing(State(app): St, v: Viewer, Path(id): Path<
                 s(&j["job"])
             ),
         ),
-        Err(e) => msg(
-            false,
-            format!("Allowed {added} file(s) to be missing, but the sync did not start: {e}"),
-        ),
+        Err(e) => {
+            let e = told(e);
+            msg(
+                false,
+                format!("Allowed {added} file(s) to be missing, but the sync did not start: {e}"),
+            )
+        }
     }
 }
 

@@ -109,7 +109,7 @@ pub(crate) async fn login(State(app): St, h: HeaderMap, Form(f): Form<LoginForm>
     };
     let (sid, _) = match app.auth.create_session(&u) {
         Ok(s) => s,
-        Err(e) => return again(&e.to_string()),
+        Err(e) => return again(&told(e)),
     };
     app.auth.audit(&u.name, "login", &u.name, "console");
     if matches!(crate::auth::keys::get_setting(&app.db, LOGGED_IN), Ok(None))

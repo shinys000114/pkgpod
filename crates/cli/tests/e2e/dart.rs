@@ -42,6 +42,35 @@ pub(crate) fn pub_publish(s: &Server, repo: &str, tok: &str, archive: &[u8]) -> 
     at.split_once('?').unwrap().1.to_string()
 }
 
+/// The server's own failure is told in words that name nothing of the
+/// server, and as the upload's answer, not at the finalizing URL (which
+/// says what the client did wrong): an upload the database does not
+/// record answers 500 "internal error".
+#[test]
+fn pub_error_bodies_name_no_path() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "dart -f pub");
+    let archive = pub_archive(&s.dir.path().join("pubfail"), "1.0.0", 0);
+    no_versions(&s);
+    let (ct, body) = form_of("file", &archive);
+    let r = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .post(s.url("/dart/api/packages/versions/upload"))
+        .bearer_auth(&tok)
+        .header("content-type", ct)
+        .body(body)
+        .send()
+        .unwrap();
+    let said = (r.status().as_u16(), r.json::<Value>().unwrap());
+    let error = serde_json::json!({"error": {"code": "500", "message": "internal error"}});
+    assert_eq!(said, (500, error));
+}
+
 /// pub: an archive cut past its pubspec.yaml is refused, not published
 /// and served cut; the same archive again changes nothing and writes no
 /// audit row.

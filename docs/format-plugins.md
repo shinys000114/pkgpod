@@ -350,8 +350,12 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   store, its database, its data), whose words may name a file of the
   server: hand those to `Host::failed`, which logs them and gives a
   `pkgpod_proto::Failed` to answer with, 500 "internal error" (507
-  "insufficient storage" when a disk is full). A task that panicked is
-  answered with `Failed::default()`. Keep the parsing and the tree
+  "insufficient storage" when a disk is full). A tree a read cannot
+  walk is the server's failure alike (`Host::failed`, or
+  `Failed::default()` for an error of another kind), and so is what
+  fails outside the engine (a signing key the signer cannot read): told
+  in those fixed words, never in the error's own. A task that panicked
+  is answered with `Failed::default()`. Keep the parsing and the tree
   changes apart from the protocol (as `pkgpod_cargo::Cargo::add`).
 - What a format keeps of a repository between requests, outside its
   versions (OCI's blobs uploaded before a manifest names them), goes
