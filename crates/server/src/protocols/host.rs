@@ -113,6 +113,12 @@ impl Host for App {
         crate::serving::store_failed(e, pkgpod_proto::StoreError::of(e))
     }
 
+    fn failed(&self, e: &pkgpod_engine::Error) -> Option<pkgpod_proto::Failed> {
+        let f = pkgpod_proto::Failed::of(e)?;
+        tracing::error!("{e}");
+        Some(f)
+    }
+
     fn kv(&self, format: &'static str, repo: &pkgpod_engine::RepoInfo) -> Box<dyn Kv + '_> {
         Box::new(super::kv::FormatState {
             app: self,

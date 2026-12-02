@@ -158,6 +158,33 @@ fn swift_registry_with_swiftpm() {
     assert!(ok && out.contains("\"version\" : \"1.0.0\""), "{out}");
 }
 
+/// The server's own failure is told in words that name nothing of the
+/// server: a publish the database does not record answers 500 "internal
+/// error".
+#[test]
+fn swift_error_bodies_name_no_path() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "sw -f swift");
+    let work = s.dir.path().join("swiftfail");
+    let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Greeting\")\n";
+    write_files(&work, &[("G/Package.swift", manifest)]);
+    let zip = zip_of(&work, &["G"]);
+    no_versions(&s);
+    let part = reqwest::blocking::multipart::Part::bytes(zip).file_name("g.zip");
+    let form = reqwest::blocking::multipart::Form::new().part("source-archive", part);
+    let r = reqwest::blocking::Client::new().put(s.url("/sw/team/Greeting/1.0.0"));
+    let r = r.bearer_auth(&tok).multipart(form).send().unwrap();
+    let said = r.status().as_u16();
+    let body: serde_json::Value = r.json().unwrap();
+    assert_eq!(
+        (said, body["detail"].as_str()),
+        (500, Some("internal error"))
+    );
+}
+
 /// A release's version keeps its case, scope and name are in any case.
 /// Releases of the same bytes each count their own downloads; one
 /// suffix is a release's (.zip.zip is none's); identifiers need a URL;

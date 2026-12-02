@@ -38,6 +38,27 @@ impl Error {
             source,
         }
     }
+
+    /// Whether it failed because a disk (or a quota) is full: a write
+    /// to the store, or to the database.
+    pub fn full(&self) -> bool {
+        match self {
+            Error::IoAt { source, .. } | Error::Io(source) => io_full(source),
+            Error::Db(e) => db_full(e),
+            Error::Invalid(_) => false,
+        }
+    }
+}
+
+/// Whether I/O error `e` is a disk's (or a quota's) being full.
+pub fn io_full(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    matches!(e.kind(), StorageFull | QuotaExceeded)
+}
+
+/// Whether database error `e` is its disk's being full.
+pub fn db_full(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull)
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -144,6 +165,32 @@ pub fn source_kind(s: &str) -> Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk or a quota full, of the store or of the database, is told
+    /// from the other failures (answered 507, not 500).
+    #[test]
+    fn a_full_disk_is_told_apart() {
+        use std::io::ErrorKind;
+        let at = |kind: ErrorKind| Error::io(std::path::Path::new("/srv/x"), kind.into());
+        let db = |code| {
+            Error::Db(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+        for (e, full) in [
+            (at(ErrorKind::StorageFull), true),
+            (at(ErrorKind::QuotaExceeded), true),
+            (Error::Io(ErrorKind::StorageFull.into()), true),
+            (db(rusqlite::ffi::SQLITE_FULL), true),
+            (at(ErrorKind::PermissionDenied), false),
+            (Error::Io(ErrorKind::Other.into()), false),
+            (db(rusqlite::ffi::SQLITE_BUSY), false),
+            (Error::Invalid("full".into()), false),
+        ] {
+            assert_eq!(e.full(), full, "{e}");
+        }
+    }
 
     #[test]
     fn sources_are_read_one_way() {

@@ -342,9 +342,15 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   deleted, the write is refused with `Error::Deleted`, though one was
   made again under its name meanwhile (answer 404, as for a repository
   not there), and the row of a write done just before is not written
-  (it is never in the Activity of the one made again). Keep the
-  parsing and the tree changes apart from the protocol (as
-  `pkgpod_cargo::Cargo::add`).
+  (it is never in the Activity of the one made again). The engine's
+  other errors are the client's (`Invalid`, `NotFound`, `Conflict`:
+  the format's 4xx, in the engine's words) or the server's own (its
+  store, its database, its data), whose words may name a file of the
+  server: hand those to `Host::failed`, which logs them and gives a
+  `pkgpod_proto::Failed` to answer with, 500 "internal error" (507
+  "insufficient storage" when a disk is full). A task that panicked is
+  answered with `Failed::default()`. Keep the parsing and the tree
+  changes apart from the protocol (as `pkgpod_cargo::Cargo::add`).
 - What a format keeps of a repository between requests, outside its
   versions (OCI's blobs uploaded before a manifest names them), goes
   through `Host::kv(format, repo)`, for the repository the request

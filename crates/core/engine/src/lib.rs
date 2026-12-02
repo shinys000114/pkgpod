@@ -46,6 +46,29 @@ pub enum Error {
     Corrupt(String),
 }
 
+impl Error {
+    /// Whether the client is at fault, not the server: what it asks is
+    /// refused, not there (or deleted) or clashes. Such an error says so
+    /// in words a client may be told, which name no file of the server;
+    /// the others are the server's own failures (its store, its
+    /// database, its data), whose words may name one.
+    pub fn is_client(&self) -> bool {
+        matches!(
+            self,
+            Error::Invalid(_) | Error::NotFound(_) | Error::Conflict(_) | Error::Deleted(_)
+        )
+    }
+
+    /// Whether it failed because a disk (or a quota) is full.
+    pub fn full(&self) -> bool {
+        match self {
+            Error::Base(e) => e.full(),
+            Error::Db(e) => pkgpod_base::db_full(e),
+            _ => false,
+        }
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Base(e.into())

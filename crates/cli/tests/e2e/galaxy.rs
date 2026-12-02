@@ -75,6 +75,38 @@ fn galaxy_collections_with_ansible_galaxy() {
     assert!(ok && out.contains("\"msg\": \"hello 1.0.0\""), "{out}");
 }
 
+/// The server's own failure is told in words that name nothing of the
+/// server: a publish the database does not record answers 500 "internal
+/// error".
+#[test]
+fn galaxy_error_bodies_name_no_path() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "ans -f galaxy");
+    let d = s.dir.path().join("galaxyfail");
+    let manifest =
+        r#"{"collection_info": {"namespace": "acme", "name": "hello", "version": "1.0.0"}}"#;
+    write_files(&d, &[("MANIFEST.json", manifest)]);
+    let data = tar_gz(&d, &["MANIFEST.json"]);
+    no_versions(&s);
+    use reqwest::blocking::multipart::{Form, Part};
+    let form = Form::new().part("file", Part::bytes(data).file_name("a.tar.gz"));
+    let r = reqwest::blocking::Client::new().post(s.url("/ans/api/v3/artifacts/collections/"));
+    let r = r
+        .basic_auth("token", Some(&tok))
+        .multipart(form)
+        .send()
+        .unwrap();
+    let said = r.status().as_u16();
+    let body: Value = r.json().unwrap();
+    assert_eq!(
+        (said, &body["errors"][0]["title"]),
+        (500, &Value::from("internal error"))
+    );
+}
+
 /// A sha256 given in upper case is the file's; a collection was made
 /// with its first upload and updated with its last, whatever their
 /// versions' order.

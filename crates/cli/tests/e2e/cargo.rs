@@ -8,7 +8,7 @@ use pkgpod_deb::testutil::have;
 use serde_json::{Value, json};
 
 use crate::common::*;
-use crate::formats::{repo, repo_token, succeeded, token};
+use crate::formats::{repo, repo_token, succeeded, tar_gz, token, write_files};
 
 const PUBLISH: [&str; 4] = ["publish", "--registry", "crates", "--no-verify"];
 
@@ -402,6 +402,44 @@ fn cargo_names_that_are_not_crate_names() {
         let p = format!("/{r}/index/config.json");
         assert_eq!(got(&p), Ok(200), "{p}");
     }
+}
+
+/// The server's own failures are told in words that name nothing of
+/// the server: a yank and a publish the database does not record answer
+/// 500 "internal error", a publish whose crate cannot be stored (the
+/// store's error names its path) the store's words.
+#[test]
+fn cargo_error_bodies_name_no_path() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "ch -f cargo");
+    let work = s.dir.path().join("cratefail");
+    let c = reqwest::blocking::Client::new();
+    let publish = |v: &str| {
+        let top = format!("hello-{v}");
+        let dir = work.join(v);
+        let manifest = format!("[package]\nname = \"hello\"\nversion = \"{v}\"\n");
+        write_files(&dir, &[(&format!("{top}/Cargo.toml"), &manifest)]);
+        let meta = json!({"name": "hello", "vers": v, "deps": []}).to_string();
+        let body = publish_body(meta.as_bytes(), &tar_gz(&dir, &[&top]));
+        let r = c.put(s.url("/ch/api/v1/crates/new"));
+        let r = r.header("authorization", &tok).body(body).send().unwrap();
+        (r.status().as_u16(), r.json::<Value>().unwrap())
+    };
+    let said = |m: &str| json!({"errors": [{"detail": m}]});
+    assert_eq!(publish("1.0.0").0, 200);
+    no_versions(&s);
+    let r = c.delete(s.url("/ch/api/v1/crates/hello/1.0.0/yank"));
+    let r = r.header("authorization", &tok).send().unwrap();
+    let failed = (500, said("internal error"));
+    assert_eq!((r.status().as_u16(), r.json::<Value>().unwrap()), failed);
+    assert_eq!(publish("1.1.0"), failed);
+    versions_again(&s);
+    store_unwritable(&s);
+    let not_stored = said("the server could not store the upload");
+    assert_eq!(publish("1.2.0"), (500, not_stored));
 }
 
 #[test]

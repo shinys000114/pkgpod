@@ -264,6 +264,38 @@ pub(crate) fn sql(s: &Server, q: &str) {
     c.execute_batch(q).unwrap();
 }
 
+/// Makes every new version of the server's repositories fail to be
+/// recorded: the database refuses it in words a client must not be told
+/// ([`NO_VERSIONS`]), until [`versions_again`].
+pub(crate) fn no_versions(s: &Server) {
+    sql(
+        s,
+        &format!(
+            "CREATE TRIGGER no_versions BEFORE INSERT ON versions
+               BEGIN SELECT RAISE(ABORT, '{NO_VERSIONS}'); END;"
+        ),
+    );
+}
+
+/// What the database says to a new version after [`no_versions`].
+pub(crate) const NO_VERSIONS: &str = "no versions on this server";
+
+/// Undoes [`no_versions`].
+pub(crate) fn versions_again(s: &Server) {
+    sql(s, "DROP TRIGGER no_versions;");
+}
+
+/// Makes the default storage's store take no new blob: its tmp, where a
+/// blob is written before it has its name, is made a file, so the I/O
+/// error of every new blob names that path.
+pub(crate) fn store_unwritable(s: &Server) {
+    let tmp = s.dir.path().join("data/storages/main/store/tmp");
+    if tmp.is_dir() {
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+    std::fs::write(&tmp, "not a directory").unwrap();
+}
+
 /// Who calls the API in a test: a user and password, or a token.
 #[derive(Clone, Copy)]
 pub(crate) enum As<'a> {

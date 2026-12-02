@@ -724,6 +724,31 @@ fn oci_cache_a_proxied_manifest_has_an_etag() {
     }
 }
 
+/// The server's own failures are told in words that name nothing of
+/// the server: a manifest's push and delete the database does not record
+/// answer 500 UNKNOWN "internal error".
+#[test]
+fn oci_error_bodies_name_no_path() {
+    let s = Server::start();
+    s.mkrepo("img -f oci");
+    let tok = s.mktoken("ci --repos img --write");
+    let reg = Reg::of(&s, Some(&tok));
+    let cfg = reg.blob("img/app", b"{}");
+    let m = image_manifest(&cfg, &[], None);
+    assert_eq!(reg.manifest("img/app", "1.0", OCI_M, &m).0, 201);
+    no_versions(&s);
+    let error =
+        json!({"errors": [{"code": "UNKNOWN", "message": "internal error", "detail": null}]});
+    let r = reg
+        .req(Method::DELETE, "/v2/img/app/manifests/1.0")
+        .send()
+        .unwrap();
+    let failed = (500, error);
+    assert_eq!((r.status().as_u16(), r.json::<Value>().unwrap()), failed);
+    let (st, said) = reg.manifest("img/app", "1.1", OCI_M, &m);
+    assert_eq!((st, serde_json::from_str::<Value>(&said).unwrap()), failed);
+}
+
 #[test]
 fn oci_registry_protocol() {
     let s = Server::start();

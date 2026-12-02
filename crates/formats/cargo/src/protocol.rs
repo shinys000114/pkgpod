@@ -227,8 +227,8 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
                     err(StatusCode::NOT_FOUND, m)
                 }
-                Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
-                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                Ok(Err(e)) => engine_err(&*app, e),
+                Err(_) => internal(),
             }
         }
         // Owners and the rest: not offered.
@@ -256,10 +256,10 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     let res = tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
         let p = crate::parse_publish(&body, pkgpod_base::now())
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let (sha, size) = r
-            .store()
-            .put_bytes(&body[p.krate.clone()])
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let (sha, size) = r.store().put_bytes(&body[p.krate.clone()]).map_err(|e| {
+            let e = app2.store_failed(&e);
+            (e.status(), e.to_string())
+        })?;
         drop(body);
         // Into the repository the request found, not one made again
         // under its name since.
@@ -273,7 +273,10 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
             }
             Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::CONFLICT, m)),
             Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
-            Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+            Err(e) => Err(match app2.failed(&e) {
+                Some(f) => (f.status(), f.to_string()),
+                None => (StatusCode::BAD_REQUEST, e.to_string()),
+            }),
         }
     })
     .await;
@@ -283,8 +286,23 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
             json!({"warnings": {"invalid_categories": [], "invalid_badges": [], "other": []}}),
         ),
         Ok(Err((st, m))) => err(st, m),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(_) => internal(),
     }
+}
+
+/// An error of the engine not answered by its kind: the client's
+/// refused (400), the server's own failure in words that name no path.
+fn engine_err(app: &dyn Host, e: pkgpod_engine::Error) -> Response {
+    match app.failed(&e) {
+        Some(f) => err(f.status(), f.to_string()),
+        None => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// A task that panicked (the server logged it).
+fn internal() -> Response {
+    let f = pkgpod_proto::Failed::default();
+    err(f.status(), f.to_string())
 }
 
 /// A search as `cargo search` asks it, paged as crates.io pages it.

@@ -212,9 +212,10 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
             }
         }
         let store = r.store();
-        let (d, size) = store
-            .put_bytes(&body)
-            .map_err(|e| oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string()))?;
+        let (d, size) = store.put_bytes(&body).map_err(|e| {
+            let e = app.store_failed(&e);
+            oci_err(e.status(), "UNKNOWN", e.to_string())
+        })?;
         let meta = parsed.meta();
         let short = &d.hex()[..12];
         let summary = match &tag {
@@ -261,11 +262,10 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
             Err(pkgpod_engine::Error::Deleted(m)) => {
                 Err(oci_err(StatusCode::NOT_FOUND, "NAME_UNKNOWN", m))
             }
-            Err(e) => Err(oci_err(
-                StatusCode::BAD_REQUEST,
-                "MANIFEST_INVALID",
-                e.to_string(),
-            )),
+            Err(e) => Err(match app.failed(&e) {
+                Some(f) => oci_err(f.status(), "UNKNOWN", f.to_string()),
+                None => oci_err(StatusCode::BAD_REQUEST, "MANIFEST_INVALID", e.to_string()),
+            }),
         }
     })
     .await;
@@ -347,7 +347,11 @@ pub(super) async fn delete_manifest(cx: &Ctx, re: &str) -> Response {
         Some(Err(pkgpod_engine::Error::Invalid(m))) => {
             oci_err(StatusCode::CONFLICT, "MANIFEST_INVALID", m)
         }
-        Some(Err(e)) => oci_err(StatusCode::BAD_REQUEST, "DENIED", e.to_string()),
+        // The server's own failure is told in words that name no path.
+        Some(Err(e)) => match cx.app.failed(&e) {
+            Some(f) => oci_err(f.status(), "UNKNOWN", f.to_string()),
+            None => oci_err(StatusCode::BAD_REQUEST, "DENIED", e.to_string()),
+        },
         None => oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", "failed"),
     }
 }

@@ -374,7 +374,7 @@ struct ErrorPage {
 /// with the error's status (JSON is for the API's callers).
 fn page_err(s: Shell, e: Error) -> Response {
     let st = e.status();
-    if st == StatusCode::INTERNAL_SERVER_ERROR {
+    if st.is_server_error() {
         tracing::error!("{e}");
     }
     let title = match st {
@@ -385,7 +385,7 @@ fn page_err(s: Shell, e: Error) -> Response {
     let mut r = render(&ErrorPage {
         s,
         title,
-        text: e.to_string(),
+        text: e.told(),
     });
     *r.status_mut() = st;
     r

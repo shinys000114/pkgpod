@@ -864,6 +864,12 @@ so. Give the repository an address that does (Settings, Addresses), or
 make the proxy pass `/.well-known/pkgpod/badges/` at the host's root.
 The same address is in How to use.
 
+**A request is answered "internal error".** What failed on the server
+(a file it could not write, the database) may name its files, so a
+client is told only "internal error" (500), or "insufficient storage"
+(507) when a disk or a quota is full; the server's log has what failed,
+with its path.
+
 **More detail.** `PKGPOD_LOG=pkgpod=debug` in the unit's environment
 (`systemctl edit pkgpod`) logs more.
 

@@ -75,6 +75,12 @@ pub trait Host: Send + Sync {
     /// into it itself (an upload in parts): the server logs `e`, with the
     /// path it names; the error returned names none.
     fn store_failed(&self, e: &pkgpod_base::Error) -> StoreError;
+    /// What answers the engine's error `e` when it is the server's own
+    /// failure (its store, its database, its data), not the client's
+    /// ([`pkgpod_engine::Error::is_client`]): the server logs `e`, with
+    /// the path it may name; the [`Failed`] returned names none. `None`:
+    /// the client's, answered in its words with the format's 4xx.
+    fn failed(&self, e: &pkgpod_engine::Error) -> Option<Failed>;
     /// Format `format`'s state of repository `repo`, the one the request
     /// found (not another made later under its name).
     fn kv(&self, format: &'static str, repo: &pkgpod_engine::RepoInfo) -> Box<dyn Kv + '_>;
@@ -146,6 +152,40 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// The server's own failure as a client is told it ([`Host::failed`]):
+/// 507 Insufficient Storage when a disk (or a quota) it writes to is
+/// full, 500 otherwise, in fixed words that name nothing of the server
+/// (which logs what failed). A task that panicked is the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Failed {
+    pub full: bool,
+}
+
+impl Failed {
+    /// The engine's error `e`, if it is the server's own failure.
+    pub fn of(e: &pkgpod_engine::Error) -> Option<Failed> {
+        (!e.is_client()).then(|| Failed { full: e.full() })
+    }
+
+    pub fn status(&self) -> http::StatusCode {
+        if self.full {
+            http::StatusCode::INSUFFICIENT_STORAGE
+        } else {
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.full {
+            "insufficient storage"
+        } else {
+            "internal error"
+        })
+    }
+}
+
 /// A format's own state of one repository, which the server keeps:
 /// values by key, with the time each was put. It is that repository's
 /// only while it lives: once it is deleted, the state is gone, a put
@@ -203,5 +243,41 @@ mod tests {
         let e = StoreError::of(&pkgpod_base::Error::Io(ErrorKind::Other.into()));
         assert_eq!(e.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(e.to_string(), "the server could not store the upload");
+    }
+
+    /// The engine's errors: the client's are not the server's failures;
+    /// the server's are a 507 when a disk is full, a 500 otherwise, in
+    /// fixed words that name no path.
+    #[test]
+    fn error_bodies_name_no_path() {
+        use pkgpod_engine::Error as E;
+        use std::io::ErrorKind;
+        let at = |kind: ErrorKind| {
+            E::Base(pkgpod_base::Error::io(
+                std::path::Path::new("/srv/data/storages/main/store/tmp"),
+                kind.into(),
+            ))
+        };
+        for e in [
+            E::Invalid("hello 1.0.0 is not a gem".into()),
+            E::NotFound("app@sha256:00".into()),
+            E::Conflict("hello 1.0.0 is there".into()),
+            E::Deleted("no repository hello".into()),
+        ] {
+            assert_eq!(Failed::of(&e), None, "{e}");
+        }
+        for (e, want) in [
+            (at(ErrorKind::PermissionDenied), (500, "internal error")),
+            (at(ErrorKind::StorageFull), (507, "insufficient storage")),
+            (at(ErrorKind::QuotaExceeded), (507, "insufficient storage")),
+            (
+                E::Corrupt("label without version".into()),
+                (500, "internal error"),
+            ),
+        ] {
+            let f = Failed::of(&e).unwrap_or_else(|| panic!("{e}: the client's"));
+            assert_eq!((f.status().as_u16(), f.to_string().as_str()), want, "{e}");
+        }
+        assert_eq!(Failed::default().status().as_u16(), 500);
     }
 }

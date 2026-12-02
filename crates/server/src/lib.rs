@@ -74,7 +74,27 @@ impl Error {
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
             Error::Unauthorized => StatusCode::UNAUTHORIZED,
             Error::Store(e) => e.status(),
+            Error::Engine(e) if e.full() => StatusCode::INSUFFICIENT_STORAGE,
+            Error::Base(e) if e.full() => StatusCode::INSUFFICIENT_STORAGE,
+            Error::Db(e) if pkgpod_base::db_full(e) => StatusCode::INSUFFICIENT_STORAGE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// What a client is told of it. The server's own failures (a 5xx)
+    /// may name its files (an I/O error's path), so they are told in
+    /// fixed words ([`pkgpod_proto::Failed`]) and logged where they are
+    /// answered; a store's says what failed and names no path. The
+    /// client's are told in their own words.
+    pub fn told(&self) -> String {
+        let st = self.status();
+        match self {
+            Error::Store(e) => e.to_string(),
+            _ if st.is_server_error() => pkgpod_proto::Failed {
+                full: st == StatusCode::INSUFFICIENT_STORAGE,
+            }
+            .to_string(),
+            _ => self.to_string(),
         }
     }
 }
@@ -82,14 +102,11 @@ impl Error {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let st = self.status();
-        if st == StatusCode::INTERNAL_SERVER_ERROR {
+        // A store's failure is logged where it failed.
+        if st.is_server_error() && !matches!(self, Error::Store(_)) {
             tracing::error!("{self}");
         }
-        let mut r = (
-            st,
-            axum::Json(serde_json::json!({"error": self.to_string()})),
-        )
-            .into_response();
+        let mut r = (st, axum::Json(serde_json::json!({"error": self.told()}))).into_response();
         if st == StatusCode::UNAUTHORIZED {
             r.headers_mut().insert(
                 axum::http::header::WWW_AUTHENTICATE,
@@ -1052,6 +1069,79 @@ mod tests {
             .filter(|g| g.setting_list("members").iter().any(|m| m == "hello"))
             .count() as i64;
         [a, b, c, d, e, groups, f]
+    }
+
+    /// What a client is told of the server's own failures names no path
+    /// of the server: an I/O error's (a 500, or a 507 when a disk is
+    /// full), the database's, the engine's. The client's errors, and a
+    /// store's, keep their words.
+    #[tokio::test]
+    async fn error_bodies_name_no_path() {
+        use pkgpod_engine::Error as E;
+        use std::io::ErrorKind;
+        let at = |kind: ErrorKind| {
+            pkgpod_base::Error::io(
+                std::path::Path::new("/srv/pkgpod/storages/main/store/tmp"),
+                kind.into(),
+            )
+        };
+        let full = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        );
+        let room = "the server has no room for the upload";
+        for (e, want) in [
+            (
+                Error::Base(at(ErrorKind::PermissionDenied)),
+                (500, "internal error"),
+            ),
+            (
+                Error::Base(at(ErrorKind::StorageFull)),
+                (507, "insufficient storage"),
+            ),
+            (
+                Error::Engine(E::Base(at(ErrorKind::NotADirectory))),
+                (500, "internal error"),
+            ),
+            (
+                Error::Engine(E::Base(at(ErrorKind::QuotaExceeded))),
+                (507, "insufficient storage"),
+            ),
+            (
+                Error::Engine(E::Db(rusqlite::Error::InvalidQuery)),
+                (500, "internal error"),
+            ),
+            (
+                Error::Engine(E::Corrupt("label without version".into())),
+                (500, "internal error"),
+            ),
+            (Error::Db(full), (507, "insufficient storage")),
+            (
+                Error::Store(pkgpod_proto::StoreError::store(Some(
+                    ErrorKind::StorageFull,
+                ))),
+                (507, room),
+            ),
+            (
+                Error::Engine(E::Invalid("hello 1.0.0 is not a gem".into())),
+                (400, "hello 1.0.0 is not a gem"),
+            ),
+            (
+                Error::Engine(E::Conflict("hello 1.0.0 is there".into())),
+                (409, "hello 1.0.0 is there"),
+            ),
+            (
+                Error::NotFound("no repository hello".into()),
+                (404, "no repository hello"),
+            ),
+        ] {
+            let said = format!("{e}");
+            let r = e.into_response();
+            let st = r.status().as_u16();
+            let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!((st, body), (want.0, json!({"error": want.1})), "{said}");
+        }
     }
 
     /// What the cache keeps was read with no change made meanwhile. A

@@ -424,7 +424,14 @@ async fn publish(
         }
         Ok(Err(pkgpod_engine::Error::Conflict(m))) => problem(StatusCode::CONFLICT, m),
         Ok(Err(pkgpod_engine::Error::Deleted(m))) => problem(StatusCode::NOT_FOUND, m),
-        Ok(Err(e)) => problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
-        Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        // The server's own failure is told in words that name no path.
+        Ok(Err(e)) => match app.failed(&e) {
+            Some(f) => problem(f.status(), f.to_string()),
+            None => problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        },
+        Err(_) => {
+            let f = pkgpod_proto::Failed::default();
+            problem(f.status(), f.to_string())
+        }
     }
 }

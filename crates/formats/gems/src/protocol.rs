@@ -88,8 +88,8 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         .await;
         return match res {
             Ok(Ok(o)) => text(StatusCode::OK, o.summary),
-            Ok(Err(e)) => failed(e),
-            Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            Ok(Err(e)) => failed(&*app, e),
+            Err(_) => internal(),
         };
     }
     // Yank: gem_name, version, platform, in the body or the query. A
@@ -140,21 +140,30 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             StatusCode::OK,
             format!("Successfully yanked gem: {gem} ({full})"),
         ),
-        Ok(Err(e)) => failed(e),
-        Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(Err(e)) => failed(&*app, e),
+        Err(_) => internal(),
     }
 }
 
 /// An error of the engine as the API answers it: what was asked is
 /// refused (422) or not there (404), or clashes (409); the server's own
-/// failures (its store, its database) are a 500.
-fn failed(e: pkgpod_engine::Error) -> Response {
+/// failures (its store, its database) are a 500 (507 for a full disk)
+/// in words that name no path ([`Host::failed`]).
+fn failed(app: &dyn Host, e: pkgpod_engine::Error) -> Response {
     use pkgpod_engine::Error as E;
+    if let Some(f) = app.failed(&e) {
+        return text(f.status(), f.to_string());
+    }
     let st = match &e {
         E::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
         E::Conflict(_) => StatusCode::CONFLICT,
-        E::NotFound(_) | E::Deleted(_) => StatusCode::NOT_FOUND,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::NOT_FOUND,
     };
     text(st, e.to_string())
+}
+
+/// A task that panicked (the server logged it).
+fn internal() -> Response {
+    let f = pkgpod_proto::Failed::default();
+    text(f.status(), f.to_string())
 }

@@ -145,6 +145,47 @@ fn gems_bug_repush_reyank_spellings_and_yank_bodies() {
     assert_eq!(info(), 404);
 }
 
+/// The server's own failures are told in words that name nothing of
+/// the server: a push the database does not record, a yank and a
+/// removal by the API whose new indexes cannot be stored (the store's
+/// error names its path) answer 500 "internal error".
+#[test]
+fn gems_error_bodies_name_no_path() {
+    if !have("tar") || !have("gzip") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "rb -f gems");
+    let work = s.dir.path().join("gemfail");
+    for v in ["1.0.0", "1.1.0"] {
+        assert_eq!(push(&s, &tok, false, gem(&work.join(v), v, "a")).0, 200);
+    }
+    let failed = (500, "internal error".to_string());
+    no_versions(&s);
+    assert_eq!(
+        push(&s, &tok, false, gem(&work.join("2"), "2.0.0", "a")),
+        failed
+    );
+    versions_again(&s);
+    store_unwritable(&s);
+    let r = reqwest::blocking::Client::new()
+        .delete(s.url("/rb/api/v1/gems/yank"))
+        .header("authorization", &tok)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("gem_name=hello-pk&version=1.0.0")
+        .send()
+        .unwrap();
+    assert_eq!((r.status().as_u16(), r.text().unwrap()), failed);
+    let pw = admin_password(&s);
+    let paths = serde_json::json!({"paths": ["hello-pk/hello-pk-1.0.0.gem"]});
+    let at = "/api/v1/repos/rb/remove?apply=1";
+    let (st, said, _) = call(&s, reqwest::Method::POST, at, As::User("admin", &pw), paths);
+    assert_eq!(
+        (st, said),
+        (500, serde_json::json!({"error": "internal error"}))
+    );
+}
+
 #[test]
 fn gems_with_gem_and_bundler() {
     if images_here(&[RUBY_IMAGE]).is_empty() {

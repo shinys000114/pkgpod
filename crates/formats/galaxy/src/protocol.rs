@@ -429,8 +429,15 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
             error(StatusCode::BAD_REQUEST, m)
         }
         Ok(Err(pkgpod_engine::Error::Deleted(m))) => error(StatusCode::NOT_FOUND, m),
-        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e.to_string()),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        // The server's own failure is told in words that name no path.
+        Ok(Err(e)) => match app.failed(&e) {
+            Some(f) => error(f.status(), f.to_string()),
+            None => error(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        Err(_) => {
+            let f = pkgpod_proto::Failed::default();
+            error(f.status(), f.to_string())
+        }
     }
 }
 
