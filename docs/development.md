@@ -217,9 +217,12 @@ called, with the packages built as the tag's version), then a release
 with the packages it tested: the `.deb` files, the source package, the
 bare binaries (`pkgpod_<version>_linux_x86_64`,
 `pkgpod_<version>_linux_aarch64`), `THIRD-PARTY-NOTICES` and
-`checksums.txt`. Only the job that makes the release may write to the
-repository. `.github/workflows/publish.yml` calls `ci.yml` the same way
-before it uploads master's packages. Dependabot
+`checksums.txt`, each with a build provenance attestation
+(`actions/attest-build-provenance`, before the release is made). Of
+its jobs, only the one that makes the release may write to the
+repository or ask for an OIDC token (which signs the attestations).
+`.github/workflows/publish.yml` calls `ci.yml` the same way before it
+uploads master's packages. Dependabot
 (`.github/dependabot.yml`) proposes new versions of the crates and the
 actions.
 
