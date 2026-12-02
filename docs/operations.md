@@ -342,6 +342,24 @@ change go by it. The proxies, mirrors and imports are moving to these
 rules; until one has, it fetches as before, the environment's proxy
 included.
 
+Who set an address decides what else it may reach. A proxy's upstream
+or a mirror's source that a server admin set (making the repository,
+or changing the address after) is trusted: its host may be on an
+internal network. One a repository admin set is not: it may reach
+public addresses and what `upstream_allow` lists, and is refused as it
+is set when its host is, or resolves only to, another address (a name
+that does not resolve then is taken). The trust follows the address:
+saving a repository with the address as it was keeps it, whoever
+saves; changing the address makes it that of who changed it. To trust
+an address a repository admin set, as it is:
+
+```sh
+pkgpod repo set <name> --trust-address
+```
+
+`repo show` gives `address_trusted`; the audit log records each change
+of it.
+
 ## Storages
 
 A storage is a directory on a disk. Each repository is on one, chosen

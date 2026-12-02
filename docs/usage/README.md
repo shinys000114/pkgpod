@@ -277,6 +277,20 @@ refusal does not quote the address then), a query or a fragment, `.`
 and `..` in the path, and in `urls` an `@...` segment, where it would
 name a label.
 
+Where a repository fetches from (a proxy's `upstream`, a mirror's
+`source`) is trusted as who set it last is. A server admin's, set as
+the repository is made or changed after, may be on an internal network
+(the loopback, private networks). A repository admin's may name public
+addresses and what the server's `upstream_allow` lists
+([operations](../operations.md#fetches-from-elsewhere)); one whose host
+is, or resolves only to, another address is refused as it is set
+(403). Sent back as it is (the console sends every field), an address
+keeps its trust, whoever saves the repository; changed, it is trusted
+as who changed it is. A server admin trusts the address a repository
+has as it is with `pkgpod repo set <name> --trust-address` (the API's
+`trust_address: true`). `repo show` says whether it is trusted
+(`address_trusted`) to those who may see the address.
+
 Formats with cleanup rules (deb, helm, npm, cargo, go) add, for hosted
 repositories (files repositories remove old build directories instead:
 see [files](files.md#cleanup)):
