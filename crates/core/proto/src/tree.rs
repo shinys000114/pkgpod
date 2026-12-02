@@ -17,7 +17,10 @@ pub struct TreeRules {
     /// Cache-Control by a file's path in a mirror's tree (without a
     /// leading slash): (glob, value), the first row that matches
     /// answering, then the server's rows for every tree; a glob `**/x`
-    /// matches `x` at the top too. Only this format's trees ask them.
+    /// matches `x` at the top too. Only this format's trees ask them,
+    /// and its proxies of a file's name. A format with none has its
+    /// mirrors' files revalidated, as a stored version's are
+    /// ([`crate::cache::Class::Stored`]).
     pub cache: &'static [(&'static str, &'static str)],
     /// Whether the file at this path is named by its content, so that
     /// the name never holds anything else: it is kept a year, in a stored

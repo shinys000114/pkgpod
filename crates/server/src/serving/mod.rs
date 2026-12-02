@@ -1367,7 +1367,8 @@ pub fn tree_rule(format: &str, rel: &str) -> &'static str {
 /// file of a stored version is revalidated ([`Class::Stored`]), as a
 /// replace, a removal and a new upload, or a rollback put other content
 /// at its name; a mirror's is kept as its format's rows say
-/// ([`tree_rule`]). A plain tree's (a files repository's) path may get
+/// ([`tree_rule`]), or revalidated as a stored file is where its format
+/// has no rows. A plain tree's (a files repository's) path may get
 /// other content any time: always revalidated.
 pub(crate) fn tree_class(format: &str, rel: &str, stored: bool) -> Class {
     let rules = crate::registry::get().tree(format);
@@ -1376,7 +1377,7 @@ pub(crate) fn tree_class(format: &str, rel: &str, stored: bool) -> Class {
         Class::Stored
     } else if rules.content_named.is_some_and(|f| f(rel)) {
         Class::Content
-    } else if stored {
+    } else if stored || rules.cache.is_empty() {
         Class::Stored
     } else {
         Class::Tree(tree_rule(format, rel))
@@ -3379,9 +3380,10 @@ mod tests {
     }
 
     /// Each format's trees are kept by its own rows, then the rows of
-    /// every tree; what a format names by its content is kept a year,
-    /// hosted or mirrored; any other file of a stored version is
-    /// revalidated, and every file of a plain tree.
+    /// every tree, or revalidated where it has none; what a format names
+    /// by its content is kept a year, hosted or mirrored; any other file
+    /// of a stored version is revalidated, and every file of a plain
+    /// tree.
     #[test]
     fn cache_class_tree_rules_are_each_format_s() {
         let tree = |format: &str, rel: &str| tree_class(format, rel, false);
@@ -3432,9 +3434,11 @@ mod tests {
             ("apk", "SHA256SUMS", revalidated),
             ("rpm", "key.asc", revalidated),
             ("arch", "images/disk.img", hour),
-            // A format the registry does not know: those rows alone.
-            ("nope", "dists/noble/InRelease", hour),
-            ("nope", "SHA256SUMS", revalidated),
+            // A format without rows of its own, or one the registry does
+            // not know: revalidated as a stored file is.
+            ("go", "acme/hello/@v/v1.0.0.zip", Class::Stored),
+            ("nope", "dists/noble/InRelease", Class::Stored),
+            ("nope", "SHA256SUMS", Class::Stored),
             // A plain tree's every file.
             ("files", "images/disk.img", Class::Stored),
             ("files", by_hash, Class::Stored),
