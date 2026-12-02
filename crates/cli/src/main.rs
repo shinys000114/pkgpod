@@ -651,7 +651,7 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             let pw = if password_stdin {
                 term::read_stdin_line()
             } else {
-                term::read_password(&format!("New password for {user}: "))
+                term::read_password(&format!("New password for {user}: "), "--password-stdin")
             }
             .map_err(|e| client::CliError::other(format!("reading the password: {e}")))?;
             if app.auth.user(&user).is_ok() {

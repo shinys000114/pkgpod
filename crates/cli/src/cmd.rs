@@ -79,6 +79,47 @@ pub enum RepoCmd {
     },
     /// Settings and operations each format has.
     Formats,
+    /// A proxy's upstream secrets: what it logs in to its upstream with
+    /// (repository admins; values are never shown).
+    Secret {
+        /// The proxy.
+        repo: String,
+        #[command(subcommand)]
+        cmd: SecretCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SecretCmd {
+    /// The secrets, by origin: kind, who set it, when, and whether the
+    /// upstream is there now.
+    List,
+    /// Set the secret for the upstream's origin (or --origin's), in
+    /// place of one there; the password or token is asked for on the
+    /// terminal.
+    ///
+    /// pkgpod repo secret npm-private set basic --user ci
+    /// pkgpod repo secret ghcr set bearer --secret-stdin < token.txt
+    Set {
+        /// basic (a user and a password) or bearer (a token).
+        kind: String,
+        /// The user of a basic secret.
+        #[arg(long)]
+        user: Option<String>,
+        /// An address whose origin it is for (default: the upstream's).
+        #[arg(long)]
+        origin: Option<String>,
+        /// Read the password or token from stdin.
+        #[arg(long)]
+        secret_stdin: bool,
+    },
+    /// Remove the secret for the upstream's origin (or --origin's).
+    Rm {
+        /// An address whose origin's secret goes (default: the
+        /// upstream's).
+        #[arg(long)]
+        origin: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2289,6 +2330,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
             ))?;
             x.print(&v, |v| print_packages(v, more));
         }
+        RepoCmd::Secret { repo, cmd } => secret(x, &repo, cmd)?,
         RepoCmd::Formats => {
             let v = c.get("/api/v1/formats")?;
             x.print(&v, |v| {
@@ -2348,13 +2390,89 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
     Ok(())
 }
 
+fn secret(x: &Ctx, repo: &str, cmd: SecretCmd) -> Result<(), CliError> {
+    let c = &x.c;
+    let at = format!("/api/v1/repos/{}/secrets", enc(repo));
+    match cmd {
+        SecretCmd::List => {
+            let v = c.get(&at)?;
+            x.print(&v, |v| {
+                let mut rows = vec![vec![
+                    "ORIGIN".into(),
+                    "KIND".into(),
+                    "SET BY".into(),
+                    "UPDATED".into(),
+                    "USED".into(),
+                ]];
+                for r in v.as_array().into_iter().flatten() {
+                    rows.push(vec![
+                        s(&r["origin"]),
+                        s(&r["kind"]),
+                        s(&r["actor"]),
+                        when(r["updated"].as_i64()),
+                        if r["used"] == json!(true) {
+                            "yes".into()
+                        } else {
+                            "no (not the upstream's origin)".into()
+                        },
+                    ]);
+                }
+                table(rows);
+            });
+        }
+        SecretCmd::Set {
+            kind,
+            user,
+            origin,
+            secret_stdin,
+        } => {
+            let what = if kind == "bearer" {
+                "token"
+            } else {
+                "password"
+            };
+            let value = if secret_stdin {
+                term::read_stdin_line()
+            } else {
+                term::read_password(
+                    &format!("The {what} for {repo}'s upstream: "),
+                    "--secret-stdin",
+                )
+            }
+            .map_err(|e| CliError::other(format!("reading the {what}: {e}")))?;
+            let body = json!({"kind": kind, "user": user, "secret": value, "origin": origin});
+            let v = c.send(Method::PUT, &at, &body)?;
+            x.print(&v, |v| {
+                println!(
+                    "{repo}: {} secret set for {}",
+                    s(&v["kind"]),
+                    s(&v["origin"])
+                );
+                if v["used"] != json!(true) {
+                    println!(
+                        "not the upstream's origin: it is not sent until the upstream is there"
+                    );
+                }
+            });
+        }
+        SecretCmd::Rm { origin } => {
+            let q = origin
+                .map(|o| format!("?origin={}", enc(&o)))
+                .unwrap_or_default();
+            c.send(Method::DELETE, &format!("{at}{q}"), &Value::Null)?;
+            println!("{repo}: secret removed");
+        }
+    }
+    Ok(())
+}
+
 fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
     let c = &x.c;
     let read_pw = |stdin: bool, prompt: &str| {
         if stdin {
             term::read_stdin_line()
         } else {
-            term::read_password(prompt)
+            term::read_password(prompt, "--password-stdin")
         }
         .map_err(|e| CliError::other(format!("reading the password: {e}")))
     };
@@ -2511,7 +2629,10 @@ fn login(url: &str, user: &str, stdin: bool) -> Result<(), CliError> {
     let pw = if stdin {
         term::read_stdin_line()
     } else {
-        term::read_password(&format!("Password for {user} at {url}: "))
+        term::read_password(
+            &format!("Password for {user} at {url}: "),
+            "--password-stdin",
+        )
     }
     .map_err(|e| CliError::other(format!("reading the password: {e}")))?;
     let c = Client::new(url, Some((user.to_string(), Some(pw))))?;

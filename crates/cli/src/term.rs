@@ -6,16 +6,15 @@ use std::io::{self, BufRead, Write};
 
 use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
 
-/// Prompts on the controlling terminal and reads a line without echo.
-pub fn read_password(prompt: &str) -> io::Result<String> {
+/// Prompts on the controlling terminal and reads a line without echo;
+/// without one, says to use the option `stdin` (which reads stdin).
+pub fn read_password(prompt: &str, stdin: &str) -> io::Result<String> {
     // In a script or a CI job there is none to ask on.
     let tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .map_err(|e| {
-            io::Error::new(e.kind(), format!("no terminal ({e}): use --password-stdin"))
-        })?;
+        .map_err(|e| io::Error::new(e.kind(), format!("no terminal ({e}): use {stdin}")))?;
     let old = tcgetattr(&tty)?;
     let mut quiet = old.clone();
     quiet.local_modes.remove(LocalModes::ECHO);
