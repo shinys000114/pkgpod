@@ -805,7 +805,7 @@ mod tests {
             ("ipk", pkgpod_ipk::TREE),
         ];
         let paths = [
-            "dists/noble/by-hash/SHA256/ab",
+            "dists/noble/by-hash/SHA256/abababababababababababababababababababababababababababababababab",
             "el/repodata/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-primary.xml.gz",
             "Packages",
             "Release",

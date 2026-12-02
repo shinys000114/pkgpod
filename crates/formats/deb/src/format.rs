@@ -71,9 +71,24 @@ const CACHE: &[(&str, &str)] = &[
     ("project/trace/**", "no-cache"),
 ];
 
-/// What is named by its content: what is under by-hash.
+/// What is named by its content: an index's `by-hash/<algorithm>/<hash>`
+/// (the algorithms a Release lists: MD5Sum, SHA1, SHA256, SHA512), a
+/// name that changes with its content. Nothing else under a directory
+/// named by-hash is (the pool directory of a source package named so,
+/// an extra file): a replace may put other content there.
 fn content_named(path: &str) -> bool {
-    path.split('/').any(|s| s == "by-hash")
+    let mut up = path.rsplit('/');
+    let (Some(hash), Some(algo), Some("by-hash")) = (up.next(), up.next(), up.next()) else {
+        return false;
+    };
+    let len = match algo {
+        "MD5Sum" => 32,
+        "SHA1" => 40,
+        "SHA256" => 64,
+        "SHA512" => 128,
+        _ => return false,
+    };
+    hash.len() == len && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The content types of a Debian tree's names: its indexes are text,
@@ -1787,6 +1802,38 @@ fn generate_dist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an index's by-hash name is named by its content: a package
+    /// in the pool directory of a source named by-hash, or an extra
+    /// file under such a directory, may be replaced.
+    #[test]
+    fn tree_cache_by_hash_names_only() {
+        let (h32, h40, h64) = ("a".repeat(32), "b".repeat(40), "c".repeat(64));
+        let h128 = "d".repeat(128);
+        let dir = "dists/noble/main/binary-amd64/by-hash";
+        for (algo, h) in [
+            ("MD5Sum", &h32),
+            ("SHA1", &h40),
+            ("SHA256", &h64),
+            ("SHA512", &h128),
+        ] {
+            assert!(content_named(&format!("{dir}/{algo}/{h}")), "{algo}");
+        }
+        assert!(content_named(&format!("by-hash/SHA256/{h64}")));
+        for p in [
+            "pool/main/b/by-hash/by-hash_1.0_all.deb".to_string(),
+            "docs/by-hash/README".into(),
+            format!("{dir}/SHA256/{h40}"),
+            format!("{dir}/SHA512/{h64}"),
+            format!("{dir}/SHA256/{}", "x".repeat(64)),
+            format!("{dir}/sha256/{h64}"),
+            format!("{dir}/SHA256"),
+            format!("{dir}/SHA256/{h64}/x"),
+            "dists/noble/InRelease".into(),
+        ] {
+            assert!(!content_named(&p), "{p}");
+        }
+    }
 
     #[test]
     fn extra_paths() {

@@ -3389,12 +3389,18 @@ mod tests {
         let kept = |rule| Class::Tree(rule);
         let hour = kept("public, max-age=3600");
         let revalidated = kept("no-cache");
-        let by_hash = "dists/noble/main/binary-amd64/by-hash/SHA256/ab";
+        let by_hash = format!(
+            "dists/noble/main/binary-amd64/by-hash/SHA256/{}",
+            "ab".repeat(32)
+        );
+        let by_hash = by_hash.as_str();
+        // The pool directory of a source package named by-hash.
+        let pool_by_hash = "pool/main/b/by-hash/by-hash_1.0_all.deb";
         let primary = format!("el9/repodata/{}-primary.xml.gz", "ab".repeat(32));
         for (format, rel, want) in [
             ("deb", "dists/noble/InRelease", revalidated),
             ("deb", by_hash, Class::Content),
-            ("deb", "pool/main/by-hash/SHA256/ab", Class::Content),
+            ("deb", pool_by_hash, revalidated),
             // A pool file may get other content (a mirror's sync).
             ("deb", "pool/main/h/hello/hello_1_all.deb", revalidated),
             ("deb", "project/trace/acme", revalidated),
@@ -3441,6 +3447,7 @@ mod tests {
         for (format, rel, want) in [
             ("deb", "pool/main/h/hello/hello_1_all.deb", Class::Stored),
             ("deb", by_hash, Class::Content),
+            ("deb", pool_by_hash, Class::Stored),
             ("deb", "dists/noble/InRelease", Class::Stored),
             ("rpm", &primary, Class::Content),
             ("rpm", "el9/repodata/repomd.xml", Class::Stored),
