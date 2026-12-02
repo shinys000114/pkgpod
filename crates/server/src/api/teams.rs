@@ -89,7 +89,8 @@ pub(crate) async fn teams(State(app): St, Who(c): Who) -> Result<Json<Value>> {
 }
 
 /// A team, its members and admins, and what it reaches (its grants):
-/// for server admins and the team's own admins.
+/// for server admins and the team's own admins. A token limited to some
+/// repositories is told of grants on those alone.
 pub(crate) async fn team_get(
     State(app): St,
     Who(c): Who,
@@ -104,6 +105,7 @@ pub(crate) async fn team_get(
             .auth
             .team_grants(&team)?
             .into_iter()
+            .filter(|g| c.in_scope(&g.repo))
             .map(|g| json!({"repo": g.repo, "role": g.role}))
             .collect();
         Ok(Json(json!({

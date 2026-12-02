@@ -165,7 +165,8 @@ fn teams_the_last_admin_is_taken_away_by_a_server_admin_only() {
 }
 
 /// A team admin reads what the team reaches: the grants repositories'
-/// admins gave it, and those on every repository.
+/// admins gave it, and those on every repository; with a token limited
+/// to some repositories, the grants on those alone.
 #[test]
 fn teams_a_team_admin_reads_what_the_team_reaches() {
     let s = Server::start();
@@ -174,6 +175,7 @@ fn teams_a_team_admin_reads_what_the_team_reaches() {
     s.add_repo("tools files");
     cli_ok(&s, "team add acme --admin hello");
     cli_ok(&s, "grant set web team:acme write");
+    cli_ok(&s, "grant set tools team:acme admin");
     cli_ok(&s, "grant set * team:acme read");
     let hello = admin_token_of(&s, "hello", "hello-password");
     let shown = cli_as(&s, &hello, "team show acme").unwrap();
@@ -185,25 +187,25 @@ fn teams_a_team_admin_reads_what_the_team_reaches() {
             "",
             "REPOSITORY  ROLE",
             "*           read",
+            "tools       admin",
             "web         write",
         ],
         "{shown}"
     );
-    // A token of hello's that reads reads it too.
-    let t = json!({"name": "r", "role": "read"});
-    let (st, v, _) = call(
-        &s,
-        Method::POST,
-        "/api/v1/tokens",
-        As::User("hello", "hello-password"),
-        t,
-    );
-    assert_eq!(st, 201, "{v}");
-    let v: Value = serde_json::from_str(
-        &cli_as(&s, v["token"].as_str().unwrap(), "--json team show acme").unwrap(),
-    )
-    .unwrap();
-    assert_eq!(v["grants"][1], json!({"repo": "web", "role": "write"}));
+    // A token of hello's that reads reads it too; one limited to web
+    // reads the grant on web alone.
+    let reach = |t: Value| {
+        let me = As::User("hello", "hello-password");
+        let (st, v, _) = call(&s, Method::POST, "/api/v1/tokens", me, t);
+        assert_eq!(st, 201, "{v}");
+        let tok = v["token"].as_str().unwrap();
+        let out = cli_as(&s, tok, "--json team show acme").unwrap();
+        serde_json::from_str::<Value>(&out).unwrap()["grants"].clone()
+    };
+    let all = reach(json!({"name": "r", "role": "read"}));
+    assert_eq!(all.as_array().unwrap().len(), 3, "{all}");
+    let web = reach(json!({"name": "w", "role": "read", "repos": ["web"]}));
+    assert_eq!(web, json!([{"repo": "web", "role": "write"}]));
 }
 
 /// The console's Teams page shows a team admin its teams with their
