@@ -19789,6 +19789,82 @@ fn host_index_refuses_writes_with_allow() {
     }
 }
 
+/// A host's shared prefix above repositories its caller may read none
+/// of is answered as a path with nothing there, whatever the method,
+/// to an anonymous caller and to one logged in without a role: its
+/// status, headers and body alike. One who may read a repository under
+/// it is shown that one; a prefix over a public and a private one lists
+/// the public one to anyone.
+#[test]
+fn host_prefix_index_of_nothing_readable_is_as_nothing_there() {
+    let s = Server::start();
+    for (name, vis, url) in [
+        ("acme", "private", "http://pkgs.test/team/acme/"),
+        ("hello", "public", "http://pkgs.test/mixed/hello/"),
+        ("secret", "private", "http://pkgs.test/mixed/secret/"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            "files",
+            "-s",
+            &format!("visibility={vis}"),
+            "-s",
+            &format!("urls={url}"),
+        ])
+        .unwrap();
+    }
+    for u in ["dev", "rd"] {
+        s.cli_in(
+            &["user", "add", u, "--password-stdin"],
+            &format!("{u}-password"),
+        )
+        .unwrap();
+    }
+    s.cli(&["grant", "set", "acme", "user:rd", "read"]).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let ask = |m: &str, path: &str, who: Option<&str>| {
+        let m = reqwest::Method::from_bytes(m.as_bytes()).unwrap();
+        let mut r = c.request(m, s.url(path)).header("host", "pkgs.test");
+        if let Some(u) = who {
+            r = r.basic_auth(u, Some(format!("{u}-password")));
+        }
+        let r = r.send().unwrap();
+        let mut headers: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| *k != "date")
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        headers.sort();
+        (r.status().as_u16(), headers, r.text().unwrap_or_default())
+    };
+    for who in [None, Some("dev")] {
+        for m in ["GET", "HEAD", "PUT", "POST", "DELETE", "PATCH", "OPTIONS"] {
+            for (prefix, none) in [("/team/", "/nothing/"), ("/team", "/nothing")] {
+                let at = ask(m, prefix, who);
+                assert_eq!(at, ask(m, none, who), "{m} {prefix} {who:?}");
+                if m == "GET" {
+                    assert_eq!(at.0, 404, "{prefix} {who:?}");
+                }
+            }
+        }
+    }
+    let (st, _, body) = ask("GET", "/team/", Some("rd"));
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("acme"), "{body}");
+    for who in [None, Some("dev")] {
+        let (st, _, body) = ask("GET", "/mixed/", who);
+        assert_eq!(st, 200, "{who:?}: {body}");
+        assert!(
+            body.contains("hello") && !body.contains("secret"),
+            "{who:?}: {body}"
+        );
+    }
+}
+
 /// Ended jobs past jobs_days go with their logs (each repository's
 /// newest ten stay); logs are in backups.
 #[test]

@@ -290,7 +290,9 @@ is tagged `internal` or `private` (a group as it is read). A tree
 (files, deb, rpm, ...) is
 linked to be browsed; a registry (npm, OCI, ...) is named with its
 clients' commands. A shared prefix (`/team/` above `/team/ppa/`) shows
-the same list.
+the same list; one above no repository the reader may read is answered
+as a path with nothing there (404), so that it tells nothing of what is
+under it.
 
 Server admins give a host's page a title and Markdown above and below
 the list (rendered as a files repository's `.HEADER.md`: tables, links,

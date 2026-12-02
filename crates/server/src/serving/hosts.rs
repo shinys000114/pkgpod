@@ -293,6 +293,22 @@ fn state(app: &App, caller: &Caller, r: &RepoInfo) -> (String, Option<bool>) {
     }
 }
 
+/// Whether the caller may read any of the repositories `list` names
+/// (path segment, repository), off the async threads: a shared prefix
+/// that lists none answers as a path with nothing there.
+pub async fn lists_any(app: &Arc<App>, caller: &Caller, list: &[(String, String)]) -> bool {
+    let (app, caller) = (app.clone(), caller.clone());
+    let repos: Vec<String> = list.iter().map(|(_, r)| r.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        repos.iter().any(|r| {
+            app.served(r)
+                .is_ok_and(|s| crate::serving::role(&app, &caller, &s.repo).is_some())
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// The repositories `list` names that the caller may read, as rows.
 fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();

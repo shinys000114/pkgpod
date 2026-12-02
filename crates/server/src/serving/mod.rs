@@ -492,9 +492,12 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         && method != Method::DELETE
         && !registry
     {
-        // A host's index is read only, whatever the method.
+        // A host's root is read only, whatever the method. A shared
+        // prefix below it answers as any other path does, as it must to
+        // one who may read nothing under it (the caller is not known
+        // yet).
         let r = if segments(&raw_path)
-            .is_some_and(|p| matches!(table.route(&host, &p), Hit::Index(_)))
+            .is_some_and(|p| p.is_empty() && matches!(table.route(&host, &p), Hit::Index(_)))
         {
             not_allowed("GET, HEAD")
         } else {
@@ -606,12 +609,15 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         return drained(req, not_allowed("GET, HEAD, PUT")).await;
     }
     match table.route(&host, &path) {
-        Hit::None => {
-            let mut r = status(StatusCode::NOT_FOUND);
-            vary_on_caller(&mut r, authorized, keyed, true);
-            drained(req, r).await
-        }
+        Hit::None => nothing_here(req, authorized, keyed).await,
         Hit::Index(list) => {
+            // A shared prefix above repositories the caller may read none
+            // of is answered as a path with nothing there, which would
+            // otherwise tell that something it may not read is there (a
+            // host's root is on every host).
+            if !path.is_empty() && !crate::serving::hosts::lists_any(&app, &caller, &list).await {
+                return nothing_here(req, authorized, keyed).await;
+            }
             if method != Method::GET && method != Method::HEAD {
                 // Read only, as a group or a proxy is: it says so.
                 return drained(req, not_allowed("GET, HEAD")).await;
@@ -671,6 +677,14 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             r
         }
     }
+}
+
+/// What a path no repository holds answers: 404, kept out of shared
+/// caches for a caller with credentials ([`vary_on_caller`]).
+async fn nothing_here(req: Request, authorized: bool, keyed: bool) -> Response {
+    let mut r = status(StatusCode::NOT_FOUND);
+    vary_on_caller(&mut r, authorized, keyed, true);
+    drained(req, r).await
 }
 
 /// The header NuGet's clients send a token in, in place of
