@@ -461,9 +461,11 @@ fn mirrors_have_no_versions() {
     assert!(e.plan_remove("m", &["x".into()], "t").is_err());
 }
 
-/// A mirror whose tree cannot be made is not left half there.
+/// A mirror whose tree cannot be made is not left half there, and
+/// create_repo fails as the server's own I/O failure at that directory
+/// (a 500, logged), not as the client's (a 400 naming a server path).
 #[test]
-fn a_repository_that_cannot_be_made_is_not_there() {
+fn create_repo_of_a_mirror_whose_tree_cannot_be_made_is_not_there() {
     use std::os::unix::fs::PermissionsExt;
     let (d, e) = engine();
     let ro = d.path().join("ro");
@@ -481,13 +483,16 @@ fn a_repository_that_cannot_be_made_is_not_there() {
             },
             "t",
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
     std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(
-        err.contains("making its tree") && err.contains("ro/trees/m"),
-        "{err}"
-    );
+    assert!(!err.is_client(), "{err}");
+    match &err {
+        Error::Base(pkgpod_base::Error::IoAt { path, source }) => {
+            assert!(path.ends_with("ro/trees/m"), "{path}");
+            assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("not an I/O failure at the tree: {other:?}"),
+    }
     assert!(e.repo("m").is_err());
     assert!(e.repos().unwrap().is_empty());
 }

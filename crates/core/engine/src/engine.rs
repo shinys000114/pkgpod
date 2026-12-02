@@ -480,13 +480,13 @@ impl Engine {
         self.bump();
         let repo = self.repo(&n.name)?;
         let made = match repo.kind {
-            Kind::Mirror => std::fs::create_dir_all(repo.tree_dir()).map_err(|e| {
-                Error::Invalid(format!(
-                    "{}: making its tree {}: {e}",
-                    n.name,
-                    repo.tree_dir().display()
-                ))
-            }),
+            // The server's own failure (a 500, logged), whose words name
+            // its directory: not the client's.
+            Kind::Mirror => {
+                let dir = repo.tree_dir();
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| Error::Base(pkgpod_base::Error::io(&dir, e)))
+            }
             Kind::Group | Kind::Proxy => Ok(()),
             Kind::Hosted => self
                 .commit(
