@@ -9,9 +9,13 @@
 use pkgpod_base::db::Db;
 
 const STEPS: &[&str] = &["
+-- `id` is the storage's own, made with its row and kept when its path
+-- changes: the mark the server writes into the storage's directory
+-- holds it, so a directory that is not this storage's is told apart.
 CREATE TABLE storages (
     name TEXT PRIMARY KEY,
-    path TEXT NOT NULL
+    path TEXT NOT NULL,
+    id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))
 );
 -- An id is never given again, a deleted repository's neither: what
 -- holds one (a plan, a format's state, a proxy's fetch, whose commit
@@ -32,6 +36,7 @@ CREATE TABLE repos (
     -- an earlier one brings is not kept.
     upstream_gen INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX repos_storage ON repos(storage);
 CREATE TABLE versions (
     id INTEGER PRIMARY KEY,
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
@@ -42,6 +47,10 @@ CREATE TABLE versions (
     created INTEGER NOT NULL,
     actor TEXT NOT NULL,
     summary TEXT NOT NULL,
+    -- Where a deploy came from, as the CI's token said it (its
+    -- repository, workflow, ref, commit, run), in JSON; NULL when no
+    -- such token made the version. Written with the version.
+    provenance TEXT,
     UNIQUE (repo, seq)
 );
 CREATE TABLE labels (
@@ -51,6 +60,9 @@ CREATE TABLE labels (
     created INTEGER NOT NULL,
     actor TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT '',
+    -- A protected label is neither moved nor removed until a
+    -- repository admin unprotects it.
+    protected INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (repo, name)
 );
 CREATE INDEX labels_version ON labels(version);
@@ -97,6 +109,23 @@ CREATE TABLE cache (
     gen INTEGER NOT NULL,
     PRIMARY KEY (repo, path)
 ) WITHOUT ROWID;
+-- Which proxy has a name cached: a group's guard against a proxied
+-- name taking over one its hosted members publish.
+CREATE INDEX cache_name ON cache(repo, name);
+-- Every name (a format's normal key of it) a hosted repository has
+-- held, from its first commit of it on; kept when the package goes.
+-- A group's rows (`repo` the group) are those of a hosted member that
+-- left it, `origin` that member's name: the group keeps them from its
+-- proxies. Written by the engine as versions are committed and as
+-- members leave.
+CREATE TABLE names (
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    first INTEGER NOT NULL,
+    origin TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (repo, name)
+) WITHOUT ROWID;
+CREATE INDEX names_name ON names(name);
 -- What a proxy logs in to its upstream with, given for that origin
 -- (scheme://host[:port]) only: `kind` basic or bearer, `secret` the
 -- value sealed (the server's key, bound to the row's repo, origin and
@@ -119,6 +148,7 @@ pub fn migrate(db: &Db) -> pkgpod_base::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::STEPS;
+    use pkgpod_base::db::Db;
 
     /// None until the first release; the release sets it to the
     /// baseline's hash (the failing test prints it). From then on the
@@ -142,6 +172,87 @@ mod tests {
             got, APPENDED,
             "steps after the release are only ever appended"
         );
+    }
+
+    /// Each storage gets an id of its own with its row, kept when its
+    /// path changes; a repository's names are one row each, and go with
+    /// it.
+    #[test]
+    fn schema_storages_have_ids_and_names_go_with_their_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("e.db")).unwrap();
+        super::migrate(&db).unwrap();
+        let id = |name: &str| -> String {
+            db.read(|c| {
+                c.query_row("SELECT id FROM storages WHERE name = ?1", [name], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap()
+        };
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO storages (name, path) VALUES ('main', '/a'), ('slow', '/b');",
+            )
+        })
+        .unwrap();
+        let (main, slow) = (id("main"), id("slow"));
+        assert_eq!(main.len(), 32, "{main}");
+        assert!(
+            main.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_ne!(main, slow);
+        // Moved, as set_storage moves one: the same id.
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO storages (name, path) VALUES ('slow', '/c')
+                 ON CONFLICT(name) DO UPDATE SET path = excluded.path",
+                [],
+            )
+        })
+        .unwrap();
+        assert_eq!(id("slow"), slow);
+        // Two storages with one id: refused.
+        let same = db.write(|tx| {
+            tx.execute(
+                "INSERT INTO storages (name, path, id) VALUES ('x', '/x', ?1)",
+                [&main],
+            )
+        });
+        assert!(same.is_err());
+
+        let count = |q: &str| -> i64 { db.read(|c| c.query_row(q, [], |r| r.get(0))).unwrap() };
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO repos (name, format, kind, storage, settings, created)
+                   VALUES ('hello', 'files', 'hosted', 'main', '{}', 1);
+                 INSERT INTO names (repo, name, first) VALUES (last_insert_rowid(), 'hello', 1);",
+            )
+        })
+        .unwrap();
+        let twice = db.write(|tx| {
+            tx.execute(
+                "INSERT INTO names (repo, name, first)
+                   SELECT id, 'hello', 2 FROM repos WHERE name = 'hello'",
+                [],
+            )
+        });
+        assert!(twice.is_err());
+        assert_eq!(count("SELECT count(*) FROM names WHERE origin = ''"), 1);
+        db.write(|tx| tx.execute("DELETE FROM repos WHERE name = 'hello'", []))
+            .unwrap();
+        assert_eq!(count("SELECT count(*) FROM names"), 0);
+        // A label is not protected, a version has no provenance, unless
+        // they are said.
+        let cols = count(
+            "SELECT count(*) FROM pragma_table_info('labels')
+             WHERE name = 'protected' AND dflt_value = '0' AND \"notnull\" = 1",
+        ) + count(
+            "SELECT count(*) FROM pragma_table_info('versions')
+             WHERE name = 'provenance' AND dflt_value IS NULL AND \"notnull\" = 0",
+        );
+        assert_eq!(cols, 2);
     }
 
     #[test]

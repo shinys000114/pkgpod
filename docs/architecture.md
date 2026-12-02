@@ -154,13 +154,17 @@ them, so a database whose steps were others is refused rather than
 opened. Before the first release the list is one baseline, edited in
 place; the release freezes it, and later steps are only appended.
 
-- Engine: `storages`, `repos` (name, format, kind, storage, settings as
+- Engine: `storages` (each with an id of its own, kept when its path
+  changes), `repos` (name, format, kind, storage, settings as
   JSON, current version, whether a server admin set its address last,
   its upstream generation; its id, AUTOINCREMENT, is never given
   again, so what holds one never finds another repository),
-  `versions`, `labels`, `objects` (tree objects), `catalog`, `cache`
-  (proxy caches, each row with the fetch it came from),
-  `upstream_secrets` (what a proxy logs in to its
+  `versions` (with where a deploy came from, when a CI's token made
+  it), `labels` (protected or not), `objects` (tree objects),
+  `catalog`, `cache` (proxy caches, each row with the fetch it came
+  from), `names` (every name a hosted repository has held, and those
+  a group keeps of members that left it), `upstream_secrets` (what a
+  proxy logs in to its
   upstream with, per origin, Basic or Bearer, sealed by the server with
   `<data_dir>/secrets.key` and bound to its repository, origin and
   kind).
