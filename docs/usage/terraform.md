@@ -21,7 +21,10 @@ pkgpod token (`pkgpod token create`).
   names one registry. With several on a host, the one with the shortest
   path the client may read is found, then one without an address (by
   name). A client that may read none is answered as if there were none,
-  so that the name of a registry it may not read is not told.
+  so that the name of a registry it may not read is not told; that
+  answer, on every host, varies on credentials (`Vary: Authorization`),
+  so a shared cache never hands an anonymous 404 to a client that may
+  read a registry.
 - **A signing key**: `pkgpod key generate` (or `key import`) for the
   server's default key, or the repository's `key` setting for another.
   A key is made once: for a name that exists both answer 409, and

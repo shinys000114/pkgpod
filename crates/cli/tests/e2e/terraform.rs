@@ -62,8 +62,11 @@ pub(crate) fn tf_module(dir: &Path, lines: usize) -> Vec<u8> {
 /// Terraform's service discovery names a registry its caller may read:
 /// on a host, the one with the shortest path, then one without an
 /// address. One who may read none is answered as before there was any
-/// (status, headers and body alike), anonymous or logged in. The answer
-/// is the same to every caller only when the first registry is public.
+/// (status, headers and body alike), anonymous or logged in, a 404 that
+/// varies on credentials on every host (a shared cache keeps none for a
+/// caller who may be told of one), one whose root is a repository's
+/// address too. The answer is the same to every caller only when the
+/// first registry is public.
 #[test]
 fn terraform_discovery_names_only_a_registry_the_caller_may_read() {
     let s = Server::start();
@@ -97,6 +100,20 @@ fn terraform_discovery_names_only_a_registry_the_caller_may_read() {
         }
     }
     assert_eq!(before[0].1.0, 404, "{:?}", before[0]);
+    let varies = |headers: &[(String, String)]| {
+        let vary = |(k, v): &(String, String)| k == "vary" && v.contains("Authorization");
+        headers.iter().any(vary)
+    };
+    for (at, (_, headers, _)) in &before {
+        assert!(varies(headers), "{at:?}: {headers:?}");
+    }
+    repo(
+        &s,
+        "site -f files -s visibility=public -s urls=http://files.test/",
+    );
+    let (st, headers, _) = ask("GET", "files.test", None);
+    assert_eq!(st, 404);
+    assert!(varies(&headers), "{headers:?}");
     let spec = "tfhost -f terraform -s visibility=private -s urls=http://tf.test/priv/";
     repo(&s, spec);
     repo(&s, "tfa -f terraform -s visibility=private");
@@ -114,9 +131,10 @@ fn terraform_discovery_names_only_a_registry_the_caller_may_read() {
         let (st, headers, body) = ask("GET", host, who);
         assert_eq!(st, 200, "{host} {who:?}: {body}");
         let v: Value = serde_json::from_str(&body).unwrap();
-        let vary = |(k, v): &(String, String)| k == "vary" && v.contains("Authorization");
-        let varies = headers.iter().any(vary);
-        (v["modules.v1"].as_str().unwrap().to_string(), varies)
+        (
+            v["modules.v1"].as_str().unwrap().to_string(),
+            varies(&headers),
+        )
     };
     let rd_reads = ("/priv/v1/modules/".to_string(), true);
     assert_eq!(names("tf.test", Some("rd")), rd_reads);

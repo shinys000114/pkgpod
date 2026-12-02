@@ -557,11 +557,15 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         Caller::anonymous()
     };
     // Terraform's and OpenTofu's service discovery, at the host's root:
-    // a registry the caller may read, else the path as any other.
-    if path.len() == 2
+    // a registry the caller may read, else the path as any other, which
+    // then varies on credentials on every host, one with no registry too
+    // (another caller may be told of one; and its headers are not to tell
+    // that one is there).
+    let discovery = path.len() == 2
         && path[0] == ".well-known"
         && path[1] == "terraform.json"
-        && matches!(method, Method::GET | Method::HEAD)
+        && matches!(method, Method::GET | Method::HEAD);
+    if discovery
         && let Some((prefix, shared)) =
             crate::protocols::terraform::discovered(&app, &caller, &table, &host).await
     {
@@ -641,14 +645,14 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         return drained(req, not_allowed("GET, HEAD, PUT")).await;
     }
     match table.route(&host, &path) {
-        Hit::None => nothing_here(req, authorized, keyed).await,
+        Hit::None => nothing_here(req, authorized, keyed, !discovery).await,
         Hit::Index(list) => {
             // A shared prefix above repositories the caller may read none
             // of is answered as a path with nothing there, which would
             // otherwise tell that something it may not read is there (a
             // host's root is on every host).
             if !path.is_empty() && !crate::serving::hosts::lists_any(&app, &caller, &list).await {
-                return nothing_here(req, authorized, keyed).await;
+                return nothing_here(req, authorized, keyed, !discovery).await;
             }
             if method != Method::GET && method != Method::HEAD {
                 // Read only, as a group or a proxy is: it says so.
@@ -685,11 +689,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             .await;
             let (served, role, shared) = match found {
                 Ok(Some(found)) => found,
-                Ok(None) => {
-                    let mut r = status(StatusCode::NOT_FOUND);
-                    vary_on_caller(&mut r, authorized, keyed, true);
-                    return drained(req, r).await;
-                }
+                Ok(None) => return nothing_here(req, authorized, keyed, !discovery).await,
                 Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
             };
             let at = At {
@@ -705,17 +705,18 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 raw_path,
             };
             let mut r = serve_repo(app, at, req).await;
-            vary_on_caller(&mut r, authorized, keyed, shared);
+            vary_on_caller(&mut r, authorized, keyed, shared && !discovery);
             r
         }
     }
 }
 
 /// What a path no repository holds answers: 404, kept out of shared
-/// caches for a caller with credentials ([`vary_on_caller`]).
-async fn nothing_here(req: Request, authorized: bool, keyed: bool) -> Response {
+/// caches for a caller with credentials, or for every caller where it
+/// is not `shared` ([`vary_on_caller`]).
+async fn nothing_here(req: Request, authorized: bool, keyed: bool, shared: bool) -> Response {
     let mut r = status(StatusCode::NOT_FOUND);
-    vary_on_caller(&mut r, authorized, keyed, true);
+    vary_on_caller(&mut r, authorized, keyed, shared);
     drained(req, r).await
 }
 
