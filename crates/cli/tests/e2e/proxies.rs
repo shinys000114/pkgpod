@@ -580,9 +580,10 @@ fn proxies_keep_what_a_slow_upstream_sends_late() {
     }
 }
 
-/// A fetch from a proxy's old upstream that ends after the upstream was
-/// changed reaches its client, but is not kept: the next request asks
-/// the new upstream.
+/// A fetch from a proxy's old upstream still running when the upstream
+/// is changed is stopped: its client is answered at once (the proxy's
+/// 502, not what the old upstream sends later), nothing of it is kept,
+/// and the next request asks the new upstream.
 #[test]
 fn proxies_keep_nothing_their_old_upstream_sends_late() {
     let zip = "/example.com/m/@v/v1.0.0.zip";
@@ -611,7 +612,7 @@ fn proxies_keep_nothing_their_old_upstream_sends_late() {
         );
         old.held.store(true, Ordering::Relaxed);
         let url = s.url(&format!("/{name}{path}"));
-        let first = std::thread::spawn(move || get(&url, None).1);
+        let first = std::thread::spawn(move || get(&url, None));
         let t = Instant::now();
         while !old.log.lock().unwrap().iter().any(|p| p == path) {
             assert!(t.elapsed() < Duration::from_secs(20), "{name}: not asked");
@@ -621,8 +622,13 @@ fn proxies_keep_nothing_their_old_upstream_sends_late() {
             &s,
             &format!("repo set {name} upstream=http://127.0.0.1:{new}/"),
         );
+        // Answered while the old upstream still holds its answer.
+        let t = Instant::now();
+        let (st, body) = first.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(10), "{name}");
+        let failed = format!("{name}: its upstream could not be asked\n");
+        assert_eq!((st, body), (502, failed), "{name}");
         old.held.store(false, Ordering::Relaxed);
-        assert_eq!(first.join().unwrap(), "OLD", "{name}");
         let (st, body) = get(&s.url(&format!("/{name}{path}")), None);
         assert_eq!((st, body.as_str()), (200, "NEW"), "{name}");
         let asked = new_log.lock().unwrap().iter().any(|p| p == path);

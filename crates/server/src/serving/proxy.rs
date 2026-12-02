@@ -508,9 +508,10 @@ where
     None
 }
 
-/// Held while a fetched row is kept, and while a proxy's rows are
-/// forgotten for another upstream: a fetch from the old one never
-/// lands in between.
+/// Held while a row an OCI proxy fetched is kept ([`keep`]), and while a
+/// proxy's rows are forgotten for another upstream: a fetch from the old
+/// one never lands in between. (What the fetch coordinator keeps, its
+/// upstream's generation guards.)
 static KEEPING: Mutex<()> = Mutex::new(());
 
 /// Keeps `row`, fetched for proxy `r` as it was when the fetch began,
@@ -545,8 +546,13 @@ fn kept_since(app: &App, r: &RepoInfo, path: &str, began: Option<i64>) -> Result
         .is_some_and(|row| row.fetched > began))
 }
 
-/// Forgets all a proxy keeps (its upstream changed); how many rows.
+/// Forgets all proxy `repo` keeps, its upstream changed (its generation
+/// raised): the coordinator stops its fetches of the upstream it left
+/// (their clients' answers cut, nothing of them kept) and starts none
+/// again, and its rows go; how many there were.
 pub(crate) fn forget_all(app: &App, repo: &str) -> Result<usize> {
+    let r = app.engine.repo(repo)?;
+    app.fetch.abort_repo(r.id, app.engine.upstream_gen(r.id)?);
     let _k = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
     let paths: Vec<String> = app
         .engine
@@ -3089,6 +3095,49 @@ pub(crate) mod tests {
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// A files proxy's upstream changed while a file is fetched from the
+    /// old one: forgetting what it kept stops that fetch, so its client's
+    /// answer is cut (not ended cleanly on the old file), nothing of it is
+    /// kept, no flight is left; the next request asks the new upstream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_fetch_a_new_upstream_stops_the_old_one_s_fetches() {
+        use std::io::Write;
+        use tower::ServiceExt;
+        let (_d, app) = app();
+        let old = stub(|_, _, c| {
+            let _ = c.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello",
+            );
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let new = stub(|_, _, c| reply(c, "200 OK", b"acme"));
+        proxy_repo(&app, "fnew", "files", &old);
+        let req = axum::http::Request::builder()
+            .uri("/fnew/f.bin")
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let resp = crate::serving::router(app.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let reading = tokio::spawn(axum::body::to_bytes(resp.into_body(), usize::MAX));
+        let trust = pkgpod_engine::Trust::Admin;
+        app.engine
+            .update_settings_as("fnew", &json!({"upstream": new}), trust)
+            .unwrap();
+        forget_all(&app, "fnew").unwrap();
+        let cut = tokio::time::timeout(Duration::from_secs(5), reading)
+            .await
+            .expect("still reading the old upstream's file")
+            .unwrap();
+        assert!(cut.is_err(), "ended cleanly: {cut:?}");
+        assert_eq!(app.fetch.census().flights, 0);
+        assert!(app.engine.cache_get("fnew", "f.bin").unwrap().is_none());
+        assert_eq!(get(&app, "/fnew/f.bin").await, (200, b"acme".to_vec()));
     }
 
     /// A prefetch whose proxy is deleted and made again under its name
