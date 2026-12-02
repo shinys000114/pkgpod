@@ -58,6 +58,7 @@ impl Serving {
             base,
             route,
             host,
+            via,
             ..
         } = at;
         // Tarball URLs are absolute: the address the request
@@ -73,7 +74,7 @@ impl Serving {
             );
         }
         let ask = crate::protocols::npm::Ask {
-            writer: crate::protocols::writer(&app, &served.repo, &caller),
+            writer: crate::protocols::writer(&app, &served.repo, &caller, via.as_ref()),
             repo: served.repo,
             current: served.current,
             rel,

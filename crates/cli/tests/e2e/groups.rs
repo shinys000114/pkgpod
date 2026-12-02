@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Groups: members, consent, leaving, member names and listings. A
-//! group's write refusals are
+//! Groups: members, consent, leaving, member names and listings, and
+//! writes through a group to its deploy member (`deploy_`). A group's
+//! write refusals without one are
 //! rights::write_to_a_proxy_or_group_asks_to_log_in_then_says_it_is_read_only.
 
 use pkgpod_deb::testutil::have;
@@ -1911,4 +1912,217 @@ fn deploy_member_is_the_first_hosted_one_and_its_setter_may_write_it() {
         (g_setting(&s, "members"), g_setting(&s, "deploy")),
         (json!(["h"]), json!(""))
     );
+}
+
+/// A write to a group with a deploy member d goes to d, relayed as it
+/// came, with the caller's own rights on d: anonymous callers are asked
+/// to log in; a reader of the group who may not write d is refused 403
+/// with the token line that writes through it, a token for the group
+/// alone too (its scope on the group is none on d); a token for d
+/// alone may not read the group. A label's path is not found. What is
+/// written is d's, its row says through which group, and the group
+/// answers it. Without a deploy member, the group is read only again.
+#[test]
+fn deploy_writes_through_the_group_go_to_its_member_as_the_caller() {
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create d -f files
+         repo create h -f files
+         repo create g -f files -k group -s members=d,h -s deploy=d",
+    );
+    s.add_user("w", &[("g", "read"), ("d", "write")]);
+    s.add_user("r", &[("g", "read"), ("d", "read")]);
+    let both = s.add_token("both --repos g,d --write");
+    let w_scoped = |spec: &str| {
+        let (st, v, _) = call(
+            &s,
+            Method::POST,
+            "/api/v1/tokens",
+            As::User("w", "w-password"),
+            json!({"name": spec, "repos": spec.split('+').collect::<Vec<_>>(), "role": "write"}),
+        );
+        assert_eq!(st, 201, "{v}");
+        v["token"].as_str().unwrap().to_string()
+    };
+    let g_only = w_scoped("g");
+    let d_only = w_scoped("d");
+    let put = |p: &str, who: Who, body: &str| {
+        let r = send_as(Method::PUT, &s.url(p), who, body);
+        (r.status, r.body)
+    };
+    let line = "pkgpod token create g-deploy --repos g,d --write";
+    let refused = format!(
+        "g publishes to d, which you may not write: writing through g needs write on d, with a token that names both: {line}\n"
+    );
+    assert_eq!(put("/g/a.txt", Who::Anon, "x").0, 401);
+    assert_eq!(put("/g/a.txt", Who::User("r"), "x"), (403, refused.clone()));
+    assert_eq!(put("/g/a.txt", Who::Basic(&g_only), "x"), (403, refused));
+    assert_eq!(put("/g/a.txt", Who::Basic(&d_only), "x").0, 404);
+    assert_eq!(put("/g/@first/a.txt", Who::User("w"), "x").0, 404);
+    let (st, body) = put("/g/hello/hello.txt", Who::User("w"), "hello 1.0.0");
+    assert_eq!(st, 201, "{body}");
+    let (st, body) = put("/g/acme/acme.txt", Who::Basic(&both), "acme");
+    assert_eq!(st, 201, "{body}");
+    let rows = audited_rows(&s, "d", "upload");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r.ends_with(" (via g)")), "{rows:?}");
+    for p in ["/d/hello/hello.txt", "/g/hello/hello.txt"] {
+        let r = send_as(Method::GET, &s.url(p), Who::User("w"), "");
+        assert_eq!((r.status, r.body.as_str()), (200, "hello 1.0.0"), "{p}");
+    }
+    assert!(audited_rows(&s, "h", "upload").is_empty());
+    // No deploy member: read only again.
+    cli_ok(&s, "repo set g deploy=");
+    assert_eq!(put("/g/b.txt", Who::Anon, "x").0, 401);
+    let ro = (405, "g is a group: it is read only\n".to_string());
+    assert_eq!(put("/g/b.txt", Who::User("w"), "x"), ro);
+}
+
+/// A publish of `name` `version` to `repo` as its format's client sends
+/// it, as token `t`: its status and body.
+fn deploy_publish(s: &Server, format: &str, repo: &str, name: &str, t: &str) -> (u16, String) {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = s.dir.path().join(format!("publish-{n}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let v = "1.0.0";
+    let r = match format {
+        "npm" => {
+            let tgz = format!("{name} {v}").into_bytes();
+            let doc = json!({
+                "name": name,
+                "versions": {v: {"name": name, "version": v}},
+                "dist-tags": {"latest": v},
+                "_attachments": {format!("{name}-{v}.tgz"): {"data": b64(&tgz), "length": tgz.len()}},
+            });
+            c.put(s.url(&format!("/{repo}/{name}")))
+                .bearer_auth(t)
+                .json(&doc)
+        }
+        "cargo" => c
+            .put(s.url(&format!("/{repo}/api/v1/crates/new")))
+            .header("authorization", t)
+            .body(crate_publish_body(&dir, name, v)),
+        "pypi" => {
+            let f = make_dist(&dir, name, v, "wheel", "", 0);
+            return twine_upload(&s.url(&format!("/{repo}/")), Some(("__token__", t)), &f);
+        }
+        "maven" => {
+            let pom = format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
+                 <artifactId>{name}</artifactId><version>{v}</version></project>"
+            );
+            c.put(s.url(&format!("/{repo}/org/acme/{name}/{v}/{name}-{v}.pom")))
+                .basic_auth("token", Some(t))
+                .body(pom)
+        }
+        "go" => {
+            let m = format!("example.com/acme/{name}");
+            let zip = crate::go::go_module_zip(&dir, &m, &format!("v{v}"), name);
+            c.put(s.url(&format!("/{repo}/upload")))
+                .basic_auth("token", Some(t))
+                .body(zip)
+        }
+        _ => unreachable!("{format}"),
+    };
+    let r = r.send().unwrap();
+    (r.status().as_u16(), r.text().unwrap_or_default())
+}
+
+/// A publish through a group to its deploy member takes no name new to
+/// it that another hosted member of the group has held, in each format
+/// that keeps names, refused in its words with its status for a name
+/// taken (npm 403, cargo 409, PyPI 400, Maven and Go 409), naming the
+/// group's rule and no member. A name no member has goes through, and
+/// so does a held one the group releases. Published to the member
+/// itself, it is not guarded.
+#[test]
+fn deploy_guard_refuses_a_name_another_member_holds_in_each_format() {
+    if !have("python3") || !have("git") || !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    let formats = [
+        ("npm", 403, 201, "hello"),
+        ("cargo", 409, 200, "hello"),
+        ("pypi", 400, 200, "hello"),
+        ("maven", 409, 201, "org.acme:hello"),
+        ("go", 409, 201, "example.com/acme/hello"),
+    ];
+    let mut all = Vec::new();
+    for (f, ..) in formats {
+        cli_each(
+            &s,
+            &format!(
+                "repo create {f}d -f {f}
+                 repo create {f}h -f {f}
+                 repo create {f}g -f {f} -k group -s members={f}d,{f}h -s deploy={f}d"
+            ),
+        );
+        all.extend([format!("{f}d"), format!("{f}h"), format!("{f}g")]);
+    }
+    let w = s.add_token(&format!("w --repos {} --write", all.join(",")));
+    for (f, taken, made, key) in formats {
+        let (d, h, g) = (format!("{f}d"), format!("{f}h"), format!("{f}g"));
+        let (st, body) = deploy_publish(&s, f, &h, "hello", &w);
+        assert_eq!(st, made, "{f}: {body}");
+        let (st, body) = deploy_publish(&s, f, &g, "hello", &w);
+        let why = format!("group {g} has this name from another of its members");
+        assert_eq!(st, taken, "{f}: {body}");
+        assert!(body.contains(&why) && !body.contains(&h), "{f}: {body}");
+        assert_eq!(s.json(&["repo", "packages", &d]), json!([]), "{f}");
+        let (st, body) = deploy_publish(&s, f, &g, "acme", &w);
+        assert_eq!(st, made, "{f}: {body}");
+        cli_ok(&s, &format!("repo set {g} release={key}"));
+        let (st, body) = deploy_publish(&s, f, &g, "hello", &w);
+        assert_eq!(st, made, "{f} released: {body}");
+        let names: Vec<Value> = s
+            .json(&["repo", "packages", &d])
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(names.len(), 2, "{f}: {names:?}");
+    }
+    // Straight to the member: not guarded.
+    cli_each(
+        &s,
+        "repo create xd -f npm
+         repo create xh -f npm
+         repo create xg -f npm -k group -s members=xd,xh -s deploy=xd",
+    );
+    let x = s.add_token("x --repos xd,xh,xg --write");
+    assert_eq!(deploy_publish(&s, "npm", "xh", "hello", &x).0, 201);
+    assert_eq!(deploy_publish(&s, "npm", "xd", "hello", &x).0, 201);
+}
+
+/// A publish through a group takes no name new to its deploy member
+/// that a proxy member of the group keeps, but one the proxy found
+/// missing upstream, or one the group reserves; the proxy's upstream is
+/// asked nothing for it.
+#[test]
+fn deploy_guard_refuses_a_name_a_proxy_member_keeps() {
+    let s = Server::start();
+    let (port, log) = stub_upstream_log(0, vec![("/lodash".into(), upstream_packument("lodash"))]);
+    cli_each(
+        &s,
+        &format!(
+            "repo create nd -f npm -s visibility=public
+             repo create up -f npm -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
+             repo create ng -f npm -k group -s members=nd,up -s deploy=nd -s visibility=public"
+        ),
+    );
+    let w = s.add_token("w --repos nd,ng --write");
+    for p in ["/up/lodash", "/up/nothere"] {
+        send_as(Method::GET, &s.url(p), Who::Anon, "");
+    }
+    let asked = log.lock().unwrap().len();
+    let (st, body) = deploy_publish(&s, "npm", "ng", "lodash", &w);
+    let why = "lodash: group ng has this name from another of its members, so a publish through ng does not take it; ng lets one through where it reserves or releases the name (its reserve and release settings)";
+    assert_eq!((st, body), (403, json!({ "error": why }).to_string()));
+    assert_eq!(deploy_publish(&s, "npm", "ng", "nothere", &w).0, 201);
+    assert_eq!(log.lock().unwrap().len(), asked);
+    cli_ok(&s, "repo set ng reserve=lodash*");
+    assert_eq!(deploy_publish(&s, "npm", "ng", "lodash", &w).0, 201);
 }

@@ -3,11 +3,13 @@
 //! What a request writes through ([`Writer`]): the one place the
 //! versions a request makes in its repository pass, the formats' that
 //! may be a group's deploy member (npm, PyPI, cargo, and the tree's
-//! uploads of Maven, files and Go).
+//! uploads of Maven, files and Go). A write made through a group to its
+//! deploy member is guarded there ([`pkgpod_engine::Via`]), and says so
+//! in its version's summary, which its audit row and webhooks carry.
 
 use std::sync::Arc;
 
-use pkgpod_engine::{Outcome, RepoInfo, Upload};
+use pkgpod_engine::{Outcome, RepoInfo, Upload, Via};
 use pkgpod_proto::host::{Edits, Host, Writer, Writes};
 use serde_json::Value;
 
@@ -18,6 +20,18 @@ struct RequestWrites {
     app: Arc<App>,
     repo: RepoInfo,
     caller: crate::auth::Caller,
+    /// The group the request was sent to, whose deploy member `repo` is.
+    via: Option<RepoInfo>,
+}
+
+/// Whether group `g` lets canonical key `key` be published new through
+/// it whatever its other members have: it reserves or releases it (its
+/// patterns in the form its format's keys give names).
+fn lets(app: &App, g: &RepoInfo, key: &str) -> bool {
+    let f = app.engine.format(&g.format).ok();
+    let canon = |n: &str| f.and_then(|f| f.name_key(n));
+    let p = pkgpod_proto::group::Policy::of(g, &canon);
+    p.released(key) || pkgpod_proto::group::matches(&p.reserve, key)
 }
 
 impl Writes for RequestWrites {
@@ -27,7 +41,20 @@ impl Writes for RequestWrites {
 
     fn change(&self, action: &str, f: Edits<'_>) -> pkgpod_engine::Result<Outcome> {
         let actor = self.caller.name();
-        let out = self.app.engine.change(&self.repo, actor, f)?;
+        let out = match &self.via {
+            None => self.app.engine.change(&self.repo, actor, f)?,
+            Some(g) => {
+                let said = format!(" (via {})", g.name);
+                let f: Edits<'_> = Box::new(move |cx, e| f(cx, e).map(|s| s + &said));
+                let app = &self.app;
+                let lets = |g: &RepoInfo, key: &str| lets(app, g, key);
+                let via = Via {
+                    group: g,
+                    lets: &lets,
+                };
+                app.engine.change_via(&self.repo, actor, Some(&via), f)?
+            }
+        };
         #[cfg(test)]
         self.app.after_change(&self.repo.name);
         // What changed nothing (already there) is no change to record.
@@ -43,12 +70,20 @@ impl Writes for RequestWrites {
     }
 }
 
-/// What `caller`'s request writes into `repo`, the repository it found.
-pub fn writer(app: &Arc<App>, repo: &RepoInfo, caller: &crate::auth::Caller) -> Writer {
+/// What `caller`'s request writes into `repo`, the repository it found:
+/// through group `via` where the request was sent to it, `repo` its
+/// deploy member ([`crate::serving::group::from_write`]).
+pub fn writer(
+    app: &Arc<App>,
+    repo: &RepoInfo,
+    caller: &crate::auth::Caller,
+    via: Option<&RepoInfo>,
+) -> Writer {
     Arc::new(RequestWrites {
         app: app.clone(),
         repo: repo.clone(),
         caller: caller.clone(),
+        via: via.cloned(),
     })
 }
 
@@ -138,7 +173,7 @@ mod tests {
             }),
             scope: None,
         };
-        let w = writer(&app, &r, &caller);
+        let w = writer(&app, &r, &caller, None);
         assert_eq!(w.repo().id, r.id);
         let (sha, size) = r.store().put_bytes(b"hello").unwrap();
         let add = || -> Edits<'static> {

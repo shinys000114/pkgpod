@@ -129,7 +129,9 @@ fn dl_url(dl: &str, file: &str, name: &str, version: &str, cksum: &str) -> Strin
 /// it, and its api is its own address, as a hosted registry's is its
 /// own: cargo login needs one (cargo refuses it at a registry without
 /// once it reads the config), as does cargo search, which a group
-/// answers (a proxy has none); a publish there each refuses in its own
+/// answers (a proxy has none). A publish there goes to a group's deploy
+/// member, through the group and guarded as such (so its api is that
+/// member's); without one, and at a proxy, it is refused in their own
 /// words. `auth` (required) unless it is public, and a group every
 /// member it lists too: else an anonymous caller is refused, and cargo
 /// is to send its token.
@@ -325,8 +327,8 @@ impl GroupRules for Rules {
             [] => GroupAsk::Note,
             // The group's own, asked of no member (a hosted member
             // answers a HEAD with no body to read): its api is the
-            // group's address, where cargo searches and logs in, and a
-            // publish is refused.
+            // group's address, where cargo searches and logs in, and
+            // publishes to its deploy member (refused without one).
             r if is_config(r) => GroupAsk::Own,
             [i, .., name] if i == "index" => named(name),
             // With no query too: the hosted search then lists every

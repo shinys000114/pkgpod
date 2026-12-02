@@ -721,6 +721,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 route,
                 host,
                 raw_path,
+                via: None,
             };
             let mut r = serve_repo(app, at, req).await;
             vary_on_caller(&mut r, authorized, keyed, shared && !discovery);
@@ -906,6 +907,11 @@ pub(crate) struct At {
     /// The `@<label>` segment its route's rule took off `rel`, which
     /// the answer's URLs keep; none where it took none.
     pub label: Option<String>,
+    /// The group the request was sent to, where it is a write relayed
+    /// into the group's deploy member, this repository
+    /// ([`group::from_write`]): what it writes is guarded as written
+    /// through the group ([`crate::protocols::writer`]).
+    pub via: Option<pkgpod_engine::RepoInfo>,
 }
 
 /// What answers a repository's request, as the dispatch finds it.
@@ -1153,6 +1159,14 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         let address = client_base(at.route.as_ref(), &at.host, &at.base, &req);
         let r = read_through(&app, &at.served.repo, &at.rel, why)
             .unwrap_or_else(|| refused(&app, &at.served.repo, route.words, why, Some(&address)));
+        // A write to a group with a deploy member, by a caller who may
+        // read the group: relayed there, where it is one.
+        if why == pkgpod_proto::Refusal::ReadThrough
+            && kind == Kind::Group
+            && !pkgpod_engine::group::deploy_setting(&at.served.repo.settings).is_empty()
+        {
+            return Box::pin(crate::serving::group::from_write(app, at, req, r)).await;
+        }
         return drained(req, r).await;
     }
     // A repository on a storage found offline, or a group listing one.
@@ -1184,14 +1198,14 @@ async fn tree(app: Arc<App>, at: At, req: Request) -> Response {
         if !pypi_upload(&at.served.repo, &at.rel) {
             return drained(req, status(StatusCode::METHOD_NOT_ALLOWED)).await;
         }
-        let w = crate::protocols::writer(&app, &at.served.repo, &at.caller);
+        let w = crate::protocols::writer(&app, &at.served.repo, &at.caller, at.via.as_ref());
         let req = req.map(pkgpod_proto::body::boxed);
         return crate::protocols::pypi::upload(app, w, req)
             .await
             .map(axum::body::Body::new);
     }
     if method == Method::PUT {
-        return put(app, at.served.repo, at.rel, at.caller, req).await;
+        return put(app, at.served.repo, at.rel, at.caller, at.via, req).await;
     }
     get(&app, at.served, at.version, at.rel, &at.raw_path, req).await
 }
@@ -2174,6 +2188,7 @@ async fn put(
     repo: pkgpod_engine::RepoInfo,
     rel: Vec<String>,
     caller: Caller,
+    via: Option<pkgpod_engine::RepoInfo>,
     req: Request,
 ) -> Response {
     // Refused before its body is taken in: it is read off first.
@@ -2220,7 +2235,7 @@ async fn put(
     // Into the repository the request found, not one made again under
     // its name since, and so its row: written while that one is there,
     // never in the Activity of one made again.
-    let w = crate::protocols::writer(&app, &repo, &caller);
+    let w = crate::protocols::writer(&app, &repo, &caller, via.as_ref());
     let app2 = app.clone();
     let res = tokio::task::spawn_blocking(move || {
         app2.engine.check_upload(w.repo(), &params)?;
@@ -3642,6 +3657,7 @@ mod tests {
                 route: None,
                 host: "h".into(),
                 raw_path: format!("/pr/{p}"),
+                via: None,
             };
             let req = Request::builder()
                 .method(method.clone())
@@ -4198,7 +4214,7 @@ mod tests {
             .body(Body::from("hello"))
             .unwrap();
         let rel = vec!["hello-1.0.0.txt".to_string()];
-        let res = put(app.clone(), old, rel, Caller::anonymous(), req).await;
+        let res = put(app.clone(), old, rel, Caller::anonymous(), None, req).await;
         *app.changed.lock().unwrap() = None;
         assert_eq!(res.status(), StatusCode::CREATED);
         let made = made.lock().unwrap().clone().expect("hello made again");

@@ -26,7 +26,12 @@
 //! of it and every member it lists ([`crate::serving::visibility`]): a
 //! public group with an internal member is read as an internal one,
 //! with a private one as a private one, so its address answers every
-//! caller who may read it alike. Publishing goes to a member.
+//! caller who may read it alike.
+//!
+//! Publishing goes to a member: to its deploy member through the group
+//! where it has one ([`from_write`]), with the caller's own rights
+//! there and guarded as written through the group; else a write to the
+//! group is refused, read through.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -230,8 +235,95 @@ async fn from(app: &Arc<App>, at: &At, m: Served, again: &Again) -> Response {
         route: at.route.clone(),
         host: at.host.clone(),
         raw_path: at.raw_path.clone(),
+        via: None,
     };
     crate::serving::serve_repo(app.clone(), sub, again.request()).await
+}
+
+/// A write to group `at` that its gate refuses as read through, to a
+/// caller who may read the group (`refused`, that answer; an anonymous
+/// caller is asked to log in before): relayed into the group's deploy
+/// member D ([`pkgpod_engine::Engine::deploy_of`]), the request as it
+/// came (its body streamed) at the group's address (its base, route
+/// and host), where D's own route takes it as a write. D's protocol
+/// then decides, with the caller's own role on D, never one the group
+/// gives (a grant or a token's scope on the group is none on D): a
+/// label's path is not found first (the group has no labels, and D's
+/// take no writes); a caller who may not write D is refused 403 with
+/// the token line that writes through the group. What it writes is
+/// guarded as written through the group ([`At::via`]). Without a deploy
+/// member, or where D takes the request as no write, it is refused as
+/// it was.
+pub(crate) async fn from_write(app: Arc<App>, at: At, req: Request, refused: Response) -> Response {
+    let g = at.served.repo.clone();
+    let (app2, g2, c2) = (app.clone(), g.clone(), at.caller.clone());
+    let found = tokio::task::spawn_blocking(move || {
+        let d = app2.engine.deploy_of(&g2)?;
+        let d = app2.served(&d.name).ok().filter(|s| s.repo.id == d.id)?;
+        let role = crate::serving::role(&app2, &c2, &d.repo);
+        Some((d, role))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((d, role)) = found else {
+        return crate::serving::drained(req, refused).await;
+    };
+    let (_, route) = crate::serving::routed(app.registry, &d.repo, req.method(), &at.rel);
+    if !route.need.writes() {
+        return crate::serving::drained(req, refused).await;
+    }
+    if route.label == pkgpod_proto::route::Label::Leading
+        && at.rel.first().is_some_and(|f| f.starts_with('@'))
+    {
+        return crate::serving::drained(req, crate::serving::not_found_in(&app, &g)).await;
+    }
+    let may = role.map(pkgpod_proto::Role::from);
+    if may.is_none_or(|r| r < route.need.right) {
+        let r = deploy_refused(&g, &d.repo.name);
+        return crate::serving::drained(req, r).await;
+    }
+    let sub = At {
+        version: d.current.clone(),
+        label: None,
+        served: d,
+        role,
+        caller: at.caller,
+        rel: at.rel,
+        base: at.base,
+        route: at.route,
+        host: at.host,
+        raw_path: at.raw_path,
+        via: Some(g),
+    };
+    Box::pin(crate::serving::serve_repo(app, sub, req)).await
+}
+
+/// The token line that writes through group `g` to its deploy member
+/// `d`: a token that may write and names both.
+pub(crate) fn deploy_token_line(g: &str, d: &str) -> String {
+    format!("pkgpod token create {g}-deploy --repos {g},{d} --write")
+}
+
+/// What a caller who may read group `g` but not write its deploy member
+/// `d` is told of a write through it: 403, in the group's words (its
+/// format's shape where it has one: npm's JSON), naming `d`, as every
+/// reader of the group may know it, and the token line that writes
+/// through the group. Not kept by a cache.
+fn deploy_refused(g: &pkgpod_engine::RepoInfo, d: &str) -> Response {
+    let words = format!(
+        "{} publishes to {d}, which you may not write: writing through {} needs write on {d}, with a token that names both: {}",
+        g.name,
+        g.name,
+        deploy_token_line(&g.name, d)
+    );
+    let mut r = match rules(&g.format) {
+        Some(x) => x.refused(&words).map(Body::new),
+        None => text(StatusCode::FORBIDDEN, words),
+    };
+    *r.status_mut() = StatusCode::FORBIDDEN;
+    cache::set(r.headers_mut(), Class::Error, StatusCode::FORBIDDEN);
+    r
 }
 
 /// A member's answer for a name, revalidated at the group's address
@@ -538,7 +630,8 @@ fn entry_key(dir: &str, e: &ListEntry) -> String {
 /// Every write is refused before, read through, in the group's own
 /// words, the same to every caller who may read it (a member's name
 /// would tell of a member they may not read), after an anonymous one
-/// is asked to log in.
+/// is asked to log in; or relayed to its deploy member
+/// ([`from_write`]).
 pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let g = at.served.repo.clone();
     // What it has not, in its format's words (npm's JSON at an npm group).

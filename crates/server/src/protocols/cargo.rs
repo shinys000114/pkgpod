@@ -60,6 +60,7 @@ impl Serving {
             caller,
             rel,
             version,
+            via,
             ..
         } = at;
         if is_note(req.method(), &rel) {
@@ -73,7 +74,7 @@ impl Serving {
             );
         }
         let ask = crate::protocols::cargo::Ask {
-            writer: crate::protocols::writer(&app, &served.repo, &caller),
+            writer: crate::protocols::writer(&app, &served.repo, &caller, via.as_ref()),
             repo: served.repo,
             version,
             rel,

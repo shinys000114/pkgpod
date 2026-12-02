@@ -14,7 +14,10 @@
 //! 4. a role below the route's, anonymous: 401 (clients send their
 //!    credentials only after one), before a write is told what is
 //!    read only;
-//! 5. a write to a proxy or a group: they are read through (405);
+//! 5. a write to a proxy or a group: they are read through (405; a
+//!    group with a deploy member hands it to that member instead, whose
+//!    own route then decides with the caller's role there: the
+//!    server's);
 //! 6. a write to a labelled version: labels are read only (405);
 //! 7. a role below the route's, logged in: 403.
 //!
