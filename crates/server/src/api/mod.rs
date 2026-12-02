@@ -310,19 +310,23 @@ pub fn outcome_json(o: &Outcome) -> Value {
     })
 }
 
-/// What [`shown_settings`] left out: how many members, and whether an
-/// upstream or a source.
+/// What [`shown_settings`] left out: how many members, whether an
+/// upstream or a source, and a group's settings of names, each with how
+/// many patterns or names it holds.
 #[derive(Default)]
 struct Hidden {
     members: usize,
     address: bool,
+    rules: Vec<(&'static str, usize)>,
 }
 
 /// Settings `s` of repository `r`, all of them or a change to them, as
 /// caller `c` is shown them: of the members they name, as a list or as
 /// text the engine splits, those the caller may see
 /// ([`crate::serving::group::sees_member`]), in order, as a list; a
-/// proxy's upstream and a mirror's source only for who sees them
+/// group's reserve, block and release only for its admins
+/// ([`crate::serving::group::sees_name_rules`]); a proxy's upstream and
+/// a mirror's source only for who sees them
 /// ([`crate::serving::sees_upstream`]). A repository's settings and the
 /// audit rows of a change to them are shown alike.
 fn shown_settings(app: &App, c: &Caller, r: &RepoInfo, s: &mut Value) -> Hidden {
@@ -347,6 +351,14 @@ fn shown_settings(app: &App, c: &Caller, r: &RepoInfo, s: &mut Value) -> Hidden 
         }
         h.members = hidden;
     }
+    if !crate::serving::group::sees_name_rules(app, c, r) {
+        for key in crate::serving::group::NAME_RULES {
+            if let Some(v) = s.remove(key) {
+                h.rules
+                    .push((key, crate::serving::group::name_rules_count(&v)));
+            }
+        }
+    }
     if !crate::serving::sees_upstream(app, c, r) {
         for key in [Kind::Proxy, Kind::Mirror]
             .into_iter()
@@ -359,8 +371,9 @@ fn shown_settings(app: &App, c: &Caller, r: &RepoInfo, s: &mut Value) -> Hidden 
 }
 
 /// A repository as caller `c` is shown it ([`shown_settings`]). A
-/// group's `hidden` says how many members its settings leave out; a
-/// proxy's or a mirror's, whether they leave out its upstream or source.
+/// group's `hidden` says how many members its settings leave out, and
+/// how many patterns or names its reserve, block and release; a proxy's
+/// or a mirror's, whether they leave out its upstream or source.
 /// `visibility` is its own setting; a group's `effective_visibility` is
 /// how it is read, no more open than its least open member.
 fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
@@ -380,6 +393,10 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
     let h = shown_settings(app, c, r, &mut v["settings"]);
     if r.kind == Kind::Group {
         v["hidden"] = json!({ "members": h.members });
+        for key in crate::serving::group::NAME_RULES {
+            let n = h.rules.iter().find(|x| x.0 == key).map_or(0, |x| x.1);
+            v["hidden"][key] = json!(n);
+        }
         v["effective_visibility"] = json!(crate::serving::visibility(app, r).as_str());
     }
     if let Some(key) = crate::serving::address_setting(r.kind) {
@@ -431,7 +448,7 @@ fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
     };
     let besides = &d[sent.byte_offset()..];
     let h = shown_settings(app, c, r, &mut s);
-    if h.members == 0 && !h.address {
+    if h.members == 0 && !h.address && h.rules.is_empty() {
         return d.to_string();
     }
     let mut out = s.to_string();
@@ -441,6 +458,10 @@ fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
             "; {n} other member{} not shown",
             if n == 1 { "" } else { "s" }
         ));
+    }
+    if !h.rules.is_empty() {
+        let keys: Vec<&str> = h.rules.iter().map(|x| x.0).collect();
+        out.push_str(&format!("; {} not shown", keys.join(", ")));
     }
     if h.address {
         out.push_str("; where it fetches from not shown");

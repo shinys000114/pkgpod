@@ -158,6 +158,34 @@ pub(crate) fn shown_of(
     (shown, hidden)
 }
 
+/// A group's settings of names: what it reserves, blocks and releases.
+/// Only its admins see their values (they save the settings form, which
+/// sends them whole), as they see every member's name: they say what a
+/// team keeps to itself. Every other reader is told how many each holds
+/// ([`name_rules_count`]).
+pub(crate) const NAME_RULES: [&str; 3] = ["reserve", "block", "release"];
+
+/// Whether caller `c` sees the values of repository `r`'s
+/// [`NAME_RULES`]: a group's admins do; a repository of another kind
+/// has none.
+pub(crate) fn sees_name_rules(
+    app: &App,
+    c: &crate::auth::Caller,
+    r: &pkgpod_engine::RepoInfo,
+) -> bool {
+    r.kind != Kind::Group || crate::serving::role(app, c, r) == Some(Role::Admin)
+}
+
+/// How many patterns or names a value of one of [`NAME_RULES`] holds: a
+/// list, or text the engine splits.
+pub(crate) fn name_rules_count(v: &Value) -> usize {
+    match v {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).count(),
+        Value::String(t) => pkgpod_engine::settings::list_items(t).len(),
+        _ => 0,
+    }
+}
+
 /// [`shown_members`] in words: their names ("hello, acme"), then how
 /// many others there are ("hello and 1 other member"), or how many
 /// members when it names none ("2 members"); for no members, nothing.

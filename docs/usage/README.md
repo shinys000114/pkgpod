@@ -311,7 +311,12 @@ tab, for those who may write it, shows a change of its settings with
 the members the viewer sees and how many others it named (`; 1 other
 member not shown`); a member it does not see, taken out as it was
 deleted, is `a member deleted`. The deploy member (below) is named to
-every reader of the group, as they need it to publish.
+every reader of the group, as they need it to publish. What the group
+reserves, blocks and releases (below) is shown to its admins alone:
+anyone else is told how many patterns or names each holds (`hidden`,
+`{"members": 1, "reserve": 2, "block": 1, "release": 0}`; the
+console's settings say `2 patterns`), and a change of them in the
+Activity tab without them (`; reserve not shown`).
 
 The address of an npm, pypi, cargo or go group answers the group's own
 note: what it is, how many members it lists and the client lines that

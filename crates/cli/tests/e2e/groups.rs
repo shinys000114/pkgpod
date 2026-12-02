@@ -442,7 +442,8 @@ fn group_leave_a_members_admin_takes_it_out() {
     assert!(out.status.success(), "{err}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["settings"]["members"], json!(["hello"]), "{v}");
-    assert_eq!(v["hidden"], json!({"members": 1}), "{v}");
+    let hidden = json!({"members": 1, "reserve": 0, "block": 0, "release": 0});
+    assert_eq!(v["hidden"], hidden, "{v}");
     assert_eq!(described(&v), Ok(()));
     assert_eq!(stored(), json!(["hello", "secret"]));
     assert_eq!(through("tools.txt").0, 404);
@@ -691,7 +692,10 @@ fn group_member_names_on_the_host_index_and_in_the_api() {
             )
         };
         assert!(shown, "{name}: {index} {all}");
-        let groups = groups.map(|(m, n)| (m, json!({ "members": n })));
+        let groups = groups.map(|(m, n)| {
+            let hidden = json!({ "members": n, "reserve": 0, "block": 0, "release": 0 });
+            (m, hidden)
+        });
         assert_eq!(got, groups, "{name}");
     }
     // A server admin's CLI shows the list whole.
@@ -819,6 +823,79 @@ fn group_member_names_in_the_activity_tab() {
     let gw = As::User("gw", "gw-password");
     let (st, v, _) = call(&s, Method::GET, "/api/v1/audit", gw, Value::Null);
     assert_eq!(st, 403, "{v}");
+}
+
+/// What a group reserves, blocks and releases is shown to its admins
+/// alone, as its members' names are: the API's repository leaves them
+/// out of a reader's settings and says in `hidden` how many patterns or
+/// names each holds; the console's settings say how many, and its
+/// Activity tab a change of them, without their values.
+#[test]
+fn group_name_rules_shown_to_the_group_admins_only() {
+    let s = member_names_server();
+    add_users(&s, &["gw"]);
+    cli_each(
+        &s,
+        "grant set pkgs user:gw write
+         repo set pkgs reserve=own/*,acme/* block=secret/* release=own/open.txt",
+    );
+    let pw = admin_password(&s);
+    let doc = get(&format!("{}/api/v1/openapi.json", s.api), None).1;
+    let doc: Value = serde_json::from_str(&doc).unwrap();
+    let schema = json!({"$ref": "#/components/schemas/Repo"});
+    for key in ["reserve", "block", "release"] {
+        let at = format!("/components/schemas/Repo/properties/hidden/properties/{key}");
+        assert!(doc.pointer(&at).is_some(), "{at}");
+    }
+    let values = ["own/*", "secret/*", "own/open.txt"];
+    for (who, sees) in [
+        (As::User("admin", &pw), true),
+        (As::User("ga", "ga-password"), true),
+        (As::User("gw", "gw-password"), false),
+        (As::User("gr", "gr-password"), false),
+    ] {
+        let (st, v, _) = call(&s, Method::GET, "/api/v1/repos/pkgs", who, Value::Null);
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(validate(&doc, &schema, &v, ""), Ok(()), "{v}");
+        let (reserve, block, release) = if sees { (0, 0, 0) } else { (2, 1, 1) };
+        assert_eq!(v["hidden"]["reserve"], reserve, "{v}");
+        assert_eq!(v["hidden"]["block"], block, "{v}");
+        assert_eq!(v["hidden"]["release"], release, "{v}");
+        for key in ["reserve", "block", "release"] {
+            assert_eq!(v["settings"].get(key).is_some(), sees, "{key}: {v}");
+        }
+        for x in values {
+            assert_eq!(v.to_string().contains(x), sees, "{x}: {v}");
+        }
+    }
+    for (who, sees) in [("ga", true), ("gw", false), ("gr", false)] {
+        let con = ConsoleUser::login(&s, who, &format!("{who}-password"));
+        let page = con.page("/r/pkgs/settings");
+        for x in values {
+            assert_eq!(page.contains(x), sees, "{who} {x}: {page}");
+        }
+        if !sees {
+            for said in [
+                "2 patterns, shown to the admins of the group only",
+                "1 pattern, shown to the admins of the group only",
+                "1 name, shown to the admins of the group only",
+            ] {
+                assert!(page.contains(said), "{who} {said}: {page}");
+            }
+        }
+    }
+    // The change that set them, in the Activity tab of one who may
+    // write the group and of its admin.
+    for (who, sees) in [("ga", true), ("gw", false)] {
+        let con = ConsoleUser::login(&s, who, &format!("{who}-password"));
+        let page = con.page("/r/pkgs/activity");
+        assert!(page.contains("repo settings"), "{who}: {page}");
+        for x in values {
+            assert_eq!(page.contains(x), sees, "{who} {x}: {page}");
+        }
+        let said = "; reserve, block, release not shown";
+        assert_eq!(page.contains(said), !sees, "{who}: {page}");
+    }
 }
 
 /// A group of a format that has no groups is refused with one text,

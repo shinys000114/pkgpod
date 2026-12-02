@@ -408,6 +408,23 @@ pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<St
     if r.kind == Kind::Group {
         let (shown, _) = crate::serving::group::shown_members(&app, &v.caller, &r);
         settings["members"] = json!(shown);
+        // What it reserves, blocks and releases, to the others only
+        // that it is set.
+        if !can_admin {
+            for key in crate::serving::group::NAME_RULES {
+                let n = settings
+                    .get(key)
+                    .map_or(0, crate::serving::group::name_rules_count);
+                let what = if key == "release" { "name" } else { "pattern" };
+                let s = if n == 1 { "" } else { "s" };
+                settings[key] = match n {
+                    0 => json!(""),
+                    n => json!(format!(
+                        "{n} {what}{s}, shown to the admins of the group only"
+                    )),
+                };
+            }
+        }
     }
     // Where a proxy or a mirror fetches from, only to who sees it (its
     // admins, who save the form, do): for the others no such field.
