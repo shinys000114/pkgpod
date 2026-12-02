@@ -191,8 +191,11 @@ pub fn plan(app: &App, from: &RepoInfo, to: &str, pick: &MirrorPick, actor: &str
                 e,
             )?;
         }
-        Ok(format!(
-            "promoted {n} package file(s) from {from_name} {dist} into {into}"
+        // The source last: the server names it only to who may read it.
+        Ok(pkgpod_engine::promoted(
+            &format!("{n} package file(s) into {into}"),
+            &from_name,
+            &dist,
         ))
     })?)
 }

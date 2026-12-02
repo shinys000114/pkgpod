@@ -348,13 +348,16 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
 /// kept by the repository's name and may name a group's members,
 /// whatever `r` is now. A member taken out as it was deleted is named
 /// only to those who see it; a settings row that reads as neither says
-/// nothing.
+/// nothing. A change's row names a promote's source as its version's
+/// summary does ([`shown_summary`]).
 pub(crate) fn repo_audit(app: &App, c: &Caller, r: &RepoInfo, limit: usize) -> Result<Vec<Value>> {
     let mut rows = app.auth.audit_for(&r.name, r.created, limit)?;
     for a in &mut rows {
+        let detail = a["detail"].as_str().unwrap_or_default();
         if a["action"] == "repo settings" {
-            let d = settings_detail(app, c, r, a["detail"].as_str().unwrap_or_default());
-            a["detail"] = json!(d);
+            a["detail"] = json!(settings_detail(app, c, r, detail));
+        } else if a["action"] == "change" {
+            a["detail"] = json!(shown_summary(app, c, detail));
         }
     }
     Ok(rows)
@@ -395,6 +398,25 @@ fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
     }
     out.push_str(besides);
     out
+}
+
+/// A version's summary, or the audit row of a change, as caller `c` is
+/// shown it: a promote's names its source
+/// ([`pkgpod_engine::promoted_from`]) only to who may read the source,
+/// as a group's members are named; to others, that it is not shown.
+pub(crate) fn shown_summary(app: &App, c: &Caller, summary: &str) -> String {
+    match pkgpod_engine::promoted_from(summary) {
+        Some((at, from))
+            if !c.is_admin()
+                && !app
+                    .engine
+                    .repo(from)
+                    .is_ok_and(|r| crate::serving::role(app, c, &r).is_some()) =>
+        {
+            format!("{} from a repository not shown", &summary[..at])
+        }
+        _ => summary.to_string(),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -671,7 +693,7 @@ pub(crate) struct StatusQ {
 
 /// A repository's state: version, packages, downloads, syncs. A
 /// mirror's last sync's summary is shown as its job is
-/// ([`crate::jobs::whole_to`]).
+/// ([`crate::jobs::whole_to`]), a version's as [`shown_summary`] says.
 pub(crate) async fn repo_status(
     State(app): St,
     Who(c): Who,
@@ -685,6 +707,9 @@ pub(crate) async fn repo_status(
         let mut v = crate::serving::status::status(app, &r, p)?;
         if v["sync"]["summary"].is_string() && !crate::jobs::whole_to(app, &c, &r, "sync") {
             v["sync"]["summary"] = json!(crate::jobs::HIDDEN);
+        }
+        if let Some(sum) = v["version"]["summary"].as_str() {
+            v["version"]["summary"] = json!(shown_summary(app, &c, sum));
         }
         Ok(Json(v))
     })
@@ -1130,7 +1155,11 @@ pub(crate) async fn versions(
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
         app.repo_for(&c, &repo, Role::Read)?;
-        Ok(Json(json!(app.engine.versions(&repo)?)))
+        let mut list = app.engine.versions(&repo)?;
+        for v in &mut list {
+            v.summary = shown_summary(app, &c, &v.summary);
+        }
+        Ok(Json(json!(list)))
     })
     .await
 }
@@ -1142,7 +1171,9 @@ pub(crate) async fn version(
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
         app.repo_for(&c, &repo, Role::Read)?;
-        Ok(Json(json!(app.engine.resolve(&repo, &seq)?)))
+        let mut v = app.engine.resolve(&repo, &seq)?;
+        v.summary = shown_summary(app, &c, &v.summary);
+        Ok(Json(json!(v)))
     })
     .await
 }

@@ -692,7 +692,7 @@ fn deb_mirror_of_a_hosted_repository() {
     promote("--into pinned mirrored -y").unwrap();
     let v = s.json(&["versions", "kept"]);
     let summary = v[0]["summary"].as_str().unwrap();
-    let ok = summary.contains("promoted 1 package file(s) from mir stable");
+    let ok = summary == "promoted 1 package file(s) into pinned from mir stable";
     assert!(ok, "{v}");
     let ls = s.pkgpod("ls kept dists/pinned/main");
     assert!(ls.contains("mirrored_1.0_amd64.deb"), "{ls}");

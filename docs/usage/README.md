@@ -315,7 +315,10 @@ Every change to a hosted repository makes a version: an upload, an
 operation, an import, a promotion, a rollback, a change of settings
 (the repository is published again with them). A new repository starts at version 1,
 empty. Each version is published whole (indexes made and signed for
-it), so clients always see one version, never half of a change.
+it), so clients always see one version, never half of a change. A
+promotion's version names where it came from only to those who may
+read that repository; to others its summary ends `from a repository
+not shown` (in the versions, the status and the Activity tab).
 
 Changes to a repository's tree are **plans**: the CLI first shows what
 would change and asks; `-y` applies without asking; when not run on a

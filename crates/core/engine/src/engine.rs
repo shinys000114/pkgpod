@@ -1024,10 +1024,10 @@ impl Engine {
                 }
                 e.put(p, entry.clone())?;
             }
-            Ok(format!(
-                "promoted {} path(s) from {from} version {}",
-                picked.len(),
-                v.seq
+            Ok(crate::promoted(
+                &format!("{} path(s)", picked.len()),
+                from,
+                &format!("version {}", v.seq),
             ))
         })
     }

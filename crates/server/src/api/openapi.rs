@@ -253,7 +253,12 @@ fn schemas() -> Value {
                     ),
                     ("created", integer()),
                     ("actor", string()),
-                    ("summary", string()),
+                    (
+                        "summary",
+                        text(
+                            "What changed; a promote's names its source only to who may read it (else: from a repository not shown).",
+                        ),
+                    ),
                     ("labels", strings()),
                 ],
                 &[

@@ -1970,6 +1970,65 @@ fn trust_rule_names() {
     assert!(shown && !page.contains("zqhidden"), "{page}");
 }
 
+/// A promote's version names its source only to who may read the
+/// source: a public repository's anonymous readers, a reader and a
+/// writer of it alone are told the source is not shown, in its versions,
+/// a version, its status and the console's Versions and Activity tabs;
+/// a reader of both and a server admin are told its name.
+#[test]
+fn promote_source_hidden() {
+    let s = Server::start();
+    s.add_repo("zqsrc files");
+    s.add_repo("zqdst files visibility=public");
+    s.upload_text("zqsrc", "hello.txt", "hello");
+    s.pkgpod("promote zqsrc zqdst hello.txt -y");
+    s.add_user("wr", &[("zqdst", "write")]);
+    s.add_user("both", &[("zqdst", "write"), ("zqsrc", "read")]);
+    let pw = admin_password(&s);
+    let hidden = "promoted 1 path(s) from a repository not shown";
+    let named = "promoted 1 path(s) from zqsrc version 2";
+    let mut wrong = Vec::new();
+    for (who, user, says) in [
+        (Who::Anon, None, hidden),
+        (Who::User("wr"), Some("wr"), hidden),
+        (Who::User("both"), Some("both"), named),
+        (Who::Pw("admin", &pw), None, named),
+    ] {
+        let api = |p: &str| {
+            let r = send_as(
+                Method::GET,
+                &format!("{}/api/v1/repos/zqdst{p}", s.api),
+                who,
+                "",
+            );
+            assert_eq!(r.status, 200, "{p}: {}", r.body);
+            serde_json::from_str::<Value>(&r.body).unwrap()
+        };
+        let seq = api("/versions")[0]["seq"].as_i64().unwrap();
+        for (what, got) in [
+            ("versions", api("/versions")[0]["summary"].clone()),
+            (
+                "version",
+                api(&format!("/versions/{seq}"))["summary"].clone(),
+            ),
+            ("status", api("/status")["version"]["summary"].clone()),
+        ] {
+            if got != says {
+                wrong.push(format!("{user:?} {what}: {got}"));
+            }
+        }
+        let Some(user) = user else { continue };
+        let console = ConsoleUser::login(&s, user, &format!("{user}-password"));
+        for tab in ["versions", "activity"] {
+            let page = console.page(&format!("/r/zqdst/{tab}"));
+            if !page.contains(says) || (says == hidden && page.contains("zqsrc")) {
+                wrong.push(format!("{user} console {tab}: {page}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A trust rule's token without a user is a caller who logged in, as
 /// `trust:<rule>`: asked who it is, npm's whoami, a registry's version
 /// check (where docker logs in) and Conan's login say so, where an

@@ -158,6 +158,25 @@ pub fn check_label(s: &str) -> Result<()> {
     }
 }
 
+/// A promote's summary: what it took, then where from, last
+/// (`promoted <what> from <repository> <at>`), where [`promoted_from`]
+/// finds the repository. `what` is a count and names that hold no space
+/// (a dist's, checked before a version is made), so no " from ".
+pub fn promoted(what: &str, from: &str, at: &str) -> String {
+    format!("promoted {what} from {from} {at}")
+}
+
+/// The repository a [`promoted`] summary took from, and where its clause
+/// (` from <repository> <at>`) starts in `summary`; none for any other
+/// summary. The server names the source only to who may read it.
+pub fn promoted_from(summary: &str) -> Option<(usize, &str)> {
+    const FROM: &str = " from ";
+    let rest = summary.strip_prefix("promoted ")?;
+    let at = summary.len() - rest.len() + rest.find(FROM)?;
+    let name = summary[at + FROM.len()..].split(' ').next()?;
+    (!name.is_empty()).then_some((at, name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +192,28 @@ mod tests {
         let e = Kind::parse("import").unwrap_err().to_string();
         assert!(!e.contains("import,"), "{e}");
         assert!(serde_json::from_value::<Kind>(serde_json::json!("import")).is_err());
+    }
+
+    /// Both promotes' summaries, from a versioned repository and from a
+    /// deb mirror, name their source where [`promoted_from`] finds it;
+    /// other summaries name none.
+    #[test]
+    fn a_promotes_summary_names_its_source() {
+        for (what, at) in [
+            ("2 path(s)", "version 3"),
+            ("1 package file(s) into stable", "noble"),
+        ] {
+            let s = promoted(what, "acme", at);
+            let (cut, from) = promoted_from(&s).expect(&s);
+            assert_eq!(from, "acme", "{s}");
+            assert_eq!(&s[..cut], format!("promoted {what}"), "{s}");
+        }
+        for s in [
+            "uploaded hello 1.0.0 from acme",
+            "promoted",
+            "promoted 1 from ",
+        ] {
+            assert_eq!(promoted_from(s), None, "{s}");
+        }
     }
 }
