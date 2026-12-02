@@ -93,8 +93,21 @@ cargo test -p pkgpod-engine --release --test scale -- --ignored --nocapture
 
 ### The end-to-end suite
 
-`crates/cli/tests/e2e.rs` drives the `pkgpod` binary cargo built
-(`CARGO_BIN_EXE_pkgpod`) with its own CLI and with real clients.
+`crates/cli/tests/e2e/` drives the `pkgpod` binary cargo built
+(`CARGO_BIN_EXE_pkgpod`) with its own CLI and with real clients. It is
+one test binary (`--test e2e`, from `main.rs`) with a module per area:
+`common.rs` has the harness and the helpers more than one module uses
+(`Server`, `get`, `call`, the console session, tools and images); a
+helper one module uses stays in that module. The areas are `rights`
+(visibility, users, tokens, trust), `groups`, `proxies`, `caching`,
+`console`, `api` (OpenAPI, status, badges, metrics, webhooks), `cli`,
+`jobs` (mirrors, syncs, imports and exports, cleanup, job logs),
+`server` (data directory, listeners, stopping, refused bodies),
+`serving` (hosts, addresses, the tree gate) and `deleted`; a test of
+one format goes in that format's module (`deb`, `npm`, `pypi`, `oci`,
+..., `dart` for pub, `distros` for apk, rpm, Arch and ipk). A test's
+name is its module and its own: `cargo test -p pkgpod --test e2e
+groups::` runs one module.
 
 `Server::start()` makes a temporary directory, takes two free ports
 (never the same one twice in a process: tests run in parallel), writes a
@@ -413,5 +426,5 @@ end-to-end tests with its real client. See
 | The content store | `crates/core/base/src/store.rs` |
 | Mirror engines | `crates/mirror/src/`: apt over HTTP `http.rs` (with `release.rs`, `fetch.rs`, `cache.rs`), dnf, Arch and Alpine `rpm.rs`, `arch.rs`, `apk.rs` (with `pkgs.rs`), `rsync.rs`, file trees `files.rs`; OCI imports: `oci.rs` |
 | Test helpers for external tools | `crates/formats/deb/src/testutil.rs` |
-| End-to-end tests | `crates/cli/tests/e2e.rs` |
+| End-to-end tests | `crates/cli/tests/e2e/` (`common.rs`, a module per area or format) |
 | Packaging | `debian/`, `.github/actions/build/action.yml` |

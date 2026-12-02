@@ -98,8 +98,9 @@ jobs:
             docker pull -q "$i"
           done
       # The images the tests build from those when missing (conan_images
-      # and swift_image in crates/cli/tests/e2e.rs, the same Dockerfiles):
-      # built here, so that the tests themselves fetch nothing.
+      # in crates/cli/tests/e2e/conan.rs and swift_image in swift.rs, the
+      # same Dockerfiles): built here, so that the tests themselves fetch
+      # nothing.
       - name: Helper images
         run: |
           for v in 2.34.0 2.0.17; do

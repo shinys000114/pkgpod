@@ -175,7 +175,14 @@ fn literals(src: &str) -> Vec<String> {
 /// and a label).
 fn seed_paths() -> BTreeSet<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut files = vec![root.join("crates/cli/tests/e2e.rs")];
+    let mut files: Vec<_> = std::fs::read_dir(root.join("crates/cli/tests/e2e"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    files.sort();
+    let e2e = files.len();
+    let mut in_e2e = 0;
     for dir in ["tools/replay", "tools/replay/formats"] {
         let mut py: Vec<_> = std::fs::read_dir(root.join(dir))
             .unwrap()
@@ -188,8 +195,8 @@ fn seed_paths() -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for (i, f) in files.iter().enumerate() {
         let found = literals(&std::fs::read_to_string(f).unwrap());
-        if i == 0 {
-            assert!(found.len() > 1000, "{}: {} paths", f.display(), found.len());
+        if i < e2e {
+            in_e2e += found.len();
         }
         for p in found {
             let rel = p.trim_start_matches('/');
@@ -209,6 +216,7 @@ fn seed_paths() -> BTreeSet<String> {
             out.insert(p);
         }
     }
+    assert!(in_e2e > 1000, "the e2e tests: {in_e2e} paths");
     assert!(out.len() > 2000, "{} seed paths", out.len());
     out
 }

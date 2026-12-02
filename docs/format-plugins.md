@@ -449,8 +449,10 @@ opens on a temporary database with `NoSigner` (or a test key) and only
 your format, as `crates/core/engine/tests/engine.rs` does with its
 toy format.
 
-**End-to-end tests** in `crates/cli/tests/e2e.rs` drive the real
-server binary and the format's real client:
+**End-to-end tests** in the format's module of `crates/cli/tests/e2e/`
+(`npm.rs`, ...; a new one is declared in `main.rs`) drive the real
+server binary and the format's real client, with the harness of
+`common.rs`:
 
 - `Server::start()` runs `pkgpod serve` on a temporary data directory
   and free ports, logs in as `admin` and moves the `default` listener

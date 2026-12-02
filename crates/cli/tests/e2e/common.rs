@@ -1,0 +1,1331 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The harness and helpers more than one area uses: the server under
+//! test, ports, requests, console sessions, tools and images.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use pkgpod_deb::testutil::{have, require_tools};
+use serde_json::{Value, json};
+
+/// A port nothing listens on, never handed out twice in this process:
+/// tests run in parallel, and the system may give a port just released
+/// to the next asker, so two servers of two tests could otherwise share
+/// one and each test talk to the other's.
+pub(crate) fn free_port() -> u16 {
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    loop {
+        let p = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut g = GIVEN.lock().unwrap();
+        if !g.contains(&p) {
+            g.push(p);
+            return p;
+        }
+    }
+}
+
+/// Whether process `pid` itself listens on 127.0.0.1:`port`. That a
+/// connection is accepted says less: another program may hold the port
+/// (a server of a test run beside this one, say), and this server then
+/// cannot bind it.
+pub(crate) fn listens(pid: u32, port: u16) -> bool {
+    // The sockets listening there, by inode (/proc/net/tcp has the
+    // address in hex as the kernel stores it; state 0A is LISTEN), and
+    // whether the process has one of them open.
+    let local = format!("{:08X}:{port:04X}", u32::from_ne_bytes([127, 0, 0, 1]));
+    let tcp = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+    let sockets: Vec<PathBuf> = tcp
+        .lines()
+        .skip(1)
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .filter(|f| f.len() > 9 && f[1] == local && f[3] == "0A")
+        .map(|f| PathBuf::from(format!("socket:[{}]", f[9])))
+        .collect();
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|f| std::fs::read_link(f.path()).is_ok_and(|t| sockets.contains(&t)))
+}
+
+pub(crate) struct Server {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) child: Child,
+    pub(crate) api: String,
+    pub(crate) serve_port: u16,
+}
+
+impl Server {
+    pub(crate) fn start() -> Server {
+        Server::start_serving_on(free_port())
+    }
+
+    /// [`Server::start`] with the serving listener on `sport`.
+    pub(crate) fn start_serving_on(sport: u16) -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let mport = free_port();
+        let cfg = dir.path().join("pkgpod.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "data_dir = \"{}\"\nlisten = \"127.0.0.1:{mport}\"\nlog = \"warn\"\n",
+                dir.path().join("data").display()
+            ),
+        )
+        .unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_pkgpod"))
+            .args(["serve", "-c"])
+            .arg(&cfg)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut s = Server {
+            api: format!("http://127.0.0.1:{mport}"),
+            dir,
+            child,
+            serve_port: sport,
+        };
+        s.wait_api();
+        let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+        s.cli_in(&["login", "-u", "admin", "--password-stdin"], pw.trim())
+            .unwrap();
+        s.cli(&["listener", "set", "default", &format!("127.0.0.1:{sport}")])
+            .unwrap();
+        s.wait_listening(sport, Some("default"));
+        s
+    }
+
+    /// Stops the server and starts it again on the same data (a cold
+    /// start: nothing cached), and waits for its API and serving
+    /// listener.
+    pub(crate) fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = Command::new(env!("CARGO_BIN_EXE_pkgpod"))
+            .args(["serve", "-c"])
+            .arg(self.dir.path().join("pkgpod.toml"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        self.wait_api();
+        self.wait_listening(self.serve_port, Some("default"));
+    }
+
+    /// Waits for the management listener, this server's own, and the API
+    /// behind it.
+    pub(crate) fn wait_api(&mut self) {
+        let port = self.api.rsplit(':').next().unwrap().parse().unwrap();
+        self.wait_listening(port, None);
+        let t = Instant::now();
+        while reqwest::blocking::get(format!("{}/api/v1/status", self.api)).is_err() {
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "the API does not answer"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits until this server listens on `port` itself (see [`listens`]).
+    /// Fails when the server exits first and, for its listener `name`,
+    /// when the server says why that one could not listen there.
+    pub(crate) fn wait_listening(&mut self, port: u16, name: Option<&str>) {
+        let t = Instant::now();
+        while !listens(self.child.id(), port) {
+            if let Some(st) = self.child.try_wait().unwrap() {
+                panic!("the server exited ({st}) before it listened on port {port}");
+            }
+            if let Some(name) = name {
+                let v = self.json(&["listener", "list"]);
+                let failed = v
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|l| l["name"] == name && l["running"] == false)
+                    .and_then(|l| l["error"].as_str())
+                    .filter(|e| e.contains(&format!(":{port}")));
+                if let Some(e) = failed {
+                    panic!("listener {name}: {e}");
+                }
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "the server does not listen on port {port}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub(crate) fn cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pkgpod"));
+        c.env("XDG_CONFIG_HOME", self.dir.path().join("cfg"))
+            .env("PKGPOD_URL", &self.api)
+            .env_remove("PKGPOD_TOKEN");
+        c
+    }
+
+    pub(crate) fn cli_in(&self, args: &[&str], stdin: &str) -> Result<String, String> {
+        use std::io::Write;
+        let mut c = self.cmd();
+        c.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut ch = c.spawn().unwrap();
+        // A command that reads nothing may be gone before this is
+        // written (a broken pipe, then): its output says how it went.
+        let _ = ch
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{stdin}\n").as_bytes());
+        let out = ch.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        if out.status.success() {
+            Ok(text)
+        } else {
+            Err(format!(
+                "{} {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    }
+
+    pub(crate) fn cli(&self, args: &[&str]) -> Result<String, String> {
+        self.cli_in(args, "")
+    }
+
+    pub(crate) fn json(&self, args: &[&str]) -> Value {
+        let mut a = vec!["--json"];
+        a.extend_from_slice(args);
+        serde_json::from_str(&self.cli(&a).unwrap()).unwrap()
+    }
+
+    pub(crate) fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.serve_port)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The setting that makes a repository public (`true`) or private
+/// (`false`).
+pub(crate) fn visibility_of(public: impl std::fmt::Display) -> String {
+    match public.to_string().as_str() {
+        "true" => "visibility=public".into(),
+        "false" => "visibility=private".into(),
+        v => panic!("public is true or false, not {v}"),
+    }
+}
+
+pub(crate) fn get(url: &str, auth: Option<(&str, &str)>) -> (u16, String) {
+    let c = reqwest::blocking::Client::new();
+    let mut r = c.get(url);
+    if let Some((u, p)) = auth {
+        r = r.basic_auth(u, Some(p));
+    }
+    let r = r.send().unwrap();
+    (r.status().as_u16(), r.text().unwrap_or_default())
+}
+
+/// apt-get with its state in `dir`.
+pub(crate) fn apt(dir: &Path, args: &[&str]) -> std::process::Output {
+    let o = |k: &str, v: PathBuf| format!("-o{k}={}", v.display());
+    Command::new("apt-get")
+        .arg(o("Dir::Etc", dir.join("etc")))
+        .arg(o("Dir::State", dir.join("state")))
+        .arg(o("Dir::State::status", dir.join("status")))
+        .arg(o("Dir::Cache", dir.join("cache")))
+        .arg("-oDebug::NoLocking=1")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+/// Runs SQL on the server's database (what a test cannot wait for).
+pub(crate) fn sql(s: &Server, q: &str) {
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    c.execute_batch(q).unwrap();
+}
+
+/// Who calls the API in a test: a user and password, or a token.
+#[derive(Clone, Copy)]
+pub(crate) enum As<'a> {
+    User(&'a str, &'a str),
+    Token(&'a str),
+}
+
+/// An API request: its status, JSON reply (null for none) and headers.
+pub(crate) fn call(
+    s: &Server,
+    m: reqwest::Method,
+    path: &str,
+    who: As,
+    body: Value,
+) -> (u16, Value, reqwest::header::HeaderMap) {
+    let r = reqwest::blocking::Client::new()
+        .request(m, format!("{}{path}", s.api))
+        .json(&body);
+    let r = match who {
+        As::User(u, p) => r.basic_auth(u, Some(p)),
+        As::Token(t) => r.bearer_auth(t),
+    };
+    let r = r.send().unwrap();
+    let (st, h) = (r.status().as_u16(), r.headers().clone());
+    (st, r.json().unwrap_or(Value::Null), h)
+}
+
+/// A console session for `user` (made an admin with `password`): the
+/// client, its session cookie and CSRF token.
+pub(crate) fn console_session(
+    s: &Server,
+    user: &str,
+    password: &str,
+) -> (reqwest::blocking::Client, String, String) {
+    s.cli_in(
+        &["user", "add", user, "--admin", "--password-stdin"],
+        password,
+    )
+    .unwrap();
+    console_login(s, user, password)
+}
+
+/// A console session of a user there is.
+pub(crate) fn console_login(
+    s: &Server,
+    user: &str,
+    password: &str,
+) -> (reqwest::blocking::Client, String, String) {
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let cookie_of = |r: &reqwest::blocking::Response, name: &str| {
+        r.headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|v| {
+                v.strip_prefix(&format!("{name}="))
+                    .map(|x| x.split(';').next().unwrap().to_string())
+            })
+    };
+    let r = c.get(format!("{}/login", s.api)).send().unwrap();
+    let lc = cookie_of(&r, "pkgpod_login").unwrap();
+    let r = c
+        .post(format!("{}/login", s.api))
+        .header("cookie", format!("pkgpod_login={lc}"))
+        .form(&[
+            ("user", user),
+            ("password", password),
+            ("csrf", lc.as_str()),
+        ])
+        .send()
+        .unwrap();
+    let sid = cookie_of(&r, "pkgpod_session").expect("session cookie");
+    let home = c
+        .get(format!("{}/", s.api))
+        .header("cookie", format!("pkgpod_session={sid}"))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    let csrf = home
+        .split("\"X-CSRF-Token\": \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    (c, sid, csrf)
+}
+
+/// The admin's password, for requests of the API by hand.
+pub(crate) fn admin_password(s: &Server) -> String {
+    std::fs::read_to_string(s.dir.path().join("data/admin-password"))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+/// Every file under `root` with its size and time.
+pub(crate) fn tree_files(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            } else {
+                out.push((e.path(), m.len(), m.modified().unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Writes a source package of `hello` (a .dsc listing `parts`, written
+/// next to it unless already there) into `dir`; returns the .dsc.
+pub(crate) fn write_source(dir: &Path, version: &str, parts: &[(&str, &[u8])]) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let (mut sha, mut md5) = (String::new(), String::new());
+    for (name, data) in parts {
+        let h = pkgpod_deb::hash::hash_bytes(data);
+        sha.push_str(&format!("\n {} {} {name}", h.sha256, data.len()));
+        md5.push_str(&format!("\n {} {} {name}", h.md5, data.len()));
+        std::fs::write(dir.join(name), data).unwrap();
+    }
+    let dsc = format!(
+        "Format: 3.0 (quilt)\nSource: hello\nBinary: hello\nArchitecture: any\nVersion: {version}\nMaintainer: e2e <e2e@example.invalid>\nStandards-Version: 4.6.0\nChecksums-Sha256:{sha}\nFiles:{md5}\n"
+    );
+    let p = dir.join(format!("hello_{version}.dsc"));
+    std::fs::write(&p, dsc).unwrap();
+    p
+}
+
+/// Checks `v` against `schema`: the part of JSON Schema the OpenAPI
+/// document uses (type, properties, required, additionalProperties,
+/// items, enum, $ref, allOf, anyOf, oneOf).
+pub(crate) fn validate(doc: &Value, schema: &Value, v: &Value, at: &str) -> Result<(), String> {
+    let Some(s) = schema.as_object() else {
+        return Err(format!("{at}: schema {schema} is not an object"));
+    };
+    if let Some(r) = s.get("$ref").and_then(Value::as_str) {
+        let target = r
+            .strip_prefix('#')
+            .and_then(|p| doc.pointer(p))
+            .ok_or_else(|| format!("{at}: {r} does not resolve"))?;
+        validate(doc, target, v, at)?;
+    }
+    if let Some(all) = s.get("allOf").and_then(Value::as_array) {
+        for x in all {
+            validate(doc, x, v, at)?;
+        }
+    }
+    if let Some(any) = s.get("anyOf").and_then(Value::as_array) {
+        let errs: Vec<String> = any
+            .iter()
+            .filter_map(|x| validate(doc, x, v, at).err())
+            .collect();
+        if errs.len() == any.len() {
+            return Err(format!("{at}: matches none of anyOf: {}", errs.join("; ")));
+        }
+    }
+    if let Some(one) = s.get("oneOf").and_then(Value::as_array) {
+        let n = one
+            .iter()
+            .filter(|x| validate(doc, x, v, at).is_ok())
+            .count();
+        if n != 1 {
+            return Err(format!("{at}: {v} matches {n} of oneOf, not one"));
+        }
+    }
+    if let Some(e) = s.get("enum").and_then(Value::as_array)
+        && !e.contains(v)
+    {
+        return Err(format!("{at}: {v} is not one of {e:?}"));
+    }
+    if let Some(t) = s.get("type") {
+        let types: Vec<&str> = match t {
+            Value::String(t) => vec![t.as_str()],
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            _ => return Err(format!("{at}: bad type {t}")),
+        };
+        let is = |t: &str| match t {
+            "null" => v.is_null(),
+            "boolean" => v.is_boolean(),
+            "integer" => v.is_i64() || v.is_u64(),
+            "number" => v.is_number(),
+            "string" => v.is_string(),
+            "array" => v.is_array(),
+            "object" => v.is_object(),
+            _ => false,
+        };
+        if !types.iter().any(|t| is(t)) {
+            return Err(format!("{at}: {v} is not {types:?}"));
+        }
+    }
+    if let Some(o) = v.as_object() {
+        if let Some(req) = s.get("required").and_then(Value::as_array) {
+            for r in req.iter().filter_map(Value::as_str) {
+                if !o.contains_key(r) {
+                    return Err(format!("{at}: required {r} is missing in {v}"));
+                }
+            }
+        }
+        let props = s.get("properties").and_then(Value::as_object);
+        for (k, x) in o {
+            match props.and_then(|p| p.get(k)) {
+                Some(ps) => validate(doc, ps, x, &format!("{at}.{k}"))?,
+                None => {
+                    if let Some(ap) = s.get("additionalProperties").filter(|a| a.is_object()) {
+                        validate(doc, ap, x, &format!("{at}.{k}"))?;
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(a), Some(items)) = (v.as_array(), s.get("items")) {
+        for (i, x) in a.iter().enumerate() {
+            validate(doc, items, x, &format!("{at}[{i}]"))?;
+        }
+    }
+    Ok(())
+}
+
+/// A port nothing listens on.
+pub(crate) fn dead_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A project page in PEP 691 JSON, as a PyPI upstream serves it.
+pub(crate) fn pypi_doc(name: &str, file: &str) -> Vec<u8> {
+    json!({
+        "meta": {"api-version": "1.0"}, "name": name,
+        "files": [{"filename": file, "url": format!("../../files/{file}"),
+                   "hashes": {"sha256": "0".repeat(64)}}],
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// A stand-in upstream on a port (0: any): answers each path with its
+/// body, and 404.
+pub(crate) fn stub_upstream_on(port: u16, files: Vec<(String, Vec<u8>)>) -> u16 {
+    stub_upstream_log(port, files).0
+}
+
+/// [`stub_upstream_on`], with the paths it was asked for.
+pub(crate) fn stub_upstream_log(
+    port: u16,
+    files: Vec<(String, Vec<u8>)>,
+) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, Write};
+    let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+            let mut line = String::new();
+            if r.read_line(&mut line).is_err() {
+                continue;
+            }
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                    break;
+                }
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            log2.lock().unwrap().push(path.clone());
+            let (st, body) = match files.iter().find(|(p, _)| *p == path) {
+                Some((_, b)) => ("200 OK", b.clone()),
+                None => ("404 Not Found", Vec::new()),
+            };
+            let _ = c.write_all(
+                format!(
+                    "HTTP/1.1 {st}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let _ = c.write_all(&body);
+        }
+    });
+    (port, log)
+}
+
+/// A response's status and the headers these tests look at.
+pub(crate) struct Seen {
+    pub(crate) status: u16,
+    pub(crate) cache: String,
+    pub(crate) vary: String,
+    pub(crate) etag: String,
+    pub(crate) location: String,
+    pub(crate) body: String,
+}
+
+pub(crate) fn seen(r: reqwest::blocking::Response) -> Seen {
+    let h = |k: &str| {
+        r.headers()
+            .get_all(k)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (cache, vary, etag, location) = (h("cache-control"), h("vary"), h("etag"), h("location"));
+    Seen {
+        status: r.status().as_u16(),
+        cache,
+        vary,
+        etag,
+        location,
+        body: r.text().unwrap_or_default(),
+    }
+}
+
+/// A file server that answers every request after `delay`: a listing of
+/// one file at a directory, the file's content otherwise.
+pub(crate) fn slow_files(delay: Duration) -> String {
+    slow_files_counted(delay).0
+}
+
+/// As slow_files, with the paths asked for.
+pub(crate) fn slow_files_counted(
+    delay: Duration,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let asked: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let asked2 = asked.clone();
+    std::thread::spawn(move || {
+        for conn in l.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let asked = asked2.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                asked.lock().unwrap().push(path.clone());
+                std::thread::sleep(delay);
+                if path.ends_with("big.bin") {
+                    // 4 MiB in 64 pieces, 20 ms apart.
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        4 << 20
+                    );
+                    for i in 0..64u32 {
+                        let piece: Vec<u8> = (0..(64u32 << 10))
+                            .map(|j| ((i * 7 + j) % 251) as u8)
+                            .collect();
+                        if conn.write_all(&piece).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    return;
+                }
+                let body = if path.ends_with('/') {
+                    "<html><body><a href=\"x.txt\">x.txt</a></body></html>".to_string()
+                } else {
+                    "x".to_string()
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (url, asked)
+}
+
+/// What a webhook receiver got: (path, headers in lower case, body).
+pub(crate) type Got =
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<(String, String)>, String)>>>;
+
+/// A receiver of webhooks on the loopback, answering `status`.
+pub(crate) fn receiver(status: std::sync::Arc<std::sync::atomic::AtomicU16>) -> (String, Got) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let got: Got = Default::default();
+    let g2 = got.clone();
+    std::thread::spawn(move || {
+        for conn in l.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            let mut headers = Vec::new();
+            let mut len = 0;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = h.trim_end().split_once(':') {
+                    let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    if k == "content-length" {
+                        len = v.parse().unwrap_or(0);
+                    }
+                    headers.push((k, v));
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = r.read_exact(&mut body);
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            g2.lock()
+                .unwrap()
+                .push((path, headers, String::from_utf8_lossy(&body).into_owned()));
+            let code = status.load(std::sync::atomic::Ordering::Relaxed);
+            let _ = write!(
+                conn,
+                "HTTP/1.1 {code} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+            );
+        }
+    });
+    (url, got)
+}
+
+/// A token of `user` (by password, as a script would make one).
+pub(crate) fn token_of(s: &Server, user: &str, password: &str) -> String {
+    let v: Value = reqwest::blocking::Client::new()
+        .post(format!("{}/api/v1/tokens", s.api))
+        .basic_auth(user, Some(password))
+        .json(&json!({"name": "t", "write": true}))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    v["token"].as_str().unwrap().to_string()
+}
+
+/// A fake OIDC issuer on the loopback: its discovery document, its keys,
+/// and GitHub Actions' token endpoint (`/gha`, which wants bearer
+/// `ci-secret` and makes a token with `claims` for the audience asked).
+pub(crate) fn fake_issuer(
+    claims: Value,
+) -> (
+    String,
+    std::sync::Arc<pkgpod_server::auth::oidc::testutil::Issuer>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let iss = std::sync::Arc::new(pkgpod_server::auth::oidc::testutil::Issuer::new(&url));
+    let i2 = iss.clone();
+    std::thread::spawn(move || {
+        for conn in l.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            let mut auth = String::new();
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+                if h.to_ascii_lowercase().starts_with("authorization:") {
+                    auth = h[14..].trim().to_string();
+                }
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let (code, body) = if path == "/.well-known/openid-configuration" {
+                (200, i2.discovery())
+            } else if path == "/keys" {
+                (200, i2.jwks())
+            } else if let Some(q) = path.strip_prefix("/gha?") {
+                if auth != "Bearer ci-secret" {
+                    (401, json!({}))
+                } else {
+                    let aud = q
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("audience="))
+                        .unwrap_or("");
+                    let mut c = claims.clone();
+                    c["aud"] = json!(aud);
+                    c["jti"] = json!(format!(
+                        "gha-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    ));
+                    (200, json!({"value": i2.token(c)}))
+                }
+            } else {
+                (404, json!({}))
+            };
+            let b = body.to_string();
+            let _ = write!(
+                conn,
+                "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}",
+                b.len()
+            );
+        }
+    });
+    (url, iss)
+}
+
+pub(crate) fn pkgpod_base_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// A registry client for the tests: Basic auth with a token.
+pub(crate) struct Reg<'a> {
+    pub(crate) c: reqwest::blocking::Client,
+    pub(crate) base: String,
+    pub(crate) tok: Option<&'a str>,
+    /// The Host asked for, when not the listener's address.
+    pub(crate) host: Option<&'a str>,
+}
+
+impl Reg<'_> {
+    pub(crate) fn req(&self, m: reqwest::Method, path: &str) -> reqwest::blocking::RequestBuilder {
+        let mut r = self.c.request(m, format!("{}{path}", self.base));
+        if let Some(h) = self.host {
+            r = r.header("host", h);
+        }
+        match self.tok {
+            Some(t) => r.basic_auth("token", Some(t)),
+            None => r,
+        }
+    }
+
+    /// Uploads a blob in two chunks; its digest.
+    pub(crate) fn blob(&self, name: &str, data: &[u8]) -> String {
+        let d = format!("sha256:{}", pkgpod_deb::hash::hash_bytes(data).sha256);
+        let r = self
+            .req(reqwest::Method::POST, &format!("/v2/{name}/blobs/uploads/"))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 202, "{}", r.text().unwrap());
+        let loc = r.headers()["location"].to_str().unwrap().to_string();
+        let half = data.len() / 2;
+        let r = self
+            .req(reqwest::Method::PATCH, &loc)
+            .header("content-range", format!("0-{}", half.max(1) - 1))
+            .body(data[..half].to_vec())
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 202);
+        let loc = r.headers()["location"].to_str().unwrap().to_string();
+        let r = self
+            .req(reqwest::Method::PATCH, &loc)
+            .body(data[half..].to_vec())
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 202);
+        let r = self
+            .req(reqwest::Method::PUT, &format!("{loc}?digest={d}"))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201, "{}", r.text().unwrap());
+        assert_eq!(r.headers()["docker-content-digest"], d.as_str());
+        d
+    }
+
+    pub(crate) fn manifest(&self, name: &str, re: &str, mt: &str, body: &str) -> (u16, String) {
+        let r = self
+            .req(reqwest::Method::PUT, &format!("/v2/{name}/manifests/{re}"))
+            .header("content-type", mt)
+            .body(body.to_string())
+            .send()
+            .unwrap();
+        let st = r.status().as_u16();
+        let digest = r
+            .headers()
+            .get("docker-content-digest")
+            .map(|v| v.to_str().unwrap().to_string());
+        (st, digest.unwrap_or_else(|| r.text().unwrap()))
+    }
+}
+
+pub(crate) fn image_manifest(
+    config: &str,
+    layers: &[(&str, usize)],
+    subject: Option<&str>,
+) -> String {
+    let layers: Vec<String> = layers
+        .iter()
+        .map(|(d, n)| {
+            format!(r#"{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{d}","size":{n}}}"#)
+        })
+        .collect();
+    let subject = subject
+        .map(|s| format!(r#","subject":{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{s}","size":1}}"#))
+        .unwrap_or_default();
+    format!(
+        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{config}","size":2}},"layers":[{}]{subject}}}"#,
+        layers.join(",")
+    )
+}
+
+pub(crate) const OCI_M: &str = "application/vnd.oci.image.manifest.v1+json";
+
+pub(crate) fn make_dist(
+    dir: &Path,
+    name: &str,
+    version: &str,
+    kind: &str,
+    requires: &str,
+    pad: usize,
+) -> PathBuf {
+    let o = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/make_dist.py"
+        ))
+        .arg(dir)
+        .args([name, version, kind, requires, &pad.to_string()])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())
+}
+
+/// An upload as twine sends it.
+pub(crate) fn twine_upload(url: &str, auth: Option<(&str, &str)>, file: &Path) -> (u16, String) {
+    let data = std::fs::read(file).unwrap();
+    let sha = pkgpod_deb::hash::hash_bytes(&data).sha256;
+    let fname = file.file_name().unwrap().to_string_lossy().to_string();
+    let form = reqwest::blocking::multipart::Form::new()
+        .text(":action", "file_upload")
+        .text("protocol_version", "1")
+        .text("name", "ignored")
+        .text("version", "ignored")
+        .text("sha256_digest", sha)
+        .part(
+            "content",
+            reqwest::blocking::multipart::Part::bytes(data).file_name(fname),
+        );
+    let mut r = reqwest::blocking::Client::new().post(url).multipart(form);
+    if let Some((u, p)) = auth {
+        r = r.basic_auth(u, Some(p));
+    }
+    let r = r.send().unwrap();
+    (r.status().as_u16(), r.text().unwrap())
+}
+
+pub(crate) fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+impl Server {
+    /// `pkgpod admin <args>` on this server's data: (ok, output).
+    pub(crate) fn admin(&self, args: &[&str]) -> (bool, String) {
+        let o = Command::new(env!("CARGO_BIN_EXE_pkgpod"))
+            .arg("admin")
+            .arg("-c")
+            .arg(self.dir.path().join("pkgpod.toml"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    }
+}
+
+/// Runs cargo with its own home (config, credentials, caches) in `home`;
+/// nothing of the user's cargo is read or written.
+pub(crate) fn cargo(home: &Path, cwd: &Path, args: &[&str], token: &str) -> (bool, String) {
+    cargo_with(home, cwd, args, Some(token), None)
+}
+
+/// [`cargo`], with the token of registry `crates` in its environment or
+/// not (cargo then reads the one its credentials keep), and `stdin`
+/// written to it.
+pub(crate) fn cargo_with(
+    home: &Path,
+    cwd: &Path,
+    args: &[&str],
+    token: Option<&str>,
+    stdin: Option<&str>,
+) -> (bool, String) {
+    use std::io::Write;
+    let mut c = Command::new("cargo");
+    c.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("CARGO_HOME", home.join("cargo"))
+        .env("CARGO_TARGET_DIR", home.join("target"))
+        .env("CARGO_TERM_COLOR", "never");
+    if let Some(t) = token {
+        c.env("CARGO_REGISTRIES_CRATES_TOKEN", t);
+    }
+    let rustup = std::env::var_os("RUSTUP_HOME").or_else(|| {
+        std::env::var_os("HOME").map(|h| Path::new(&h).join(".rustup").into_os_string())
+    });
+    if let Some(r) = rustup {
+        c.env("RUSTUP_HOME", r);
+    }
+    if let Some(t) = std::env::var_os("RUSTUP_TOOLCHAIN") {
+        c.env("RUSTUP_TOOLCHAIN", t);
+    }
+    c.args(args).current_dir(cwd);
+    let o = match stdin {
+        Some(input) => {
+            c.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut ch = c.spawn().unwrap();
+            // One that reads nothing may be gone before this is written
+            // (a broken pipe, then): its output says how it went.
+            let _ = ch.stdin.take().unwrap().write_all(input.as_bytes());
+            ch.wait_with_output().unwrap()
+        }
+        None => c.output().unwrap(),
+    };
+    (
+        o.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ),
+    )
+}
+
+pub(crate) fn cargo_crate(
+    dir: &Path,
+    name: &str,
+    version: &str,
+    deps: &str,
+    src: (&str, &str),
+) -> PathBuf {
+    let d = dir.join(format!("{name}-{version}"));
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(
+        d.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n\
+             description = \"test\"\nlicense = \"MIT\"\npublish = [\"crates\"]\n\n\
+             [dependencies]\n{deps}"
+        ),
+    )
+    .unwrap();
+    std::fs::write(d.join("src").join(src.0), src.1).unwrap();
+    d
+}
+
+/// What is wrong in the answers at `url`, read by `c`, of a document
+/// made for each request (an index): by GET and HEAD, a 200 of type
+/// `ct` with a strong ETag of its bytes and `Cache-Control: no-cache`
+/// (exactly: `url` is a public repository's, read anonymously); an
+/// If-None-Match that names the ETag (weakly too, or in a list), or `*`,
+/// a 304 with that ETag and Cache-Control and neither a body nor a
+/// Content-Type; another ETag, the document again.
+pub(crate) fn index_etag_wrongs(c: &reqwest::blocking::Client, url: &str, ct: &str) -> Vec<String> {
+    type Said = (u16, Option<String>, Option<String>, Option<String>);
+    let ask = |method: reqwest::Method, inm: Option<&str>| -> (Said, Vec<u8>) {
+        let mut b = c.request(method, url);
+        if let Some(v) = inm {
+            b = b.header("if-none-match", v);
+        }
+        let r = b.send().unwrap();
+        let said = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+        let got = (
+            r.status().as_u16(),
+            said("etag"),
+            said("cache-control"),
+            said("content-type"),
+        );
+        (got, r.bytes().unwrap().to_vec())
+    };
+    let mut wrong = Vec::new();
+    let (got, doc) = ask(reqwest::Method::GET, None);
+    let tag = format!("\"{}\"", pkgpod_deb::hash::hash_bytes(&doc).sha256);
+    let cc = Some("no-cache".to_string());
+    let ok: Said = (200, Some(tag.clone()), cc.clone(), Some(ct.to_string()));
+    if got != ok || doc.is_empty() {
+        wrong.push(format!("GET {url}: {got:?}, {ok:?} expected"));
+        return wrong;
+    }
+    let fresh: Said = (304, Some(tag.clone()), cc, None);
+    let weak = format!("W/{tag}");
+    let listed = format!("\"other\", {tag}");
+    for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+        let get = method == reqwest::Method::GET;
+        let mut asks: Vec<(Option<&str>, &Said, &[u8])> = vec![
+            (None, &ok, if get { &doc } else { &[] }),
+            (Some("\"other\""), &ok, if get { &doc } else { &[] }),
+        ];
+        for inm in [tag.as_str(), &weak, "*", &listed] {
+            asks.push((Some(inm), &fresh, &[]));
+        }
+        for (inm, want, body) in asks {
+            let (got, b) = ask(method.clone(), inm);
+            if got != *want || b != body {
+                wrong.push(format!(
+                    "{method} {url} If-None-Match {inm:?}: {got:?} ({} bytes), {want:?} ({} bytes) expected",
+                    b.len(),
+                    body.len()
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// Whether docker has `image` (asked of images built here when missing:
+/// never fails for it).
+pub(crate) fn image_here(image: &str) -> bool {
+    Command::new("docker")
+        .args(["image", "inspect", image])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The images of `wanted` that are here (none is pulled). With
+/// PKGPOD_REQUIRE_TOOLS=1 (CI), any of them missing fails instead of
+/// skipping: a test must not pass on the clients it found alone.
+pub(crate) fn images_here(wanted: &[&'static str]) -> Vec<&'static str> {
+    if !have("docker") {
+        return Vec::new();
+    }
+    let (here, missing): (Vec<&'static str>, Vec<&'static str>) =
+        wanted.iter().copied().partition(|i| image_here(i));
+    if !missing.is_empty() && require_tools() {
+        panic!("{missing:?} not here (docker pull it)");
+    }
+    here
+}
+
+/// Runs `script` with sh in `image` on the host's network.
+pub(crate) fn docker_sh(image: &str, script: &str) -> (bool, String) {
+    docker_sh_in(image, None, script)
+}
+
+/// [`docker_sh`] with a directory of the host at /work, as the user
+/// running the tests.
+pub(crate) fn docker_sh_in(image: &str, work: Option<&Path>, script: &str) -> (bool, String) {
+    let mut c = Command::new("docker");
+    c.args(["run", "--rm", "--network", "host", "--entrypoint", "sh"]);
+    if let Some(w) = work {
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        c.arg("-v").arg(format!("{}:/work", w.display())).args([
+            "-w",
+            "/work",
+            "-u",
+            &format!("{uid}:{gid}"),
+            "-e",
+            "HOME=/tmp",
+        ]);
+    }
+    let o = c.arg(image).arg("-c").arg(script).output().unwrap();
+    (
+        o.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ),
+    )
+}
+
+/// A container that stays up while a test runs, so that a client's
+/// caches carry over from one command to the next; removed when dropped.
+pub(crate) struct Ctr(pub(crate) String);
+
+impl Ctr {
+    pub(crate) fn start(image: &str, args: &[&str]) -> Ctr {
+        let o = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "--network",
+                "host",
+                "--entrypoint",
+                "sleep",
+            ])
+            .args(args)
+            .args([image, "900"])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        Ctr(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    }
+
+    pub(crate) fn sh(&self, script: &str) -> (bool, String) {
+        let o = Command::new("docker")
+            .args(["exec", &self.0, "sh", "-c", script])
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    }
+}
+
+impl Drop for Ctr {
+    fn drop(&mut self) {
+        let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
+    }
+}
+
+/// One answer read off connection `c`: its head (the status line and
+/// the fields, as sent) and its body, by its Content-Length; none if
+/// the connection ends, or stays quiet for its read timeout, first.
+pub(crate) fn answer_on(c: &mut std::net::TcpStream) -> Option<(String, Vec<u8>)> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match c.read(&mut b) {
+            Ok(1) => head.push(b[0]),
+            _ => return None,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let len = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    c.read_exact(&mut body).ok()?;
+    Some((head, body))
+}
+
+/// Whether the server closed connection `c` (or reset it), rather than
+/// leaving it quiet for its read timeout; and what it sent before.
+pub(crate) fn closed_after(c: &mut std::net::TcpStream) -> (bool, Vec<u8>) {
+    use std::io::{ErrorKind, Read};
+    let mut out = Vec::new();
+    let mut b = [0u8; 64 << 10];
+    loop {
+        match c.read(&mut b) {
+            Ok(0) => return (true, out),
+            Ok(n) => out.extend_from_slice(&b[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return (false, out);
+            }
+            Err(_) => return (true, out),
+        }
+    }
+}
+
+/// Sends `method path` with `fields` and `body` on a new connection to
+/// `port`, whole before its answer is read, as a client that uploads
+/// does (a write cut short by a reset shows in what is read), then
+/// `next` (a request with no body) on the same connection: the first
+/// answer's head, and the second answer, if the connection gave one.
+pub(crate) fn refused_then(
+    port: u16,
+    method: &str,
+    path: &str,
+    fields: &str,
+    body: &[u8],
+    next: &str,
+) -> (Option<String>, Option<(String, Vec<u8>)>) {
+    use std::io::Write;
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let _ = c.write_all(
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: t\r\n{fields}Content-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    let _ = c.write_all(body);
+    let Some((head, _)) = answer_on(&mut c) else {
+        return (None, None);
+    };
+    let _ = c.write_all(next.as_bytes());
+    (Some(head), answer_on(&mut c))
+}
+
+/// The audit rows of `action` on `target`: their details.
+pub(crate) fn audited_rows(s: &Server, target: &str, action: &str) -> Vec<String> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let name = format!(
+        "audit-reader-{}",
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let admin = s
+        .cli(&["token", "create", &name, "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let rows: Value = reqwest::blocking::Client::new()
+        .get(format!("{}/api/v1/audit", s.api))
+        .bearer_auth(&admin)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["target"] == target && r["action"] == action)
+        .map(|r| r["detail"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// A multipart form of one file field, as clients post an archive:
+/// (Content-Type, body).
+pub(crate) fn form_of(field: &str, data: &[u8]) -> (String, Vec<u8>) {
+    let b = "pkgpodformboundary";
+    let mut body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"a.tar.gz\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={b}"), body)
+}

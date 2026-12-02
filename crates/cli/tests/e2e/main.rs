@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The server binary driven by the CLI and real clients (apt), in one
+//! test binary: a module per area or format, the harness in `common`.
+
+mod common;
+
+mod api;
+mod caching;
+mod cargo;
+mod cli;
+mod composer;
+mod conan;
+mod conda;
+mod console;
+mod cran;
+mod dart;
+mod deb;
+mod deleted;
+mod distros;
+mod files;
+mod galaxy;
+mod gems;
+mod go;
+mod groups;
+mod helm;
+mod jobs;
+mod maven;
+mod npm;
+mod nuget;
+mod oci;
+mod proxies;
+mod pypi;
+mod rights;
+mod server;
+mod serving;
+mod swift;
+mod terraform;
