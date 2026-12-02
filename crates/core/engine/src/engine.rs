@@ -1152,10 +1152,27 @@ impl Engine {
     }
 
     /// Republishes the current state (after a key or settings change).
+    /// A version written between the read of the current one and the
+    /// commit is no reason to fail: what is published again is read
+    /// again, a few times.
     pub fn republish(&self, name: &str, actor: &str) -> Result<Option<Version>> {
-        let r = self.repo(name)?;
-        let (base, root) = self.current_root(&r)?;
-        self.commit(&r, base, root, "republished", actor, true)
+        let mut r = self.repo(name)?;
+        let mut tries = 0;
+        loop {
+            let (base, root) = self.current_root(&r)?;
+            let res = self.commit(&r, base, root, "republished", actor, true);
+            if !matches!(res, Err(Error::Conflict(_))) || tries == 3 {
+                return res;
+            }
+            // Read again: the same repository (not one made again under
+            // its name), at another version.
+            let now = self.repo(name)?;
+            if now.id != r.id || now.current == r.current {
+                return res;
+            }
+            r = now;
+            tries += 1;
+        }
     }
 
     /// Plans copying `paths` of `from` (at version `seq`, or its current
