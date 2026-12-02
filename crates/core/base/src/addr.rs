@@ -134,11 +134,14 @@ pub struct AddrError {
 }
 
 impl AddrError {
+    /// Quotes `text` if it may, up to a query or a fragment, which may
+    /// hold a token.
     fn new(why: &'static str, text: &str) -> Self {
-        AddrError {
-            why,
-            shown: quotable(text).then(|| text.to_string()),
-        }
+        let shown = quotable(text).then(|| match text.find(['?', '#']) {
+            Some(i) => format!("{}{}…", &text[..i], &text[i..i + 1]),
+            None => text.to_string(),
+        });
+        AddrError { why, shown }
     }
 
     /// Why it was refused, in fixed words.
@@ -925,9 +928,6 @@ fn file_url(text: &str) -> Result<LocalPath, &'static str> {
         return Err(NO_QUERY);
     }
     let path = String::from_utf8(crate::percent::percent_decode(rest)).map_err(|_| LOCAL)?;
-    if path.chars().any(char::is_control) {
-        return Err(SPACES);
-    }
     local(&path)
 }
 
@@ -935,6 +935,14 @@ fn file_url(text: &str) -> Result<LocalPath, &'static str> {
 fn local(path: &str) -> Result<LocalPath, &'static str> {
     if !path.starts_with('/') || path.starts_with("//") {
         return Err(LOCAL);
+    }
+    // Written plain or escaped in a file:// address alike, so that the
+    // normal form (plain) reads back.
+    if path
+        .chars()
+        .any(|c| c.is_control() || c == '\\' || (c.is_whitespace() && c != ' '))
+    {
+        return Err(SPACES);
     }
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.is_empty() {
@@ -1462,6 +1470,7 @@ mod tests {
         };
         assert_eq!(p.path(), Path::new("/srv/a b/c%d"));
         assert_eq!(ok("/srv/a b/", IMPORT).to_string(), "/srv/a b/");
+        assert_eq!(ok("file:///srv/x%20/", IMPORT).to_string(), "/srv/x /");
         assert_eq!(refused("//h/x", IMPORT).why(), SCHEME_RELATIVE);
         for t in [
             "/a/../b",
@@ -1476,6 +1485,10 @@ mod tests {
             "file:///",
             "/srv/x ",
             "/srv/a\tb",
+            // Escaped, what the plain form does not take either.
+            "file:///srv/a%5Cb",
+            "file:///srv/a%E3%80%80b",
+            "file:///srv/a%09b",
         ] {
             refused(t, IMPORT);
         }
@@ -1733,6 +1746,8 @@ mod tests {
             refused("ghcr.io/Team", PROXY_OCI).shown(),
             Some("ghcr.io/Team")
         );
+        let e = refused("https://h.example.org/a/../hook?token=secret", Use::Webhook);
+        assert_eq!(e.shown(), Some("https://h.example.org/a/../hook?…"));
         let e: crate::Error = refused_unquoted("http:///u:secret@h/", PROXY).into();
         assert!(!e.to_string().contains("secret"), "{e}");
     }
