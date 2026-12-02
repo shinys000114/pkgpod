@@ -2,7 +2,7 @@
 
 //! Backup and restore of a server's data: the database (a consistent
 //! copy, taken first), the server's signing keys (OpenPGP and RSA), the
-//! jobs' logs, every
+//! key proxies' upstream secrets are sealed with, the jobs' logs, every
 //! storage's content store, and with `mirrors` the mirrors' received
 //! trees (which can otherwise be synced again).
 //!
@@ -157,6 +157,28 @@ pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) ->
         }
     }
     log("signing keys copied");
+    // The key upstream secrets are sealed with: without it they do not
+    // open.
+    let key = app.secrets_key();
+    match std::fs::copy(&key, to.join(crate::auth::seal::KEY_FILE)) {
+        Ok(n) => {
+            rep.files += 1;
+            rep.bytes += n;
+            log("secrets' key copied");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let n: i64 = app
+                .db
+                .read(|c| c.query_row("SELECT count(*) FROM upstream_secrets", [], |r| r.get(0)))?;
+            if n > 0 {
+                rep.warnings.push(format!(
+                    "{n} upstream secret(s) and no {} to open them: set them again",
+                    key.display()
+                ));
+            }
+        }
+        Err(e) => return Err(io(&key, e)),
+    }
     // Jobs' logs, as the copied database lists the jobs.
     copy_tree(
         &app.cfg.data_dir.join("jobs"),
@@ -249,6 +271,10 @@ pub fn restore(from: &Path, data_dir: &Path, log: &mut dyn FnMut(&str)) -> Resul
             let _ =
                 std::fs::set_permissions(data_dir.join(d), std::fs::Permissions::from_mode(0o700));
         }
+        let _ = std::fs::set_permissions(
+            data_dir.join(crate::auth::seal::KEY_FILE),
+            std::fs::Permissions::from_mode(0o600),
+        );
     }
     let db = Arc::new(Db::open(&data_dir.join("pkgpod.db"))?);
     let engine = engine_at(db, data_dir)?;
@@ -288,5 +314,67 @@ mod tests {
             .unwrap();
         assert_eq!(path, "storages/main");
         assert!(!to.join("pkgpod.db-wal").exists());
+    }
+
+    /// The key upstream secrets are sealed with is in a backup (0600),
+    /// so they open after a restore; a backup without it says so.
+    #[test]
+    fn secret_kept_across_a_backup_and_restore() {
+        use crate::auth::seal::{KEY_FILE, Secret};
+        use pkgpod_base::addr::{Address, Use};
+        use pkgpod_engine::secrets::SecretKind;
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let open = |dir: &str| {
+            App::open(crate::config::Config {
+                data_dir: d.path().join(dir),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let app = open("data");
+        let n = pkgpod_engine::NewRepo {
+            name: "px".into(),
+            format: "files".into(),
+            kind: pkgpod_engine::Kind::Proxy,
+            storage: None,
+            settings: serde_json::json!({"upstream": "https://up.example.org/files/"}),
+        };
+        let id = app.engine.create_repo(n, "admin").unwrap().id;
+        let up = Address::parse(
+            "https://up.example.org/",
+            Use::ProxyUpstream { format: "files" },
+        )
+        .unwrap()
+        .origin()
+        .unwrap();
+        let s = Secret::new(SecretKind::Basic, Some("acme"), "hello-pass").unwrap();
+        app.set_upstream_secret(id, &up, &s, "admin").unwrap();
+        let to = d.path().join("backup");
+        let rep = backup(&app, &to, false, &mut |_| {}).unwrap();
+        assert!(
+            !rep.warnings.iter().any(|w| w.contains("secret")),
+            "{rep:?}"
+        );
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&to.join(KEY_FILE)), 0o600);
+        restore(&to, &d.path().join("restored"), &mut |_| {}).unwrap();
+        let again = open("restored");
+        assert_eq!(mode(&again.secrets_key()), 0o600);
+        assert_eq!(again.upstream_secret(id, &up).unwrap(), Some(s));
+
+        // The key lost: the secrets are there, not to be opened.
+        std::fs::remove_file(again.secrets_key()).unwrap();
+        let lost = open("restored");
+        let err = lost.upstream_secret(id, &up).unwrap_err().to_string();
+        assert!(err.contains("set the secrets again"), "{err}");
+        let rep = backup(&lost, &d.path().join("backup2"), false, &mut |_| {}).unwrap();
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.starts_with("1 upstream secret(s) and no ")),
+            "{rep:?}"
+        );
     }
 }

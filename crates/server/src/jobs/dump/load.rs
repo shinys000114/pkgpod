@@ -8,8 +8,9 @@
 //! The blobs a repository's tree names are put in its storage before
 //! the tree: kept when the store has them whole, else taken from the
 //! dump's `blobs/` or the stores given, hard-linked or else copied (and
-//! hashed on the way). Trust rules and API tokens are not taken in: they
-//! are made again, and the import says what to make. The storage `main`
+//! hashed on the way). Trust rules, API tokens and proxies' upstream
+//! secrets are not taken in: they are made again, and the import says
+//! what to make. The storage `main`
 //! stays in the new data directory; other storages keep the dump's
 //! paths unless told otherwise, so a mirror's tree there is served as
 //! it is.
@@ -460,6 +461,7 @@ pub fn import(
             Ok(x) => {
                 log(&format!("{name}: taken in"));
                 rep.repos.push(x);
+                rep.remake.extend(secrets_to_set(name, r));
             }
             Err(e) => {
                 // Not half there.
@@ -479,6 +481,23 @@ pub fn import(
         rep.problems.push(format!("... and {more} more problems"));
     }
     Ok(rep)
+}
+
+/// The commands that set repository `name`'s upstream secrets again,
+/// which a dump names (`repo.json`'s `upstream_secrets`) but does not
+/// hold.
+fn secrets_to_set(name: &str, r: &Value) -> Vec<String> {
+    rows(r, "upstream_secrets")
+        .iter()
+        .map(|x| {
+            let kind = x["kind"].as_str().unwrap_or_default();
+            let user = if kind == "basic" { " --user USER" } else { "" };
+            format!(
+                "pkgpod repo secret {name} set {kind}{user} --origin {} (its upstream secret is not in a dump)",
+                x["origin"].as_str().unwrap_or_default()
+            )
+        })
+        .collect()
 }
 
 /// Puts blob `d` in `store`: there already (whole), or from the first
@@ -764,13 +783,21 @@ mod tests {
         );
         // The first admin of the new data is the old one now.
         assert!(!new_dir.join("admin-password").exists());
-        assert_eq!(rep.remake.len(), 2, "{:?}", rep.remake);
+        assert_eq!(rep.remake.len(), 3, "{:?}", rep.remake);
         assert_eq!(
             rep.remake[0],
             "pkgpod trust add ci --issuer https://issuer.example.invalid --audience aud \
              --claim ref=main --repos tree --minutes 15"
         );
         assert!(rep.remake[1].starts_with("1 API token(s)"));
+        // The proxy's upstream secret is set again: none was taken in.
+        assert_eq!(
+            rep.remake[2],
+            "pkgpod repo secret prox set basic --user USER --origin http://127.0.0.1:10 \
+             (its upstream secret is not in a dump)"
+        );
+        let prox_id = new.engine.repo("prox").unwrap().id;
+        assert!(new.engine.upstream_secrets(prox_id).unwrap().is_empty());
         assert!(Store::new(new_dir.join("storages/main/store")).has(&cached));
         assert_eq!(
             new.engine.storages().unwrap(),

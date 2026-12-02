@@ -33,7 +33,8 @@
 //! repos/<name>/repo.json    format, kind, storage, settings, created,
 //!                           whether its address is trusted, its
 //!                           upstream generation, current version, its
-//!                           labels
+//!                           labels, the origins and kinds of its
+//!                           upstream secrets (not their values)
 //! repos/<name>/tree.jsonl   a line per entry of the current state tree
 //! repos/<name>/cache.jsonl  a proxy's cache, a line per row (with the
 //!                           fetch it came from: seq, gen)
@@ -586,6 +587,18 @@ pub fn export(
                 }
             }
         }
+        // Its upstream secrets are not in a dump: which there were, so
+        // that the import says to set them again.
+        let mut secrets = Vec::new();
+        each(
+            &c,
+            "SELECT origin, kind FROM upstream_secrets WHERE repo = ?1 ORDER BY origin",
+            [r.id],
+            &mut |m| {
+                secrets.push(Value::Object(m));
+                Ok(())
+            },
+        )?;
         let cur = current
             .as_ref()
             .map(|(seq, root, created, actor, summary)| {
@@ -608,6 +621,7 @@ pub fn export(
                 "created": r.created,
                 "addr_trusted": r.addr_trusted,
                 "upstream_gen": r.upstream_gen,
+                "upstream_secrets": secrets,
                 "versions": versions,
                 "current": cur,
                 "labels": labels,
@@ -980,6 +994,22 @@ pub(super) mod tests {
         app.engine
             .cache_pin("prox", &["x.img".into()], true)
             .unwrap();
+        // What it logs in to its upstream with.
+        let up = pkgpod_base::addr::Address::parse(
+            "http://127.0.0.1:10/",
+            pkgpod_base::addr::Use::ProxyUpstream { format: "files" },
+        )
+        .unwrap()
+        .origin()
+        .unwrap();
+        let secret = crate::auth::seal::Secret::new(
+            pkgpod_engine::secrets::SecretKind::Basic,
+            Some("acme"),
+            "hello-pass",
+        )
+        .unwrap();
+        app.set_upstream_secret(prox.id, &up, &secret, "admin")
+            .unwrap();
         Seeded { slow, cached: sha }
     }
 
@@ -1125,6 +1155,24 @@ pub(super) mod tests {
         assert_eq!(p["addr_trusted"], true);
         assert_eq!(p["upstream_gen"], 1);
         assert_eq!(r["upstream_gen"], 0);
+        // Which upstream secrets it had, not what they are: no file of
+        // the dump holds one, nor its key.
+        assert_eq!(
+            p["upstream_secrets"],
+            json!([{"origin": "http://127.0.0.1:10", "kind": "basic"}])
+        );
+        assert_eq!(r["upstream_secrets"], json!([]));
+        assert!(!to.join(crate::auth::seal::KEY_FILE).exists());
+        let mut files = vec![to.clone()];
+        while let Some(f) = files.pop() {
+            if f.is_dir() {
+                files.extend(std::fs::read_dir(&f).unwrap().map(|e| e.unwrap().path()));
+            } else {
+                let b = std::fs::read(&f).unwrap();
+                let has = b.windows(10).any(|w| w == b"hello-pass");
+                assert!(!has, "{} holds the secret", f.display());
+            }
+        }
         let cache = lines(&to.join("repos/prox/cache.jsonl"));
         assert_eq!(cache.len(), 2);
         assert_eq!(cache[0]["path"], "nope.img");
