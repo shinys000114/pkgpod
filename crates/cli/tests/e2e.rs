@@ -7080,6 +7080,36 @@ fn cache_class_304_carries_the_get_s_headers() {
             assert_eq!(body, (String::new(), String::new()), "{at}");
         }
     }
+    // The console's download of a stored file: its 304 is the file's
+    // too, without the download's type or disposition.
+    let (cc, sid, _) = console_session(&s, "pk", "pk-password");
+    let download = |inm: Option<&str>| {
+        let mut r = cc
+            .get(format!(
+                "{}/r/fh/file?path=docs%2Fhello.txt&served=1",
+                s.api
+            ))
+            .header("cookie", format!("pkgpod_session={sid}"));
+        if let Some(e) = inm {
+            r = r.header("if-none-match", e);
+        }
+        let r = r.send().unwrap();
+        let h = |k: &str| {
+            r.headers()
+                .get(k)
+                .map(|v| v.to_str().unwrap().to_string())
+                .unwrap_or_default()
+        };
+        let said = (h("cache-control"), h("etag"), h("vary"));
+        let body = (h("content-type"), h("content-disposition"));
+        (r.status().as_u16(), said, body)
+    };
+    let (st, ok, body) = download(None);
+    assert_eq!((st, ok.0.as_str()), (200, "private, no-cache"));
+    assert_eq!(body.0, "application/octet-stream");
+    let (st, not_modified, body) = download(Some(&ok.1));
+    assert_eq!((st, &not_modified), (304, &ok));
+    assert_eq!(body, (String::new(), String::new()));
 }
 
 /// Each cache class at a route of each kind of repository that gives
