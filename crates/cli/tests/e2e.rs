@@ -30025,6 +30025,57 @@ fn pub_bug_cut_archive_refused_same_archive_not_audited() {
     assert_eq!(doc["versions"].as_array().unwrap().len(), 1, "{doc}");
 }
 
+/// pub: a tree that cannot be read answers 500, not a package not there.
+#[test]
+fn pub_bug_unreadable_tree_is_a_500() {
+    if !have("tar") {
+        return;
+    }
+    let mut s = Server::start();
+    s.cli(&["repo", "create", "dart", "-f", "pub"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "dart", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let d = s.dir.path().join("pubbroken");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("pubspec.yaml"), "name: hello_pk\nversion: 1.0.0\n").unwrap();
+    let ok = Command::new("tar")
+        .args(["czf", "a.tar.gz", "pubspec.yaml"])
+        .current_dir(&d)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let (ct, body) = form_of("file", &std::fs::read(d.join("a.tar.gz")).unwrap());
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let r = c
+        .post(s.url("/dart/api/packages/versions/upload"))
+        .bearer_auth(&tok)
+        .header("content-type", ct)
+        .body(body)
+        .send()
+        .unwrap();
+    let at = r.headers()["location"].to_str().unwrap().to_string();
+    assert!(at.contains("message=Successfully"), "{at}");
+    let get = |s: &Server| {
+        c.get(s.url("/dart/api/packages/hello_pk"))
+            .bearer_auth(&tok)
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(get(&s), 200);
+    // Its tree objects gone, and none kept in memory.
+    sql(&s, "DELETE FROM objects");
+    s.restart();
+    assert_eq!(get(&s), 500);
+}
+
 const DART_IMAGE: &str = "dart:stable";
 
 #[test]
