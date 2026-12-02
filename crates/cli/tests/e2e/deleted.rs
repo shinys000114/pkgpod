@@ -273,6 +273,45 @@ fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
     ] {
         assert!(kept.contains(&a), "{a}: {kept:?}");
     }
+    // Each row says what it was done to, and of a repository's which
+    // one by its name now: the deleted hello's rows none, the new one's
+    // hello. As the API's description says it.
+    let said: Vec<(&str, &str, &Value)> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["target"] == "hello")
+        .map(|a| {
+            let t = |k: &str| a[k].as_str().unwrap();
+            (t("action"), t("kind"), &a["repo"])
+        })
+        .collect();
+    let (new, old) = (json!("hello"), Value::Null);
+    for row in [
+        ("upload", "repo", &new),
+        ("grant", "repo", &new),
+        ("repo create", "repo", &new),
+        ("repo delete", "repo", &old),
+        ("repo settings", "repo", &old),
+        ("upload", "repo", &old),
+        ("user create", "user", &old),
+        ("team create", "team", &old),
+        ("webhook", "webhook", &old),
+        ("trust rule", "trust", &old),
+        ("storage", "storage", &old),
+    ] {
+        assert!(said.contains(&row), "{row:?}: {said:?}");
+    }
+    let doc = get(&format!("{}/api/v1/openapi.json", s.api), None).1;
+    let doc: Value = serde_json::from_str(&doc).unwrap();
+    let schema = json!({"type": "array", "items": {"$ref": "#/components/schemas/AuditEntry"}});
+    assert_eq!(validate(&doc, &schema, &log, ""), Ok(()));
+    let entry = &doc["components"]["schemas"]["AuditEntry"]["properties"];
+    let mut keys: Vec<&String> = log[0].as_object().unwrap().keys().collect();
+    keys.sort();
+    let mut described: Vec<&String> = entry.as_object().unwrap().keys().collect();
+    described.sort();
+    assert_eq!(keys, described);
 }
 
 /// A mirror deleted and made again under its name at once (in the same

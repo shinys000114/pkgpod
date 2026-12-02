@@ -1696,7 +1696,7 @@ impl Auth {
     /// The server's audit log, newest first.
     pub fn audit_log(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
         self.audit_rows(
-            "SELECT time, actor, action, target, detail FROM audit ORDER BY id DESC LIMIT ?1",
+            &format!("{AUDIT_ROWS} ORDER BY a.id DESC LIMIT ?1"),
             rusqlite::params![limit as i64],
         )
     }
@@ -1706,8 +1706,9 @@ impl Auth {
     /// nothing else of its name (a user, a webhook).
     pub fn audit_for(&self, repo: i64, limit: usize) -> Result<Vec<serde_json::Value>> {
         self.audit_rows(
-            "SELECT time, actor, action, target, detail FROM audit
-             WHERE repo = ?2 AND kind = 'repo' ORDER BY id DESC LIMIT ?1",
+            &format!(
+                "{AUDIT_ROWS} WHERE a.repo = ?2 AND a.kind = 'repo' ORDER BY a.id DESC LIMIT ?1"
+            ),
             rusqlite::params![limit as i64, repo],
         )
     }
@@ -1721,8 +1722,10 @@ impl Auth {
                         "time": r.get::<_, i64>(0)?,
                         "actor": r.get::<_, String>(1)?,
                         "action": r.get::<_, String>(2)?,
-                        "target": r.get::<_, String>(3)?,
-                        "detail": r.get::<_, String>(4)?,
+                        "kind": r.get::<_, String>(3)?,
+                        "target": r.get::<_, String>(4)?,
+                        "repo": r.get::<_, Option<String>>(5)?,
+                        "detail": r.get::<_, String>(6)?,
                     }))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1730,6 +1733,18 @@ impl Auth {
         })?)
     }
 }
+
+/// Audit rows as the API gives them ([`Auth::audit_log`]): what kind of
+/// thing each is done to, and the repository it is done to by its name
+/// now (none for a row of something else, or of one deleted since).
+const AUDIT_ROWS: &str = "SELECT a.time, a.actor, a.action, a.kind, a.target, r.name, a.detail
+     FROM audit a LEFT JOIN repos r ON r.id = a.repo AND a.kind = 'repo'";
+
+/// The kinds of thing an audit row is done to ([`audit_kind`]), as the
+/// schema has them.
+pub const AUDIT_KINDS: &[&str] = &[
+    "repo", "user", "team", "host", "webhook", "trust", "listener", "key", "storage", "server",
+];
 
 /// What an audit row of `action` is done to (its `kind`): a user (its
 /// target is the user's name), a team, a host's page, a webhook, a
@@ -2110,6 +2125,34 @@ mod tests {
             .map(|r| r["action"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(shown, ["repo delete", "upload", "repo create"]);
+        // The log says of each row what it is done to, and a
+        // repository's row the repository by its name now: none for
+        // hello deleted, whose name another has since.
+        a.db.write(|tx| tx.execute("DELETE FROM repos WHERE id = ?1", [hello]))
+            .unwrap();
+        let again = repo(&a, "hello");
+        a.audit("admin", "upload", "hello", "");
+        use serde_json::{Value, json};
+        let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let log: Vec<(String, String, Value)> = a
+            .audit_log(5)
+            .unwrap()
+            .iter()
+            .map(|r| (s(&r["action"]), s(&r["kind"]), r["repo"].clone()))
+            .collect();
+        let k = |x: &str, y: &str, r: Value| (x.to_string(), y.to_string(), r);
+        assert_eq!(
+            log,
+            [
+                k("upload", "repo", json!("hello")),
+                k("login failed", "user", Value::Null),
+                k("repo delete", "repo", Value::Null),
+                k("upload", "repo", Value::Null),
+                k("grant", "repo", Value::Null),
+            ]
+        );
+        assert_eq!(a.audit_for(again, 50).unwrap().len(), 1);
+        assert!(log.iter().all(|x| AUDIT_KINDS.contains(&x.1.as_str())));
     }
 
     /// A grant is of the repository its write found, by its id, and

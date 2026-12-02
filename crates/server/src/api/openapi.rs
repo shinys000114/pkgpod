@@ -114,7 +114,7 @@ fn schemas() -> Value {
         (
             "Kind",
             json!({"type": "string", "enum": ["hosted", "mirror", "group", "proxy"],
-                   "description": "hosted: uploads, operations and imports; mirror: follows an upstream, no versions; group: reads its members in order (settings.members); proxy: fetches from settings.upstream when asked, and keeps it."}),
+                   "description": "hosted: uploads, operations and imports; mirror: follows an upstream, no versions; group: reads its members (settings.members), hosted and mirror ones before proxies, each kind in the list's order; proxy: fetches from settings.upstream when asked, and keeps it."}),
         ),
         (
             "Role",
@@ -1266,10 +1266,24 @@ fn schemas() -> Value {
                     ("time", integer()),
                     ("actor", string()),
                     ("action", string()),
-                    ("target", string()),
+                    (
+                        "kind",
+                        json!({"type": "string", "enum": crate::auth::AUDIT_KINDS,
+                               "description": "What target names: a repository, a user, a team, a host's page, a webhook, a trust rule, a listener, a key, a storage, or the server (target empty)."}),
+                    ),
+                    ("target", text("What it was done to, by its name then.")),
+                    (
+                        "repo",
+                        nullable(
+                            "string",
+                            "The repository it was done to, by its name now; null for a row of something else, or of a repository deleted since (target names it, as one made again under its name is another).",
+                        ),
+                    ),
                     ("detail", string()),
                 ],
-                &["time", "actor", "action", "target", "detail"],
+                &[
+                    "time", "actor", "action", "kind", "target", "repo", "detail",
+                ],
             ),
         ),
         (
@@ -1895,12 +1909,13 @@ fn ops() -> Vec<Op> {
             .reply(200, "The counts.", sref("Downloads")),
         op("post", "/api/v1/repos/{repo}/cleanup", "cleanup", "Plan (or with ?apply=1 apply) what the repository's cleanup rules remove now (formats that have them).")
             .apply()
-            .reply(200, "The plan or what was done, with the versions removed and why, and rules that wait.", json!({"type": "object", "properties": {
-                "removals": array(object("A package version removed.", vec![("name", string()), ("version", string()), ("place", text("Where clients pick it from (a dist's component and architecture).")), ("why", string())], &["name", "version", "place", "why"])),
-                "notes": array(string()),
-                "summary": string(),
-                "total_changes": integer(),
-            }, "required": ["removals", "notes", "summary", "total_changes"]})),
+            .reply(200, "The plan (kept, with its id: repo, base, changes, warnings, plan) or what was done (applied, version, changes, warnings), with the versions removed and why, and rules that wait.", json!({"allOf": [
+                sref("PlanReply"),
+                object("", vec![
+                    ("removals", array(object("A package version removed.", vec![("name", string()), ("version", string()), ("place", text("Where clients pick it from (a dist's component and architecture).")), ("why", string())], &["name", "version", "place", "why"]))),
+                    ("notes", array(string())),
+                ], &["removals", "notes"]),
+            ]})),
         op("get", "/api/v1/repos/{repo}/cache", "cache_list", "A proxy's cache: what it fetched from its upstream, most recently used first.")
             .query("prefix", string(), "Paths starting with this.")
             .query("limit", integer(), "At most this many (default 500, at most 5000).")
@@ -2157,8 +2172,8 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/gc", "gc", "Collect garbage {dry_run?, grace_hours?} (server admin).")
             .optional_body(sref("Gc"), "No body: collect, with 24 hours' grace.")
             .reply(200, "What was (or would be) removed.", sref("GcReport")),
-        op("post", "/api/v1/cleanup", "cleanup_all", "Runs the daily cleanup now (server admin): every repository with cleanup rules, applied unless more would go than its cleanup_max (then held).")
-            .reply(200, "What happened to each.", array(object("A repository's cleanup.", vec![("repo", string()), ("state", text("applied, held, nothing or failed")), ("detail", string())], &["repo", "state", "detail"]))),
+        op("post", "/api/v1/cleanup", "cleanup_all", "Runs the daily cleanup now (server admin): ended jobs past jobs_days and their logs removed; the audit log's hash chain checked, and its rows past audit_days pruned once the chain is found whole; every repository with cleanup rules, applied unless more would go than its cleanup_max (then held).")
+            .reply(200, "What happened to each: the job logs ((job logs)), the audit log ((audit log)), then each repository.", array(object("A repository's cleanup, or the job logs' or the audit log's.", vec![("repo", text("The repository; (job logs) or (audit log).")), ("state", text("applied, held, nothing, skipped or failed")), ("detail", string())], &["repo", "state", "detail"]))),
         op("get", "/api/v1/audit", "audit", "Recent changes (server admin).")
             .reply(200, "At most 500, newest first.", array(sref("AuditEntry"))),
     ]

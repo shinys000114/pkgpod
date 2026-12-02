@@ -599,7 +599,29 @@ fn openapi_describes_what_the_api_sends() {
     a.ok("delete", bt, None, 204);
     let cl = a.ok("post", "/api/v1/repos/web/cleanup", None, 200);
     assert_eq!(cl["notes"][0], "no cleanup rules are set", "{cl}");
-    assert!(a.ok("post", "/api/v1/cleanup", None, 200).is_array());
+    // A plan kept, with its id: every field it has is described.
+    let mut sent: Vec<&str> = cl.as_object().unwrap().keys().map(String::as_str).collect();
+    sent.sort_unstable();
+    let fields = [
+        "base",
+        "changes",
+        "notes",
+        "plan",
+        "removals",
+        "repo",
+        "summary",
+        "total_changes",
+        "warnings",
+    ];
+    assert_eq!(sent, fields, "{cl}");
+    let all = a.ok("post", "/api/v1/cleanup", None, 200);
+    let what: Vec<&str> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["repo"].as_str().unwrap())
+        .collect();
+    assert_eq!(what[..2], ["(job logs)", "(audit log)"], "{all}");
     s.mkrepo("gp -f go -k proxy -s upstream=http://127.0.0.1:9/");
     assert_eq!(a.get("/api/v1/repos/gp/cache")["rows"], json!([]));
     let x = json!({"paths": ["x"]});
