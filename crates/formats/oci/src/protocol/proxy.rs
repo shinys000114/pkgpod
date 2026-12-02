@@ -222,8 +222,8 @@ pub(super) async fn proxy(
     let up = (upstream, image.to_string());
     // A blocking client: made off the async threads, then kept by the
     // upstream (it goes with the registry's State).
-    let (app2, name) = (app.clone(), r.name.clone());
-    let reg = blocking(move || app2.state().upstream.ready(&name)).await;
+    let (app2, id, upstream) = (app.clone(), r.id, up.0.clone());
+    let reg = blocking(move || app2.state().upstream.ready(id, &upstream)).await;
     match reg {
         Some(Ok(())) => {}
         Some(Err(e)) => {
@@ -298,14 +298,14 @@ pub(super) async fn proxy(
                 let (re2, path2, image2) = (re.clone(), path.clone(), image.to_string());
                 let (row, put) = (row.clone(), put.clone());
                 let fetch = async move {
-                    let (re3, name3) = (re2.clone(), r2.name.clone());
+                    let (re3, id) = (re2.clone(), r2.id);
                     // Given up while its path is still held for it (the
                     // client's timeout is an hour, for blobs).
                     let within = std::time::Duration::from_secs(app2.quiet_secs() as u64);
                     let asked = blocking(move || {
                         reg2.state()
                             .upstream
-                            .manifest(&name3, &up2.0, &up2.1, &re3, within)
+                            .manifest(id, &up2.0, &up2.1, &re3, within)
                     })
                     .await;
                     let (body, mt, digest) = match asked {
@@ -441,7 +441,7 @@ pub(super) async fn proxy(
             let path = format!("{image}/blobs/{d}");
             if cached(path.clone()).await.is_none() {
                 let (reg2, up2, d2, store) = (app.clone(), up.clone(), d.clone(), r.store());
-                let name2 = r.name.clone();
+                let id = r.id;
                 // What the upstream gave, kept; or the store's failure
                 // (writing what it sent, or keeping it).
                 let stored = blocking(move || -> pkgpod_base::Result<Got<(Digest, u64)>> {
@@ -450,7 +450,7 @@ pub(super) async fn proxy(
                     let asked = reg2
                         .state()
                         .upstream
-                        .blob(&name2, &up2.0, &up2.1, &d2, &mut inc);
+                        .blob(id, &up2.0, &up2.1, &d2, &mut inc);
                     match asked.map_err(|e| pkgpod_base::Error::io(&path, e))? {
                         Got::Found(_) => {}
                         Got::Missing => return Ok(Got::Missing),

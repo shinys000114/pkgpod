@@ -1689,3 +1689,62 @@ fn oci_upstream_a_reference_is_checked_before_it_is_sent() {
     assert_eq!(oci_said(&s, Method::GET, "/v2/op/app/manifests/1.0").0, 404);
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
+
+/// A stand-in registry, like Docker Hub, that hands out the Bearer token
+/// `word` at its realm and serves `x/app:1` (`manifest`) to it alone.
+/// What it was asked.
+fn tokened_registry(word: &'static str, manifest: String) -> (String, Asked) {
+    let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let base2 = base.clone();
+    let (up, asked) = stand_in(move |path, auth| {
+        if path.starts_with("/token") {
+            return (
+                "200 OK",
+                String::new(),
+                format!(r#"{{"token":"{word}"}}"#).into_bytes(),
+            );
+        }
+        if auth != format!("Bearer {word}") {
+            let realm = format!("{}/token", base2.get().unwrap());
+            let challenge = format!(
+                "WWW-Authenticate: Bearer realm=\"{realm}\",scope=\"repository:x/app:pull\"\r\n"
+            );
+            return ("401 Unauthorized", challenge, oci_error("UNAUTHORIZED"));
+        }
+        if path == "/v2/x/app/manifests/1" {
+            let ct = format!("Content-Type: {OCI_M}\r\n");
+            return ("200 OK", ct, manifest.clone().into_bytes());
+        }
+        (
+            "404 Not Found",
+            String::new(),
+            oci_error("MANIFEST_UNKNOWN"),
+        )
+    });
+    base.set(up.clone()).unwrap();
+    (up, asked)
+}
+
+/// A proxy's Bearer token goes only to the upstream that gave it: once
+/// the upstream is another, the new one is asked with a token of its
+/// own, never the old one's, for the same image (A20: the client and
+/// its tokens were the proxy's, kept by image name).
+#[test]
+fn oci_upstream_a_token_is_never_sent_to_another_upstream() {
+    let s = Server::start();
+    let cfg = digest_of(b"{}");
+    let (a, _) = tokened_registry("made-up-word-a", image_manifest(&cfg, &[], None));
+    let (b, asked_b) = tokened_registry("made-up-word-b", image_manifest(&cfg, &[], None));
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream={a}/x -s metadata_minutes=0 -s visibility=public"
+    ));
+    assert_eq!(oci_said(&s, Method::GET, "/v2/op/app/manifests/1").0, 200);
+    s.cli(&["repo", "set", "op", &format!("upstream={b}/x")])
+        .unwrap();
+    assert_eq!(oci_said(&s, Method::GET, "/v2/op/app/manifests/1").0, 200);
+    let asked = asked_b.lock().unwrap().clone();
+    assert!(!asked.is_empty());
+    for (path, auth) in &asked {
+        assert!(!auth.contains("made-up-word-a"), "{path}: {asked:?}");
+    }
+}

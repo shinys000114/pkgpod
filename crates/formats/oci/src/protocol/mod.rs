@@ -229,19 +229,20 @@ pub enum Got<T> {
 }
 
 /// A proxy's upstream registry, as the registry's code asks it; calls
-/// block (they are made off the async threads). `upstream` is the
-/// proxy's setting, `image` the name asked for.
+/// block (they are made off the async threads). `proxy` is the proxy's
+/// id, `upstream` its setting, `image` the name asked for.
 pub trait Upstream: Send + Sync {
     /// Whether `upstream` and `image` name an image of a registry.
     fn names(&self, upstream: &str, image: &str) -> bool;
-    /// Makes proxy `proxy`'s client ready (one each, kept: its tokens
-    /// are its own).
-    fn ready(&self, proxy: &str) -> Result<(), String>;
+    /// Makes proxy `proxy`'s client for `upstream` ready: one for each
+    /// proxy and upstream, kept with its tokens, which so never go to
+    /// another upstream (or another proxy, made later under its name).
+    fn ready(&self, proxy: i64, upstream: &str) -> Result<(), String>;
     /// A manifest by tag or digest, given up after `within`: its bytes,
     /// media type and digest.
     fn manifest(
         &self,
-        proxy: &str,
+        proxy: i64,
         upstream: &str,
         image: &str,
         reference: &str,
@@ -251,7 +252,7 @@ pub trait Upstream: Send + Sync {
     /// written (the server's failure, not the upstream's).
     fn blob(
         &self,
-        proxy: &str,
+        proxy: i64,
         upstream: &str,
         image: &str,
         digest: &str,

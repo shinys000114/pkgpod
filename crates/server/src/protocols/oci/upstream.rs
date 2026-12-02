@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The server's [`Upstream`]: pkgpod-mirror's registry client, one per
-//! proxy.
+//! proxy and upstream.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -13,20 +13,25 @@ use pkgpod_proto::rules::Failure;
 
 use super::{Got, Upstream};
 
-/// Upstream registry clients, by proxy (their Bearer tokens kept).
+/// Upstream registry clients, by proxy (its id) and upstream: their
+/// Bearer tokens kept, which so never go to another upstream, nor to
+/// another proxy made later under the name.
 #[derive(Default)]
 pub(crate) struct Registries {
-    clients: Mutex<HashMap<String, Arc<Registry>>>,
+    clients: Mutex<HashMap<(i64, String), Arc<Registry>>>,
 }
 
 impl Registries {
-    fn client(&self, proxy: &str) -> Result<Arc<Registry>, String> {
+    fn client(&self, proxy: i64, upstream: &str) -> Result<Arc<Registry>, String> {
         let mut m = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(x) = m.get(proxy) {
+        let key = (proxy, upstream.to_string());
+        if let Some(x) = m.get(&key) {
             return Ok(x.clone());
         }
+        // The proxy's client of another upstream goes, with its tokens.
+        m.retain(|k, _| k.0 != proxy);
         let x = Arc::new(Registry::new(None).map_err(|e| e.to_string())?);
-        m.insert(proxy.to_string(), x.clone());
+        m.insert(key, x.clone());
         Ok(x)
     }
 }
@@ -76,13 +81,13 @@ impl Upstream for Registries {
         upstream_ref(upstream, image).is_some()
     }
 
-    fn ready(&self, proxy: &str) -> Result<(), String> {
-        self.client(proxy).map(|_| ())
+    fn ready(&self, proxy: i64, upstream: &str) -> Result<(), String> {
+        self.client(proxy, upstream).map(|_| ())
     }
 
     fn manifest(
         &self,
-        proxy: &str,
+        proxy: i64,
         upstream: &str,
         image: &str,
         reference: &str,
@@ -91,7 +96,7 @@ impl Upstream for Registries {
         let Some(up) = upstream_ref(upstream, image) else {
             return Got::Failed(Failure::Nowhere, "not a registry".into());
         };
-        match self.client(proxy) {
+        match self.client(proxy, upstream) {
             Ok(c) => got(c.ask_manifest(&up, reference, Some(within))),
             Err(e) => Got::Failed(Failure::Here, e),
         }
@@ -99,7 +104,7 @@ impl Upstream for Registries {
 
     fn blob(
         &self,
-        proxy: &str,
+        proxy: i64,
         upstream: &str,
         image: &str,
         digest: &str,
@@ -108,9 +113,31 @@ impl Upstream for Registries {
         let Some(up) = upstream_ref(upstream, image) else {
             return Ok(Got::Failed(Failure::Nowhere, "not a registry".into()));
         };
-        Ok(match self.client(proxy) {
+        Ok(match self.client(proxy, upstream) {
             Ok(c) => got(c.ask_blob(&up, digest, &mut w)?),
             Err(e) => Got::Failed(Failure::Here, e),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client is kept for each proxy and upstream (A20): asked again,
+    /// the same one, its tokens with it; for another upstream of the
+    /// proxy, or another proxy, a new one, whose tokens are its own. The
+    /// proxy's client of an upstream it no longer has is dropped.
+    #[test]
+    fn oci_upstream_clients_by_proxy_and_upstream() {
+        let r = Registries::default();
+        let a = r.client(1, "http://a.test/x").unwrap();
+        assert!(Arc::ptr_eq(&a, &r.client(1, "http://a.test/x").unwrap()));
+        let other = r.client(2, "http://a.test/x").unwrap();
+        assert!(!Arc::ptr_eq(&a, &other));
+        let b = r.client(1, "http://b.test/x").unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &r.client(1, "http://a.test/x").unwrap()));
+        assert_eq!(r.clients.lock().unwrap().len(), 2);
     }
 }
