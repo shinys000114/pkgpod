@@ -11507,7 +11507,7 @@ fn no_repository_headers() {
         "-f",
         "files",
         "-s",
-        "public=false",
+        "visibility=private",
     ])
     .unwrap();
     s.cli(&[
@@ -11517,11 +11517,19 @@ fn no_repository_headers() {
         "-f",
         "nuget",
         "-s",
-        "public=false",
+        "visibility=private",
     ])
     .unwrap();
-    s.cli(&["repo", "create", "open", "-f", "nuget", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "open",
+        "-f",
+        "nuget",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     // A key that may read another feed only: no role on `feed`.
     let key = s
         .cli(&["token", "create", "other", "--repos", "open"])
@@ -29806,8 +29814,16 @@ fn npm_audit_slow() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let s = Server::start();
-    s.cli(&["repo", "create", "na", "-f", "npm", "-s", "public=true"])
-        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "na",
+        "-f",
+        "npm",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -29819,7 +29835,7 @@ fn npm_audit_slow() {
         "-s",
         "members=na",
         "-s",
-        "public=true",
+        "visibility=public",
     ])
     .unwrap();
     for r in ["na", "ng"] {
