@@ -224,12 +224,8 @@ pub(crate) async fn schedules_pause(
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
     let req = api::SettingsReq {
-        downloads_days: None,
-        syncs_per_storage: None,
-        jobs_days: None,
         schedules_paused: Some(form_get(&form, "paused") == "true"),
-        console_url: None,
-        ci_action: None,
+        ..Default::default()
     };
     match api::settings_patch(State(app), v.who(), Json(req)).await {
         Ok(_) => refresh(),
@@ -618,9 +614,7 @@ pub(crate) async fn settings_save_server(
         downloads_days: days,
         syncs_per_storage: syncs,
         jobs_days: jobs,
-        schedules_paused: None,
-        console_url: None,
-        ci_action: None,
+        ..Default::default()
     };
     match api::settings_patch(State(app), v.who(), Json(req)).await {
         Ok(Json(r)) => msg(
@@ -664,12 +658,9 @@ pub(crate) async fn settings_save_ci(
             .then(|| form_get(&form, k).to_string())
     };
     let req = api::SettingsReq {
-        downloads_days: None,
-        syncs_per_storage: None,
-        jobs_days: None,
-        schedules_paused: None,
         console_url: sent("console_url"),
         ci_action: sent("ci_action"),
+        ..Default::default()
     };
     match api::settings_patch(State(app), v.who(), Json(req)).await {
         Ok(_) => refresh(),

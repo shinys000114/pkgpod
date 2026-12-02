@@ -155,6 +155,9 @@ pub struct App {
     pub stats: stats::Stats,
     /// Trusted publishing: issuers' keys, tokens exchanged.
     pub oidc: oidc::Verifier,
+    /// What fetches from elsewhere go out by, and its generation
+    /// ([`App::egress_now`]).
+    egress: RwLock<(u64, Arc<pkgpod_net::Egress>)>,
     /// When this process opened the data (seconds).
     pub started: i64,
     /// Repositories' names: held alone while a repository is made or
@@ -267,6 +270,7 @@ impl App {
             );
         }
         listeners::ensure_default(&db)?;
+        let egress = crate::ops::egress::load(&db)?;
         Ok(Arc::new(App {
             cfg,
             db,
@@ -285,6 +289,7 @@ impl App {
             resigner: resign::Resigner::default(),
             stats: stats::Stats::default(),
             oidc: oidc::Verifier::default(),
+            egress: RwLock::new((0, Arc::new(egress))),
             started: pkgpod_base::now(),
             names: RwLock::new(()),
             changing: (Mutex::new(HashSet::new()), Condvar::new()),
@@ -300,6 +305,32 @@ impl App {
             #[cfg(test)]
             cache_read: Mutex::new(None),
         }))
+    }
+
+    /// What fetches from elsewhere go out by: the one Egress, made from
+    /// the server settings `upstream_allow` and `egress_proxy`
+    /// ([`ops::egress`]) as the data is opened and each time one of them
+    /// is set.
+    pub fn egress(&self) -> Arc<pkgpod_net::Egress> {
+        self.egress_now().1
+    }
+
+    /// [`App::egress`] and its generation, raised each time it is made
+    /// again: what was made of an older one (a client) is to be made
+    /// again of this one.
+    pub fn egress_now(&self) -> (u64, Arc<pkgpod_net::Egress>) {
+        let e = self.egress.read().unwrap_or_else(|e| e.into_inner());
+        (e.0, e.1.clone())
+    }
+
+    /// Makes [`App::egress`] again of the settings stored now, after a
+    /// change of them is written. They are read under its lock: of two
+    /// changes, what the later one reads holds both.
+    pub(crate) fn egress_changed(&self) -> Result<()> {
+        let mut e = self.egress.write().unwrap_or_else(|e| e.into_inner());
+        let made = Arc::new(ops::egress::load(&self.db)?);
+        *e = (e.0 + 1, made);
+        Ok(())
     }
 
     /// The cache, of the engine's generation now.

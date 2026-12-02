@@ -879,6 +879,8 @@ pub(crate) async fn cache_change(
 }
 
 fn settings_json(app: &App) -> Value {
+    // What fetches go out by now: the settings as read.
+    let egress = app.egress();
     json!({
         "downloads_days": crate::serving::stats::days_kept(app),
         "syncs_per_storage": crate::jobs::syncs_per_storage(app),
@@ -886,6 +888,8 @@ fn settings_json(app: &App) -> Value {
         "schedules_paused": crate::jobs::schedules_paused(app),
         "console_url": crate::ops::cli_dl::console_url(app),
         "ci_action": crate::ops::cli_dl::ci_action(app),
+        "upstream_allow": egress.allow().items(),
+        "egress_proxy": egress.proxy().map(ToString::to_string),
     })
 }
 
@@ -905,7 +909,7 @@ pub(crate) async fn settings_get(State(app): St, Who(c): Who) -> Result<Json<Val
     Ok(Json(settings_json(&app)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SettingsReq {
     #[serde(default)]
@@ -922,6 +926,12 @@ pub(crate) struct SettingsReq {
     /// "" clears it.
     #[serde(default)]
     pub(crate) ci_action: Option<String>,
+    /// No item clears it.
+    #[serde(default)]
+    pub(crate) upstream_allow: Option<Vec<String>>,
+    /// "" clears it.
+    #[serde(default)]
+    pub(crate) egress_proxy: Option<String>,
 }
 
 pub(crate) async fn settings_patch(
@@ -975,6 +985,11 @@ pub(crate) async fn settings_patch(
                 &req.ci_action,
                 crate::ops::cli_dl::check_ci_action,
             ),
+            (
+                crate::ops::egress::EGRESS_PROXY,
+                &req.egress_proxy,
+                crate::ops::egress::check_proxy,
+            ),
         ] {
             let Some(v) = v else { continue };
             let v = if v.trim().is_empty() {
@@ -982,6 +997,11 @@ pub(crate) async fn settings_patch(
             } else {
                 Some(check(v)?)
             };
+            set.push((name, format!("{name}={}", v.as_deref().unwrap_or("")), v));
+        }
+        if let Some(items) = &req.upstream_allow {
+            let name = crate::ops::egress::UPSTREAM_ALLOW;
+            let v = crate::ops::egress::check_allow(items.iter().map(String::as_str))?;
             set.push((name, format!("{name}={}", v.as_deref().unwrap_or("")), v));
         }
         if let Some(p) = req.schedules_paused {
@@ -1000,6 +1020,9 @@ pub(crate) async fn settings_patch(
         })?;
         for (_, detail, _) in &set {
             app.auth.audit(c.name(), "settings", "", detail);
+        }
+        if req.upstream_allow.is_some() || req.egress_proxy.is_some() {
+            app.egress_changed()?;
         }
         if let Some(d) = req.downloads_days {
             crate::serving::stats::days_changed(app, old_days, d)?;

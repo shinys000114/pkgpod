@@ -2740,6 +2740,7 @@ dependencies = [
  "pkgpod-ipk",
  "pkgpod-maven",
  "pkgpod-mirror",
+ "pkgpod-net",
  "pkgpod-npm",
  "pkgpod-nuget",
  "pkgpod-oci",

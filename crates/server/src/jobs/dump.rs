@@ -844,7 +844,8 @@ pub(super) mod tests {
     /// with a pinned file and a miss.
     pub(super) fn seed(app: &App, d: &Path) -> Seeded {
         // A second storage, a user in a team with grants, a token, a
-        // trust rule without a user, a webhook, a page, a key.
+        // trust rule without a user, a webhook, a page, what fetches may
+        // reach, a key.
         let slow = d.join("slow");
         std::fs::create_dir_all(&slow).unwrap();
         app.engine.set_storage("slow", &slow).unwrap();
@@ -872,7 +873,10 @@ pub(super) mod tests {
                      INSERT INTO host_pages (host, title, header, footer, updated, actor)
                        VALUES ('pkgs.example.invalid', 'Packages', '# Hello', '', 3, 'admin');
                      INSERT INTO downloads (repo, day, name, version, n) VALUES ('tree', 20000, 'c.txt', '', 4);
-                     INSERT INTO audit (time, actor, action, target, detail) VALUES (5, 'admin', 'test', 'x', '');",
+                     INSERT INTO audit (time, actor, action, target, detail) VALUES (5, 'admin', 'test', 'x', '');
+                     INSERT INTO settings (name, value) VALUES
+                       ('upstream_allow', '*.corp.example.invalid, 10.20.0.0/16'),
+                       ('egress_proxy', 'http://proxy.example.invalid:3128/');",
                 )
             })
             .unwrap();

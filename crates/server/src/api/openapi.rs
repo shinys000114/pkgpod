@@ -557,6 +557,14 @@ fn schemas() -> Value {
                         "ci_action",
                         json!({"type": ["string", "null"], "description": "Where the pkgpod GitHub action is (owner/repository@ref), for the CI examples. \"\" clears it."}),
                     ),
+                    (
+                        "upstream_allow",
+                        json!({"type": "array", "items": {"type": "string"}, "description": "Host names (mirror.lan), every name under one (*.corp.example), networks (10.20.0.0/16) and addresses (10.20.0.5) every fetch from elsewhere may reach, whoever set the address; a cloud metadata service's address only when it is listed itself. In their normal form; no item clears it."}),
+                    ),
+                    (
+                        "egress_proxy",
+                        json!({"type": ["string", "null"], "description": "The http(s) proxy every HTTP fetch from elsewhere goes through (http://proxy.lan:3128/); HTTP(S)_PROXY in the server's environment are never used. The proxy resolves names, so the reach of a fetch is then checked by its host name only. \"\" clears it."}),
+                    ),
                 ],
                 &[],
             ),

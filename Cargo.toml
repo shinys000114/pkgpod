@@ -11,6 +11,7 @@ repository = "https://github.com/shinys000114/pkgpod"
 
 [workspace.dependencies]
 pkgpod-base = { path = "crates/core/base" }
+pkgpod-net = { path = "crates/core/net" }
 pkgpod-engine = { path = "crates/core/engine" }
 pkgpod-proto = { path = "crates/core/proto" }
 pkgpod-deb = { path = "crates/formats/deb" }

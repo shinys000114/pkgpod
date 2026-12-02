@@ -27,6 +27,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{FORMAT, copy_files, io};
+use crate::ops::egress::{EGRESS_PROXY, UPSTREAM_ALLOW};
 use crate::{App, Error, Result};
 
 #[derive(Debug, Clone, Default)]
@@ -78,6 +79,8 @@ const SETTINGS: &[&str] = &[
     crate::ops::cli_dl::CONSOLE_URL,
     crate::ops::cli_dl::CI_ACTION,
     crate::console::login::LOGGED_IN,
+    UPSTREAM_ALLOW,
+    EGRESS_PROXY,
 ];
 /// Settings the new data makes for itself.
 const SETTINGS_ANEW: &[&str] = &["listeners_initialized", "webhooks.cursor"];
@@ -294,6 +297,7 @@ pub fn import(
     let any_admin = users.iter().any(|u| u["admin"].as_i64() == Some(1));
     let downloads = read_lines(&from.join("downloads.jsonl"))?;
     let mut unknown = Vec::new();
+    let mut refused = Vec::new();
     app.db.write(|tx| {
         for u in users {
             tx.execute(
@@ -354,10 +358,23 @@ pub fn import(
             let name = text(s, "name")?;
             let carried = SETTINGS.contains(&name)
                 || (name == crate::serving::stats::SINCE && !downloads.is_empty());
+            let mut value = sql(s.get("value"));
+            // What fetches may reach is read again, as this build reads it.
+            if [UPSTREAM_ALLOW, EGRESS_PROXY].contains(&name) {
+                let v = s.get("value").and_then(Value::as_str).unwrap_or("");
+                match crate::ops::egress::normal(name, v) {
+                    Ok(Some(v)) => value = rusqlite::types::Value::Text(v),
+                    Ok(None) => continue,
+                    Err(e) => {
+                        refused.push(format!("{e}; the setting is left out"));
+                        continue;
+                    }
+                }
+            }
             if carried {
                 tx.execute(
                     "INSERT OR REPLACE INTO settings (name, value) VALUES (?1, ?2)",
-                    rusqlite::params![name, sql(s.get("value"))],
+                    rusqlite::params![name, value],
                 )?;
             } else if !SETTINGS_ANEW.contains(&name) && name != crate::serving::stats::SINCE {
                 unknown.push(name.to_string());
@@ -384,6 +401,7 @@ pub fn import(
             "setting {n} is not one this pkgpod knows: left out"
         ));
     }
+    rep.warnings.extend(refused);
     if named_admin || any_admin {
         let pw = app.cfg.data_dir.join("admin-password");
         match std::fs::remove_file(&pw) {
@@ -871,6 +889,42 @@ mod tests {
         export(&old, &dump2, all(), &mut |_| {}).unwrap();
         let e = import(&new, &dump2, &ImportOptions::default(), &mut |_| {}).unwrap_err();
         assert!(e.to_string().contains("--storage inside=PATH"), "{e}");
+    }
+
+    /// What fetches may reach comes over read again by this build: a
+    /// value it refuses is left out, and said.
+    #[test]
+    fn egress_settings_of_a_dump_are_read_again() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        let set = |n, v| crate::auth::keys::set_setting(&old.db, n, Some(v)).unwrap();
+        // As a build that read them stored them.
+        set(UPSTREAM_ALLOW, "mirror.lan, 10.0.0.1/8");
+        set(EGRESS_PROXY, "HTTP://Proxy.Example.org:3128");
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &dump, &ImportOptions::default(), &mut |_| {}).unwrap();
+        let said: Vec<&String> = rep
+            .warnings
+            .iter()
+            .filter(|w| w.contains("setting"))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "\"10.0.0.1/8\" in upstream_allow: the address has bits set past the prefix; \
+              the setting is left out"
+            ],
+            "{:?}",
+            rep.warnings
+        );
+        let get = |n| crate::auth::keys::get_setting(&new.db, n).unwrap();
+        assert_eq!(get(UPSTREAM_ALLOW), None);
+        assert_eq!(
+            get(EGRESS_PROXY).as_deref(),
+            Some("http://proxy.example.org:3128/")
+        );
     }
 
     /// Each repository's visibility goes into its repo.json and comes
