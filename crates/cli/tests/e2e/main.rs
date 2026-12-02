@@ -26,6 +26,7 @@ mod go;
 mod groups;
 mod helm;
 mod jobs;
+mod labels;
 mod logins;
 mod maven;
 mod npm;

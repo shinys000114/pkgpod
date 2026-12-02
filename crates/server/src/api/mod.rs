@@ -2000,15 +2000,18 @@ pub(crate) async fn label(
             Some(v) => Some(app.engine.resolve(&repo, v)?.seq),
             None => None,
         };
-        let v = app
-            .engine
-            .label(&repo, &req.name, seq, &req.note, req.force, c.name())?;
-        app.auth.audit(
-            c.name(),
-            "label",
-            &repo,
-            &format!("{} -> {}", req.name, v.seq),
-        );
+        let (v, changed) =
+            app.engine
+                .label_changed(&repo, &req.name, seq, &req.note, req.force, c.name())?;
+        // A forced move onto the version it names already: no row.
+        if changed {
+            app.auth.audit(
+                c.name(),
+                "label",
+                &repo,
+                &format!("{} -> {}", req.name, v.seq),
+            );
+        }
         Ok(Json(json!(v)))
     })
     .await
