@@ -16,6 +16,8 @@ Each version publishes:
 key.asc                                  the key repomd.xml is signed with
 ```
 
+A group is never named `key.asc`, the key's name.
+
 Packages are served as uploaded: signing them is the builder's
 (`rpmsign`). dnf checks the repodata's signature with
 `repo_gpgcheck=1`.

@@ -163,9 +163,11 @@ fn segment_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._+-~^".contains(&b))
 }
 
-/// A group name: lower case letters, digits, `._-`.
+/// A group name: lower case letters, digits, `._-`; not `key.asc`,
+/// which the served tree's key is.
 pub fn check_group(g: &str) -> Result<()> {
     if segment_ok(g)
+        && g != "key.asc"
         && g.bytes()
             .all(|b| !b.is_ascii_uppercase() && b != b'+' && b != b'~' && b != b'^')
     {
@@ -879,6 +881,14 @@ mod tests {
     }
 
     /// As createrepo_c wrote them for the fixtures (but the file time).
+    /// A group is never named as the key, which would take its place in
+    /// the served tree (its packages and repodata gone).
+    #[test]
+    fn rpm_bug_key_name_is_no_group() {
+        assert!(check_group("key.asc").is_err());
+        assert!(check_group("key.ascx").is_ok() && check_group("el9").is_ok());
+    }
+
     #[test]
     fn parts_as_createrepo_makes_them() {
         let p = read(&fixture("tool-rpm-0.1-1.x86_64.rpm"), 1795498894).unwrap();
