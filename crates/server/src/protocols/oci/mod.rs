@@ -133,13 +133,8 @@ mod tests {
     fn table(routes: &[(&str, &str)], unrouted: &[&str], oci: &[&str]) -> crate::routes::Table {
         let mut t = crate::routes::Table::default();
         for (u, repo) in routes {
-            let (scheme, host, prefix) = crate::routes::parse_url(u).unwrap();
-            t.routes.push(crate::routes::Route {
-                scheme,
-                host,
-                prefix,
-                repo: repo.to_string(),
-            });
+            let at = crate::routes::ServedAt::parse(u, repo).unwrap();
+            t.routes.push(at);
         }
         t.unrouted = unrouted.iter().map(|s| s.to_string()).collect();
         t.oci = oci.iter().map(|s| s.to_string()).collect();

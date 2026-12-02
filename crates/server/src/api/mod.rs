@@ -201,7 +201,8 @@ impl App {
         };
         let table = self.routes()?;
         for u in &list {
-            crate::routes::parse_url(u).map_err(Error::Invalid)?;
+            crate::routes::ServedAt::parse(u, repo)
+                .map_err(|e| Error::Invalid(format!("setting urls: {e}")))?;
             if let Some(other) = table.taken(u, repo) {
                 return Err(Error::Conflict(format!(
                     "{u} is already the address of {other}"

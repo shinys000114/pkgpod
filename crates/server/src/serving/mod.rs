@@ -51,7 +51,7 @@ use pkgpod_proto::cache::{self, Class};
 use pkgpod_proto::route::Label;
 
 use crate::auth::{Caller, Role};
-use crate::routes::{Hit, Route};
+use crate::routes::{Hit, ServedAt};
 use crate::{App, Error};
 
 pub fn router(app: Arc<App>) -> Router {
@@ -141,7 +141,7 @@ pub fn html(s: &str) -> String {
 /// the host asked and the repository's path. For URLs a registry hands
 /// its clients (npm tarballs, cargo's index and downloads).
 pub(crate) fn client_base(
-    route: Option<&Route>,
+    route: Option<&ServedAt>,
     host: &str,
     base: &[String],
     req: &Request,
@@ -870,7 +870,7 @@ pub(crate) struct At {
     pub caller: Caller,
     pub rel: Vec<String>,
     pub base: Vec<String>,
-    pub route: Option<Route>,
+    pub route: Option<ServedAt>,
     pub host: String,
     pub raw_path: String,
     /// The version the request is answered from: the current one, or

@@ -152,11 +152,11 @@ pub fn list(app: &App) -> Result<Vec<Value>> {
     for r in &table.routes {
         let e = hosts
             .entry(r.host.clone())
-            .or_insert_with(|| (format!("{}://{}/", r.scheme, r.host), Vec::new(), None));
+            .or_insert_with(|| (format!("{}://{}/", r.scheme(), r.host), Vec::new(), None));
         if !e.1.contains(&r.repo) {
             e.1.push(r.repo.clone());
         }
-        if r.prefix.is_empty() {
+        if r.prefix().is_empty() {
             e.2 = Some(r.repo.clone());
         }
     }
@@ -189,10 +189,7 @@ pub fn list(app: &App) -> Result<Vec<Value>> {
             .routes
             .iter()
             .find(|r| r.host == crate::routes::host_name(&p.host))
-            .map_or_else(
-                || listener_scheme(&listeners, &p.host),
-                |r| r.scheme.as_str(),
-            );
+            .map_or_else(|| listener_scheme(&listeners, &p.host), |r| r.scheme());
         let (repos, root) = match table.route(&p.host, &[]) {
             Hit::Repo { repo, .. } => (vec![repo.clone()], Some(repo)),
             Hit::Index(l) => {
@@ -335,7 +332,8 @@ fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Ve
         let mut urls = r.setting_list("urls");
         let here = crate::routes::host_name(host).to_ascii_lowercase();
         urls.sort_by_key(|u| {
-            !crate::routes::parse_url(u).is_ok_and(|(_, h, _)| crate::routes::host_name(&h) == here)
+            !crate::routes::ServedAt::parse(u, &r.name)
+                .is_ok_and(|a| crate::routes::host_name(&a.host) == here)
         });
         let uses = crate::console::use_lines(app, caller, r, &urls, host, "")
             .into_iter()

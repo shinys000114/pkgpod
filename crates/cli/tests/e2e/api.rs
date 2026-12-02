@@ -1589,15 +1589,15 @@ fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
     let e = s
         .cli(&["repo", "set", "fp", "urls=https://files.example.org/@x/"])
         .unwrap_err();
-    assert!(e.contains("'@...'"), "{e}");
+    assert!(e.contains("'@…'"), "{e}");
     let e = s
         .cli(&["gc", "--grace-hours", "3000000000000000"])
         .unwrap_err();
     assert!(e.contains("at most"), "{e}");
 }
 
-/// A repository's addresses (a mirror's source, a proxy's upstream)
-/// are kept in their normal form, which is what `repo
+/// A repository's addresses (a mirror's source, a proxy's upstream,
+/// its own urls) are kept in their normal form, which is what `repo
 /// show` gives back and what is fetched from or served at; the same
 /// address written another way is no change of it (a proxy's upstream
 /// stays the same upstream, its cache with it).
@@ -1623,6 +1623,9 @@ fn addr_setting_kept_in_normal_form() {
         settings("fm")["source"],
         "rsync://files.example.org/tools/a/"
     );
+    s.cli(&["repo", "set", "fm", "urls=HTTP://Pkgs.Test:80/tools"])
+        .unwrap();
+    assert_eq!(settings("fm")["urls"], json!(["http://pkgs.test/tools/"]));
     // An OCI proxy's default, Docker Hub, by its registry's address.
     s.mkrepo("hub -f oci -k proxy");
     assert_eq!(settings("hub")["upstream"], "https://registry-1.docker.io");

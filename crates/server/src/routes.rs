@@ -9,95 +9,69 @@
 
 use std::collections::BTreeSet;
 
+use pkgpod_base::addr::{AddrError, Address, HttpAddr, Use};
+use pkgpod_base::percent::percent_decode;
 use pkgpod_engine::RepoInfo;
 
 use crate::registry::{HostClaim, Registry};
 
-/// One address of a repository.
+/// One address of a repository: where it is served, as its `urls`
+/// setting has it, parsed ([`Use::Served`]).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Route {
-    pub scheme: String,
-    /// Lowercase host, with `:port` if the address names one.
+pub struct ServedAt {
+    /// The address, which ends with `/`.
+    pub at: HttpAddr,
+    /// Lowercase host, with `:port` if the address names one other than
+    /// its scheme's default: what a request's `Host` is matched with.
     pub host: String,
-    /// Path segments of the prefix.
-    pub prefix: Vec<String>,
+    /// The path's segments %-decoded, as a request's are.
+    prefix: Vec<String>,
     pub repo: String,
 }
 
-impl Route {
+impl ServedAt {
+    /// Reads `u`, one of `repo`'s own addresses.
+    pub fn parse(u: &str, repo: &str) -> Result<ServedAt, AddrError> {
+        let Address::Http(at) = Address::parse(u.trim(), Use::Served)? else {
+            unreachable!("a served address is http(s)");
+        };
+        let o = at.origin();
+        let host = if o.port() == if o.secure() { 443 } else { 80 } {
+            o.host().to_string()
+        } else {
+            format!("{}:{}", o.host(), o.port())
+        };
+        let prefix = at
+            .segments()
+            .iter()
+            .map(|x| String::from_utf8(percent_decode(x)).unwrap_or_else(|_| x.clone()))
+            .collect();
+        Ok(ServedAt {
+            at,
+            host,
+            prefix,
+            repo: repo.to_string(),
+        })
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        if self.at.secure() { "https" } else { "http" }
+    }
+
+    /// The path's segments, as requests' are read (%-decoded).
+    pub fn prefix(&self) -> &[String] {
+        &self.prefix
+    }
+
     /// The address as a URL, ending with `/`.
     pub fn url(&self) -> String {
-        let mut s = format!("{}://{}/", self.scheme, self.host);
-        for p in &self.prefix {
-            s.push_str(p);
-            s.push('/');
-        }
-        s
+        self.at.to_string()
     }
-}
-
-/// Parses `scheme://host[:port]/path`, one of a repository's own
-/// addresses.
-pub fn parse_url(u: &str) -> Result<(String, String, Vec<String>), String> {
-    parse(u, true)
-}
-
-/// Parses a proxy's upstream as [`parse_url`] does, but a segment of
-/// its path may start with '@' (npm scopes, a directory named @latest):
-/// only at a repository's own addresses does '@label' pick a version.
-pub fn parse_upstream(u: &str) -> Result<(String, String, Vec<String>), String> {
-    parse(u, false)
-}
-
-fn parse(u: &str, own: bool) -> Result<(String, String, Vec<String>), String> {
-    // Before any error that echoes the address, a user or a password
-    // however it is written (http:///u:p@h/ has no host here).
-    if pkgpod_engine::settings::has_credentials(u, false) {
-        return Err("an address takes no user or password".into());
-    }
-    let (scheme, rest) = u
-        .split_once("://")
-        .ok_or_else(|| format!("{u:?}: an address is scheme://host/path"))?;
-    let (host, path) = match rest.split_once('/') {
-        Some((h, p)) => (h, p),
-        None => (rest, ""),
-    };
-    if scheme.contains('@') || host.contains('@') {
-        // Before any error that echoes the address: what is before the
-        // @ may be a password (a registry named by its host may have a
-        // :// further on: u:p@ghcr.io/x://y).
-        return Err("an address takes no user or password".into());
-    }
-    if scheme != "http" && scheme != "https" {
-        return Err(format!("{u:?}: use http:// or https://"));
-    }
-    if host.is_empty() || host.contains(['?', '#', ' ']) {
-        return Err(format!("{u:?}: no host"));
-    }
-    if path.contains(['?', '#']) {
-        return Err(format!("{u:?}: no query or fragment in an address"));
-    }
-    let prefix: Vec<String> = path
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
-    if prefix
-        .iter()
-        .any(|s| s == "." || s == ".." || (own && s.starts_with('@')))
-    {
-        return Err(if own {
-            format!("{u:?}: the path may not contain '.', '..' or '@...'")
-        } else {
-            format!("{u:?}: the path may not contain '.' or '..'")
-        });
-    }
-    Ok((scheme.to_string(), host.to_ascii_lowercase(), prefix))
 }
 
 #[derive(Debug, Default)]
 pub struct Table {
-    pub routes: Vec<Route>,
+    pub routes: Vec<ServedAt>,
     /// Repositories without addresses.
     pub unrouted: BTreeSet<String>,
     /// OCI repositories (reached through `/v2/` at a host root).
@@ -116,7 +90,7 @@ pub enum Hit {
         repo: String,
         rel: Vec<String>,
         base: Vec<String>,
-        route: Option<Route>,
+        route: Option<ServedAt>,
     },
     /// The root of a host (or of a listener without routes), or a
     /// shared prefix: the repositories there.
@@ -185,16 +159,10 @@ impl Table {
                 t.unrouted.insert(r.name.clone());
                 continue;
             }
-            for u in urls {
-                if let Ok((scheme, host, prefix)) = parse_url(&u) {
-                    t.routes.push(Route {
-                        scheme,
-                        host,
-                        prefix,
-                        repo: r.name.clone(),
-                    });
-                }
-            }
+            // Kept in their normal form: one that does not read is
+            // none.
+            t.routes
+                .extend(urls.iter().filter_map(|u| ServedAt::parse(u, &r.name).ok()));
         }
         t
     }
@@ -213,16 +181,16 @@ impl Table {
                 format!("/{}/", segs.join("/"))
             }
         };
-        let mut routed: Vec<&Route> = self
+        let mut routed: Vec<&ServedAt> = self
             .routes
             .iter()
             .filter(|r| self.terraform.contains(&r.repo) && host_matches(&r.host, &host))
             .collect();
-        routed.sort_by_key(|r| r.prefix.len());
+        routed.sort_by_key(|r| r.prefix().len());
         let unrouted = self.unrouted.iter().filter(|r| self.terraform.contains(*r));
         routed
             .into_iter()
-            .map(|r| (r.repo.clone(), path(&r.prefix)))
+            .map(|r| (r.repo.clone(), path(r.at.segments())))
             .chain(unrouted.map(|r| (r.clone(), path(std::slice::from_ref(r)))))
             .collect()
     }
@@ -230,12 +198,12 @@ impl Table {
     /// Another repository already has this address (a host without a
     /// port is that host on every port).
     pub fn taken(&self, url: &str, by_other_than: &str) -> Option<String> {
-        let (_, host, prefix) = parse_url(url).ok()?;
+        let at = ServedAt::parse(url, by_other_than).ok()?;
         self.routes
             .iter()
             .find(|r| {
-                (host_matches(&r.host, &host) || host_matches(&host, &r.host))
-                    && r.prefix == prefix
+                (host_matches(&r.host, &at.host) || host_matches(&at.host, &r.host))
+                    && r.prefix() == at.prefix()
                     && r.repo != by_other_than
             })
             .map(|r| r.repo.clone())
@@ -275,10 +243,10 @@ impl Table {
             .routes
             .iter()
             .filter(|r| self.oci.contains(&r.repo) && host_matches(&r.host, &host))
-            .filter(|r| name.len() > r.prefix.len() && name[..r.prefix.len()] == r.prefix[..])
-            .max_by_key(|r| r.prefix.len());
+            .filter(|r| name.len() > r.prefix().len() && name[..r.prefix().len()] == r.prefix()[..])
+            .max_by_key(|r| r.prefix().len());
         if let Some(r) = best {
-            return Some((r.repo.clone(), name[r.prefix.len()..].join("/")));
+            return Some((r.repo.clone(), name[r.prefix().len()..].join("/")));
         }
         let first = name.first()?;
         (name.len() > 1 && self.unrouted.contains(first) && self.oci.contains(first))
@@ -287,20 +255,22 @@ impl Table {
 
     pub fn route(&self, host: &str, path: &[String]) -> Hit {
         let host = host.to_ascii_lowercase();
-        let on_host: Vec<&Route> = self
+        let on_host: Vec<&ServedAt> = self
             .routes
             .iter()
             .filter(|r| host_matches(&r.host, &host))
             .collect();
         let best = on_host
             .iter()
-            .filter(|r| path.len() >= r.prefix.len() && path[..r.prefix.len()] == r.prefix[..])
-            .max_by_key(|r| r.prefix.len());
+            .filter(|r| {
+                path.len() >= r.prefix().len() && path[..r.prefix().len()] == r.prefix()[..]
+            })
+            .max_by_key(|r| r.prefix().len());
         if let Some(r) = best {
             return Hit::Repo {
                 repo: r.repo.clone(),
-                rel: path[r.prefix.len()..].to_vec(),
-                base: r.prefix.clone(),
+                rel: path[r.prefix().len()..].to_vec(),
+                base: r.prefix().to_vec(),
                 route: Some((*r).clone()),
             };
         }
@@ -317,7 +287,7 @@ impl Table {
         if path.is_empty() {
             let mut here: Vec<(String, String)> = on_host
                 .iter()
-                .filter_map(|r| r.prefix.first().map(|p| (p.clone(), r.repo.clone())))
+                .filter_map(|r| r.prefix().first().map(|p| (p.clone(), r.repo.clone())))
                 .collect();
             here.sort();
             here.dedup();
@@ -325,7 +295,7 @@ impl Table {
             let unrouted = self
                 .unrouted
                 .iter()
-                .filter(|u| !on_host.iter().any(|r| r.prefix == [u.as_str()]))
+                .filter(|u| !on_host.iter().any(|r| r.prefix() == [u.as_str()]))
                 .map(|u| (u.clone(), u.clone()))
                 .collect();
             return Hit::Index(Listing { here, unrouted });
@@ -334,8 +304,8 @@ impl Table {
         // a listing of what lies below, if anything.
         let below: Vec<(String, String)> = on_host
             .iter()
-            .filter(|r| r.prefix.len() > path.len() && r.prefix[..path.len()] == path[..])
-            .map(|r| (r.prefix[path.len()].clone(), r.repo.clone()))
+            .filter(|r| r.prefix().len() > path.len() && r.prefix()[..path.len()] == path[..])
+            .map(|r| (r.prefix()[path.len()].clone(), r.repo.clone()))
             .collect();
         if !below.is_empty() {
             return Hit::Index(Listing {
@@ -354,13 +324,7 @@ mod tests {
     fn t(routes: &[(&str, &str)], unrouted: &[&str]) -> Table {
         let mut t = Table::default();
         for (u, r) in routes {
-            let (scheme, host, prefix) = parse_url(u).unwrap();
-            t.routes.push(Route {
-                scheme,
-                host,
-                prefix,
-                repo: r.to_string(),
-            });
+            t.routes.push(ServedAt::parse(u, r).unwrap());
         }
         t.unrouted = unrouted.iter().map(|s| s.to_string()).collect();
         t
@@ -497,8 +461,49 @@ mod tests {
         );
     }
 
+    /// A repository's own address is parsed as one: its normal form
+    /// (the host's case, a default port, the final `/`), and what an
+    /// address may not be is refused, a password without being quoted.
     #[test]
-    fn bad_urls() {
+    fn addr_setting_served_at() {
+        let at = ServedAt::parse("HTTPS://PPA.Example.org:443/a/b", "ppa").unwrap();
+        assert_eq!(
+            (
+                at.scheme(),
+                at.host.as_str(),
+                at.prefix(),
+                at.url().as_str()
+            ),
+            (
+                "https",
+                "ppa.example.org",
+                &["a".to_string(), "b".to_string()][..],
+                "https://ppa.example.org/a/b/"
+            )
+        );
+        let at = ServedAt::parse("http://10.0.0.8:18082", "ported").unwrap();
+        assert_eq!(
+            (at.host.as_str(), at.url().as_str()),
+            ("10.0.0.8:18082", "http://10.0.0.8:18082/")
+        );
+        let at = ServedAt::parse("http://[::1]:8080/x/", "v6").unwrap();
+        assert_eq!(at.host, "[::1]:8080");
+        // Its path is matched as requests' are read, %-decoded, and
+        // written as the address has it.
+        let at = ServedAt::parse("http://h.example.org/a%20b/%C3%A4", "sp").unwrap();
+        assert_eq!(at.prefix(), ["a b", "ä"]);
+        assert_eq!(at.url(), "http://h.example.org/a%20b/%C3%A4/");
+        let tab = t(&[("http://h.example.org/a%20b/", "sp")], &[]);
+        assert_eq!(
+            repo(tab.route("h.example.org", &["a b".into(), "x".into()])),
+            ("sp".into(), p("x"))
+        );
+        // A default port written is none: the address is on every port
+        // of its host, as one without is.
+        let tab = t(&[("https://h.example.org:443/x/", "x")], &[]);
+        assert_eq!(repo(tab.route("h.example.org", &p("x/a"))).0, "x");
+        assert_eq!(repo(tab.route("h.example.org:8443", &p("x/a"))).0, "x");
+        assert_eq!(tab.taken("HTTPS://H.example.org/x", "y"), Some("x".into()));
         for u in [
             "ppa.example.org",
             "ftp://x/",
@@ -507,9 +512,8 @@ mod tests {
             "https://h/@x/",
             "https://h/?q",
         ] {
-            assert!(parse_url(u).is_err(), "{u}");
+            assert!(ServedAt::parse(u, "r").is_err(), "{u}");
         }
-        assert_eq!(parse_url("https://H/a/b/").unwrap().2, ["a", "b"]);
         for u in [
             "https://user:secret@h/",
             "https://user:se#cret@h/",
@@ -518,28 +522,8 @@ mod tests {
             "http:/user:secret@h/",
             "user:secret@ghcr.io/x://y",
         ] {
-            let e = parse_url(u).unwrap_err();
-            assert!(
-                e.contains("no user or password") && !e.contains("secret"),
-                "{e}"
-            );
-            let e = parse_upstream(u).unwrap_err();
-            assert!(
-                e.contains("no user or password") && !e.contains("secret"),
-                "{e}"
-            );
-        }
-        // An upstream is not one of our addresses, where '@label' picks
-        // a version: npm scopes, a directory named @latest.
-        for u in [
-            "https://h.example.org/pub/@latest/",
-            "https://h.example.org/@scope/",
-        ] {
-            assert!(parse_url(u).is_err(), "{u}");
-            assert_eq!(parse_upstream(u).unwrap().1, "h.example.org");
-        }
-        for u in ["ftp://x/", "https:///x", "https://h/a/../b", "https://h/?q"] {
-            assert!(parse_upstream(u).is_err(), "{u}");
+            let e = ServedAt::parse(u, "r").unwrap_err().to_string();
+            assert!(!e.contains("secret"), "{e}");
         }
     }
 }
