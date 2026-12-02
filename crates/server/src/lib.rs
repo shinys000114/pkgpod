@@ -163,6 +163,11 @@ pub struct App {
     /// held ones locked.
     #[cfg(test)]
     settings_waits: Mutex<Option<Checked>>,
+    /// Tests: called with a repository's name ("" for the routes) once
+    /// what the cache is to keep of it is read, before it is kept
+    /// ([`App::keep`]).
+    #[cfg(test)]
+    cache_read: Mutex<Option<Checked>>,
 }
 
 #[cfg(test)]
@@ -191,6 +196,9 @@ impl Drop for SettingsHeld<'_> {
     }
 }
 
+/// What serving requests looked up, of one generation of the engine's
+/// (emptied when it changes: [`App::cache`]); what a read found is kept
+/// only if the generation did not change while it read ([`App::keep`]).
 #[derive(Default)]
 struct Cache {
     generation: u64,
@@ -267,9 +275,12 @@ impl App {
             settings_read: Mutex::new(None),
             #[cfg(test)]
             settings_waits: Mutex::new(None),
+            #[cfg(test)]
+            cache_read: Mutex::new(None),
         }))
     }
 
+    /// The cache, of the engine's generation now.
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let g = self.engine.generation();
@@ -282,12 +293,41 @@ impl App {
         c
     }
 
-    pub fn routes(&self) -> Result<Arc<routes::Table>> {
-        if let Some(t) = &self.cache().routes {
-            return Ok(t.clone());
+    /// Keeps in the cache, by `put`, what was read from the engine since
+    /// generation `g` began ([`Cache::generation`] as the read started):
+    /// only if the generation is still `g`. A change bumps the generation
+    /// once it is written, so what a read found before a write it missed
+    /// is never kept for the generation after that write.
+    fn keep(&self, g: u64, what: &str, put: impl FnOnce(&mut Cache)) {
+        #[cfg(test)]
+        {
+            let f = self
+                .cache_read
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(f) = f {
+                f(what)
+            }
         }
+        #[cfg(not(test))]
+        let _ = what;
+        let mut c = self.cache();
+        if c.generation == g {
+            put(&mut c)
+        }
+    }
+
+    pub fn routes(&self) -> Result<Arc<routes::Table>> {
+        let g = {
+            let c = self.cache();
+            if let Some(t) = &c.routes {
+                return Ok(t.clone());
+            }
+            c.generation
+        };
         let t = Arc::new(routes::Table::build(self.registry, &self.engine.repos()?));
-        self.cache().routes = Some(t.clone());
+        self.keep(g, "", |c| c.routes = Some(t.clone()));
         Ok(t)
     }
 
@@ -548,25 +588,37 @@ impl App {
     }
 
     pub fn served(&self, repo: &str) -> Result<Served> {
-        if let Some(s) = self.cache().repos.get(repo) {
-            return Ok(s.clone());
-        }
+        let g = {
+            let c = self.cache();
+            if let Some(s) = c.repos.get(repo) {
+                return Ok(s.clone());
+            }
+            c.generation
+        };
         let r = self.engine.repo(repo)?;
         let s = Served {
             current: self.engine.current(&r)?,
             repo: r,
         };
-        self.cache().repos.insert(repo.to_string(), s.clone());
+        self.keep(g, repo, |c| {
+            c.repos.insert(repo.to_string(), s.clone());
+        });
         Ok(s)
     }
 
     pub fn labelled(&self, repo: &str, label: &str) -> Result<Version> {
         let k = (repo.to_string(), label.to_string());
-        if let Some(v) = self.cache().labels.get(&k) {
-            return Ok(v.clone());
-        }
+        let g = {
+            let c = self.cache();
+            if let Some(v) = c.labels.get(&k) {
+                return Ok(v.clone());
+            }
+            c.generation
+        };
         let v = self.engine.resolve(repo, label)?;
-        self.cache().labels.insert(k, v.clone());
+        self.keep(g, repo, |c| {
+            c.labels.insert(k, v.clone());
+        });
         Ok(v)
     }
 
@@ -1000,6 +1052,84 @@ mod tests {
             .filter(|g| g.setting_list("members").iter().any(|m| m == "hello"))
             .count() as i64;
         [a, b, c, d, e, groups, f]
+    }
+
+    /// What the cache keeps was read with no change made meanwhile. A
+    /// change written while a request reads (a public proxy or group
+    /// made private, a label taken off, a repository made) is never kept
+    /// for the generation after it: the next request reads afresh, not
+    /// what the first one read before the change. Neither a proxy's nor
+    /// a group's change of settings republishes, so no later bump would
+    /// empty the cache of what was kept.
+    #[test]
+    fn served_cache_race() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        crate::serving::proxy::tests::proxy_repo(&app, "pp", "pypi", "http://127.0.0.1:9/");
+        for (name, kind, settings) in [
+            ("hello", Kind::Hosted, json!({})),
+            (
+                "all",
+                Kind::Group,
+                json!({"members": ["hello"], "visibility": "public"}),
+            ),
+        ] {
+            app.create_repo(new(name, kind, settings), "test").unwrap();
+        }
+        app.engine
+            .label("hello", "rel", Some(1), "", false, "test")
+            .unwrap();
+        // `change` made once, as soon as a read of `what` (a repository's
+        // name, "" for the routes) has read what it would keep.
+        let race = |what: &'static str, change: Box<dyn FnOnce(&App) + Send>| {
+            let change = Mutex::new(Some(change));
+            let a = app.clone();
+            *app.cache_read.lock().unwrap() = Some(Arc::new(move |w: &str| {
+                if w == what
+                    && let Some(f) = change.lock().unwrap().take()
+                {
+                    f(&a)
+                }
+            }));
+        };
+        let private = |name: &'static str| -> Box<dyn FnOnce(&App) + Send> {
+            Box::new(move |a: &App| {
+                a.engine
+                    .update_settings(name, &json!({"visibility": "private"}))
+                    .unwrap();
+            })
+        };
+        let seen = |name: &str| {
+            let s = app.served(name).unwrap();
+            s.repo.setting_str("visibility").to_string()
+        };
+        for name in ["pp", "all"] {
+            race(name, private(name));
+            assert_eq!(seen(name), "public", "{name}: read before the change");
+            assert_eq!(seen(name), "private", "{name}: kept from before the change");
+        }
+        race(
+            "hello",
+            Box::new(|a: &App| a.engine.unlabel("hello", "rel").unwrap()),
+        );
+        assert_eq!(app.labelled("hello", "rel").unwrap().seq, 1);
+        assert!(
+            app.labelled("hello", "rel").is_err(),
+            "a label taken off is still found"
+        );
+        race(
+            "",
+            Box::new(|a: &App| {
+                a.engine
+                    .create_repo(new("late", Kind::Hosted, json!({})), "test")
+                    .unwrap();
+            }),
+        );
+        assert!(!app.routes().unwrap().unrouted.contains("late"));
+        assert!(
+            app.routes().unwrap().unrouted.contains("late"),
+            "a repository made is not routed"
+        );
+        *app.cache_read.lock().unwrap() = None;
     }
 
     /// A create of a name whose delete is under way (its repository is
