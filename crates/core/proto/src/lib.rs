@@ -12,15 +12,16 @@
 //! [`form`]); what it asks of the server, which keeps its repositories'
 //! state for it, and of its caller ([`host`]); what it says of the
 //! files of its repositories' trees, which the server serves
-//! ([`tree`]), and of its proxies and groups ([`rules`]), and what its
-//! proxies ask their upstreams through the server's fetch coordinator
-//! ([`fetch`]).
+//! ([`tree`]), and of its proxies and groups ([`rules`]), which member
+//! of a group answers a name ([`group`]), and what its proxies ask
+//! their upstreams through the server's fetch coordinator ([`fetch`]).
 
 pub mod body;
 pub mod cache;
 pub mod fetch;
 pub mod form;
 pub mod gate;
+pub mod group;
 pub mod host;
 pub mod query;
 pub mod refuse;
