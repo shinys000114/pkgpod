@@ -404,8 +404,13 @@ fn to_tab(mut r: Response) -> Response {
     r
 }
 
+/// A form's error beside it: the server's own failure in fixed words,
+/// logged ([`Error::told`]).
 fn err_part(e: Error) -> Response {
-    let mut r = msg(false, e.to_string());
+    if e.status().is_server_error() {
+        tracing::error!("{e}");
+    }
+    let mut r = msg(false, e.told());
     // htmx swaps error responses only if told; keep 200 for parts.
     *r.status_mut() = StatusCode::OK;
     r
@@ -418,6 +423,28 @@ fn json_of<T>(r: Result<Json<T>>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A form's error names no path of the server: its own failure is
+    /// told in fixed words, the client's in their own.
+    #[tokio::test]
+    async fn error_bodies_name_no_path() {
+        let at = std::path::Path::new("/srv/pkgpod/storages/main/store/tmp");
+        let io = pkgpod_base::Error::io(at, std::io::ErrorKind::PermissionDenied.into());
+        for (e, said, not) in [
+            (Error::Base(io), "internal error", "/srv/pkgpod"),
+            (
+                Error::Invalid("hello is not a gem".into()),
+                "hello is not a gem",
+                "internal",
+            ),
+        ] {
+            let r = err_part(e);
+            assert_eq!(r.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains(said) && !body.contains(not), "{body}");
+        }
+    }
 
     #[test]
     fn addresses_break_between_path_segments() {
