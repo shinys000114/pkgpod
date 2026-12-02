@@ -448,13 +448,20 @@ in its own crate (`src/rules.rs`), registered in its row with
   format's canonical key, the one `Format::name_key` gives its catalog
   name and a proxy's `classify` name of it (`key` gives both for a
   request); the server's tests hold the three to one key for each
-  format. `groups()` alone puts the format in the list a refusal of
-  another format's group names.
+  format. Which member answers a package is one rule for every format,
+  `pkgpod_proto::group::choose` (block, release, held or reserved, then
+  hosted and mirror members before proxies); a format says only
+  `held_keys`, the keys whose being held keeps a name from the proxies
+  (go's every shorter module path too), `refused`, its answer where the
+  rule refuses a name (go's 403, npm's JSON error; else a plain 404),
+  and `by_path`, whether its patterns are paths (files'). `groups()`
+  alone puts the format in the list a refusal of another format's
+  group names.
 - Proxies: `pkgpod_proto::rules::ProxyRules`. `classify` says what a
   path is (a file kept for good, or metadata asked for again after
-  `metadata_minutes`; the package name for `exclude`; the version for
-  pins), `limit` the most fetched for it where its kind's (256 MiB a
-  document, 4 GiB a file) is not it (cargo's upstream `config.json`,
+  `metadata_minutes`; the package name for `include` and `exclude`;
+  the version for pins), `limit` the most fetched for it where its
+  kind's (256 MiB a document, 4 GiB a file) is not it (cargo's upstream `config.json`,
   a maven SNAPSHOT's file; a document's above 256 MiB is fetched as a
   file is, with no cap on the whole), `prepare` where a file is
   upstream and what it must hash to, `make` an answer made from a kept

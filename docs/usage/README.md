@@ -73,7 +73,8 @@ it, alone: a package's versions are not merged with a later member's,
 so a package of the same name further down (a public registry's,
 through a proxy) never adds to or outranks it. It asks its hosted and
 mirror members first, in the order it lists them, then its proxies, in
-theirs: a list that puts a proxy before a hosted or mirror member is
+theirs, but for a name it holds, reserves or blocks (see below): a
+list that puts a proxy before a hosted or mirror member is
 refused with 400, `<proxy> is a proxy, listed before hosted repository
 <name>: list proxies after hosted and mirror members`, not reordered.
 A member is a repository there, of the group's format, not a group and
@@ -172,7 +173,11 @@ read as less open at once, and a save of the group that keeps its
 the group reads it: a member not there is kept and read without, and
 a proxy listed before a hosted or mirror member is kept there and
 asked after them, each said in a warning; a member of another format
-or a group leaves that group out, as at create.
+or a group leaves that group out, as at create. A dump keeps no held
+names (below): each hosted repository taken in holds the names its
+tree has, as a publish of them would, and a name it held before the
+export and no longer had, and the names a group kept of a member that
+left it, are lost. Reserve the ones that matter.
 
 A member's name is shown only to the group's admins and to those who
 may read the member by itself; anyone else is told how many others
@@ -222,6 +227,45 @@ that lists it. A delete takes the repository out of every group that
 lists it as it deletes it; the group's Activity says `member <name>
 deleted`, with `; its names released` after `--release`.
 
+A name the group holds, one a hosted member it lists has held or one a
+member that left it held, never comes from a proxy member: where no
+hosted or mirror member has it, the group answers 404, `<group>:
+<name>: kept for this group's own members; not looked up upstream`
+(npm's JSON error at an npm group, `NAME_UNKNOWN` at an OCI group, for
+a tag and a digest alike), and no proxy's upstream is asked for it. A
+go group answers it 403, so that go stops there rather than ask the
+next entry of a `GOPROXY` list (`,direct`, the source). A go module
+nested in one the group holds (`example.com/acme/tool/sub` of
+`example.com/acme/tool`) is held too. A group's settings say more of
+names, each compared by the key above, so that any spelling a client
+takes for a package is the same:
+
+- `reserve`: names, or prefixes ending in `*`, kept as held names are,
+  published yet or not: your own scope (`@acme/*`, `com.acme:*`,
+  `example.com/acme/*`), so that no public package of such a name
+  answers for one before you publish it.
+- `block`: names or prefixes no member answers, a hosted one neither:
+  the group answers 404 (403 at a go group), `<group>: <name>: blocked
+  in this group`, and its listings, pypi's project list and npm's and
+  cargo's search leave them out.
+- `release`: exact names (no `*`) that come from a proxy member again
+  where no hosted or mirror member has them, though the group holds or
+  reserves them: a package your team gave back to a public registry.
+  It is not `--release`, which keeps none of the names of the members
+  a change or a delete takes out.
+
+The order is fixed, never a list's: block, then release, then held or
+reserved, then hosted and mirror members before proxies. A files
+group's patterns are paths (`secret/*`, `tools/own/*`): a blocked file
+or directory answers 404 and its listings leave it out; a reserved one
+comes from no proxy, and a reserved directory is listed from no proxy.
+A `*` anywhere but at the end of a pattern, and in `release` at all,
+is refused with 400 where it is set, `setting block: "a*b": a * only at
+the end, after a prefix`. A proxy member's `include` and `exclude`
+(below) hold in the group too: it is not asked for a name they keep
+from its upstream, so a vendor's registry with `include=@vendor/*`
+answers no other name through the group.
+
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless
 pinned). What is pinned stays served where the upstream no longer has
@@ -243,7 +287,12 @@ minute while its bytes keep coming; an OCI proxy's limits are
 past that it is read no further and nothing is kept, and the proxy
 answers as when its upstream could not be asked (below). Names in
 `exclude` are never asked for upstream, so your own packages' names
-are not looked up in a public registry. A proxy is usable as the last
+are not looked up in a public registry, and where `include` lists
+some, only the names it matches are (a vendor's registry asked only
+for its own scope, `@vendor/*`); `exclude` wins over `include`. Both
+read a name by its format's key, as a group does (pypi's `Hello_World`
+is `hello-world`), and take a name or a prefix ending in `*`, refusing
+a `*` elsewhere. A proxy is usable as the last
 member of a group. Nothing is uploaded to a proxy:
 as at a group, a caller who has not logged in is asked to (401), and
 one who has and may read the proxy is answered 405, `<proxy> is a
@@ -355,10 +404,14 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `keep_versions` | Versions to keep | 50 | hosted | Versions kept besides labelled ones and the current one. |
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
 | `members` | Members | none | group | The repositories it reads, in order. |
+| `reserve` | Never from a proxy | none | group | Names (a `*` at the end matches the rest) that never come from a proxy member, published yet or not (see above). |
+| `block` | Blocked | none | group | Names (a `*` at the end matches the rest) no member answers; listings and searches leave them out. |
+| `release` | From a proxy again | none | group | Exact names that come from a proxy member again where no hosted or mirror member has them, though the group holds or reserves them. |
 | `upstream` | Upstream | the format's public registry | proxy | Where it fetches from (its base URL, as clients would use it; no user or password in it; an OCI proxy's is a registry: `docker.io`, `ghcr.io/team`). Shown to those who may write the proxy. |
 | `fallbacks` | Fallbacks | none | proxy | Registries a file whose digest is known comes from, in order, where the upstream fails (see above); each an address as `upstream` is. Not for go and files proxies. Shown to those who may write the proxy. |
 | `metadata_minutes` | Metadata kept (minutes) | 30 | proxy | How long a changing document is used before it is asked for again. |
 | `max_mib` | Size limit (MiB) | 0 (none) | proxy | Files kept at most; the least recently used unpinned ones go first. |
+| `include` | Only asked upstream | none (every name) | proxy | Where it lists some, the only names asked for upstream (a `*` at the end matches the rest). |
 | `exclude` | Never asked upstream | none | proxy | Names never asked for upstream (a `*` at the end matches the rest). |
 
 An address (`urls`, a proxy's `upstream` and `fallbacks`, a mirror's

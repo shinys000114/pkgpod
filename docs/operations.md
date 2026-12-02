@@ -633,7 +633,12 @@ with, and the server's own markers (that it made its default
 listener, that someone logged in to the console, the day it began
 counting downloads, how far its webhooks have read): the new data
 makes its own, and the download counts taken in are whole from the
-first day they hold. A mirror's received tree stays in its storage.
+first day they hold. Nor are the package names repositories have held,
+which keep a group's proxies from them: a hosted repository taken in
+holds again the names its tree has, and a name it held before the
+export and no longer had, and those a group kept of a member that left
+it, are lost (reserve the ones that matter with the group's
+`reserve`). A mirror's received tree stays in its storage.
 
 `--blobs none` (the default) writes no blob: they stay in the stores.
 `--blobs link` hard-links them in (refused across filesystems, never a
