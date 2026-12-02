@@ -1179,6 +1179,47 @@ mod tests {
         assert!(token.iter().all(|s| s.ends_with("[]")), "{seen:?}");
     }
 
+    /// A blob the registry sends elsewhere (a CDN's host) is asked
+    /// there without the registry's credentials (A21): they go with no
+    /// redirect to another origin.
+    #[tokio::test]
+    async fn oci_fetch_a_redirect_elsewhere_carries_no_credentials() {
+        let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let seen = Seen::default();
+        let (b2, s2) = (base.clone(), seen.clone());
+        let up = stand_in(move |path, auth| {
+            s2.lock().unwrap().push(format!("{path} [{auth}]"));
+            if path.starts_with("/cdn/") {
+                return reply("200 OK", b"blob", Some(4));
+            }
+            let port = b2.get().unwrap().rsplit(':').next().unwrap().to_string();
+            let head = format!("302 Found\r\nLocation: http://localhost:{port}/cdn/blob");
+            reply(&head, b"", Some(0))
+        });
+        base.set(up.clone()).unwrap();
+        let d = format!("sha256:{}", "0".repeat(64));
+        for creds in [Some(Creds::Bearer("made-up-word".into())), basic()] {
+            seen.lock().unwrap().clear();
+            let reg = registry(creds.clone());
+            let r = parse_ref(&up, "found").unwrap();
+            let got = reg.blob(&r, &d, u64::MAX, &mut Vec::new()).await.unwrap();
+            assert_eq!(got, Asked::Found(4), "{creds:?}");
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(
+                seen.last().map(String::as_str),
+                Some("/cdn/blob []"),
+                "{seen:?}"
+            );
+        }
+        // The registry itself was sent its Bearer secret.
+        let reg = registry(Some(Creds::Bearer("made-up-word".into())));
+        let r = parse_ref(&up, "found").unwrap();
+        seen.lock().unwrap().clear();
+        reg.blob(&r, &d, u64::MAX, &mut Vec::new()).await.unwrap();
+        let first = seen.lock().unwrap()[0].clone();
+        assert!(first.ends_with("[Bearer made-up-word]"), "{first}");
+    }
+
     /// Blobs answered as the registry says: a refusal of the anonymous
     /// client (401 UNAUTHORIZED after its token, as Docker Hub answers a
     /// repository it does not have) is that it is not there; a server
