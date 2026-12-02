@@ -9,6 +9,9 @@ use pkgpod_deb::testutil::have;
 use serde_json::Value;
 
 use crate::common::*;
+use crate::formats::{
+    get_as, main_key, outcome, put_as, repo, repo_token, tar_gz, tls_listener, user, write_files,
+};
 
 const TERRAFORM_IMAGE: &str = "hashicorp/terraform:1.13";
 
@@ -41,15 +44,18 @@ fn tf_sh(image: &str, work: &Path, rc: Option<&str>, script: &str) -> (bool, Str
         c.args(["-e", "SSL_CERT_FILE=/work/ca.pem"])
             .args(["-e", &format!("TF_CLI_CONFIG_FILE=/work/{rc}")]);
     }
-    let o = c.arg(image).arg("-c").arg(script).output().unwrap();
-    (
-        o.status.success(),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)
-        ),
-    )
+    outcome(c.arg(image).arg("-c").arg(script).output().unwrap())
+}
+
+/// A module's archive in `dir`: main.tf, and README.md of `lines` lines
+/// when there are any.
+pub(crate) fn tf_module(dir: &Path, lines: usize) -> Vec<u8> {
+    let readme: String = (0..lines).map(|i| format!("line {i}\n")).collect();
+    write_files(
+        dir,
+        &[("main.tf", "variable \"x\" {}\n"), ("README.md", &readme)],
+    );
+    tar_gz(dir, &["."])
 }
 
 /// Terraform's service discovery names a registry its caller may read:
@@ -60,19 +66,13 @@ fn tf_sh(image: &str, work: &Path, rc: Option<&str>, script: &str) -> (bool, Str
 #[test]
 fn terraform_discovery_names_only_a_registry_the_caller_may_read() {
     let s = Server::start();
-    for u in ["dev", "rd"] {
-        s.cli_in(
-            &["user", "add", u, "--password-stdin"],
-            &format!("{u}-password"),
-        )
-        .unwrap();
-    }
+    user(&s, "dev");
+    user(&s, "rd");
     let c = reqwest::blocking::Client::new();
     let ask = |m: &str, host: &str, who: Option<&str>| {
         let m = reqwest::Method::from_bytes(m.as_bytes()).unwrap();
-        let mut r = c
-            .request(m, s.url("/.well-known/terraform.json"))
-            .header("host", host);
+        let mut r = c.request(m, s.url("/.well-known/terraform.json"));
+        r = r.header("host", host);
         if let Some(u) = who {
             r = r.basic_auth(u, Some(format!("{u}-password")));
         }
@@ -87,9 +87,8 @@ fn terraform_discovery_names_only_a_registry_the_caller_may_read() {
         (r.status().as_u16(), headers, r.text().unwrap_or_default())
     };
     let callers = [None, Some("dev"), Some("rd")];
-    let hosts = ["tf.test", "other.test"];
     let mut before = Vec::new();
-    for host in hosts {
+    for host in ["tf.test", "other.test"] {
         for who in callers {
             for m in ["GET", "HEAD"] {
                 before.push(((host, who, m), ask(m, host, who)));
@@ -97,17 +96,9 @@ fn terraform_discovery_names_only_a_registry_the_caller_may_read() {
         }
     }
     assert_eq!(before[0].1.0, 404, "{:?}", before[0]);
-    let create = |name: &str, vis: &str, url: Option<&str>| {
-        let vis = format!("visibility={vis}");
-        let mut args = vec!["repo", "create", name, "-f", "terraform", "-s", &vis];
-        let url = url.map(|u| format!("urls={u}"));
-        if let Some(u) = &url {
-            args.extend(["-s", u.as_str()]);
-        }
-        s.cli(&args).unwrap();
-    };
-    create("tfhost", "private", Some("http://tf.test/priv/"));
-    create("tfa", "private", None);
+    let spec = "tfhost -f terraform -s visibility=private -s urls=http://tf.test/priv/";
+    repo(&s, spec);
+    repo(&s, "tfa -f terraform -s visibility=private");
     s.cli(&["grant", "set", "tfhost", "user:rd", "read"])
         .unwrap();
     // Nothing anyone but rd may read: as before, but to rd at tf.test.
@@ -117,104 +108,59 @@ fn terraform_discovery_names_only_a_registry_the_caller_may_read() {
         }
         assert_eq!(&ask(m, host, *who), was, "{m} {host} {who:?}");
     }
+    // The registry named, and whether the answer varies by caller.
     let names = |host: &str, who: Option<&str>| {
         let (st, headers, body) = ask("GET", host, who);
         assert_eq!(st, 200, "{host} {who:?}: {body}");
         let v: Value = serde_json::from_str(&body).unwrap();
-        let varies = headers
-            .iter()
-            .any(|(k, v)| k == "vary" && v.contains("Authorization"));
+        let vary = |(k, v): &(String, String)| k == "vary" && v.contains("Authorization");
+        let varies = headers.iter().any(vary);
         (v["modules.v1"].as_str().unwrap().to_string(), varies)
     };
-    assert_eq!(
-        names("tf.test", Some("rd")),
-        ("/priv/v1/modules/".into(), true)
-    );
+    let rd_reads = ("/priv/v1/modules/".to_string(), true);
+    assert_eq!(names("tf.test", Some("rd")), rd_reads);
     // A public registry after the private ones: named to who may read
     // no other, the answer varying by caller.
-    create("tfpub", "public", Some("http://tf.test/z/pub/"));
-    create("tfb", "public", None);
+    let spec = "tfpub -f terraform -s visibility=public -s urls=http://tf.test/z/pub/";
+    repo(&s, spec);
+    repo(&s, "tfb -f terraform -s visibility=public");
     for who in [None, Some("dev")] {
-        assert_eq!(
-            names("tf.test", who),
+        let named = (names("tf.test", who), names("other.test", who));
+        let want = (
             ("/z/pub/v1/modules/".into(), true),
-            "{who:?}"
-        );
-        assert_eq!(
-            names("other.test", who),
             ("/tfb/v1/modules/".into(), true),
-            "{who:?}"
         );
+        assert_eq!(named, want, "{who:?}");
     }
-    assert_eq!(
-        names("tf.test", Some("rd")),
-        ("/priv/v1/modules/".into(), true)
-    );
+    assert_eq!(names("tf.test", Some("rd")), rd_reads);
     // A public registry first is the same to every caller.
     s.cli(&["repo", "set", "tfa", "visibility=public"]).unwrap();
-    assert_eq!(
-        names("other.test", None),
-        ("/tfa/v1/modules/".into(), false)
-    );
-    assert_eq!(
-        names("other.test", Some("dev")),
-        ("/tfa/v1/modules/".into(), true)
-    );
+    let tfa = "/tfa/v1/modules/".to_string();
+    assert_eq!(names("other.test", None), (tfa.clone(), false));
+    assert_eq!(names("other.test", Some("dev")), (tfa, true));
 }
 
 /// terraform: a module's archive cut short is refused, not taken in and
-/// served cut; a tree that cannot be read answers 500, not a module or
-/// provider not there.
+/// served cut; past a module's file is nothing, and a name that cannot
+/// be a path is refused.
 #[test]
-fn terraform_bug_cut_module_and_unreadable_tree() {
+fn terraform_bug_cut_module_refused_and_paths() {
     if !have("tar") {
         return;
     }
-    let mut s = Server::start();
-    s.cli(&["repo", "create", "tf", "-f", "terraform"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "tf", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let d = s.dir.path().join("tfbug/greeting");
-    std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(d.join("main.tf"), "variable \"x\" {}\n").unwrap();
-    let text: String = (0..4000).map(|i| format!("line {i}\n")).collect();
-    std::fs::write(d.join("README.md"), text).unwrap();
-    let ok = Command::new("tar")
-        .args(["czf", "../module.tar.gz", "."])
-        .current_dir(&d)
-        .status()
-        .unwrap();
-    assert!(ok.success());
-    let module = std::fs::read(s.dir.path().join("tfbug/module.tar.gz")).unwrap();
-    let c = reqwest::blocking::Client::new();
+    let s = Server::start();
+    let tok = repo_token(&s, "tf -f terraform");
+    let module = tf_module(&s.dir.path().join("tfbug"), 4000);
     let upload = |data: &[u8], version: &str| {
-        c.put(s.url(&format!(
-            "/tf/upload?namespace=team&name=greeting&system=null&version={version}"
-        )))
-        .basic_auth("token", Some(&tok))
-        .body(data.to_vec())
-        .send()
-        .unwrap()
-        .status()
-        .as_u16()
+        let q = format!("namespace=team&name=greeting&system=null&version={version}");
+        put_as(&s, &format!("/tf/upload?{q}"), &tok, data.to_vec()).0
     };
     assert_eq!(upload(&module, "1.0.0"), 201);
     for cut in [&module[..module.len() - 4], &module[..module.len() / 2]] {
         assert_eq!(upload(cut, "1.1.0"), 400);
     }
-    let get = |s: &Server, path: &str| {
-        c.get(s.url(path))
-            .basic_auth("token", Some(&tok))
-            .send()
-            .unwrap()
-            .status()
-            .as_u16()
-    };
-    let versions = "/tf/v1/modules/team/greeting/null/versions";
-    assert_eq!(get(&s, versions), 200);
+    let get = |path: &str| get_as(&s, path, &tok).0;
+    assert_eq!(get("/tf/v1/modules/team/greeting/null/versions"), 200);
     // Past a module's file: not there; a name that cannot be a path is
     // refused before it.
     for (path, want) in [
@@ -226,17 +172,7 @@ fn terraform_bug_cut_module_and_unreadable_tree() {
         ("/tf/v1/providers/team/hello/versions", 404),
         ("/tf/v1/modules/team/greeting/..%2Fx/versions", 400),
     ] {
-        assert_eq!(get(&s, path), want, "{path}");
-    }
-    // Its tree objects gone, and none kept in memory.
-    sql(&s, "DELETE FROM objects");
-    s.restart();
-    for path in [
-        versions,
-        "/tf/v1/modules/team/greeting/null/1.0.0/download",
-        "/tf/v1/providers/team/hello/versions",
-    ] {
-        assert_eq!(get(&s, path), 500, "{path}");
+        assert_eq!(get(path), want, "{path}");
     }
 }
 
@@ -250,51 +186,10 @@ fn terraform_registry_with_terraform_and_tofu() {
     let work = s.dir.path().join("tf");
     std::fs::create_dir_all(&work).unwrap();
     // https on a name of its own, as the clients want.
-    let (cert, key) = (work.join("ca.pem"), work.join("key.pem"));
-    let o = Command::new("openssl")
-        .args([
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        ])
-        .args(["-subj", &format!("/CN={TF_HOST}")])
-        .args(["-addext", &format!("subjectAltName=DNS:{TF_HOST}")])
-        .arg("-keyout")
-        .arg(&key)
-        .arg("-out")
-        .arg(&cert)
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let port = free_port();
-    s.cli(&[
-        "listener",
-        "set",
-        "tls",
-        &format!("127.0.0.1:{port}"),
-        "--cert",
-        cert.to_str().unwrap(),
-        "--key",
-        key.to_str().unwrap(),
-    ])
-    .unwrap();
-    s.wait_listening(port, Some("tls"));
+    let port = tls_listener(&mut s, &work, TF_HOST);
     let host = format!("{TF_HOST}:{port}");
-    s.cli(&["key", "generate", "main", "Test <t@example.invalid>"])
-        .unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "tf",
-        "-f",
-        "terraform",
-        "-s",
-        &format!("urls=https://{host}/tf/"),
-    ])
-    .unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "tf", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    main_key(&s);
+    let tok = repo_token(&s, &format!("tf -f terraform -s urls=https://{host}/tf/"));
     // A real provider (null), from the public registry, published here.
     std::fs::write(
         work.join("get.tf"),
@@ -312,60 +207,41 @@ fn terraform_registry_with_terraform_and_tofu() {
         "mirror/registry.terraform.io/hashicorp/null/terraform-provider-null_3.2.4_linux_amd64.zip",
     );
     // Uploads to the repository's address: TF_HOST here too.
-    let c = reqwest::blocking::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .resolve(TF_HOST, ([127, 0, 0, 1], port).into())
-        .build()
-        .unwrap();
+    let client = || {
+        reqwest::blocking::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .resolve(TF_HOST, ([127, 0, 0, 1], port).into())
+            .build()
+            .unwrap()
+    };
+    let c = client();
     let put = |path: &str, body: Vec<u8>| {
         let r = c
             .put(format!("https://{host}/tf/{path}"))
-            .basic_auth("token", Some(&tok))
-            .body(body)
-            .send()
-            .unwrap();
+            .basic_auth("token", Some(&tok));
+        let r = r.body(body).send().unwrap();
         (r.status().as_u16(), r.text().unwrap())
     };
-    let (st, out) = put(
-        "upload/terraform-provider-null_3.2.4_linux_amd64.zip?namespace=team",
-        std::fs::read(&zip).unwrap(),
-    );
+    let provider = "upload/terraform-provider-null_3.2.4_linux_amd64.zip?namespace=team";
+    let (st, out) = put(provider, std::fs::read(&zip).unwrap());
     assert_eq!(st, 201, "{out}");
     // A module that uses it, in two versions.
     let module = |ver: &str| {
+        let main = format!(
+            "terraform {{\n  required_providers {{\n    null = {{ source = \"{host}/team/null\" }}\n  }}\n}}\n\
+             variable \"who\" {{\n  default = \"pkgpod\"\n}}\n\
+             resource \"null_resource\" \"x\" {{\n  triggers = {{ who = var.who }}\n}}\n\
+             output \"msg\" {{\n  value = \"hello ${{var.who}} {ver}\"\n}}\n"
+        );
         let d = work.join(format!("mod-{ver}"));
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(
-            d.join("main.tf"),
-            format!(
-                "terraform {{\n  required_providers {{\n    null = {{ source = \"{host}/team/null\" }}\n  }}\n}}\n\
-                 variable \"who\" {{\n  default = \"pkgpod\"\n}}\n\
-                 resource \"null_resource\" \"x\" {{\n  triggers = {{ who = var.who }}\n}}\n\
-                 output \"msg\" {{\n  value = \"hello ${{var.who}} {ver}\"\n}}\n"
-            ),
-        )
-        .unwrap();
-        let o = Command::new("tar")
-            .arg("czf")
-            .arg(work.join(format!("mod-{ver}.tar.gz")))
-            .arg("-C")
-            .arg(&d)
-            .arg("main.tf")
-            .output()
-            .unwrap();
-        assert!(o.status.success());
-        std::fs::read(work.join(format!("mod-{ver}.tar.gz"))).unwrap()
+        write_files(&d, &[("main.tf", &main)]);
+        tar_gz(&d, &["main.tf"])
     };
-    let (st, out) = put(
-        "upload?namespace=team&name=greeting&system=null&version=1.0.0",
-        module("1.0.0"),
-    );
+    let version = |v: &str| format!("upload?namespace=team&name=greeting&system=null&version={v}");
+    let (st, out) = put(&version("1.0.0"), module("1.0.0"));
     assert_eq!(st, 201, "{out}");
     s.cli(&["label", "tf", "first"]).unwrap();
-    let (st, out) = put(
-        "upload?namespace=team&name=greeting&system=null&version=1.1.0",
-        module("1.1.0"),
-    );
+    let (st, out) = put(&version("1.1.0"), module("1.1.0"));
     assert_eq!(st, 201, "{out}");
     // The configuration: the provider and the module from here.
     std::fs::write(
@@ -377,11 +253,8 @@ fn terraform_registry_with_terraform_and_tofu() {
         ),
     )
     .unwrap();
-    std::fs::write(
-        work.join("rc.tfrc"),
-        format!("credentials \"{host}\" {{\n  token = \"{tok}\"\n}}\n"),
-    )
-    .unwrap();
+    let creds = format!("credentials \"{host}\" {{\n  token = \"{tok}\"\n}}\n");
+    std::fs::write(work.join("rc.tfrc"), &creds).unwrap();
     // Each client in a directory of its own; init, apply, the output.
     let run = |image: &str, cli: &str, dir: &str, rc: &str| {
         let script = format!(
@@ -401,8 +274,7 @@ fn terraform_registry_with_terraform_and_tofu() {
     std::fs::write(
         work.join("label.tfrc"),
         format!(
-            "credentials \"{host}\" {{\n  token = \"{tok}\"\n}}\n\
-             host \"{host}\" {{\n  services = {{\n    \"modules.v1\" = \"https://{host}/tf/@first/v1/modules/\",\n    \"providers.v1\" = \"https://{host}/tf/@first/v1/providers/\"\n  }}\n}}\n"
+            "{creds}host \"{host}\" {{\n  services = {{\n    \"modules.v1\" = \"https://{host}/tf/@first/v1/modules/\",\n    \"providers.v1\" = \"https://{host}/tf/@first/v1/providers/\"\n  }}\n}}\n"
         ),
     )
     .unwrap();
@@ -411,69 +283,35 @@ fn terraform_registry_with_terraform_and_tofu() {
     // The signed URLs: good as handed out, not when changed or moved.
     // A fresh client: the old one's pooled connection may have idled
     // past the server's keep-alive while terraform ran.
-    let c = reqwest::blocking::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .resolve(TF_HOST, ([127, 0, 0, 1], port).into())
-        .build()
-        .unwrap();
-    let dl: serde_json::Value = c
-        .get(format!(
-            "https://{host}/tf/v1/providers/team/null/3.2.4/download/linux/amd64"
-        ))
-        .bearer_auth(&tok)
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
+    let c = client();
+    let dl = format!("https://{host}/tf/v1/providers/team/null/3.2.4/download/linux/amd64");
+    let dl: Value = c.get(dl).bearer_auth(&tok).send().unwrap().json().unwrap();
     let signed = dl["shasums_url"].as_str().unwrap().to_string();
     let status = |u: &str| c.get(u).send().unwrap().status().as_u16();
     assert_eq!(status(&signed), 200, "{signed}");
     let (path, sig) = signed.split_once("?sig=").unwrap();
     let (until, mac) = sig.split_once('.').unwrap();
     let flipped = if mac.ends_with('0') { "1" } else { "0" };
-    assert_eq!(
-        status(&format!(
-            "{path}?sig={until}.{}{flipped}",
-            &mac[..mac.len() - 1]
-        )),
-        401
-    );
-    assert_eq!(
-        status(&format!(
-            "{path}?sig={}.{mac}",
-            until.parse::<i64>().unwrap() + 3600
-        )),
-        401
-    );
-    assert_eq!(status(&format!("{path}.sig?sig={sig}")), 401);
-    assert_eq!(status(path), 401);
+    let later = until.parse::<i64>().unwrap() + 3600;
+    for wrong in [
+        format!("{path}?sig={until}.{}{flipped}", &mac[..mac.len() - 1]),
+        format!("{path}?sig={later}.{mac}"),
+        format!("{path}.sig?sig={sig}"),
+        path.to_string(),
+    ] {
+        assert_eq!(status(&wrong), 401, "{wrong}");
+    }
     // Without a token: refused.
     std::fs::write(work.join("none.tfrc"), "").unwrap();
     let (ok, out) = run(TERRAFORM_IMAGE, "terraform", "run-none", "none.tfrc");
     assert!(!ok, "{out}");
-    // A version is uploaded once; removed, the older one; restarted, the same.
-    let (st, out) = put(
-        "upload?namespace=team&name=greeting&system=null&version=1.1.0",
-        module("1.1.0")
-            .into_iter()
-            .chain([0u8; 0])
-            .collect::<Vec<u8>>(),
-    );
+    // A version is uploaded once; removed, the older one; restarted, the
+    // same.
+    let (st, out) = put(&version("1.1.0"), module("1.1.0"));
     assert!(st == 201 || st == 409, "{out}");
-    std::fs::write(work.join("mod-1.1.0/extra.tf"), "# changed\n").unwrap();
-    let o = Command::new("tar")
-        .arg("czf")
-        .arg(work.join("changed.tar.gz"))
-        .arg("-C")
-        .arg(work.join("mod-1.1.0"))
-        .args(["main.tf", "extra.tf"])
-        .output()
-        .unwrap();
-    assert!(o.status.success());
-    let (st, out) = put(
-        "upload?namespace=team&name=greeting&system=null&version=1.1.0",
-        std::fs::read(work.join("changed.tar.gz")).unwrap(),
-    );
+    let d = work.join("mod-1.1.0");
+    write_files(&d, &[("extra.tf", "# changed\n")]);
+    let (st, out) = put(&version("1.1.0"), tar_gz(&d, &["main.tf", "extra.tf"]));
     assert_eq!(st, 409, "{out}");
     s.cli(&["rm", "tf", "modules/team/greeting/null/1.1.0.tar.gz", "-y"])
         .unwrap();

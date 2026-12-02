@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use pkgpod_deb::testutil::have;
 use reqwest::blocking::Body;
 
 use crate::common::*;
@@ -125,4 +126,185 @@ pub(crate) fn console_page(s: &Server, path: &str) -> String {
     let r = c.get(format!("{}{path}", s.api));
     let r = r.header("cookie", format!("pkgpod_session={sid}"));
     r.send().unwrap().text().unwrap()
+}
+
+/// Writes `files` (a path under `dir`, its text), making directories.
+pub(crate) fn write_files(dir: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let p = dir.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+}
+
+/// `tar czf` of `items` in `dir`, kept as `dir`.tgz: its bytes.
+#[track_caller]
+pub(crate) fn tar_gz(dir: &Path, items: &[&str]) -> Vec<u8> {
+    archive(dir, "tgz", Command::new("tar").arg("czf"), items)
+}
+
+/// `zip -qr` of `items` in `dir`, kept as `dir`.zip: its bytes.
+#[track_caller]
+pub(crate) fn zip_of(dir: &Path, items: &[&str]) -> Vec<u8> {
+    archive(dir, "zip", Command::new("zip").arg("-qr"), items)
+}
+
+#[track_caller]
+fn archive(dir: &Path, ext: &str, c: &mut Command, items: &[&str]) -> Vec<u8> {
+    // Next to it, by its whole name: a version's dots are no extension.
+    let out = std::path::PathBuf::from(format!("{}.{ext}", dir.display()));
+    let (ok, said) = outcome(c.arg(&out).args(items).current_dir(dir).output().unwrap());
+    assert!(ok, "{said}");
+    std::fs::read(out).unwrap()
+}
+
+/// What a client reads to find packages is made for each request: an
+/// ETag of what is sent, a 304 to an If-None-Match that names it, asked
+/// for again each time ([`index_etag_wrongs`] says exactly). composer's
+/// packages.json and a package's p2 document; pub's package document;
+/// what ChartMuseum's API reads (the charts, a chart's versions, one
+/// version); go's version list, a version's `.info` and `@latest`.
+#[test]
+fn index_documents_revalidate_by_their_etag() {
+    let s = Server::start();
+    let all = [
+        "php -f composer",
+        "dart -f pub",
+        "hc -f helm",
+        "gomods -f go",
+    ];
+    for spec in all {
+        repo(&s, &format!("{spec} -s visibility=public"));
+    }
+    let tok = token(&s, "ci", "php,dart,hc,gomods", true);
+    let work = s.dir.path().join("etag");
+    let json = "application/json";
+    let mut rows = Vec::new();
+    if have("zip") {
+        let zip = crate::composer::hello_zip(&work.join("php"), &[crate::composer::HELLO]);
+        assert_eq!(put_as(&s, "/php/upload?version=1.0.0", &tok, zip).0, 201);
+        rows.extend([
+            ("/php/packages.json", json),
+            ("/php/p2/acme/hello.json", json),
+        ]);
+    }
+    if have("tar") {
+        let archive = crate::dart::pub_archive(&work.join("dart"), "1.0.0", 0);
+        let q = crate::dart::pub_publish(&s, "dart", &tok, &archive);
+        assert!(q.starts_with("message=Successfully"), "{q}");
+        rows.push(("/dart/api/packages/hello_pk", "application/vnd.pub.v2+json"));
+        let chart = crate::helm::chart(&work.join("hc"), "0.1.0", "one");
+        let (st, out) = crate::helm::post_chart(&s, "hc", &tok, "", "application/gzip", chart);
+        assert_eq!(st, 201, "{out}");
+        rows.extend(
+            [
+                "/hc/api/charts",
+                "/hc/api/charts/web",
+                "/hc/api/charts/web/0.1.0",
+            ]
+            .map(|p| (p, json)),
+        );
+    }
+    if have("git") {
+        for v in ["v1.0.0", "v1.1.0"] {
+            let zip = crate::go::go_module_zip(&work.join("go"), "example.com/hello", v, v);
+            assert_eq!(put_as(&s, "/gomods/upload", &tok, zip).0, 201, "{v}");
+        }
+        rows.extend([
+            (
+                "/gomods/example.com/hello/@v/list",
+                "text/plain; charset=utf-8",
+            ),
+            ("/gomods/example.com/hello/@v/v1.0.0.info", json),
+            ("/gomods/example.com/hello/@latest", json),
+        ]);
+    }
+    let c = reqwest::blocking::Client::new();
+    let mut wrong = Vec::new();
+    for (path, ct) in rows {
+        wrong.extend(index_etag_wrongs(&c, &s.url(path), ct));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A tree that cannot be read (its objects gone, and none kept in
+/// memory) answers 500 where a format reads it, not a repository without
+/// packages or a package not there: composer's packages.json and p2
+/// document, pub's package document, ChartMuseum's charts and a chart's
+/// versions, a terraform module's versions and download, and a
+/// provider's versions.
+#[test]
+fn unreadable_tree_is_a_500() {
+    let mut s = Server::start();
+    repos(
+        &s,
+        &[
+            "php -f composer",
+            "dart -f pub",
+            "hc -f helm",
+            "tf -f terraform",
+        ],
+    );
+    let tok = token(&s, "ci", "php,dart,hc,tf", true);
+    let work = s.dir.path().join("broken");
+    // (path, the token as a bearer's (pub) or as Basic credentials,
+    // the status before)
+    let mut rows = Vec::new();
+    if have("zip") {
+        let zip = crate::composer::hello_zip(&work.join("php"), &[crate::composer::HELLO]);
+        assert_eq!(put_as(&s, "/php/upload?version=1.0.0", &tok, zip).0, 201);
+        rows.extend([
+            ("/php/packages.json", false, Some(200)),
+            ("/php/p2/acme/hello.json", false, Some(200)),
+        ]);
+    }
+    if have("tar") {
+        let archive = crate::dart::pub_archive(&work.join("dart"), "1.0.0", 0);
+        let q = crate::dart::pub_publish(&s, "dart", &tok, &archive);
+        assert!(q.starts_with("message=Successfully"), "{q}");
+        rows.push(("/dart/api/packages/hello_pk", true, Some(200)));
+        let chart = crate::helm::chart(&work.join("hc"), "0.1.0", "one");
+        let (st, out) = crate::helm::post_chart(&s, "hc", &tok, "", "application/gzip", chart);
+        assert_eq!(st, 201, "{out}");
+        rows.extend([
+            ("/hc/api/charts", false, Some(200)),
+            ("/hc/api/charts/web", false, Some(200)),
+        ]);
+        let module = crate::terraform::tf_module(&work.join("tf"), 0);
+        let q = "namespace=team&name=greeting&system=null&version=1.0.0";
+        assert_eq!(put_as(&s, &format!("/tf/upload?{q}"), &tok, module).0, 201);
+        rows.extend([
+            (
+                "/tf/v1/modules/team/greeting/null/versions",
+                false,
+                Some(200),
+            ),
+            (
+                "/tf/v1/modules/team/greeting/null/1.0.0/download",
+                false,
+                None,
+            ),
+            ("/tf/v1/providers/team/hello/versions", false, Some(404)),
+        ]);
+    }
+    let status = |s: &Server, path: &str, bearer: bool| {
+        let r = reqwest::blocking::Client::new().get(s.url(path));
+        let r = if bearer {
+            r.bearer_auth(&tok)
+        } else {
+            r.basic_auth("token", Some(&tok))
+        };
+        r.send().unwrap().status().as_u16()
+    };
+    for (path, bearer, before) in &rows {
+        if let Some(want) = before {
+            assert_eq!(status(&s, path, *bearer), *want, "{path} before");
+        }
+    }
+    // Its tree objects gone, and none kept in memory.
+    sql(&s, "DELETE FROM objects");
+    s.restart();
+    for (path, bearer, _) in rows {
+        assert_eq!(status(&s, path, bearer), 500, "{path}");
+    }
 }

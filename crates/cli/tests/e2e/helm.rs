@@ -2,59 +2,66 @@
 
 //! Helm chart repositories, with helm.
 
-use std::process::Command;
+use std::path::Path;
 
 use pkgpod_deb::testutil::have;
 use serde_json::Value;
 
 use crate::common::*;
+use crate::formats::{put_as, repo_token, tar_gz, write_files};
+
+const HELM_IMAGES: [&str; 2] = ["alpine/helm:3.19.0", "alpine/helm:4.3.2"];
+
+/// A chart "web" `version` packed in `dir`, its values `a: <values>`.
+pub(crate) fn chart(dir: &Path, version: &str, values: &str) -> Vec<u8> {
+    let meta = format!("apiVersion: v2\nname: web\nversion: {version}\n");
+    let values = format!("a: {values}\n");
+    write_files(
+        dir,
+        &[("web/Chart.yaml", &meta), ("web/values.yaml", &values)],
+    );
+    tar_gz(dir, &["web"])
+}
+
+/// A POST to ChartMuseum's API of helm repository `repo` (`query` after
+/// its path), as the token, of type `ct` (none when empty): the status
+/// and the text.
+pub(crate) fn post_chart(
+    s: &Server,
+    repo: &str,
+    tok: &str,
+    query: &str,
+    ct: &str,
+    body: Vec<u8>,
+) -> (u16, String) {
+    let url = s.url(&format!("/{repo}/api/charts{query}"));
+    let mut r = reqwest::blocking::Client::new()
+        .post(url)
+        .basic_auth("token", Some(tok));
+    if !ct.is_empty() {
+        r = r.header("content-type", ct);
+    }
+    let r = r.body(body).send().unwrap();
+    (r.status().as_u16(), r.text().unwrap())
+}
 
 /// helm (ChartMuseum's API): ?force=false and ?force=0 do not replace a
 /// chart, ?force does; a form is a form whatever the case of its type;
 /// the same chart again writes no audit row; a chart's versions are
-/// listed newest first; a tree that cannot be read is a 500, not a
-/// repository without charts.
+/// listed newest first; past a chart's file is nothing, and a name that
+/// cannot be a path is refused.
 #[test]
-fn helm_bug_force_forms_order_audit_and_unreadable_tree() {
+fn helm_bug_force_forms_order_and_audit() {
     if !have("tar") {
         return;
     }
-    let mut s = Server::start();
-    s.cli(&["repo", "create", "hc", "-f", "helm"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "hc", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let s = Server::start();
+    let tok = repo_token(&s, "hc -f helm");
     let work = s.dir.path().join("helmbug");
     let chart = |version: &str, values: &str| {
-        let d = work.join(format!("{version}-{values}"));
-        std::fs::create_dir_all(d.join("web")).unwrap();
-        std::fs::write(
-            d.join("web/Chart.yaml"),
-            format!("apiVersion: v2\nname: web\nversion: {version}\n"),
-        )
-        .unwrap();
-        std::fs::write(d.join("web/values.yaml"), format!("a: {values}\n")).unwrap();
-        let ok = Command::new("tar")
-            .args(["czf", "web.tgz", "web"])
-            .current_dir(&d)
-            .status()
-            .unwrap();
-        assert!(ok.success());
-        std::fs::read(d.join("web.tgz")).unwrap()
+        chart(&work.join(format!("{version}-{values}")), version, values)
     };
-    let c = reqwest::blocking::Client::new();
-    let push = |query: &str, ct: &str, body: Vec<u8>| {
-        let r = c
-            .post(s.url(&format!("/hc/api/charts{query}")))
-            .basic_auth("token", Some(&tok))
-            .header("content-type", ct)
-            .body(body)
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
-    };
+    let push = |query: &str, ct: &str, body: Vec<u8>| post_chart(&s, "hc", &tok, query, ct, body);
     let raw = "application/gzip";
     let one = chart("0.2.0", "one");
     assert_eq!(push("", raw, one.clone()).0, 201);
@@ -88,20 +95,12 @@ fn helm_bug_force_forms_order_audit_and_unreadable_tree() {
         body,
     );
     assert_eq!(st, 201, "{out}");
-    let get = |s: &Server, path: &str| {
-        let r = c
-            .get(s.url(path))
-            .basic_auth("token", Some(&tok))
-            .send()
-            .unwrap();
-        let st = r.status().as_u16();
-        (st, r.json::<Value>().unwrap_or(Value::Null))
-    };
-    let (st, list) = get(&s, "/hc/api/charts/web");
+    let get = |path: &str| get(&s.url(path), Some(("token", &tok)));
+    let (st, list) = get("/hc/api/charts/web");
     assert_eq!(st, 200);
+    let list: Value = serde_json::from_str(&list).unwrap();
+    let list = list.as_array().unwrap();
     let versions: Vec<&str> = list
-        .as_array()
-        .unwrap()
         .iter()
         .map(|d| d["version"].as_str().unwrap())
         .collect();
@@ -113,86 +112,18 @@ fn helm_bug_force_forms_order_audit_and_unreadable_tree() {
         ("/hc/api/charts/web/9.9.9", 404),
         ("/hc/api/charts/..%2Fx", 400),
     ] {
-        assert_eq!(get(&s, path).0, want, "{path}");
+        assert_eq!(get(path).0, want, "{path}");
     }
-    // Its tree objects gone, and none kept in memory.
-    sql(&s, "DELETE FROM objects");
-    s.restart();
-    for path in ["/hc/api/charts", "/hc/api/charts/web"] {
-        assert_eq!(get(&s, path).0, 500, "{path}");
-    }
-}
-
-/// What ChartMuseum's API reads (the charts, a chart's versions, one
-/// version) is made for each request: an ETag of what is sent, a 304 to
-/// an If-None-Match that names it, asked for again each time.
-#[test]
-fn helm_index_etag_revalidates() {
-    if !have("tar") {
-        return;
-    }
-    let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "hc",
-        "-f",
-        "helm",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "hc", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let d = s.dir.path().join("helmetag");
-    std::fs::create_dir_all(d.join("web")).unwrap();
-    std::fs::write(
-        d.join("web/Chart.yaml"),
-        "apiVersion: v2\nname: web\nversion: 0.1.0\n",
-    )
-    .unwrap();
-    let ok = Command::new("tar")
-        .args(["czf", "web.tgz", "web"])
-        .current_dir(&d)
-        .status()
-        .unwrap();
-    assert!(ok.success());
-    let c = reqwest::blocking::Client::new();
-    let r = c
-        .post(s.url("/hc/api/charts"))
-        .basic_auth("token", Some(&tok))
-        .header("content-type", "application/gzip")
-        .body(std::fs::read(d.join("web.tgz")).unwrap())
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
-    let mut wrong = Vec::new();
-    for path in [
-        "/hc/api/charts",
-        "/hc/api/charts/web",
-        "/hc/api/charts/web/0.1.0",
-    ] {
-        wrong.extend(index_etag_wrongs(&c, &s.url(path), "application/json"));
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
 fn helm_charts_with_helm() {
-    let images = images_here(&["alpine/helm:3.19.0", "alpine/helm:4.3.2"]);
+    let images = images_here(&HELM_IMAGES);
     if images.is_empty() {
         return;
     }
     let s = Server::start();
-    s.cli(&["repo", "create", "charts", "-f", "helm"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "charts", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tok = repo_token(&s, "charts -f helm");
     // Charts made and packaged by helm itself.
     let work = s.dir.path().join("helmwork");
     std::fs::create_dir_all(&work).unwrap();
@@ -203,16 +134,7 @@ fn helm_charts_with_helm() {
          sed -i \"s/^version: .*/version: $v/\" web/Chart.yaml; helm package web >/dev/null; done; ls",
     );
     assert!(ok && out.contains("web-0.2.0.tgz"), "{out}");
-    let c = reqwest::blocking::Client::new();
-    let upload = |data: Vec<u8>| {
-        let r = c
-            .put(s.url("/charts/upload"))
-            .basic_auth("token", Some(&tok))
-            .body(data)
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
-    };
+    let upload = |data: Vec<u8>| put_as(&s, "/charts/upload", &tok, data);
     let chart = |f: &str| std::fs::read(work.join(f)).unwrap();
     let (st, out) = upload(chart("web-0.1.0.tgz"));
     assert_eq!(st, 201, "{out}");
@@ -225,10 +147,10 @@ fn helm_charts_with_helm() {
     let (st, out) = upload(other);
     assert_eq!(st, 409, "{out}");
     let base = s.url("/charts/");
+    let add = format!("helm repo add pk {base} --username token --password {tok} >/dev/null");
     for &image in &images {
         let script = format!(
-            "set -e; export HOME=/tmp; \
-             helm repo add pk {base} --username token --password {tok} >/dev/null; \
+            "set -e; export HOME=/tmp; {add}; \
              helm repo add first {base}@first/ --username token --password {tok} >/dev/null; \
              helm search repo pk/web --versions; helm search repo first/web --versions; \
              helm template demo pk/web --version 0.1.0 | grep -c '^kind: Deployment'"
@@ -243,85 +165,44 @@ fn helm_charts_with_helm() {
         };
         assert_eq!(versions("pk"), ["0.2.0", "0.1.0"], "{image}: {out}");
         assert_eq!(versions("first"), ["0.1.0"], "{image}: the label: {out}");
-        assert_eq!(
-            out.lines().last(),
-            Some("1"),
-            "{image}: helm template: {out}"
-        );
+        let last = out.lines().last();
+        assert_eq!(last, Some("1"), "{image}: helm template: {out}");
     }
     // ChartMuseum's API, as helm cm-push and CI scripts use it.
-    let (ok, out) = docker_sh_in(
-        images[0],
-        Some(&work),
-        "set -e; sed -i \"s/^version: .*/version: 0.3.0/\" web/Chart.yaml; helm package web >/dev/null",
-    );
+    let script = "set -e; sed -i \"s/^version: .*/version: 0.3.0/\" web/Chart.yaml; helm package web >/dev/null";
+    let (ok, out) = docker_sh_in(images[0], Some(&work), script);
     assert!(ok, "{out}");
-    let api = s.url("/charts/api/charts");
-    let form = |data: Vec<u8>| {
-        reqwest::blocking::multipart::Form::new().part(
-            "chart",
-            reqwest::blocking::multipart::Part::bytes(data).file_name("c.tgz"),
-        )
-    };
-    let r = c
-        .post(&api)
-        .basic_auth("token", Some(&tok))
-        .multipart(form(chart("web-0.3.0.tgz")))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201, "{}", r.text().unwrap());
+    let (ct, form) = form_of("chart", &chart("web-0.3.0.tgz"));
+    let (st, out) = post_chart(&s, "charts", &tok, "", &ct, form);
+    assert_eq!(st, 201, "{out}");
     let mut changed = chart("web-0.3.0.tgz");
     changed.extend_from_slice(&[0; 16]);
-    let r = c
-        .post(&api)
-        .basic_auth("token", Some(&tok))
-        .body(changed.clone())
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 409);
-    let r = c
-        .post(format!("{api}?force"))
-        .basic_auth("token", Some(&tok))
-        .body(changed)
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
-    let list: Value = c
-        .get(&api)
-        .basic_auth("token", Some(&tok))
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
+    // A body of no type is a chart.
+    let (st, _) = post_chart(&s, "charts", &tok, "", "", changed.clone());
+    assert_eq!(st, 409);
+    let (st, _) = post_chart(&s, "charts", &tok, "?force", "", changed);
+    assert_eq!(st, 201);
+    let api = s.url("/charts/api/charts");
+    let c = reqwest::blocking::Client::new();
+    let read = |m: reqwest::Method, url: &str| {
+        let r = c
+            .request(m, url)
+            .basic_auth("token", Some(&tok))
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let get = |url: &str| read(reqwest::Method::GET, url);
+    let list: Value = serde_json::from_str(&get(&api).1).unwrap();
     assert_eq!(list["web"].as_array().unwrap().len(), 3, "{list}");
-    let one: Value = c
-        .get(format!("{api}/web/0.3.0"))
-        .basic_auth("token", Some(&tok))
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
+    let one: Value = serde_json::from_str(&get(&format!("{api}/web/0.3.0")).1).unwrap();
     assert_eq!(one["urls"][0], "charts/web-0.3.0.tgz");
-    let (ok, out) = docker_sh(
-        images[0],
-        &format!(
-            "set -e; export HOME=/tmp; helm repo add pk {base} --username token --password {tok} >/dev/null; \
-             helm search repo pk/web"
-        ),
-    );
+    let script = format!("set -e; export HOME=/tmp; {add}; helm search repo pk/web");
+    let (ok, out) = docker_sh(images[0], &script);
     assert!(ok && out.contains("0.3.0"), "{out}");
-    let r = c
-        .delete(format!("{api}/web/0.3.0"))
-        .basic_auth("token", Some(&tok))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    let r = c
-        .get(format!("{api}/web/0.3.0"))
-        .basic_auth("token", Some(&tok))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 404);
+    let (st, _) = read(reqwest::Method::DELETE, &format!("{api}/web/0.3.0"));
+    assert_eq!(st, 200);
+    assert_eq!(get(&format!("{api}/web/0.3.0")).0, 404);
     let r = c.post(&api).body(chart("web-0.3.0.tgz")).send().unwrap();
     assert_eq!(r.status().as_u16(), 401, "anonymous");
 
@@ -331,63 +212,33 @@ fn helm_charts_with_helm() {
     let p = s.json(&["cleanup", "charts", "-y"]);
     assert_eq!(p["removals"].as_array().unwrap().len(), 1, "{p}");
     assert_eq!(p["removals"][0]["version"], "0.1.0", "{p}");
-    let file = |v: &str| {
-        c.get(s.url(&format!("/charts/charts/web-{v}.tgz")))
-            .basic_auth("token", Some(&tok))
-            .send()
-            .unwrap()
-            .status()
-            .as_u16()
-    };
+    let file = |v: &str| get(&s.url(&format!("/charts/charts/web-{v}.tgz"))).0;
     assert_eq!((file("0.1.0"), file("0.2.0")), (404, 200));
-    let (ok, out) = docker_sh(
-        images[0],
-        &format!(
-            "set -e; export HOME=/tmp; cd /tmp; helm repo add pk {base} --username token --password {tok} >/dev/null; \
-             helm search repo pk/web --versions; helm pull pk/web --version 0.2.0; ls web-0.2.0.tgz"
-        ),
+    let script = format!(
+        "set -e; export HOME=/tmp; cd /tmp; {add}; \
+         helm search repo pk/web --versions; helm pull pk/web --version 0.2.0; ls web-0.2.0.tgz"
     );
-    assert!(
-        ok && out.contains("0.2.0") && !out.contains("0.1.0"),
-        "{out}"
-    );
+    let (ok, out) = docker_sh(images[0], &script);
+    let alone = out.contains("0.2.0") && !out.contains("0.1.0");
+    assert!(ok && alone, "{out}");
 }
 
 #[test]
 fn helm_app_version_that_looks_like_a_number() {
-    let images = images_here(&["alpine/helm:3.19.0", "alpine/helm:4.3.2"]);
+    let images = images_here(&HELM_IMAGES);
     if images.is_empty() || !have("tar") {
         return;
     }
     let s = Server::start();
-    s.cli(&["repo", "create", "charts", "-f", "helm"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "charts", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tok = repo_token(&s, "charts -f helm");
     // Packed by hand, as a chart tool other than helm may: appVersion
     // unquoted, which YAML reads as the number 1.1.
     let work = s.dir.path().join("helmnum");
+    let meta = "apiVersion: v2\nname: num\nversion: 1.0.0\nappVersion: 1.10\n";
+    write_files(&work, &[("num/Chart.yaml", meta)]);
     std::fs::create_dir_all(work.join("num/templates")).unwrap();
-    std::fs::write(
-        work.join("num/Chart.yaml"),
-        "apiVersion: v2\nname: num\nversion: 1.0.0\nappVersion: 1.10\n",
-    )
-    .unwrap();
-    let ok = Command::new("tar")
-        .args(["czf", "num-1.0.0.tgz", "num"])
-        .current_dir(&work)
-        .status()
-        .unwrap();
-    assert!(ok.success());
-    let r = reqwest::blocking::Client::new()
-        .put(s.url("/charts/upload"))
-        .basic_auth("token", Some(&tok))
-        .body(std::fs::read(work.join("num-1.0.0.tgz")).unwrap())
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201, "{}", r.text().unwrap());
+    let (st, out) = put_as(&s, "/charts/upload", &tok, tar_gz(&work, &["num"]));
+    assert_eq!(st, 201, "{out}");
     let base = s.url("/charts/");
     let (ok, out) = docker_sh(
         images[0],
@@ -402,18 +253,12 @@ fn helm_app_version_that_looks_like_a_number() {
 
 #[test]
 fn helm_push_to_an_oci_repository() {
-    let images = images_here(&["alpine/helm:3.19.0", "alpine/helm:4.3.2"]);
+    let images = images_here(&HELM_IMAGES);
     if images.is_empty() {
         return;
     }
     let s = Server::start();
-    s.cli(&["repo", "create", "charts-oci", "-f", "oci"])
-        .unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "charts-oci", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tok = repo_token(&s, "charts-oci -f oci");
     let host = format!("127.0.0.1:{}", s.serve_port);
     for (n, image) in images.into_iter().enumerate() {
         let v = format!("0.{}.0", n + 1);
@@ -428,13 +273,9 @@ fn helm_push_to_an_oci_repository() {
                  helm template x oci://{host}/charts-oci/web --version {v} --plain-http | grep -c '^kind: Deployment'"
             ),
         );
-        assert!(
-            ok && out.contains(&format!("web-{v}.tgz")),
-            "{image}: {out}"
-        );
-        assert!(
-            out.lines().any(|l| l == "1"),
-            "{image}: helm template: {out}"
-        );
+        let pulled = out.contains(&format!("web-{v}.tgz"));
+        assert!(ok && pulled, "{image}: {out}");
+        let rendered = out.lines().any(|l| l == "1");
+        assert!(rendered, "{image}: helm template: {out}");
     }
 }

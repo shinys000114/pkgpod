@@ -379,31 +379,3 @@ fn go_modules_through_the_proxy() {
     let greet = listed(&home, &app, &reg, "example.com/greet");
     assert_eq!(greet, "example.com/greet v1.1.0");
 }
-
-/// go's version list, a version's `.info` and `@latest` are made for each
-/// request: an ETag of what is sent, a 304 to an If-None-Match that names
-/// it, asked for again each time.
-#[test]
-fn go_index_etag_revalidates() {
-    if !have("git") {
-        return;
-    }
-    let s = Server::start();
-    let tok = repo_token(&s, "gomods -f go -s visibility=public");
-    let src = s.dir.path().join("gosrc");
-    for v in ["v1.0.0", "v1.1.0"] {
-        let zip = go_module_zip(&src, "example.com/hello", v, v);
-        assert_eq!(put_as(&s, "/gomods/upload", &tok, zip).0, 201);
-    }
-    let c = reqwest::blocking::Client::new();
-    let mut wrong = Vec::new();
-    for (path, ct) in [
-        ("example.com/hello/@v/list", "text/plain; charset=utf-8"),
-        ("example.com/hello/@v/v1.0.0.info", "application/json"),
-        ("example.com/hello/@latest", "application/json"),
-    ] {
-        let url = s.url(&format!("/gomods/{path}"));
-        wrong.extend(index_etag_wrongs(&c, &url, ct));
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-}
