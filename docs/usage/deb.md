@@ -143,7 +143,11 @@ A pool file's name stays when its content changes (`replace`, a
 removal and a new upload, a rollback), so caches in front are told to
 ask again each time (`Cache-Control: no-cache`; the answer is a short
 304 while the ETag, its SHA-256, is the same). Only the indexes under
-`by-hash/` are kept for a year.
+`by-hash/` are kept for a year. A by-hash name is served while the
+version asked lists it: once a new version replaces an index, its old
+by-hash name is not found (404), as Debian's archive answers after its
+retention, never a stale index; through a label (`@<label>/`), that
+version's own are served.
 
 ```sh
 pkgpod upload ppa hello_1.0_amd64.deb -s dists=noble

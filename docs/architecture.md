@@ -309,14 +309,26 @@ offer, as npm's 404 to `npm audit`'s POSTs, the API), the bytes read
 before counting toward the 16 MiB (`serving::drain_refused`).
 Downloads served whole are counted by package, version and day
 (`serving/stats.rs`).
-`serving::cache_control` gives each served path its `Cache-Control`:
-indexes and pool files `no-cache` (revalidated by their ETag; a
-replace or a mirror's sync may put other content at a pool name),
-`by-hash` files a year, a files repository's files `no-cache` (any
-path may get other content), most other files an hour; what not
+Every answer's `Cache-Control` comes from its cache class
+(`pkgpod_proto::cache::Class`), picked where the answer is made:
+Stored (a stored version's file at a name: `no-cache`, revalidated by
+its ETag, as a replace or a rollback may put other content there),
+Content (named by its content, as its format says: deb's `by-hash`
+files, rpm's `<sha256>-*` repodata; kept a year, `immutable`), Index
+(made per request: packuments, index lines, listings; `no-cache` with
+an ETag), Tree (a mirror's file, by its own format's rows,
+`serving::tree_rule`, then the rows of every tree: indexes and pool
+files `no-cache`, most other files an hour), Upstream (a proxy's
+copy: metadata `no-cache`, files by their names), Note (`no-cache`),
+Answer and Error (`no-cache`; a file lost from the store `no-store`)
+and Personal (whoami, a token given back: `no-store`).
+`serving::tree_class` picks a tree file's: a files repository's are
+all Stored (any path may get other content). A 304 carries the 200's
+`Cache-Control`, `ETag` and `Vary` and nothing of a body
+(`pkgpod_proto::reply::not_modified`). After the class, what not
 everyone may read (a private or internal repository, a group with a
-member that is not public, a request with credentials) is `private`
-with `Vary: Authorization`.
+member that is not public, a request with credentials) is made
+`private` with `Vary: Authorization` (`serving::private`).
 
 ## Mirrors
 

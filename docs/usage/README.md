@@ -32,12 +32,19 @@ longest matching path. A repository without addresses is reached at
 provides certificates.
 
 Caches in front (a CDN, a caching proxy) are told what they may keep.
-Indexes, and every file of a hosted repository, are asked again each
-time (`Cache-Control: no-cache`; the answer is a short 304 while the
-ETag, the file's SHA-256, is the same): a replace, a rollback, or a
-removal and a new upload put other content at the same name. What is
-named by its content is kept longer: apt's `by-hash/` indexes, rpm's
-`repodata/<sha256>-*` files and image blobs.
+Indexes, documents made per request, the notes at an address, and
+every file of a hosted repository are asked again each time
+(`Cache-Control: no-cache`; the answer is a short 304 while the ETag,
+the file's SHA-256, is the same): a replace, a rollback, or a removal
+and a new upload put other content at the same name. What is named by
+its content is kept a year (`immutable`), hosted or mirrored: apt's
+`by-hash/` indexes, rpm's `repodata/<sha256>-*` files and image blobs.
+A mirror's other files are kept as its own format says (its indexes
+asked again, the rest an hour), a proxy's files likewise by their
+names and its metadata asked again. What is about the caller (npm's
+`whoami`, a token Conan is given back) is kept by no cache
+(`no-store`). A 304 carries the `Cache-Control`, `ETag` and `Vary` the
+answer it stands for has, and no `Content-Type` or `Content-Length`.
 
 ## Repositories
 

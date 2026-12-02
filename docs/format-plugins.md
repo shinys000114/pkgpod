@@ -234,8 +234,10 @@ implement `publish` for that, and return `Ok(None)`.
 3. Add its row, `Row::of(pkgpod_<id>::<Type>)`, to `Registry::new` in
    `crates/server/src/registry.rs`, with what the server asks of it:
    `.tree(pkgpod_<id>::TREE)` for its rules on its trees' files
-   (`pkgpod_proto::tree::TreeRules`: Cache-Control rows, names by
-   content, content types, PUT to a path, plain files),
+   (`pkgpod_proto::tree::TreeRules`: Cache-Control rows of its
+   mirrors' trees, asked of its own trees alone, names by content,
+   kept a year in any of its trees, content types, PUT to a path,
+   plain files),
    `.protocol(..)` for a protocol module and `.unlisted()` for an
    address that is an API (below), `.hooks(..)` for answers of its own
    in its trees, `.host(..)` for what it answers at a host's root,
@@ -277,8 +279,10 @@ absolute URLs (npm packuments, cargo's index config, NuGet's service
 index), logins and token exchanges (Conan), or content negotiation
 (PyPI's JSON by `Accept`). The protocol is the format crate's,
 `crates/formats/<id>/src/protocol.rs` (OCI's `src/protocol/`), built
-on `pkgpod-proto` (bodies, replies, forms, queries, the rights rule)
-and asking the server through `pkgpod_proto::host::Host` and, for what
+on `pkgpod-proto` (bodies, replies, forms, queries, the rights rule,
+and the cache class each answer's `Cache-Control` comes from:
+`pkgpod_proto::cache::set`, a document made per request by
+`reply::document` with its ETag and 304) and asking the server through `pkgpod_proto::host::Host` and, for what
 only it needs, a `Host` trait of its own (npm's labelled versions,
 cargo's writers). In the server, `crates/server/src/protocols/<id>.rs`
 (`pub_api.rs` for pub, `oci/` for OCI) implements the format's own
