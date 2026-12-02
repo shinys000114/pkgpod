@@ -376,3 +376,149 @@ fn authorization(s: &Secret) -> Result<HeaderValue, UpError> {
     v.set_sensitive(true);
     Ok(v)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, Write};
+
+    use http::{HeaderMap, StatusCode};
+    use pkgpod_engine::secrets::SecretKind;
+    use pkgpod_proto::fetch::Verb;
+
+    use super::*;
+    use crate::serving::proxy::tests::{app, proxy_repo};
+
+    /// What an [`upstream`] was sent: each request's path and its
+    /// Authorization ("" where none).
+    type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// A stand-in upstream that answers every request 200 "hello", and
+    /// notes it ([`Seen`]).
+    fn upstream() -> (String, Seen) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let noted = seen.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                let mut auth = String::new();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = v.trim().to_string();
+                    }
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                noted.lock().unwrap().push((path, auth));
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                );
+            }
+        });
+        (at, seen)
+    }
+
+    async fn ask(up: &Arc<dyn Upstream>, url: &str) -> Result<StatusCode, UpError> {
+        let req = UpRequest {
+            verb: Verb::Get,
+            url: url.into(),
+            headers: HeaderMap::new(),
+        };
+        up.send(req).await.map(|r| r.status)
+    }
+
+    /// What a proxy's URLs are asked through is held, at each request, to
+    /// the proxy as it is: the reach of who set its upstream (a server
+    /// admin's reaches its host on the loopback, a repository admin's
+    /// not, but where upstream_allow lists it), and its generation (once
+    /// its upstream changed, it asks nothing). One is kept per proxy and
+    /// generation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn meta_fetch_a_proxy_s_client_follows_its_trust_egress_and_generation() {
+        let (_d, app) = app();
+        let (at, seen) = upstream();
+        let r = proxy_repo(&app, "mf", "npm", &at);
+        let up = app.fetch.upstream(r.id, 0).await.unwrap();
+        let again = app.fetch.upstream(r.id, 0).await.unwrap();
+        assert!(Arc::ptr_eq(&up, &again), "made again");
+        let url = format!("{at}hello");
+        assert_eq!(ask(&up, &url).await, Ok(StatusCode::OK));
+        // Not trusted: refused, asking nothing.
+        app.engine.set_addr_trusted("mf", false).unwrap();
+        let e = ask(&up, &url).await.unwrap_err();
+        assert!(
+            matches!(&e, UpError::Refused(w) if w.contains("server admins")),
+            "{e:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // Listed in upstream_allow: asked, whoever set it.
+        let allow = crate::ops::egress::UPSTREAM_ALLOW;
+        crate::auth::keys::set_setting(&app.db, allow, Some("127.0.0.1")).unwrap();
+        app.egress_changed().unwrap();
+        assert_eq!(ask(&up, &url).await, Ok(StatusCode::OK));
+        // Another upstream: the old generation's asks nothing.
+        app.engine
+            .update_settings(
+                "mf",
+                &serde_json::json!({"upstream": format!("{at}other/")}),
+            )
+            .unwrap();
+        let e = ask(&up, &url).await.unwrap_err();
+        assert_eq!(
+            e,
+            UpError::Refused("the upstream changed; ask again".into())
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let now = app.fetch.upstream(r.id, 1).await.unwrap();
+        assert!(!Arc::ptr_eq(&up, &now));
+        assert_eq!(ask(&now, &url).await, Ok(StatusCode::OK));
+    }
+
+    /// A proxy's secret goes with what it asks its upstream's origin, and
+    /// not to another port of the same host (another origin), however a
+    /// URL names it; a URL that is no address to ask is refused before
+    /// anything is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn meta_fetch_a_secret_goes_to_its_upstream_s_origin_alone() {
+        let (_d, app) = app();
+        let (at, seen) = upstream();
+        let (other, other_seen) = upstream();
+        let r = proxy_repo(&app, "ms", "npm", &at);
+        let origin = Address::parse(&at, Use::ProxyUpstream { format: "npm" })
+            .unwrap()
+            .origin()
+            .unwrap();
+        let s = Secret::new(SecretKind::Bearer, None, "hello").unwrap();
+        app.set_upstream_secret(r.id, &origin, &s, "test").unwrap();
+        let up = app.fetch.upstream(r.id, 0).await.unwrap();
+        for url in [format!("{at}hello"), format!("{other}hello")] {
+            assert_eq!(ask(&up, &url).await, Ok(StatusCode::OK), "{url}");
+        }
+        let upper = at.replace("http://", "HTTP://");
+        assert_eq!(ask(&up, &format!("{upper}acme")).await, Ok(StatusCode::OK));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("/hello".to_string(), "Bearer hello".to_string()),
+                ("/acme".into(), "Bearer hello".into())
+            ]
+        );
+        assert_eq!(
+            *other_seen.lock().unwrap(),
+            [("/hello".to_string(), String::new())]
+        );
+        let e = ask(&up, "http://u:p@127.0.0.1:9/x").await.unwrap_err();
+        assert!(
+            matches!(&e, UpError::Refused(w) if !w.contains(":p@")),
+            "{e:?}"
+        );
+    }
+}
