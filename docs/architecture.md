@@ -18,7 +18,9 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   it lends the formats' client protocols and which requests are theirs
   (`protocols/`: `npm.rs`, `cargo.rs`, `oci/`, `nuget.rs`, ...), proxy
   and group repositories and host pages (`serving/proxy.rs`,
-  `group.rs`, `hosts.rs`), the management listener with the API
+  `group.rs`, `hosts.rs`), the fetch coordinator, whose fetches are
+  tasks of its own that a stopping server aborts (`fetch/`), the
+  management listener with the API
   (`api/mod.rs`, `openapi.rs`) and the console (`console/`, askama
   templates, htmx), rights, trusted publishing and signing keys
   (`auth/`: `mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`,

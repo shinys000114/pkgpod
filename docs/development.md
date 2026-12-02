@@ -397,7 +397,7 @@ end-to-end tests with its real client. See
 | Users, teams, rights, tokens, sessions; trusted publishing; signing keys and server settings | `crates/server/src/auth/` (`mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`) |
 | Jobs, mirror syncs, schedules, imports, cleanup, backup | `crates/server/src/jobs/` (`mod.rs`, `cron.rs`, `schedules.rs`, `import.rs`, `cleanup.rs`, `backup.rs`) |
 | Mirrors' packages, deb re-signing, promotion | `mirror_pkgs.rs`, `resign.rs`, `promote.rs` in `crates/server/src/jobs/` |
-| Proxies, groups, host pages, statistics, status, badges | `crates/server/src/serving/` (`proxy.rs`, `group.rs`, `hosts.rs`, `stats.rs`, `status.rs`, `badge.rs`); OCI's proxies and groups: `crates/formats/oci/src/protocol/` |
+| Proxies, groups, host pages, statistics, status, badges | `crates/server/src/serving/` (`proxy.rs`, `group.rs`, `hosts.rs`, `stats.rs`, `status.rs`, `badge.rs`); OCI's proxies and groups: `crates/formats/oci/src/protocol/`; the fetch coordinator: `crates/server/src/fetch/`, its port `crates/core/proto/src/fetch.rs` |
 | Clients' protocols | `src/protocol.rs` of the format's crate (`crates/formats/npm/src/protocol.rs`, ...; OCI's `src/protocol/`); what they are held to and given: `crates/core/proto/src/`; the server's side: `crates/server/src/protocols/` (`npm.rs`, `pypi.rs`, `oci/`, ...) |
 | Listeners and TLS, the recent log, metrics, webhooks, the CLI handed out, Markdown notes | `crates/server/src/ops/` (`listeners.rs`, `logs.rs`, `metrics.rs`, `webhooks.rs`, `cli_dl.rs`, `notes.rs`) |
 | Repositories, versions, labels | `crates/core/engine/src/engine.rs` |

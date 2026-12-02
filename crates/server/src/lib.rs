@@ -7,6 +7,7 @@
 pub mod api;
 pub mod auth;
 pub mod config;
+pub mod fetch;
 pub mod jobs;
 pub mod ops;
 pub mod protocols;
@@ -147,6 +148,9 @@ pub struct App {
     pub conan_staged: conan::Staged,
     /// The registry's uploads in progress, caches and fetches.
     pub oci: crate::protocols::oci::State,
+    /// What proxies fetch from their upstreams, stopped as the server
+    /// stops ([`run`]).
+    pub fetch: fetch::Coordinator,
     pub resigner: resign::Resigner,
     pub stats: stats::Stats,
     /// Trusted publishing: issuers' keys, tokens exchanged.
@@ -277,6 +281,7 @@ impl App {
             oci: crate::protocols::oci::State::new(Box::new(
                 crate::protocols::oci::Registries::default(),
             )),
+            fetch: fetch::Coordinator::new(),
             resigner: resign::Resigner::default(),
             stats: stats::Stats::default(),
             oidc: oidc::Verifier::default(),
@@ -809,6 +814,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
             listeners::stop_all(&app);
             app.jobs.cancel_all();
             jobs_end(&app, JOBS_STOP).await;
+            app.fetch.shutdown().await;
             drop(lock);
             return r.unwrap_or_else(|e| Err(e.to_string()));
         }
@@ -838,6 +844,10 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
         }),
         jobs_end(&app, JOBS_STOP)
     );
+    // Then the fetches, after the drain: a proxy's download it answered
+    // followed its fetch to the end. Those left are aborted, nothing of
+    // theirs kept half done.
+    app.fetch.shutdown().await;
     // The downloads counted last.
     counts.abort();
     let app2 = app.clone();
