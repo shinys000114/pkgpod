@@ -103,7 +103,8 @@ pub enum Kept {
     /// Written.
     Kept,
     /// Not written: the path has a row of a later seq (an answer sent
-    /// after this one), or, for a renewal, not the row validated.
+    /// after this one) or, for a miss, a pinned file or document; for a
+    /// renewal, not the row validated.
     Newer,
     /// Not written: the proxy's upstream generation is another (its
     /// upstream changed), or there is no such proxy.
