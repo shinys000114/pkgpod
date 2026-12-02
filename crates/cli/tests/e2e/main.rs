@@ -37,4 +37,5 @@ mod rights;
 mod server;
 mod serving;
 mod swift;
+mod teams;
 mod terraform;

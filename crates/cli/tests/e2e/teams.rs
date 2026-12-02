@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Teams and their admins: who changes a team's members, the last
+//! admin, what a team admin reads, the audit log and the console.
+
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use crate::common::*;
+
+/// `pkgpod <line>` with token `tok`: its output, or why it failed.
+fn cli_as(s: &Server, tok: &str, line: &str) -> Result<String, String> {
+    let out = s
+        .cmd()
+        .env("PKGPOD_TOKEN", tok)
+        .args(line.split_whitespace())
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).to_string())
+    }
+}
+
+/// The admins and the members of team `team`, as a server admin reads
+/// them.
+fn roles(s: &Server, team: &str) -> (Vec<String>, Vec<String>) {
+    let v = s.json(&["team", "show", team]);
+    let names = |k: &str| {
+        v[k].as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap().to_string())
+            .collect()
+    };
+    (names("admins"), names("members"))
+}
+
+/// A server admin makes team acme with hello as its first admin. hello
+/// adds users there are, takes them out and makes them admins of acme
+/// and members again, with the CLI and its token of role admin; it
+/// makes no team, user or grant, changes no other team (told there is
+/// none), and its token that writes changes nothing. A plain member
+/// changes nothing. Each change is in the audit log, once.
+#[test]
+fn teams_a_team_admin_changes_its_members_and_nothing_else() {
+    let s = Server::start();
+    add_users(&s, &["hello", "dev", "ops"]);
+    s.add_repo("web files");
+    cli_ok(&s, "grant set web user:hello read");
+    cli_ok(&s, "team add acme --admin hello");
+    cli_ok(&s, "team add other");
+    assert_eq!(
+        roles(&s, "acme"),
+        (vec!["hello".into()], vec!["hello".into()])
+    );
+    let hello = admin_token_of(&s, "hello", "hello-password");
+    let ok = |line: &str| cli_as(&s, &hello, line).unwrap_or_else(|e| panic!("{line}: {e}"));
+    ok("team join acme dev ops");
+    ok("team admin acme dev");
+    let both = vec!["dev".to_string(), "hello".to_string()];
+    assert_eq!(
+        roles(&s, "acme"),
+        (
+            both.clone(),
+            vec!["dev".into(), "hello".into(), "ops".into()]
+        )
+    );
+    // Joining keeps an admin an admin; joining twice changes nothing.
+    ok("team join acme dev");
+    assert_eq!(roles(&s, "acme").0, both);
+    ok("team unadmin acme dev");
+    ok("team leave acme ops");
+    assert_eq!(
+        roles(&s, "acme"),
+        (vec!["hello".into()], vec!["dev".into(), "hello".into()])
+    );
+    let list = ok("team list");
+    assert_eq!(
+        list.lines().collect::<Vec<_>>(),
+        ["NAME  ADMINS  MEMBERS", "acme  hello   dev"],
+        "{list}"
+    );
+    // What it may not do.
+    for (line, said) in [
+        ("team add mine", "server admins only"),
+        ("team delete acme", "server admins only"),
+        ("team join other dev", "no team other"),
+        ("team admin other hello", "no team other"),
+        ("team join nosuch dev", "no team nosuch"),
+        ("team join acme nobody", "no user nobody"),
+        (
+            "grant set web team:acme write",
+            "hello may not do that on web",
+        ),
+        ("user list", "server admins only"),
+    ] {
+        let e = cli_as(&s, &hello, line).expect_err(line);
+        assert!(e.contains(said), "{line}: {e}");
+    }
+    let user = json!({"name": "acme-user", "password": "acme-password-1"});
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/users", As::Token(&hello), user);
+    assert_eq!(st, 403, "{v}");
+    // A token that writes, a plain member's: nothing.
+    let writes = token_of(&s, "hello", "hello-password");
+    let e = cli_as(&s, &writes, "team join acme ops").unwrap_err();
+    assert!(e.contains("token of role admin"), "{e}");
+    let dev = admin_token_of(&s, "dev", "dev-password");
+    let e = cli_as(&s, &dev, "team join acme ops").unwrap_err();
+    assert!(e.contains("only team acme's admins"), "{e}");
+    let e = cli_as(&s, &dev, "team show acme").unwrap_err();
+    assert!(e.contains("only team acme's admins"), "{e}");
+    let mine = cli_as(&s, &dev, "team list").unwrap();
+    assert!(mine.contains("acme") && !mine.contains("other"), "{mine}");
+    assert_eq!(roles(&s, "acme").1, ["dev", "hello"]);
+    // Every change, once: what did nothing is not there.
+    assert_eq!(
+        audited_rows(&s, "acme", "team member"),
+        [
+            "-ops",
+            "dev member",
+            "dev admin",
+            "+ops",
+            "+dev",
+            "+hello admin"
+        ]
+    );
+}
+
+/// The last admin of a team stays one unless a server admin takes it
+/// away: it neither leaves nor is made a member by a team admin, itself
+/// included; another admin lets it go.
+#[test]
+fn teams_the_last_admin_is_taken_away_by_a_server_admin_only() {
+    let s = Server::start();
+    add_users(&s, &["hello", "dev"]);
+    cli_ok(&s, "team add acme --admin hello");
+    let hello = admin_token_of(&s, "hello", "hello-password");
+    for line in ["team unadmin acme hello", "team leave acme hello"] {
+        let e = cli_as(&s, &hello, line).expect_err(line);
+        assert!(
+            e.contains("hello is the last admin of team acme"),
+            "{line}: {e}"
+        );
+    }
+    let e = cli_as(&s, &hello, "team unadmin acme dev").unwrap_err();
+    assert!(e.contains("dev is not in team acme"), "{e}");
+    // With a second admin, the first may go.
+    cli_as(&s, &hello, "team admin acme dev").unwrap();
+    cli_as(&s, &hello, "team unadmin acme hello").unwrap();
+    assert_eq!(roles(&s, "acme").0, ["dev"]);
+    // hello is a member now: it changes nothing more.
+    let e = cli_as(&s, &hello, "team admin acme hello").unwrap_err();
+    assert!(e.contains("only team acme's admins"), "{e}");
+    // A server admin takes the last one away.
+    cli_ok(&s, "team unadmin acme dev");
+    assert_eq!(
+        roles(&s, "acme"),
+        (vec![], vec!["dev".into(), "hello".into()])
+    );
+    cli_ok(&s, "team admin acme dev");
+    cli_ok(&s, "team leave acme dev");
+    assert_eq!(roles(&s, "acme"), (vec![], vec!["hello".into()]));
+}
+
+/// A team admin reads what the team reaches: the grants repositories'
+/// admins gave it, and those on every repository.
+#[test]
+fn teams_a_team_admin_reads_what_the_team_reaches() {
+    let s = Server::start();
+    add_users(&s, &["hello"]);
+    s.add_repo("web files");
+    s.add_repo("tools files");
+    cli_ok(&s, "team add acme --admin hello");
+    cli_ok(&s, "grant set web team:acme write");
+    cli_ok(&s, "grant set * team:acme read");
+    let hello = admin_token_of(&s, "hello", "hello-password");
+    let shown = cli_as(&s, &hello, "team show acme").unwrap();
+    assert_eq!(
+        shown.lines().collect::<Vec<_>>(),
+        [
+            "MEMBER  ROLE",
+            "hello   admin",
+            "",
+            "REPOSITORY  ROLE",
+            "*           read",
+            "web         write",
+        ],
+        "{shown}"
+    );
+    // A token of hello's that reads reads it too.
+    let t = json!({"name": "r", "role": "read"});
+    let (st, v, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/tokens",
+        As::User("hello", "hello-password"),
+        t,
+    );
+    assert_eq!(st, 201, "{v}");
+    let v: Value = serde_json::from_str(
+        &cli_as(&s, v["token"].as_str().unwrap(), "--json team show acme").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["grants"][1], json!({"repo": "web", "role": "write"}));
+}
+
+/// The console's Teams page shows a team admin its teams with their
+/// roles, what each reaches and the buttons it may use, and its forms
+/// change the members; a plain member sees the roles and no button. A
+/// server admin's Teams is Users & teams, which names a new team's
+/// first admin.
+#[test]
+fn teams_the_console_shows_roles_and_a_team_admins_buttons() {
+    let s = Server::start();
+    add_users(&s, &["hello", "dev", "ops"]);
+    s.add_repo("web files");
+    let boss = Console::admin(&s, "boss");
+    let made = boss.send("/c/teams", &[("name", "acme"), ("admin", "hello")]);
+    assert!(!made.contains("class=\"error\""), "{made}");
+    cli_ok(&s, "team join acme dev");
+    cli_ok(&s, "grant set web team:acme read");
+    let people = boss.text("/admin/people");
+    assert!(people.contains("<option>ops</option>"), "{people}");
+    let r = boss.get("/teams").send().unwrap();
+    let to = r
+        .headers()
+        .get("location")
+        .map(|l| l.to_str().unwrap().to_string());
+    assert_eq!(to.as_deref(), Some("/admin/people"));
+
+    let hello = ConsoleUser::login(&s, "hello", "hello-password");
+    let page = hello.page("/teams");
+    for want in [
+        "href=\"/teams\" aria-current=\"page\"",
+        "<b>acme</b>",
+        "<span class=\"tag\">hello</span> <span class=\"tag\">admin</span>",
+        "make member",
+        "make admin",
+        "name=\"user\" placeholder=\"user name\"",
+        "<a href=\"/r/web\">web</a> <span class=\"tag\">read</span>",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    assert!(!page.contains("/c/teams/acme/delete"), "{page}");
+    assert!(
+        !page.contains("<option>ops</option>"),
+        "no list of users: {page}"
+    );
+    // Its forms: add, make an admin, take out.
+    for form in [
+        &[("user", "ops")][..],
+        &[("user", "ops"), ("role", "admin")],
+        &[("user", "dev"), ("remove", "1")],
+    ] {
+        let r = hello.post("/c/teams/acme/members", form);
+        assert!(!r.body.contains("class=\"error\""), "{form:?}: {}", r.body);
+    }
+    assert_eq!(
+        roles(&s, "acme"),
+        (
+            vec!["hello".into(), "ops".into()],
+            vec!["hello".into(), "ops".into()]
+        )
+    );
+    let r = hello.post("/c/teams/acme/members", &[("user", "x"), ("role", "admin")]);
+    assert!(r.body.contains("no user x"), "{}", r.body);
+
+    // A plain member: the roles, no button, nothing it reaches.
+    cli_ok(&s, "team join acme dev");
+    let dev = ConsoleUser::login(&s, "dev", "dev-password");
+    let page = dev.page("/teams");
+    assert!(page.contains("<span class=\"tag\">ops</span> <span class=\"tag\">admin</span>"));
+    assert!(
+        !page.contains("make admin") && !page.contains("/r/web"),
+        "{page}"
+    );
+    let r = dev.post(
+        "/c/teams/acme/members",
+        &[("user", "dev"), ("role", "admin")],
+    );
+    assert!(r.body.contains("only team acme&#39;s admins"), "{}", r.body);
+    assert_eq!(roles(&s, "acme").0, ["hello", "ops"]);
+}
