@@ -22,6 +22,7 @@ use axum::body::Bytes;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use pkgpod_base::Digest;
+use pkgpod_base::addr::{Address, Use};
 use pkgpod_engine::cache::{CacheKind, CacheRow};
 use pkgpod_proto::Failed;
 use pkgpod_proto::fetch::{self, Derived, Fault, Key, UpRequest, UpResponse, Verb, Want};
@@ -303,6 +304,21 @@ fn url_of(from: &fetch::From, key: &Key) -> String {
 /// A source a flight asks: the upstream (no name), or a fallback.
 type Source<'a> = (Option<&'a str>, &'a fetch::From);
 
+/// The origin source `name` (`from`) is asked at, where it is known: a
+/// URL's, a fallback's address's; none of an upstream asked its own way
+/// (a registry's).
+fn origin_of(name: Option<&str>, from: &fetch::From) -> Option<String> {
+    let http = |text: &str| match Address::parse(text, Use::Named) {
+        Ok(Address::Http(a)) => Some(a.origin().to_string()),
+        _ => None,
+    };
+    match (from, name) {
+        (fetch::From::Url(u), _) => Some(u.origin().to_string()),
+        (fetch::From::Via(_), Some(n)) => http(n),
+        (fetch::From::Via(_), None) => None,
+    }
+}
+
 /// The words of source `name`'s failure `why`, as its flight tells it.
 fn of_source(name: Option<&str>, why: &str) -> String {
     match name {
@@ -347,7 +363,7 @@ async fn fly(inner: &Arc<Inner>, flight: &Flight, ask: &Ask) -> End {
         let f = Fault::Upstream(kind, why.clone());
         let next = falls_back(&f);
         if next {
-            inner.rest(key, name, &f);
+            inner.rest(key, name, origin_of(name, from), &f);
         }
         failed.push((name, kind, why));
         if !(next || name.is_some()) || i + 1 == sources.len() {

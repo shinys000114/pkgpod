@@ -313,7 +313,8 @@ pub enum WebhookCmd {
         /// application/json, whose values are JSON-escaped).
         #[arg(long, value_name = "TYPE")]
         content_type: Option<String>,
-        /// version, label, job, job-failed.
+        /// version, label, job, job-failed, upstream (a proxy's source
+        /// failing, or answering again).
         #[arg(long, value_delimiter = ',', required = true)]
         events: Vec<String>,
         /// Only these repositories (default: all).

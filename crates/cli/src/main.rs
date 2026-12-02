@@ -242,8 +242,8 @@ pub(crate) enum Cmd {
     /// title and Markdown above and below them; server admins).
     #[command(subcommand)]
     Host(cmd::HostCmd),
-    /// Outgoing webhooks: new versions, labels and jobs sent to other
-    /// services (server admins).
+    /// Outgoing webhooks: new versions, labels, jobs and proxies'
+    /// failing upstreams sent to other services (server admins).
     #[command(subcommand)]
     Webhook(cmd::WebhookCmd),
     /// Serving listeners.

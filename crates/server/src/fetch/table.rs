@@ -2305,6 +2305,75 @@ async fn fallback_a_failing_source_rests_five_minutes() {
     assert_eq!(w.c.census().rest, 0);
 }
 
+/// What sources do is told to the webhooks: one that begins to rest,
+/// once as failing, however often it fails and rests again before it
+/// answers; one that answers after, as recovered, its rest over or not;
+/// one that answers without having failed, nothing. Each names the
+/// origin it was asked at. A proxy whose upstream changed forgets what
+/// its sources did.
+#[tokio::test(start_paused = true)]
+async fn hooks_upstream_sources_failing_and_answering_again_are_told() {
+    let w = world();
+    let fb = Arc::new(Stub::default());
+    let tgz = body(1000);
+    fb.script({
+        let t = tgz.clone();
+        move |_| Reply::ok(&t)
+    });
+    w.stub.script({
+        let t = tgz.clone();
+        move |_| Reply::ok(&t)
+    });
+    let name = "https://registry.example.org/y";
+    let ask = |n: u32| {
+        let mut want = checked(&format!("hello-{n}.tgz"), &tgz, &[&fb]);
+        want.fallbacks[0].name = name.into();
+        w.ask(want)
+    };
+    let change = |fallback: Option<&str>, origin: &str, failing: bool| SourceChange {
+        repo: 1,
+        generation: 0,
+        fallback: fallback.map(String::from),
+        origin: Some(origin.into()),
+        failing,
+    };
+    let (up, there) = ("http://127.0.0.1:9", "https://registry.example.org");
+    assert_eq!(w.body_of(ask(0).await).await, tgz);
+    assert!(w.c.source_changes().is_empty());
+    // The upstream fails: told once, though it fails again once its
+    // rest is over.
+    w.stub.queue([Reply::new(503)]);
+    assert_eq!(w.body_of(ask(1).await).await, tgz);
+    assert_eq!(w.c.source_changes(), [change(None, up, true)]);
+    tokio::time::advance(REST + Duration::from_secs(1)).await;
+    w.stub.queue([Reply::new(503)]);
+    assert_eq!(w.body_of(ask(2).await).await, tgz);
+    assert!(w.c.source_changes().is_empty());
+    // Its rest over, it answers: told once.
+    tokio::time::advance(REST + Duration::from_secs(1)).await;
+    assert_eq!(w.body_of(ask(3).await).await, tgz);
+    assert_eq!(w.c.source_changes(), [change(None, up, false)]);
+    assert_eq!(w.body_of(ask(4).await).await, tgz);
+    assert!(w.c.source_changes().is_empty());
+    // Both fail; the fallback answers while it rests.
+    w.stub.queue([Reply::new(503)]);
+    fb.queue([Reply::new(503)]);
+    assert!(matches!(ask(5).await, Answer::Failed(_)));
+    let both = [change(None, up, true), change(Some(name), there, true)];
+    assert_eq!(w.c.source_changes(), both);
+    w.stub.queue([Reply::new(503)]);
+    assert_eq!(w.body_of(ask(6).await).await, tgz);
+    assert_eq!(w.c.source_changes(), [change(Some(name), there, false)]);
+    // The proxy's upstream changed: the upstream that failed is
+    // forgotten, its answer at the new generation tells nothing.
+    let g = w.fake.bump(1);
+    w.c.abort_repo(1, g);
+    let mut want = checked("hello-7.tgz", &tgz, &[&fb]);
+    want.key.generation = g;
+    assert_eq!(w.body_of(w.ask(want).await).await, tgz);
+    assert!(w.c.source_changes().is_empty());
+}
+
 impl World {
     /// As [`World::assert_empty`], what rests left as it is.
     fn assert_empty_but_rest(&self) {

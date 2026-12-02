@@ -349,7 +349,8 @@ fallback that fails too, or has no such file, passes to the next; where
 none has it, the proxy answers as when its upstream could not be asked
 (a 502), and keeps nothing. A source a file failed to come from (the
 upstream or a fallback) is asked after the others for five minutes, for
-each proxy; the log says so as it starts. Where a file is at a
+each proxy; the log says so as it starts, and a webhook of the
+`upstream` event is told (see Webhooks). Where a file is at a
 fallback is the format's: at its path under the fallback's address for
 npm and maven (as every registry of theirs lays files out); for cargo
 where the fallback's `config.json` says (its `dl`), a fallback being a
@@ -822,6 +823,7 @@ pkgpod webhook remove audit
 | `label` | A label is set. |
 | `job` | A sync or import ended, well or not. |
 | `job-failed` | Only one that did not end well. |
+| `upstream` | A proxy's source, its upstream or a fallback, began to fail (`failing`), or answers again after (`recovered`). |
 
 | Kind | Sends |
 | --- | --- |
@@ -832,23 +834,34 @@ pkgpod webhook remove audit
 
 The event's fields: `event`, `repo`, `time`, and for a version
 `format`, `version`, `summary`, `actor`; for a label `label`,
-`version`; for a job `job`, `kind`, `state`, `summary`. Events are taken
-from what the server records, so none is missed whatever caused it. A
-webhook is sent what happens from the second it is made on, never what
-happened before, however late the server reads it. A delivery that
-fails is tried again after 1, 5 and 30 minutes and 2 hours, and
-deliveries are kept 30 days.
+`version`; for a job `job`, `kind`, `state`, `summary`; for an upstream
+`origin` (`https://host[:port]`) and `state`, nothing of the file asked.
+Events other than `upstream` are taken from what the server records, so
+none is missed whatever caused it. A webhook is sent what happens from
+the second it is made on, never what happened before, however late the
+server reads it. A delivery that fails is tried again after 1, 5 and 30
+minutes and 2 hours, and deliveries are kept 30 days.
+
+`upstream` comes from a proxy with `fallbacks` only: a file that fails
+to come from a source (not reached, not in time, a 5xx, a 429, not of
+its digest) is asked of the others first for five minutes, and the
+source's first such failure is sent as `failing`; the first file it
+gives after, whenever that is, as `recovered`. A proxy sends one
+`failing` an hour at most (another source's, or the same one's again,
+within the hour is not sent), and a `recovered` only after a `failing`
+sent, so a receiver sees them in pairs. What the server tells is held
+in memory: one that restarts forgets a source that was failing.
 
 A `template` webhook sends the body it is given, with these
 placeholders filled in:
 
 | Placeholder | Filled with |
 | --- | --- |
-| `{{event}}` | The event: `version`, `label`, `job`, `job-failed`, or `ping` for `webhook ping`. |
+| `{{event}}` | The event: `version`, `label`, `job`, `job-failed`, `upstream`, or `ping` for `webhook ping`. |
 | `{{repo}}` | The repository; empty for a ping. |
 | `{{version}}` | A version's or a label's version number; else empty. |
-| `{{summary}}` | What happened, in a few words: a version's summary, `label rel-1 on version 3`, `sync failed: <why>`, `pkgpod webhook <name>: ping`. |
-| `{{actor}}` | Who did it; empty for a ping. |
+| `{{summary}}` | What happened, in a few words: a version's summary, `label rel-1 on version 3`, `sync failed: <why>`, `upstream https://host: failing`, `pkgpod webhook <name>: ping`. |
+| `{{actor}}` | Who did it; empty for an upstream and a ping. |
 | `{{time}}` | When, in RFC 3339 UTC: `2026-12-03T10:00:00Z`. |
 | `{{url}}` | The repository's page in the console, `<console_url>/r/<repo>`; empty when the server setting `console_url` is not set. |
 

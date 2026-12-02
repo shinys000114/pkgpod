@@ -997,7 +997,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "events",
-                        json!({"type": "array", "items": {"type": "string", "enum": ["version", "label", "job", "job-failed"]}}),
+                        json!({"type": "array", "items": {"type": "string", "enum": ["version", "label", "job", "job-failed", "upstream"]}, "description": "upstream: a proxy's source (its upstream or a fallback) that its fallbacks rule began to rest (state failing; once an hour at most for each proxy), or that answers again after (recovered); the event names the repository and the origin."}),
                     ),
                     ("repos", strings()),
                     ("active", boolean()),

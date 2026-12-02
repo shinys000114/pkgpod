@@ -5,10 +5,12 @@
 //! sync that failed.
 //!
 //! Events: `version` (a new version of a repository: an upload, an
-//! operation, a promotion, a rollback, a cleanup), `label` (a label set)
-//! and `job` (a sync or import that ended; `job-failed` for those that
-//! did not end well only). A hook takes some of them, for all
-//! repositories or some.
+//! operation, a promotion, a rollback, a cleanup), `label` (a label set),
+//! `job` (a sync or import that ended; `job-failed` for those that did
+//! not end well only) and `upstream` (a proxy's source, its upstream or
+//! a fallback, that began to fail, `failing`, as its `fallbacks` rule
+//! rests it; and one that answers again after, `recovered`). A hook
+//! takes some of them, for all repositories or some.
 //!
 //! A hook's kind says how a delivery is sent:
 //!
@@ -33,11 +35,15 @@
 //!   secret.
 //!
 //! Events are found by watching the database (versions, labels, ended
-//! jobs), so none is missed whatever made it; each becomes a delivery
-//! per hook that was there when it happened (from the second the hook
-//! was made on), tried at once and again after 1, 5, 30 minutes and 2
-//! hours when it fails; deliveries are kept 30 days.
+//! jobs), so none is missed whatever made it, and as the fetch
+//! coordinator tells them (a proxy's sources: one `failing` an hour at
+//! most for each proxy, and a `recovered` only after a `failing` sent).
+//! Each becomes a delivery per hook that was there when it happened
+//! (from the second the hook was made on), tried at once and again after
+//! 1, 5, 30 minutes and 2 hours when it fails; deliveries are kept 30
+//! days.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,9 +54,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
+use crate::fetch::SourceChange;
 use crate::{App, Error, Result};
 
-pub const EVENTS: &[&str] = &["version", "label", "job", "job-failed"];
+pub const EVENTS: &[&str] = &["version", "label", "job", "job-failed", "upstream"];
 pub const KINDS: &[&str] = &["json", "github", "slack", "template"];
 /// What a template may hold, each as `{{name}}`.
 pub const PLACEHOLDERS: &[&str] = &[
@@ -61,6 +68,8 @@ const MAX_TEMPLATE: usize = 16 << 10;
 /// When a failed delivery is tried again (after the first attempt).
 const RETRY: &[i64] = &[60, 300, 1800, 7200];
 const KEPT_DAYS: i64 = 30;
+/// How often a proxy's sources may be told failing: once an hour.
+const UPSTREAM_EVERY: i64 = 3600;
 
 /// A webhook. `secret` is never shown; `has_secret` says whether one is set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -665,6 +674,73 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
     Ok(out)
 }
 
+/// Which of what proxies' sources did ([`SourceChange`]) is told: one
+/// `failing` an hour at most for each proxy (a source that fails on and
+/// off, or several that do, tell it once), and a `recovered` only for a
+/// source whose `failing` was told, so a receiver never sees the one
+/// without the other.
+#[derive(Default)]
+struct Gate {
+    /// When each proxy's last `failing` was told.
+    last: HashMap<i64, i64>,
+    /// The sources (proxy, generation, fallback) whose `failing` was
+    /// told and that did not answer since.
+    told: HashSet<(i64, i64, Option<String>)>,
+}
+
+impl Gate {
+    /// What of `changes` is told, at `now` (Unix seconds).
+    fn pass(&mut self, changes: Vec<SourceChange>, now: i64) -> Vec<SourceChange> {
+        self.last.retain(|_, t| now - *t < UPSTREAM_EVERY);
+        changes
+            .into_iter()
+            .filter(|c| {
+                let at = (c.repo, c.generation, c.fallback.clone());
+                if !c.failing {
+                    return self.told.remove(&at);
+                }
+                if self.last.contains_key(&c.repo) {
+                    return false;
+                }
+                self.last.insert(c.repo, now);
+                self.told.insert(at);
+                true
+            })
+            .collect()
+    }
+}
+
+/// `upstream` events of what proxies' sources did: the repository and
+/// the origin, no more (where the fetch did not know the origin, it is
+/// the upstream's as set). A proxy deleted since tells nothing.
+fn upstream_events(
+    app: &App,
+    changes: &[SourceChange],
+) -> Result<Vec<(String, Option<String>, Value)>> {
+    let mut out = Vec::new();
+    for c in changes {
+        let Some(now) = crate::fetch::upstream_now(app, c.repo)? else {
+            continue;
+        };
+        let origin = match (&c.origin, &c.fallback) {
+            (Some(o), _) => Some(o.clone()),
+            (None, None) => now.upstream.as_ref().map(|u| u.origin().to_string()),
+            (None, Some(_)) => None,
+        };
+        let Some(origin) = origin else {
+            continue;
+        };
+        let state = if c.failing { "failing" } else { "recovered" };
+        out.push((
+            "upstream".to_string(),
+            Some(now.name.clone()),
+            json!({"event": "upstream", "repo": now.name, "origin": origin, "state": state,
+                   "time": pkgpod_base::now()}),
+        ));
+    }
+    Ok(out)
+}
+
 /// Queues the events for the hooks that take them: a hook takes what
 /// happened from the second it was made on, never what happened before,
 /// however late the watch reads it.
@@ -744,6 +820,7 @@ fn summary(p: &Value) -> String {
         "job" if s("summary").is_empty() => format!("{} {}", s("kind"), s("state")),
         "job" => format!("{} {}: {}", s("kind"), s("state"), s("summary")),
         "ping" => format!("pkgpod webhook {}: ping", s("hook")),
+        "upstream" => format!("upstream {}: {}", s("origin"), s("state")),
         e => format!("pkgpod: {e}"),
     }
 }
@@ -910,12 +987,15 @@ pub fn worker(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut rounds: u64 = 0;
+        let mut gate = Gate::default();
         loop {
             tick.tick().await;
             rounds += 1;
+            let sources = gate.pass(app.fetch.source_changes(), pkgpod_base::now());
             let app2 = app.clone();
             let found = tokio::task::spawn_blocking(move || {
-                let ev = scan(&app2)?;
+                let mut ev = scan(&app2)?;
+                ev.extend(upstream_events(&app2, &sources)?);
                 fan_out(&app2, &ev)
             })
             .await;
@@ -1152,6 +1232,79 @@ mod tests {
             render("{{summary}}", false, "label", &label, None),
             "label rel-1 on version 2"
         );
+    }
+
+    /// A proxy's sources are told failing once an hour at most for
+    /// the proxy, whichever fails; recovered only after a failing told.
+    #[test]
+    fn hooks_upstream_failing_is_told_once_an_hour_a_proxy() {
+        let c = |repo: i64, fallback: Option<&str>, failing: bool| SourceChange {
+            repo,
+            generation: 0,
+            fallback: fallback.map(String::from),
+            origin: None,
+            failing,
+        };
+        let fb = Some("http://127.0.0.1:8/");
+        let mut g = Gate::default();
+        // The upstream fails, then a fallback: the first is told.
+        let told = g.pass(vec![c(1, None, true), c(1, fb, true)], 0);
+        assert_eq!(told, [c(1, None, true)]);
+        // Each answers: the upstream's is told, the fallback's (whose
+        // failing was not) is not.
+        let told = g.pass(vec![c(1, fb, false), c(1, None, false)], 60);
+        assert_eq!(told, [c(1, None, false)]);
+        // Failing again within the hour: not told, nor its answer;
+        // another proxy's is.
+        let told = g.pass(vec![c(1, None, true), c(2, None, true)], 120);
+        assert_eq!(told, [c(2, None, true)]);
+        assert!(g.pass(vec![c(1, None, false)], 180).is_empty());
+        // An hour after the last told, again.
+        assert_eq!(g.pass(vec![c(1, fb, true)], 3600), [c(1, fb, true)]);
+        assert_eq!(g.pass(vec![c(1, fb, false)], 3700), [c(1, fb, false)]);
+    }
+
+    /// An upstream event names the proxy and the origin, no more: the
+    /// one the fetch asked, or the upstream's as set where it does not
+    /// know it. A proxy deleted since tells nothing.
+    #[test]
+    fn hooks_upstream_events_name_the_repository_and_the_origin() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let up = "http://127.0.0.1:9/registry/";
+        let r = crate::serving::proxy::tests::proxy_repo(&app, "acme", "npm", up);
+        put_hook(&app, hook("up", "json", &["upstream"])).unwrap();
+        let c =
+            |repo: i64, fallback: Option<&str>, origin: Option<&str>, failing: bool| SourceChange {
+                repo,
+                generation: 0,
+                fallback: fallback.map(String::from),
+                origin: origin.map(String::from),
+                failing,
+            };
+        let fb = "https://registry.example.org/y";
+        let changes = [
+            c(r.id, None, None, true),
+            c(r.id, Some(fb), Some("https://registry.example.org"), false),
+            c(r.id + 100, None, Some("http://127.0.0.1:7"), true),
+        ];
+        let events = upstream_events(&app, &changes).unwrap();
+        assert_eq!(fan_out(&app, &events).unwrap(), 2);
+        let sent = deliveries(&app, "up", 10).unwrap();
+        let payload = |i: usize| {
+            let mut p = sent[i]["payload"].clone();
+            assert!(p["time"].as_i64().unwrap() > 0, "{p}");
+            p.as_object_mut().unwrap().remove("time");
+            p
+        };
+        let failing = json!({"event": "upstream", "repo": "acme",
+                             "origin": "http://127.0.0.1:9", "state": "failing"});
+        assert_eq!(payload(1), failing);
+        let recovered = json!({"event": "upstream", "repo": "acme",
+                               "origin": "https://registry.example.org", "state": "recovered"});
+        assert_eq!(payload(0), recovered);
+        assert_eq!(sent[1]["event"], "upstream");
+        let line = text(&sent[1]["payload"]);
+        assert_eq!(line, "acme: upstream http://127.0.0.1:9: failing");
     }
 
     #[test]

@@ -32,7 +32,9 @@
 //! where the upstream fails (not reached, not in time, cut off, a 5xx,
 //! a 429, not of its digest; never where it has nothing there), in
 //! turn: a source that failed so is asked after the others for five
-//! minutes, for each proxy, generation of its upstream and source.
+//! minutes, for each proxy, generation of its upstream and source. That
+//! a source began to rest, and that one that rested answered again,
+//! is told to the webhooks ([`Coordinator::source_changes`]).
 //!
 //! It stops the flights as the server stops: none starts after, and
 //! those running are aborted, so that what they fetched is not kept
@@ -46,7 +48,7 @@ mod table;
 
 pub(crate) use backend::{live_row, upstream_now};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque, hash_map};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -96,6 +98,27 @@ const SIDE_MAX: u64 = MAX_LOCATE;
 /// How long a source a file failed to come from (the upstream or a
 /// fallback, [`flight::falls_back`]) is asked after the others.
 const REST: Duration = Duration::from_secs(300);
+/// The most [`SourceChange`]s kept for the webhooks to read: past it,
+/// the oldest go.
+const MAX_CHANGES: usize = 1000;
+
+/// A source of a proxy that began to rest (a file failed to come from
+/// it), or that answered again after: what a webhook's `upstream`
+/// event tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceChange {
+    /// The proxy's id.
+    pub repo: i64,
+    /// The generation of its upstream.
+    pub generation: i64,
+    /// The fallback's address, as set; none: the upstream.
+    pub fallback: Option<String>,
+    /// The origin it was asked at, where the fetch knows it (not of an
+    /// upstream asked its own way, a registry's).
+    pub origin: Option<String>,
+    /// It began to fail; else it answered again.
+    pub failing: bool,
+}
 
 /// What a guarded commit did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +284,12 @@ struct Shared {
     /// Until when sources (by proxy, generation and fallback; the
     /// upstream none) are asked for files after the others.
     rest: HashMap<(i64, i64, Option<String>), Instant>,
+    /// Sources (keyed as [`Shared::rest`]) that began to rest and did
+    /// not answer since, whatever their rest: the origin they failed
+    /// at, where known. Their answer is told as their recovery.
+    failing: HashMap<(i64, i64, Option<String>), Option<String>>,
+    /// What sources did, for the webhooks, oldest first.
+    changes: VecDeque<SourceChange>,
     /// What proxies' URLs are asked through, by proxy and generation.
     clients: HashMap<(i64, i64), Arc<dyn Upstream>>,
     /// Connections by upstream origin: those someone asks or waits to
@@ -277,6 +306,15 @@ struct Entry {
 }
 
 impl Shared {
+    /// Keeps `c` for the webhooks, the oldest dropped past
+    /// [`MAX_CHANGES`].
+    fn tell(&mut self, c: SourceChange) {
+        if self.changes.len() >= MAX_CHANGES {
+            self.changes.pop_front();
+        }
+        self.changes.push_back(c);
+    }
+
     /// Takes flight `f` out of the map, if it is there.
     fn remove(&mut self, f: &Arc<Flight>) {
         if !self
@@ -708,6 +746,13 @@ impl Coordinator {
         }
     }
 
+    /// What proxies' sources did since this was last asked, oldest
+    /// first: those that began to rest, and those that rested and
+    /// answered again (whether their rest was over or not).
+    pub fn source_changes(&self) -> Vec<SourceChange> {
+        self.inner.shared().changes.drain(..).collect()
+    }
+
     /// Proxy `repo` is gone: as [`Coordinator::abort_repo`] for every
     /// generation of it, and nothing of it is remembered (its id may be
     /// another's later).
@@ -793,6 +838,7 @@ fn stop_where(s: &mut Shared, which: impl Fn(i64, i64) -> bool) -> Vec<AbortHand
     }
     s.quiet.retain(|(r, g), _| !which(*r, *g));
     s.rest.retain(|(r, g, _), _| !which(*r, *g));
+    s.failing.retain(|(r, g, _), _| !which(*r, *g));
     s.clients.retain(|(r, g), _| !which(*r, *g));
     stops
 }
@@ -876,17 +922,27 @@ impl Inner {
     }
 
     /// A file failed to come from source `name` of `key`'s proxy (the
-    /// upstream: none), as `why` says: it is asked after the others for
-    /// [`REST`], which the log says as it starts.
-    fn rest(&self, key: &Key, name: Option<&str>, why: &Fault) {
+    /// upstream: none), asked at `origin` where known, as `why` says:
+    /// it is asked after the others for [`REST`], which the log says as
+    /// it starts; the webhooks are told it fails, unless they were and
+    /// it did not answer since.
+    fn rest(&self, key: &Key, name: Option<&str>, origin: Option<String>, why: &Fault) {
         let at = (key.repo, key.generation, name.map(String::from));
-        if self
-            .shared()
-            .rest
-            .insert(at, Instant::now() + REST)
-            .is_some()
         {
-            return;
+            let mut s = self.shared();
+            if s.rest.insert(at.clone(), Instant::now() + REST).is_some() {
+                return;
+            }
+            if let hash_map::Entry::Vacant(e) = s.failing.entry(at) {
+                e.insert(origin.clone());
+                s.tell(SourceChange {
+                    repo: key.repo,
+                    generation: key.generation,
+                    fallback: name.map(String::from),
+                    origin,
+                    failing: true,
+                });
+            }
         }
         let source = match name {
             None => "its upstream".to_string(),
@@ -905,10 +961,20 @@ impl Inner {
     }
 
     /// A file came from source `name` of `key`'s proxy: it rests no
-    /// more.
+    /// more, and if it had failed, the webhooks are told it answers.
     fn unrest(&self, key: &Key, name: Option<&str>) {
         let at = (key.repo, key.generation, name.map(String::from));
-        self.shared().rest.remove(&at);
+        let mut s = self.shared();
+        s.rest.remove(&at);
+        if let Some(origin) = s.failing.remove(&at) {
+            s.tell(SourceChange {
+                repo: key.repo,
+                generation: key.generation,
+                fallback: name.map(String::from),
+                origin,
+                failing: false,
+            });
+        }
     }
 
     /// What proxy `repo` at `generation` asks its URLs through.

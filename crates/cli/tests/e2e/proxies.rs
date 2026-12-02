@@ -5,7 +5,7 @@
 //! rights::write_to_a_proxy_or_group_asks_to_log_in_then_says_it_is_read_only.
 
 use std::io::{BufRead, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1201,6 +1201,68 @@ fn fallback_a_tarball_comes_from_one_where_the_upstream_fails() {
             "hello/-/hello-1.0.0.tgz"
         ]
     );
+}
+
+/// A proxy's source that fails is told to the webhooks of `upstream`
+/// as failing, once its fallbacks rule rests it, and as recovered once
+/// it answers again (asked while it rests, a fallback having nothing
+/// there): the repository and the origin, nothing of the file.
+#[test]
+fn webhooks_upstream_tell_a_failing_source_and_its_recovery() {
+    let s = Server::start_without_allow();
+    let tgz = b"hello tarball".to_vec();
+    // The host the packuments name: hello's tarball fails there.
+    let t = tgz.clone();
+    let (cdn, _) = noting(move |_, path| match path {
+        "/world-1.0.0.tgz" => Some(("200 OK".into(), t.clone())),
+        _ => Some(("503 Service Unavailable".into(), vec![])),
+    });
+    let t = tgz.clone();
+    let (up, _) = noting(move |_, path| {
+        let name = path.trim_start_matches('/');
+        let url = format!("http://127.0.0.1:{cdn}/{name}-1.0.0.tgz");
+        Some(("200 OK".into(), packument_of(name, &url, &t)))
+    });
+    // The fallback has hello's alone.
+    let t = tgz.clone();
+    let (fb, _) = noting(move |_, path| match path {
+        "/hello/-/hello-1.0.0.tgz" => Some(("200 OK".into(), t.clone())),
+        _ => None,
+    });
+    let (url, got) = receiver(Arc::new(AtomicU16::new(200)));
+    let to = format!("{url}/up");
+    s.cli(&["webhook", "add", "up", &to, "--events", "upstream"])
+        .unwrap();
+    let fallbacks = format!("-s fallbacks=http://127.0.0.1:{fb}/");
+    proxy(
+        &s,
+        "np",
+        "npm",
+        &format!("http://127.0.0.1:{up}/"),
+        &fallbacks,
+    );
+    let ask = |p: &str| get(&s.url(p), None).0;
+    assert_eq!(ask("/np/hello/-/hello-1.0.0.tgz"), 200);
+    assert_eq!(ask("/np/world/-/world-1.0.0.tgz"), 200);
+    // The deliveries, in the order sent, each without its time.
+    let sent = || {
+        let got = got.lock().unwrap();
+        let bodies = got.iter().filter(|g| g.0 == "/up").map(|g| {
+            let mut v: Value = serde_json::from_str(&g.2).unwrap();
+            v.as_object_mut().unwrap().remove("time");
+            v
+        });
+        bodies.collect::<Vec<_>>()
+    };
+    let t0 = Instant::now();
+    while sent().len() < 2 {
+        assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", sent());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let origin = format!("http://127.0.0.1:{cdn}");
+    let told =
+        |state: &str| json!({"event": "upstream", "repo": "np", "origin": origin, "state": state});
+    assert_eq!(sent(), [told("failing"), told("recovered")]);
 }
 
 /// A pypi proxy's fallback is an index: a file the upstream's page names
