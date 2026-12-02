@@ -2406,7 +2406,6 @@ dependencies = [
  "md-5 0.11.0",
  "pkgpod-base",
  "pkgpod-engine",
- "pkgpod-proto",
  "serde_json",
  "tar",
  "zstd",
@@ -2420,7 +2419,6 @@ dependencies = [
  "md-5 0.11.0",
  "pkgpod-base",
  "pkgpod-engine",
- "pkgpod-proto",
  "serde_json",
  "tar",
 ]

@@ -3422,21 +3422,22 @@ mod tests {
             ("arch", "pk/x86_64/pk.db.sig", revalidated),
             ("arch", "pk/x86_64/pk.files.tar.gz", revalidated),
             ("apk", "pk/x86_64/pk.db", hour),
-            ("ipk", "x86_64/Packages", revalidated),
-            ("ipk", "x86_64/Packages.gz", revalidated),
-            ("ipk", "key.pub", revalidated),
-            ("ipk", "x86_64/hello_1.0_x86_64.ipk", hour),
             ("deb", "key.pub", hour),
-            ("conda", "linux-64/repodata.json", revalidated),
-            ("cran", "src/contrib/PACKAGES.gz", revalidated),
             // The rows of every tree.
             ("deb", "releases/noble/SHA256SUMS", revalidated),
             ("apk", "SHA256SUMS", revalidated),
             ("rpm", "key.asc", revalidated),
             ("arch", "images/disk.img", hour),
-            // A format without rows of its own, or one the registry does
-            // not know: revalidated as a stored file is.
+            // A format without rows of its own (whose trees are all
+            // stored versions'), or one the registry does not know:
+            // revalidated as a stored file is.
             ("go", "acme/hello/@v/v1.0.0.zip", Class::Stored),
+            ("ipk", "x86_64/Packages", Class::Stored),
+            ("ipk", "x86_64/hello_1.0_x86_64.ipk", Class::Stored),
+            ("conda", "linux-64/repodata.json", Class::Stored),
+            ("cran", "src/contrib/PACKAGES.gz", Class::Stored),
+            ("helm", "index.yaml", Class::Stored),
+            ("gems", "versions", Class::Stored),
             ("nope", "dists/noble/InRelease", Class::Stored),
             ("nope", "SHA256SUMS", Class::Stored),
             // A plain tree's every file.

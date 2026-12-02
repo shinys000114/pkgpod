@@ -256,7 +256,6 @@ impl Registry {
                 Row::of(pkgpod_helm::Helm)
                     .protocol(&p::helm::Serving)
                     .refusals(&pkgpod_helm::protocol::Refusals)
-                    .tree(pkgpod_helm::TREE)
                     .put_max(pkgpod_helm::MAX_CHART),
                 Row::of(pkgpod_maven::Maven)
                     .tree(pkgpod_maven::TREE)
@@ -265,7 +264,6 @@ impl Registry {
                 Row::of(pkgpod_gems::Gems)
                     .protocol(&p::gems::Serving)
                     .refusals(&pkgpod_gems::protocol::Refusals)
-                    .tree(pkgpod_gems::TREE)
                     .put_max(pkgpod_gems::MAX_GEM),
                 Row::of(pkgpod_arch::Arch)
                     .tree(pkgpod_arch::TREE)
@@ -278,12 +276,8 @@ impl Registry {
                     .protocol(&p::composer::Serving)
                     .unlisted()
                     .put_max(pkgpod_composer::MAX_ZIP),
-                Row::of(pkgpod_conda::Conda)
-                    .tree(pkgpod_conda::TREE)
-                    .put_max(pkgpod_conda::MAX_PKG),
-                Row::of(pkgpod_cran::Cran)
-                    .tree(pkgpod_cran::TREE)
-                    .put_max(pkgpod_cran::MAX_PKG),
+                Row::of(pkgpod_conda::Conda).put_max(pkgpod_conda::MAX_PKG),
+                Row::of(pkgpod_cran::Cran).put_max(pkgpod_cran::MAX_PKG),
                 Row::of(pkgpod_pub::Pub)
                     .protocol(&p::pub_api::Serving)
                     .refusals(&pkgpod_pub::protocol::Refusals)
@@ -717,9 +711,7 @@ mod tests {
         };
         assert_eq!(
             ids(|r| !r.tree.cache.is_empty()),
-            set(&[
-                "deb", "apk", "rpm", "helm", "maven", "gems", "arch", "conda", "cran", "ipk",
-            ])
+            set(&["deb", "apk", "rpm", "maven", "arch"])
         );
         assert_eq!(ids(|r| r.tree.content_type.is_some()), set(&["deb", "ipk"]));
         assert_eq!(
@@ -796,12 +788,8 @@ mod tests {
             ("files", pkgpod_files::TREE),
             ("apk", pkgpod_apk::TREE),
             ("rpm", pkgpod_rpm::TREE),
-            ("helm", pkgpod_helm::TREE),
             ("maven", pkgpod_maven::TREE),
-            ("gems", pkgpod_gems::TREE),
             ("arch", pkgpod_arch::TREE),
-            ("conda", pkgpod_conda::TREE),
-            ("cran", pkgpod_cran::TREE),
             ("ipk", pkgpod_ipk::TREE),
         ];
         let paths = [
