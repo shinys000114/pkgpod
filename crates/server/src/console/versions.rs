@@ -100,18 +100,20 @@ pub(crate) struct ActivityPart {
 
 /// What was done to a repository (uploads, changes, settings, labels,
 /// rights), for those who may change it, as they are shown it
-/// ([`api::repo_audit`]).
+/// ([`api::repo_audit`]): read on a blocking thread.
 pub(crate) async fn activity_part(State(app): St, v: Viewer, Path(repo): Path<String>) -> Response {
-    let r = match app.repo_for(&v.caller, &repo, Role::Write) {
-        Ok(r) => r,
-        Err(e) => return err_part(e),
-    };
-    let rows = api::repo_audit(&app, &v.caller, &r, 300)
-        .unwrap_or_default()
-        .iter()
-        .map(audit_row)
-        .collect();
-    render(&ActivityPart { rows })
+    let c = v.caller.clone();
+    let rows = api::blocking(&app, move |app| {
+        let r = app.repo_for(&c, &repo, Role::Write)?;
+        api::repo_audit(app, &c, &r, 300)
+    })
+    .await;
+    match rows {
+        Ok(rows) => render(&ActivityPart {
+            rows: rows.iter().map(audit_row).collect(),
+        }),
+        Err(e) => err_part(e),
+    }
 }
 
 pub struct ChangeLine {

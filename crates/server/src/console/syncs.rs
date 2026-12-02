@@ -89,8 +89,10 @@ pub(crate) fn live_job(app: &App, j: &crate::jobs::Job, whole: bool) -> LiveJob 
     }
 }
 
+/// A repository's jobs, and how far the running one got: its
+/// repository and log read on a blocking thread.
 pub(crate) async fn jobs_part(State(app): St, v: Viewer, Path(repo): Path<String>) -> Response {
-    match api::repo_jobs(
+    let list = match api::repo_jobs(
         State(app.clone()),
         v.who(),
         Path(repo.clone()),
@@ -98,20 +100,27 @@ pub(crate) async fn jobs_part(State(app): St, v: Viewer, Path(repo): Path<String
     )
     .await
     {
-        Ok(Json(list)) => {
-            let jobs: Vec<crate::jobs::Job> = serde_json::from_value(list).unwrap_or_default();
-            let live = jobs.iter().find(|j| j.state == "running").map(|j| {
-                let whole = app
-                    .engine
-                    .repo(&repo)
-                    .is_ok_and(|r| crate::jobs::whole_to(&app, &v.caller, &r, &j.kind));
-                live_job(&app, j, whole)
-            });
-            render(&JobsPart {
-                rows: jobs.iter().map(job_row).collect(),
-                live,
-            })
-        }
+        Ok(Json(list)) => list,
+        Err(e) => return err_part(e),
+    };
+    let c = v.caller.clone();
+    let part = api::blocking(&app, move |app| {
+        let jobs: Vec<crate::jobs::Job> = serde_json::from_value(list).unwrap_or_default();
+        let live = jobs.iter().find(|j| j.state == "running").map(|j| {
+            let whole = app
+                .engine
+                .repo(&repo)
+                .is_ok_and(|r| crate::jobs::whole_to(app, &c, &r, &j.kind));
+            live_job(app, j, whole)
+        });
+        Ok(JobsPart {
+            rows: jobs.iter().map(job_row).collect(),
+            live,
+        })
+    })
+    .await;
+    match part {
+        Ok(p) => render(&p),
         Err(e) => err_part(e),
     }
 }
