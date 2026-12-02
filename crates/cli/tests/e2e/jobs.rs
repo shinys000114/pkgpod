@@ -475,6 +475,87 @@ fn a_stopping_server_stops_its_syncs() {
     );
 }
 
+/// Sets whether `repo`'s address counts as a server admin's (what a
+/// patch by one or by a repository admin leaves).
+fn trusted(s: &Server, repo: &str, yes: bool) {
+    sql(
+        s,
+        &format!(
+            "UPDATE repos SET addr_trusted = {} WHERE name = '{repo}'",
+            i32::from(yes)
+        ),
+    );
+}
+
+/// `repo`'s newest job: its state and summary.
+fn last_job(s: &Server, repo: &str) -> (String, String) {
+    let j = &s.json(&["jobs", repo])[0];
+    let text = |k: &str| j[k].as_str().unwrap_or("").to_string();
+    (text("state"), text("summary"))
+}
+
+/// What a sync of an address only a server admin may give says.
+const INTERNAL: &str = ": an internal address is for server admins (or upstream_allow)";
+
+/// On a server without upstream_allow, a mirror whose source resolves
+/// to the loopback syncs only while a server admin's address: else the
+/// sync fails before anything is asked of it.
+#[test]
+fn egress_untrusted_mirror_source_on_the_loopback_is_refused() {
+    let s = Server::start_without_allow();
+    let (port, asked) = stub_upstream_log(
+        0,
+        vec![
+            ("/".into(), b"<a href=\"hello.txt\">hello.txt</a>".to_vec()),
+            ("/hello.txt".into(), b"hello".to_vec()),
+        ],
+    );
+    s.add_repo(&format!(
+        "m files mirror source=http://localhost:{port}/ visibility=public"
+    ));
+    trusted(&s, "m", false);
+    let _ = s.try_pkgpod("sync m --wait");
+    let (state, summary) = last_job(&s, "m");
+    assert_eq!(state, "failed", "{summary}");
+    assert_eq!(summary, format!("the source: localhost{INTERNAL}"));
+    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock());
+    assert_eq!(get(&s.url("/m/hello.txt"), None).0, 404);
+
+    trusted(&s, "m", true);
+    let out = s.pkgpod("sync m --wait");
+    assert!(out.contains("1 file(s) transferred"), "{out}");
+    assert_eq!(get(&s.url("/m/hello.txt"), None).1, "hello");
+    assert!(!asked.lock().unwrap().is_empty());
+}
+
+/// The same for rsync: refused before rsync is run, while the source is
+/// not a server admin's.
+#[test]
+fn egress_untrusted_rsync_source_on_the_loopback_is_refused() {
+    if !have("rsync") {
+        return;
+    }
+    let s = Server::start_without_allow();
+    let up = tempfile::tempdir().unwrap();
+    std::fs::write(up.path().join("hello.txt"), "hello").unwrap();
+    let d = RsyncDaemon::start(up.path());
+    s.add_repo(&format!(
+        "rs files mirror source={} visibility=public",
+        d.url
+    ));
+    trusted(&s, "rs", false);
+    let _ = s.try_pkgpod("sync rs --wait");
+    let (state, summary) = last_job(&s, "rs");
+    assert_eq!(state, "failed", "{summary}");
+    assert_eq!(summary, format!("the source: 127.0.0.1{INTERNAL}"));
+    assert_eq!(get(&s.url("/rs/hello.txt"), None).0, 404);
+
+    trusted(&s, "rs", true);
+    let out = s.pkgpod("sync rs --wait");
+    assert!(out.contains("1 file(s) transferred"), "{out}");
+    assert_eq!(get(&s.url("/rs/hello.txt"), None).1, "hello");
+}
+
 /// A public files repository `b` with builds b1 to b4 of app.bin under
 /// builds/, each linked as current.bin in it when `current`.
 fn builds(s: &Server, current: bool) {
