@@ -648,7 +648,9 @@ fn http(text: &str, u: Use) -> Result<HttpAddr, &'static str> {
     if auth.contains('%') {
         return Err("a host is written without %-escapes");
     }
-    let url = url::Url::parse(text).map_err(|_| u.expects())?;
+    // What the parser cannot read and holds an '@' may hold a password
+    // (https://u:a/b@h/: the '/' is in it).
+    let url = url::Url::parse(text).map_err(|_| at(u.expects()))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(CREDENTIALS);
     }
@@ -1149,8 +1151,15 @@ mod tests {
 
     #[test]
     fn addr_a02_a_password_with_a_slash_is_not_quoted() {
-        refused_unquoted("https://u:a/secret@h.example.org/", MIRROR_DEB);
-        refused_unquoted("https://u:ab/secret@h.example.org/d/", MIRROR_DEB);
+        for t in [
+            "https://u:a/secret@h.example.org/",
+            "https://u:ab/secret@h.example.org/d/",
+        ] {
+            for u in [MIRROR_DEB, IMPORT] {
+                let e = refused_unquoted(t, u);
+                assert_eq!(e.why(), CREDENTIALS, "{t:?}");
+            }
+        }
     }
 
     #[test]
