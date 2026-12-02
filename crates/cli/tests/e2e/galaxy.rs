@@ -2,13 +2,13 @@
 
 //! Ansible Galaxy repositories, with ansible-galaxy.
 
-use std::process::Command;
 use std::time::Duration;
 
 use pkgpod_deb::testutil::have;
 use serde_json::Value;
 
 use crate::common::*;
+use crate::formats::{get_as, repo_token, tar_gz, write_files};
 
 const ANSIBLE_NEW: &str = "alpine/ansible:2.21.0";
 
@@ -20,12 +20,7 @@ fn galaxy_collections_with_ansible_galaxy() {
         return;
     }
     let mut s = Server::start();
-    s.cli(&["repo", "create", "ans", "-f", "galaxy"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "ans", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tok = repo_token(&s, "ans -f galaxy");
     let work = s.dir.path().join("ans");
     std::fs::create_dir_all(&work).unwrap();
     let url = s.url("/ans/");
@@ -42,13 +37,10 @@ fn galaxy_collections_with_ansible_galaxy() {
         assert!(ok, "{out}");
     };
     let publish = |ver: &str| {
-        docker_sh_in(
-            ANSIBLE_NEW,
-            Some(&work),
-            &format!(
-                "ansible-galaxy collection publish team-hello-{ver}.tar.gz -s {url} --token {tok}"
-            ),
-        )
+        let script = format!(
+            "ansible-galaxy collection publish team-hello-{ver}.tar.gz -s {url} --token {tok}"
+        );
+        docker_sh_in(ANSIBLE_NEW, Some(&work), &script)
     };
     build("1.0.0", "");
     let (ok, out) = publish("1.0.0");
@@ -59,14 +51,11 @@ fn galaxy_collections_with_ansible_galaxy() {
     assert!(ok, "{out}");
     // Installed by another ansible, the module run.
     let install = |server: &str, token: &str| {
-        docker_sh_in(
-            ANSIBLE_OLD,
-            Some(&work),
-            &format!(
-                "set -e; rm -rf /tmp/c; ansible-galaxy collection install team.hello -s {server} {token} -p /tmp/c; \
-                 ANSIBLE_COLLECTIONS_PATH=/tmp/c ansible localhost -m team.hello.greet 2>/dev/null"
-            ),
-        )
+        let script = format!(
+            "set -e; rm -rf /tmp/c; ansible-galaxy collection install team.hello -s {server} {token} -p /tmp/c; \
+             ANSIBLE_COLLECTIONS_PATH=/tmp/c ansible localhost -m team.hello.greet 2>/dev/null"
+        );
+        docker_sh_in(ANSIBLE_OLD, Some(&work), &script)
     };
     let tok_arg = format!("--token {tok}");
     let (ok, out) = install(&url, &tok_arg);
@@ -98,39 +87,22 @@ fn galaxy_bug_sha256_in_any_case_and_times_by_upload() {
         return;
     }
     let s = Server::start();
-    s.cli(&["repo", "create", "ans", "-f", "galaxy"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "ans", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tok = repo_token(&s, "ans -f galaxy");
     let work = s.dir.path().join("galaxybug");
     let collection = |ver: &str| {
         let d = work.join(ver);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(
-            d.join("MANIFEST.json"),
-            format!(
-                r#"{{"collection_info": {{"namespace": "acme", "name": "hello", "version": "{ver}"}}}}"#
-            ),
-        )
-        .unwrap();
-        let ok = Command::new("tar")
-            .args(["czf", "a.tar.gz", "MANIFEST.json"])
-            .current_dir(&d)
-            .status()
-            .unwrap();
-        assert!(ok.success());
-        std::fs::read(d.join("a.tar.gz")).unwrap()
+        let manifest = format!(
+            r#"{{"collection_info": {{"namespace": "acme", "name": "hello", "version": "{ver}"}}}}"#
+        );
+        write_files(&d, &[("MANIFEST.json", &manifest)]);
+        tar_gz(&d, &["MANIFEST.json"])
     };
     use reqwest::blocking::multipart::{Form, Part};
-    let c = reqwest::blocking::Client::new();
     let publish = |data: Vec<u8>, sha: String| {
-        let form = Form::new()
-            .text("sha256", sha)
-            .part("file", Part::bytes(data).file_name("a.tar.gz"));
-        let r = c
-            .post(s.url("/ans/api/v3/artifacts/collections/"))
+        let form = Form::new().text("sha256", sha);
+        let form = form.part("file", Part::bytes(data).file_name("a.tar.gz"));
+        let r = reqwest::blocking::Client::new().post(s.url("/ans/api/v3/artifacts/collections/"));
+        let r = r
             .basic_auth("token", Some(&tok))
             .multipart(form)
             .send()
@@ -138,19 +110,13 @@ fn galaxy_bug_sha256_in_any_case_and_times_by_upload() {
         (r.status().as_u16(), r.text().unwrap())
     };
     let read = |path: &str| {
-        let r = c
-            .get(s.url(path))
-            .basic_auth("token", Some(&tok))
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 200, "{path}");
-        r.json::<Value>().unwrap()
+        let (st, body) = get_as(&s, path, &tok);
+        assert_eq!(st, 200, "{path}");
+        serde_json::from_str::<Value>(&body).unwrap()
     };
     let one = collection("1.0.0");
-    let sha = pkgpod_deb::hash::hash_bytes(&one)
-        .sha256
-        .to_ascii_uppercase();
-    let (st, out) = publish(one, sha);
+    let sha = pkgpod_deb::hash::hash_bytes(&one).sha256;
+    let (st, out) = publish(one, sha.to_ascii_uppercase());
     assert_eq!(st, 202, "{out}");
     // A later second, for a lower version.
     std::thread::sleep(Duration::from_millis(1100));
@@ -159,7 +125,8 @@ fn galaxy_bug_sha256_in_any_case_and_times_by_upload() {
     let (st, out) = publish(old, sha);
     assert_eq!(st, 202, "{out}");
     let at = |v: &str| {
-        read(&format!("/ans/api/v3/collections/acme/hello/versions/{v}/"))["created_at"].clone()
+        let path = format!("/ans/api/v3/collections/acme/hello/versions/{v}/");
+        read(&path)["created_at"].clone()
     };
     let (first, last) = (at("1.0.0"), at("0.9.0"));
     assert_ne!(first, last);

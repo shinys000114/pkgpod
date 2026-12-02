@@ -3,6 +3,7 @@
 //! Conda channels, with conda and micromamba.
 
 use crate::common::*;
+use crate::formats::{put_as, repo_token, with_token, write_files};
 
 const MINIFORGE_IMAGE: &str = "condaforge/miniforge3:latest";
 
@@ -14,12 +15,7 @@ fn conda_channel_with_conda_and_micromamba() {
         return;
     }
     let s = Server::start();
-    s.cli(&["repo", "create", "chan", "-f", "conda"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "chan", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tok = repo_token(&s, "chan -f conda");
     // Package directories, packed by cph (conda-package-handling) as
     // conda-build does: .conda and .tar.bz2.
     let work = s.dir.path().join("condawork");
@@ -36,50 +32,39 @@ fn conda_channel_with_conda_and_micromamba() {
         ),
     ] {
         let d = work.join(format!("{name}-{ver}"));
-        std::fs::create_dir_all(d.join("info")).unwrap();
-        std::fs::create_dir_all(d.join("bin")).unwrap();
         let script = format!("#!/bin/sh\necho {name} {ver}\n");
-        let bin = d.join("bin").join(name);
-        std::fs::write(&bin, &script).unwrap();
-        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
         let noarch = if subdir == "noarch" {
             r#""noarch": "generic","#
         } else {
             r#""arch": "x86_64", "platform": "linux","#
         };
-        std::fs::write(
-            d.join("info/index.json"),
-            format!(
-                r#"{{"name": "{name}", "version": "{ver}", "build": "0", "build_number": 0, "depends": {deps}, {noarch} "subdir": "{subdir}", "license": "MIT", "timestamp": 1700000000000}}"#
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            d.join("info/paths.json"),
-            format!(
-                r#"{{"paths": [{{"_path": "bin/{name}", "path_type": "hardlink", "sha256": "{}", "size_in_bytes": {}}}], "paths_version": 1}}"#,
-                pkgpod_base::Digest::of(script.as_bytes()).hex(),
-                script.len()
-            ),
-        )
-        .unwrap();
-        std::fs::write(d.join("info/files"), format!("bin/{name}\n")).unwrap();
-        pack.push_str(&format!(
-            "cph create {name}-{ver} {name}-{ver}-0.{ext} >/dev/null\n"
-        ));
+        let index = format!(
+            r#"{{"name": "{name}", "version": "{ver}", "build": "0", "build_number": 0, "depends": {deps}, {noarch} "subdir": "{subdir}", "license": "MIT", "timestamp": 1700000000000}}"#
+        );
+        let paths = format!(
+            r#"{{"paths": [{{"_path": "bin/{name}", "path_type": "hardlink", "sha256": "{}", "size_in_bytes": {}}}], "paths_version": 1}}"#,
+            pkgpod_base::Digest::of(script.as_bytes()).hex(),
+            script.len()
+        );
+        let bin = format!("bin/{name}");
+        let files = format!("bin/{name}\n");
+        let all = [
+            (bin.as_str(), script.as_str()),
+            ("info/index.json", &index),
+            ("info/paths.json", &paths),
+            ("info/files", &files),
+        ];
+        write_files(&d, &all);
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(d.join(&bin), mode).unwrap();
+        let cph = format!("cph create {name}-{ver} {name}-{ver}-0.{ext} >/dev/null\n");
+        pack.push_str(&cph);
     }
     let (ok, out) = docker_sh_in(MINIFORGE_IMAGE, Some(&work), &pack);
     assert!(ok, "{out}");
-    let c = reqwest::blocking::Client::new();
     let upload = |file: &str| {
-        let r = c
-            .put(s.url("/chan/upload"))
-            .basic_auth("token", Some(&tok))
-            .body(std::fs::read(work.join(file)).unwrap())
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
+        let pkg = std::fs::read(work.join(file)).unwrap();
+        put_as(&s, "/chan/upload", &tok, pkg)
     };
     let (st, out) = upload("hello-pk-1.0-0.conda");
     assert_eq!(st, 201, "{out}");
@@ -88,9 +73,7 @@ fn conda_channel_with_conda_and_micromamba() {
         let (st, out) = upload(f);
         assert_eq!(st, 201, "{out}");
     }
-    let chan = s
-        .url("/chan/")
-        .replacen("http://", &format!("http://token:{tok}@"), 1);
+    let chan = with_token(&s.url("/chan/"), &tok);
     // conda: the dependency comes along, the newest version.
     let (ok, out) = docker_sh(
         MINIFORGE_IMAGE,
@@ -99,10 +82,8 @@ fn conda_channel_with_conda_and_micromamba() {
              /tmp/env/bin/tool-pk; /tmp/env/bin/hello-pk"
         ),
     );
-    assert!(
-        ok && out.contains("tool-pk 0.1") && out.contains("hello-pk 1.1"),
-        "{out}"
-    );
+    let both = out.contains("tool-pk 0.1") && out.contains("hello-pk 1.1");
+    assert!(ok && both, "{out}");
     // A label's channel, as it was.
     let (ok, out) = docker_sh(
         MINIFORGE_IMAGE,
@@ -120,9 +101,7 @@ fn conda_channel_with_conda_and_micromamba() {
                  micromamba -r /tmp/mm run -n t tool-pk; micromamba -r /tmp/mm run -n t hello-pk"
             ),
         );
-        assert!(
-            ok && out.contains("tool-pk 0.1") && out.contains("hello-pk 1.1"),
-            "{out}"
-        );
+        let both = out.contains("tool-pk 0.1") && out.contains("hello-pk 1.1");
+        assert!(ok && both, "{out}");
     }
 }

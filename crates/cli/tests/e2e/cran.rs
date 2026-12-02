@@ -2,11 +2,10 @@
 
 //! CRAN repositories, with R.
 
-use std::process::Command;
-
 use pkgpod_deb::testutil::have;
 
 use crate::common::*;
+use crate::formats::{put_as, repo_token, tar_gz, with_token, write_files};
 
 const R_IMAGE: &str = "r-base:latest";
 
@@ -18,35 +17,13 @@ fn cran_bug_equal_versions_are_one() {
         return;
     }
     let s = Server::start();
-    s.cli(&["repo", "create", "rpkgs", "-f", "cran"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "rpkgs", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tok = repo_token(&s, "rpkgs -f cran");
     let work = s.dir.path().join("cranbug");
-    let c = reqwest::blocking::Client::new();
     let upload = |ver: &str| {
         let d = work.join(ver);
-        std::fs::create_dir_all(d.join("hellopk")).unwrap();
-        std::fs::write(
-            d.join("hellopk/DESCRIPTION"),
-            format!("Package: hellopk\nVersion: {ver}\nTitle: Test\nLicense: MIT\n"),
-        )
-        .unwrap();
-        let ok = Command::new("tar")
-            .args(["czf", "p.tar.gz", "hellopk"])
-            .current_dir(&d)
-            .status()
-            .unwrap();
-        assert!(ok.success());
-        let r = c
-            .put(s.url("/rpkgs/upload"))
-            .basic_auth("token", Some(&tok))
-            .body(std::fs::read(d.join("p.tar.gz")).unwrap())
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
+        let desc = format!("Package: hellopk\nVersion: {ver}\nTitle: Test\nLicense: MIT\n");
+        write_files(&d, &[("hellopk/DESCRIPTION", &desc)]);
+        put_as(&s, "/rpkgs/upload", &tok, tar_gz(&d, &["hellopk"]))
     };
     let (st, out) = upload("1.0");
     assert_eq!(st, 201, "{out}");
@@ -64,12 +41,7 @@ fn cran_packages_with_r() {
         return;
     }
     let s = Server::start();
-    s.cli(&["repo", "create", "rpkgs", "-f", "cran"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "rpkgs", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tok = repo_token(&s, "rpkgs -f cran");
     // Packages built by R CMD build.
     let work = s.dir.path().join("rwork");
     let mut build = String::from("set -e; cd /work\n");
@@ -78,38 +50,28 @@ fn cran_packages_with_r() {
         ("hellopk", "1.1", ""),
         ("toolpk", "0.1", "Imports: hellopk (>= 1.0)\n"),
     ] {
-        let d = work.join(format!("{name}-{ver}/{name}"));
-        std::fs::create_dir_all(d.join("R")).unwrap();
-        std::fs::write(
-            d.join("DESCRIPTION"),
-            format!(
-                "Package: {name}\nVersion: {ver}\nTitle: Test\nDescription: A test package.\n\
-                 Authors@R: person(\"T\", \"T\", email = \"t@example.invalid\", role = c(\"aut\", \"cre\"))\n\
-                 License: MIT + file LICENSE\n{imports}"
-            ),
-        )
-        .unwrap();
-        std::fs::write(d.join("LICENSE"), "YEAR: 2026\nCOPYRIGHT HOLDER: T\n").unwrap();
+        let desc = format!(
+            "Package: {name}\nVersion: {ver}\nTitle: Test\nDescription: A test package.\n\
+             Authors@R: person(\"T\", \"T\", email = \"t@example.invalid\", role = c(\"aut\", \"cre\"))\n\
+             License: MIT + file LICENSE\n{imports}"
+        );
         let fun = if name == "toolpk" { "tool" } else { "hi" };
-        std::fs::write(d.join("NAMESPACE"), format!("export({fun})\n")).unwrap();
-        std::fs::write(
-            d.join("R/f.R"),
-            format!("{fun} <- function() paste(\"{name} {ver}\")\n"),
-        )
-        .unwrap();
+        let namespace = format!("export({fun})\n");
+        let code = format!("{fun} <- function() paste(\"{name} {ver}\")\n");
+        let files = [
+            ("DESCRIPTION", desc.as_str()),
+            ("LICENSE", "YEAR: 2026\nCOPYRIGHT HOLDER: T\n"),
+            ("NAMESPACE", &namespace),
+            ("R/f.R", &code),
+        ];
+        write_files(&work.join(format!("{name}-{ver}/{name}")), &files);
         build.push_str(&format!("(cd {name}-{ver} && R CMD build --no-manual --no-build-vignettes {name} >/dev/null && mv {name}_{ver}.tar.gz ..)\n"));
     }
     let (ok, out) = docker_sh_in(R_IMAGE, Some(&work), &build);
     assert!(ok, "{out}");
-    let c = reqwest::blocking::Client::new();
     let upload = |file: &str| {
-        let r = c
-            .put(s.url("/rpkgs/upload"))
-            .basic_auth("token", Some(&tok))
-            .body(std::fs::read(work.join(file)).unwrap())
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
+        let pkg = std::fs::read(work.join(file)).unwrap();
+        put_as(&s, "/rpkgs/upload", &tok, pkg)
     };
     let (st, out) = upload("hellopk_1.0.tar.gz");
     assert_eq!(st, 201, "{out}");
@@ -118,18 +80,14 @@ fn cran_packages_with_r() {
         let (st, out) = upload(f);
         assert_eq!(st, 201, "{out}");
     }
-    let repo = s
-        .url("/rpkgs/")
-        .replacen("http://", &format!("http://token:{tok}@"), 1);
+    let repo = with_token(&s.url("/rpkgs/"), &tok);
     let r = |script: &str| docker_sh(R_IMAGE, &format!("Rscript -e '{script}'"));
     // The newest, with what it imports; an older one from the archive; a label's.
     let (ok, out) = r(&format!(
         "install.packages(\"toolpk\", repos = \"{repo}\", quiet = TRUE); cat(toolpk::tool(), hellopk::hi(), sep = \"\\n\")"
     ));
-    assert!(
-        ok && out.contains("toolpk 0.1") && out.contains("hellopk 1.1"),
-        "{out}"
-    );
+    let both = out.contains("toolpk 0.1") && out.contains("hellopk 1.1");
+    assert!(ok && both, "{out}");
     let (ok, out) = r(&format!(
         "install.packages(\"{repo}src/contrib/Archive/hellopk/hellopk_1.0.tar.gz\", repos = NULL, type = \"source\", quiet = TRUE); cat(hellopk::hi(), \"\\n\")"
     ));
