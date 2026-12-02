@@ -642,6 +642,136 @@ fn cache_class_by_hash_kept_a_day_while_versions_change() {
     });
 }
 
+/// An rpm repository's repodata, named by its content, stays served
+/// once a new version replaces it, as deb's by-hash names do: dnf reads
+/// repomd.xml, then the files it lists, and an upload may come in
+/// between. From the versions before the one asked of that were current
+/// within the last day, never a later one's (through a label or a
+/// version number, that version's own and those before it). Readers
+/// that fetch as dnf does while uploads make versions get every file a
+/// repomd.xml they read lists, with that content.
+#[test]
+fn cache_class_rpm_repodata_kept_a_day_while_versions_change() {
+    let s = Server::start();
+    let tok = crate::formats::repo_token(&s, "rp -f rpm -s sign=false -s visibility=public");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/rpm/tests/fixtures");
+    let tool = "tool-rpm-0.1-1.x86_64.rpm";
+    let upload = |file: &str| {
+        let rpm = std::fs::read(fixtures.join(file)).unwrap();
+        let (st, out) = crate::formats::put_as(&s, "/rp/upload?group=el", &tok, rpm);
+        assert_eq!(st, 201, "{file}: {out}");
+    };
+    // The names a repomd.xml lists under repodata/.
+    let listed = |repomd: &str| -> Vec<String> {
+        repomd
+            .split("<location href=\"repodata/")
+            .skip(1)
+            .map(|x| x.split('"').next().unwrap().to_string())
+            .collect()
+    };
+    let repomd = |at: &str| fetch(&s, &format!("/rp/{at}el/repodata/repomd.xml"), None, None).body;
+    // A GET of `name` in el/repodata/ through `at`: its status and,
+    // served (kept a year), whether its body's SHA-256 is the one its
+    // name says.
+    let get = |at: &str, name: &str| {
+        let path = format!("/rp/{at}el/repodata/{name}");
+        let r = reqwest::blocking::get(s.url(&path)).unwrap();
+        let st = r.status().as_u16();
+        let cc = r.headers().get("cache-control").cloned();
+        let sha = pkgpod_deb::hash::hash_bytes(&r.bytes().unwrap()).sha256;
+        if st == 200 {
+            assert_eq!(cc.unwrap(), YEAR, "{path}");
+            assert!(name.starts_with(&format!("{sha}-")), "{path}: {sha}");
+        }
+        st
+    };
+    upload("hello-rpm-1.0-1.noarch.rpm");
+    s.cli(&["label", "rp", "first"]).unwrap();
+
+    // A client read the repomd.xml of one version; a new version comes;
+    // what either lists is there, with its content.
+    let old = listed(&repomd(""));
+    upload("hello-rpm-1.1-1.noarch.rpm");
+    let new = listed(&repomd(""));
+    assert_eq!((old.len(), new.len()), (3, 3));
+    assert!(old.iter().all(|n| !new.contains(n)), "{old:?} {new:?}");
+    for name in old.iter().chain(&new) {
+        assert_eq!(get("", name), 200, "{name}");
+    }
+    let zero = format!("{}-primary.xml.gz", "0".repeat(64));
+    assert_eq!(get("", &zero), 404);
+    // A label's version: its own and those before it, not a later one's;
+    // a version number likewise.
+    let seq = |i: usize| s.json(&["versions", "rp"])[i]["seq"].as_i64().unwrap();
+    let (second, first) = (seq(0), seq(1));
+    for (at, names, want) in [
+        ("@first/".to_string(), &old, 200),
+        ("@first/".into(), &new, 404),
+        (format!("@{first}/"), &old, 200),
+        (format!("@{first}/"), &new, 404),
+        (format!("@{second}/"), &old, 200),
+        (format!("@{second}/"), &new, 200),
+    ] {
+        for name in names {
+            assert_eq!(get(&at, name), want, "{at} {name}");
+        }
+    }
+    // Kept while the version that listed it was current within the last
+    // day, however old it is.
+    let age = |cond: &str| {
+        let rp = "(SELECT id FROM repos WHERE name = 'rp')";
+        sql(
+            &s,
+            &format!(
+                "UPDATE versions SET created = created - 2 * 86400 WHERE repo = {rp} AND {cond}"
+            ),
+        );
+    };
+    age(&format!("seq < {second}"));
+    assert_eq!(get("", &old[0]), 200);
+    age(&format!("seq = {second}"));
+    assert_eq!(get("", &old[0]), 404, "replaced two days ago");
+    assert_eq!(get("", &new[0]), 200);
+    // Not every name under repodata/: one not named by its content is
+    // only the version's own.
+    assert_eq!(get("", "comps.xml"), 404);
+
+    // Readers fetching as dnf does while uploads and removals make
+    // versions: every file listed is served, with that content.
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                sc.spawn(|| {
+                    let c = reqwest::blocking::Client::new();
+                    let mut n = 0;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let at = s.url("/rp/el/repodata/repomd.xml");
+                        let names = listed(&c.get(at).send().unwrap().text().unwrap());
+                        assert_eq!(names.len(), 3);
+                        for name in names {
+                            let at = s.url(&format!("/rp/el/repodata/{name}"));
+                            let r = c.get(at).send().unwrap();
+                            assert_eq!(r.status().as_u16(), 200, "{name} listed");
+                            let sha = pkgpod_deb::hash::hash_bytes(&r.bytes().unwrap()).sha256;
+                            assert!(name.starts_with(&format!("{sha}-")), "{name}: {sha}");
+                        }
+                        n += 1;
+                    }
+                    n
+                })
+            })
+            .collect();
+        for _ in 0..4 {
+            upload(tool);
+            s.cli(&["rm", "rp", &format!("el/{tool}"), "-y"]).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let reads: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(reads > 8, "{reads} reads");
+    });
+}
+
 /// What is made for each request at a registry's address is asked for
 /// again each time: the note at a hosted repository's, a proxy's or a
 /// group's address (it names the address it was asked at, and a

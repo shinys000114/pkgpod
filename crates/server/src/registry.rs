@@ -260,6 +260,7 @@ impl Registry {
                 Row::of(pkgpod_rpm::Rpm)
                     .protocol(&p::rpm::Serving)
                     .tree(pkgpod_rpm::TREE)
+                    .hooks(&p::rpm::Hooks)
                     .put_max(pkgpod_rpm::MAX_RPM),
                 Row::of(pkgpod_helm::Helm)
                     .protocol(&p::helm::Serving)
@@ -694,8 +695,12 @@ mod tests {
         // but pypi, whose upload is the tree serving's and its index
         // pages the tree's hooks; rpm has one without: the dnf
         // repository file is the server's.
-        // deb answers a re-signing mirror's Release files itself.
-        assert_eq!(ids(|r| r.tree_hooks.is_some()), set(&["deb", "pypi"]));
+        // deb answers a re-signing mirror's Release files itself; deb
+        // and rpm serve the content-named indexes of earlier versions.
+        assert_eq!(
+            ids(|r| r.tree_hooks.is_some()),
+            set(&["deb", "pypi", "rpm"])
+        );
         for (name, dir) in crates() {
             let protocol =
                 dir.join("src/protocol.rs").is_file() || dir.join("src/protocol").is_dir();

@@ -2,7 +2,7 @@
 
 //! RPM repositories in the server: their files are the tree's, and
 //! beside them, the dnf repository file of each group, which the
-//! server writes.
+//! server writes, and the repodata of a repository's earlier versions.
 
 use std::sync::Arc;
 
@@ -73,6 +73,18 @@ impl Serving {
             StatusCode::OK,
             rpm_repo_file(&served.repo, &base_url, group),
         )
+    }
+}
+
+/// The repodata of a repository's earlier versions.
+pub(crate) struct Hooks;
+
+impl crate::registry::TreeHooks for Hooks {
+    /// A repodata file named by its content: dnf reads repomd.xml, then
+    /// asks for the files it lists, and a new version may come in
+    /// between (as deb's by-hash names, which archives keep a while).
+    fn kept_from_earlier(&self, rel: &str) -> bool {
+        pkgpod_rpm::TREE.content_named.is_some_and(|f| f(rel))
     }
 }
 
