@@ -845,9 +845,29 @@ impl Fetching {
 
     /// A mirror's: internal addresses only from the host of a source a
     /// server admin set last (`addr_trusted`), or that upstream_allow
-    /// lists.
+    /// lists. The flag is read with the source it is about: a sync
+    /// whose source was changed after it was started (as it waited for
+    /// a slot, say) fails.
     fn of_mirror(app: &App, r: &RepoInfo) -> std::result::Result<Fetching, String> {
-        let trusted = app.engine.addr_trusted(r.id).map_err(|e| e.to_string())?;
+        let now: Option<(String, bool)> = app
+            .db
+            .read(|c| {
+                c.query_row(
+                    "SELECT settings, addr_trusted FROM repos WHERE id = ?1",
+                    [r.id],
+                    |x| Ok((x.get(0)?, x.get(1)?)),
+                )
+                .optional()
+            })
+            .map_err(|e: rusqlite::Error| e.to_string())?;
+        let Some((settings, trusted)) = now else {
+            return Err(format!("{} was deleted", r.name));
+        };
+        let settings: Value = serde_json::from_str(&settings).unwrap_or_default();
+        let source = settings["source"].as_str().unwrap_or("").trim();
+        if source != r.setting_str("source").trim() {
+            return Err("the source was changed after the sync started: start it again".into());
+        }
         let reach = if trusted {
             Reach::Internal
         } else {
@@ -1901,8 +1921,30 @@ mod tests {
         app.egress_changed().unwrap();
         assert!(run(&m).is_err());
 
-        // A server admin's address: its host is reached.
+        // A server admin's address: its host is reached; not another
+        // source set after the sync started, which may not be theirs.
         app.engine.set_addr_trusted("m", true).unwrap();
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE repos SET settings = json_set(settings, '$.source', ?1) WHERE id = ?2",
+                    params!["http://127.0.0.1:1/", m.id],
+                )
+            })
+            .unwrap();
+        let e = run(&m).unwrap_err();
+        assert_eq!(
+            e,
+            "the source was changed after the sync started: start it again"
+        );
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE repos SET settings = json_set(settings, '$.source', ?1) WHERE id = ?2",
+                    params![url, m.id],
+                )
+            })
+            .unwrap();
         let asked = seen.load(Ordering::SeqCst);
         let (ok, summary, _) = run(&m).unwrap();
         assert!(ok, "{summary}");
