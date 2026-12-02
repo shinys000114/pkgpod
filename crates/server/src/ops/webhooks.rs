@@ -37,13 +37,15 @@
 //! Events are found by watching the database (versions, labels, ended
 //! jobs), so none is missed whatever made it, and as the fetch
 //! coordinator tells them (a proxy's sources: one `failing` an hour at
-//! most for each proxy, and a `recovered` only after a `failing` sent).
+//! most for each proxy, another held until the hour is over and sent
+//! then if the source still fails, and a `recovered` only after a
+//! `failing` sent).
 //! Each becomes a delivery per hook that was there when it happened
 //! (from the second the hook was made on), tried at once and again after
 //! 1, 5, 30 minutes and 2 hours when it fails; deliveries are kept 30
 //! days.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -674,45 +676,70 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
     Ok(out)
 }
 
-/// Which of what proxies' sources did ([`SourceChange`]) is told: one
-/// `failing` an hour at most for each proxy (a source that fails on and
-/// off, or several that do, tell it once), and a `recovered` only for a
-/// source whose `failing` was told, so a receiver never sees the one
-/// without the other.
+/// A source as the [`Gate`] keys it: proxy, generation, fallback.
+type SourceKey = (i64, i64, Option<String>);
+
+fn source_key(c: &SourceChange) -> SourceKey {
+    (c.repo, c.generation, c.fallback.clone())
+}
+
+/// Which of what proxies' sources did ([`SourceChange`]) is told, and
+/// when: one `failing` an hour at most for each proxy; another (a source
+/// that fails again, or another source) is held until the proxy's hour
+/// is over, then told if the source did not answer meanwhile. A
+/// `recovered` is told only for a source whose `failing` was, so a
+/// receiver sees them in pairs, and an outage after a flap is told late
+/// but never lost.
 #[derive(Default)]
 struct Gate {
     /// When each proxy's last `failing` was told.
     last: HashMap<i64, i64>,
-    /// The sources (proxy, generation, fallback) whose `failing` was
-    /// told and that did not answer since.
-    told: HashSet<(i64, i64, Option<String>)>,
+    /// The sources whose `failing` was told and that did not answer
+    /// since.
+    told: HashSet<SourceKey>,
+    /// The `failing`s not told yet, oldest first.
+    held: Vec<SourceChange>,
 }
 
 impl Gate {
-    /// What of `changes` is told, at `now` (Unix seconds).
+    /// What of `changes` is told at `now` (Unix seconds), what was held
+    /// and may be told now first.
     fn pass(&mut self, changes: Vec<SourceChange>, now: i64) -> Vec<SourceChange> {
         self.last.retain(|_, t| now - *t < UPSTREAM_EVERY);
-        changes
-            .into_iter()
-            .filter(|c| {
-                let at = (c.repo, c.generation, c.fallback.clone());
-                if !c.failing {
-                    return self.told.remove(&at);
+        // An upstream changed: what its proxy's sources did before is
+        // over (no answer comes for them).
+        for c in &changes {
+            let older = |k: (i64, i64)| k.0 == c.repo && k.1 < c.generation;
+            self.held.retain(|h| !older((h.repo, h.generation)));
+            self.told.retain(|t| !older((t.0, t.1)));
+        }
+        let mut out = Vec::new();
+        let held = std::mem::take(&mut self.held);
+        for c in held.into_iter().chain(changes) {
+            let at = source_key(&c);
+            if !c.failing {
+                // Answered before its failing was told: nothing to tell.
+                if let Some(i) = self.held.iter().position(|h| source_key(h) == at) {
+                    self.held.remove(i);
+                } else if self.told.remove(&at) {
+                    out.push(c);
                 }
-                if self.last.contains_key(&c.repo) {
-                    return false;
-                }
-                self.last.insert(c.repo, now);
+            } else if let hash_map::Entry::Vacant(e) = self.last.entry(c.repo) {
+                e.insert(now);
                 self.told.insert(at);
-                true
-            })
-            .collect()
+                out.push(c);
+            } else {
+                self.held.push(c);
+            }
+        }
+        out
     }
 }
 
 /// `upstream` events of what proxies' sources did: the repository and
 /// the origin, no more (where the fetch did not know the origin, it is
-/// the upstream's as set). A proxy deleted since tells nothing.
+/// the upstream's as set). A proxy deleted since, or whose upstream
+/// changed since, tells nothing.
 fn upstream_events(
     app: &App,
     changes: &[SourceChange],
@@ -722,6 +749,9 @@ fn upstream_events(
         let Some(now) = crate::fetch::upstream_now(app, c.repo)? else {
             continue;
         };
+        if now.generation != c.generation {
+            continue;
+        }
         let origin = match (&c.origin, &c.fallback) {
             (Some(o), _) => Some(o.clone()),
             (None, None) => now.upstream.as_ref().map(|u| u.origin().to_string()),
@@ -1235,7 +1265,9 @@ mod tests {
     }
 
     /// A proxy's sources are told failing once an hour at most for
-    /// the proxy, whichever fails; recovered only after a failing told.
+    /// the proxy, whichever fails: another failing is held until the
+    /// hour is over and told then if its source did not answer
+    /// meanwhile; recovered only after a failing told.
     #[test]
     fn hooks_upstream_failing_is_told_once_an_hour_a_proxy() {
         let c = |repo: i64, fallback: Option<&str>, failing: bool| SourceChange {
@@ -1247,26 +1279,38 @@ mod tests {
         };
         let fb = Some("http://127.0.0.1:8/");
         let mut g = Gate::default();
-        // The upstream fails, then a fallback: the first is told.
+        // The upstream fails, then a fallback: the first is told, the
+        // other held; the fallback answers before its hour: never told.
         let told = g.pass(vec![c(1, None, true), c(1, fb, true)], 0);
         assert_eq!(told, [c(1, None, true)]);
-        // Each answers: the upstream's is told, the fallback's (whose
-        // failing was not) is not.
         let told = g.pass(vec![c(1, fb, false), c(1, None, false)], 60);
         assert_eq!(told, [c(1, None, false)]);
-        // Failing again within the hour: not told, nor its answer;
-        // another proxy's is.
+        // Failing again within the hour (a flap, then an outage): held,
+        // and told once the hour is over; another proxy's at once.
         let told = g.pass(vec![c(1, None, true), c(2, None, true)], 120);
         assert_eq!(told, [c(2, None, true)]);
-        assert!(g.pass(vec![c(1, None, false)], 180).is_empty());
-        // An hour after the last told, again.
-        assert_eq!(g.pass(vec![c(1, fb, true)], 3600), [c(1, fb, true)]);
-        assert_eq!(g.pass(vec![c(1, fb, false)], 3700), [c(1, fb, false)]);
+        assert!(g.pass(vec![], 3599).is_empty());
+        assert_eq!(g.pass(vec![], 3600), [c(1, None, true)]);
+        // A second source failing meanwhile: held an hour more.
+        assert!(g.pass(vec![c(1, fb, true)], 3700).is_empty());
+        let told = g.pass(vec![c(1, None, false)], 3800);
+        assert_eq!(told, [c(1, None, false)]);
+        assert!(g.pass(vec![], 7199).is_empty());
+        assert_eq!(g.pass(vec![], 7200), [c(1, fb, true)]);
+        assert_eq!(g.pass(vec![c(1, fb, false)], 7300), [c(1, fb, false)]);
+        // Held, then the proxy's upstream changed: forgotten.
+        assert!(g.pass(vec![c(1, None, true)], 7400).is_empty());
+        let mut next = c(1, None, true);
+        next.generation = 1;
+        assert!(g.pass(vec![next.clone()], 7500).is_empty());
+        assert_eq!(g.pass(vec![], 10800), [next]);
+        assert!(g.held.is_empty(), "{:?}", g.held);
     }
 
     /// An upstream event names the proxy and the origin, no more: the
     /// one the fetch asked, or the upstream's as set where it does not
-    /// know it. A proxy deleted since tells nothing.
+    /// know it. A proxy deleted since, or whose upstream changed since,
+    /// tells nothing.
     #[test]
     fn hooks_upstream_events_name_the_repository_and_the_origin() {
         let (_d, app) = crate::serving::proxy::tests::app();
@@ -1282,10 +1326,13 @@ mod tests {
                 failing,
             };
         let fb = "https://registry.example.org/y";
+        let mut older = c(r.id, None, Some("http://127.0.0.1:6"), true);
+        older.generation = -1;
         let changes = [
             c(r.id, None, None, true),
             c(r.id, Some(fb), Some("https://registry.example.org"), false),
             c(r.id + 100, None, Some("http://127.0.0.1:7"), true),
+            older,
         ];
         let events = upstream_events(&app, &changes).unwrap();
         assert_eq!(fan_out(&app, &events).unwrap(), 2);

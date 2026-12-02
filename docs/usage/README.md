@@ -847,8 +847,9 @@ to come from a source (not reached, not in time, a 5xx, a 429, not of
 its digest) is asked of the others first for five minutes, and the
 source's first such failure is sent as `failing`; the first file it
 gives after, whenever that is, as `recovered`. A proxy sends one
-`failing` an hour at most (another source's, or the same one's again,
-within the hour is not sent), and a `recovered` only after a `failing`
+`failing` an hour at most: another within the hour (another source's,
+or the same one's again) is held, and sent once the hour is over if
+that source still fails. A `recovered` is sent only after a `failing`
 sent, so a receiver sees them in pairs. What the server tells is held
 in memory: one that restarts forgets a source that was failing.
 
