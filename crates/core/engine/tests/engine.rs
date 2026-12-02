@@ -1338,6 +1338,39 @@ fn schema_rows_named_by_content_commit_with_their_answer() {
     assert_eq!(kept(&e, "px", dig), (sha("manifest one"), 300));
 }
 
+/// An exact pin changes the rows named alone, a file or metadata (an
+/// OCI tag, which records the pin), never a miss nor another row of the
+/// same name and version, as a pin does (a Go module's files).
+#[test]
+fn cache_an_exact_pin_changes_the_rows_named_alone() {
+    let (_d, e) = engine();
+    proxy(&e, "px");
+    let mut rows = vec![
+        answer("tag", CacheKind::Meta, "hello", 100),
+        answer("old", CacheKind::File, "acme", 100),
+        answer("new", CacheKind::File, "hello", 100),
+        answer("gone", CacheKind::Miss, "", 100),
+    ];
+    for r in &mut rows {
+        (r.name, r.version) = ("app".into(), "1.0.0".into());
+        e.cache_put("px", r).unwrap();
+    }
+    let paths = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let pinned = |e: &Engine| {
+        let mut v = e.cache_pinned("px").unwrap();
+        v.sort();
+        v
+    };
+    let named = paths(&["tag", "new", "gone"]);
+    assert_eq!(e.cache_pin_exact("px", &named, true).unwrap(), 2);
+    assert_eq!(pinned(&e), paths(&["new", "tag"]));
+    assert_eq!(e.cache_pin_exact("px", &paths(&["tag"]), false).unwrap(), 1);
+    assert_eq!(pinned(&e), paths(&["new"]));
+    // A pin reaches the files of the same name and version.
+    e.cache_pin("px", &paths(&["new"]), true).unwrap();
+    assert_eq!(pinned(&e), paths(&["new", "old"]));
+}
+
 /// Until the fetch coordinator keeps rows, a put is the latest fetch,
 /// under the upstream now; a pin stays through either.
 #[test]

@@ -147,7 +147,10 @@ Tags are asked for again when older than `metadata_minutes`; while
 the upstream is not there, what a tag named is served (an upstream
 that does not answer is waited for 5 seconds, and then not asked again
 for what is kept for a minute). A pinned tag keeps its manifests and
-layers over the size limit. Nothing is pushed to a proxy.
+layers over the size limit (those it names when it is pinned); an
+unpin lets go only what no other pinned tag reaches, so a config or a
+layer that images share stays while one of them is pinned. Nothing is
+pushed to a proxy.
 
 A proxy reads each answer of its registry as one of three: what was
 asked is there (served), it is not there (a 404), or the registry

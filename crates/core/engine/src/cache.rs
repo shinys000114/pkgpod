@@ -549,6 +549,35 @@ impl Engine {
         })?)
     }
 
+    /// Pins or unpins the rows at `paths` alone, files and metadata, for
+    /// a format that names every row a pin reaches itself (an OCI tag:
+    /// the tag, which records the pin, its manifest and layers); returns
+    /// how many there were.
+    pub fn cache_pin_exact(&self, repo: &str, paths: &[String], pinned: bool) -> Result<usize> {
+        let id = self.repo_id(repo)?;
+        Ok(self.db().write(|tx| {
+            let mut n = 0;
+            let mut st = tx.prepare_cached(
+                "UPDATE cache SET pinned = ?3
+                 WHERE repo = ?1 AND kind IN ('file', 'meta') AND path = ?2",
+            )?;
+            for p in paths {
+                n += st.execute(params![id, p, pinned as i64])?;
+            }
+            Ok::<_, rusqlite::Error>(n)
+        })?)
+    }
+
+    /// The paths of the rows pinned.
+    pub fn cache_pinned(&self, repo: &str) -> Result<Vec<String>> {
+        let id = self.repo_id(repo)?;
+        Ok(self.db().read(|c| {
+            let mut st = c.prepare("SELECT path FROM cache WHERE repo = ?1 AND pinned = 1")?;
+            st.query_map(params![id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+        })?)
+    }
+
     /// Forgets rows (their blobs go at the next garbage collection);
     /// returns how many there were.
     pub fn cache_evict(&self, repo: &str, paths: &[String]) -> Result<usize> {

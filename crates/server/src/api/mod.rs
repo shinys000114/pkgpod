@@ -18,6 +18,7 @@ pub mod openapi;
 pub mod secrets;
 pub(crate) mod trust;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -851,15 +852,20 @@ pub(crate) async fn cache_change(
                 let r = proxy_for(app, &c2, &repo, Role::Write)?;
                 // A pin reaches what its paths name, where the format
                 // keeps that apart (an image's tag: its manifest, its
-                // layers); an evict, the paths alone.
-                let paths = match app.registry.pin_closure(&r.format) {
-                    Some(reach) if a != "evict" => reach(&app.engine, &r, &paths),
-                    _ => paths,
-                };
-                let n = match a.as_str() {
-                    "pin" => app.engine.cache_pin(&repo, &paths, true)?,
-                    "unpin" => app.engine.cache_pin(&repo, &paths, false)?,
-                    _ => app.engine.cache_evict(&repo, &paths)?,
+                // layers), and those alone; an unpin, what no other pin
+                // reaches; an evict, the paths alone.
+                let e = &app.engine;
+                let n = match (a.as_str(), app.registry.pin_closure(&r.format)) {
+                    ("pin", Some(reach)) => {
+                        e.cache_pin_exact(&repo, &reach(e, &r, &paths), true)?
+                    }
+                    ("unpin", Some(reach)) => {
+                        let go = unpinned(e, &r, reach, &paths)?;
+                        e.cache_pin_exact(&repo, &go, false)?
+                    }
+                    ("pin", None) => e.cache_pin(&repo, &paths, true)?,
+                    ("unpin", None) => e.cache_pin(&repo, &paths, false)?,
+                    _ => e.cache_evict(&repo, &paths)?,
                 };
                 app.auth.audit(c2.name(), &what, &repo, &detail);
                 Ok(n)
@@ -874,6 +880,27 @@ pub(crate) async fn cache_change(
         }
     };
     Ok(Json(out))
+}
+
+/// What an unpin of `paths` in proxy `r`'s cache lets go, where `reach`
+/// says what a pin reaches: what they reach that no other pinned row
+/// does (a layer another pinned tag's image has stays pinned, and so
+/// does a manifest another pinned tag names).
+fn unpinned(
+    e: &pkgpod_engine::Engine,
+    r: &RepoInfo,
+    reach: crate::registry::PinClosure,
+    paths: &[String],
+) -> Result<Vec<String>> {
+    let unpin = reach(e, r, paths);
+    let named: HashSet<&String> = unpin.iter().collect();
+    let others: Vec<String> = e
+        .cache_pinned(&r.name)?
+        .into_iter()
+        .filter(|p| !named.contains(p))
+        .collect();
+    let kept: HashSet<String> = reach(e, r, &others).into_iter().collect();
+    Ok(unpin.into_iter().filter(|p| !kept.contains(p)).collect())
 }
 
 fn settings_json(app: &App) -> Value {

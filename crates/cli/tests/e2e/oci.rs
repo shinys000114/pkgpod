@@ -728,7 +728,8 @@ fn oci_cache_a_proxied_manifest_has_an_etag() {
 /// cache keeps in rows of their own: its manifest by its digest (which
 /// another tag of the same manifest, asked for later, names now), the
 /// manifest's config and layers; an index's platform manifests, and
-/// theirs. An unpin lets them go; an evict of a tag removes it alone.
+/// theirs; the tag is pinned itself (it was not). An unpin lets them
+/// go; an evict of a tag removes it alone.
 #[test]
 fn oci_pin_a_proxy_tag_reaches_what_it_names() {
     let up = Server::start();
@@ -797,6 +798,7 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
     s.cli(&["cache", "op", "pin", "app/manifests/1.0.0"])
         .unwrap();
     let image = [
+        "app/manifests/1.0.0".to_string(),
         format!("app/manifests/{d1}"),
         format!("app/blobs/{cfg}"),
         format!("app/blobs/{l1}"),
@@ -808,6 +810,7 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
     s.cli(&["cache", "op", "pin", "app/manifests/multi"])
         .unwrap();
     let index = [
+        "app/manifests/multi".to_string(),
         format!("app/manifests/{dix}"),
         format!("app/manifests/{d2}"),
         format!("app/manifests/{d3}"),
@@ -825,7 +828,123 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
         .filter(|p| p != "app/manifests/multi")
         .collect();
     assert_eq!(paths(false), left);
-    assert_eq!(paths(true), sorted(&index));
+    assert_eq!(paths(true), sorted(&index[1..]));
+}
+
+/// An unpin of an OCI proxy's tag lets go only what no other pinned
+/// tag reaches: the config and the layer another pinned tag's image
+/// shares stay pinned, and so does a manifest another pinned tag names
+/// (they were unpinned with the tag), and a platform manifest a pinned
+/// index names stays pinned when it is unpinned itself. A pinned tag is
+/// pinned itself. A pin reaches the manifest its tag names now, not one
+/// an earlier fetch of the tag kept (it reached that too).
+#[test]
+fn oci_pin_shared_config_and_layers_stay_pinned_while_another_tag_reaches_them() {
+    let up = Server::start();
+    up.mkrepo("img -f oci -s visibility=public");
+    let ut = up.mktoken("w --repos img --write");
+    let upreg = Reg::of(&up, Some(&ut));
+    // Two images of one config and one shared layer, each with a
+    // layer of its own, and an index of both.
+    let cfg = upreg.blob("img/app", b"{}");
+    let shared = upreg.blob("img/app", b"hello shared layer");
+    let mut images = Vec::new();
+    for (tag, own) in [("1.0.0", "hello one"), ("2.0.0", "acme two")] {
+        let l = upreg.blob("img/app", own.as_bytes());
+        let m = image_manifest(&cfg, &[(&shared, 18), (&l, own.len())], None);
+        let (st, d) = upreg.manifest("img/app", tag, OCI_M, &m);
+        assert_eq!(st, 201, "{d}");
+        images.push((m, d, l));
+    }
+    let (m1, d1, l1) = images[0].clone();
+    let (m2, d2, l2) = images[1].clone();
+    let ix = image_index(&[
+        (&d1, m1.len(), Some("amd64")),
+        (&d2, m2.len(), Some("arm64")),
+    ]);
+    let (st, dix) = upreg.manifest("img/app", "multi", OCI_INDEX, &ix);
+    assert_eq!(st, 201, "{dix}");
+    let s = Server::start();
+    let upstream = format!("upstream=http://127.0.0.1:{}/img", up.serve_port);
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s {upstream} -s metadata_minutes=0 -s visibility=public"
+    ));
+    let anon = Reg::of(&s, None);
+    let pull = |p: &str| {
+        let r = reg_ask(&anon, Method::GET, &format!("/v2/op/{p}"), None);
+        assert_eq!(r.status, 200, "{p}: {}", r.body);
+    };
+    let tag = |t: &str| format!("app/manifests/{t}");
+    let (t1, t2, tm) = (tag("1.0.0"), tag("2.0.0"), tag("multi"));
+    let (m_1, m_2, m_ix) = (tag(&d1), tag(&d2), tag(&dix));
+    let blob = |d: &str| format!("app/blobs/{d}");
+    let (b_cfg, b_sh, b_1, b_2) = (blob(&cfg), blob(&shared), blob(&l1), blob(&l2));
+    for p in [&t1, &t2, &tm, &b_cfg, &b_sh, &b_1, &b_2] {
+        pull(p);
+    }
+    let pinned = || -> Vec<String> {
+        let cache = s.json(&["cache", "op"]);
+        let mut v: Vec<String> = cache["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["pinned"] == true)
+            .map(|r| r["path"].as_str().unwrap().to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    let sorted = |v: &[&String]| {
+        let mut v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+        v.sort();
+        v
+    };
+    let cache = |action: &str, p: &str| {
+        s.cli(&["cache", "op", action, p]).unwrap();
+    };
+    cache("pin", &t1);
+    cache("pin", &t2);
+    let both = [&t1, &t2, &m_1, &m_2, &b_cfg, &b_sh, &b_1, &b_2];
+    assert_eq!(pinned(), sorted(&both));
+    // The first tag's image goes; what the second's shares stays.
+    cache("unpin", &t1);
+    let second = [&t2, &m_2, &b_cfg, &b_sh, &b_2];
+    assert_eq!(pinned(), sorted(&second));
+    cache("unpin", &t2);
+    assert_eq!(pinned(), Vec::<String>::new());
+    // A platform manifest a pinned index names stays pinned; with the
+    // index, what the tag still pinned reaches stays.
+    cache("pin", &tm);
+    cache("pin", &t2);
+    let all = [&tm, &t2, &m_ix, &m_1, &m_2, &b_cfg, &b_sh, &b_1, &b_2];
+    assert_eq!(pinned(), sorted(&all));
+    cache("unpin", &m_1);
+    assert_eq!(pinned(), sorted(&all));
+    cache("unpin", &tm);
+    assert_eq!(pinned(), sorted(&second));
+    // A tag moved upstream: its pin reaches what it names now, not the
+    // manifest an earlier fetch of it kept.
+    cache("unpin", &t2);
+    assert_eq!(
+        upreg.manifest("img/app", "2.0.0", OCI_M, &m1),
+        (201, d1.clone())
+    );
+    pull(&t2);
+    cache("pin", &t2);
+    let first = [&m_1, &b_cfg, &b_sh, &b_1];
+    assert_eq!(pinned(), sorted(&[&[&t2], &first[..]].concat()));
+    // Two tags of one manifest: the other one keeps it.
+    assert_eq!(
+        upreg.manifest("img/app", "also", OCI_M, &m1),
+        (201, d1.clone())
+    );
+    let ta = tag("also");
+    pull(&ta);
+    cache("pin", &ta);
+    cache("unpin", &t2);
+    assert_eq!(pinned(), sorted(&[&[&ta], &first[..]].concat()));
+    cache("unpin", &ta);
+    assert_eq!(pinned(), Vec::<String>::new());
 }
 
 /// The server's own failures are told in words that name nothing of
