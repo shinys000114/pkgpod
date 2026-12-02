@@ -19,6 +19,7 @@ mod deb;
 mod deleted;
 mod distros;
 mod files;
+mod formats;
 mod galaxy;
 mod gems;
 mod go;

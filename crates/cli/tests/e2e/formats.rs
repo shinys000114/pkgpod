@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What the format modules share: fixtures (repositories, tokens,
+//! uploads, archives, a TLS listener, a client's output), and the checks
+//! that are one table over formats.
+
+use std::process::Output;
+
+use crate::common::*;
+
+/// Creates a repository: `spec` is what `pkgpod repo create` takes, split
+/// at spaces ("pp -f pypi -k proxy -s visibility=public").
+#[track_caller]
+pub(crate) fn repo(s: &Server, spec: &str) {
+    let mut args = vec!["repo", "create"];
+    args.extend(spec.split_whitespace());
+    s.cli(&args).unwrap();
+}
+
+/// A token `name` for `repos` (comma-separated), which may write there
+/// when `write`.
+#[track_caller]
+pub(crate) fn token(s: &Server, name: &str, repos: &str, write: bool) -> String {
+    let mut args = vec!["token", "create", name, "--repos", repos];
+    if write {
+        args.push("--write");
+    }
+    s.cli(&args).unwrap().trim().to_string()
+}
+
+/// [`repo`], and a token "ci" that may write to it.
+#[track_caller]
+pub(crate) fn repo_token(s: &Server, spec: &str) -> String {
+    repo(s, spec);
+    token(s, "ci", spec.split_whitespace().next().unwrap(), true)
+}
+
+/// Whether a command succeeded, and what it said (stdout, then stderr).
+pub(crate) fn outcome(o: Output) -> (bool, String) {
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    (o.status.success(), format!("{out}{err}"))
+}
