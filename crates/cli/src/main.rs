@@ -396,6 +396,15 @@ pub(crate) enum Cmd {
         /// clears it.
         #[arg(long)]
         ci_action: Option<String>,
+        /// Host names (mirror.lan, *.corp.example) and networks
+        /// (10.20.0.0/16, 10.20.0.5) every fetch from elsewhere may reach,
+        /// whoever set the address, comma-separated; "" clears it.
+        #[arg(long)]
+        upstream_allow: Option<String>,
+        /// The http(s) proxy every fetch from elsewhere goes through
+        /// (http://proxy.lan:3128); "" clears it.
+        #[arg(long)]
+        egress_proxy: Option<String>,
     },
     /// Collect garbage.
     Gc {

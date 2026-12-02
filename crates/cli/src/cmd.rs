@@ -2005,14 +2005,29 @@ pub fn run(
             jobs_days,
             console_url,
             ci_action,
+            upstream_allow,
+            egress_proxy,
         } => {
             let v = if downloads_days.is_some()
                 || syncs_per_storage.is_some()
                 || jobs_days.is_some()
                 || console_url.is_some()
                 || ci_action.is_some()
+                || upstream_allow.is_some()
+                || egress_proxy.is_some()
             {
                 let mut b = serde_json::Map::new();
+                if let Some(a) = upstream_allow {
+                    let items: Vec<&str> = a
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|i| !i.is_empty())
+                        .collect();
+                    b.insert("upstream_allow".into(), json!(items));
+                }
+                if let Some(p) = egress_proxy {
+                    b.insert("egress_proxy".into(), json!(p));
+                }
                 if let Some(u) = console_url {
                     b.insert("console_url".into(), json!(u));
                 }
@@ -2039,6 +2054,15 @@ pub fn run(
                 println!("schedules_paused = {}", v["schedules_paused"] == true);
                 println!("console_url = {}", v["console_url"].as_str().unwrap_or(""));
                 println!("ci_action = {}", v["ci_action"].as_str().unwrap_or(""));
+                let allow: Vec<&str> = v["upstream_allow"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                println!("upstream_allow = {}", allow.join(", "));
+                let proxy = v["egress_proxy"].as_str().unwrap_or("");
+                println!("egress_proxy = {proxy}");
             });
         }
         Cmd::Gc {
