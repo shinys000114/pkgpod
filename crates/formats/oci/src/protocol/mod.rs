@@ -108,6 +108,30 @@ fn set(r: &mut Response, k: &'static str, v: &str) {
     }
 }
 
+/// How long a cache may keep a blob or a manifest, asked for by its
+/// digest (`by_digest`) or by a tag: what a digest names never changes,
+/// so a year, never asked again; what a tag names is asked again each
+/// time, by its ETag. The server makes it private where the answer is
+/// not the same to every caller.
+fn lifetime(by_digest: bool) -> &'static str {
+    if by_digest {
+        pkgpod_proto::cache::IMMUTABLE
+    } else {
+        "no-cache"
+    }
+}
+
+/// Whether If-None-Match of a request with headers `h` (its lines as
+/// one list) names `etag` (quoted), weakly too, or is `*`.
+fn inm_names(h: &http::HeaderMap, etag: &str) -> bool {
+    let lines: Vec<&str> = h
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    !lines.is_empty() && pkgpod_proto::cache::inm_matches(&lines.join(","), etag)
+}
+
 /// What a request asks of an image.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
@@ -485,7 +509,7 @@ async fn answer(cx: Ctx, target: Target, req: Request) -> Response {
     let method = req.method().clone();
     match (target, method) {
         (Target::Manifest(re), m) if m == Method::GET || m == Method::HEAD => {
-            get_manifest(&cx, &re, m == Method::HEAD).await
+            get_manifest(&cx, &re, m == Method::HEAD, req.headers()).await
         }
         (Target::Manifest(re), Method::PUT) => put_manifest(&cx, &re, req).await,
         (Target::Manifest(re), Method::DELETE) => delete_manifest(&cx, &re).await,

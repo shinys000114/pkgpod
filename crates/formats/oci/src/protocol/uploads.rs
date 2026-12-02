@@ -55,10 +55,29 @@ pub(super) async fn get_blob(cx: &Ctx, d: &str, req: Request) -> Response {
             format!("{d} is not here"),
         );
     }
-    let mut resp = cx.app.serve_blob(cx.r.store().path(&dg), dg, req).await;
-    set(&mut resp, "Docker-Content-Digest", d);
-    set(&mut resp, "Content-Type", "application/octet-stream");
+    let resp = cx.app.serve_blob(cx.r.store().path(&dg), dg, req).await;
+    blob_reply(resp, &dg)
+}
+
+/// Blob `d` as the server served it (`resp`: ranges, validators), of a
+/// hosted repository or a proxy alike: the blob, a part of it or a 304
+/// gets its digest and its lifetime ([`lifetime`]: named by its
+/// content, a year), the blob and a part a type too; anything else
+/// stays as it is (a blob the store lost is kept by no cache).
+pub(super) fn blob_reply(mut resp: Response, d: &Digest) -> Response {
+    let st = resp.status();
     set(&mut resp, "Docker-Distribution-API-Version", "registry/2.0");
+    if st.is_success() || st == StatusCode::NOT_MODIFIED {
+        set(
+            &mut resp,
+            "Docker-Content-Digest",
+            &format!("sha256:{}", d.hex()),
+        );
+        set(&mut resp, "Cache-Control", lifetime(true));
+    }
+    if st.is_success() {
+        set(&mut resp, "Content-Type", "application/octet-stream");
+    }
     resp
 }
 
@@ -368,5 +387,51 @@ mod tests {
         assert!(session(&mut m, "b", &new).is_some());
         drop(m);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A blob as the server served it gets its digest and is kept a
+    /// year (named by its content), its part and a 304 too, which has no
+    /// type; a blob the store lost keeps its `no-store`, and a refused
+    /// range is not kept.
+    #[test]
+    fn oci_cache_a_blob_is_kept_a_year() {
+        let d = Digest::of(b"layer");
+        let digest = format!("sha256:{}", d.hex());
+        let served = |st: StatusCode, cc: Option<&'static str>| {
+            let mut r = pkgpod_proto::reply::status(st);
+            if let Some(v) = cc {
+                r.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static(v));
+            }
+            let r = blob_reply(r, &d);
+            let h = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+            (
+                h("cache-control"),
+                h("docker-content-digest"),
+                h("content-type"),
+            )
+        };
+        let s = |v: &str| Some(v.to_string());
+        let year = s(pkgpod_proto::cache::IMMUTABLE);
+        let hour = Some("public, max-age=3600");
+        for st in [StatusCode::OK, StatusCode::PARTIAL_CONTENT] {
+            assert_eq!(
+                served(st, hour),
+                (year.clone(), s(&digest), s("application/octet-stream")),
+                "{st}"
+            );
+        }
+        assert_eq!(
+            served(StatusCode::NOT_MODIFIED, hour),
+            (year.clone(), s(&digest), None)
+        );
+        assert_eq!(
+            served(StatusCode::INTERNAL_SERVER_ERROR, Some("no-store")),
+            (s("no-store"), None, None)
+        );
+        assert_eq!(
+            served(StatusCode::RANGE_NOT_SATISFIABLE, None),
+            (None, None, None)
+        );
     }
 }

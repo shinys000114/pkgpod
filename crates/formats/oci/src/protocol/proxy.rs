@@ -343,25 +343,21 @@ pub(super) async fn proxy(
             let Some(sha) = got.sha256 else {
                 return unknown(re);
             };
-            let body = if head {
-                Vec::new()
-            } else {
-                match tokio::fs::read(r.store().path(&sha)).await {
-                    Ok(b) => b,
-                    Err(_) => return unknown(re),
-                }
+            // As a hosted repository's: its ETag the digest, a 304 to
+            // an If-None-Match that names it (once the tag is settled
+            // above, so a client asking again sees it move).
+            let file = r.store().path(&sha);
+            let read = async move { tokio::fs::read(file).await.ok() };
+            let m = (&sha, got.size, got.content_type.as_str());
+            let Some(resp) = manifest_reply(&headers, head, !by_tag, m, read).await else {
+                return unknown(re);
             };
-            let mut resp = Response::new(body::full(body));
-            let digest = format!("sha256:{}", sha.hex());
-            set(&mut resp, "Content-Type", &got.content_type);
-            set(&mut resp, "Content-Length", &got.size.to_string());
-            set(&mut resp, "Docker-Content-Digest", &digest);
-            set(&mut resp, "Docker-Distribution-API-Version", "registry/2.0");
-            if by_tag && !head {
+            // A client that has it already (a 304) did not pull it.
+            if by_tag && !head && resp.status() == StatusCode::OK {
                 app.downloaded(resp.status(), &r.name, image, re);
             }
             used(app, r, &path);
-            used(app, r, &format!("{image}/manifests/{digest}"));
+            used(app, r, &format!("{image}/manifests/sha256:{}", sha.hex()));
             resp
         }
         Target::Blob(d) => {
@@ -418,7 +414,8 @@ pub(super) async fn proxy(
             *again.uri_mut() = uri;
             *again.headers_mut() = headers;
             used(app, r, &path);
-            app.serve_blob(r.store().path(&want), want, again).await
+            let resp = app.serve_blob(r.store().path(&want), want, again).await;
+            blob_reply(resp, &want)
         }
         _ => oci_err(
             StatusCode::NOT_FOUND,

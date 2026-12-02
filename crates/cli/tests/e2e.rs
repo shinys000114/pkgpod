@@ -18668,6 +18668,389 @@ fn oci_tags_are_revalidated() {
     assert!(r.cache.starts_with("private"), "{}", r.cache);
 }
 
+/// An anonymous registry client of the tests' server `s`.
+fn anon_reg(s: &Server) -> Reg<'static> {
+    Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: None,
+        host: None,
+    }
+}
+
+/// A registry request `m` of `path` by `who`, with If-None-Match `inm`.
+fn reg_ask(who: &Reg, m: reqwest::Method, path: &str, inm: Option<&str>) -> Seen {
+    let mut r = who.req(m, path);
+    if let Some(e) = inm {
+        r = r.header("if-none-match", e);
+    }
+    seen(r.send().unwrap())
+}
+
+const OCI_YEAR: &str = "public, max-age=31536000, immutable";
+
+/// What a registry names by its content, a blob and a manifest by its
+/// digest, never changes: a public repository's are kept a year by any
+/// cache, never asked again (`immutable`), a HEAD's and a 304's saying
+/// so too; an answer to a request with credentials by its client alone.
+#[test]
+fn oci_cache_a_public_blob_is_immutable() {
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "opub",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "opub", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let reg = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&tok),
+        host: None,
+    };
+    let anon = anon_reg(&s);
+    let cfg = reg.blob("opub/app", b"{}");
+    let layer = reg.blob("opub/app", b"hello layer");
+    let m = image_manifest(&cfg, &[(&layer, 11)], None);
+    let (st, digest) = reg.manifest("opub/app", "1.0.0", OCI_M, &m);
+    assert_eq!(st, 201, "{digest}");
+    let (get, head) = (reqwest::Method::GET, reqwest::Method::HEAD);
+    let blob = format!("/v2/opub/app/blobs/{layer}");
+    let by_digest = format!("/v2/opub/app/manifests/{digest}");
+    for path in [&blob, &by_digest] {
+        let ok = reg_ask(&anon, get.clone(), path, None);
+        assert_eq!(
+            (ok.status, ok.cache.as_str(), ok.vary.as_str()),
+            (200, OCI_YEAR, ""),
+            "{path}"
+        );
+        assert!(!ok.etag.is_empty(), "{path}");
+        let h = reg_ask(&anon, head.clone(), path, None);
+        assert_eq!(
+            (h.status, h.cache.as_str(), h.vary.as_str(), h.etag.as_str()),
+            (200, OCI_YEAR, "", ok.etag.as_str()),
+            "HEAD {path}"
+        );
+        for m in [&get, &head] {
+            let r = reg_ask(&anon, m.clone(), path, Some(&ok.etag));
+            assert_eq!(
+                (r.status, r.cache.as_str(), r.vary.as_str(), r.etag.as_str()),
+                (304, OCI_YEAR, "", ok.etag.as_str()),
+                "{m} {path}"
+            );
+        }
+        let r = reg_ask(&reg, get.clone(), path, None);
+        assert_eq!(
+            (r.status, r.cache.as_str()),
+            (200, "private, max-age=31536000, immutable"),
+            "{path} with credentials"
+        );
+        assert!(r.vary.contains("Authorization"), "{path}: {}", r.vary);
+    }
+    // A manifest's ETag is its digest.
+    let r = reg_ask(&anon, get, &by_digest, None);
+    assert_eq!(r.etag, format!("\"{digest}\""));
+    assert_eq!(r.body, m);
+}
+
+/// A repository that is not public has its blobs and manifests by
+/// digest kept by its client alone (`private`, varying by
+/// Authorization), for a year as a public one's; so has a group with
+/// such a member, which passes its member's answer on.
+#[test]
+fn oci_cache_a_private_blob_is_private() {
+    let s = Server::start();
+    s.cli(&["repo", "create", "opriv", "-f", "oci"]).unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "ogrp",
+        "-f",
+        "oci",
+        "-k",
+        "group",
+        "-s",
+        "members=opriv",
+    ])
+    .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "opriv,ogrp", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let reg = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&tok),
+        host: None,
+    };
+    let cfg = reg.blob("opriv/app", b"{}");
+    let layer = reg.blob("opriv/app", b"hello layer");
+    let m = image_manifest(&cfg, &[(&layer, 11)], None);
+    let (st, digest) = reg.manifest("opriv/app", "1.0.0", OCI_M, &m);
+    assert_eq!(st, 201, "{digest}");
+    let mine = "private, max-age=31536000, immutable";
+    for repo in ["opriv", "ogrp"] {
+        for path in [
+            format!("/v2/{repo}/app/blobs/{layer}"),
+            format!("/v2/{repo}/app/manifests/{digest}"),
+        ] {
+            for m in [reqwest::Method::GET, reqwest::Method::HEAD] {
+                let r = reg_ask(&reg, m.clone(), &path, None);
+                assert_eq!((r.status, r.cache.as_str()), (200, mine), "{m} {path}");
+                assert!(r.vary.contains("Authorization"), "{m} {path}: {}", r.vary);
+                let n = reg_ask(&reg, m.clone(), &path, Some(&r.etag));
+                assert_eq!((n.status, n.cache.as_str()), (304, mine), "{m} {path}");
+                assert!(n.vary.contains("Authorization"), "{m} {path}: {}", n.vary);
+            }
+            let r = reg_ask(&anon_reg(&s), reqwest::Method::GET, &path, None);
+            assert_eq!(r.status, 401, "{path}");
+        }
+    }
+}
+
+/// What a tag names changes in place: asked again each time
+/// (`no-cache`), by its ETag, the manifest's digest, which an
+/// If-None-Match names to be answered 304 with the ETag and the
+/// Cache-Control, no body; a HEAD has the GET's headers. A tag pushed
+/// again names another manifest: the old ETag gets it whole.
+#[test]
+fn oci_cache_a_manifest_by_tag_is_revalidated_by_its_etag() {
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "opub",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "opub", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let reg = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&tok),
+        host: None,
+    };
+    let anon = anon_reg(&s);
+    let cfg = reg.blob("opub/app", b"{}");
+    let push = |layer: &[u8]| {
+        let layer = reg.blob("opub/app", layer);
+        let m = image_manifest(&cfg, &[(&layer, 11)], None);
+        let (st, digest) = reg.manifest("opub/app", "1.0.0", OCI_M, &m);
+        assert_eq!(st, 201, "{digest}");
+        (m, digest)
+    };
+    let (m, digest) = push(b"hello layer");
+    let path = "/v2/opub/app/manifests/1.0.0";
+    let etag = format!("\"{digest}\"");
+    let (get, head) = (reqwest::Method::GET, reqwest::Method::HEAD);
+    let r = reg_ask(&anon, get.clone(), path, None);
+    assert_eq!(
+        (r.status, r.cache.as_str(), r.vary.as_str(), r.etag.as_str()),
+        (200, "no-cache", "", etag.as_str())
+    );
+    assert_eq!(r.body, m);
+    let h = anon.req(head.clone(), path).send().unwrap();
+    assert_eq!(h.status().as_u16(), 200);
+    for k in [
+        "content-type",
+        "content-length",
+        "docker-content-digest",
+        "etag",
+        "cache-control",
+    ] {
+        assert!(h.headers().contains_key(k), "HEAD {k}");
+    }
+    assert_eq!(h.headers()["content-length"], m.len().to_string().as_str());
+    assert_eq!(h.headers()["etag"], etag.as_str());
+    let weak = format!("W/{etag}");
+    for m in [&get, &head] {
+        for inm in [etag.as_str(), weak.as_str(), "\"other\", *"] {
+            let r = anon
+                .req(m.clone(), path)
+                .header("if-none-match", inm)
+                .send()
+                .unwrap();
+            let h = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+            assert_eq!(
+                (
+                    r.status().as_u16(),
+                    h("cache-control"),
+                    h("etag"),
+                    h("docker-content-digest"),
+                    h("content-type"),
+                ),
+                (
+                    304,
+                    Some("no-cache".to_string()),
+                    Some(etag.clone()),
+                    Some(digest.clone()),
+                    None
+                ),
+                "{m} {inm}"
+            );
+            assert!(r.bytes().unwrap().is_empty(), "{m} {inm}");
+        }
+    }
+    // With credentials: the client's alone, revalidated all the same.
+    let r = reg_ask(&reg, get.clone(), path, Some(&etag));
+    assert_eq!((r.status, r.cache.as_str()), (304, "private, no-cache"));
+    assert!(r.vary.contains("Authorization"), "{}", r.vary);
+    // Pushed again: the tag names another manifest.
+    let (m2, digest2) = push(b"hello again");
+    assert_ne!(digest2, digest);
+    let r = reg_ask(&anon, get, path, Some(&etag));
+    assert_eq!(
+        (r.status, r.etag.as_str(), r.body.as_str()),
+        (200, format!("\"{digest2}\"").as_str(), m2.as_str())
+    );
+}
+
+/// A proxy's manifest is answered as a hosted repository's: by a tag
+/// revalidated by its ETag, the digest (none was sent), a 304 to an
+/// If-None-Match that names it; by its digest, and its blobs, kept a
+/// year. A public group passes either on, its hosted member's and its
+/// proxy's alike.
+#[test]
+fn oci_cache_a_proxied_manifest_has_an_etag() {
+    let up = Server::start();
+    up.cli(&[
+        "repo",
+        "create",
+        "img",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let ut = up
+        .cli(&["token", "create", "w", "--repos", "img", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let upreg = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: up.url(""),
+        tok: Some(&ut),
+        host: None,
+    };
+    let cfg = upreg.blob("img/app", b"{}");
+    let layer = upreg.blob("img/app", b"hello layer");
+    let m = image_manifest(&cfg, &[(&layer, 11)], None);
+    let (st, digest) = upreg.manifest("img/app", "1.0.0", OCI_M, &m);
+    assert_eq!(st, 201, "{digest}");
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "mine",
+        "-f",
+        "oci",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "op",
+        "-f",
+        "oci",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream=http://127.0.0.1:{}/img", up.serve_port),
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "og",
+        "-f",
+        "oci",
+        "-k",
+        "group",
+        "-s",
+        "members=mine,op",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let wt = s
+        .cli(&["token", "create", "w", "--repos", "mine", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let reg = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&wt),
+        host: None,
+    };
+    let own_layer = reg.blob("mine/own", b"own layer!!");
+    let own_cfg = reg.blob("mine/own", b"{}");
+    let own = image_manifest(&own_cfg, &[(&own_layer, 11)], None);
+    let (code, own_digest) = reg.manifest("mine/own", "1.0.0", OCI_M, &own);
+    assert_eq!(code, 201, "{own_digest}");
+    let anon = anon_reg(&s);
+    let (get, head) = (reqwest::Method::GET, reqwest::Method::HEAD);
+    for (path, digest, layer) in [
+        ("/v2/op/app", &digest, &layer),
+        ("/v2/og/app", &digest, &layer),
+        ("/v2/og/own", &own_digest, &own_layer),
+    ] {
+        let etag = format!("\"{digest}\"");
+        let tag = format!("{path}/manifests/1.0.0");
+        for m in [&get, &head] {
+            let r = reg_ask(&anon, m.clone(), &tag, None);
+            assert_eq!(
+                (r.status, r.cache.as_str(), r.vary.as_str(), r.etag.as_str()),
+                (200, "no-cache", "", etag.as_str()),
+                "{m} {tag}"
+            );
+            let r = reg_ask(&anon, m.clone(), &tag, Some(&etag));
+            assert_eq!(
+                (r.status, r.cache.as_str(), r.vary.as_str(), r.etag.as_str()),
+                (304, "no-cache", "", etag.as_str()),
+                "{m} {tag}"
+            );
+        }
+        for named in [
+            format!("{path}/manifests/{digest}"),
+            format!("{path}/blobs/{layer}"),
+        ] {
+            let r = reg_ask(&anon, get.clone(), &named, None);
+            assert_eq!(
+                (r.status, r.cache.as_str(), r.vary.as_str()),
+                (200, OCI_YEAR, ""),
+                "{named}: {}",
+                r.body
+            );
+            let n = reg_ask(&anon, get.clone(), &named, Some(&r.etag));
+            assert_eq!((n.status, n.cache.as_str()), (304, OCI_YEAR), "{named}");
+        }
+    }
+}
+
 /// A caller without a right to a repository learns nothing of it: not
 /// its notes, not which labels it has; a logged-in one is answered as if
 /// it were not there, and only a reader who may not write is refused.

@@ -42,7 +42,49 @@ pub(super) fn check_ref(re: &str) -> Result<(), Response> {
     }
 }
 
-pub(super) async fn get_manifest(cx: &Ctx, re: &str, head: bool) -> Response {
+/// Manifest `d`, `size` bytes of media type `mt`, as the answer to a
+/// request with headers `h` (a HEAD if `head`) that named it by its
+/// digest (`by_digest`) or by a tag, of a hosted repository or a proxy
+/// alike: its type, length, digest, ETag (the digest) and lifetime
+/// ([`lifetime`]), and the bytes `read` gives, which a HEAD (the GET's
+/// headers) does not ask for. An If-None-Match that names the ETag is
+/// answered 304 with the ETag, the lifetime and the digest, and no body
+/// nor a body's headers. None if `read` found no bytes.
+pub(super) async fn manifest_reply(
+    h: &http::HeaderMap,
+    head: bool,
+    by_digest: bool,
+    (d, size, mt): (&Digest, u64, &str),
+    read: impl std::future::Future<Output = Option<Vec<u8>>>,
+) -> Option<Response> {
+    let digest = format!("sha256:{}", d.hex());
+    let etag = format!("\"{digest}\"");
+    let mut resp = if inm_names(h, &etag) {
+        reply(StatusCode::NOT_MODIFIED)
+    } else {
+        let body = if head {
+            body::empty()
+        } else {
+            body::full(read.await?)
+        };
+        let mut resp = reply(StatusCode::OK);
+        *resp.body_mut() = body;
+        set(&mut resp, "Content-Type", mt);
+        set(&mut resp, "Content-Length", &size.to_string());
+        resp
+    };
+    set(&mut resp, "Docker-Content-Digest", &digest);
+    set(&mut resp, "ETag", &etag);
+    set(&mut resp, "Cache-Control", lifetime(by_digest));
+    Some(resp)
+}
+
+pub(super) async fn get_manifest(
+    cx: &Ctx,
+    re: &str,
+    head: bool,
+    headers: &http::HeaderMap,
+) -> Response {
     if let Err(r) = check_ref(re) {
         return r;
     }
@@ -60,32 +102,22 @@ pub(super) async fn get_manifest(cx: &Ctx, re: &str, head: bool) -> Response {
             format!("{}:{re} is not here", cx.name),
         );
     };
-    let body = if head {
-        body::empty()
-    } else {
-        match tokio::fs::read(cx.r.store().path(&d)).await {
-            Ok(b) => body::full(b),
-            Err(_) => {
-                return oci_err(
-                    StatusCode::NOT_FOUND,
-                    "MANIFEST_UNKNOWN",
-                    "missing from the store",
-                );
-            }
-        }
+    let by_digest = re.starts_with("sha256:");
+    let file = cx.r.store().path(&d);
+    let read = async move { tokio::fs::read(file).await.ok() };
+    let Some(resp) = manifest_reply(headers, head, by_digest, (&d, size, &mt), read).await else {
+        return oci_err(
+            StatusCode::NOT_FOUND,
+            "MANIFEST_UNKNOWN",
+            "missing from the store",
+        );
     };
-    let mut resp = Response::new(body);
-    let digest = format!("sha256:{}", d.hex());
-    set(&mut resp, "Content-Type", &mt);
-    set(&mut resp, "Content-Length", &size.to_string());
-    set(&mut resp, "Docker-Content-Digest", &digest);
-    set(&mut resp, "ETag", &format!("\"{digest}\""));
-    set(&mut resp, "Docker-Distribution-API-Version", "registry/2.0");
     // A pull, as Docker Hub counts one: a GET of the manifest a tag names
     // (by the tag, or by its digest as docker asks after a HEAD), not of
     // the platform's manifest an index leads to. A client that has the
-    // manifest already only asks with HEAD, and is not counted.
-    if !head {
+    // manifest already only asks with HEAD, or is answered 304, and is
+    // not counted.
+    if !head && resp.status() == StatusCode::OK {
         let tag = if re.starts_with("sha256:") {
             let (app, r, image) = (cx.app.clone(), cx.r.clone(), cx.image.clone());
             blocking(move || tag_of(&*app, &r, &image, &d))
@@ -317,5 +349,130 @@ pub(super) async fn delete_manifest(cx: &Ctx, re: &str) -> Response {
         }
         Some(Err(e)) => oci_err(StatusCode::BAD_REQUEST, "DENIED", e.to_string()),
         None => oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", "failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use http::HeaderMap;
+
+    /// The headers these tests look at, and the body.
+    fn seen(r: Response) -> (u16, Vec<Option<String>>, Vec<u8>) {
+        let h = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+        let heads = [
+            "content-type",
+            "content-length",
+            "docker-content-digest",
+            "etag",
+            "cache-control",
+            "docker-distribution-api-version",
+        ]
+        .map(h)
+        .to_vec();
+        let st = r.status().as_u16();
+        let b = body::to_bytes(r.into_body(), 1 << 16)
+            .now_or_never()
+            .expect("ready")
+            .unwrap();
+        (st, heads, b.to_vec())
+    }
+
+    /// A manifest's answer, by a tag and by its digest, hosted or
+    /// proxied alike: its ETag the digest; what a tag names revalidated
+    /// (`no-cache`), what a digest names kept a year; a HEAD has the
+    /// GET's headers without the bytes, which it does not read. An
+    /// If-None-Match that names the ETag (weakly, among others, on lines
+    /// of its own, or `*`) gets a 304 with the ETag, the lifetime and the
+    /// digest, but no body nor a body's headers, by GET and HEAD alike,
+    /// and the bytes are not read; another gets the manifest.
+    #[test]
+    fn oci_cache_a_manifest_is_revalidated_by_its_digest() {
+        let bytes = br#"{"schemaVersion":2}"#.to_vec();
+        let d = Digest::of(&bytes);
+        let digest = format!("sha256:{}", d.hex());
+        let etag = format!("\"{digest}\"");
+        let mt = crate::OCI_MANIFEST;
+        let ask = |inm: &[&str], head: bool, by_digest: bool| {
+            let mut h = HeaderMap::new();
+            for v in inm {
+                h.append(header::IF_NONE_MATCH, HeaderValue::from_str(v).unwrap());
+            }
+            let read = {
+                let bytes = bytes.clone();
+                async move {
+                    assert!(!head, "a HEAD reads no bytes");
+                    Some(bytes)
+                }
+            };
+            let m = (&d, bytes.len() as u64, mt);
+            seen(
+                manifest_reply(&h, head, by_digest, m, read)
+                    .now_or_never()
+                    .expect("ready")
+                    .expect("read"),
+            )
+        };
+        let s = |v: &str| Some(v.to_string());
+        for by_digest in [false, true] {
+            let life = if by_digest {
+                pkgpod_proto::cache::IMMUTABLE
+            } else {
+                "no-cache"
+            };
+            let ok = vec![
+                s(mt),
+                s(&bytes.len().to_string()),
+                s(&digest),
+                s(&etag),
+                s(life),
+                s("registry/2.0"),
+            ];
+            assert_eq!(ask(&[], false, by_digest), (200, ok.clone(), bytes.clone()));
+            assert_eq!(ask(&[], true, by_digest), (200, ok.clone(), vec![]));
+            let other = ["\"sha256:00\"", "W/\"other\""];
+            assert_eq!(
+                ask(&other, false, by_digest),
+                (200, ok.clone(), bytes.clone())
+            );
+            let not_modified = vec![None, None, s(&digest), s(&etag), s(life), s("registry/2.0")];
+            let weak = format!("W/{etag}");
+            let listed = format!("\"x\", {etag}");
+            for inm in [
+                vec![etag.as_str()],
+                vec![weak.as_str()],
+                vec![listed.as_str()],
+                vec!["\"x\"", etag.as_str()],
+                vec!["*"],
+            ] {
+                for head in [false, true] {
+                    assert_eq!(
+                        ask(&inm, head, by_digest),
+                        (304, not_modified.clone(), vec![]),
+                        "{inm:?} {head} {by_digest}"
+                    );
+                }
+            }
+        }
+        // A 304 does not read the bytes; a GET that found none is None.
+        let h =
+            HeaderMap::from_iter([(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap())]);
+        let m = (&d, 1, mt);
+        // Never ready: were it asked, the answer would not be either.
+        let unread = std::future::pending();
+        assert!(
+            manifest_reply(&h, false, false, m, unread)
+                .now_or_never()
+                .expect("ready")
+                .is_some()
+        );
+        let lost = std::future::ready(None);
+        assert!(
+            manifest_reply(&HeaderMap::new(), false, true, m, lost)
+                .now_or_never()
+                .expect("ready")
+                .is_none()
+        );
     }
 }

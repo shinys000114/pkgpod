@@ -38,8 +38,8 @@ every file of a hosted repository are asked again each time
 the file's SHA-256, is the same): a replace, a rollback, or a removal
 and a new upload put other content at the same name. What is named by
 its content is kept longer: apt's `by-hash/` indexes and rpm's
-`repodata/<sha256>-*` files a year (`immutable`), hosted or mirrored,
-and image blobs.
+`repodata/<sha256>-*` files, image blobs and manifests by digest a
+year (`immutable`), hosted or mirrored.
 A mirror's other files are kept as its own format says (its indexes
 asked again, the rest an hour), a proxy's files likewise by their
 names and its metadata asked again. What is about the caller (npm's

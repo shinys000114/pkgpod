@@ -17,6 +17,18 @@ in the server's memory for a day, for the repository it began in: a
 restart, or the repository's deletion (one made again under its name
 does not know it), loses it, and the client starts it again.
 
+Caches in front (a CDN) may keep what is named by its content for a
+year: blobs and manifests asked for by digest are sent `Cache-Control:
+public, max-age=31536000, immutable`. What a tag names is asked again
+each time (`no-cache`), with the manifest's digest as its ETag: an
+`If-None-Match` that names it is answered 304, by a hosted repository,
+a proxy and a group alike, and a HEAD has the GET's headers. A
+repository that is not public, a group with such a member, and every
+request with credentials get them `private` with `Vary: Authorization`
+(see [Repositories](README.md#repositories)). A manifest deleted, or a
+repository made private, may still be handed out by a cache that kept
+its blobs: purge them there too.
+
 ## Addresses
 
 Registries are reached at `/v2/` of a host. An image name is split

@@ -296,7 +296,9 @@ a range of a mirror's file only when `If-Range` names the file as it
 is now (its ETag or its Last-Modified), else the whole file, so a
 download resumed after a sync never splices two files. OCI answers of
 a repository that is not public, or of a group with such a member,
-carry `Vary: Authorization` too.
+carry `Vary: Authorization` too. OCI blobs and manifests by digest
+are kept a year (`immutable`); a manifest's ETag is its digest, a
+proxy's too, and an `If-None-Match` that names it is answered 304.
 
 Input is bounded: a .deb's control file is read up to 1 MiB and its
 control.tar up to 64 MiB, and the ar name table and long names of a
