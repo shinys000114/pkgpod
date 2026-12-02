@@ -97,8 +97,11 @@ cargo test -p pkgpod-engine --release --test scale -- --ignored --nocapture
 (`CARGO_BIN_EXE_pkgpod`) with its own CLI and with real clients. It is
 one test binary (`--test e2e`, from `main.rs`) with a module per area:
 `common.rs` has the harness and the helpers more than one module uses
-(`Server`, `get`, `call`, the console session, tools and images); a
-helper one module uses stays in that module. The areas are `rights`
+(`Server`, `get`, `call`, the console session, tools and images, and
+fixtures that make a repository or a token from one line); a helper
+one module uses stays in that module, and a large expected value or a
+file a test writes goes under `data/<module>/`, read with
+`include_str!`. The areas are `rights`
 (visibility, users, tokens, trust), `groups`, `proxies`, `caching`,
 `console`, `api` (OpenAPI, status, badges, metrics, webhooks), `cli`,
 `jobs` (mirrors, syncs, imports and exports, cleanup, job logs),
