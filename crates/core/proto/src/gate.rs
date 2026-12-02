@@ -20,13 +20,29 @@
 //! other, and is refused as any caller who logged in (404 where it may
 //! not read, 405 or 403 where it may not write).
 //!
+//! A role has a floor: read, for every caller, at a repository anyone
+//! may read ([`public`]). A group is one only when its own setting says
+//! so and every member it lists is there and public: else it is read as
+//! a private repository, by its readers alone, who read every member
+//! through it, so one address never answers one caller from some
+//! members and another from all.
+//!
 //! Every route a format declares is the rule's: the server asks it
 //! before the route's handler runs, so no handler refuses by itself
 //! what the rule decides (see [`crate::route`]). OCI's registry
 //! declares no routes: pkgpod-oci asks the rule itself, before it looks
 //! at an image's name.
 
-use pkgpod_engine::Kind;
+use pkgpod_engine::{Kind, RepoInfo};
+
+/// Whether anyone may read repository `r` (its effective public): its
+/// `public` setting, and of a group, every member it lists there and
+/// public too, as `member_public` says of a member's name. A member made
+/// private later makes its groups private at once.
+pub fn public(r: &RepoInfo, member_public: impl Fn(&str) -> bool) -> bool {
+    r.setting_bool("public")
+        && (r.kind != Kind::Group || r.setting_list("members").iter().all(|m| member_public(m)))
+}
 
 /// A caller's role on a repository (or a route's need), lowest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -796,6 +812,40 @@ mod tests {
             if let Some(k) = later {
                 assert_ne!(rule(k, &g), rule(n, &g), "rule {n}: {case}");
             }
+        }
+    }
+
+    /// A repository anyone may read: a public one, and a public group
+    /// only while every member it lists is there and public (none
+    /// listed: public); a private one, a group too, never.
+    #[test]
+    fn effective_public_of_a_group_is_its_members_too() {
+        let repo = |kind, open: bool, members: &[&str]| RepoInfo {
+            id: 1,
+            name: "g".into(),
+            format: "npm".into(),
+            kind,
+            storage: String::new(),
+            storage_path: Default::default(),
+            settings: serde_json::json!({"public": open, "members": members}),
+            current: None,
+            created: 0,
+        };
+        // pub1 and pub2 are there and public; sec is not public, gone
+        // is not there.
+        let members = |m: &str| m.starts_with("pub");
+        for (kind, open, listed, want) in [
+            (Kind::Hosted, true, &[][..], true),
+            (Kind::Hosted, false, &[], false),
+            (Kind::Proxy, true, &[], true),
+            (Kind::Group, true, &["pub1", "pub2"], true),
+            (Kind::Group, true, &[], true),
+            (Kind::Group, true, &["pub1", "sec"], false),
+            (Kind::Group, true, &["gone", "pub1"], false),
+            (Kind::Group, false, &["pub1"], false),
+        ] {
+            let r = repo(kind, open, listed);
+            assert_eq!(public(&r, members), want, "{kind:?} {open} {listed:?}");
         }
     }
 

@@ -16,9 +16,12 @@
 //! the group answers 502 in its own words, which name neither the
 //! member nor its upstream.
 //!
-//! A group is read through: its readers read its members through it
-//! (anonymous readers of a public group only its public members), and
-//! downloads count on the member. Publishing goes to a member.
+//! A group is read through: its readers read every member through it,
+//! and downloads count on the member. Anyone may read it only while it
+//! and every member it lists are public ([`crate::serving::public`]):
+//! one with a member that is not is read as a private repository, so
+//! its address answers every caller who may read it alike. Publishing
+//! goes to a member.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -86,16 +89,15 @@ fn rules(format: &str) -> Option<&'static dyn GroupRules> {
     crate::registry::get().group_rules(format)
 }
 
-/// The members a caller reads through the group, in order.
+/// The members a caller reads through the group, in order: every one
+/// there, of its format and not a group, the same to whoever may read
+/// the group (with a read the group grants: see [`from`]).
 fn members(app: &App, at: &At) -> Vec<Served> {
     let g = &at.served.repo;
-    // Readers only because the group is public see public members only.
-    let public_only = app.auth.role(&at.caller, &g.name, false).is_none();
     g.setting_list("members")
         .iter()
         .filter_map(|m| app.served(m).ok())
         .filter(|m| m.repo.format == g.format && m.repo.kind != Kind::Group)
-        .filter(|m| !public_only || m.repo.setting_bool("public"))
         .collect()
 }
 
@@ -156,14 +158,6 @@ pub(crate) fn members_words(shown: &[String], hidden: usize) -> String {
         (true, n) => format!("{n} member{s}"),
         (false, n) => format!("{} and {n} other member{s}", shown.join(", ")),
     }
-}
-
-/// Whether every member the group lists is there and public: then
-/// [`members`] are the same for every caller, and so are its answers.
-pub(crate) fn all_public(app: &App, g: &pkgpod_engine::RepoInfo) -> bool {
-    g.setting_list("members")
-        .iter()
-        .all(|m| app.served(m).is_ok_and(|m| m.repo.setting_bool("public")))
 }
 
 /// Whether a member has state-tree directory `key`.
@@ -496,11 +490,11 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         }
         // The group's own, asked of no member (a hosted member answers
         // a HEAD with no body to read): cargo's config.json. It asks a
-        // caller to say who it is unless the group and every member it
-        // lists are public.
+        // caller to say who it is unless anyone may read the group (it
+        // and every member it lists are public).
         Ask::Own => {
             let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
-            let open = g.setting_bool("public") && all_public(&app, &g);
+            let open = crate::serving::public(&app, &g);
             let o = Own {
                 base: &base,
                 auth: !open,

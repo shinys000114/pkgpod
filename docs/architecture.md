@@ -378,10 +378,10 @@ merged, so a public package of the same name further down never adds
 to or outranks yours. A proxy member whose upstream fails while it
 keeps nothing for the name ends the search with a 502, rather than let
 a later member answer for it. A group is read through: its readers
-read the members through it (anonymous readers of a public group only
-its public members, so a public group with a member that is not public
-answers as a private repository does, for caches:
-`group::all_public`), downloads count on the member, and writes are
+read every member through it (a public group with a member that is
+not public is read as a private repository is, by its readers alone:
+`pkgpod_proto::gate::public`, which the server asks as
+`serving::public`), downloads count on the member, and writes are
 refused in the group's own words, which name no member.
 
 In `serving/group.rs`, a 5xx of the member that has the package is

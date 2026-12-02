@@ -145,6 +145,11 @@ docker pull pkg.example.org/all/app:1.0                 # from img
 docker pull pkg.example.org/all/library/alpine:3.20     # through hub
 ```
 
+The group is public only while every member it lists is too (see
+[Repositories](README.md#repositories)): with `img` private, docker
+logs in to pull through `all` (401 otherwise), with a token for the
+group, which reads every member.
+
 Nothing is pushed to a group: push to a member.
 
 ## Example

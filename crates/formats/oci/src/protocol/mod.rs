@@ -368,7 +368,12 @@ pub async fn handle(
         });
     };
     let r = app.repo(&repo)?;
-    let role = role_of(&caller, &repo, r.setting_bool("public")).await;
+    // Read by anyone only where anyone may: a group while every member
+    // it lists is public too.
+    let public = pkgpod_proto::gate::public(&r, |m| {
+        app.repo(m).is_some_and(|m| m.setting_bool("public"))
+    });
+    let role = role_of(&caller, &repo, public).await;
     if let Some(refusal) = refused(role, caller.anonymous(), &method, &r, &name) {
         return Some(refusal);
     }

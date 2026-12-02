@@ -83,11 +83,20 @@ read, the answer has the others' entries and says so, naming none: a
 `Pkgpod-Incomplete` header (`1 of 2 members could not be read`) and,
 in an HTML listing or project list, a line. The log names each member
 that could not be read, once a while per group and member. Its
-readers read the members through it (a token for the group alone is
-enough; anonymous readers of a public group read only its public
-members, so while it has a member that is not public, its answers vary
-by Authorization and caches in front do not keep them for others), and
-downloads count on the member.
+readers read every member through it (a token for the group alone is
+enough), and downloads count on the member.
+
+A group is public only while its `public` setting is true and every
+member it lists is there and public. One with a member that is not (a
+member made private later too, which is never refused) is read as a
+private repository: a caller who has not logged in is asked to (401,
+with the format's challenge, docker's and cargo's too: its
+`config.json` then says `auth-required`), and one who has, without a
+role on the group, is told it is not there (404). Its badges, its row
+on a host page and the API show it only to its readers, its status
+says `"public": false`, and How to use gives the token lines. A group
+whose members are all public answers every caller alike, and caches
+in front may keep its answers.
 
 The address of an npm, pypi, cargo or go group answers the group's own
 note: what it is, how many members it lists and the client lines that

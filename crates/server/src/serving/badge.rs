@@ -90,7 +90,9 @@ pub fn serve(
     let Ok(r) = app.engine.repo(repo) else {
         return missing();
     };
-    let public = r.setting_bool("public");
+    // Whether anyone may read it: a group only while every member it
+    // lists is public too.
+    let public = crate::serving::public(app, &r);
     let may = public
         || app.auth.role(caller, &r.name, public).is_some()
         || query(query_s, "token").is_some_and(|t| {
@@ -292,7 +294,10 @@ mod tests {
     }
 
     /// A group's badges, every kind, say what it is: a group of so many
-    /// repositories (not which), not its own empty catalog's state.
+    /// repositories (not which), not its own empty catalog's state, to a
+    /// reader of the group who may read none of them. A public group of
+    /// private members is not public: an anonymous caller is not shown
+    /// its badges, and a reader's are kept from shared caches.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_group_s_badges_say_group_of_n() {
         use crate::serving::status::tests::repo;
@@ -304,8 +309,18 @@ mod tests {
         let settings = json!({"members": ["secret-a", "secret-b"], "public": true});
         repo(&app, "g", Kind::Group, settings);
         let anon = Caller::anonymous();
+        let r = serve(&app, &anon, &["g".into(), "status.svg".into()], "", None);
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let dev = app.auth.create_user("dev", "dev-password", false).unwrap();
+        app.auth
+            .grant("g", "user:dev", crate::auth::Role::Read)
+            .unwrap();
+        let dev = Caller {
+            user: Some(dev),
+            scope: None,
+        };
         let ask = |file: &str, q: &str, inm: Option<&str>| {
-            serve(&app, &anon, &["g".into(), file.into()], q, inm)
+            serve(&app, &dev, &["g".into(), file.into()], q, inm)
         };
         for (file, q, label) in [
             ("status.svg", "", "g"),
@@ -323,6 +338,8 @@ mod tests {
                 &r.headers()[header::ETAG],
             );
             assert_eq!(ct, "image/svg+xml; charset=utf-8", "{at}");
+            let cc = &r.headers()[header::CACHE_CONTROL];
+            assert_eq!(cc, "private, no-cache", "{at}");
             let etag = etag.to_str().unwrap().to_string();
             let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
             let svg = String::from_utf8(body.to_vec()).unwrap();

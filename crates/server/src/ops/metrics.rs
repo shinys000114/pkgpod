@@ -59,7 +59,7 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
         .into_iter()
         .filter(|r| {
             app.auth
-                .role(caller, &r.name, r.setting_bool("public"))
+                .role(caller, &r.name, crate::serving::public(app, r))
                 .is_some()
         })
         .collect();
@@ -72,7 +72,7 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
     );
     for r in &repos {
         let kind = r.kind.as_str();
-        let public = if r.setting_bool("public") {
+        let public = if crate::serving::public(app, r) {
             "true"
         } else {
             "false"

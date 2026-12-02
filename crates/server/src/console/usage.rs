@@ -165,6 +165,9 @@ pub(crate) fn usage(
     host: &str,
     want: &str,
 ) -> Vec<UseLine> {
+    // Whether anyone may read it: a group with a member that is not
+    // public is read as a private repository, with a token.
+    let public = crate::serving::public(app, r);
     let base = base_url(app, r, urls, host);
     let mut out = Vec::new();
     if r.format == "npm" {
@@ -174,7 +177,7 @@ pub(crate) fn usage(
             // here (its note is added with the others').
             out.push(UseLine {
                 label: ".npmrc".into(),
-                text: if r.setting_bool("public") {
+                text: if public {
                     format!("registry={base}")
                 } else {
                     format!("registry={base}\n//{nerf}:_authToken=<token>")
@@ -195,7 +198,7 @@ pub(crate) fn usage(
         }
         out.push(UseLine {
             label: ".npmrc".into(),
-            text: if r.setting_bool("public") {
+            text: if public {
                 format!("registry={base}\n//{nerf}:_authToken=<token>   # to publish")
             } else {
                 format!("registry={base}\n//{nerf}:_authToken=<token>")
@@ -341,7 +344,7 @@ pub(crate) fn usage(
     }
     if r.format == "ipk" {
         // Private: opkg's fetcher takes the token in the URL.
-        let url = if r.setting_bool("public") {
+        let url = if public {
             base.clone()
         } else {
             let (scheme, rest) = base.split_once("://").unwrap_or(("https", &base));
@@ -402,7 +405,7 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "cran" {
-        let repo = if r.setting_bool("public") {
+        let repo = if public {
             base.clone()
         } else {
             let (scheme, rest) = base.split_once("://").unwrap_or(("https", &base));
@@ -434,7 +437,7 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "conda" {
-        let channel = if r.setting_bool("public") {
+        let channel = if public {
             base.clone()
         } else {
             let (scheme, rest) = base.split_once("://").unwrap_or(("https", &base));
@@ -478,7 +481,7 @@ pub(crate) fn usage(
                 r.name
             ),
         });
-        if !r.setting_bool("public") {
+        if !public {
             out.push(UseLine {
                 label: "Login".into(),
                 text: format!("composer config http-basic.{host} token <token>"),
@@ -506,7 +509,7 @@ pub(crate) fn usage(
     if r.format == "nuget" {
         let feed = format!("{base}index.json");
         let id = r.name.replace('.', "-");
-        let creds = if r.setting_bool("public") {
+        let creds = if public {
             String::new()
         } else {
             format!(
@@ -537,7 +540,7 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "apk" && r.kind == Kind::Mirror {
-        let src = if r.setting_bool("public") {
+        let src = if public {
             base.clone()
         } else {
             let (scheme, rest) = base.split_once("://").unwrap_or(("https", &base));
@@ -566,7 +569,7 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "arch" && r.kind == Kind::Mirror {
-        let server = if r.setting_bool("public") {
+        let server = if public {
             base.clone()
         } else {
             let (scheme, rest) = base.split_once("://").unwrap_or(("https", &base));
@@ -616,7 +619,7 @@ pub(crate) fn usage(
                 format!(" {place}")
             }
         );
-        if !r.setting_bool("public") {
+        if !public {
             repo.push_str("\nusername=token\npassword=<token>");
         }
         out.push(UseLine {
@@ -630,7 +633,7 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "arch" {
-        let server = if r.setting_bool("public") {
+        let server = if public {
             base.clone()
         } else {
             let (scheme, rest) = base.split_once("://").unwrap_or(("https", &base));
@@ -685,7 +688,7 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "gems" {
-        let source = if r.setting_bool("public") {
+        let source = if public {
             base.clone()
         } else {
             let (scheme, rest) = base.split_once("://").unwrap_or(("https", &base));
@@ -756,7 +759,7 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "helm" {
-        let login = if r.setting_bool("public") {
+        let login = if public {
             String::new()
         } else {
             " --username token --password <token>".into()
@@ -793,7 +796,6 @@ pub(crate) fn usage(
         let group = if want.is_empty() { "<group>" } else { want };
         let eg = if want.is_empty() { "el9" } else { want };
         let id = r.name.replace('.', "-");
-        let public = r.setting_bool("public");
         // dnf fetches gpgkey without username and password: a private
         // repository's goes with them in its URL.
         let key_url = if public {
@@ -843,7 +845,6 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "apk" {
-        let public = r.setting_bool("public");
         let key = app
             .keys
             .rsa_key()
@@ -889,7 +890,6 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "go" {
-        let public = r.setting_bool("public");
         let hostport = base
             .split_once("://")
             .map_or(base.as_str(), |x| x.1)
@@ -934,7 +934,6 @@ pub(crate) fn usage(
     if r.format == "cargo" {
         // A registry name cargo takes: letters, digits, - and _.
         let reg = r.name.replace('.', "-");
-        let public = r.setting_bool("public");
         out.push(UseLine {
             label: ".cargo/config.toml".into(),
             text: if public {
@@ -969,7 +968,6 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "pypi" {
-        let public = r.setting_bool("public");
         let index = if public {
             format!("{base}simple/")
         } else {
@@ -1012,7 +1010,7 @@ pub(crate) fn usage(
         let rest = base.split_once("://").map_or(base.as_str(), |x| x.1);
         let reg = rest.trim_end_matches('/');
         let image = format!("{reg}/app:1.0");
-        if !r.setting_bool("public") {
+        if !public {
             out.push(UseLine {
                 label: "Log in (pull and push)".into(),
                 text: format!(
@@ -1044,11 +1042,7 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "files" {
-        let auth = if r.setting_bool("public") {
-            ""
-        } else {
-            " -u token:<token>"
-        };
+        let auth = if public { "" } else { " -u token:<token>" };
         out.push(UseLine {
             label: "Download".into(),
             text: format!("curl -fO{auth} {base}<path>"),
@@ -1060,7 +1054,7 @@ pub(crate) fn usage(
                 base.split("://")
                     .nth(1)
                     .map_or(0, |h| h.trim_end_matches('/').matches('/').count()),
-                if r.setting_bool("public") {
+                if public {
                     ""
                 } else {
                     " --user=token --password=<token>"
@@ -1096,11 +1090,7 @@ pub(crate) fn usage(
                 label: "Key".into(),
                 text: format!(
                     "sudo curl -fsSL{} -o {key} {base}key.asc",
-                    if r.setting_bool("public") {
-                        ""
-                    } else {
-                        " -u token:<token>"
-                    }
+                    if public { "" } else { " -u token:<token>" }
                 ),
             });
             key
@@ -1158,11 +1148,7 @@ pub(crate) fn usage(
                 label: "Key".into(),
                 text: format!(
                     "sudo curl -fsSL{} -o {key} {base}key.asc",
-                    if r.setting_bool("public") {
-                        ""
-                    } else {
-                        " -u token:<token>"
-                    }
+                    if public { "" } else { " -u token:<token>" }
                 ),
             });
         }
@@ -1219,7 +1205,7 @@ pub(crate) fn usage(
                 text: format!("deb{opt} {base}@{label}/ {dist} {comps}"),
             });
         }
-        if !r.setting_bool("public") {
+        if !public {
             let host = base
                 .split("://")
                 .nth(1)
@@ -1665,12 +1651,26 @@ mod tests {
         );
     }
 
-    /// An npm group is the one registry: no scope is sent elsewhere.
+    /// An npm group is the one registry: no scope is sent elsewhere. Its
+    /// readers send no token while anyone may read it, which a public
+    /// group with a private member is not.
     #[test]
     fn an_npm_group_s_usage_has_no_scope_line() {
         let (_d, app) = app();
-        let hosted = repo(&app, "js", "npm", Kind::Hosted, json!({}));
+        let hosted = repo(&app, "js", "npm", Kind::Hosted, json!({"public": true}));
         let proxy = proxy_repo(&app, "npm-public", "npm", "http://127.0.0.1:9/");
+        repo(&app, "js-sec", "npm", Kind::Hosted, json!({}));
+        let mixed = repo(
+            &app,
+            "npm-mixed",
+            "npm",
+            Kind::Group,
+            json!({"members": ["js-sec", "js"], "public": true}),
+        );
+        assert_eq!(
+            text(&lines(&app, &mixed), ".npmrc"),
+            "registry=https://pkg.example.org/npm-mixed/\n//pkg.example.org/npm-mixed/:_authToken=<token>"
+        );
         let g = repo(
             &app,
             "npm-all",

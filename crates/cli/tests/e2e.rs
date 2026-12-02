@@ -7518,16 +7518,19 @@ fn group_of_files_repositories() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 405);
     assert_eq!(r.text().unwrap(), "g is a group: it is read only\n");
-    // A public group: anonymous readers see its public members only.
+    // A public group with a private member is not public: anonymous
+    // callers are asked to log in, its readers read every member.
     s.cli(&["repo", "set", "g", "public=true"]).unwrap();
-    assert_eq!(get("/g/shared.txt", None), (200, "from b".into()));
-    assert_eq!(get("/g/only-a/x.txt", None).0, 404);
+    assert_eq!(get("/g/shared.txt", None).0, 401);
+    assert_eq!(get("/g/only-a/x.txt", None).0, 401);
     assert_eq!(get("/g/shared.txt", Some(&gt)), (200, "from a".into()));
+    assert_eq!(get("/g/only-a/x.txt", Some(&gt)), (200, "x".into()));
     // Its status and badges say what it is, a group of two, not an
-    // empty repository.
+    // empty repository; it is not public.
     let st = s.json(&["status", "g"]);
     assert_eq!((&st["kind"], &st["members"]), (&json!("group"), &json!(2)));
     assert!(st["packages"].is_null() && st["version"].is_null(), "{st}");
+    assert_eq!(st["public"], json!(false), "{st}");
     let out = s.cli(&["status", "g"]).unwrap();
     assert!(
         out.contains("group of 2\n") && !out.contains("packages"),
@@ -7539,11 +7542,14 @@ fn group_of_files_repositories() {
         "version.svg",
         "version.svg?package=shared.txt",
     ] {
-        let (st, svg) = get(&format!("/.well-known/pkgpod/badges/g/{b}"), None);
+        let (st, svg) = get(&format!("/.well-known/pkgpod/badges/g/{b}"), Some(&gt));
         assert!(st == 200 && svg.contains(">group of 2<"), "{b}: {st} {svg}");
+        let (st, _) = get(&format!("/.well-known/pkgpod/badges/g/{b}"), None);
+        assert_eq!(st, 404, "{b}");
     }
     let r = c
         .head(s.url("/.well-known/pkgpod/badges/g/status.svg"))
+        .basic_auth("token", Some(&gt))
         .send()
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
@@ -7842,9 +7848,10 @@ fn group_members_not_readable_are_refused_as_not_there() {
 }
 
 /// Two public groups of files repositories: `pkgs` of hello (public)
-/// and acme (not), `lone` of acme alone. Users: gr reads the groups
-/// only, mr reads acme, ga is the groups' admin (and reads nothing
-/// else), each with the password `<name>-password`.
+/// and acme (not), `lone` of acme alone; neither is public to anyone,
+/// a member not being. Users: gr reads the groups only, mr the groups
+/// and acme, ga is the groups' admin (and reads nothing else), each
+/// with the password `<name>-password`.
 fn member_names_server() -> Server {
     let s = Server::start();
     s.cli(&[
@@ -7883,6 +7890,7 @@ fn member_names_server() -> Server {
     }
     for g in ["pkgs", "lone"] {
         s.cli(&["grant", "set", g, "user:gr", "read"]).unwrap();
+        s.cli(&["grant", "set", g, "user:mr", "read"]).unwrap();
         s.cli(&["grant", "set", g, "user:ga", "admin"]).unwrap();
     }
     s.cli(&["grant", "set", "acme", "user:mr", "read"]).unwrap();
@@ -7895,7 +7903,8 @@ fn member_names_server() -> Server {
 /// the members the caller sees, then how many more, or how many there
 /// are when it sees none; the API's repository lists the members the
 /// caller sees in its settings, in order, and how many it leaves out in
-/// `hidden`. The group's admin, who changes the list, sees it whole.
+/// `hidden`. The group's admin, who changes the list, sees it whole. An
+/// anonymous caller is shown neither group, a member not being public.
 #[test]
 fn group_member_names_on_the_host_index_and_in_the_api() {
     let s = member_names_server();
@@ -7920,6 +7929,18 @@ fn group_member_names_on_the_host_index_and_in_the_api() {
         let sees = matches!(*name, "mr" | "ga" | "admin");
         let (st, index) = ask(s.url("/"), auth);
         assert_eq!(st, 200, "{name}: {index}");
+        if auth.is_none() {
+            let (_, all) = ask(format!("{}/api/v1/repos", s.api), auth);
+            for g in ["pkgs", "lone", "acme"] {
+                assert!(!index.contains(&format!(">{g}<")), "{name}: {index}");
+                assert!(!all.contains(&format!("\"{g}\"")), "{name}: {all}");
+            }
+            for g in ["pkgs", "lone"] {
+                let (st, v) = ask(format!("{}/api/v1/repos/{g}", s.api), auth);
+                assert_eq!(st, 401, "{name}: {v}");
+            }
+            continue;
+        }
         let (st, pkgs) = ask(format!("{}/api/v1/repos/pkgs", s.api), auth);
         assert_eq!(st, 200, "{name}: {pkgs}");
         let (st, lone) = ask(format!("{}/api/v1/repos/lone", s.api), auth);
@@ -8894,7 +8915,9 @@ fn group_listing_has_an_etag_of_its_page() {
 /// private) is told it is read only, with the methods it takes, in the
 /// JSON npm reads a registry's reason from; an anonymous one is asked to
 /// log in first. npm's own endpoints answer as a hosted registry's do:
-/// `npm audit`'s 404 to every caller, an anonymous one too.
+/// `npm audit`'s 404 to every caller who may read the group; this one
+/// is not public, a member not being, so an anonymous caller is asked
+/// to log in there too.
 #[test]
 fn group_refusals_name_no_member() {
     let s = Server::start();
@@ -8953,7 +8976,7 @@ fn group_refusals_name_no_member() {
             assert_eq!((st, body.as_str(), allow.as_deref()), want, "{m} {p} {t:?}");
         }
     }
-    for (t, st) in [(None, 404), (Some(w.as_str()), 404)] {
+    for (t, st) in [(None, 401), (Some(w.as_str()), 404)] {
         let mut b = c
             .post(s.url("/g/-/npm/v1/security/audits/quick"))
             .body("{}");
@@ -11317,7 +11340,8 @@ fn proxy_and_group_304s_carry_no_content_type() {
 /// how many members it lists and how a client reads through it, the
 /// same to every caller who may read it, with no member's name, no
 /// publish line and no proxy's upstream. Callers who may not read the
-/// group are refused as before.
+/// group are refused as before, at a public group with a private member
+/// as at a private group.
 #[test]
 fn group_answers_its_own_note() {
     let s = Server::start();
@@ -11374,7 +11398,7 @@ fn group_answers_its_own_note() {
         };
         let (gt, onet, other) = (token(&g), token(&one), token(&publ));
         for (g, n, ts) in [
-            (&g, "3 repositories", vec![None, Some(&gt)]),
+            (&g, "3 repositories", vec![Some(&gt)]),
             (&one, "1 repository", vec![Some(&onet)]),
         ] {
             let base = s.url(&format!("/{g}/"));
@@ -11418,7 +11442,12 @@ fn group_answers_its_own_note() {
         }
         // Refused as before: anonymously (401), and by a token for
         // another repository (404).
-        for path in [format!("/{one}"), format!("/{one}/")] {
+        for path in [
+            format!("/{one}"),
+            format!("/{one}/"),
+            format!("/{g}"),
+            format!("/{g}/"),
+        ] {
             let r = c.get(s.url(&path)).send().unwrap();
             assert_eq!(r.status().as_u16(), 401, "{path}");
             let r = c.get(s.url(&path)).bearer_auth(&other).send().unwrap();
@@ -11585,7 +11614,8 @@ fn group_address_shows_no_proxy_note() {
 /// every member it lists are public. Its ETag is of the body, answered
 /// 304 to an If-None-Match it matches (or any), by GET and HEAD. A HEAD
 /// answers the same headers with no body, with a hosted member first
-/// too. Callers with no role are refused as before.
+/// too. Callers with no role are refused as before, at a public group
+/// with a private member as at a private group.
 #[test]
 fn group_answers_its_own_cargo_config() {
     let s = Server::start();
@@ -11631,9 +11661,10 @@ fn group_answers_its_own_cargo_config() {
             .to_string()
     };
     let (closed, other) = (token("cgclosed"), token("cpub"));
+    let mixed = token("cgmixed");
     for (g, auth, ts) in [
         ("cgopen", false, vec![None, Some(&other)]),
-        ("cgmixed", true, vec![None, Some(&other)]),
+        ("cgmixed", true, vec![Some(&mixed)]),
         ("cgclosed", true, vec![Some(&closed)]),
     ] {
         let path = format!("/{g}/index/config.json");
@@ -11724,21 +11755,22 @@ fn group_answers_its_own_cargo_config() {
         }
     }
     // Refused as before: anonymously (401), and by a token for another
-    // repository (404).
-    let path = "/cgclosed/index/config.json";
-    for (t, want) in [(None, 401), (Some(&other), 404)] {
-        for head in [false, true] {
-            let b = if head {
-                c.head(s.url(path))
-            } else {
-                c.get(s.url(path))
-            };
-            let b = match t {
-                Some(t) => b.bearer_auth(t),
-                None => b,
-            };
-            let st = b.send().unwrap().status().as_u16();
-            assert_eq!(st, want, "{path} {t:?} head {head}");
+    // repository (404); at a public group with a private member too.
+    for path in ["/cgclosed/index/config.json", "/cgmixed/index/config.json"] {
+        for (t, want) in [(None, 401), (Some(&other), 404)] {
+            for head in [false, true] {
+                let b = if head {
+                    c.head(s.url(path))
+                } else {
+                    c.get(s.url(path))
+                };
+                let b = match t {
+                    Some(t) => b.bearer_auth(t),
+                    None => b,
+                };
+                let st = b.send().unwrap().status().as_u16();
+                assert_eq!(st, want, "{path} {t:?} head {head}");
+            }
         }
     }
 }
@@ -14870,11 +14902,11 @@ fn shared_caches_keep_only_what_anyone_may_read() {
     assert_eq!(r.cache, "no-cache");
 }
 
-/// A public group with a member that is not public answers a caller
-/// without credentials from its public members only, and others from
-/// all: the same URL gives each what they may read, so no cache in
-/// between hands one's answer to another. A group of public members
-/// answers all alike.
+/// A public group with a member that is not public is not public: a
+/// caller without credentials is asked to log in, and one who may read
+/// it is answered from every member, the answer kept from caches in
+/// between, which would hand it to the next caller. A group of public
+/// members answers all alike.
 #[test]
 fn groups_with_a_private_member_are_kept_by_clients_only() {
     let s = Server::start();
@@ -14931,19 +14963,359 @@ fn groups_with_a_private_member_are_kept_by_clients_only() {
         seen(r.send().unwrap())
     };
     let jar = format!("/mgrp/{dir}/x-1.0.jar");
-    for (auth, body) in [(false, "PUBLIC-SQUAT"), (true, "PRIVATE-BUILD")] {
-        let r = fetch(&jar, auth);
-        assert_eq!((r.status, r.body.as_str()), (200, body), "{auth}");
-        // Asked again each time (a rollback may change it), kept from
-        // shared caches and apart by Authorization.
-        assert_eq!(r.cache, "private, no-cache", "{auth}");
-        assert!(r.vary.contains("Authorization"), "{auth}: {}", r.vary);
-    }
+    assert_eq!(fetch(&jar, false).status, 401);
+    let r = fetch(&jar, true);
+    assert_eq!((r.status, r.body.as_str()), (200, "PRIVATE-BUILD"));
+    // Asked again each time (a rollback may change it), kept from shared
+    // caches and apart by Authorization.
+    assert_eq!(r.cache, "private, no-cache");
+    assert!(r.vary.contains("Authorization"), "{}", r.vary);
     let r = fetch(&format!("/mall/{dir}/x-1.0.jar"), false);
     assert_eq!(
         (r.status, r.body.as_str(), r.cache.as_str(), r.vary.as_str()),
         (200, "PUBLIC-SQUAT", "no-cache", "")
     );
+}
+
+/// A caller's answer: (status, challenge, cache-control, vary, body).
+type Answered = (u16, Option<String>, String, String, String);
+
+/// Asks `path` of server `s` (an /api/ path of its API) by `m`, as
+/// `who` (a user and its password) or anonymously, with `accept`.
+fn answered(
+    s: &Server,
+    m: reqwest::Method,
+    path: &str,
+    who: Option<(&str, &str)>,
+    accept: Option<&str>,
+) -> Answered {
+    let url = if path.starts_with("/api/") {
+        format!("{}{path}", s.api)
+    } else {
+        s.url(path)
+    };
+    let mut b = reqwest::blocking::Client::new().request(m, url);
+    if let Some((u, p)) = who {
+        b = b.basic_auth(u, Some(p));
+    }
+    if let Some(a) = accept {
+        b = b.header("accept", a);
+    }
+    let r = b.send().unwrap();
+    let h = |k: &str| {
+        r.headers()
+            .get_all(k)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let challenge = Some(h("www-authenticate")).filter(|c| !c.is_empty());
+    let (cache, vary) = (h("cache-control"), h("vary"));
+    (
+        r.status().as_u16(),
+        challenge,
+        cache,
+        vary,
+        r.text().unwrap(),
+    )
+}
+
+/// A group is public only when its own setting says so and every member
+/// it lists is there and public: its effective public. A public group
+/// with a private member is read as a private repository is, in every
+/// format: an anonymous caller is asked to log in, with the format's
+/// challenge, and one who logged in without a role on it is told it is
+/// not there; neither finds it on the host's index, in the API or on a
+/// badge. Whoever may read the group reads every member through it, the
+/// private one too: the answers are theirs alone (kept from shared
+/// caches, apart by Authorization), and How to use asks for a token.
+#[test]
+fn effective_public_group_with_a_private_member_is_read_as_private() {
+    use reqwest::Method as M;
+    let s = Server::start();
+    for u in ["gr", "dev"] {
+        s.cli_in(
+            &["user", "add", u, "--password-stdin"],
+            &format!("{u}-password"),
+        )
+        .unwrap();
+    }
+    // Of each format: a public member, a private one, a public group of
+    // the two, which gr may read, and a private group to compare with.
+    let formats = [
+        ("npm", "n"),
+        ("pypi", "p"),
+        ("cargo", "c"),
+        ("maven", "m"),
+        ("go", "g"),
+        ("files", "f"),
+        ("oci", "o"),
+    ];
+    for (f, x) in formats {
+        for (r, public) in [("pub", true), ("sec", false)] {
+            let (name, public) = (format!("{x}{r}"), format!("public={public}"));
+            s.cli(&["repo", "create", &name, "-f", f, "-s", &public])
+                .unwrap();
+        }
+        for (g, members, public) in [
+            (format!("{x}mix"), format!("members={x}sec,{x}pub"), true),
+            (format!("{x}shut"), format!("members={x}pub"), false),
+        ] {
+            s.cli(&[
+                "repo",
+                "create",
+                &g,
+                "-f",
+                f,
+                "-k",
+                "group",
+                "-s",
+                &members,
+                "-s",
+                &format!("public={public}"),
+            ])
+            .unwrap();
+        }
+        s.cli(&["grant", "set", &format!("{x}mix"), "user:gr", "read"])
+            .unwrap();
+    }
+    let groups = formats.map(|(_, x)| format!("{x}mix"));
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let admin = ("admin", pw.trim());
+    let c = reqwest::blocking::Client::new();
+    // What the private member and the public one have of one name.
+    for (r, v) in [("nsec", "5.0.0"), ("npub", "1.0.0")] {
+        let tgz = format!("hello {v}").into_bytes();
+        let doc = json!({
+            "name": "hello",
+            "versions": {v: {"name": "hello", "version": v}},
+            "dist-tags": {"latest": v},
+            "_attachments": {format!("hello-{v}.tgz"): {"data": b64(&tgz), "length": tgz.len()}},
+        });
+        let r = c
+            .put(s.url(&format!("/{r}/hello")))
+            .basic_auth(admin.0, Some(admin.1))
+            .json(&doc)
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201, "{}", r.text().unwrap());
+    }
+    let jar = "com/acme/x/1.0/x-1.0.jar";
+    for (p, body) in [
+        (format!("/msec/{jar}"), "PRIVATE-BUILD"),
+        (format!("/mpub/{jar}"), "PUBLIC-SQUAT"),
+        ("/fsec/a.txt".to_string(), "private a"),
+        ("/fpub/a.txt".to_string(), "public a"),
+    ] {
+        let r = c
+            .put(s.url(&p))
+            .basic_auth(admin.0, Some(admin.1))
+            .body(body)
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201, "{p}");
+    }
+    let tok = s
+        .cli(&["token", "create", "push", "--repos", "osec", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let reg = Reg {
+        c: reqwest::blocking::Client::new(),
+        base: s.url(""),
+        tok: Some(&tok),
+        host: None,
+    };
+    let config = reg.blob("osec/app", b"{}");
+    let layer = reg.blob("osec/app", b"private layer");
+    let image = image_manifest(&config, &[(&layer, 13)], None);
+    assert_eq!(reg.manifest("osec/app", "1", OCI_M, &image).0, 201);
+    let gr = Some(("gr", "gr-password"));
+    let dev = Some(("dev", "dev-password"));
+    for (f, x) in formats {
+        // A read of each format at the group, and at the private group.
+        let read = match x {
+            "n" => "hello",
+            "p" => "simple/hello/",
+            "c" => "index/config.json",
+            "m" => jar,
+            "g" => "example.com/hello/@v/list",
+            "f" => "a.txt",
+            _ => "app/manifests/1",
+        };
+        let at = |r: &str| match x {
+            "o" => format!("/v2/{x}{r}/{read}"),
+            _ => format!("/{x}{r}/{read}"),
+        };
+        let (path, private) = (at("mix"), at("shut"));
+        // Asked to log in as at a private group, with its challenge.
+        let anon = answered(&s, M::GET, &path, None, Some(OCI_M));
+        let theirs = answered(&s, M::GET, &private, None, Some(OCI_M));
+        assert_eq!(
+            (anon.0, anon.1.is_some()),
+            (401, true),
+            "{f} {path} anonymously: {anon:?}"
+        );
+        assert_eq!((&anon.0, &anon.1), (&theirs.0, &theirs.1), "{f} {path}");
+        // Not there to one who logged in without a role on it.
+        let by_dev = answered(&s, M::GET, &path, dev, Some(OCI_M));
+        let theirs = answered(&s, M::GET, &private, dev, Some(OCI_M));
+        assert_eq!((by_dev.0, theirs.0), (404, 404), "{f} {path}: {by_dev:?}");
+        // Nor are its badges; to gr they are its own.
+        let badge = format!("/.well-known/pkgpod/badges/{x}mix/status.svg");
+        for who in [None, dev] {
+            let b = answered(&s, M::GET, &badge, who, None);
+            assert_eq!(b.0, 404, "{badge} {who:?}: {b:?}");
+        }
+        let b = answered(&s, M::GET, &badge, gr, None);
+        assert_eq!(
+            (b.0, b.2.as_str()),
+            (200, "private, no-cache"),
+            "{badge}: {b:?}"
+        );
+        // The API, as of a private repository; gr reads.
+        let api = format!("/api/v1/repos/{x}mix");
+        assert_eq!(answered(&s, M::GET, &api, None, None).0, 401, "{api}");
+        assert_eq!(answered(&s, M::GET, &api, dev, None).0, 404, "{api}");
+        let (st, _, _, _, body) = answered(&s, M::GET, &api, gr, None);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((st, &v["role"]), (200, &json!("read")), "{api}: {body}");
+        let status = format!("{api}/status");
+        let (st, _, _, _, body) = answered(&s, M::GET, &status, gr, None);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((st, &v["public"]), (200, &json!(false)), "{status}: {body}");
+    }
+    // gr reads the private member through the group, first as it is
+    // listed; the answers are kept from shared caches.
+    for (path, want) in [
+        (format!("/mmix/{jar}"), "PRIVATE-BUILD"),
+        ("/fmix/a.txt".to_string(), "private a"),
+    ] {
+        let (st, _, cache, vary, body) = answered(&s, M::GET, &path, gr, None);
+        assert_eq!((st, body.as_str()), (200, want), "{path}");
+        assert!(
+            cache.contains("private") && vary.contains("Authorization"),
+            "{path}: {cache} {vary}"
+        );
+    }
+    let (st, _, cache, _, body) = answered(&s, M::GET, "/nmix/hello", gr, None);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let latest = &v["dist-tags"]["latest"];
+    assert_eq!((st, latest), (200, &json!("5.0.0")), "{body}");
+    assert!(cache.contains("private"), "{cache}");
+    let r = answered(&s, M::GET, "/v2/omix/app/manifests/1", gr, Some(OCI_M));
+    assert_eq!((r.0, r.4.as_str()), (200, image.as_str()), "{r:?}");
+    // cargo is told to send its token.
+    let (st, _, _, _, body) = answered(&s, M::GET, "/cmix/index/config.json", gr, None);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((st, &v["auth-required"]), (200, &json!(true)), "{body}");
+    // The host's index and the API's list: none of the groups to an
+    // anonymous caller or to dev; to gr, with How to use asking for a
+    // token.
+    for who in [None, dev] {
+        let (st, _, _, _, index) = answered(&s, M::GET, "/", who, None);
+        let (_, _, _, _, all) = answered(&s, M::GET, "/api/v1/repos", who, None);
+        for g in &groups {
+            assert!(st == 200 && !index.contains(g.as_str()), "{who:?}: {index}");
+            assert!(!all.contains(g.as_str()), "{who:?}: {all}");
+        }
+    }
+    let (st, _, _, _, index) = answered(&s, M::GET, "/", gr, None);
+    assert!(
+        st == 200 && index.contains("nmix") && index.contains("_authToken"),
+        "{index}"
+    );
+}
+
+/// A member's public=false is never refused: its groups are effectively
+/// private at once, and public again with it. A public group of public
+/// members is read by anyone, its answers kept by shared caches; once a
+/// member is made private, an anonymous caller is asked to log in (cargo
+/// to send its token) and a reader of the group is answered alone.
+#[test]
+fn effective_public_ends_when_a_member_turns_private() {
+    use reqwest::Method as M;
+    let s = Server::start();
+    s.cli_in(&["user", "add", "gr", "--password-stdin"], "gr-password")
+        .unwrap();
+    let formats = [("maven", "m"), ("cargo", "c"), ("npm", "n")];
+    for (f, x) in formats {
+        for r in ["one", "two"] {
+            let name = format!("{x}{r}");
+            s.cli(&["repo", "create", &name, "-f", f, "-s", "public=true"])
+                .unwrap();
+        }
+        let (g, members) = (format!("{x}g"), format!("members={x}one,{x}two"));
+        s.cli(&[
+            "repo",
+            "create",
+            &g,
+            "-f",
+            f,
+            "-k",
+            "group",
+            "-s",
+            &members,
+            "-s",
+            "public=true",
+        ])
+        .unwrap();
+        s.cli(&["grant", "set", &g, "user:gr", "read"]).unwrap();
+    }
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let jar = "com/acme/x/1.0/x-1.0.jar";
+    let r = reqwest::blocking::Client::new()
+        .put(s.url(&format!("/mtwo/{jar}")))
+        .basic_auth("admin", Some(pw.trim()))
+        .body("hello")
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    let (jar, badge) = (
+        format!("/mg/{jar}"),
+        "/.well-known/pkgpod/badges/mg/status.svg",
+    );
+    let gr = Some(("gr", "gr-password"));
+    let config = |who: Option<(&str, &str)>| {
+        let (st, _, _, _, body) = answered(&s, M::GET, "/cg/index/config.json", who, None);
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        (st, v["auth-required"].clone())
+    };
+    let open = || {
+        let r = answered(&s, M::GET, &jar, None, None);
+        assert_eq!((r.0, r.4.as_str()), (200, "hello"), "{r:?}");
+        assert!(!r.2.contains("private"), "shared: {r:?}");
+        let b = answered(&s, M::GET, badge, None, None);
+        assert_eq!((b.0, b.2.as_str()), (200, "no-cache"), "{b:?}");
+        assert_eq!(config(None), (200, json!(false)));
+        assert_eq!(answered(&s, M::GET, "/ng/hello", None, None).0, 404);
+    };
+    open();
+    for (_, x) in formats {
+        s.cli(&["repo", "set", &format!("{x}one"), "public=false"])
+            .unwrap();
+    }
+    let r = answered(&s, M::GET, &jar, None, None);
+    let theirs = answered(&s, M::GET, "/mone/com/acme/x/1.0/x-1.0.jar", None, None);
+    assert_eq!((r.0, r.1.is_some()), (401, true), "{r:?}");
+    assert_eq!(r.1, theirs.1);
+    assert_eq!(answered(&s, M::GET, badge, None, None).0, 404);
+    assert_eq!(config(None).0, 401);
+    assert_eq!(config(gr), (200, json!(true)));
+    let n = answered(&s, M::GET, "/ng/hello", None, None);
+    assert_eq!((n.0, n.1.is_some()), (401, true), "{n:?}");
+    let r = answered(&s, M::GET, &jar, gr, None);
+    assert_eq!((r.0, r.4.as_str()), (200, "hello"), "{r:?}");
+    assert!(
+        r.2.contains("private") && r.3.contains("Authorization"),
+        "{r:?}"
+    );
+    for (_, x) in formats {
+        s.cli(&["repo", "set", &format!("{x}one"), "public=true"])
+            .unwrap();
+    }
+    open();
 }
 
 /// What a group answers for a name is revalidated, a proxy member's

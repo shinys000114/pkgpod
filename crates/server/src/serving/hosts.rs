@@ -298,11 +298,10 @@ fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Ve
         }
         let Ok(s) = app.served(repo) else { continue };
         let r = &s.repo;
-        if app
-            .auth
-            .role(caller, repo, r.setting_bool("public"))
-            .is_none()
-        {
+        // Whether anyone may read it: a group with a member that is not
+        // public is read as a private repository.
+        let public = crate::serving::public(app, r);
+        if app.auth.role(caller, repo, public).is_none() {
             continue;
         }
         // Its address on this host first: the commands name it.
@@ -320,7 +319,7 @@ fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Ve
             .filter_map(|l| {
                 // A public repository's readers need no token: what asks
                 // for one is for publishing.
-                if !r.setting_bool("public") {
+                if !public {
                     return Some((l.label, l.text));
                 }
                 let text = crate::console::without_token(&l.text);

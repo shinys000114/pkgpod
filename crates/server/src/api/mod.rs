@@ -120,13 +120,14 @@ pub async fn blocking<T: Send + 'static>(
 }
 
 impl App {
-    /// The repository, if `c` has at least `need` on it.
+    /// The repository, if `c` has at least `need` on it (read, anyone at
+    /// a repository anyone may read: [`crate::serving::public`]).
     pub fn repo_for(&self, c: &Caller, name: &str, need: Role) -> Result<RepoInfo> {
         let r = self.engine.repo(name).map_err(|e| match e {
             pkgpod_engine::Error::NotFound(_) if c.is_anonymous() => Error::Unauthorized,
             e => e.into(),
         })?;
-        match self.auth.role(c, name, r.setting_bool("public")) {
+        match self.auth.role(c, name, crate::serving::public(self, &r)) {
             Some(role) if role >= need => {
                 #[cfg(test)]
                 self.after_check(name);
@@ -324,7 +325,7 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
         "created": r.created,
         "version": cur.as_ref().map(|v| v.seq),
         "updated": cur.as_ref().map(|v| v.created),
-        "role": app.auth.role(c, &r.name, r.setting_bool("public")),
+        "role": app.auth.role(c, &r.name, crate::serving::public(app, r)),
     });
     let h = shown_settings(app, c, r, &mut v["settings"]);
     if r.kind == Kind::Group {
@@ -551,7 +552,7 @@ pub(crate) async fn repos(State(app): St, Who(c): Who) -> Result<Json<Value>> {
             .iter()
             .filter(|r| {
                 app.auth
-                    .role(&c, &r.name, r.setting_bool("public"))
+                    .role(&c, &r.name, crate::serving::public(app, r))
                     .is_some()
             })
             .map(|r| repo_json(app, r, &c))
@@ -1323,7 +1324,7 @@ fn search_hits(app: &App, c: &Caller, q: &SearchQ) -> Result<(Value, bool)> {
             .into_iter()
             .filter(|r| {
                 app.auth
-                    .role(c, &r.name, r.setting_bool("public"))
+                    .role(c, &r.name, crate::serving::public(app, r))
                     .is_some()
             })
             .map(|r| r.id)

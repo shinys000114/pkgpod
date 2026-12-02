@@ -499,7 +499,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 tokio::task::spawn_blocking(move || {
                     app2.served(&repo)
                         .ok()
-                        .is_none_or(|s| shared(&app2, &s.repo))
+                        .is_none_or(|s| public(&app2, &s.repo))
                 })
                 .await
                 .unwrap_or(false)
@@ -567,10 +567,9 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             let (app2, c) = (app.clone(), caller.clone());
             let found = tokio::task::spawn_blocking(move || {
                 let served = app2.served(&repo).ok()?;
-                let public = served.repo.setting_bool("public");
+                let public = public(&app2, &served.repo);
                 let role = app2.auth.role(&c, &repo, public);
-                let shared = shared(&app2, &served.repo);
-                Some((served, role, shared))
+                Some((served, role, public))
             })
             .await;
             let (served, role, shared) = match found {
@@ -612,14 +611,17 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
 /// every request), which a feed reads as its caller's.
 const API_KEY: &str = "X-NuGet-ApiKey";
 
-/// Whether `repo`'s answers are the same to every caller, so that a
-/// shared cache may keep them: a public repository's, but a group's
-/// with a member that is not public, which answers callers without a
-/// role on it from its public members only, others from all (the same
-/// URL, other files).
-pub(crate) fn shared(app: &App, repo: &pkgpod_engine::RepoInfo) -> bool {
-    repo.setting_bool("public")
-        && (repo.kind != Kind::Group || crate::serving::group::all_public(app, repo))
+/// Whether anyone may read `repo`, the floor of every caller's role on
+/// it ([`pkgpod_proto::gate::public`]): its `public` setting, and of a
+/// group, every member it lists there and public too. Its answers are
+/// then the same to every caller, so that a shared cache may keep them.
+/// Every place that tells whether a repository is public asks this: the
+/// rights at its address, its badges, status and How to use, the host
+/// index and the API.
+pub(crate) fn public(app: &App, repo: &pkgpod_engine::RepoInfo) -> bool {
+    pkgpod_proto::gate::public(repo, |m| {
+        app.served(m).is_ok_and(|s| s.repo.setting_bool("public"))
+    })
 }
 
 /// Keeps an answer out of shared caches: one of a repository that is
@@ -933,13 +935,10 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         && let Some(key) = req.headers().get(name).and_then(|v| v.to_str().ok())
     {
         let (app2, key) = (app.clone(), key.trim().to_string());
-        let (repo, public) = (
-            at.served.repo.name.clone(),
-            at.served.repo.setting_bool("public"),
-        );
+        let r = at.served.repo.clone();
         let keyed = tokio::task::spawn_blocking(move || {
             let c = app2.auth.token_at(&key, "serving")?;
-            let role = app2.auth.role(&c, &repo, public);
+            let role = app2.auth.role(&c, &r.name, public(&app2, &r));
             Some((c, role))
         })
         .await;
