@@ -2357,6 +2357,190 @@ fn visibility_of_a_group_is_refused_more_open_than_a_member() {
     assert_eq!(s.json(&["status", "g"])["visibility"], "private");
 }
 
+/// The API and the CLI show and set a repository's visibility: its own
+/// as `visibility`, a group's as it is read as `effective_visibility`;
+/// create and change take it in settings and refuse another word. The
+/// list, search and metrics show a repository to who may read it alone,
+/// with the visibility it is read with.
+#[test]
+fn visibility_surface_api_and_cli_show_set_and_list_it() {
+    use reqwest::Method;
+    type Rb = reqwest::blocking::RequestBuilder;
+    type Auth = Box<dyn Fn(Rb) -> Rb>;
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    let pw = admin_password(&s);
+    // hello and lib public, acme internal (through the API), tools
+    // private (the default).
+    for r in ["hello", "lib"] {
+        s.cli(&[
+            "repo",
+            "create",
+            r,
+            "-f",
+            "files",
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
+    }
+    let create = |name: &str, vis: &str| {
+        call(
+            &s,
+            Method::POST,
+            "/api/v1/repos",
+            As::User("admin", &pw),
+            json!({"name": name, "format": "files", "settings": {"visibility": vis}}),
+        )
+    };
+    let (st, v, _) = create("acme", "internal");
+    assert_eq!((st, &v["visibility"]), (201, &json!("internal")), "{v}");
+    assert!(v.get("effective_visibility").is_none(), "{v}");
+    assert_eq!(create("nope", "open").0, 400);
+    s.cli(&["repo", "create", "tools", "-f", "files"]).unwrap();
+    let c = reqwest::blocking::Client::new();
+    for r in ["hello", "lib", "acme", "tools"] {
+        let put = c
+            .put(s.url(&format!("/{r}/{r}-file.txt")))
+            .basic_auth("admin", Some(&pw))
+            .body(r.to_string())
+            .send()
+            .unwrap();
+        assert_eq!(put.status().as_u16(), 201, "{r}");
+    }
+    // A public group of hello and lib, read as internal once lib is.
+    s.cli(&[
+        "repo",
+        "create",
+        "pkgs",
+        "-f",
+        "files",
+        "-k",
+        "group",
+        "-s",
+        "members=hello,lib",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    s.cli(&["repo", "set", "lib", "visibility=internal"])
+        .unwrap();
+    let shown = s.json(&["repo", "show", "pkgs"]);
+    assert_eq!(
+        (&shown["visibility"], &shown["effective_visibility"]),
+        (&json!("public"), &json!("internal")),
+        "{shown}"
+    );
+    assert!(
+        s.json(&["repo", "show", "lib"])
+            .get("effective_visibility")
+            .is_none()
+    );
+    let out = s.cli(&["repo", "show", "pkgs"]).unwrap();
+    assert!(
+        out.contains("\nvisibility public, read as internal (a member is less open)\n"),
+        "{out}"
+    );
+    let out = s.cli(&["repo", "show", "lib"]).unwrap();
+    assert!(out.contains("\nvisibility internal\n"), "{out}");
+    let out = s.cli(&["status", "pkgs"]).unwrap();
+    assert!(out.starts_with("pkgs (files group, internal): "), "{out}");
+    // Changed in the API's settings; another word refused.
+    for (vis, want) in [("private", 200), ("open", 400), ("internal", 200)] {
+        let (st, v, _) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/repos/acme",
+            As::User("admin", &pw),
+            json!({"settings": {"visibility": vis}}),
+        );
+        assert_eq!(st, want, "{vis}: {v}");
+        if st == 200 {
+            assert_eq!(v["visibility"], vis, "{v}");
+        }
+    }
+    assert_eq!(s.json(&["repo", "show", "acme"])["visibility"], "internal");
+    // Listed, found and measured: by an anonymous caller the public
+    // ones; by dev, and dev's token for every repository, all but the
+    // private one dev has no grant on; by dev's token for hello, hello.
+    let token = |name: &str, repos: &[&str]| {
+        let (_, v, _) = call(
+            &s,
+            Method::POST,
+            "/api/v1/tokens",
+            As::User("dev", "dev-password"),
+            json!({"name": name, "repos": repos}),
+        );
+        v["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{v}"))
+            .to_string()
+    };
+    let (all, one) = (token("all", &[]), token("one", &["hello"]));
+    let users = ["acme", "hello", "lib", "pkgs"];
+    let callers: [(&str, Auth, &[&str]); 4] = [
+        ("anonymous", Box::new(|b| b), &["hello"]),
+        (
+            "dev",
+            Box::new(|b: Rb| b.basic_auth("dev", Some("dev-password"))),
+            &users,
+        ),
+        (
+            "dev's token",
+            Box::new(move |b: Rb| b.bearer_auth(&all)),
+            &users,
+        ),
+        (
+            "dev's token for hello",
+            Box::new(move |b: Rb| b.bearer_auth(&one)),
+            &["hello"],
+        ),
+    ];
+    for (who, auth, want) in &callers {
+        let ask = |path: &str| {
+            let r = auth(c.get(format!("{}{path}", s.api))).send().unwrap();
+            assert_eq!(r.status().as_u16(), 200, "{who}: {path}");
+            r.text().unwrap()
+        };
+        let names = |v: &Value, key: &str| {
+            let mut n: Vec<String> = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r[key].as_str().unwrap().to_string())
+                .collect();
+            n.sort();
+            n.dedup();
+            n
+        };
+        let listed: Value = serde_json::from_str(&ask("/api/v1/repos")).unwrap();
+        assert_eq!(names(&listed, "name"), *want, "{who}: {listed}");
+        for r in listed.as_array().unwrap() {
+            let (name, own) = (r["name"].as_str().unwrap(), &r["visibility"]);
+            assert_eq!(own, &r["settings"]["visibility"], "{who}: {r}");
+            let eff = &r["effective_visibility"];
+            assert_eq!(eff.is_null(), name != "pkgs", "{who}: {r}");
+        }
+        let found: Value = serde_json::from_str(&ask("/api/v1/search?q=-file.txt")).unwrap();
+        let files: Vec<&str> = want.iter().copied().filter(|r| *r != "pkgs").collect();
+        assert_eq!(names(&found, "repo"), files, "{who}: {found}");
+        let metrics = ask("/metrics");
+        for r in ["hello", "lib", "acme", "tools", "pkgs"] {
+            let vis = match r {
+                "hello" => "public",
+                "tools" => "private",
+                _ => "internal",
+            };
+            let kind = if r == "pkgs" { "group" } else { "hosted" };
+            let line = format!(
+                "pkgpod_repository_info{{repo=\"{r}\",format=\"files\",kind=\"{kind}\",visibility=\"{vis}\"}} 1\n"
+            );
+            assert_eq!(metrics.contains(&line), want.contains(&r), "{who}: {line}");
+        }
+    }
+}
+
 /// A disabled user gets in no longer: not with the password, a token, a
 /// trust rule's token or the console session they had; nor logs in
 /// again, nor gets a trust rule's token that works.

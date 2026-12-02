@@ -594,10 +594,11 @@ pub fn run(
             let v = c.get(&format!("/api/v1/repos/{}/status{q}", enc(&repo)))?;
             x.print(&v, |v| {
                 println!(
-                    "{} ({} {}): {}",
+                    "{} ({} {}, {}): {}",
                     s(&v["repo"]),
                     s(&v["format"]),
                     s(&v["kind"]),
+                    s(&v["visibility"]),
                     if v["ok"] == json!(true) {
                         "ok"
                     } else {
@@ -2152,6 +2153,17 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                     s(&v["storage"]),
                     s(&v["version"])
                 );
+                // A group is read no more open than its least open member.
+                let (own, read) = (&v["visibility"], &v["effective_visibility"]);
+                if read.is_string() && read != own {
+                    println!(
+                        "visibility {}, read as {} (a member is less open)",
+                        s(own),
+                        s(read)
+                    );
+                } else {
+                    println!("visibility {}", s(own));
+                }
                 if let Some(m) = v["settings"].as_object() {
                     for (k, val) in m {
                         println!("  {k} = {val}");
