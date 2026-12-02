@@ -133,9 +133,9 @@ changed through the console, the API or the CLI.
     store/<2 hex>/<sha256>  blobs (store/tmp: blobs being written)
     trees/<repo>/           a mirror's received tree
     state/<repo>/           what a mirror engine keeps between runs
-    state/.<repo>.import/   an import's staging (and
-                            .<repo>.import-cache); no repository
-                            name starts with a '.'
+    state/.<id>.import/     an import's staging (and
+                            .<id>.import-cache), by the repository's
+                            id; no repository name starts with a '.'
 ```
 
 A **storage** is a named directory (`pkgpod storage`); each repository
@@ -576,7 +576,11 @@ the mirror's `schedule`, a cron expression checked every minute) and
 imports (`import`, `jobs/import.rs`): an apt archive into a hosted deb
 repository, a tree (rsync, HTTP listings or a directory on the server)
 into a hosted files repository, chosen images of a registry into an OCI
-repository. An import is one version.
+repository. An import is one version. Its source is parsed once, as
+the import is asked for (`Use::Import` of the repository's format), and
+the job is given the typed address and the reach of who asked: a server
+admin's import may read a directory on the server and fetch from an
+internal network, anyone else's fetches at public reach.
 
 A job is a row in `jobs` (state `running`, then `ok`, `failed` or
 `cancelled`, a summary and a JSON report) and a log file,

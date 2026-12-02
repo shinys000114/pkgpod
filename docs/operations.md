@@ -350,13 +350,19 @@ over http(s) and rsync:
   ones, the sync fails before anything is fetched. Other hosts, which
   a redirect may name, are held to global addresses (and what
   `upstream_allow` lists) either way.
-- rsync is run against the address the source's host resolved to, with
-  no environment but `PATH`: no `RSYNC_PROXY`, `RSYNC_RSH` or
+- rsync is run against the address the source's host resolved to (of
+  several, the first that takes a connection, tried in order as rsync
+  tries them), with no environment but `PATH`: no `RSYNC_PROXY`, `RSYNC_RSH` or
   `RSYNC_PASSWORD` of the server's reaches it, so a daemon that asks
   for a password is not given one.
 - Webhooks and OIDC issuers are a server admin's: they reach internal
   addresses, a cloud metadata service only where it is listed.
-- An import reaches its source's host as a server admin's address.
+- An import reaches as who started it: a server admin's reaches
+  internal addresses from its source's host (and may read a directory
+  on the server); anyone else's reaches global addresses and what
+  `upstream_allow` lists, and fails before anything is fetched when its
+  source's host (an OCI import's registry too) is, or resolves only to,
+  other ones.
 
 So do proxies. A proxy's upstream is reached as a mirror's source is,
 by who set it; the URLs its documents name (an npm tarball's, cargo's
@@ -394,9 +400,9 @@ default `main`, in `<data_dir>/storages/main`). In a storage:
   versions, proxies' caches);
 - `trees/<repo>/`: a mirror's received tree, served as it is;
 - `state/`: mirrors' state between syncs (`state/<repo>/`) and
-  imports' staging (`state/.<repo>.import/` and
-  `state/.<repo>.import-cache/`, with a '.' that no repository name
-  starts with).
+  imports' staging (`state/.<id>.import/` and
+  `state/.<id>.import-cache/`, by the repository's id, with a '.' that
+  no repository name starts with).
 
 ```sh
 install -d -o pkgpod -g pkgpod -m 0750 /srv/pkgpod
@@ -549,7 +555,22 @@ sudo -u pkgpod pkgpod admin import /srv/backups/dump \
 systemctl start pkgpod
 ```
 
-It sets the storages, takes the keys in (each loaded with its
+It first reads every address of the dump again, as this pkgpod reads
+addresses: each repository's address settings (a mirror's `source`, a
+proxy's `upstream`, `urls`) and each webhook's URL. If it refuses one,
+nothing is taken in, and the import names each it refuses
+(`<repo>: setting <name>: why`, `webhook <name>: why`, quoting no
+address that may hold a password): correct them in
+`repos/<name>/repo.json` or `server.json` and import again into a new
+data directory. The addresses taken in are a server admin's, who
+imports them: each is trusted, whoever set it on the old server, and
+the import prints the repositories whose source or upstream is, or
+resolves only to, an address on an internal network that
+`upstream_allow` does not list (`on an internal network, trusted as
+imported: <repo>: <setting> <address>`). Check those before the server
+serves the data.
+
+Then it sets the storages, takes the keys in (each loaded with its
 passphrase, its fingerprint checked), then the server's rows in one
 transaction (`upstream_allow` and `egress_proxy` read again: a value
 this pkgpod refuses is left out, with a warning), then each
@@ -573,8 +594,9 @@ the new one, on 127.0.0.1:8080). The first admin the new data made is
 replaced by the old server's users, and `admin-password` removed. Trust
 rules and API tokens are not taken in: the import prints the `pkgpod
 trust add` commands that make the rules again, and how many tokens to
-make anew. A repository that cannot be taken in (a setting this pkgpod
-refuses, a blob in none of the places) is left out whole and named, and
+make anew. A repository that cannot be taken in (a setting other than
+an address this pkgpod refuses, a blob in none of the places) is left
+out whole and named, and
 the import exits 1; edit `repos/<name>/repo.json` or give the store, and
 import again into a new data directory.
 
