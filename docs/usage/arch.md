@@ -16,6 +16,8 @@ Each version publishes, for `Server = <address>$repo/$arch`:
 key.asc
 ```
 
+A repository is never named `key.asc`, the key's name.
+
 pacman wants signed packages (`SigLevel = Required`): with `sign` on,
 each package is signed when first published (its signature kept while
 package and key stay) and given in the database too; the databases are
