@@ -99,6 +99,7 @@ pub enum SecretCmd {
     /// terminal.
     ///
     /// pkgpod repo secret npm-private set basic --user ci
+    ///
     /// pkgpod repo secret ghcr set bearer --secret-stdin < token.txt
     Set {
         /// basic (a user and a password) or bearer (a token).
