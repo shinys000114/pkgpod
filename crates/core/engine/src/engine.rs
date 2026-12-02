@@ -1309,8 +1309,8 @@ impl Engine {
 
     /// [`Engine::label`], and whether it changed anything: a forced
     /// move onto the version the label names already changes nothing,
-    /// unless its note is another (then only the note changes). A
-    /// protected label is refused (a conflict), forced or not.
+    /// its note included. A protected label is refused (a conflict),
+    /// forced or not.
     pub fn label_changed(
         &self,
         name: &str,
@@ -1338,30 +1338,21 @@ impl Engine {
                 .ok_or_else(|| Error::Invalid(format!("{name} has no versions")))?,
         };
         let changed = self.db.write(|tx| {
-            let exists: Option<(i64, String, bool)> = tx
+            let exists: Option<(i64, bool)> = tx
                 .query_row(
-                    "SELECT version, note, protected FROM labels WHERE repo = ?1 AND name = ?2",
+                    "SELECT version, protected FROM labels WHERE repo = ?1 AND name = ?2",
                     params![r.id, label],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            match &exists {
-                Some((_, _, true)) => return Err(protected(label)),
+            match exists {
+                Some((_, true)) => return Err(protected(label)),
                 Some(_) if !force => {
                     return Err(Error::Conflict(format!(
                         "{name} already has a label {label}"
                     )));
                 }
-                Some((at, was, _)) if *at == v.id => {
-                    if was == note {
-                        return Ok(false);
-                    }
-                    tx.execute(
-                        "UPDATE labels SET note = ?3 WHERE repo = ?1 AND name = ?2",
-                        params![r.id, label, note],
-                    )?;
-                    return Ok(true);
-                }
+                Some((at, _)) if at == v.id => return Ok(false),
                 _ => {}
             }
             // A row of its own (a new rowid): webhooks are sent the
@@ -1376,7 +1367,7 @@ impl Engine {
                     now(),
                     actor,
                     note,
-                    exists.is_some_and(|e| e.2)
+                    exists.is_some_and(|e| e.1)
                 ],
             )?;
             Ok(true)

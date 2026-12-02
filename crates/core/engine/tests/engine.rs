@@ -657,8 +657,8 @@ fn labels_protect_refuses_moves_and_removal() {
     ));
 }
 
-/// A forced move onto the version a label names changes nothing, but
-/// its note; a move elsewhere is a change.
+/// A forced move onto the version a label names changes nothing, its
+/// note included; a move elsewhere is a change.
 #[test]
 fn labels_protect_same_version_move_changes_nothing() {
     let (_d, e) = engine();
@@ -672,11 +672,9 @@ fn labels_protect_same_version_move_changes_nothing() {
         .label_changed("r", "rel", None, "a note", true, "t")
         .unwrap();
     assert_eq!((v.seq, changed), (2, false));
-    let (_, changed) = e
-        .label_changed("r", "rel", Some(2), "another", true, "t")
-        .unwrap();
-    assert!(changed);
-    assert_eq!(e.labels("r").unwrap()[0].note, "another");
+    let (_, changed) = e.label_changed("r", "rel", Some(2), "", true, "t").unwrap();
+    assert!(!changed);
+    assert_eq!(e.labels("r").unwrap()[0].note, "a note");
     upload(&e, "r", "f/a_1", "second");
     let (v, changed) = e
         .label_changed("r", "rel", None, "another", true, "t")

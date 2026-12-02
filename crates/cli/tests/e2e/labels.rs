@@ -101,9 +101,11 @@ fn labels_protect_same_version_move_writes_no_audit_row() {
     let s = Server::start();
     s.add_repo("acme files");
     s.cli_upload_text("hello.txt", "hello", "acme");
-    s.pkgpod("label acme rel");
+    s.cli(&["label", "acme", "rel", "--note", "the first"])
+        .unwrap();
     s.pkgpod("label acme rel --force");
     assert_eq!(audited_rows(&s, "acme", "label"), ["rel -> 2"]);
+    assert_eq!(s.json(&["labels", "acme"])[0]["note"], "the first");
     s.cli_upload_text("hello-2.txt", "hello again", "acme");
     s.pkgpod("label acme rel --force");
     assert_eq!(audited_rows(&s, "acme", "label"), ["rel -> 3", "rel -> 2"]);
