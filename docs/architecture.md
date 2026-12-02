@@ -710,7 +710,10 @@ place for an hour, the count written now and then. A row or a count
 the database does not take (busy, disk full) is in the server's log
 instead, `not in the audit log: ...`: a failed login's count once its
 row is let go (its hour over, 1024 rows held, the server stopping),
-retried until then.
+retried until then. A failed login's row the database refuses is held
+with its count, the failures after it counted without a write of
+their own, and tried again every 10 seconds with a warning (`not in
+the audit log yet: ...`) each time it is refused.
 
 ## Garbage collection and check
 

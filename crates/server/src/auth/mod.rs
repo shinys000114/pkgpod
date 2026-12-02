@@ -357,8 +357,9 @@ type FailedKey = (String, &'static str, &'static str);
 /// Failed logins of a user (or of unknown users, or of tokens) at one
 /// place.
 struct Failures {
-    /// The audit row counting them.
-    id: i64,
+    /// The audit row counting them; none while the database refuses it
+    /// (it is tried again now and then, with the count then).
+    id: Option<i64>,
     /// When the first was.
     first: i64,
     n: u64,
@@ -413,6 +414,15 @@ pub fn failed_writer(app: Arc<crate::App>) -> tokio::task::JoinHandle<()> {
             let _ = tokio::task::spawn_blocking(move || app.auth.flush_failed()).await;
         }
     })
+}
+
+/// Logs a failed-login row (`key`, its count `n`) the database does not
+/// take (`e`) yet: it is held, and tried again now and then.
+fn held_back(key: &FailedKey, n: u64, e: &dyn std::fmt::Display) {
+    let (target, who, surface) = key;
+    let sp = if target.is_empty() { "" } else { " " };
+    let detail = failed_detail(who, surface, n);
+    tracing::warn!("not in the audit log yet: anonymous login failed{sp}{target}: {detail} ({e})");
 }
 
 /// Logs the failed logins of tokens at `surface` as their row is
@@ -684,9 +694,11 @@ impl Auth {
     /// Counts a failed login in its audit row. A count held back is
     /// written with the next failure, of anyone, [`FAILED_WRITE_SECS`]
     /// later, or by [`Auth::flush_failed`]: a burst that stops is still
-    /// counted whole. A row or a count the database does not take is in
-    /// the server's log instead, as [`Auth::audit`]'s rows are, when it
-    /// is let go: none is dropped unsaid.
+    /// counted whole. A row the database does not take is held as a
+    /// count is, the failures after it counted in it without a write of
+    /// their own, and tried again as often; a row or a count still not
+    /// taken is in the server's log instead, as [`Auth::audit`]'s rows
+    /// are, when it is let go: none is dropped unsaid.
     fn count_failed(&self, target: String, who: &'static str, surface: &'static str, now: i64) {
         let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
         let key = (target, who, surface);
@@ -706,32 +718,17 @@ impl Auth {
         if failed.len() >= 1024 {
             self.let_all_go(&mut failed, now);
         }
-        log_tokens(who, surface, 1);
-        let detail = failed_detail(who, surface, 1);
-        let id = self.db.write(|tx| {
-            tx.execute(
-                "INSERT INTO audit (time, actor, action, kind, target, detail)
-                 VALUES (?1, 'anonymous', 'login failed', 'user', ?2, ?3)",
-                params![now, key.0, detail],
-            )?;
-            Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
-        });
-        match id {
-            Ok(id) => {
-                failed.insert(
-                    key,
-                    Failures {
-                        id,
-                        first: now,
-                        n: 1,
-                        shown: 1,
-                        written: now,
-                    },
-                );
-            }
-            // No row to count in: the next failure tries again.
-            Err(e) => not_in_log("anonymous", "login failed", &key.0, &detail, &e),
+        let mut f = Failures {
+            id: None,
+            first: now,
+            n: 1,
+            shown: 0,
+            written: now,
+        };
+        if let Err(e) = self.write_failed(&key, &mut f, now) {
+            held_back(&key, f.n, &e);
         }
+        failed.insert(key, f);
     }
 
     /// Writes the failed-login counts held back, so none waits for a
@@ -752,14 +749,23 @@ impl Auth {
 
     /// Writes the counts of the first ten failures of a row, those last
     /// written [`FAILED_WRITE_SECS`] ago or more, or `all` (a write that
-    /// fails is tried again later); rows past their [`FAILED_ROW_SECS`]
-    /// are written a last time and let go ([`Auth::let_go`]).
+    /// fails is tried again later); a row the database refused is tried
+    /// again [`FAILED_WRITE_SECS`] after, or with `all`. Rows past their
+    /// [`FAILED_ROW_SECS`] are written a last time and let go
+    /// ([`Auth::let_go`]).
     fn write_held(&self, failed: &mut Failed, now: i64, all: bool) {
         failed.retain(|key, f| {
             let done = f.first <= now - FAILED_ROW_SECS;
+            let due = f.written <= now - FAILED_WRITE_SECS;
             if done {
                 self.let_go(key, f, now);
-            } else if all || f.n <= 10 || f.written <= now - FAILED_WRITE_SECS {
+            } else if f.id.is_none() {
+                if (all || due)
+                    && let Err(e) = self.write_failed(key, f, now)
+                {
+                    held_back(key, f.n, &e);
+                }
+            } else if all || f.n <= 10 || due {
                 let _ = self.write_failed(key, f, now);
             }
             !done
@@ -782,21 +788,35 @@ impl Auth {
         }
     }
 
-    /// Writes the count of `f` to its audit row, when the row says less.
+    /// Writes the count of `f` to its audit row, when the row says less,
+    /// or the row with it, when it has none yet. A try is a write, taken
+    /// or not: the next is [`FAILED_WRITE_SECS`] after, but for a row's
+    /// first ten.
     fn write_failed(&self, key: &FailedKey, f: &mut Failures, now: i64) -> rusqlite::Result<()> {
         if f.shown == f.n {
             return Ok(());
         }
-        let (_, who, surface) = *key;
+        let (target, who, surface) = key;
         log_tokens(who, surface, f.n);
         let detail = failed_detail(who, surface, f.n);
-        self.db.write(|tx| {
-            tx.execute(
-                "UPDATE audit SET detail = ?1 WHERE id = ?2",
-                params![detail, f.id],
-            )
+        f.written = now;
+        let id = self.db.write(|tx| match f.id {
+            Some(id) => tx
+                .execute(
+                    "UPDATE audit SET detail = ?1 WHERE id = ?2",
+                    params![detail, id],
+                )
+                .map(|_| id),
+            None => {
+                tx.execute(
+                    "INSERT INTO audit (time, actor, action, kind, target, detail)
+                     VALUES (?1, 'anonymous', 'login failed', 'user', ?2, ?3)",
+                    params![f.first, target, detail],
+                )?;
+                Ok(tx.last_insert_rowid())
+            }
         })?;
-        (f.shown, f.written) = (f.n, now);
+        (f.id, f.shown) = (Some(id), f.n);
         Ok(())
     }
 
@@ -1924,9 +1944,10 @@ mod tests {
 
     /// A failed-login row or count the database does not take is kept
     /// to be written again, or in the server's log once it is let go,
-    /// worded as [`Auth::audit`]'s: a first failure's row, the count of a
-    /// row past its hour, those of the rows let go when they are 1024,
-    /// those left when the server stops. None is dropped unsaid.
+    /// worded as [`Auth::audit`]'s: a row tried again now and then, not
+    /// on each failure, the count of a row past its hour, those of the
+    /// rows let go when they are 1024, those left when the server stops.
+    /// None is dropped unsaid.
     #[test]
     fn login_rows_kept() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -1960,27 +1981,54 @@ mod tests {
         let full = "(database or disk is full)";
         let t = now();
         let later = t + FAILED_ROW_SECS + 1;
-        // A first failure's row: logged, the next failure tries again.
         refuse("INSERT", true);
         // Tracing keeps a callsite's interest from its first use: used
         // once, then its interest made again here, it is logged.
-        a.count_failed("dev".into(), "", "api", t);
+        a.count_failed("ops".into(), "", "api", t);
+        a.end_failed();
         tracing::callsite::rebuild_interest_cache();
         logged();
-        a.count_failed("dev".into(), "", "api", t);
+        // A row refused is held with its count: a warning as it is
+        // refused, none and no write for the failures counted in it
+        // meanwhile; tried again a while after, or by a flush.
+        for _ in 0..3 {
+            a.count_failed("dev".into(), "", "api", t);
+        }
         a.count_failed(String::new(), "unknown users", "api", t);
+        let yet =
+            |what: &str| format!("not in the audit log yet: anonymous login failed{what} {full}");
+        let first = [
+            yet(" dev: api, 1 time"),
+            yet(": api, 1 time, unknown users"),
+        ];
+        assert_eq!(logged(), first);
+        a.count_failed("dev".into(), "", "api", t + 1);
+        assert_eq!(logged(), Vec::<String>::new(), "held, not tried again");
+        a.count_failed("dev".into(), "", "api", t + FAILED_WRITE_SECS);
+        let again = [
+            yet(" dev: api, 5 times"),
+            yet(": api, 1 time, unknown users"),
+        ];
+        assert_eq!(logged(), again);
+        a.flush_failed();
+        assert_eq!(logged(), again);
+        assert!(rows().is_empty());
+        // Taken, each row says all it held.
+        refuse("INSERT", false);
+        a.flush_failed();
+        assert_eq!(logged(), Vec::<String>::new());
+        let mut r = rows();
+        r.sort();
         assert_eq!(
-            logged(),
+            r,
             [
-                format!("not in the audit log: anonymous login failed dev: api, 1 time {full}"),
-                format!(
-                    "not in the audit log: anonymous login failed: api, 1 time, unknown users {full}"
-                ),
+                r#""" "api, 1 time, unknown users""#,
+                r#""dev" "api, 5 times""#
             ]
         );
-        assert!(rows().is_empty());
-        assert!(a.failed.lock().unwrap().is_empty());
-        refuse("INSERT", false);
+        a.end_failed();
+        a.db.write(|tx| tx.execute("DELETE FROM audit", []))
+            .unwrap();
         // A count not written is kept and written again; let go past its
         // hour, it is logged.
         a.count_failed("dev".into(), "", "api", t);
@@ -2011,7 +2059,7 @@ mod tests {
             let mut failed = a.failed.lock().unwrap();
             for i in failed.len()..1024 {
                 let f = Failures {
-                    id: 0,
+                    id: Some(0),
                     first: later,
                     n: 1,
                     shown: 1,
