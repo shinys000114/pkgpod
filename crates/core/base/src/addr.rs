@@ -1283,10 +1283,16 @@ mod tests {
         assert!(e.to_string().contains("ftp://h.example.org/"), "{e}");
     }
 
-    /// The rows `source_kind` is pinned with, read the same way.
+    /// The rows the old hand-written reader of mirror and import sources
+    /// was pinned with: each is read as the kind it read it as.
     #[test]
     fn addr_a09_sources_split_as_before() {
-        use crate::Source;
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Source {
+            Http,
+            Rsync,
+            Invalid,
+        }
         for (s, kind) in [
             ("https://deb.debian.org/debian/", Source::Http),
             ("http://[::1]:19070/", Source::Http),
@@ -1319,7 +1325,6 @@ mod tests {
             ("ftp://h/", Source::Invalid),
             ("", Source::Invalid),
         ] {
-            assert_eq!(crate::source_kind(s), kind, "{s:?}");
             match (kind, Address::parse(s, MIRROR)) {
                 (Source::Http, Ok(Address::Http(_)))
                 | (Source::Rsync, Ok(Address::Rsync(_)))
