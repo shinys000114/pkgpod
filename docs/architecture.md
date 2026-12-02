@@ -35,8 +35,10 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   given, whichever crate serves it: the rights rule (`gate.rs`), how
   long an answer may be kept (`cache.rs`), request and reply bodies
   and replies (`body.rs`, `reply.rs`), forms and queries (`form.rs`,
-  `query.rs`), what it asks of the server (`host.rs`) and what a
-  format says of its trees' files (`tree.rs`).
+  `query.rs`), what it asks of the server (`host.rs`), what a
+  format says of its trees' files (`tree.rs`), and the port of the
+  server's fetch coordinator: what a proxy asks for, what it is
+  answered, and the upstream the coordinator asks (`fetch.rs`).
 - **`pkgpod-base`**: the SQLite database with per-component migrations
   (`db.rs`), the content store (`store.rs`), sha256 digests
   (`digest.rs`), a small zip reader (`zip.rs`), a YAML loader that

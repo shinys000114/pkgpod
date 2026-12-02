@@ -34,7 +34,8 @@ The workspace, in brief:
   retention and garbage collection; the `Format` trait.
 - `crates/core/proto`: what a format's client protocol is held to and
   given (the rights rule, bodies, replies, forms, what it asks of the
-  server) and what a format says of its trees' files.
+  server, what its proxies ask the fetch coordinator) and what a
+  format says of its trees' files.
 - `crates/core/base`: the database, the content store, digests,
   addresses.
 - `crates/core/net`: outbound HTTP clients and rsync targets, held to
