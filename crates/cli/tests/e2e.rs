@@ -2226,10 +2226,11 @@ fn visibility_of_a_group_is_its_least_open_member() {
         }
         assert_eq!(ask(&path, true).0, dev, "{g}, dev");
         assert_eq!(s.json(&["status", g])["visibility"], vis, "{g}");
-        assert_eq!(s.json(&["repo", "show", g])["visibility"], vis, "{g}");
+        let shown = s.json(&["repo", "show", g]);
+        assert_eq!(shown["effective_visibility"], vis, "{g}");
         assert_eq!(
-            s.json(&["repo", "show", g])["settings"]["visibility"],
-            "public",
+            (&shown["visibility"], &shown["settings"]["visibility"]),
+            (&json!("public"), &json!("public")),
             "{g}: its own setting stays"
         );
     }

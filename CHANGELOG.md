@@ -144,8 +144,9 @@ names and paths; users, teams, roles per repository and scoped tokens;
 each repository's `visibility`: `public` (anyone reads it), `internal`
 (every user who logs in, a token only within its scope) or `private`
 (the default: those granted read), a group's the least open of its
-own and its members'; a web console, the `/api/v1` API (described at
-`/api/v1/openapi.json`) and the `pkgpod` command.
+own and its members' (the API's `effective_visibility`); a web
+console, the `/api/v1` API (described at `/api/v1/openapi.json`) and
+the `pkgpod` command.
 
 Host pages: a host's root that no repository has lists the
 repositories there that the reader may read, how each stands and how to

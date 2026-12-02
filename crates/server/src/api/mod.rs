@@ -315,6 +315,8 @@ fn shown_settings(app: &App, c: &Caller, r: &RepoInfo, s: &mut Value) -> Hidden 
 /// A repository as caller `c` is shown it ([`shown_settings`]). A
 /// group's `hidden` says how many members its settings leave out; a
 /// proxy's or a mirror's, whether they leave out its upstream or source.
+/// `visibility` is its own setting; a group's `effective_visibility` is
+/// how it is read, no more open than its least open member.
 fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
     let cur = app.engine.current(r).ok().flatten();
     let mut v = json!({
@@ -326,12 +328,13 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
         "created": r.created,
         "version": cur.as_ref().map(|v| v.seq),
         "updated": cur.as_ref().map(|v| v.created),
-        "visibility": crate::serving::visibility(app, r).as_str(),
+        "visibility": pkgpod_proto::Visibility::of(r).as_str(),
         "role": crate::serving::role(app, c, r),
     });
     let h = shown_settings(app, c, r, &mut v["settings"]);
     if r.kind == Kind::Group {
         v["hidden"] = json!({ "members": h.members });
+        v["effective_visibility"] = json!(crate::serving::visibility(app, r).as_str());
     }
     if let Some(key) = crate::serving::address_setting(r.kind) {
         v["hidden"] = json!({ key: h.address });

@@ -179,7 +179,7 @@ fn schemas() -> Value {
                     ("storage", string()),
                     (
                         "settings",
-                        json!({"type": "object", "description": "Settings with defaults filled in; a group's members only those the caller may see (it is the group's admin, or may read the member), in order; a proxy's upstream and a mirror's source only for a caller who may write it."}),
+                        json!({"type": "object", "description": "Settings with defaults filled in; a group's members only those the caller may see (it is the group's admin, or may read the member), in order; a proxy's upstream and a mirror's source only for a caller who may write it.", "properties": {"visibility": visibility("Its own visibility, as set.")}}),
                     ),
                     ("created", integer()),
                     (
@@ -196,7 +196,13 @@ fn schemas() -> Value {
                     (
                         "visibility",
                         visibility(
-                            "Who may read it, as enforced: settings.visibility, and a group's the least open of that and every member it lists (one not there: private).",
+                            "Its own visibility, as set (settings.visibility): who may read it without a grant.",
+                        ),
+                    ),
+                    (
+                        "effective_visibility",
+                        visibility(
+                            "A group's only: who may read it, as enforced: the least open of its own visibility and every member it lists (one not there: private).",
                         ),
                     ),
                     ("role", {
@@ -464,7 +470,7 @@ fn schemas() -> Value {
                     (
                         "visibility",
                         visibility(
-                            "Who may read it: a group the least open of its own and every member it lists (one not there: private).",
+                            "Who may read it, as enforced: a group's the least open of its own and every member it lists (one not there: private), as the repository's effective_visibility.",
                         ),
                     ),
                     (
@@ -1160,13 +1166,14 @@ fn schemas() -> Value {
                         k
                     }),
                     ("storage", nullable("string", "Storage name; null: main.")),
-                    (
-                        "settings",
-                        nullable(
+                    ("settings", {
+                        let mut s = nullable(
                             "object",
                             "Settings (GET /api/v1/formats); missing ones take their defaults.",
-                        ),
-                    ),
+                        );
+                        s["properties"] = json!({"visibility": visibility("Who may read it without a grant (default: private); a group no more open than any member it lists.")});
+                        s
+                    }),
                 ],
                 &["name", "format"],
             ),
@@ -1177,7 +1184,7 @@ fn schemas() -> Value {
                 "",
                 vec![(
                     "settings",
-                    json!({"type": "object", "description": "Settings to change; others stay."}),
+                    json!({"type": "object", "description": "Settings to change; others stay.", "properties": {"visibility": visibility("Who may read it without a grant; a group no more open than any member it lists.")}}),
                 )],
                 &["settings"],
             ),

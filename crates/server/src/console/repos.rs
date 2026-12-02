@@ -265,7 +265,8 @@ async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respo
                     .map(|u| url_pieces(u))
                     .collect()
                 },
-                visibility: s(&r["visibility"]),
+                // As it is read: a group's as its least open member.
+                visibility: s(r.get("effective_visibility").unwrap_or(&r["visibility"])),
                 description: s(&r["settings"]["description"]),
                 content,
                 content_when,
