@@ -8,7 +8,7 @@ use pkgpod_deb::testutil::have;
 use serde_json::{Value, json};
 
 use crate::common::*;
-use crate::formats::*;
+use crate::formats::{repo, repo_token, succeeded, token};
 
 const PUBLISH: [&str; 4] = ["publish", "--registry", "crates", "--no-verify"];
 

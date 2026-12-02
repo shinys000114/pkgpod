@@ -12,7 +12,7 @@ use reqwest::Method as M;
 use serde_json::{Value, json};
 
 use crate::common::*;
-use crate::formats::*;
+use crate::formats::{answered, outcome, repo, repo_token, repos, succeeded, token, user};
 
 const NOT_FOUND: &str = r#"{"error":"Not found"}"#;
 

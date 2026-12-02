@@ -8,7 +8,9 @@ use std::process::Command;
 use pkgpod_deb::testutil::have;
 
 use crate::common::*;
-use crate::formats::*;
+use crate::formats::{
+    answered, get_as, outcome, put_as, repo, repo_token, repos, succeeded, tls_listener, token,
+};
 
 /// Runs go with its own home, module cache and build cache in `home`,
 /// GOPROXY set to `proxy`, credentials from `home/netrc` (go sends them

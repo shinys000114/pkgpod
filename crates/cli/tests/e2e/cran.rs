@@ -5,7 +5,7 @@
 use pkgpod_deb::testutil::have;
 
 use crate::common::*;
-use crate::formats::*;
+use crate::formats::{answered, put_as, repo_token, succeeded, tar_gz, with_token, write_files};
 
 const R_IMAGE: &str = "r-base:latest";
 

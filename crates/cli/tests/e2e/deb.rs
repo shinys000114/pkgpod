@@ -9,7 +9,7 @@ use std::process::Command;
 use pkgpod_deb::testutil::{build_deb, have};
 
 use crate::common::*;
-use crate::formats::*;
+use crate::formats::{main_key, outcome, put_as, repo, succeeded, token};
 
 /// A state for apt-get under the server's directory, with `dirs` made.
 fn apt_state(s: &Server, dirs: &[&str]) -> PathBuf {

@@ -3,7 +3,7 @@
 //! Conda channels, with conda and micromamba.
 
 use crate::common::*;
-use crate::formats::*;
+use crate::formats::{answered, put_as, repo_token, succeeded, with_token, write_files};
 
 const MINIFORGE_IMAGE: &str = "condaforge/miniforge3:latest";
 

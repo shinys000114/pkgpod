@@ -12,7 +12,7 @@ use reqwest::blocking::Response;
 use serde_json::Value;
 
 use crate::common::*;
-use crate::formats::*;
+use crate::formats::{outcome, repo, repo_token, succeeded, token};
 
 const JSON: &str = "application/vnd.pypi.simple.v1+json";
 const HTML: &str = "text/html; charset=utf-8";

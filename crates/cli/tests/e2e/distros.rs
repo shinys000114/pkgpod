@@ -10,7 +10,10 @@ use pkgpod_deb::testutil::have;
 use serde_json::Value;
 
 use crate::common::*;
-use crate::formats::*;
+use crate::formats::{
+    answered, console_page, get_as, main_key, outcome, put_as, repo, repo_token, succeeded,
+    with_token,
+};
 
 /// Runs `script` in `image` on the host's network, with `key` (when
 /// given) among apk's trusted keys.

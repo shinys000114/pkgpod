@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::common::*;
-use crate::formats::*;
+use crate::formats::{outcome, repo, repo_token, repos, succeeded, token};
 
 const MAVEN_IMAGE: &str = "maven:3.9-eclipse-temurin-21";
 
