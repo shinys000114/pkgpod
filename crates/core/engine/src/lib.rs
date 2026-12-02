@@ -10,6 +10,7 @@
 pub mod cache;
 pub mod check;
 pub mod format;
+pub mod group;
 pub mod schema;
 pub mod secrets;
 pub mod settings;
@@ -22,6 +23,7 @@ mod gc;
 pub use engine::{CatalogRow, Engine, Found, NewRepo, Outcome, Plan, Trust, Version};
 pub use format::{Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload};
 pub use gc::{GRACE, GcReport};
+pub use group::{Listed, read_members};
 pub use tree::{Change, Edit, Entry, Objects};
 
 use serde::{Deserialize, Serialize};

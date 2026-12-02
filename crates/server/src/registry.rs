@@ -413,11 +413,6 @@ impl Registry {
         self.row(id).is_some_and(|r| r.format.proxy())
     }
 
-    /// Whether group repositories of `id` are served.
-    pub fn groups(&self, id: &str) -> bool {
-        self.row(id).is_some_and(|r| r.format.groups())
-    }
-
     /// What `id`'s repositories answer at a host's root, if anything.
     pub fn claim(&self, id: &str) -> Option<HostClaim> {
         self.row(id).and_then(|r| r.claim)
@@ -682,7 +677,7 @@ mod tests {
         // A format not compiled in: a tree, as before.
         assert!(r.row("nope").is_none());
         assert!(r.browsable("nope"));
-        assert!(!r.proxy("nope") && !r.groups("nope"));
+        assert!(!r.proxy("nope"));
         assert!(r.claim("nope").is_none() && r.serving("nope").is_none());
         assert!(r.tree_hooks("nope").is_none());
         assert!(!r.tree("nope").plain && !r.tree("nope").put_path);

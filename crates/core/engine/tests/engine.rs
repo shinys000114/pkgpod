@@ -58,6 +58,9 @@ impl Format for Toy {
     fn proxy(&self) -> bool {
         true
     }
+    fn groups(&self) -> bool {
+        true
+    }
     fn upload_fields(&self, _: &pkgpod_engine::Objects, _: &Digest) -> Vec<Field> {
         vec![Field::text("path", "", "Where the file goes.")]
     }
@@ -155,6 +158,27 @@ fn proxy(e: &Engine, name: &str) -> pkgpod_engine::RepoInfo {
         "test",
     )
     .unwrap()
+}
+
+fn new_repo(name: &str, format: &str, kind: Kind, settings: Value) -> NewRepo {
+    NewRepo {
+        name: name.into(),
+        format: format.into(),
+        kind,
+        storage: None,
+        settings,
+    }
+}
+
+/// Makes toy group `name` listing `members`.
+fn group(e: &Engine, name: &str, members: &[&str]) -> pkgpod_engine::Result<()> {
+    let n = new_repo(name, "toy", Kind::Group, json!({ "members": members }));
+    e.create_repo(n, "test").map(|_| ())
+}
+
+/// Group `name`'s members, as stored.
+fn members(e: &Engine, name: &str) -> Vec<String> {
+    e.repo(name).unwrap().setting_list("members")
 }
 
 fn upload(e: &Engine, repo: &str, path: &str, content: &str) -> Option<i64> {
@@ -916,9 +940,9 @@ fn errors_name_what_is_taken() {
     let err = e
         .create_repo(
             NewRepo {
-                name: "g".into(),
-                format: "toy".into(),
-                kind: Kind::Group,
+                name: "p".into(),
+                format: "other".into(),
+                kind: Kind::Proxy,
                 storage: None,
                 settings: json!({}),
             },
@@ -926,7 +950,13 @@ fn errors_name_what_is_taken() {
         )
         .unwrap_err()
         .to_string();
-    assert!(err.contains("hosted, mirror, proxy"), "{err}");
+    assert!(err.ends_with("cannot be of kind proxy: hosted"), "{err}");
+    // A group of a format without groups names those that have them.
+    let err = e
+        .create_repo(new_repo("g", "other", Kind::Group, json!({})), "t")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, "other repositories have no groups (yet): toy");
     // A mirror's setting on a hosted repository says so.
     let err = e
         .update_settings("r", &json!({"schedule": "0 * * * *"}))
@@ -1419,4 +1449,90 @@ fn schema_a_put_is_the_latest_fetch() {
     e.cache_put("px", &answer("b", CacheKind::Meta, "acme", 300))
         .unwrap();
     assert_eq!(gens(&e), [0, 1]);
+}
+
+/// Toy hosted repositories h and h2, mirror m, proxy px, group g0 and a
+/// hosted repository o of another format.
+fn group_engine() -> (tempfile::TempDir, Engine) {
+    let (d, e) = engine();
+    hosted(&e, "h");
+    hosted(&e, "h2");
+    let m = new_repo("m", "toy", Kind::Mirror, json!({}));
+    e.create_repo(m, "test").unwrap();
+    proxy(&e, "px");
+    group(&e, "g0", &["h"]).unwrap();
+    let o = new_repo("o", "other", Kind::Hosted, json!({}));
+    e.create_repo(o, "test").unwrap();
+    (d, e)
+}
+
+/// A group lists no member that is itself, not there, of another format
+/// or a group, when it is made and when a change adds it; the group is
+/// not made, or keeps its members.
+#[test]
+fn group_check_refuses_what_a_group_cannot_list() {
+    let (_d, e) = group_engine();
+    let refused = [
+        ("g", "g cannot be its own member"),
+        ("nosuch", "no repository nosuch"),
+        ("o", "o is of format other, not toy"),
+        ("g0", "g0 is a group: groups are not members"),
+    ];
+    for (m, want) in refused {
+        let err = group(&e, "g", &["h", m]).unwrap_err();
+        assert_eq!(err.to_string(), want, "{m}");
+        assert!(e.repo("g").is_err(), "{m}");
+    }
+    let err = group(&e, "g", &["nosuch"]).unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err:?}");
+    group(&e, "g", &["h"]).unwrap();
+    for (m, want) in refused {
+        let err = e
+            .update_settings("g", &json!({"members": ["h", m]}))
+            .unwrap_err();
+        assert_eq!(err.to_string(), want, "{m}");
+    }
+    assert_eq!(members(&e, "g"), ["h"]);
+}
+
+/// A list taken in from a dump is taken as the group reads it: a member
+/// not there is kept, the rest is refused as at create. A change that
+/// keeps it is not refused for it (another setting, the others moved or
+/// taken out, as a deleted one leaves); one that adds it again is.
+#[test]
+fn group_check_takes_an_imported_list_as_it_is_read() {
+    let (_d, e) = group_engine();
+    let imported = |name: &str, ms: &[&str]| {
+        let n = new_repo(name, "toy", Kind::Group, json!({ "members": ms }));
+        e.create_repo_imported(n, "import").map(|_| ())
+    };
+    for (m, want) in [
+        ("gi", "gi cannot be its own member"),
+        ("o", "o is of format other, not toy"),
+        ("g0", "g0 is a group: groups are not members"),
+    ] {
+        let err = imported("gi", &["h", m]).unwrap_err();
+        assert_eq!(err.to_string(), want, "{m}");
+    }
+    imported("gi", &["h", "gone", "px"]).unwrap();
+    assert_eq!(members(&e, "gi"), ["h", "gone", "px"]);
+    let g = e.repo("gi").unwrap();
+    let read: Vec<String> = pkgpod_engine::read_members(&g, |m| e.repo(m).ok(), |r| r)
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(read, ["h", "px"]);
+    e.update_settings("gi", &json!({"description": "kept"}))
+        .unwrap();
+    e.update_settings("gi", &json!({"members": ["gone", "h"]}))
+        .unwrap();
+    assert_eq!(members(&e, "gi"), ["gone", "h"]);
+    e.update_settings("gi", &json!({"members": ["h"]})).unwrap();
+    // Added again, a member not there is refused.
+    let err = e.update_settings("gi", &json!({"members": ["h", "gone"]}));
+    assert_eq!(err.unwrap_err().to_string(), "no repository gone");
+    // A group of a format without groups is refused as it is made.
+    let n = new_repo("og", "other", Kind::Group, json!({"members": ["o"]}));
+    let err = e.create_repo_imported(n, "import").unwrap_err().to_string();
+    assert_eq!(err, "other repositories have no groups (yet): toy");
 }

@@ -91,16 +91,12 @@ fn rules(format: &str) -> Option<&'static dyn GroupRules> {
     crate::registry::get().group_rules(format)
 }
 
-/// The members a caller reads through the group, in order: every one
-/// there, of its format and not a group, the same to whoever may read
-/// the group (with a read the group grants: see [`from`]).
+/// The members a caller reads through the group, in order
+/// ([`pkgpod_engine::read_members`]): every one there, of its format
+/// and not a group, the same to whoever may read the group (with a read
+/// the group grants: see [`from`]).
 fn members(app: &App, at: &At) -> Vec<Served> {
-    let g = &at.served.repo;
-    g.setting_list("members")
-        .iter()
-        .filter_map(|m| app.served(m).ok())
-        .filter(|m| m.repo.format == g.format && m.repo.kind != Kind::Group)
-        .collect()
+    pkgpod_engine::read_members(&at.served.repo, |m| app.served(m).ok(), |s| &s.repo)
 }
 
 /// Whether caller `c` may see that `m` is a member of group `g`: the
@@ -743,23 +739,26 @@ fn tagged(mut r: Response, etag: &str) -> Response {
     r
 }
 
-/// Checks a group as `who` makes or changes it: its format has groups
-/// (whether or not the change names members), and its members, read as
-/// the engine stores the list, are repositories `who` may read, of the
-/// group's format and not groups, and, as the group's readers read
-/// every member through it, ones `who` administers unless anyone may
-/// read them ([`crate::serving::visibility`]): a member's admin
-/// consents to its being read through a group. One `who` may not read
-/// is refused as one there is not, before anything is said of what it
-/// is; one it may read is told what it is (another format, a group)
-/// before it is told it needs admin on it (403). Only the members the
-/// change adds are checked: one in `stored`, the group's list before
-/// the change (none at create), was checked when it was added, so
-/// keeping, moving or taking it out needs no right on it. Then the
-/// group's visibility ([`check_visibility`]). The API's create and
-/// settings change ask this, and so the CLI and the console; `admin
-/// import` asks nothing of a caller, and takes the members a dump lists
-/// as the server that wrote it let them be added.
+/// Checks the members of a group as `who` makes or changes it, its
+/// members read as the engine stores the list: who may add which. A
+/// member `who` may not read is refused as one there is not, before
+/// anything is said of what it is; then what each member is, as the
+/// engine checks it wherever a group is made or changed
+/// ([`pkgpod_engine::Engine::check_group`]: its format has groups, a
+/// member is there, of its format, not a group nor itself), so one
+/// `who` may read is told what it is before it is told it needs admin
+/// on it (403): as the group's readers read every member through it,
+/// `who` administers each unless anyone may read it
+/// ([`crate::serving::visibility`]): a member's admin consents to its
+/// being read through a group. Only the members the change adds are
+/// checked: one in `stored`, the group's list before the change (none
+/// at create), was checked when it was added, so keeping, moving or
+/// taking it out needs no right on it. Then the group's visibility
+/// ([`check_visibility`]). The API's create and settings change ask
+/// this, and so the CLI and the console; `admin import` asks nothing
+/// of a caller, and the engine takes the members a dump lists as the
+/// group reads them, one not there too
+/// ([`pkgpod_engine::Listed::Imported`]).
 pub fn check_members(
     app: &App,
     who: &crate::auth::Caller,
@@ -768,20 +767,6 @@ pub fn check_members(
     stored: &[String],
     settings: &Value,
 ) -> crate::Result<()> {
-    if !app.registry.groups(format) {
-        // The formats that have groups, in the registry's order.
-        let listed: Vec<&str> = app
-            .registry
-            .rows()
-            .iter()
-            .filter(|r| r.format.groups())
-            .map(|r| r.format.id())
-            .collect();
-        return Err(crate::Error::Invalid(format!(
-            "{format} repositories have no groups (yet): {}",
-            listed.join(", ")
-        )));
-    }
     // Text is split as the engine splits any list it stores (the CLI's
     // `a b`, the console's one per line); a value that is no list is
     // the engine's to refuse.
@@ -791,35 +776,28 @@ pub fn check_members(
         Some(_) => return Ok(()),
         None => None,
     };
+    // The group itself is the engine's to refuse: at create it is not
+    // there yet.
     let added: Vec<&str> = list
         .iter()
         .flatten()
         .copied()
-        .filter(|m| !stored.iter().any(|s| s == m))
+        .filter(|m| !stored.iter().any(|s| s == m) && *m != group)
         .collect();
-    for &m in &added {
-        if m == group {
-            return Err(crate::Error::Invalid(format!(
-                "{group} cannot be its own member"
-            )));
-        }
-        // "no repository <m>", as everywhere a name is not there or who
-        // asks may not read it: what it is is told only to its readers.
-        let r = app.repo_for(who, m, Role::Read)?;
-        // No article: a format's name takes "an" or "a" as it is
-        // spoken (an npm, an rpm, a nuget), not as it is spelt.
-        if r.format != format {
-            return Err(crate::Error::Invalid(format!(
-                "{m} is of format {}, not {format}",
-                r.format
-            )));
-        }
-        if r.kind == Kind::Group {
-            return Err(crate::Error::Invalid(format!(
-                "{m} is a group: groups are not members"
-            )));
-        }
-        if !crate::serving::visibility(app, &r).is_public()
+    // "no repository <m>", as everywhere a name is not there or who
+    // asks may not read it: what it is is told only to its readers.
+    let read: Vec<pkgpod_engine::RepoInfo> = added
+        .iter()
+        .map(|m| app.repo_for(who, m, Role::Read))
+        .collect::<crate::Result<_>>()?;
+    if let Some(l) = &list {
+        let l: Vec<String> = l.iter().map(|m| m.to_string()).collect();
+        let listed = pkgpod_engine::Listed::Changed(stored);
+        app.engine.check_group(group, format, listed, &l)?;
+    }
+    for r in &read {
+        let m = &r.name;
+        if !crate::serving::visibility(app, r).is_public()
             && app
                 .auth
                 .role(who, m, Visibility::Private)

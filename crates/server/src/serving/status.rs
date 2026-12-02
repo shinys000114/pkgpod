@@ -115,8 +115,11 @@ pub(crate) mod tests {
         let (_d, app) = app();
         let a = repo(&app, "a", Kind::Hosted, json!({}));
         repo(&app, "b", Kind::Hosted, json!({}));
+        repo(&app, "gone", Kind::Hosted, json!({}));
         let members = json!({"members": ["a", "b", "gone"]});
         let g = repo(&app, "g", Kind::Group, members);
+        // Deleted under the engine, still listed.
+        app.engine.delete_repo("gone").unwrap();
         let st = status(&app, &g, None).unwrap();
         assert_eq!(
             (&st["kind"], &st["members"]),

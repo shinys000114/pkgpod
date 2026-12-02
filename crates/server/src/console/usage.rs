@@ -1821,7 +1821,17 @@ mod tests {
                 json!({"visibility": vis}),
             ));
         }
-        let g = json!({"members": ["hello", "acme"], "visibility": "public"});
+        // A files group of a public and an internal member.
+        for (name, vis) in [("fhello", "public"), ("facme", "internal")] {
+            repo(
+                &app,
+                name,
+                "files",
+                Kind::Hosted,
+                json!({"visibility": vis}),
+            );
+        }
+        let g = json!({"members": ["fhello", "facme"], "visibility": "public"});
         made.push(repo(&app, "pkgs", "files", Kind::Group, g));
         for r in &made {
             let ls = lines(&app, r);

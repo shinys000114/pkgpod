@@ -25,12 +25,8 @@ pub(super) async fn group(
     target: Target,
     req: Request,
 ) -> Response {
-    let members: Vec<RepoInfo> = g
-        .setting_list("members")
-        .iter()
-        .filter_map(|m| app.engine().repo(m).ok())
-        .filter(|m| m.format == "oci" && m.kind != Kind::Group)
-        .collect();
+    // Those there, of its format and not groups, as the group reads them.
+    let members = pkgpod_engine::read_members(&g, |m| app.engine().repo(m).ok(), |r| r);
     let method = req.method().clone();
     let by_digest = match &target {
         Target::Blob(_) => true,

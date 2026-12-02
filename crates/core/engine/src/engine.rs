@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::format::{Cx, Format, PublishCx, RepoInfo, Signer, Upload};
+use crate::group::{self, Listed};
 use crate::settings::{self, Addresses, Field};
 use crate::tree::{self, Change, Edit, Entry, Objects};
 use crate::{Error, Kind, Result, check_label, check_name};
@@ -122,6 +123,8 @@ pub struct Engine {
     db: Arc<Db>,
     objects: Objects,
     formats: BTreeMap<&'static str, Arc<dyn Format>>,
+    /// The formats' ids in the order they were given (the registry's).
+    pub(crate) format_order: Vec<&'static str>,
     signer: RwLock<Arc<dyn Signer>>,
     locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
     /// Commits hold it shared, garbage collection exclusively, so GC never
@@ -162,6 +165,7 @@ impl Engine {
         Ok(Engine {
             objects: Objects::new(db.clone()),
             db,
+            format_order: formats.iter().map(|f| f.id()).collect(),
             formats: formats.into_iter().map(|f| (f.id(), f)).collect(),
             signer: RwLock::new(signer),
             locks: Mutex::new(HashMap::new()),
@@ -384,14 +388,34 @@ impl Engine {
     }
 
     /// Makes a repository, the addresses it fetches from trusted as
-    /// `trust` says.
+    /// `trust` says. A group's members are checked as a list made now
+    /// ([`Engine::check_group`]).
     pub fn create_repo_as(&self, n: NewRepo, actor: &str, trust: Trust) -> Result<RepoInfo> {
+        self.make_repo(n, actor, trust, Listed::Changed(&[]))
+    }
+
+    /// Makes a repository taken in from a dump (`admin import`), as a
+    /// server admin would ([`Engine::create_repo_as`], its addresses
+    /// trusted). A group's members are checked as the list a dump
+    /// keeps ([`Listed::Imported`]): one not there is taken, as the
+    /// group reads it.
+    pub fn create_repo_imported(&self, n: NewRepo, actor: &str) -> Result<RepoInfo> {
+        self.make_repo(n, actor, Trust::Admin, Listed::Imported)
+    }
+
+    fn make_repo(&self, n: NewRepo, actor: &str, trust: Trust, listed: Listed) -> Result<RepoInfo> {
         check_name("repository", &n.name)?;
         if n.name == "v2" {
             // /v2/ is the OCI registry's at a host root.
             return Err(Error::Invalid("v2 is kept for the OCI registry API".into()));
         }
         let f = self.format(&n.format)?.clone();
+        if n.kind == Kind::Group {
+            // Before the kinds: a format without groups says so, as a
+            // change of such a group's settings does.
+            let (s, _) = self.read_settings(&n.format, n.kind, &n.settings)?;
+            self.check_group(&n.name, &n.format, listed, &group::listed(&s))?;
+        }
         let group = (n.kind == Kind::Group && f.groups()) || (n.kind == Kind::Proxy && f.proxy());
         if !f.kinds().contains(&n.kind) && !group {
             let mut kinds: Vec<&str> = f.kinds().iter().map(Kind::as_str).collect();
@@ -513,6 +537,15 @@ impl Engine {
         mirror_only(&fields, r.kind, patch)?;
         let merged = settings::merge(&r.settings, patch);
         let (s, addrs) = settings::read(&fields, &merged)?;
+        if r.kind == Kind::Group {
+            let before = r.setting_list("members");
+            self.check_group(
+                &r.name,
+                &r.format,
+                Listed::Changed(&before),
+                &group::listed(&s),
+            )?;
+        }
         if !matches!(r.kind, Kind::Group | Kind::Proxy) {
             self.format(&r.format)?.check_settings(r.kind, &s, &addrs)?;
         }

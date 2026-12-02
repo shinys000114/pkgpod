@@ -30,7 +30,7 @@ use pkgpod_base::Digest;
 use pkgpod_base::addr::{Address, Use};
 use pkgpod_base::store::Store;
 use pkgpod_engine::cache::{CacheKind, CacheRow, Stamped};
-use pkgpod_engine::{Entry, Kind, NewRepo, Trust};
+use pkgpod_engine::{Entry, Kind, NewRepo};
 use pkgpod_net::Reach;
 use rusqlite::{OptionalExtension, Transaction};
 use serde::Serialize;
@@ -759,8 +759,10 @@ fn import_repo(
     // kept by the name first): the data is new, and what the dump keeps
     // by this name, taken in above (a badge token, downloads), is this
     // repository's. Its grants come after it.
-    // Its addresses as a server admin's, who imports it.
-    let info = app.engine.create_repo_as(
+    // Its addresses as a server admin's, who imports it; a group's
+    // members as the group reads them (one not there and their order
+    // taken, the rest checked as at create).
+    let info = app.engine.create_repo_imported(
         NewRepo {
             name: name.into(),
             format: text(r, "format")?.into(),
@@ -769,7 +771,6 @@ fn import_repo(
             settings: r.get("settings").cloned().unwrap_or(Value::Null),
         },
         "import",
-        Trust::Admin,
     )?;
     if let Some(t) = r.get("created").and_then(Value::as_i64) {
         app.engine.set_created(name, t)?;
@@ -921,9 +922,26 @@ fn import_repo(
                 ));
             }
         }
-        Kind::Group => {}
+        Kind::Group => warnings.extend(group_read(app, &info)),
     }
     Ok(out)
+}
+
+/// What the import says of group `g` taken in, where it is read other
+/// than its list says: each member not there, which it reads without
+/// (one of the dump that was not taken in, or not in it).
+fn group_read(app: &App, g: &pkgpod_engine::RepoInfo) -> Vec<String> {
+    let name = &g.name;
+    let listed = g.setting_list("members");
+    let read: Vec<String> = pkgpod_engine::read_members(g, |m| app.engine.repo(m).ok(), |r| r)
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    listed
+        .iter()
+        .filter(|m| !read.contains(m))
+        .map(|m| format!("{name}: its member {m} is not there: it is read without it"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1594,5 +1612,60 @@ mod tests {
         assert_eq!(state(&bare), [mine]);
         bare.stats.flush(&bare).unwrap();
         assert_eq!(counted_since(&bare), Some(today()));
+    }
+
+    /// A group a dump lists is taken in as it is read: a member not there
+    /// is kept as listed, and the import says the group reads without
+    /// it; a member of another format, or a group, leaves that group
+    /// out, said, as the API refuses them (they were taken in).
+    #[test]
+    fn group_check_import_takes_a_group_as_it_is_read() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        let make = |name: &str, format: &str, kind, settings: Value| {
+            let n = NewRepo {
+                name: name.into(),
+                format: format.into(),
+                kind,
+                storage: None,
+                settings,
+            };
+            old.engine.create_repo(n, "test").unwrap();
+        };
+        make("h", "files", Kind::Hosted, json!({}));
+        let up = json!({"upstream": "http://127.0.0.1:9/"});
+        make("px", "files", Kind::Proxy, up);
+        make("n", "npm", Kind::Hosted, json!({}));
+        for g in ["g", "gn", "gg"] {
+            make(g, "files", Kind::Group, json!({"members": ["h", "px"]}));
+        }
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        // As a dump of another server may list them.
+        let listed = |g: &str, ms: Value| {
+            let p = dump.join("repos").join(g).join("repo.json");
+            let mut r = json_file(&p);
+            r["settings"]["members"] = ms;
+            std::fs::write(&p, r.to_string()).unwrap();
+        };
+        listed("g", json!(["px", "gone", "h"]));
+        listed("gn", json!(["h", "n"]));
+        listed("gg", json!(["h", "g"]));
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &dump, &Default::default(), &mut |_| {}).unwrap();
+        let members = new.engine.repo("g").unwrap().setting_list("members");
+        assert_eq!(members, ["px", "gone", "h"]);
+        let said = "g: its member gone is not there: it is read without it";
+        assert!(rep.warnings.iter().any(|w| w == said), "{:?}", rep.warnings);
+        let mut failed = rep.failed.clone();
+        failed.sort();
+        assert_eq!(
+            failed,
+            [
+                ("gg".into(), "g is a group: groups are not members".into()),
+                ("gn".into(), "n is of format npm, not files".into()),
+            ]
+        );
+        assert!(new.engine.repo("gn").is_err() && new.engine.repo("gg").is_err());
     }
 }
