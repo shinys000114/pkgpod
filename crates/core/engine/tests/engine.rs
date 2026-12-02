@@ -1340,7 +1340,8 @@ fn schema_rows_named_by_content_commit_with_their_answer() {
 
 /// An exact pin changes the rows named alone, a file or metadata (an
 /// OCI tag, which records the pin), never a miss nor another row of the
-/// same name and version, as a pin does (a Go module's files).
+/// same name and version, as a pin does (a Go module's files); an
+/// exact unpin, a pinned row that became a miss too.
 #[test]
 fn cache_an_exact_pin_changes_the_rows_named_alone() {
     let (_d, e) = engine();
@@ -1368,6 +1369,18 @@ fn cache_an_exact_pin_changes_the_rows_named_alone() {
     assert_eq!(pinned(&e), paths(&["new"]));
     // A pin reaches the files of the same name and version.
     e.cache_pin("px", &paths(&["new"]), true).unwrap();
+    assert_eq!(pinned(&e), paths(&["new", "old"]));
+    // A pinned tag the upstream no longer has (a miss now) is unpinned.
+    e.cache_pin_exact("px", &paths(&["tag"]), true).unwrap();
+    let r = e.repo("px").unwrap();
+    let gone = answer("tag", CacheKind::Miss, "", 200);
+    let s = e.next_seq();
+    assert_eq!(
+        e.cache_commit(r.id, 0, s, &gone, &[]).unwrap(),
+        Commit::Kept
+    );
+    assert_eq!(pinned(&e), paths(&["new", "old", "tag"]));
+    assert_eq!(e.cache_pin_exact("px", &paths(&["tag"]), false).unwrap(), 1);
     assert_eq!(pinned(&e), paths(&["new", "old"]));
 }
 

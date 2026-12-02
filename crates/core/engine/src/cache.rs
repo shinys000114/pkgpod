@@ -549,17 +549,18 @@ impl Engine {
         })?)
     }
 
-    /// Pins or unpins the rows at `paths` alone, files and metadata, for
-    /// a format that names every row a pin reaches itself (an OCI tag:
-    /// the tag, which records the pin, its manifest and layers); returns
-    /// how many there were.
+    /// Pins the files and metadata at `paths` alone, or unpins the rows
+    /// there (a pinned tag the upstream no longer has is a miss), for a
+    /// format that names every row a pin reaches itself (an OCI tag: the
+    /// tag, which records the pin, its manifest and layers); returns how
+    /// many there were.
     pub fn cache_pin_exact(&self, repo: &str, paths: &[String], pinned: bool) -> Result<usize> {
         let id = self.repo_id(repo)?;
         Ok(self.db().write(|tx| {
             let mut n = 0;
             let mut st = tx.prepare_cached(
                 "UPDATE cache SET pinned = ?3
-                 WHERE repo = ?1 AND kind IN ('file', 'meta') AND path = ?2",
+                 WHERE repo = ?1 AND path = ?2 AND (?3 = 0 OR kind IN ('file', 'meta'))",
             )?;
             for p in paths {
                 n += st.execute(params![id, p, pinned as i64])?;
