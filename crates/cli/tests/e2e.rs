@@ -8022,6 +8022,279 @@ fn group_consent_is_asked_of_added_members_only() {
     assert_eq!(stored("members"), json!(["hello", "acme"]));
 }
 
+/// Files repositories hello (public), secret, acme, tools and more (not
+/// public), the first four each with a file `<name>.txt` that reads
+/// `from <name>`; `g`, a group of hello, secret, acme and tools, not
+/// public. `users` are added with no role, each with the password
+/// `<name>-password`. Returns the server and the admin's password.
+fn group_leave_server(users: &[&str]) -> (Server, String) {
+    let s = Server::start();
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password"))
+        .unwrap()
+        .trim()
+        .to_string();
+    s.cli(&[
+        "repo",
+        "create",
+        "hello",
+        "-f",
+        "files",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    for r in ["secret", "acme", "tools", "more"] {
+        s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
+    }
+    let c = reqwest::blocking::Client::new();
+    for r in ["hello", "secret", "acme", "tools"] {
+        let st = c
+            .put(s.url(&format!("/{r}/{r}.txt")))
+            .basic_auth("admin", Some(&pw))
+            .body(format!("from {r}"))
+            .send()
+            .unwrap()
+            .status();
+        assert_eq!(st, 201, "{r}");
+    }
+    s.cli(&[
+        "repo",
+        "create",
+        "g",
+        "-f",
+        "files",
+        "-k",
+        "group",
+        "-s",
+        "members=hello,secret,acme,tools",
+    ])
+    .unwrap();
+    for u in users {
+        s.cli_in(
+            &["user", "add", u, "--password-stdin"],
+            &format!("{u}-password"),
+        )
+        .unwrap();
+    }
+    (s, pw)
+}
+
+/// A member's admin takes it out of a group it does not administer
+/// ("Leave"): a change of the group's settings that only takes out
+/// members the caller administers, the list sent as the caller is
+/// shown it (members it does not see stay where they are), through the
+/// API or `repo set`. The group no longer serves it. One who may not
+/// read the group is answered its name, format and kind alone; one who
+/// may, the group as it sees it. The group's Activity tab shows each
+/// change under the caller's name, its members named as to any viewer.
+#[test]
+fn group_leave_a_members_admin_takes_it_out() {
+    use reqwest::Method;
+    let (s, pw) = group_leave_server(&["lea", "ler", "gw"]);
+    s.cli(&["grant", "set", "acme", "user:lea", "admin"])
+        .unwrap();
+    s.cli(&["grant", "set", "tools", "user:ler", "admin"])
+        .unwrap();
+    s.cli(&["grant", "set", "g", "user:ler", "read"]).unwrap();
+    s.cli(&["grant", "set", "g", "user:gw", "write"]).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let through = |f: &str| {
+        let r = c
+            .get(s.url(&format!("/g/{f}")))
+            .basic_auth("admin", Some(&pw))
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let stored = || s.json(&["repo", "show", "g"])["settings"]["members"].clone();
+    assert_eq!(through("acme.txt"), (200, "from acme".into()));
+    assert_eq!(through("tools.txt"), (200, "from tools".into()));
+    // lea may not read g; of its members, it is shown hello and acme.
+    let lea = As::User("lea", "lea-password");
+    let (st, v, _) = call(&s, Method::GET, "/api/v1/repos/g", lea, Value::Null);
+    assert_eq!(st, 404, "{v}");
+    let (st, v, _) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/repos/g",
+        lea,
+        json!({"settings": {"members": ["hello"]}}),
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v, json!({"name": "g", "format": "files", "kind": "group"}));
+    assert_eq!(stored(), json!(["hello", "secret", "tools"]));
+    assert_eq!(through("acme.txt").0, 404);
+    assert_eq!(through("tools.txt"), (200, "from tools".into()));
+    // ler reads g and is shown hello and tools of it: it leaves with the
+    // CLI and its token, and is answered g as it sees it.
+    let tok = token_of(&s, "ler", "ler-password");
+    let out = s
+        .cmd()
+        .env("PKGPOD_TOKEN", &tok)
+        .args(["--json", "repo", "set", "g", "members=hello"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["settings"]["members"], json!(["hello"]), "{v}");
+    assert_eq!(v["hidden"], json!({"members": 1}), "{v}");
+    assert_eq!(stored(), json!(["hello", "secret"]));
+    assert_eq!(through("tools.txt").0, 404);
+    assert_eq!(through("hello.txt"), (200, "from hello".into()));
+    assert_eq!(through("secret.txt"), (200, "from secret".into()));
+    // Two changes of g's settings, each under its caller's name: gw, who
+    // may write g and read hello alone, is told how many others each
+    // named; the admin sees them.
+    let activity = |who: &str, password: &str| {
+        let (c, sid, _) = console_login(&s, who, password);
+        let r = c
+            .get(format!("{}/r/g/activity", s.api))
+            .header("cookie", format!("pkgpod_session={sid}"))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{who}");
+        r.text().unwrap()
+    };
+    let page = activity("gw", "gw-password");
+    assert_eq!(page.matches("repo settings").count(), 2, "{page}");
+    for who in ["lea", "ler"] {
+        assert!(page.contains(&format!("<td>{who}</td>")), "{who}: {page}");
+    }
+    assert!(page.contains("hello"), "{page}");
+    assert!(page.contains("; 2 other members not shown"), "{page}");
+    assert!(page.contains("; 1 other member not shown"), "{page}");
+    for m in ["secret", "acme", "tools"] {
+        assert!(!page.contains(m), "gw sees {m}: {page}");
+    }
+    let page = activity("admin", &pw);
+    assert_eq!(page.matches("repo settings").count(), 2, "{page}");
+    assert!(page.contains("secret") && page.contains("tools"), "{page}");
+    assert!(!page.contains("not shown"), "{page}");
+}
+
+/// Only taking out members the caller administers is a leave: one who
+/// is not the group's admin is refused anything else as before, 404
+/// `no repository g` when it may not read the group and 403 when it
+/// may, and the group is kept as it was. Refused: taking out another
+/// member (with or without its own), naming a member it is not shown,
+/// moving one, adding one (even one it administers), changing nothing,
+/// and changing or naming another setting.
+#[test]
+fn group_leave_refuses_any_other_change() {
+    use reqwest::Method;
+    let (s, _) = group_leave_server(&["lea", "ler"]);
+    for u in ["lea", "ler"] {
+        for r in ["acme", "tools", "more"] {
+            s.cli(&["grant", "set", r, &format!("user:{u}"), "admin"])
+                .unwrap();
+        }
+    }
+    s.cli(&["grant", "set", "g", "user:ler", "read"]).unwrap();
+    let show = || {
+        let v = s.json(&["repo", "show", "g"]);
+        (
+            v["settings"]["members"].clone(),
+            v["settings"]["description"].clone(),
+        )
+    };
+    let before = show();
+    assert_eq!(before.0, json!(["hello", "secret", "acme", "tools"]));
+    // Each is shown hello, acme and tools of g.
+    for (u, status, refused) in [
+        ("lea", 404, "no repository g"),
+        ("ler", 403, "ler may not do that on g (admin needed)"),
+    ] {
+        let password = format!("{u}-password");
+        let who = As::User(u, &password);
+        for settings in [
+            json!({"members": ["acme", "tools"]}),
+            json!({"members": ["tools"]}),
+            json!({"members": ["hello", "secret", "tools"]}),
+            json!({"members": ["tools", "hello"]}),
+            json!({"members": ["hello", "tools", "acme"]}),
+            json!({"members": ["hello", "tools", "more"]}),
+            json!({"members": ["hello", "acme", "tools"]}),
+            json!({"members": ["hello", "tools"], "description": "x"}),
+            json!({"members": ["hello", "tools"], "public": false}),
+            json!({"description": "x"}),
+        ] {
+            let (st, v, _) = call(
+                &s,
+                Method::PATCH,
+                "/api/v1/repos/g",
+                who,
+                json!({ "settings": settings }),
+            );
+            assert_eq!(
+                (st, v["error"].as_str()),
+                (status, Some(refused)),
+                "{u}: {settings}"
+            );
+            assert_eq!(show(), before, "{u}: {settings}");
+        }
+    }
+    // Their leaves are not: as a list, and as text as the CLI sends it.
+    let (st, v, _) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/repos/g",
+        As::User("lea", "lea-password"),
+        json!({"settings": {"members": ["hello", "tools"]}}),
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(show().0, json!(["hello", "secret", "tools"]));
+    let (st, v, _) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/repos/g",
+        As::User("ler", "ler-password"),
+        json!({"settings": {"members": "hello"}}),
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(show(), (json!(["hello", "secret"]), before.1));
+}
+
+/// A member's writer is not its admin: its taking the member out of a
+/// group is refused as any change of the group by one who is not the
+/// group's admin, 404 when it may not read the group and 403 when it
+/// may, and 401 to an anonymous caller; the group still serves it.
+#[test]
+fn group_leave_is_not_for_a_members_writer() {
+    use reqwest::Method;
+    let (s, pw) = group_leave_server(&["mw"]);
+    s.cli(&["grant", "set", "acme", "user:mw", "write"])
+        .unwrap();
+    let mw = As::User("mw", "mw-password");
+    // mw is shown hello and acme of g.
+    let leave = json!({"settings": {"members": ["hello"]}});
+    let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/g", mw, leave.clone());
+    assert_eq!((st, v["error"].as_str()), (404, Some("no repository g")));
+    s.cli(&["grant", "set", "g", "user:mw", "read"]).unwrap();
+    let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/g", mw, leave.clone());
+    assert_eq!(
+        (st, v["error"].as_str()),
+        (403, Some("mw may not do that on g (admin needed)"))
+    );
+    let r = reqwest::blocking::Client::new()
+        .patch(format!("{}/api/v1/repos/g", s.api))
+        .json(&leave)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    assert_eq!(
+        s.json(&["repo", "show", "g"])["settings"]["members"],
+        json!(["hello", "secret", "acme", "tools"])
+    );
+    let r = reqwest::blocking::Client::new()
+        .get(s.url("/g/acme.txt"))
+        .basic_auth("admin", Some(&pw))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.text().unwrap(), "from acme");
+}
+
 /// Two public groups of files repositories: `pkgs` of hello (public)
 /// and acme (not), `lone` of acme alone; neither is public to anyone,
 /// a member not being. Users: gr reads the groups only, mr the groups

@@ -818,6 +818,63 @@ pub fn check_members(
     Ok(())
 }
 
+/// A change `settings` of group `group`'s settings by `who`, who is not
+/// its admin, that only takes out members `who` administers: as their
+/// admin consented to their being read through the group
+/// ([`check_members`]), they may take that back ("leave"). The change
+/// names `members` alone, the list as `who` is shown it
+/// ([`sees_member`]) less one or more members it has admin on, in its
+/// order: members it is not shown stay where they are, and naming one
+/// makes it another change. Returns the group and the change to make,
+/// the stored list less those members; `None` for any other change,
+/// which the caller refuses as it would without this.
+pub fn leaving(
+    app: &App,
+    who: &crate::auth::Caller,
+    group: &str,
+    settings: &Value,
+) -> Option<(pkgpod_engine::RepoInfo, Value)> {
+    let s = settings.as_object().filter(|s| s.len() == 1)?;
+    // Text is split as the engine splits any list it stores.
+    let sent: Vec<&str> = match s.get("members")? {
+        Value::Array(a) => a.iter().map(Value::as_str).collect::<Option<_>>()?,
+        Value::String(t) => pkgpod_engine::settings::list_items(t),
+        _ => return None,
+    };
+    let g = app
+        .engine
+        .repo(group)
+        .ok()
+        .filter(|g| g.kind == Kind::Group)?;
+    let stored = g.setting_list("members");
+    let shown: Vec<&str> = stored
+        .iter()
+        .map(String::as_str)
+        .filter(|m| sees_member(app, who, &g, m))
+        .collect();
+    let out: Vec<&str> = shown
+        .iter()
+        .copied()
+        .filter(|m| !sent.contains(m))
+        .collect();
+    if out.is_empty()
+        || out
+            .iter()
+            .any(|m| app.auth.role(who, m, false).is_none_or(|x| x < Role::Admin))
+    {
+        return None;
+    }
+    let kept: Vec<&str> = shown.iter().copied().filter(|m| !out.contains(m)).collect();
+    if kept != sent {
+        return None;
+    }
+    let members: Vec<&String> = stored
+        .iter()
+        .filter(|m| !out.contains(&m.as_str()))
+        .collect();
+    Some((g, serde_json::json!({ "members": members })))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

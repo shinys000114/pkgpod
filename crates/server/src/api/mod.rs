@@ -990,7 +990,17 @@ pub(crate) async fn repo_patch(
         // Through the change, its republish and its audit row: they are
         // the repository's checked, and so are the members checked.
         let _held = app.hold_names();
-        let r0 = app.repo_for(&c, &repo, Role::Admin)?;
+        // A member's admin may take it out of a group whose admin it is
+        // not (group::leaving); any other change by one who is not the
+        // repository's admin is refused as it was.
+        let (r0, req, left) = match app.repo_for(&c, &repo, Role::Admin) {
+            Ok(r) => (r, req, false),
+            Err(e) => {
+                let (g, settings) =
+                    crate::serving::group::leaving(app, &c, &repo, &req.settings).ok_or(e)?;
+                (g, PatchReq { settings }, true)
+            }
+        };
         // Addresses decide which repository a request reaches, so one
         // could take over another's paths: server admins set them. The
         // ones it has may come back as they are (the console sends every
@@ -1061,6 +1071,17 @@ pub(crate) async fn repo_patch(
                 detail.push_str(&format!("; {evicted} cached paths forgotten"));
             }
             app.auth.audit(c.name(), "repo settings", &repo, &detail);
+        }
+        // One who left a group it may not read is told no more of it.
+        if left
+            && app
+                .auth
+                .role(&c, &repo, crate::serving::public(app, &r))
+                .is_none()
+        {
+            return Ok(Json(
+                json!({"name": r.name, "format": r.format, "kind": r.kind}),
+            ));
         }
         let mut v = repo_json(app, &r, &c);
         if evicted > 0 {
