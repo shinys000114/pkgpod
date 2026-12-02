@@ -142,7 +142,7 @@ impl<T> Asked<T> {
     pub fn found(self) -> Result<T, Error> {
         match self {
             Asked::Found(x) => Ok(x),
-            Asked::Missing(e) => Err(Error::Upstream(format!("{e}: not there"))),
+            Asked::Missing(e) => Err(Error::Upstream(e)),
             Asked::Failed(f) => Err(Error::Upstream(f.to_string())),
         }
     }
@@ -238,10 +238,16 @@ impl Registry {
     fn refused(&self, what: &str, resp: Response) -> Lack {
         let st = resp.status();
         let codes = error_codes(resp);
+        // A refusal of a client without credentials says what it lacks.
+        let refusal = matches!(st.as_u16(), 401 | 403) && self.creds.is_none();
+        let why = match refusal {
+            true => format!("{what}: {st}: the registry needs credentials"),
+            false => format!("{what}: {st}"),
+        };
         if missing(st.as_u16(), &codes, self.creds.is_some()) {
-            Lack::Missing(format!("{what}: {st} {codes:?}"))
+            Lack::Missing(why)
         } else {
-            Lack::Failed(Fault::Answered(st.as_u16(), format!("{what}: {st}")))
+            Lack::Failed(Fault::Answered(st.as_u16(), why))
         }
     }
 
@@ -640,6 +646,44 @@ mod tests {
             }
         });
         (base, seen)
+    }
+
+    /// A registry that asks for Basic credentials a client has not: the
+    /// error an import is told says so, whatever its body's code (the
+    /// proxy's reading of it, not there or a failure, aside).
+    #[test]
+    fn a_refusal_without_credentials_says_so() {
+        use std::io::BufRead;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (i, mut c) in l.incoming().flatten().enumerate() {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut h = String::new();
+                while r.read_line(&mut h).is_ok_and(|n| n > 2) {
+                    h.clear();
+                }
+                let body = if i == 0 {
+                    ""
+                } else {
+                    r#"{"errors":[{"code":"UNAUTHORIZED"}]}"#
+                };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let reg = Registry::new(None).unwrap();
+        let r = parse_ref(&base, "app").unwrap();
+        for _ in 0..2 {
+            let e = reg.manifest(&r, "1.0").unwrap_err().to_string();
+            assert!(
+                e.ends_with("401 Unauthorized: the registry needs credentials"),
+                "{e}"
+            );
+        }
     }
 
     /// A Bearer token is kept by its realm and scope: a name's requests
