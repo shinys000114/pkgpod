@@ -12,7 +12,7 @@ use reqwest::Method as M;
 use serde_json::{Value, json};
 
 use crate::common::*;
-use crate::formats::{outcome, repo, repo_token, repos, token, user};
+use crate::formats::*;
 
 const NOT_FOUND: &str = r#"{"error":"Not found"}"#;
 
@@ -134,14 +134,12 @@ fn group_of_npm_registries() {
         let (name, reg) = (format!("pub-{r}"), s.url(&format!("/{r}/")));
         let home = npm_home(dir, &name, &reg, Some(&w));
         let d = npm_package(&dir.join("src").join(r), n, v);
-        let (ok, out) = npm(&home, &d, &["publish"]);
-        assert!(ok, "{out}");
+        succeeded(npm(&home, &d, &["publish"]));
     }
     let gt = token(&s, "r", "jsg", false);
     let home = npm_home(dir, "home", &s.url("/jsg/"), Some(&gt));
     let app = fresh(&s, "app");
-    let (ok, out) = npm(&home, &app, &["install", "hello-pkg", "other-pkg"]);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &app, &["install", "hello-pkg", "other-pkg"]));
     let v = installed(&app, "hello-pkg");
     assert!(v.contains("1.0.0"), "the first member's: {v}");
     assert!(app.join("node_modules/other-pkg/index.js").is_file());
@@ -264,8 +262,8 @@ fn group_and_proxy_ask_for_no_lone_npm_scope() {
             "ngd -f npm -k group -s members=ndown,nh -s visibility=public",
         ],
     );
-    let (st, out) = put_packument(&s, "/nh/@team%2flib", As::Token(&w), "@team/lib", "1.0.0");
-    assert_eq!(st, 201, "{out}");
+    let said = put_packument(&s, "/nh/@team%2flib", As::Token(&w), "@team/lib", "1.0.0");
+    answered(201, said);
     for p in [
         "/ng/@team",
         "/ng/@first",
@@ -751,8 +749,7 @@ fn npm_proxy_cache() {
     let pubhome = npm_home(up.dir.path(), "pub", &up.url("/js/"), Some(&ut));
     for (n, v) in [("hello-pkg", "1.0.0"), ("@team/lib", "1.0.0")] {
         let d = npm_package(&up.dir.path().join("src"), n, v);
-        let (ok, out) = npm(&pubhome, &d, &["publish"]);
-        assert!(ok, "{out}");
+        succeeded(npm(&pubhome, &d, &["publish"]));
     }
     let s = Server::start();
     let upstream = format!("upstream={} -s exclude=@acme/*", up.url("/js/"));
@@ -770,8 +767,7 @@ fn npm_proxy_cache() {
     assert_eq!(dist["tarball"], tarball, "{doc}");
     let h = client("c1");
     let install = ["install", "--no-audit", "hello-pkg", "@team/lib"];
-    let (ok, out) = npm(&h, &h.join("app"), &install);
-    assert!(ok, "{out}");
+    succeeded(npm(&h, &h.join("app"), &install));
     assert!(h.join("app/node_modules/@team/lib/index.js").is_file());
     let d = s.json(&["downloads", "np"]);
     assert_eq!(d["total"], 2, "{d}");
@@ -779,8 +775,11 @@ fn npm_proxy_cache() {
     s.cli(&["repo", "set", "np", "metadata_minutes=0"]).unwrap();
     drop(up);
     let h = client("c2");
-    let (ok, out) = npm(&h, &h.join("app"), &["install", "hello-pkg", "@team/lib"]);
-    assert!(ok, "{out}");
+    succeeded(npm(
+        &h,
+        &h.join("app"),
+        &["install", "hello-pkg", "@team/lib"],
+    ));
     // An excluded name is not asked for.
     assert_eq!(get(&s.url("/np/@acme%2fsecret"), None).0, 404);
     assert!(!s.json(&["cache", "np"]).to_string().contains("acme"));
@@ -821,8 +820,7 @@ fn npm_publish_and_install() {
     let home = npm_home(s.dir.path(), "npmhome", &reg, Some(&tok));
     let src = s.dir.path().join("npmsrc");
     for (n, v) in [("hello-pkg", "1.0.0"), ("@team/lib", "1.0.0")] {
-        let (ok, out) = npm(&home, &npm_package(&src, n, v), &["publish"]);
-        assert!(ok, "{out}");
+        succeeded(npm(&home, &npm_package(&src, n, v), &["publish"]));
     }
     s.cli(&["label", "js", "first"]).unwrap();
     // A version is published once; another goes to beta, latest stays.
@@ -831,8 +829,7 @@ fn npm_publish_and_install() {
     let (ok, out) = npm(&home, &d, &["publish"]);
     assert!(!ok, "republished: {out}");
     let d = npm_package(&src, "hello-pkg", "1.1.0");
-    let (ok, out) = npm(&home, &d, &["publish", "--tag", "beta"]);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &d, &["publish", "--tag", "beta"]));
     let doc = |path: &str| -> Value {
         let r = reqwest::blocking::Client::new().get(format!("{reg}{path}"));
         r.bearer_auth(&tok).send().unwrap().json().unwrap()
@@ -854,29 +851,25 @@ fn npm_publish_and_install() {
         "hello-pkg",
         "@team/lib",
     ];
-    let (ok, out) = npm(&home, &app, &install);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &app, &install));
     let v = installed(&app, "hello-pkg");
     assert!(v.contains("1.0.0"), "{v}");
     assert!(app.join("node_modules/@team/lib/index.js").is_file());
     // dist-tag from the client moves latest.
     let add = ["dist-tag", "add", "hello-pkg@1.1.0", "latest"];
-    let (ok, out) = npm(&home, &src, &add);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &src, &add));
     let (ok, out) = npm(&home, &src, &["dist-tag", "ls", "hello-pkg"]);
     assert!(ok && out.contains("latest: 1.1.0"), "{out}");
     // An install as users run it (audit on): it works.
     let app = fresh(&s, "app2");
-    let (ok, out) = npm(&home, &app, &["install", "hello-pkg"]);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &app, &["install", "hello-pkg"]));
     let v = installed(&app, "hello-pkg");
     assert!(v.contains("1.1.0"), "{v}");
     // The label: as it was, through its own address.
     let app = fresh(&s, "app3");
     let at = format!("{reg}-/label/first/");
     let install = ["install", "--no-audit", "--registry", &at, "hello-pkg"];
-    let (ok, out) = npm(&home, &app, &install);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &app, &install));
     let v = installed(&app, "hello-pkg");
     assert!(v.contains("1.0.0"), "{v}");
     // Without the token: nothing.
@@ -888,8 +881,11 @@ fn npm_publish_and_install() {
     assert_eq!(s.json(&["downloads", "js"])["total"], 0);
     let fresh_home = npm_home(s.dir.path(), "fresh", &reg, Some(&tok));
     let app = fresh(&s, "app5");
-    let (ok, out) = npm(&fresh_home, &app, &["install", "--no-audit", "hello-pkg"]);
-    assert!(ok, "{out}");
+    succeeded(npm(
+        &fresh_home,
+        &app,
+        &["install", "--no-audit", "hello-pkg"],
+    ));
     let d = s.json(&["downloads", "js"]);
     assert_eq!(d["total"], 1, "{d}");
     let first = &d["packages"][0];
@@ -909,8 +905,7 @@ fn npm_publish_and_install() {
     let tarball = d["versions"]["1.0.0"]["dist"]["tarball"].as_str().unwrap();
     assert!(tarball.starts_with("https://"), "{tarball}");
     // dist-tag rm from the client.
-    let (ok, out) = npm(&home, &src, &["dist-tag", "rm", "hello-pkg", "beta"]);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &src, &["dist-tag", "rm", "hello-pkg", "beta"]));
     let (_, out) = npm(&home, &src, &["dist-tag", "ls", "hello-pkg"]);
     assert!(!out.contains("beta"), "{out}");
 
@@ -928,8 +923,7 @@ fn npm_publish_and_install() {
     let preg = s.url("/pubjs/");
     let phome = npm_home(s.dir.path(), "phome", &preg, Some(&pt));
     let d = npm_package(&s.dir.path().join("pubsrc"), "open-pkg", "1.0.0");
-    let (ok, out) = npm(&phome, &d, &["publish"]);
-    assert!(ok, "{out}");
+    succeeded(npm(&phome, &d, &["publish"]));
     let ahome = npm_home(s.dir.path(), "ahome", &preg, None);
     let app = fresh(&s, "app6");
     let (ok, out) = npm(&ahome, &app, &["install", "open-pkg"]);
@@ -973,8 +967,11 @@ fn npm_publish_and_install() {
 
     // Cleanup keeping the newest: 1.0.0 goes, with the dist-tag naming
     // it; npm installs what is left, the label still has the old one.
-    let (ok, out) = npm(&home, &src, &["dist-tag", "add", "hello-pkg@1.0.0", "old"]);
-    assert!(ok, "{out}");
+    succeeded(npm(
+        &home,
+        &src,
+        &["dist-tag", "add", "hello-pkg@1.0.0", "old"],
+    ));
     s.cli(&["repo", "set", "js", "cleanup_keep_last=1"])
         .unwrap();
     let p = s.json(&["cleanup", "js", "-y"]);
@@ -996,8 +993,11 @@ fn npm_publish_and_install() {
     assert!(d["dist-tags"]["old"].is_null(), "{d}");
     let fresh_home = npm_home(s.dir.path(), "fresh2", &reg, Some(&tok));
     let app = fresh(&s, "app6");
-    let (ok, out) = npm(&fresh_home, &app, &["install", "--no-audit", "hello-pkg"]);
-    assert!(ok, "{out}");
+    succeeded(npm(
+        &fresh_home,
+        &app,
+        &["install", "--no-audit", "hello-pkg"],
+    ));
     let v = installed(&app, "hello-pkg");
     assert!(v.contains("1.1.0"), "{v}");
     let app = fresh(&s, "app7");
@@ -1008,8 +1008,7 @@ fn npm_publish_and_install() {
         &at,
         "hello-pkg@1.0.0",
     ];
-    let (ok, out) = npm(&fresh_home, &app, &install);
-    assert!(ok, "{out}");
+    succeeded(npm(&fresh_home, &app, &install));
 }
 
 #[test]
@@ -1023,8 +1022,7 @@ fn npm_deprecate_and_unpublish_with_npm() {
     let home = npm_home(s.dir.path(), "npmhome", &reg, Some(&tok));
     let src = s.dir.path().join("npmsrc");
     for v in ["1.0.0", "1.1.0", "1.2.0"] {
-        let (ok, out) = npm(&home, &npm_package(&src, "hello-pkg", v), &["publish"]);
-        assert!(ok, "{out}");
+        succeeded(npm(&home, &npm_package(&src, "hello-pkg", v), &["publish"]));
     }
     let c = reqwest::blocking::Client::new();
     let read = || {
@@ -1039,18 +1037,19 @@ fn npm_deprecate_and_unpublish_with_npm() {
     assert!(ok && found, "{out}");
     let (ok, out) = npm(&home, &src, &["search", "nothing-like-it", "--json"]);
     assert!(ok && !out.contains("hello-pkg"), "{out}");
-    let (ok, out) = npm(&home, &src, &["deprecate", "hello-pkg@1.0.0", "use 1.2"]);
-    assert!(ok, "{out}");
+    succeeded(npm(
+        &home,
+        &src,
+        &["deprecate", "hello-pkg@1.0.0", "use 1.2"],
+    ));
     assert_eq!(doc()["versions"]["1.0.0"]["deprecated"], "use 1.2");
-    let (ok, out) = npm(&home, &src, &["deprecate", "hello-pkg@1.0.0", ""]);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &src, &["deprecate", "hello-pkg@1.0.0", ""]));
     assert!(doc()["versions"]["1.0.0"].get("deprecated").is_none());
     // A packument read before another's publish cannot unpublish: the
     // revision has changed.
     let stale = doc();
     let d = npm_package(&src, "hello-pkg", "1.3.0");
-    let (ok, out) = npm(&home, &d, &["publish"]);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &d, &["publish"]));
     let mut body = stale.clone();
     body["versions"].as_object_mut().unwrap().remove("1.1.0");
     let rev = stale["_rev"].as_str().unwrap();
@@ -1063,12 +1062,10 @@ fn npm_deprecate_and_unpublish_with_npm() {
     let has = |d: &Value, v: &str| d["versions"].get(v).is_some();
     assert!(has(&d, "1.3.0") && has(&d, "1.1.0"), "{d}");
     // One version, then the whole package.
-    let (ok, out) = npm(&home, &src, &["unpublish", "hello-pkg@1.1.0"]);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &src, &["unpublish", "hello-pkg@1.1.0"]));
     let d = doc();
     assert!(!has(&d, "1.1.0") && has(&d, "1.2.0"), "{d}");
-    let (ok, out) = npm(&home, &src, &["unpublish", "hello-pkg", "--force"]);
-    assert!(ok, "{out}");
+    succeeded(npm(&home, &src, &["unpublish", "hello-pkg", "--force"]));
     assert_eq!(read().status().as_u16(), 404);
 }
 
@@ -1084,8 +1081,8 @@ fn npm_stale_rev_is_told_only_to_a_writer() {
     let w = repo_token(&s, "js -f npm -s visibility=public");
     user(&s, "dev");
     let r = token(&s, "r", "js", false);
-    let (st, out) = put_packument(&s, "/js/hello", As::Token(&w), "hello", "1.0.0");
-    assert_eq!(st, 201, "{out}");
+    let said = put_packument(&s, "/js/hello", As::Token(&w), "hello", "1.0.0");
+    answered(201, said);
     let c = reqwest::blocking::Client::new();
     let read = || -> Value { c.get(s.url("/js/hello")).send().unwrap().json().unwrap() };
     let before = read();

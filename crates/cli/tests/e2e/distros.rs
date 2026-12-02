@@ -10,9 +10,7 @@ use pkgpod_deb::testutil::have;
 use serde_json::Value;
 
 use crate::common::*;
-use crate::formats::{
-    console_page, get_as, main_key, outcome, put_as, repo, repo_token, with_token,
-};
+use crate::formats::*;
 
 /// Runs `script` in `image` on the host's network, with `key` (when
 /// given) among apk's trusted keys.
@@ -54,12 +52,10 @@ fn alpine_packages_with_apk() {
         ("usr/share/motd-apk", b"a message\n"),
     );
     for apk in [hello("1.0-r0"), motd] {
-        let (st, out) = upload(apk);
-        assert_eq!(st, 201, "{out}");
+        answered(201, upload(apk));
     }
     s.cli(&["label", "alp", "first"]).unwrap();
-    let (st, out) = upload(hello("1.1-r0"));
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload(hello("1.1-r0")));
     // Other content under the same name and version needs replace.
     let other = make_apk("hello-apk", "1.1-r0", "x86_64", ("usr/bin/hello-apk", b"x"));
     let (st, out) = upload(other);
@@ -102,8 +98,7 @@ fn alpine_packages_with_apk() {
         ));
         assert!(ok, "{image}: {out}");
         let next = format!("1.{}-r0", 2 + n);
-        let (st, out) = upload(hello(&next));
-        assert_eq!(st, 201, "{out}");
+        answered(201, upload(hello(&next)));
         // apk updates an index younger than a minute only when told to:
         // as a while later.
         let upgrade = "apk --cache-max-age 0 update -q && apk upgrade -q hello-apk && hello-apk";
@@ -155,8 +150,7 @@ fn rpm_packages_with_dnf() {
     assert_eq!(st, 201, "{out}");
     s.cli(&["label", "rpms", "first"]).unwrap();
     for f in ["hello-rpm-1.1-1.noarch.rpm", "tool-rpm-0.1-1.x86_64.rpm"] {
-        let (st, out) = upload(f);
-        assert_eq!(st, 201, "{out}");
+        answered(201, upload(f));
     }
     let base = s.url("/rpms/");
     // dnf fetches gpgkey without the repository's username and password:
@@ -195,8 +189,7 @@ fn rpm_packages_with_dnf() {
         st == 200 && repomd.contains("-primary.xml.gz"),
         "{st} {repomd}"
     );
-    let (ok, out) = s.admin(&["check", "--deep"]);
-    assert!(ok, "{out}");
+    succeeded(s.admin(&["check", "--deep"]));
     s.cli(&["repo", "set", "rpms", "sign=true"]).unwrap();
     // The repository file the server gives for a group, as dnf takes it.
     let (st, file) = get_as(&s, "/rpms/el.repo", &tok);
@@ -306,8 +299,7 @@ fn arch_packages_with_pacman() {
             "cd /work/{name}-{ver} && bsdtar -cf - .PKGINFO usr | zstd -q -o /work/{name}-{ver}-{arch}.pkg.tar.zst\n"
         ));
     }
-    let (ok, out) = docker_sh_in(ARCH_IMAGE, Some(&work), &script);
-    assert!(ok, "{out}");
+    succeeded(docker_sh_in(ARCH_IMAGE, Some(&work), &script));
     let upload = |file: &str| {
         let pkg = std::fs::read(work.join(file)).unwrap();
         put_as(&s, "/archrepo/upload?repository=pk", &tok, pkg)
@@ -319,8 +311,7 @@ fn arch_packages_with_pacman() {
         "hello-pk-1.1-1-x86_64.pkg.tar.zst",
         "tool-pk-0.1-1-any.pkg.tar.zst",
     ] {
-        let (st, out) = upload(f);
-        assert_eq!(st, 201, "{out}");
+        answered(201, upload(f));
     }
     let base = with_token(&s.url("/archrepo/"), &tok);
     // pacman with only this repository, packages and databases signed.
@@ -362,8 +353,7 @@ fn arch_packages_with_pacman() {
     let ctr = Ctr::start(ARCH_IMAGE, &[]);
     let (ok, out) = ctr.sh(&format!("{}{hello}", setup("", true)));
     assert!(ok && out.contains("hello-pk 1.1-1"), "{out}");
-    let (st, out) = upload("hello-pk-1.2-1-x86_64.pkg.tar.zst");
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload("hello-pk-1.2-1-x86_64.pkg.tar.zst"));
     let upgrade =
         "P='pacman --config /tmp/pacman.conf --noconfirm'; $P -Syu >/dev/null && hello-pk";
     let (ok, out) = ctr.sh(upgrade);
@@ -412,8 +402,7 @@ fn ipk_feeds_with_opkg() {
         pkgpod_ipk::make_ipk(&control, &[("./usr/share/hello-ipk/msg", msg.as_bytes())])
     };
     let upload = |ipk: Vec<u8>| put_as(&s, "/ipks/upload?feed=main", &tok, ipk);
-    let (st, out) = upload(make("1.0-1", "first"));
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload(make("1.0-1", "first")));
     s.cli(&["label", "ipks", "first"]).unwrap();
     // With opkg's own fetcher and usign, signature checks on (OpenWrt's
     // default): the key added, the feed private (a token in its URL).
@@ -432,8 +421,7 @@ fn ipk_feeds_with_opkg() {
     let install = "opkg install hello-ipk && cat /usr/share/hello-ipk/msg";
     let (ok, out) = opkg("main", install);
     assert!(ok && out.ends_with("first"), "{out}");
-    let (st, out) = upload(make("1.1-1", "second"));
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload(make("1.1-1", "second")));
     // Installed from the label's feed (1.0), then upgraded from main;
     // usign itself checks the index opkg fetched.
     let (ok, out) = opkg(
@@ -462,8 +450,7 @@ fn ipk_feeds_with_opkg() {
     // Without the token, nothing.
     assert_eq!(get(&s.url("/ipks/main/Packages"), None).0, 401);
     // A version is uploaded once.
-    let (st, out) = upload(make("1.1-1", "changed"));
-    assert_eq!(st, 409, "{out}");
+    answered(409, upload(make("1.1-1", "changed")));
     // Removed: gone from the feed. After a restart, served as before.
     s.cli(&["rm", "ipks", "main/hello-ipk_1.1-1_all.ipk", "-y"])
         .unwrap();

@@ -8,7 +8,7 @@ use pkgpod_deb::testutil::have;
 use serde_json::Value;
 
 use crate::common::*;
-use crate::formats::{repo_token, tar_gz, write_files};
+use crate::formats::*;
 
 const DART_IMAGE: &str = "dart:stable";
 
@@ -115,8 +115,7 @@ fn pub_packages_with_dart() {
     let done = out.contains("Successfully uploaded hello_pk version 1.0.0");
     assert!(ok && done, "{out}");
     s.cli(&["label", "dartpkgs", "first"]).unwrap();
-    let (ok, out) = publish("1.1.0");
-    assert!(ok, "{out}");
+    succeeded(publish("1.1.0"));
     // A version is published once.
     std::fs::write(work.join("hello_pk-1.1.0/README.md"), "# changed\n").unwrap();
     let (ok, out) = publish("1.1.0");

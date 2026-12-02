@@ -8,7 +8,7 @@ use std::process::Command;
 use pkgpod_deb::testutil::have;
 
 use crate::common::*;
-use crate::formats::{get_as, outcome, put_as, repo, repo_token, repos, tls_listener, token};
+use crate::formats::*;
 
 /// Runs go with its own home, module cache and build cache in `home`,
 /// GOPROXY set to `proxy`, credentials from `home/netrc` (go sends them
@@ -61,8 +61,7 @@ pub(crate) fn go_module_zip(dir: &Path, module: &str, version: &str, body: &str)
     let git = |args: &[&str]| {
         let mut c = Command::new("git");
         c.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
-        let (ok, out) = outcome(c.args(args).current_dir(&d).output().unwrap());
-        assert!(ok, "{out}");
+        succeeded(outcome(c.args(args).current_dir(&d).output().unwrap()));
     };
     git(&["init", "-q"]);
     git(&["add", "-A"]);
@@ -99,8 +98,7 @@ fn group_of_go_proxies() {
         ("g2", "example.com/other", "v0.3.0"),
     ] {
         let zip = go_module_zip(&src.join(r), m, v, &format!("{m} {v}"));
-        let (st, out) = put_as(&s, &format!("/{r}/upload"), &w, zip);
-        assert_eq!(st, 201, "{out}");
+        answered(201, put_as(&s, &format!("/{r}/upload"), &w, zip));
     }
     let gt = token(&s, "r", "gg", false);
     let get = |p: &str| get_as(&s, p, &gt);
@@ -127,8 +125,7 @@ fn group_of_go_proxies() {
     let greet = listed(&home, &app, &reg, "example.com/greet");
     assert_eq!(greet, "example.com/greet v1.0.0");
     let download = ["mod", "download", "-json", "example.com/other@v0.3.0"];
-    let (ok, out) = go(&home, &app, &reg, &download);
-    assert!(ok, "{out}");
+    succeeded(go(&home, &app, &reg, &download));
 }
 
 /// A Go proxy of another pkgpod's module proxy, with go: cold and warm
@@ -144,8 +141,7 @@ fn go_proxy_cache() {
     let src = up.dir.path().join("src");
     let upload = |s: &Server, repo: &str, tok: &str, m: &str, v: &str, body: &str| {
         let zip = go_module_zip(&src.join(repo), m, v, body);
-        let (st, out) = put_as(s, &format!("/{repo}/upload"), tok, zip);
-        assert_eq!(st, 201, "{out}");
+        answered(201, put_as(s, &format!("/{repo}/upload"), tok, zip));
     };
     let upstream_has = |m: &str, v: &str, body: &str| upload(&up, "mods", &ut, m, v, body);
     // Big even zipped: hex from a xorshift, 1.2 MB (about 0.6 zipped).
@@ -177,8 +173,12 @@ fn go_proxy_cache() {
     let (home, app) = go_env(s.dir.path(), "h1");
     let at = |args: &[&str]| go(&home, &app, &reg, args);
     let list = || listed(&home, &app, &reg, "example.com/greet");
-    let (ok, out) = at(&["mod", "download", "-json", "example.com/greet@v1.0.0"]);
-    assert!(ok, "{out}");
+    succeeded(at(&[
+        "mod",
+        "download",
+        "-json",
+        "example.com/greet@v1.0.0",
+    ]));
     assert_eq!(list(), "example.com/greet v1.0.0");
     let d = s.json(&["downloads", "gp"]);
     assert_eq!(d["packages"][0]["name"], "example.com/greet", "{d}");
@@ -203,8 +203,7 @@ fn go_proxy_cache() {
     let kept = s.json(&["cache", "gp", "list", "example.com/internal"]);
     assert!(!kept.to_string().contains("internal"), "{kept}");
     // Pinned, and the size limit: the least recently used unpinned go.
-    let (ok, out) = at(&["mod", "download", "example.com/big@v1.0.0"]);
-    assert!(ok, "{out}");
+    succeeded(at(&["mod", "download", "example.com/big@v1.0.0"]));
     let zips = [
         "example.com/big/@v/v1.0.0.zip",
         "example.com/greet/@v/v1.0.0.zip",
@@ -262,8 +261,7 @@ fn go_proxy_cache() {
     let greet = listed(&home3, &app3, &greg, "example.com/greet");
     assert_eq!(greet, "example.com/greet v1.9.0");
     let download = ["mod", "download", "example.com/big2@v1.0.0"];
-    let (ok, out) = go(&home3, &app3, &greg, &download);
-    assert!(ok, "{out}");
+    succeeded(go(&home3, &app3, &greg, &download));
     // Writes are refused: an anonymous caller is asked to log in first.
     let r = reqwest::blocking::Client::new().put(s.url("/gp/upload"));
     assert_eq!(r.body("x").send().unwrap().status().as_u16(), 401);
@@ -311,15 +309,12 @@ fn go_modules_through_the_proxy() {
         ("example.com/greet", "v1.0.0"),
         ("example.com/Team/tool", "v0.1.0"),
     ] {
-        let (st, out) = upload(m, v, &format!("{m} {v}"));
-        assert_eq!(st, 201, "{out}");
+        answered(201, upload(m, v, &format!("{m} {v}")));
     }
     s.cli(&["label", "gomods", "first"]).unwrap();
-    let (st, out) = upload("example.com/greet", "v1.1.0", "greet v1.1.0");
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload("example.com/greet", "v1.1.0", "greet v1.1.0"));
     // A version is published once.
-    let (st, out) = upload("example.com/greet", "v1.0.0", "changed");
-    assert_eq!(st, 409, "{out}");
+    answered(409, upload("example.com/greet", "v1.0.0", "changed"));
     // go matches the machine against host:port.
     let netrc = format!("machine 127.0.0.1:{tls} login token password {tok}\n");
     std::fs::write(home.join("netrc"), netrc).unwrap();

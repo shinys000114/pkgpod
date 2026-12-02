@@ -8,7 +8,7 @@ use pkgpod_deb::testutil::have;
 use serde_json::{Value, json};
 
 use crate::common::*;
-use crate::formats::{repo, repo_token, token};
+use crate::formats::*;
 
 const PUBLISH: [&str; 4] = ["publish", "--registry", "crates", "--no-verify"];
 
@@ -208,8 +208,7 @@ fn group_of_cargo_registries() {
         ("c2", "only_two", "1.0.0"),
     ] {
         let d = lib(&dir.join(format!("src-{r}")), n, v);
-        let (ok, out) = cargo(&home_for(r), &d, &PUBLISH, &w);
-        assert!(ok, "{out}");
+        succeeded(cargo(&home_for(r), &d, &PUBLISH, &w));
     }
     let gt = token(&s, "r", "cg", false);
     let home = home_for("cg");
@@ -416,11 +415,9 @@ fn cargo_publish_build_yank() {
     let home = cargo_home(s.dir.path(), "cargohome", &format!("{reg}index/"), true);
     let src = s.dir.path().join("cargosrc");
     let publish = |v: &str| cargo(&home, &lib(&src, "hello_pod", v), &PUBLISH, &tok);
-    let (ok, out) = publish("0.1.0");
-    assert!(ok, "{out}");
+    succeeded(publish("0.1.0"));
     s.cli(&["label", "crates", "first"]).unwrap();
-    let (ok, out) = publish("0.2.0");
-    assert!(ok, "{out}");
+    succeeded(publish("0.2.0"));
     // A version is published once, build metadata or not (cargo checks
     // the index itself first).
     let (ok, out) = publish("0.1.0+again");
@@ -505,8 +502,7 @@ fn cargo_publish_build_yank() {
 
     // Cleanup keeping the newest: the index has it alone, and cargo
     // builds with it.
-    let (ok, out) = publish("0.3.0");
-    assert!(ok, "{out}");
+    succeeded(publish("0.3.0"));
     s.cli(&["repo", "set", "crates", "cleanup_keep_last=1"])
         .unwrap();
     let p = s.json(&["cleanup", "crates", "-y"]);

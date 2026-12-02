@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::common::*;
-use crate::formats::{outcome, repo, repo_token, repos, token};
+use crate::formats::*;
 
 const MAVEN_IMAGE: &str = "maven:3.9-eclipse-temurin-21";
 
@@ -169,8 +169,7 @@ fn group_of_maven_repositories() {
             &to,
         );
         let deploy = format!("cd {dir} && {mvn} -Dmaven.install.skip=true deploy");
-        let (ok, out) = mvn_sh(&work, &deploy);
-        assert!(ok, "{out}");
+        succeeded(mvn_sh(&work, &deploy));
     }
     let base = s.url("/mg/");
     let depend = |dir: &str, deps: &[(&str, &str)], uses: &str| {
@@ -185,8 +184,7 @@ fn group_of_maven_repositories() {
         mvn_sh(&work, &format!("cd {dir} && {mvn} compile"))
     };
     let both = [("greet", "1.0.0"), ("other", "1.0.0")];
-    let (ok, out) = depend("app1", &both, "Greet.v1_0_0() + Other.v1_0_0()");
-    assert!(ok, "{out}");
+    succeeded(depend("app1", &both, "Greet.v1_0_0() + Other.v1_0_0()"));
     let (ok, _) = depend("app2", &[("greet", "2.0.0")], "Greet.v2_0_0()");
     assert!(!ok, "a later member's version");
     // The metadata is the first member's.
@@ -229,8 +227,7 @@ fn maven_proxy_cache() {
         &to,
     );
     let deploy = format!("cd greet && {mvn} -Dmaven.install.skip=true deploy");
-    let (ok, out) = mvn_sh(&work, &deploy);
-    assert!(ok, "{out}");
+    succeeded(mvn_sh(&work, &deploy));
     let app = |id: &str| {
         let uses = "package demo; public class App { String s = Greet.hello(); }\n";
         let extra = depends(id, &s.url("/mp/"), &group, &[("greet", "1.0.0")]);
@@ -244,16 +241,14 @@ fn maven_proxy_cache() {
     app("mp");
     // Cold, then warm with the upstream gone (a local repository of its
     // own each time).
-    let (ok, out) = mvn_sh(&work, &format!("cd app && {mvn} compile"));
-    assert!(ok, "{out}");
+    succeeded(mvn_sh(&work, &format!("cd app && {mvn} compile")));
     let d = s.json(&["downloads", "mp"]);
     assert_eq!(d["packages"][0]["name"], format!("{group}:greet"), "{d}");
     // Its metadata old: as it was while the upstream is gone.
     s.cli(&["repo", "set", "mp", "metadata_minutes=0"]).unwrap();
     drop(up);
     app("mp2");
-    let (ok, out) = mvn_sh(&work, &format!("cd app && {mvn} compile"));
-    assert!(ok, "{out}");
+    succeeded(mvn_sh(&work, &format!("cd app && {mvn} compile")));
     // A SHA-1 that is not the upstream's.
     let sha1 = b"0123456789012345678901234567890123456789".to_vec();
     let (port, log) = stub_upstream_log(
@@ -324,8 +319,7 @@ fn maven_deploy_and_depend() {
     assert!(ok, "{out}");
     s.cli(&["label", "mvn", "first"]).unwrap();
     for _ in 0..2 {
-        let (ok, out) = deploy("1.1.0-SNAPSHOT", "hello2");
-        assert!(ok, "{out}");
+        succeeded(deploy("1.1.0-SNAPSHOT", "hello2"));
     }
     // A release is deployed once.
     let (ok, out) = deploy("1.0.0", "changed");
@@ -391,8 +385,7 @@ fn maven_deploy_and_depend() {
         &extra,
     );
     let deploy = format!("cd hello-maven-plugin && {mvn} -Dmaven.install.skip=true deploy");
-    let (ok, out) = mvn_sh(&work, &deploy);
-    assert!(ok, "{out}");
+    succeeded(mvn_sh(&work, &deploy));
     let meta = read(&format!("{gpath}/maven-metadata.xml"));
     assert!(meta.contains("<prefix>pkhello</prefix>"), "{meta}");
     std::fs::write(

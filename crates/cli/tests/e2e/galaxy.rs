@@ -8,7 +8,7 @@ use pkgpod_deb::testutil::have;
 use serde_json::Value;
 
 use crate::common::*;
-use crate::formats::{get_as, repo_token, tar_gz, write_files};
+use crate::formats::*;
 
 const ANSIBLE_NEW: &str = "alpine/ansible:2.21.0";
 
@@ -33,8 +33,7 @@ fn galaxy_collections_with_ansible_galaxy() {
              printf '#!/usr/bin/python\\nfrom ansible.module_utils.basic import AnsibleModule\\ndef main():\\n    m = AnsibleModule(argument_spec={{}})\\n    m.exit_json(changed=False, msg=\"hello {ver}{extra}\")\\nif __name__ == \"__main__\":\\n    main()\\n' > plugins/modules/greet.py; \
              ansible-galaxy collection build --force --output-path /work >/dev/null"
         );
-        let (ok, out) = docker_sh_in(ANSIBLE_NEW, Some(&work), &script);
-        assert!(ok, "{out}");
+        succeeded(docker_sh_in(ANSIBLE_NEW, Some(&work), &script));
     };
     let publish = |ver: &str| {
         let script = format!(
@@ -43,12 +42,10 @@ fn galaxy_collections_with_ansible_galaxy() {
         docker_sh_in(ANSIBLE_NEW, Some(&work), &script)
     };
     build("1.0.0", "");
-    let (ok, out) = publish("1.0.0");
-    assert!(ok, "{out}");
+    succeeded(publish("1.0.0"));
     s.cli(&["label", "ans", "first"]).unwrap();
     build("1.1.0", "");
-    let (ok, out) = publish("1.1.0");
-    assert!(ok, "{out}");
+    succeeded(publish("1.1.0"));
     // Installed by another ansible, the module run.
     let install = |server: &str, token: &str| {
         let script = format!(
@@ -116,14 +113,12 @@ fn galaxy_bug_sha256_in_any_case_and_times_by_upload() {
     };
     let one = collection("1.0.0");
     let sha = pkgpod_deb::hash::hash_bytes(&one).sha256;
-    let (st, out) = publish(one, sha.to_ascii_uppercase());
-    assert_eq!(st, 202, "{out}");
+    answered(202, publish(one, sha.to_ascii_uppercase()));
     // A later second, for a lower version.
     std::thread::sleep(Duration::from_millis(1100));
     let old = collection("0.9.0");
     let sha = pkgpod_deb::hash::hash_bytes(&old).sha256;
-    let (st, out) = publish(old, sha);
-    assert_eq!(st, 202, "{out}");
+    answered(202, publish(old, sha));
     let at = |v: &str| {
         let path = format!("/ans/api/v3/collections/acme/hello/versions/{v}/");
         read(&path)["created_at"].clone()

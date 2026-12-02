@@ -8,7 +8,7 @@ use pkgpod_deb::testutil::have;
 use serde_json::Value;
 
 use crate::common::*;
-use crate::formats::{get_as, put_as, repo_token, write_files, zip_of};
+use crate::formats::*;
 
 const COMPOSER_IMAGE: &str = "composer:2";
 
@@ -42,11 +42,9 @@ fn composer_packages_with_composer() {
         hello_zip(&work.join(version), &files)
     };
     let upload = |v: &str, zip| put_as(&s, &format!("/php/upload?version={v}"), &tok, zip);
-    let (st, out) = upload("1.0.0", make("1.0.0"));
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload("1.0.0", make("1.0.0")));
     s.cli(&["label", "php", "first"]).unwrap();
-    let (st, out) = upload("1.1.0", make("1.1.0"));
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload("1.1.0", make("1.1.0")));
     let (st, _) = upload("1.0.0", make("1.0.0-other"));
     assert_eq!(st, 409, "a version is uploaded once");
     // A project that requires it, installed by composer.
@@ -86,24 +84,20 @@ fn composer_one_version_however_spelt() {
         (p2["packages"]["acme/hello"].as_array().unwrap().clone(), p2)
     };
     let one = make("one");
-    let (st, out) = upload("1.0.0", one.clone());
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload("1.0.0", one.clone()));
     let (st, out) = upload("v1.0.0", one);
     assert!(st == 201 && out.contains("already there"), "{out}");
-    let (st, out) = upload("v1.0.0", make("two"));
-    assert_eq!(st, 409, "{out}");
+    answered(409, upload("v1.0.0", make("two")));
     let (versions, p2) = list();
     assert_eq!(versions.len(), 1, "{p2}");
     assert_eq!(versions[0]["version"], "1.0.0", "{p2}");
     let packages = s.json(&["repo", "packages", "php"]);
     assert_eq!(packages.as_array().unwrap().len(), 1, "{packages}");
     let three = make("three");
-    let (st, out) = upload("1.0.0-beta1", three.clone());
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload("1.0.0-beta1", three.clone()));
     let (st, out) = upload("1.0.0-b1", three);
     assert!(st == 201 && out.contains("already there"), "{out}");
-    let (st, out) = upload("1.0.0-beta.1", make("four"));
-    assert_eq!(st, 409, "{out}");
+    answered(409, upload("1.0.0-beta.1", make("four")));
     let (versions, p2) = list();
     let beta: Vec<_> = versions
         .iter()

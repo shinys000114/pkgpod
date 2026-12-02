@@ -5,7 +5,7 @@
 use pkgpod_deb::testutil::have;
 
 use crate::common::*;
-use crate::formats::{put_as, repo_token, tar_gz, with_token, write_files};
+use crate::formats::*;
 
 const R_IMAGE: &str = "r-base:latest";
 
@@ -67,8 +67,7 @@ fn cran_packages_with_r() {
         write_files(&work.join(format!("{name}-{ver}/{name}")), &files);
         build.push_str(&format!("(cd {name}-{ver} && R CMD build --no-manual --no-build-vignettes {name} >/dev/null && mv {name}_{ver}.tar.gz ..)\n"));
     }
-    let (ok, out) = docker_sh_in(R_IMAGE, Some(&work), &build);
-    assert!(ok, "{out}");
+    succeeded(docker_sh_in(R_IMAGE, Some(&work), &build));
     let upload = |file: &str| {
         let pkg = std::fs::read(work.join(file)).unwrap();
         put_as(&s, "/rpkgs/upload", &tok, pkg)
@@ -77,8 +76,7 @@ fn cran_packages_with_r() {
     assert_eq!(st, 201, "{out}");
     s.cli(&["label", "rpkgs", "first"]).unwrap();
     for f in ["hellopk_1.1.tar.gz", "toolpk_0.1.tar.gz"] {
-        let (st, out) = upload(f);
-        assert_eq!(st, 201, "{out}");
+        answered(201, upload(f));
     }
     let repo = with_token(&s.url("/rpkgs/"), &tok);
     let r = |script: &str| docker_sh(R_IMAGE, &format!("Rscript -e '{script}'"));

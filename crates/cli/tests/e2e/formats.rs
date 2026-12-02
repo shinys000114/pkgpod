@@ -308,3 +308,17 @@ fn unreadable_tree_is_a_500() {
         assert_eq!(status(&s, path, bearer), 500, "{path}");
     }
 }
+
+/// What a command said, which must have succeeded.
+#[track_caller]
+pub(crate) fn succeeded((ok, out): (bool, String)) -> String {
+    assert!(ok, "{out}");
+    out
+}
+
+/// What a request was answered, whose status must be `want`.
+#[track_caller]
+pub(crate) fn answered(want: u16, (st, out): (u16, String)) -> String {
+    assert_eq!(st, want, "{out}");
+    out
+}

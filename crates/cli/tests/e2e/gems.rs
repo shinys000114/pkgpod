@@ -8,7 +8,7 @@ use std::process::Command;
 use pkgpod_deb::testutil::have;
 
 use crate::common::*;
-use crate::formats::{outcome, repo_token, with_token, write_files};
+use crate::formats::*;
 
 const RUBY_IMAGE: &str = "ruby:3.4-slim";
 
@@ -114,8 +114,8 @@ fn gems_bug_repush_reyank_spellings_and_yank_bodies() {
     let (st, out) = push(&s, &tok, false, one);
     assert!(st == 200 && out.contains("already there"), "{out}");
     assert_eq!(audited_rows(&s, "rb", "push").len(), 1);
-    let (st, out) = push(&s, &tok, false, gem(&work.join("two"), "1.0", "two"));
-    assert_eq!(st, 409, "{out}");
+    let said = push(&s, &tok, false, gem(&work.join("two"), "1.0", "two"));
+    answered(409, said);
     let c = reqwest::blocking::Client::new();
     let yank = |query: &str, body: String| {
         let r = c.delete(s.url(&format!("/rb/api/v1/gems/yank?{query}")));
@@ -198,8 +198,7 @@ fn gems_with_gem_and_bundler() {
     assert!(ok && registered, "{out}");
     s.cli(&["label", "rubygems", "first"]).unwrap();
     for g in ["hello-pk-1.1.0.gem", "tool-pk-0.1.0.gem"] {
-        let (ok, out) = push(g);
-        assert!(ok, "{out}");
+        succeeded(push(g));
     }
     // A version is pushed once.
     let (ok, out) = push("hello-pk-1.0.0.gem");
@@ -249,8 +248,7 @@ fn gems_with_gem_and_bundler() {
          bundle install --quiet; bundle exec ruby -e 'require \"hello-pk\"; puts Pk.hello_pk'"
     ));
     assert!(ok && out.contains("hello-pk 1.0.0"), "{out}");
-    let (ok, out) = push("hello-pk-1.2.0.gem");
-    assert!(ok, "{out}");
+    succeeded(push("hello-pk-1.2.0.gem"));
     let (ok, out) = ctr.sh(
         "set -e; cd /a; bundle update --quiet hello-pk; bundle exec ruby -e 'require \"hello-pk\"; puts Pk.hello_pk'",
     );

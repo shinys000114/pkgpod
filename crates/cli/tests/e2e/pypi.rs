@@ -12,7 +12,7 @@ use reqwest::blocking::Response;
 use serde_json::Value;
 
 use crate::common::*;
-use crate::formats::{outcome, repo, repo_token, token};
+use crate::formats::*;
 
 const JSON: &str = "application/vnd.pypi.simple.v1+json";
 const HTML: &str = "text/html; charset=utf-8";
@@ -141,8 +141,7 @@ fn group_of_pypi_repositories() {
         s.serve_port
     );
     let t = s.dir.path().join("t1");
-    let (ok, out) = pip(&["--index-url", &index, "shared-pkg", "only-two"], &t);
-    assert!(ok, "{out}");
+    succeeded(pip(&["--index-url", &index, "shared-pkg", "only-two"], &t));
     let v = installed(&t, "shared_pkg");
     assert!(v.contains("'1.0'"), "the first member's: {v}");
     assert!(t.join("only_two/__init__.py").is_file());
@@ -186,8 +185,7 @@ fn pypi_proxy_cache() {
     repo(&s, &spec);
     let index = s.url("/pp/simple/");
     let t = s.dir.path().join("t1");
-    let (ok, out) = pip(&["--index-url", &index, "foo-bar-baz==1.0"], &t);
-    assert!(ok, "{out}");
+    succeeded(pip(&["--index-url", &index, "foo-bar-baz==1.0"], &t));
     let v = installed(&t, "foo_bar_baz");
     assert!(v.contains("'1.0'"), "{v}");
     // The page links files through here, with their hashes.
@@ -199,8 +197,7 @@ fn pypi_proxy_cache() {
     s.cli(&["repo", "set", "pp", "metadata_minutes=0"]).unwrap();
     drop(up);
     let t = s.dir.path().join("t2");
-    let (ok, out) = pip(&["--index-url", &index, "foo-bar-baz==1.0"], &t);
-    assert!(ok, "{out}");
+    succeeded(pip(&["--index-url", &index, "foo-bar-baz==1.0"], &t));
     // A file whose hash is not the page's.
     let sport = free_port();
     let doc = serde_json::json!({
@@ -329,8 +326,7 @@ fn pypi_with_pip() {
     let anon = format!("http://127.0.0.1:{port}/py/simple/");
     assert!(!pip(&["--index-url", &anon, "foo-bar-baz"], &t("t4")).0);
     // The big one installs whole.
-    let (ok, out) = pip(&["--index-url", &index, "big-pkg"], &t("t5"));
-    assert!(ok, "{out}");
+    succeeded(pip(&["--index-url", &index, "big-pkg"], &t("t5")));
     let pad = std::fs::metadata(t("t5").join("big_pkg/pad.bin")).unwrap();
     assert_eq!(pad.len(), 3 << 20);
     let found = s.json(&["search", "foo"]);
@@ -483,8 +479,7 @@ fn pypi_pages_redirect_and_revalidate_by_their_etag() {
                 .arg(s.dir.path().join(t));
             outcome(c.arg("hello").output().unwrap())
         };
-        let (ok, out) = install("t1");
-        assert!(ok, "{out}");
+        succeeded(install("t1"));
         let (ok, out) = install("t2");
         assert!(ok, "{out}");
         let page: Vec<&str> = out

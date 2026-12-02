@@ -3,7 +3,7 @@
 //! Conda channels, with conda and micromamba.
 
 use crate::common::*;
-use crate::formats::{put_as, repo_token, with_token, write_files};
+use crate::formats::*;
 
 const MINIFORGE_IMAGE: &str = "condaforge/miniforge3:latest";
 
@@ -60,8 +60,7 @@ fn conda_channel_with_conda_and_micromamba() {
         let cph = format!("cph create {name}-{ver} {name}-{ver}-0.{ext} >/dev/null\n");
         pack.push_str(&cph);
     }
-    let (ok, out) = docker_sh_in(MINIFORGE_IMAGE, Some(&work), &pack);
-    assert!(ok, "{out}");
+    succeeded(docker_sh_in(MINIFORGE_IMAGE, Some(&work), &pack));
     let upload = |file: &str| {
         let pkg = std::fs::read(work.join(file)).unwrap();
         put_as(&s, "/chan/upload", &tok, pkg)
@@ -70,8 +69,7 @@ fn conda_channel_with_conda_and_micromamba() {
     assert_eq!(st, 201, "{out}");
     s.cli(&["label", "chan", "first"]).unwrap();
     for f in ["hello-pk-1.1-0.tar.bz2", "tool-pk-0.1-0.conda"] {
-        let (st, out) = upload(f);
-        assert_eq!(st, 201, "{out}");
+        answered(201, upload(f));
     }
     let chan = with_token(&s.url("/chan/"), &tok);
     // conda: the dependency comes along, the newest version.

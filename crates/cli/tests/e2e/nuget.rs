@@ -8,7 +8,7 @@ use pkgpod_deb::testutil::have;
 use serde_json::{Value, json};
 
 use crate::common::*;
-use crate::formats::{repo_token, repos, token, write_files, zip_of};
+use crate::formats::*;
 
 const DOTNET_IMAGE: &str = "mcr.microsoft.com/dotnet/sdk:10.0";
 
@@ -98,8 +98,7 @@ fn nuget_with_dotnet() {
     let symbols = out.contains("Hello.Pk.1.0.0.snupkg") && !out.contains("warn");
     assert!(ok && symbols, "{out}");
     s.cli(&["label", "feed", "first"]).unwrap();
-    let (ok, out) = pack_push("1.1.0");
-    assert!(ok, "{out}");
+    succeeded(pack_push("1.1.0"));
     // A version is pushed once.
     let (ok, out) = pack_push("1.0.0");
     assert!(!ok && out.contains("409"), "{out}");
@@ -129,8 +128,7 @@ fn nuget_with_dotnet() {
     config("");
     let delete =
         format!("{dotnet}; dotnet nuget delete Hello.Pk 1.1.0 -s pk -k {tok} --non-interactive");
-    let (ok, out) = docker_sh_in(DOTNET_IMAGE, Some(&work), &delete);
-    assert!(ok, "{out}");
+    succeeded(docker_sh_in(DOTNET_IMAGE, Some(&work), &delete));
     let (_, found) = get(&format!("{base}query?q=hello"), Some(("token", &tok)));
     let found: Value = serde_json::from_str(&found).unwrap();
     assert_eq!(found["data"][0]["version"], "1.0.0", "{found}");
@@ -169,8 +167,7 @@ fn nuget_symbols_once_and_registration_leaves() {
     );
     assert_eq!(st, 201, "{out}");
     let symbols = sym("sym", "b");
-    let (st, out) = push("symbolpackage", symbols.clone());
-    assert_eq!(st, 201, "{out}");
+    answered(201, push("symbolpackage", symbols.clone()));
     let versions = || s.json(&["versions", "feed"]).as_array().unwrap().len();
     let n = versions();
     // The same symbols again make no new version.
@@ -178,8 +175,7 @@ fn nuget_symbols_once_and_registration_leaves() {
     assert!(st == 202 && out.contains("already there"), "{st} {out}");
     assert_eq!(versions(), n);
     // Other symbols for that version are refused; the first stay.
-    let (st, out) = push("symbolpackage", sym("sym2", "c"));
-    assert_eq!(st, 409, "{out}");
+    answered(409, push("symbolpackage", sym("sym2", "c")));
     assert_eq!(versions(), n);
 
     let says = "says SymbolsPackage";
@@ -313,8 +309,7 @@ fn nuget_key_label_is_taken_with_the_key_s_role() {
         let r = r.send().unwrap();
         (r.status().as_u16(), r.text().unwrap())
     };
-    let (st, out) = push("/feed/api/v2/package", &write);
-    assert_eq!(st, 201, "{out}");
+    answered(201, push("/feed/api/v2/package", &write));
     s.cli(&["label", "feed", "first"]).unwrap();
 
     // The label with the key alone: its own feed.

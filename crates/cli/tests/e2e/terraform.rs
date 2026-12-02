@@ -9,9 +9,7 @@ use pkgpod_deb::testutil::have;
 use serde_json::Value;
 
 use crate::common::*;
-use crate::formats::{
-    get_as, main_key, outcome, put_as, repo, repo_token, tar_gz, tls_listener, user, write_files,
-};
+use crate::formats::*;
 
 const TERRAFORM_IMAGE: &str = "hashicorp/terraform:1.13";
 
@@ -223,8 +221,7 @@ fn terraform_registry_with_terraform_and_tofu() {
         (r.status().as_u16(), r.text().unwrap())
     };
     let provider = "upload/terraform-provider-null_3.2.4_linux_amd64.zip?namespace=team";
-    let (st, out) = put(provider, std::fs::read(&zip).unwrap());
-    assert_eq!(st, 201, "{out}");
+    answered(201, put(provider, std::fs::read(&zip).unwrap()));
     // A module that uses it, in two versions.
     let module = |ver: &str| {
         let main = format!(
@@ -238,8 +235,7 @@ fn terraform_registry_with_terraform_and_tofu() {
         tar_gz(&d, &["main.tf"])
     };
     let version = |v: &str| format!("upload?namespace=team&name=greeting&system=null&version={v}");
-    let (st, out) = put(&version("1.0.0"), module("1.0.0"));
-    assert_eq!(st, 201, "{out}");
+    answered(201, put(&version("1.0.0"), module("1.0.0")));
     s.cli(&["label", "tf", "first"]).unwrap();
     let (st, out) = put(&version("1.1.0"), module("1.1.0"));
     assert_eq!(st, 201, "{out}");
@@ -311,8 +307,8 @@ fn terraform_registry_with_terraform_and_tofu() {
     assert!(st == 201 || st == 409, "{out}");
     let d = work.join("mod-1.1.0");
     write_files(&d, &[("extra.tf", "# changed\n")]);
-    let (st, out) = put(&version("1.1.0"), tar_gz(&d, &["main.tf", "extra.tf"]));
-    assert_eq!(st, 409, "{out}");
+    let said = put(&version("1.1.0"), tar_gz(&d, &["main.tf", "extra.tf"]));
+    answered(409, said);
     s.cli(&["rm", "tf", "modules/team/greeting/null/1.1.0.tar.gz", "-y"])
         .unwrap();
     s.restart();

@@ -9,7 +9,7 @@ use std::process::Command;
 use pkgpod_deb::testutil::{build_deb, have};
 
 use crate::common::*;
-use crate::formats::{main_key, outcome, put_as, repo, token};
+use crate::formats::*;
 
 /// A state for apt-get under the server's directory, with `dirs` made.
 fn apt_state(s: &Server, dirs: &[&str]) -> PathBuf {
@@ -360,6 +360,5 @@ fn a_key_from_gpg_is_imported_and_signs() {
     std::fs::write(&inrelease, text).unwrap();
     let mut gpgv = Command::new("gpgv");
     gpgv.arg("--keyring").arg(&ring).arg(&inrelease);
-    let (ok, out) = outcome(gpgv.output().unwrap());
-    assert!(ok, "{out}");
+    succeeded(outcome(gpgv.output().unwrap()));
 }

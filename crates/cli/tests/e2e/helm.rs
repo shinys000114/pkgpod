@@ -8,7 +8,7 @@ use pkgpod_deb::testutil::have;
 use serde_json::Value;
 
 use crate::common::*;
-use crate::formats::{put_as, repo_token, tar_gz, write_files};
+use crate::formats::*;
 
 const HELM_IMAGES: [&str; 2] = ["alpine/helm:3.19.0", "alpine/helm:4.3.2"];
 
@@ -136,11 +136,9 @@ fn helm_charts_with_helm() {
     assert!(ok && out.contains("web-0.2.0.tgz"), "{out}");
     let upload = |data: Vec<u8>| put_as(&s, "/charts/upload", &tok, data);
     let chart = |f: &str| std::fs::read(work.join(f)).unwrap();
-    let (st, out) = upload(chart("web-0.1.0.tgz"));
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload(chart("web-0.1.0.tgz")));
     s.cli(&["label", "charts", "first"]).unwrap();
-    let (st, out) = upload(chart("web-0.2.0.tgz"));
-    assert_eq!(st, 201, "{out}");
+    answered(201, upload(chart("web-0.2.0.tgz")));
     // A version is uploaded once (other content needs replace).
     let mut other = chart("web-0.1.0.tgz");
     other.extend_from_slice(&[0; 8]);
@@ -170,11 +168,9 @@ fn helm_charts_with_helm() {
     }
     // ChartMuseum's API, as helm cm-push and CI scripts use it.
     let script = "set -e; sed -i \"s/^version: .*/version: 0.3.0/\" web/Chart.yaml; helm package web >/dev/null";
-    let (ok, out) = docker_sh_in(images[0], Some(&work), script);
-    assert!(ok, "{out}");
+    succeeded(docker_sh_in(images[0], Some(&work), script));
     let (ct, form) = form_of("chart", &chart("web-0.3.0.tgz"));
-    let (st, out) = post_chart(&s, "charts", &tok, "", &ct, form);
-    assert_eq!(st, 201, "{out}");
+    answered(201, post_chart(&s, "charts", &tok, "", &ct, form));
     let mut changed = chart("web-0.3.0.tgz");
     changed.extend_from_slice(&[0; 16]);
     // A body of no type is a chart.
@@ -237,8 +233,8 @@ fn helm_app_version_that_looks_like_a_number() {
     let meta = "apiVersion: v2\nname: num\nversion: 1.0.0\nappVersion: 1.10\n";
     write_files(&work, &[("num/Chart.yaml", meta)]);
     std::fs::create_dir_all(work.join("num/templates")).unwrap();
-    let (st, out) = put_as(&s, "/charts/upload", &tok, tar_gz(&work, &["num"]));
-    assert_eq!(st, 201, "{out}");
+    let said = put_as(&s, "/charts/upload", &tok, tar_gz(&work, &["num"]));
+    answered(201, said);
     let base = s.url("/charts/");
     let (ok, out) = docker_sh(
         images[0],
