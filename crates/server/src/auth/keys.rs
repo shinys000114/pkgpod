@@ -120,34 +120,38 @@ impl Keys {
     }
 
     /// The server's secret for signed URLs (32 bytes beside its other
-    /// keys, made on first use; backed up with them).
+    /// keys, made on first use; backed up with them). Made whole beside
+    /// it and linked in only where there is none yet: two that make one
+    /// at once (two requests, or the server and a command on the same
+    /// data) both use the one that landed.
     pub fn url_secret(&self) -> Result<Vec<u8>> {
         let path = self.rsa_dir.join("server.secret");
-        match std::fs::read(&path) {
-            Ok(s) if s.len() == 32 => return Ok(s),
-            Ok(_) => return Err(Error::Invalid(format!("{}: not 32 bytes", path.display()))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::Invalid(format!("{}: {e}", path.display()))),
+        let read = || match std::fs::read(&path) {
+            Ok(s) if s.len() == 32 => Ok(Some(s)),
+            Ok(_) => Err(Error::Invalid(format!("{}: not 32 bytes", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io(&path, e)),
+        };
+        if let Some(s) = read()? {
+            return Ok(s);
         }
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::create_dir_all(&self.rsa_dir)
-            .map_err(|e| Error::Invalid(format!("{}: {e}", self.rsa_dir.display())))?;
+        std::fs::create_dir_all(&self.rsa_dir).map_err(|e| io(&self.rsa_dir, e))?;
+        // A NamedTempFile is made with mode 0600.
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".server.secret")
+            .tempfile_in(&self.rsa_dir)
+            .map_err(|e| io(&self.rsa_dir, e))?;
         let s: [u8; 32] = rand::random();
-        let tmp = self.rsa_dir.join("server.secret.tmp");
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| Error::Invalid(format!("{}: {e}", tmp.display())))?;
-        f.write_all(&s)
-            .and_then(|_| f.sync_all())
-            .map_err(|e| Error::Invalid(format!("{}: {e}", tmp.display())))?;
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
-        Ok(s.to_vec())
+        tmp.write_all(&s)
+            .and_then(|()| tmp.as_file().sync_all())
+            .map_err(|e| io(tmp.path(), e))?;
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => Ok(s.to_vec()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                read()?.ok_or_else(|| io(&path, e.error))
+            }
+            Err(e) => Err(io(&path, e.error)),
+        }
     }
 
     /// The server's usign key, made on first use.
@@ -396,5 +400,49 @@ impl pkgpod_engine::Signer for Keys {
             .usign_key()
             .map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
         Ok((k.id(), k.public_file()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first use of the URL secret by several at once (each with
+    /// keys of its own, as two processes on one data directory) makes
+    /// one: every caller gets the secret that is kept.
+    #[test]
+    fn import_addr_url_secret_first_use_makes_one() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&d.path().join("pkgpod.db")).unwrap());
+        let rsa = d.path().join("rsa");
+        for _ in 0..20 {
+            let _ = std::fs::remove_dir_all(&rsa);
+            let start = std::sync::Barrier::new(8);
+            let got: Vec<Vec<u8>> = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let k = Keys::new(db.clone(), d.path(), &rsa);
+                            start.wait();
+                            k.url_secret().unwrap()
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let kept = std::fs::read(rsa.join("server.secret")).unwrap();
+            assert_eq!(kept.len(), 32);
+            assert!(got.iter().all(|g| *g == kept));
+            // Nothing else is left beside it.
+            assert_eq!(std::fs::read_dir(&rsa).unwrap().count(), 1);
+        }
+        let k = Keys::new(db, d.path(), &rsa);
+        std::fs::write(rsa.join("server.secret"), b"short").unwrap();
+        assert!(
+            k.url_secret()
+                .unwrap_err()
+                .to_string()
+                .contains("not 32 bytes")
+        );
     }
 }
