@@ -2129,6 +2129,29 @@ fn deploy_guard_takes_no_maven_file_before_its_pom() {
     assert_eq!(s.json(&["versions", "md"]).as_array().unwrap().len(), 1);
 }
 
+/// A label's path through a group is not found, before the deploy
+/// member's rights are asked: a cargo publish under one, and npm's
+/// labelled registry (`-/label/`), as at a group without one.
+#[test]
+fn deploy_label_paths_through_a_group_are_not_found() {
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create cd -f cargo
+         repo create cg -f cargo -k group -s members=cd -s deploy=cd
+         repo create nd -f npm
+         repo create ng -f npm -k group -s members=nd -s deploy=nd",
+    );
+    s.add_user("r", &[("cg", "read"), ("ng", "read")]);
+    let w = s.add_token("w --repos cd,cg,nd,ng --write");
+    for who in [Who::Basic(&w), Who::User("r")] {
+        for p in ["/cg/@first/api/v1/crates/new", "/ng/-/label/first/hello"] {
+            let r = send_as(Method::PUT, &s.url(p), who, "{}");
+            assert_eq!(r.status, 404, "{p} {who:?}: {}", r.body);
+        }
+    }
+}
+
 /// A publish through a group takes no name new to its deploy member
 /// that a proxy member of the group keeps, but one the proxy found
 /// missing upstream, or one the group reserves; the proxy's upstream is
