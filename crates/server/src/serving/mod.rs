@@ -2034,21 +2034,24 @@ pub async fn body_to_store(
     stream_to_store(store, body.into_data_stream(), limit).await
 }
 
+/// Bytes of a body gathered before they are written at once.
+const WRITE_AT_ONCE: usize = 256 << 10;
+
 /// Writes a stream of chunks into a repository's store: a chunk that
 /// cannot be read, or more than `limit` bytes, is the client's fault;
 /// what the store fails at is logged here, with the path it names, and
-/// answered with none ([`StoreError`]).
-pub async fn stream_to_store<S, B, E>(
+/// answered with none ([`StoreError`]). The file is started, written
+/// (up to [`WRITE_AT_ONCE`] bytes at a time) and committed on blocking
+/// threads, never on the async ones a slow disk would hold.
+pub async fn stream_to_store<S, E>(
     store: pkgpod_base::store::Store,
     stream: S,
     limit: u64,
 ) -> Result<(Digest, u64), StoreError>
 where
-    S: futures_util::Stream<Item = Result<B, E>>,
-    B: AsRef<[u8]>,
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, E>>,
     E: std::fmt::Display,
 {
-    use std::io::Write;
     let mut inc = tokio::task::spawn_blocking({
         let s = store.clone();
         move || s.incoming()
@@ -2058,22 +2061,53 @@ where
     .map_err(|e| store_failed(&e, StoreError::of(&e)))?;
     futures_util::pin_mut!(stream);
     let mut n = 0u64;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| StoreError::Body(pkgpod_proto::form::reading_failed(e)))?;
-        let chunk = chunk.as_ref();
-        n += chunk.len() as u64;
-        if n > limit {
-            return Err(StoreError::TooLarge(limit));
+    let mut held: Vec<axum::body::Bytes> = Vec::new();
+    let mut held_len = 0;
+    loop {
+        let next = stream.next().await;
+        let ended = next.is_none();
+        if let Some(chunk) = next {
+            let chunk =
+                chunk.map_err(|e| StoreError::Body(pkgpod_proto::form::reading_failed(e)))?;
+            n += chunk.len() as u64;
+            if n > limit {
+                return Err(StoreError::TooLarge(limit));
+            }
+            held_len += chunk.len();
+            held.push(chunk);
+            if held_len < WRITE_AT_ONCE {
+                continue;
+            }
         }
-        inc.write_all(chunk).map_err(|e| {
-            let e = pkgpod_base::Error::io(inc.path(), e);
-            store_failed(&e, StoreError::of(&e))
-        })?;
+        if !held.is_empty() {
+            let chunks = std::mem::take(&mut held);
+            held_len = 0;
+            inc = tokio::task::spawn_blocking(move || write_chunks(inc, &chunks))
+                .await
+                .map_err(|e| store_failed(e, StoreError::store(None)))?
+                .map_err(|e| store_failed(&e, StoreError::of(&e)))?;
+        }
+        if ended {
+            break;
+        }
     }
     tokio::task::spawn_blocking(move || store.commit(inc, None))
         .await
         .map_err(|e| store_failed(e, StoreError::store(None)))?
         .map_err(|e| store_failed(&e, StoreError::of(&e)))
+}
+
+/// Writes `chunks` into `inc`, given back to write on; blocks.
+fn write_chunks(
+    mut inc: pkgpod_base::store::Incoming,
+    chunks: &[axum::body::Bytes],
+) -> Result<pkgpod_base::store::Incoming, pkgpod_base::Error> {
+    use std::io::Write;
+    for c in chunks {
+        inc.write_all(c)
+            .map_err(|e| pkgpod_base::Error::io(inc.path(), e))?;
+    }
+    Ok(inc)
 }
 
 pub use pkgpod_proto::StoreError;
@@ -2524,6 +2558,30 @@ mod tests {
                 "{at:?}: {body}"
             );
         }
+    }
+
+    /// A body that comes in many chunks, more than are written at once,
+    /// is stored whole; one past its limit is refused as it passes it.
+    #[tokio::test]
+    async fn a_body_of_many_chunks_is_stored_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let store = pkgpod_base::store::Store::new(d.path().join("store"));
+        let chunk = axum::body::Bytes::from(vec![7u8; 10_000]);
+        let chunks = |n: usize| {
+            futures_util::stream::iter(
+                (0..n).map(|_| Ok::<_, std::convert::Infallible>(chunk.clone())),
+            )
+        };
+        let whole = vec![7u8; 10_000 * 100];
+        let got = stream_to_store(store.clone(), chunks(100), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(got, (Digest::of(&whole), whole.len() as u64));
+        assert_eq!(std::fs::read(store.path(&got.0)).unwrap(), whole);
+        let e = stream_to_store(store, chunks(100), 999_999)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::TooLarge(999_999)), "{e}");
     }
 
     /// A refused body is read off over HTTP/1 only, and not for a 429 or
