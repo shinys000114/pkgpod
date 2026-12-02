@@ -71,30 +71,22 @@ pub struct Http {
     limit: Option<Arc<Limiter>>,
 }
 
-/// What requests go out by.
-enum Out {
-    /// A client made here ([`Http::new`]), held to nothing.
-    Own(reqwest::Client),
-    /// A client of the server's Egress ([`Http::with_client`]): held to
-    /// the reach of who set the address.
-    Egress(pkgpod_net::Client),
-}
+/// What requests go out by: a client of the server's Egress, held to
+/// the reach of who set the address.
+struct Out(pkgpod_net::Client);
 
 impl Out {
-    /// A GET of `url`. Through an Egress client, `url` is read as an
-    /// address that a document names, and its host is checked first.
+    /// A GET of `url`, read as an address that a document names, its
+    /// host checked first.
     fn get(&self, url: &str) -> Result<reqwest::RequestBuilder, FetchError> {
-        match self {
-            Out::Own(c) => Ok(c.get(url)),
-            Out::Egress(c) => {
-                let addr = match Address::parse(url, Use::Named) {
-                    Ok(Address::Http(a)) => a,
-                    Ok(_) => return Err(FetchError::Bad(format!("{url}: not an http(s) URL"))),
-                    Err(e) => return Err(FetchError::Bad(e.to_string())),
-                };
-                c.get(&addr).map_err(|e| FetchError::Bad(e.to_string()))
-            }
-        }
+        let addr = match Address::parse(url, Use::Named) {
+            Ok(Address::Http(a)) => a,
+            Ok(_) => return Err(FetchError::Bad(format!("{url}: not an http(s) URL"))),
+            Err(e) => return Err(FetchError::Bad(e.to_string())),
+        };
+        self.0
+            .get(&addr)
+            .map_err(|e| FetchError::Bad(e.to_string()))
     }
 }
 
@@ -140,15 +132,6 @@ pub fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String, Error> {
     Ok(hex(&h.finalize()))
 }
 
-/// The runtime an [`Http`] runs its requests on.
-fn runtime() -> Result<tokio::runtime::Runtime, Error> {
-    Ok(tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_name("pkgpod-http")
-        .enable_all()
-        .build()?)
-}
-
 impl Http {
     /// Fetches through `client`, made by the server's Egress for the
     /// source's address: the hosts it reaches, its timeouts (a read
@@ -157,33 +140,13 @@ impl Http {
     /// client's.
     pub fn with_client(client: pkgpod_net::Client) -> Result<Self, Error> {
         Ok(Self {
-            client: Out::Egress(client),
+            client: Out(client),
             backoff: Duration::from_millis(500),
-            rt: runtime()?,
-            limit: None,
-        })
-    }
-
-    /// `read_timeout` bounds every single read, so a stalled connection
-    /// fails while a large, slow file still finishes.
-    pub fn new(read_timeout: Duration) -> Result<Self, Error> {
-        let rt = runtime()?;
-        let client = reqwest::Client::builder()
-            .user_agent(format!("pkgpod/{}", crate::version()))
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(read_timeout)
-            .build()
-            .map_err(|e| {
-                let mut m = chain(&e);
-                if m.contains("CA certificates") {
-                    m.push_str(" (install the ca-certificates package)");
-                }
-                Error::Http(m)
-            })?;
-        Ok(Self {
-            client: Out::Own(client),
-            backoff: Duration::from_millis(500),
-            rt,
+            rt: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("pkgpod-http")
+                .enable_all()
+                .build()?,
             limit: None,
         })
     }

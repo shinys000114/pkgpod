@@ -118,11 +118,6 @@ pub fn swap_dir(new: &Path, target: &Path) -> Result<bool, Error> {
     Ok(false)
 }
 
-/// Version string for the User-Agent.
-pub fn version() -> &'static str {
-    pkgpod_base::version()
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
