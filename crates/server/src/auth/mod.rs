@@ -95,6 +95,16 @@ pub enum TeamRole {
     Admin,
 }
 
+/// Who changes a team's members ([`Auth::change_member`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangedBy {
+    /// A server admin, who may take a team's last admin away.
+    ServerAdmin,
+    /// The user of this id, as one of the team's admins: refused unless
+    /// they are one as the change is made.
+    TeamAdmin(i64),
+}
+
 /// A change of a team's members ([`Auth::change_member`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberChange {
@@ -1395,9 +1405,12 @@ impl Auth {
         Ok(())
     }
 
-    /// Changes `user`'s place in team `team`, in one write with the
-    /// check: the team's last admin is taken away (out, or made a
-    /// member) only `by_server_admin`. Returns what changed, as its
+    /// Changes `user`'s place in team `team` `by` a server admin or one
+    /// of its admins, in one write with the checks: the team's admin is
+    /// one as the change is made (one not in the team is told there is
+    /// no such team, as of a team there is not, before whether `user`
+    /// is a user), and its last admin is taken away (out, or made a
+    /// member) by a server admin only. Returns what changed, as its
     /// audit row says it (`+dev`, `-dev`, `+dev admin`, `dev admin`,
     /// `dev member`), or nothing when nothing did.
     pub fn change_member(
@@ -1405,11 +1418,31 @@ impl Auth {
         team: &str,
         user: &str,
         change: MemberChange,
-        by_server_admin: bool,
+        by: ChangedBy,
     ) -> Result<Option<String>> {
         use MemberChange::*;
+        let no_team = || Error::NotFound(format!("no team {team}"));
         self.db.write(|tx| {
             let t = team_id(tx, team)?;
+            if let ChangedBy::TeamAdmin(me) = by {
+                let role: Option<String> = tx
+                    .query_row(
+                        "SELECT role FROM team_members WHERE team = ?1 AND user = ?2",
+                        params![t, me],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match role.as_deref() {
+                    Some("admin") => {}
+                    Some(_) => {
+                        return Err(Error::Forbidden(format!(
+                            "only team {team}'s admins and server admins change its members"
+                        )));
+                    }
+                    None => return Err(no_team()),
+                }
+            }
+            let by_server_admin = by == ChangedBy::ServerAdmin;
             let u = user_id(tx, user)?;
             let role: Option<String> = tx
                 .query_row(
@@ -1865,7 +1898,8 @@ mod tests {
         let hello = a.user("hello").unwrap().id;
         let dev = a.user("dev").unwrap().id;
         assert_eq!(a.team_role("acme", hello).unwrap(), Some(TeamRole::Admin));
-        let did = |u: &str, c: MemberChange| a.change_member("acme", u, c, false).unwrap();
+        let by = ChangedBy::TeamAdmin(hello);
+        let did = |u: &str, c: MemberChange| a.change_member("acme", u, c, by).unwrap();
         assert_eq!(did("dev", Join).as_deref(), Some("+dev"));
         assert_eq!(did("dev", Join), None);
         assert_eq!(did("dev", Admin).as_deref(), Some("dev admin"));
@@ -1885,11 +1919,14 @@ mod tests {
             ("acme", "nobody", "no user nobody"),
             ("nosuch", "dev", "no team nosuch"),
         ] {
-            let e = a.change_member(team, user, Join, true).unwrap_err();
-            assert_eq!(e.to_string(), said);
+            let e = a.change_member(team, user, Join, ChangedBy::ServerAdmin);
+            assert_eq!(e.unwrap_err().to_string(), said);
         }
-        a.change_member("acme", "dev", Leave, true).unwrap();
-        let e = a.change_member("acme", "dev", Unadmin, true).unwrap_err();
+        a.change_member("acme", "dev", Leave, ChangedBy::ServerAdmin)
+            .unwrap();
+        let e = a
+            .change_member("acme", "dev", Unadmin, ChangedBy::ServerAdmin)
+            .unwrap_err();
         assert_eq!(e.to_string(), "dev is not in team acme");
         assert!(matches!(
             a.team_role("nosuch", dev),
@@ -1907,18 +1944,52 @@ mod tests {
             a.create_user(u, "password1", false).unwrap();
         }
         a.create_team("acme", Some("hello")).unwrap();
+        let hello = ChangedBy::TeamAdmin(a.user("hello").unwrap().id);
+        let dev = ChangedBy::TeamAdmin(a.user("dev").unwrap().id);
         for c in [Leave, Unadmin] {
-            let e = a.change_member("acme", "hello", c, false).unwrap_err();
+            let e = a.change_member("acme", "hello", c, hello).unwrap_err();
             let said = "hello is the last admin of team acme: only a server admin takes that away";
             assert!(matches!(&e, Error::Forbidden(m) if m == said), "{e}");
         }
         assert_eq!(a.team("acme").unwrap().admins, ["hello"]);
-        a.change_member("acme", "dev", Admin, false).unwrap();
-        a.change_member("acme", "hello", Unadmin, false).unwrap();
-        assert!(a.change_member("acme", "dev", Leave, false).is_err());
-        a.change_member("acme", "dev", Leave, true).unwrap();
+        a.change_member("acme", "dev", Admin, hello).unwrap();
+        a.change_member("acme", "hello", Unadmin, dev).unwrap();
+        assert!(a.change_member("acme", "dev", Leave, dev).is_err());
+        a.change_member("acme", "dev", Leave, ChangedBy::ServerAdmin)
+            .unwrap();
         let t = a.team("acme").unwrap();
         assert_eq!((t.members, t.admins), (vec!["hello".to_string()], vec![]));
+    }
+
+    /// A team admin's role is read in the write that makes their
+    /// change, not before it: one made a member meanwhile changes
+    /// nothing, and one taken out is told there is no such team, before
+    /// whether the user named is one.
+    #[test]
+    fn teams_an_admin_s_role_is_read_with_the_change() {
+        use MemberChange::*;
+        let (_d, a) = auth();
+        for u in ["hello", "dev", "ops"] {
+            a.create_user(u, "password1", false).unwrap();
+        }
+        a.create_team("acme", Some("hello")).unwrap();
+        let hello = ChangedBy::TeamAdmin(a.user("hello").unwrap().id);
+        let dev = ChangedBy::TeamAdmin(a.user("dev").unwrap().id);
+        a.change_member("acme", "dev", Admin, hello).unwrap();
+        // dev, an admin as the request began, is made a member first.
+        a.change_member("acme", "dev", Unadmin, hello).unwrap();
+        let e = a.change_member("acme", "ops", Join, dev).unwrap_err();
+        let said = "only team acme's admins and server admins change its members";
+        assert!(matches!(&e, Error::Forbidden(m) if m == said), "{e}");
+        a.change_member("acme", "dev", Leave, hello).unwrap();
+        for user in ["ops", "nobody"] {
+            let e = a.change_member("acme", user, Join, dev).unwrap_err();
+            assert!(
+                matches!(&e, Error::NotFound(m) if m == "no team acme"),
+                "{e}"
+            );
+        }
+        assert_eq!(a.team("acme").unwrap().members, ["hello"]);
     }
 
     /// What a team reaches: its grants, on a repository or on all, and
@@ -2103,7 +2174,7 @@ mod tests {
         a.create_user("dev", "password2", false).unwrap();
         a.create_user("ops", "password3", false).unwrap();
         a.create_team("ci", None).unwrap();
-        a.change_member("ci", "ops", MemberChange::Join, true)
+        a.change_member("ci", "ops", MemberChange::Join, ChangedBy::ServerAdmin)
             .unwrap();
         repo(&a, "ppa");
         a.grant("ppa", "user:dev", Role::Write).unwrap();

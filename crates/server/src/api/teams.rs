@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{St, Who, blocking};
-use crate::auth::{Caller, MemberChange, Role, TeamRole};
+use crate::auth::{Caller, ChangedBy, MemberChange, Role, TeamRole};
 use crate::{App, Error, Result};
 
 pub fn router() -> Router<Arc<App>> {
@@ -52,16 +52,18 @@ fn role_in(app: &App, c: &Caller, team: &str, what: &str) -> Result<()> {
     }
 }
 
-/// Whether `c` changes team `team`'s members as a server admin (who
-/// may take its last admin away) or as one of its admins. A team admin
-/// changes it with all its user's rights: a session, a password, or a
-/// token of role admin that names no repository, as a server admin
-/// does; a token that writes (`pkgpod login`'s) changes no team.
-fn manager(app: &App, c: &Caller, team: &str) -> Result<bool> {
+/// Whether `c` changes a team's members as a server admin (who may
+/// take its last admin away) or as one of its admins, which the write
+/// that makes the change checks ([`crate::auth::Auth::change_member`]).
+/// A team admin changes it with all its user's rights: a session, a
+/// password, or a token of role admin that names no repository, as a
+/// server admin does; a token that writes (`pkgpod login`'s) changes no
+/// team.
+fn manager(app: &App, c: &Caller) -> Result<ChangedBy> {
     if c.is_admin() {
-        return Ok(true);
+        return Ok(ChangedBy::ServerAdmin);
     }
-    app.require_user(c)?;
+    let u = app.require_user(c)?;
     if let Some(s) = &c.scope
         && (!s.repos.is_empty() || s.role < Role::Admin || s.exchanged)
     {
@@ -71,8 +73,7 @@ fn manager(app: &App, c: &Caller, team: &str) -> Result<bool> {
                 .into(),
         ));
     }
-    role_in(app, c, team, "change its members")?;
-    Ok(false)
+    Ok(ChangedBy::TeamAdmin(u.id))
 }
 
 /// Teams: all for server admins; for others, their own.
@@ -174,8 +175,8 @@ async fn change(
     change: MemberChange,
 ) -> Result<StatusCode> {
     blocking(&app, move |app| {
-        let server_admin = manager(app, &c, &team)?;
-        let done = app.auth.change_member(&team, &user, change, server_admin)?;
+        let by = manager(app, &c)?;
+        let done = app.auth.change_member(&team, &user, change, by)?;
         if let Some(d) = done {
             app.auth.audit(c.name(), "team member", &team, &d);
         }

@@ -887,7 +887,12 @@ pub(super) mod tests {
             .unwrap();
         app.auth.create_team("dev", None).unwrap();
         app.auth
-            .change_member("dev", "alice", crate::auth::MemberChange::Join, true)
+            .change_member(
+                "dev",
+                "alice",
+                crate::auth::MemberChange::Join,
+                crate::auth::ChangedBy::ServerAdmin,
+            )
             .unwrap();
         app.auth
             .grant("*", "user:alice", crate::auth::Role::Read)
