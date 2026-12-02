@@ -155,7 +155,12 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             let res = tokio::task::spawn_blocking(move || {
                 app2.engine()
                     .change(&r, &actor, |_, e| crate::Nuget::list(e, &id, &ver, false))
-                    .inspect(|o| app2.audit_in(&actor, "unlist", &r, &o.summary))
+                    // A version unlisted before changes nothing: no row.
+                    .inspect(|o| {
+                        if o.version.is_some() {
+                            app2.audit_in(&actor, "unlist", &r, &o.summary);
+                        }
+                    })
             })
             .await;
             match res {
@@ -393,7 +398,12 @@ async fn push(app: &Arc<dyn Host>, a: &Ask, req: Request, symbols: bool) -> Resp
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
             .upload(&r, &up, &json!({"symbols": symbols}), &actor)
-            .inspect(|o| app2.audit_in(&actor, "push", &r, &o.summary))
+            // The same package again changes nothing: no row.
+            .inspect(|o| {
+                if o.version.is_some() {
+                    app2.audit_in(&actor, "push", &r, &o.summary);
+                }
+            })
     })
     .await;
     match res {
