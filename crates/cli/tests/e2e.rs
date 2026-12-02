@@ -8107,6 +8107,18 @@ fn group_leave_a_members_admin_takes_it_out() {
         (r.status().as_u16(), r.text().unwrap())
     };
     let stored = || s.json(&["repo", "show", "g"])["settings"]["members"].clone();
+    // Each answer is one the API's document describes.
+    let doc: Value = c
+        .get(format!("{}/api/v1/openapi.json", s.api))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let described = |v: &Value| {
+        let at =
+            "/paths/~1api~1v1~1repos~1{repo}/patch/responses/200/content/application~1json/schema";
+        validate(&doc, doc.pointer(at).expect(at), v, "")
+    };
     assert_eq!(through("acme.txt"), (200, "from acme".into()));
     assert_eq!(through("tools.txt"), (200, "from tools".into()));
     // lea may not read g; of its members, it is shown hello and acme.
@@ -8122,6 +8134,7 @@ fn group_leave_a_members_admin_takes_it_out() {
     );
     assert_eq!(st, 200, "{v}");
     assert_eq!(v, json!({"name": "g", "format": "files", "kind": "group"}));
+    assert_eq!(described(&v), Ok(()));
     assert_eq!(stored(), json!(["hello", "secret", "tools"]));
     assert_eq!(through("acme.txt").0, 404);
     assert_eq!(through("tools.txt"), (200, "from tools".into()));
@@ -8139,6 +8152,7 @@ fn group_leave_a_members_admin_takes_it_out() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["settings"]["members"], json!(["hello"]), "{v}");
     assert_eq!(v["hidden"], json!({"members": 1}), "{v}");
+    assert_eq!(described(&v), Ok(()));
     assert_eq!(stored(), json!(["hello", "secret"]));
     assert_eq!(through("tools.txt").0, 404);
     assert_eq!(through("hello.txt"), (200, "from hello".into()));

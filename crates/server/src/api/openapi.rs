@@ -1535,9 +1535,12 @@ fn ops() -> Vec<Op> {
             .reply(201, "The new repository.", sref("Repo")),
         op("get", "/api/v1/repos/{repo}", "repo_get", "A repository.")
             .reply(200, "The repository.", sref("Repo")),
-        op("patch", "/api/v1/repos/{repo}", "repo_patch", "Change settings {settings} (repository admin; its addresses, urls, server admins only; at a group, a member's admin may take that member out by sending members alone, the list as it is shown less the member, and is answered name, format and kind alone if it may not read the group); republishes. A proxy given another upstream forgets what it cached (evicted).")
+        op("patch", "/api/v1/repos/{repo}", "repo_patch", "Change settings {settings} (repository admin; its addresses, urls, server admins only; at a group, a member's admin may take that member out by sending members alone: those of the group's it may read by itself, in order, less that member); republishes. A proxy given another upstream forgets what it cached (evicted).")
             .body("RepoPatch")
-            .reply(200, "The repository as changed.", sref("Repo")),
+            .reply(200, "The repository as changed; to a member's admin who took it out of a group it may not read, the group's name, format and kind alone.", json!({"anyOf": [
+                sref("Repo"),
+                object("", vec![("name", string()), ("format", string()), ("kind", sref("Kind"))], &["name", "format", "kind"]),
+            ]})),
         op("delete", "/api/v1/repos/{repo}", "repo_delete", "Delete a repository (server admin); a mirror's received tree stays unless ?remove_tree=1.")
             .query("remove_tree", string(), &format!("Also delete a mirror's received tree ({YES}).") )
             .empty(204, "Deleted."),

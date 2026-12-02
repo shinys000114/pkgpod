@@ -155,16 +155,18 @@ deleted, is `a member deleted`.
 A member's admin may take it out of a group whose admin they are not,
 and so take back the consent they gave: a change of the group's
 settings (`PATCH /api/v1/repos/<group>`, or `pkgpod repo set <group>
-members=...`) that names `members` alone, the list as they are shown
-it less one or more members they administer, in its order. Members
-they are not shown stay where they are. One who may read the group is
-answered the group as they see it, one who may not its name, format
-and kind alone; the group's Activity tab shows the change under their
-name, its members named to each viewer as above. Anything else from
-one who is not the group's admin is refused as before, 404 `no
-repository <group>` to one who may not read it and 403 to one who may:
-another member taken out, one added or moved, a member named they are
-not shown, nothing changed, or another setting given, even as it is.
+members=...`) that names `members` alone: the members of the group they
+may read by themselves, in its order, less one or more they administer.
+That is the list a reader of the group is shown; one who may not read
+it is shown none (404) and sends the list as they know it. Members they
+may not read stay where they are. One who may read the group is
+answered the group as they see it, one who may not its name, format and
+kind alone; the group's Activity tab shows the change under their name,
+its members named to each viewer as above. Anything else from one who
+is not the group's admin is refused as before, 404 `no repository
+<group>` to one who may not read it and 403 to one who may: another
+member taken out, one added or moved, a member named they may not read,
+nothing changed, or another setting given, even as it is.
 
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless
