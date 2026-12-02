@@ -79,23 +79,21 @@ fn one_server_per_data_directory() {
 }
 
 /// What a server killed during an import or an upload left is removed
-/// when it starts again, and when its repository is deleted; a mirror's
-/// state that happens to be named as imports were stays, and imports
-/// leave it alone.
+/// when it starts again, and when its repository is deleted. Imports
+/// stage by their repository's id: a mirror's state, named after the
+/// mirror, is never theirs, and they leave it alone.
 #[test]
 fn leftovers_of_a_killed_server_are_removed() {
     let mut s = Server::start();
     s.add_repo("k files");
     s.add_repo("h files");
     s.add_repo("h.import files mirror source=http://127.0.0.1:9/");
+    let (k, h) = (repo_id(&s, "k"), repo_id(&s, "h"));
     let main = s.dir.path().join("data/storages/main");
     let state = main.join("state");
     let left = [
-        state.join(".k.import/pool/a.deb"),
-        state.join(".k.import-cache/hashes"),
-        // As servers before this one named them.
-        state.join("k.import/pool/a.deb"),
-        state.join("k.import-cache/hashes"),
+        state.join(format!(".{k}.import/pool/a.deb")),
+        state.join(format!(".{k}.import-cache/hashes")),
         state.join("h.import/the-mirrors-own"),
         main.join("store/tmp/.tmpAbC123"),
     ];
@@ -104,19 +102,27 @@ fn leftovers_of_a_killed_server_are_removed() {
         std::fs::write(f, "x").unwrap();
     }
     s.restart();
-    for d in [".k.import", ".k.import-cache", "k.import", "k.import-cache"] {
-        assert!(!state.join(d).exists(), "{d}");
+    for d in [format!(".{k}.import"), format!(".{k}.import-cache")] {
+        assert!(!state.join(&d).exists(), "{d}");
     }
-    assert!(!left[5].exists());
-    assert!(left[4].exists(), "a mirror's state is its own");
+    assert!(!left[3].exists());
+    assert!(left[2].exists(), "a mirror's state is its own");
     // An import stages elsewhere (and clears what it staged).
     let _ = s.cli(&["import", "h", "http://127.0.0.1:9/", "--wait"]);
     assert_eq!(s.json(&["jobs", "h"])[0]["state"], "failed");
-    assert!(left[4].exists(), "an import leaves a mirror's state alone");
-    assert!(!state.join(".h.import").exists());
-    std::fs::create_dir_all(state.join(".k.import")).unwrap();
+    assert!(left[2].exists(), "an import leaves a mirror's state alone");
+    assert!(!state.join(format!(".{h}.import")).exists());
+    std::fs::create_dir_all(state.join(format!(".{k}.import"))).unwrap();
     s.pkgpod("repo delete k -y");
-    assert!(!state.join(".k.import").exists());
+    assert!(!state.join(format!(".{k}.import")).exists());
+}
+
+/// Repository `name`'s id, as the database keeps it.
+fn repo_id(s: &Server, name: &str) -> i64 {
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    c.query_row("SELECT id FROM repos WHERE name = ?1", [name], |r| r.get(0))
+        .unwrap()
 }
 
 /// A public mirror `big` with nowhere to sync from, whose tree has

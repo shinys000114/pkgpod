@@ -408,7 +408,7 @@ pub fn recover(db: &Db) -> Result<()> {
 /// storage's store/tmp. Run at start, before anything can make more.
 pub fn remove_leftovers(app: &App) {
     for r in app.engine.repos().unwrap_or_default() {
-        import::remove_staging(app, &r);
+        import::remove_staging(&r);
     }
     for (name, path) in app.engine.storages().unwrap_or_default() {
         let tmp = path.join("store").join("tmp");

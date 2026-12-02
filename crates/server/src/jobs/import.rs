@@ -190,31 +190,21 @@ pub fn start(
 }
 
 /// Where an import of `r` stages what it fetches, and what the fetch
-/// keeps between files. Beside mirrors' state, which is named after the
-/// mirror: no repository name starts with a '.'.
+/// keeps between files: by the repository's id, so a repository made
+/// again under the name never finds them. Beside mirrors' state, which
+/// is named after the mirror: no repository name starts with a '.'.
 fn staging(r: &RepoInfo) -> (std::path::PathBuf, std::path::PathBuf) {
     let state = r.storage_path.join("state");
     (
-        state.join(format!(".{}.import", r.name)),
-        state.join(format!(".{}.import-cache", r.name)),
+        state.join(format!(".{}.import", r.id)),
+        state.join(format!(".{}.import-cache", r.id)),
     )
 }
 
 /// Removes what an import of `r` left: the server stopped during it.
-pub fn remove_staging(app: &App, r: &RepoInfo) {
+pub fn remove_staging(r: &RepoInfo) {
     let (a, b) = staging(r);
-    let mut dirs = vec![a, b];
-    // Servers before named them without the '.', as a repository may be
-    // named: such a directory stays if one is, as it is a mirror's state.
-    for n in [
-        format!("{}.import", r.name),
-        format!("{}.import-cache", r.name),
-    ] {
-        if app.engine.repo(&n).is_err() {
-            dirs.push(r.storage_path.join("state").join(n));
-        }
-    }
-    for d in dirs {
+    for d in [a, b] {
         if d.is_dir() {
             match std::fs::remove_dir_all(&d) {
                 Ok(()) => tracing::info!("removed {}, left by an import", d.display()),
@@ -943,3 +933,48 @@ fn run_oci(
     ))
 }
 
+#[cfg(test)]
+mod tests {
+    use pkgpod_engine::{Kind, NewRepo};
+
+    use super::*;
+
+    /// An import stages by its repository's id: one made again under the
+    /// name never finds what another left, and removing an import's
+    /// leftovers leaves alone what is named after a repository (a
+    /// mirror's state).
+    #[test]
+    fn import_addr_staging_is_by_repository_id() {
+        let d = tempfile::tempdir().unwrap();
+        let app = App::open(crate::Config {
+            data_dir: d.path().join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        let make = |name: &str| {
+            let n = NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings: Value::Null,
+            };
+            app.engine.create_repo(n, "test").unwrap()
+        };
+        let old = make("k");
+        app.engine.delete_repo("k").unwrap();
+        let k = make("k");
+        assert_ne!(old.id, k.id);
+        let state = k.storage_path.join("state");
+        let (a, b) = staging(&k);
+        assert_eq!(a, state.join(format!(".{}.import", k.id)));
+        assert_eq!(b, state.join(format!(".{}.import-cache", k.id)));
+        let (old_a, _) = staging(&old);
+        for dir in [&a, &b, &old_a, &state.join("k.import")] {
+            std::fs::create_dir_all(dir.join("x")).unwrap();
+        }
+        remove_staging(&k);
+        assert!(!a.exists() && !b.exists());
+        assert!(old_a.exists() && state.join("k.import").exists());
+    }
+}

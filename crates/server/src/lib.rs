@@ -569,7 +569,7 @@ impl App {
             // Its fetches stop, and nothing of them is left for one made
             // again under its id.
             self.fetch.forget_repo(r.id);
-            crate::jobs::import::remove_staging(self, &r);
+            crate::jobs::import::remove_staging(&r);
             if let Err(e) = self.forget_name(repo, actor) {
                 tracing::warn!("{repo} deleted, but not all kept by its name was dropped: {e}");
             }
