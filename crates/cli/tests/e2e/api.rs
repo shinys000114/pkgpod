@@ -2020,3 +2020,78 @@ fn errors_api_answers_in_the_envelope_with_its_id_logged() {
         (404, json!("not_found"), Value::Null, None)
     );
 }
+
+/// A body the API takes refuses a top-level field it does not know,
+/// named in the envelope, and does nothing: a misspelt or a guessed
+/// field is never ignored (a repository made private for a "visibility"
+/// at the top).
+#[test]
+fn errors_unknown_fields_in_a_body_are_refused() {
+    let s = Server::start();
+    let pw = admin_password(&s);
+    let admin = || As::User("admin", &pw);
+    let refused = |m: Method, path: &str, body: Value, field: &str| {
+        let (st, v, _) = call(&s, m, path, admin(), body);
+        assert_eq!(
+            (st, &v["code"], &v["field"], &v["class"]),
+            (
+                422,
+                &json!("unknown_field"),
+                &json!(field),
+                &json!("validation")
+            ),
+            "{path}: {v}"
+        );
+    };
+    refused(
+        Method::POST,
+        "/api/v1/repos",
+        json!({"name": "acme", "format": "files", "visibility": "public"}),
+        "visibility",
+    );
+    let (st, v, _) = call(&s, Method::GET, "/api/v1/repos/acme", admin(), Value::Null);
+    assert_eq!(st, 404, "{v}");
+    let (st, v, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/repos",
+        admin(),
+        json!({"name": "acme", "format": "files", "settings": {"visibility": "public"}}),
+    );
+    assert_eq!(st, 201, "{v}");
+    refused(
+        Method::PATCH,
+        "/api/v1/repos/acme",
+        json!({"settings": {"description": "hello"}, "trust": true}),
+        "trust",
+    );
+    let (_, v, _) = call(&s, Method::GET, "/api/v1/repos/acme", admin(), Value::Null);
+    assert_eq!(v["settings"]["description"], "", "{v}");
+    refused(
+        Method::POST,
+        "/api/v1/tokens",
+        json!({"name": "ci", "scope": "write"}),
+        "scope",
+    );
+    refused(
+        Method::POST,
+        "/api/v1/users",
+        json!({"name": "ann", "password": "ann-password", "role": "admin"}),
+        "role",
+    );
+    let (_, v, _) = call(&s, Method::GET, "/api/v1/users", admin(), Value::Null);
+    assert!(!v.to_string().contains("\"ann\""), "{v}");
+    refused(
+        Method::POST,
+        "/api/v1/webhooks",
+        json!({"name": "hook", "url": "http://127.0.0.1:9/", "events": ["version"],
+               "secrets": "hello"}),
+        "secrets",
+    );
+    refused(
+        Method::POST,
+        "/api/v1/repos/acme/labels",
+        json!({"name": "stable", "versoin": "1"}),
+        "versoin",
+    );
+}

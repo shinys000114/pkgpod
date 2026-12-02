@@ -21,6 +21,7 @@ use crate::{App, Error, Result};
 
 /// What to import.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportReq {
     /// deb: the archive root (`http(s)://host/debian/`); files: the
     /// directory (rsync or http(s) listings). Both: a directory on the

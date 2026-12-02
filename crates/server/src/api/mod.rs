@@ -590,6 +590,7 @@ pub(crate) async fn repos(State(app): St, Who(c): Who) -> Result<Json<Value>> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateReq {
     pub(crate) name: String,
     pub(crate) format: String,
@@ -812,6 +813,7 @@ pub(crate) async fn cache_list(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CacheReq {
     pub(crate) paths: Vec<String>,
 }
@@ -1071,6 +1073,7 @@ pub(crate) async fn settings_patch(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PatchReq {
     #[serde(default = "no_settings")]
     pub(crate) settings: Value,
@@ -1564,6 +1567,7 @@ pub(crate) async fn op(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RemoveReq {
     pub(crate) paths: Vec<String>,
 }
@@ -1616,6 +1620,7 @@ pub(crate) async fn cleanup_all(State(app): St, Who(c): Who) -> Result<Json<Valu
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RollbackReq {
     pub(crate) version: String,
 }
@@ -1821,6 +1826,7 @@ pub(crate) async fn upload(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LabelReq {
     pub(crate) name: String,
     #[serde(default)]
@@ -1890,6 +1896,7 @@ pub(crate) async fn grants(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GrantReq {
     pub(crate) subject: String,
     pub(crate) role: String,
@@ -1962,6 +1969,7 @@ pub(crate) async fn me(State(app): St, Who(c): Who) -> Result<Json<Value>> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PasswordReq {
     pub(crate) old: String,
     pub(crate) new: String,
@@ -1995,6 +2003,7 @@ pub(crate) async fn users(State(app): St, Who(c): Who) -> Result<Json<Value>> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct UserReq {
     pub(crate) name: String,
     pub(crate) password: String,
@@ -2022,6 +2031,7 @@ pub(crate) async fn user_create(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct UserPatch {
     #[serde(default)]
     pub(crate) password: Option<String>,
@@ -2071,6 +2081,7 @@ pub(crate) async fn teams(State(app): St, Who(c): Who) -> Result<Json<Value>> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct NameReq {
     pub(crate) name: String,
 }
@@ -2155,6 +2166,7 @@ pub(crate) async fn tokens(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TokenReq {
     pub(crate) name: String,
     #[serde(default)]
@@ -2573,6 +2585,7 @@ pub(crate) async fn trust_delete(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct OidcReq {
     /// The CI's OIDC token.
     token: String,
@@ -2626,6 +2639,7 @@ pub(crate) async fn listeners(State(app): St, Who(c): Who) -> Result<Json<Value>
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListenerReq {
     pub(crate) addr: String,
     #[serde(default)]
@@ -2721,6 +2735,7 @@ pub(crate) async fn keys(State(app): St, Who(c): Who) -> Result<Json<Value>> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct KeyReq {
     /// The secret key, armored (gpg --export-secret-keys --armor).
     pub(crate) secret_key: String,
@@ -2812,6 +2827,7 @@ pub(crate) async fn key_delete(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GenReq {
     pub(crate) uid: String,
 }
@@ -2869,6 +2885,7 @@ pub(crate) async fn storages(State(app): St, Who(c): Who) -> Result<Json<Value>>
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StorageReq {
     pub(crate) path: String,
 }
@@ -2911,6 +2928,7 @@ pub(crate) async fn storage_delete(
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GcReq {
     #[serde(default)]
     pub(crate) dry_run: bool,

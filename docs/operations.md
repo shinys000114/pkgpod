@@ -160,6 +160,8 @@ or content type that does not parse, a method the path does not take):
 - `field`: the request's field at fault, where there is one
   (`settings.x` for one inside another).
 
+A body the API takes refuses top-level fields it does not know (422,
+`unknown_field`, the field named), so a misspelt one is never ignored.
 `pkgpod` prints an error with its id: `pkgpod: no repository acme
 (error id 3f9a0c21b7d4)`. What the serving listeners answer in a
 format's own words (npm's JSON, OCI's codes, plain text) stays as the

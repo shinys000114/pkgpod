@@ -47,6 +47,7 @@ const MAX_DOC: usize = 1 << 20;
 
 /// A trust rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub name: String,
     #[serde(default = "github")]

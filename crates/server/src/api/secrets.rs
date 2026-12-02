@@ -110,6 +110,7 @@ pub(crate) async fn secrets(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SecretSet {
     /// basic or bearer.
     pub(crate) kind: String,

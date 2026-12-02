@@ -47,6 +47,7 @@ const KEPT_DAYS: i64 = 30;
 
 /// A webhook. `secret` is never shown; `has_secret` says whether one is set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Hook {
     pub name: String,
     pub url: String,
