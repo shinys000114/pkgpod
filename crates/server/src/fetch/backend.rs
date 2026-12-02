@@ -217,7 +217,9 @@ impl Backend for Wired {
             .engine
             .cache_commit(repo, generation, seq, row, also)
             .map_err(failed)?;
-        if c == Commit::Kept && row.kind == CacheKind::File {
+        // A document kept with a file (an OCI tag with its manifest)
+        // grows the proxy too.
+        if c == Commit::Kept && rows.iter().any(|r| r.kind == CacheKind::File) {
             // Kept all the same: the next file kept shrinks again.
             let _ = self.shrink(&app, repo);
         }
@@ -745,5 +747,24 @@ mod tests {
             .unwrap();
         assert_eq!(b.generation(r.id).unwrap(), Some(1));
         assert!(b.row(r.id, "hello").unwrap().is_none());
+    }
+
+    /// A proxy over its size limit is shrunk once a file is kept, kept
+    /// alone or with a document (an OCI tag's manifest at its digest).
+    #[test]
+    fn fetch_backend_shrinks_a_proxy_once_a_file_is_kept() {
+        let (_d, app) = app();
+        let r = proxy_repo(&app, "acme", "oci", "http://127.0.0.1:9/");
+        app.engine
+            .update_settings("acme", &serde_json::json!({"max_mib": 1}))
+            .unwrap();
+        let b = wired(&app);
+        let tag = row("hello/manifests/1.0.0", CacheKind::Meta, b"{}");
+        let mut big = row("hello/manifests/sha256:0", CacheKind::File, b"{}");
+        big.size = 2 << 20;
+        let k = b.commit(r.id, 0, 10, &[tag, big]).unwrap();
+        assert_eq!(k, Kept::Kept);
+        assert!(b.row(r.id, "hello/manifests/1.0.0").unwrap().is_some());
+        assert!(b.row(r.id, "hello/manifests/sha256:0").unwrap().is_none());
     }
 }
