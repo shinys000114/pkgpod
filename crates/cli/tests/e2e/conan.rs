@@ -46,6 +46,25 @@ fn conan_error_bodies_name_no_path() {
     assert_eq!((r.status().as_u16(), r.text().unwrap()), failed);
 }
 
+/// A revision uploaded again as it is (its files, then its manifest)
+/// changes nothing and writes no audit row; the first upload writes its
+/// one.
+#[test]
+fn errors_a_revision_uploaded_again_writes_no_audit_row() {
+    let s = Server::start();
+    s.mkrepo("cpp -f conan");
+    let tok = s.mktoken("ci --repos cpp --write");
+    let files = "/cpp/v2/conans/hello/1.0/_/_/revisions/aaaa/files";
+    for _ in 0..2 {
+        let (st, out) = put(&s, &tok, &format!("{files}/conanfile.py"), b"# hi\n");
+        assert_eq!(st, 201, "{out}");
+        let (st, out) = put(&s, &tok, &format!("{files}/conanmanifest.txt"), b"1\n");
+        assert_eq!(st, 201, "{out}");
+    }
+    let rows = audited_rows(&s, "cpp", "upload");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+}
+
 /// Conan files put before their revision's manifest wait in their
 /// repository only while it lives: one made again under its name does
 /// not take what was put to the deleted one, whether its manifest comes

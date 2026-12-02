@@ -663,7 +663,12 @@ async fn file_op(
                 }
                 Ok(format!("uploaded {dir2} ({put} files)"))
             })
-            .inspect(|o| app2.audit_in(&actor, "upload", &r, &o.summary))
+            // A revision uploaded again changes nothing: no row.
+            .inspect(|o| {
+                if o.version.is_some() {
+                    app2.audit_in(&actor, "upload", &r, &o.summary);
+                }
+            })
     })
     .await;
     match res {
