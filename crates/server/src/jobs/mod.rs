@@ -879,7 +879,7 @@ impl Fetching {
     /// The check before anything is fetched from `host`: refused when it
     /// is, or resolves only to, addresses outside the reach (a name that
     /// does not resolve here is left to the fetches).
-    fn check(&self, host: &Host) -> std::result::Result<(), String> {
+    pub(crate) fn check(&self, host: &Host) -> std::result::Result<(), String> {
         block_on(self.egress.check(host, self.reach))?
             .map(|_| ())
             .map_err(|e| format!("the source: {e}"))

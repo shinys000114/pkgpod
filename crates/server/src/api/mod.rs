@@ -3180,12 +3180,15 @@ pub(crate) async fn import(
         // Into the repository checked, as a sync.
         let held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
-        if crate::jobs::import::local_source(&req.source).is_some() && !c.is_admin() {
-            return Err(Error::Forbidden(
-                "reading a directory on the server is for server admins".into(),
-            ));
-        }
-        let id = crate::jobs::import::start(&app2, &held, &repo, req, c.name())?;
+        // A server admin's import fetches as their addresses do (from
+        // an internal network, a directory on the server); anyone
+        // else's, from public addresses and what upstream_allow lists.
+        let reach = if c.is_admin() {
+            pkgpod_net::Reach::Internal
+        } else {
+            pkgpod_net::Reach::Public
+        };
+        let id = crate::jobs::import::start(&app2, &held, &repo, req, reach, c.name())?;
         app.auth
             .audit(c.name(), "import start", &repo, &id.to_string());
         Ok(id)

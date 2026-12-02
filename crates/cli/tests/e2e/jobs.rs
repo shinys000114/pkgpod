@@ -556,6 +556,82 @@ fn egress_untrusted_rsync_source_on_the_loopback_is_refused() {
     assert_eq!(get(&s.url("/rs/hello.txt"), None).1, "hello");
 }
 
+/// `repo`'s newest job once it has ended: its state and summary.
+fn ended_job(s: &Server, repo: &str) -> (String, String) {
+    let t = Instant::now();
+    loop {
+        let (state, summary) = last_job(s, repo);
+        if !matches!(state.as_str(), "queued" | "running") {
+            return (state, summary);
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "{repo}: {state}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// On a server without upstream_allow, an import reaches the loopback
+/// only when a server admin asks for it. One a repository's writer
+/// starts fails before anything is asked of its source, over http(s),
+/// rsync, from an apt archive or a registry; a directory on the server
+/// is refused as it is asked for. The address is read once, as asked
+/// for: the summary names it in its normal form.
+#[test]
+fn import_addr_reach_is_the_callers() {
+    let s = Server::start_without_allow();
+    let (port, asked) = stub_upstream_log(
+        0,
+        vec![
+            ("/".into(), b"<a href=\"hello.txt\">hello.txt</a>".to_vec()),
+            ("/hello.txt".into(), b"hello".to_vec()),
+        ],
+    );
+    s.add_repo("f files visibility=public");
+    s.add_repo("d deb");
+    s.add_repo("o oci");
+    s.add_user("w", &[("f", "write"), ("d", "write"), ("o", "write")]);
+    let w = As::User("w", "w-password");
+    let import = |repo: &str, body: Value| {
+        let path = format!("/api/v1/repos/{repo}/import");
+        let (st, v, _) = call(&s, Method::POST, &path, w, body);
+        assert_eq!(st, 202, "{repo}: {v}");
+        ended_job(&s, repo)
+    };
+    let refused = |host: &str| {
+        (
+            "failed".to_string(),
+            format!("the source: {host}{INTERNAL}"),
+        )
+    };
+    let named = format!("http://localhost:{port}/");
+    let literal = format!("http://127.0.0.1:{port}");
+    assert_eq!(import("f", json!({"source": named})), refused("localhost"));
+    let deb = json!({"source": literal, "dists": ["stable"]});
+    assert_eq!(import("d", deb), refused("127.0.0.1"));
+    let oci = json!({"source": literal, "images": ["acme/hello:1.0.0"]});
+    assert_eq!(import("o", oci), refused("127.0.0.1"));
+    if have("rsync") {
+        let up = tempfile::tempdir().unwrap();
+        std::fs::write(up.path().join("hello.txt"), "hello").unwrap();
+        let d = RsyncDaemon::start(up.path());
+        assert_eq!(import("f", json!({"source": d.url})), refused("127.0.0.1"));
+    }
+    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock());
+    let dir = s.dir.path().join("tree");
+    std::fs::create_dir_all(&dir).unwrap();
+    for src in [dir.to_str().unwrap(), "file:///nowhere/at/all"] {
+        let body = json!({"source": src});
+        let (st, v, _) = call(&s, Method::POST, "/api/v1/repos/f/import", w, body);
+        assert_eq!(st, 403, "{src}: {v}");
+        assert!(v.to_string().contains("server admins"), "{v}");
+    }
+
+    // A server admin's reaches it, its address written either way.
+    let out = s.pkgpod(&format!("import f HTTP://LOCALHOST:{port} --wait"));
+    let from = format!("imported 1 file(s) from http://localhost:{port}/");
+    assert!(out.contains(&from), "{out}");
+    assert_eq!(get(&s.url("/f/hello.txt"), None).1, "hello");
+}
+
 /// A public files repository `b` with builds b1 to b4 of app.bin under
 /// builds/, each linked as current.bin in it when `current`.
 fn builds(s: &Server, current: bool) {

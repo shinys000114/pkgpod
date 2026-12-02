@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use pkgpod_base::addr::{Address, Use};
+use pkgpod_base::addr::{Address, RegistryAddr, Use};
 use pkgpod_engine::{RepoInfo, Upload};
+use pkgpod_net::Reach;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::jobs::Fetching;
 use crate::{App, Error, Result};
 
 /// What to import.
@@ -68,27 +70,7 @@ fn yes() -> bool {
     true
 }
 
-/// The directory on the server a source names (`/dir`, `file:///dir`),
-/// if it names one.
-pub fn local_source(source: &str) -> Option<std::path::PathBuf> {
-    let s = source.trim();
-    if s.starts_with("file://") {
-        pkgpod_mirror::fetch::file_path(s)
-    } else if s.starts_with('/') {
-        Some(s.into())
-    } else {
-        None
-    }
-}
-
-/// How an import fetches: from its source's host as from a server
-/// admin's address (the reach of who asked for it is not passed yet),
-/// from every other host at public reach.
-fn importing(app: &App) -> crate::jobs::Fetching {
-    crate::jobs::Fetching::new(app.egress(), pkgpod_net::Reach::Internal)
-}
-
-/// A local source as a directory that is there.
+/// A directory on the server, as one that is there: its path resolved.
 fn local_dir(p: &std::path::Path) -> Result<std::path::PathBuf> {
     let d = p
         .canonicalize()
@@ -102,72 +84,43 @@ fn local_dir(p: &std::path::Path) -> Result<std::path::PathBuf> {
     Ok(d)
 }
 
-/// Starts an import job into a hosted deb repository, read with the
-/// names held ([`crate::jobs::start`]).
+/// Starts an import job into repository `repo`, read with the names
+/// held ([`crate::jobs::start`]), for one whose fetches reach `reach`:
+/// a server admin ([`Reach::Internal`]), whose import may also read a
+/// directory on the server, or anyone else ([`Reach::Public`]: public
+/// addresses and what `upstream_allow` lists). The source is read here,
+/// once, for the repository's format; the job fetches from that.
 pub fn start(
     app: &Arc<App>,
     names: &crate::Names,
     repo: &str,
-    mut req: ImportReq,
+    req: ImportReq,
+    reach: Reach,
     actor: &str,
 ) -> Result<i64> {
     let r = app.engine.repo(repo)?;
     // The source goes into the job's log and summary and the version's,
     // which every reader of the repository sees (anyone, for a public
-    // one): so would a secret in it. Not echoed.
-    if pkgpod_engine::settings::has_credentials(&req.source, r.format == "oci") {
-        return Err(Error::Invalid(
-            "the source's address takes no user or password: it is shown to every reader of the repository"
-                .into(),
-        ));
-    }
-    let local = local_source(&req.source)
-        .map(|p| local_dir(&p))
-        .transpose()?;
-    if local.is_some() && r.format == "oci" {
-        return Err(Error::Invalid("an OCI import reads a registry".into()));
-    }
-    if r.format == "oci" {
+    // one): it takes no user or password, and one is not echoed.
+    let src = Address::parse(req.source.trim(), Use::Import { format: &r.format })
+        .map_err(|e| Error::Invalid(format!("the source: {e}")))?;
+    let local = match &src {
+        Address::Local(_) if reach == Reach::Public => {
+            return Err(Error::Forbidden(
+                "reading a directory on the server is for server admins".into(),
+            ));
+        }
+        Address::Local(p) => Some(local_dir(p.path())?),
+        _ => None,
+    };
+    let actor2 = actor.to_string();
+    if let Address::Registry(reg) = src {
         if req.images.is_empty() {
             return Err(Error::Invalid("name the images to import".into()));
         }
         for i in &req.images {
-            pkgpod_mirror::oci::parse_ref(&req.source, i)
+            pkgpod_mirror::oci::parse_ref(&reg.to_string(), i)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
-        }
-        let actor2 = actor.to_string();
-        return crate::jobs::start(
-            app,
-            names,
-            r,
-            "import",
-            actor,
-            Box::new(move |app, r, cancel, log| run_oci(app, r, &req, &actor2, cancel, log)),
-        );
-    }
-    if r.format == "files" && r.kind.versioned() {
-        let prefix = req.path.trim_matches('/').to_string();
-        if !prefix.is_empty() {
-            pkgpod_files::check_path(&prefix)?;
-        }
-        let actor2 = actor.to_string();
-        if let Some(dir) = local {
-            return crate::jobs::start(
-                app,
-                names,
-                r,
-                "import",
-                actor,
-                Box::new(move |app, r, cancel, log| {
-                    run_files_local(app, r, &req, &dir, &prefix, &actor2, cancel, log)
-                }),
-            );
-        }
-        let s = req.source.trim();
-        if pkgpod_base::source_kind(s) == pkgpod_base::Source::Invalid {
-            return Err(Error::Invalid(format!(
-                "{s:?}: a source is rsync://, host::module, http(s):// or a directory on the server"
-            )));
         }
         return crate::jobs::start(
             app,
@@ -176,7 +129,39 @@ pub fn start(
             "import",
             actor,
             Box::new(move |app, r, cancel, log| {
-                run_files(app, r, &req, &prefix, &actor2, cancel, log)
+                // The registry's host, checked before anything is asked
+                // of it.
+                Fetching::new(app.egress(), reach).check(reg.origin().host())?;
+                run_oci(app, r, &req, &reg, &actor2, cancel, log)
+            }),
+        );
+    }
+    if r.format == "files" && r.kind.versioned() {
+        let prefix = req.path.trim_matches('/').to_string();
+        if !prefix.is_empty() {
+            pkgpod_files::check_path(&prefix)?;
+        }
+        if let Some(dir) = local {
+            return crate::jobs::start(
+                app,
+                names,
+                r,
+                "import",
+                actor,
+                Box::new(move |app, r, cancel, log| {
+                    run_files_local(app, r, &req, &src, &dir, &prefix, &actor2, cancel, log)
+                }),
+            );
+        }
+        return crate::jobs::start(
+            app,
+            names,
+            r,
+            "import",
+            actor,
+            Box::new(move |app, r, cancel, log| {
+                let out = Fetching::new(app.egress(), reach);
+                run_files(app, r, &req, &src, &out, &prefix, &actor2, cancel, log)
             }),
         );
     }
@@ -188,29 +173,19 @@ pub fn start(
     if req.dists.is_empty() {
         return Err(Error::Invalid("name the dists to import".into()));
     }
-    if let Some(dir) = local {
-        // Read through the mirror engine, which checks the signature and
-        // every file against its index.
-        req.source = format!(
-            "file://{}/",
-            dir.to_string_lossy()
-                .trim_end_matches('/')
-                .replace('%', "%25")
-        );
-    } else if !(req.source.starts_with("http://") || req.source.starts_with("https://")) {
-        return Err(Error::Invalid(format!(
-            "{:?}: imports read http(s) archives or a directory on the server",
-            req.source
-        )));
-    }
-    let actor2 = actor.to_string();
+    // A directory is read as an http(s) archive is, through the mirror
+    // engine, which checks the signature and every file against its
+    // index.
     crate::jobs::start(
         app,
         names,
         r,
         "import",
         actor,
-        Box::new(move |app, r, cancel, log| run(app, r, &req, &actor2, cancel, log)),
+        Box::new(move |app, r, cancel, log| {
+            let out = Fetching::new(app.egress(), reach);
+            run(app, r, &req, &src, &out, &actor2, cancel, log)
+        }),
     )
 }
 
@@ -249,10 +224,13 @@ pub fn remove_staging(app: &App, r: &RepoInfo) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     app: &App,
     r: &RepoInfo,
     req: &ImportReq,
+    src: &Address,
+    out: &Fetching,
     actor: &str,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
@@ -261,7 +239,7 @@ fn run(
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
     std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-    let res = fetch_and_take_in(app, r, req, actor, cancel, log, &staging, &cache);
+    let res = fetch_and_take_in(app, r, req, src, out, actor, cancel, log, &staging, &cache);
     let _ = std::fs::remove_dir_all(&staging);
     let _ = std::fs::remove_dir_all(&cache);
     res
@@ -272,6 +250,8 @@ fn fetch_and_take_in(
     app: &App,
     r: &RepoInfo,
     req: &ImportReq,
+    src: &Address,
+    out: &Fetching,
     actor: &str,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
@@ -279,7 +259,7 @@ fn fetch_and_take_in(
     cache: &std::path::Path,
 ) -> Result<(bool, String, Value), String> {
     let dists: Vec<&str> = req.dists.iter().map(String::as_str).collect();
-    let mut m = pkgpod_mirror::http::HttpMirror::new(&req.source, &dists);
+    let mut m = pkgpod_mirror::http::HttpMirror::at(src, &dists).map_err(|e| e.to_string())?;
     m.components = req.components.clone();
     m.architectures = req.architectures.clone();
     m.sources = req.sources;
@@ -292,11 +272,15 @@ fn fetch_and_take_in(
     } else {
         log("no keyring: the upstream's signature is not checked");
     }
-    let web = match Address::parse(&req.source, Use::Import { format: "deb" }) {
-        Ok(Address::Http(a)) => Some(a),
+    // A directory on the server is read with no request.
+    let web = match src {
+        Address::Http(a) => {
+            out.check(a.host())?;
+            Some(a)
+        }
         _ => None,
     };
-    let http = importing(app).http(web.as_ref())?;
+    let http = out.http(web)?;
     let ctx = pkgpod_mirror::http::Ctx {
         http: &http,
         dest: staging,
@@ -491,7 +475,7 @@ fn fetch_and_take_in(
         .format(&r.format)
         .map_err(|e| e.to_string())?
         .clone();
-    let source = req.source.clone();
+    let source = src.to_string();
     let n = uploads.len();
     let out = app
         .engine
@@ -553,10 +537,13 @@ fn fetch_and_take_in(
 /// Imports a plain tree into a hosted files repository: fetched into a
 /// staging directory, then every file taken in under `prefix` with its
 /// time, as one version.
+#[allow(clippy::too_many_arguments)]
 fn run_files(
     app: &App,
     r: &RepoInfo,
     req: &ImportReq,
+    src: &Address,
+    out: &Fetching,
     prefix: &str,
     actor: &str,
     cancel: &AtomicBool,
@@ -565,11 +552,9 @@ fn run_files(
     let (staging, state) = staging(r);
     let _ = std::fs::remove_dir_all(&staging);
     let res = (|| {
-        let source = Address::parse(req.source.trim(), Use::Import { format: "files" })
-            .map_err(|e| format!("the source: {e}"))?;
         let (ok, summary, _) = crate::jobs::fetch_tree(
-            &source,
-            &importing(app),
+            src,
+            out,
             &crate::jobs::TreeOpts {
                 excludes: req.excludes.clone(),
                 delete: true,
@@ -586,7 +571,7 @@ fn run_files(
             return Err(format!("fetching failed: {summary}"));
         }
         log(&format!("fetched: {summary}; taking the files in"));
-        take_in_tree(app, r, req, &staging, None, prefix, actor, cancel, log)
+        take_in_tree(app, r, req, src, &staging, None, prefix, actor, cancel, log)
     })();
     let _ = std::fs::remove_dir_all(&staging);
     let _ = std::fs::remove_dir_all(&state);
@@ -601,6 +586,7 @@ fn run_files_local(
     app: &App,
     r: &RepoInfo,
     req: &ImportReq,
+    src: &Address,
     dir: &std::path::Path,
     prefix: &str,
     actor: &str,
@@ -609,7 +595,7 @@ fn run_files_local(
 ) -> Result<(bool, String, Value), String> {
     let ex = pkgpod_mirror::files::Excludes::new(&req.excludes).map_err(|e| e.to_string())?;
     log(&format!("reading {} on the server", dir.display()));
-    take_in_tree(app, r, req, dir, Some(&ex), prefix, actor, cancel, log)
+    take_in_tree(app, r, req, src, dir, Some(&ex), prefix, actor, cancel, log)
 }
 
 /// Takes every regular file under `root` into a files repository under
@@ -621,6 +607,7 @@ fn take_in_tree(
     app: &App,
     r: &RepoInfo,
     req: &ImportReq,
+    src: &Address,
     root: &std::path::Path,
     excludes: Option<&pkgpod_mirror::files::Excludes>,
     prefix: &str,
@@ -712,7 +699,7 @@ fn take_in_tree(
         .map_err(|e| e.to_string())?
         .clone();
     let n = ups.len();
-    let source = req.source.trim().to_string();
+    let source = src.to_string();
     let out = app
         .engine
         .change(r, actor, |cx, e| {
@@ -811,11 +798,13 @@ fn run_oci(
     app: &App,
     r: &RepoInfo,
     req: &ImportReq,
+    src: &RegistryAddr,
     actor: &str,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
     use pkgpod_mirror::oci::{Registry, parse_ref};
+    let source = src.to_string();
     let creds = (!req.username.is_empty()).then(|| (req.username.clone(), req.password.clone()));
     let reg = Registry::new(creds).map_err(|e| e.to_string())?;
     let store = r.store();
@@ -862,7 +851,7 @@ fn run_oci(
         Ok(digest)
     };
     for spec in &req.images {
-        let ir = parse_ref(&req.source, spec).map_err(|e| e.to_string())?;
+        let ir = parse_ref(&source, spec).map_err(|e| e.to_string())?;
         let image = if prefix.is_empty() {
             ir.name.clone()
         } else {
@@ -921,7 +910,6 @@ fn run_oci(
         }
     }
     let (n_img, n_man) = (req.images.len(), manifests.len());
-    let source = req.source.trim().to_string();
     let out = app
         .engine
         .change(r, actor, |_, e| {
@@ -954,3 +942,4 @@ fn run_oci(
         json!({"images": n_img, "manifests": n_man, "blobs_fetched": blobs}),
     ))
 }
+
