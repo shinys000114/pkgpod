@@ -105,6 +105,16 @@ fn chain(e: &dyn std::error::Error) -> String {
     s
 }
 
+/// What the server's error envelope `v` says: its error, with its id
+/// (the server's log line of it has the id too).
+fn told(v: &Value) -> Option<String> {
+    let e = v["error"].as_str()?;
+    Some(match v["id"].as_str() {
+        Some(id) => format!("{e} (error id {id})"),
+        None => e.to_string(),
+    })
+}
+
 impl Client {
     /// `auth`: a token (`(token, None)`) or a user and password.
     pub fn new(url: &str, auth: Option<(String, Option<String>)>) -> Result<Client, CliError> {
@@ -145,7 +155,7 @@ impl Client {
         if !status.is_success() {
             let msg = serde_json::from_str::<Value>(&text)
                 .ok()
-                .and_then(|v| v["error"].as_str().map(String::from))
+                .and_then(|v| told(&v))
                 .unwrap_or_else(|| not_pkgpod(status, &text, challenged, &self.base));
             return Err(CliError {
                 code: code_for(status.as_u16()),
@@ -385,6 +395,21 @@ mod tests {
             format!("413 Payload Too Large: {own}")
         );
         assert_eq!(not_pkgpod(code(599), "x", false, "https://x"), "599: x");
+    }
+
+    /// The server's envelope is told with its id; an older answer of
+    /// words alone as it is.
+    #[test]
+    fn errors_are_told_with_their_id() {
+        let v = serde_json::json!({"error": "no repository acme", "code": "not_found",
+                                   "class": "permanent", "id": "3f9a0c21b7d4"});
+        assert_eq!(
+            told(&v).unwrap(),
+            "no repository acme (error id 3f9a0c21b7d4)"
+        );
+        let v = serde_json::json!({"error": "no repository acme"});
+        assert_eq!(told(&v).unwrap(), "no repository acme");
+        assert_eq!(told(&serde_json::json!({"errors": []})), None);
     }
 
     #[test]

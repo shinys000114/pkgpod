@@ -205,6 +205,26 @@ fn cli_says_why_an_upload_or_call_failed() {
     assert!(says, "{err}");
 }
 
+/// An error the server answers is printed with its id, which the
+/// server's log line of it carries too.
+#[test]
+fn errors_the_cli_prints_an_error_with_its_id() {
+    let s = Server::start();
+    let e = cli_fails(&s, "repo show nosuch");
+    let (said, id) = e
+        .split_once("pkgpod: no repository nosuch (error id ")
+        .unwrap_or_else(|| panic!("{e}"));
+    assert!(said.contains("exit status: 4"), "{e}");
+    let id = id
+        .trim_end()
+        .strip_suffix(')')
+        .unwrap_or_else(|| panic!("{e}"));
+    assert!(
+        id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{e}"
+    );
+}
+
 /// The saved login's token goes only to the server it is for; another
 /// address (--url, PKGPOD_URL) gets none, unless one is given.
 #[test]
