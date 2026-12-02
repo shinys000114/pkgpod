@@ -103,7 +103,7 @@ default. Types are in `pkgpod_engine` (`Cx`, `Upload`, `PublishCx`,
 `Item`, `FormHints`, `Kind`, `Error`, `Result`, `Objects`),
 `pkgpod_engine::tree` (`Edit`, `Entry`), `pkgpod_engine::format`
 (`OpSpec`, `Signer`, `NoSigner`) and `pkgpod_engine::settings`
-(`Field`).
+(`Field`, `Addresses`).
 
 | Method | Default | What it is for |
 |---|---|---|
@@ -111,7 +111,7 @@ default. Types are in `pkgpod_engine` (`Cx`, `Upload`, `PublishCx`,
 | `title()` | required | Name for people (`Debian`). |
 | `kinds()` | required | `Kind::Hosted`, and `Kind::Mirror` if the format has mirrors (deb, rpm, arch, apk and files do). Groups and proxies are not listed here. |
 | `settings(kind)` | none | The format's settings of repositories of `kind`, besides the common ones. Not asked for groups and proxies. |
-| `check_settings(kind, settings)` | `Ok` | Rules across settings, after each field is checked. Not called for groups and proxies. |
+| `check_settings(kind, settings, addrs)` | `Ok` | Rules across settings, after each field is checked. An address setting (`Field::address`, `Field::addresses`: a mirror's `source`, `urls`) is read from `addrs`, parsed, never from its text. Not called for groups and proxies. |
 | `ops()` | none | Operations (`OpSpec`: name, help, parameters as `Field`s); the console makes a form of each, `pkgpod op` and `POST /api/v1/repos/<repo>/ops/<op>` run them. |
 | `op(cx, op, params, edit)` | refuses | Applies one operation to `edit`; returns the version's one-line summary. |
 | `upload_fields(objects, root)` | none | Upload parameters, for the console's form (the CLI passes them as `-s key=value`). |
@@ -130,6 +130,14 @@ default. Types are in `pkgpod_engine` (`Cx`, `Upload`, `PublishCx`,
 | `catalog(path, entry)` | `None` | The catalog row (`Item`: name, version, `extra`) of a state-tree leaf that is a package. |
 | `references(entry, store)` | none | Further blobs a blob entry names (OCI layers, a wheel's `.metadata`); garbage collection keeps them while the entry is kept, and promotion copies them. |
 | `check_copy(edit, paths)` | `Ok` | Checks a promotion or copy of `paths` into this tree; formats with rules across paths refuse here (deb: one content per pool file). |
+
+A setting that holds an address is declared with `Field::address(name,
+use, help)` (or `Field::addresses` for a list), `use` being what it is
+for (`pkgpod_base::addr::Use`: a mirror's source of your format, an
+upstream). It is parsed when it is set, refused with words that never
+quote a password, and kept in its normal form: `repo show` gives that
+back, and a fetch reads it. A mirror's `source` must be one
+(`Use::MirrorSource { format }`), else nothing checks it.
 
 Notes on the contexts:
 

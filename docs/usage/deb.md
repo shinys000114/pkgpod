@@ -330,8 +330,9 @@ the server. What narrows an http mirror (`dists`, `components`,
 under `dists/` but by-hash files: every other index there comes with
 the Release that names it.
 
-A `file:///` address of a directory on the server is read as an http
-source is; setting one is for server admins.
+A `file:///` address of a directory on the server (kept as its path,
+`/srv/apt/`) is read as an http source is: it needs `dists`, and may be
+re-signed. Setting one is for server admins.
 
 As with a hosted repository, caches in front are told to ask again for
 a mirror's pool files each time (`Cache-Control: no-cache`; the answer

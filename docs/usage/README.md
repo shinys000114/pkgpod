@@ -260,10 +260,22 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `keep_versions` | Versions to keep | 50 | hosted | Versions kept besides labelled ones and the current one. |
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
 | `members` | Members | none | group | The repositories it reads, in order. |
-| `upstream` | Upstream | the format's public registry | proxy | Where it fetches from (its base URL, as clients would use it; no user or password in it). Shown to those who may write the proxy. |
+| `upstream` | Upstream | the format's public registry | proxy | Where it fetches from (its base URL, as clients would use it; no user or password in it; an OCI proxy's is a registry: `docker.io`, `ghcr.io/team`). Shown to those who may write the proxy. |
 | `metadata_minutes` | Metadata kept (minutes) | 30 | proxy | How long a changing document is used before it is asked for again. |
 | `max_mib` | Size limit (MiB) | 0 (none) | proxy | Files kept at most; the least recently used unpinned ones go first. |
 | `exclude` | Never asked upstream | none | proxy | Names never asked for upstream (a `*` at the end matches the rest). |
+
+An address (`urls`, a proxy's `upstream`, a mirror's `source`) is read
+when it is set and kept in its normal form, which `repo show` gives
+back: the scheme and host in lowercase, without a default port (`:443`
+on https), a base ending with `/` (`https://h/debian/`), an rsync
+daemon's `host::module` as `rsync://host/module/`, Docker Hub's names
+as `https://registry-1.docker.io`, a `file:///` directory as its path.
+The same address written another way is no change of it (a proxy keeps
+what it fetched). Refused: a user or a password, however written (the
+refusal does not quote the address then), a query or a fragment, `.`
+and `..` in the path, and in `urls` an `@...` segment, where it would
+name a label.
 
 Formats with cleanup rules (deb, helm, npm, cargo, go) add, for hosted
 repositories (files repositories remove old build directories instead:
