@@ -953,7 +953,9 @@ async fn fetch_c06_a_304_renews_only_the_row_it_validated() {
 /// C7: an old upstream never answers nor lands. Its flight is aborted
 /// as the upstream changes, its follower cut; a request of the new
 /// generation asks the new host; one of the old asks nothing; and a
-/// commit of the old one after the change is refused.
+/// commit of the old one after the change is refused, its follower
+/// reading the file it asked for whole (a proxy's client asked the old
+/// upstream, and is answered by it, as before the change).
 #[tokio::test(start_paused = true)]
 async fn fetch_c07_an_old_upstream_never_answers_or_lands() {
     let w = world();
@@ -1007,7 +1009,7 @@ async fn fetch_c07_an_old_upstream_never_answers_or_lands() {
     gate.reached().await;
     w.fake.bump(1);
     gate.open();
-    assert!(reading.await.unwrap().is_err());
+    assert_eq!(reading.await.unwrap().unwrap(), b"hello");
     assert!(w.fake.get(1, "other.tgz").is_none());
     assert_eq!(w.fake.log().last().unwrap().2, Kept::Changed);
     w.settle().await;
@@ -1205,7 +1207,13 @@ async fn fetch_c14_a_wrong_digest_never_ends_cleanly() {
         want.expect = Some(expect);
         let followers = join_all((0..3).map(|_| w.ask(want.clone()))).await;
         for got in join_all(followers.into_iter().map(|a| all(stream(a)))).await {
-            assert!(got.is_err(), "{path}: a clean end");
+            let e = got.expect_err("a clean end");
+            // It says why, for the log of who served it.
+            let why = Broken::of(&e).unwrap_or_else(|| panic!("{path}: {e}"));
+            assert!(
+                matches!(why, Fault::Upstream(Failure::Digest, _)),
+                "{path}: {why:?}"
+            );
         }
         w.settle().await;
         assert!(w.fake.get(1, path).is_none());

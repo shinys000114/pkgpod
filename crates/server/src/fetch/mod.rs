@@ -316,6 +316,26 @@ impl Drop for Sub {
     }
 }
 
+/// Why a file a request followed was cut off ([`Follower`]'s error, an
+/// I/O error's inner one): how its fetch failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Broken(pub Fault);
+
+impl Broken {
+    /// What broke `e`, an error a follower ended with, if it says.
+    pub fn of(e: &std::io::Error) -> Option<&Fault> {
+        e.get_ref()?.downcast_ref::<Broken>().map(|b| &b.0)
+    }
+}
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the upstream's file could not be fetched whole")
+    }
+}
+
+impl std::error::Error for Broken {}
+
 /// The failure of a fetch for an upstream the proxy no longer has.
 fn changed() -> Fault {
     Fault::Upstream(Failure::Nowhere, "the upstream changed; ask again".into())

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! A flight's followers: its spool read as it is written, up to what
-//! is held back, the rest once the flight ended with it whole; an error
-//! where it ended otherwise, never a clean end.
+//! is held back, the rest once the flight ended with it whole (kept, or
+//! not for a newer row or another upstream); an error where it ended
+//! otherwise ([`Broken`], which says why), never a clean end.
 
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -10,11 +11,12 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use pkgpod_proto::fetch::Follow;
+use pkgpod_proto::fetch::{Fault, Follow};
+use pkgpod_proto::rules::Failure;
 use tokio::sync::watch;
 
-use super::Sub;
 use super::flight::{End, Progress};
+use super::{Broken, Sub};
 
 /// Bytes read at once.
 const READ: u64 = 256 << 10;
@@ -65,12 +67,14 @@ enum May {
     Some(u64),
     /// Up to here, the end.
     All(u64),
-    /// Nothing more: the flight ended without it whole.
-    Broken,
+    /// Nothing more: the flight ended without it whole, as it says.
+    Broken(Option<Fault>),
 }
 
-fn broken(what: &str) -> std::io::Error {
-    std::io::Error::other(format!("the upstream's file {what}"))
+/// The error a follower ends with where its flight failed: [`Broken`],
+/// which says why.
+fn broken(why: Fault) -> std::io::Error {
+    std::io::Error::other(Broken(why))
 }
 
 async fn next(mut at: At) -> Option<(std::io::Result<Bytes>, At)> {
@@ -82,14 +86,18 @@ async fn next(mut at: At) -> Option<(std::io::Result<Bytes>, At)> {
             let p = at.rx.borrow_and_update();
             match &p.end {
                 None => May::Some(p.verified),
-                Some(End::Kept(_) | End::Newer) => May::All(p.written),
-                Some(_) => May::Broken,
+                Some(End::Kept(_) | End::Newer | End::Changed) => May::All(p.written),
+                Some(End::Failed(f)) => May::Broken(Some(f.clone())),
+                Some(_) => May::Broken(None),
             }
         };
         let upto = match may {
-            May::Broken => {
+            May::Broken(why) => {
                 at.done = true;
-                return Some((Err(broken("could not be fetched whole")), at));
+                let why = why.unwrap_or_else(|| {
+                    Fault::Upstream(Failure::Unanswered, "not fetched whole".into())
+                });
+                return Some((Err(broken(why)), at));
             }
             May::Some(n) | May::All(n) => at.stop.map_or(n, |s| s.min(n)),
         };
@@ -121,7 +129,7 @@ async fn next(mut at: At) -> Option<(std::io::Result<Bytes>, At)> {
         }
         if at.rx.changed().await.is_err() {
             at.done = true;
-            return Some((Err(broken("went away")), at));
+            return Some((Err(broken(super::stopping())), at));
         }
     }
 }

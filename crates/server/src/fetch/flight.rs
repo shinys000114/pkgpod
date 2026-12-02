@@ -75,7 +75,9 @@ pub(super) enum End {
     /// Not kept: a row sent later is (a file's followers read it to the
     /// end, as it was whole and right).
     Newer,
-    /// Not kept: the proxy's upstream changed.
+    /// Not kept: the proxy's upstream changed (a file's followers read
+    /// it to the end, as it was whole and right for the upstream they
+    /// asked: the next request asks the new one).
     Changed,
     /// Nothing there (kept as a miss, but for a HEAD).
     Missing,
