@@ -124,8 +124,12 @@ pkgpod op js deprecate package=hello-pkg version=1.0.0 "message=use 1.2" -y
 pkgpod op js unpublish package=hello-pkg version=1.1.0 -y
 ```
 
-`pkgpod op` shows the plan and asks; `-y` applies it at once. Through
-the API (on the management listener, here `https://pkg.example.org:8090`):
+`pkgpod op` shows the plan and asks; `-y` applies it at once. A
+dist-tag moved from npm or as an operation is the same line in the
+repository's activity, `change` `hello-pkg@latest -> 1.1.0` (`removed
+hello-pkg@beta`), and a tag set to the version it is on already writes
+none. Through the API (on the management listener, here
+`https://pkg.example.org:8090`):
 
 ```sh
 curl -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \

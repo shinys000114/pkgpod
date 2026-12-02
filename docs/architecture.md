@@ -685,7 +685,8 @@ console, the API, the CLI and every client.
   asked to (401) if it did not, by the API as by the serving gate.
 
 Changes are written to the `audit` table; a write that changes
-nothing (a file already there) writes no row. Failed logins are counted
+nothing (a file already there, a tag already on its version) writes no
+row. Failed logins are counted
 in one row per user (unknown users share one, tokens another) and
 place for an hour, the count written now and then. A row or a count
 the database does not take (busy, disk full) is in the server's log

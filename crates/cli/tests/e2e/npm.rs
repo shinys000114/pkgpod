@@ -1163,10 +1163,11 @@ fn npm_stale_rev_is_told_only_to_a_writer() {
 
 /// A dist-tag set or removed (`npm dist-tag add`, `npm dist-tag rm`) is
 /// recorded in the audit log as a change to its repository by who made
-/// it, as a publish is: `dist-tag`, `<pkg> <tag> -> <version>` or
-/// `<pkg> <tag> removed`. One refused (an anonymous caller, a reader)
-/// or that fails (a version or a tag not there, latest removed, a body
-/// that is not a version) records none.
+/// it, in the words of the API's `dist-tag` operation: `change`,
+/// `<pkg>@<tag> -> <version>` or `removed <pkg>@<tag>`. One refused (an
+/// anonymous caller, a reader), that fails (a version or a tag not
+/// there, latest removed, a body that is not a version) or that changes
+/// nothing (a tag already on its version) records none.
 #[test]
 fn npm_dist_tag_audit_rows_name_the_change() {
     let s = Server::start();
@@ -1206,6 +1207,7 @@ fn npm_dist_tag_audit_rows_name_the_change() {
         (M::DELETE, "hello/dist-tags/never", None, "dev", 404),
         (M::DELETE, "hello/dist-tags/latest", None, "dev", 400),
         (M::PUT, beta, one, "dev", 200),
+        (M::PUT, beta, one, "dev", 200),
         (M::PUT, "@team%2flib/dist-tags/next", one, "dev", 200),
         (M::DELETE, beta, None, "reader", 403),
         (M::DELETE, beta, None, "anon", 401),
@@ -1222,21 +1224,27 @@ fn npm_dist_tag_audit_rows_name_the_change() {
     let lib = json!({"latest": "1.0.0", "next": "1.0.0"});
     assert_eq!(tags("@team%2flib"), lib);
     let pw = admin_password(&s);
-    let admin = As::User("admin", &pw);
-    let (st, log, _) = call(&s, M::GET, "/api/v1/audit", admin, Value::Null);
+    let admin = || As::User("admin", &pw);
+    // The API's operation, for its words.
+    let at = "/api/v1/repos/js/ops/dist-tag?apply=1";
+    let tag = json!({"package": "hello", "tag": "rc", "version": "1.0.0"});
+    let (st, out, _) = call(&s, M::POST, at, admin(), tag);
+    assert_eq!(st, 200, "{out}");
+    let (st, log, _) = call(&s, M::GET, "/api/v1/audit", admin(), Value::Null);
     assert_eq!(st, 200, "{log}");
     // Newest first.
     let rows: Vec<[&str; 3]> = log
         .as_array()
         .unwrap()
         .iter()
-        .filter(|a| a["action"] == "dist-tag")
+        .filter(|a| a["action"] == "change" || a["action"] == "dist-tag")
         .map(|a| ["actor", "target", "detail"].map(|k| a[k].as_str().unwrap()))
         .collect();
     let want = [
-        ["dev", "js", "hello beta removed"],
-        ["dev", "js", "@team/lib next -> 1.0.0"],
-        ["dev", "js", "hello beta -> 1.0.0"],
+        ["admin", "js", "hello@rc -> 1.0.0"],
+        ["dev", "js", "removed hello@beta"],
+        ["dev", "js", "@team/lib@next -> 1.0.0"],
+        ["dev", "js", "hello@beta -> 1.0.0"],
     ];
     assert_eq!(rows, want, "{log}");
 }

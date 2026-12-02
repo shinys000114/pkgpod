@@ -517,7 +517,9 @@ async fn update(app: &Arc<dyn Host>, a: &Ask, name: &str, doc: Value, unpublish:
             }
             Ok(said.join("; "))
         })?;
-        app2.audit_in(&actor, "npm", &r, &out.summary);
+        if out.version.is_some() {
+            app2.audit_in(&actor, "npm", &r, &out.summary);
+        }
         Ok(Some(out.summary))
     })
     .await;
@@ -549,7 +551,9 @@ async fn remove(app: &Arc<dyn Host>, a: &Ask, name: &str, version: Option<String
             .change(&r, &actor, |cx, e| f.op(cx, "unpublish", &p, e))
         {
             Ok(out) => {
-                app2.audit_in(&actor, "unpublish", &r, &out.summary);
+                if out.version.is_some() {
+                    app2.audit_in(&actor, "unpublish", &r, &out.summary);
+                }
                 Ok(())
             }
             Err(pkgpod_engine::Error::NotFound(_)) if version.is_some() => Ok(()),
@@ -617,7 +621,9 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, name: &str, body: bytes::Bytes) -
         });
         match out {
             Ok(o) => {
-                app2.audit_in(&actor, "publish", &r, &o.summary);
+                if o.version.is_some() {
+                    app2.audit_in(&actor, "publish", &r, &o.summary);
+                }
                 Ok(o.summary)
             }
             Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::FORBIDDEN, m)),
@@ -656,8 +662,9 @@ fn internal() -> Response {
 }
 
 /// `/-/package/<name>/dist-tags[/<tag>]`: list, set (the body is the
-/// version as a JSON string), remove; a set or a removal is audited
-/// (`dist-tag`).
+/// version as a JSON string), remove; a set or a removal that changes
+/// the tag is audited as the API's `dist-tag` operation is (`change`,
+/// in the operation's words: `hello@beta -> 1.0.0`).
 async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) -> Response {
     let Some((name, tail)) = split_name(rest) else {
         return not_found();
@@ -694,26 +701,26 @@ async fn dist_tags(app: &Arc<dyn Host>, a: &Ask, rest: &[String], req: Request) 
             } else {
                 None
             };
-            let (op, params, detail) = match &version {
+            let (op, params) = match &version {
                 Some(v) => (
                     "dist-tag",
                     json!({"package": name, "tag": tag, "version": v}),
-                    format!("{name} {tag} -> {v}"),
                 ),
-                None => (
-                    "dist-tag-rm",
-                    json!({"package": name, "tag": tag}),
-                    format!("{name} {tag} removed"),
-                ),
+                None => ("dist-tag-rm", json!({"package": name, "tag": tag})),
             };
             let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
             let res = tokio::task::spawn_blocking(move || {
                 let f = app2.engine().format(&r.format)?.clone();
                 // Audited as a change of the repository the request
-                // found, as a publish is.
+                // found, as a publish is; a tag already on its version
+                // changes nothing: no row.
                 app2.engine()
                     .change(&r, &actor, |cx, e| f.op(cx, op, &params, e))
-                    .inspect(|_| app2.audit_in(&actor, "dist-tag", &r, &detail))
+                    .inspect(|o| {
+                        if o.version.is_some() {
+                            app2.audit_in(&actor, "change", &r, &o.summary);
+                        }
+                    })
             })
             .await;
             match res {
