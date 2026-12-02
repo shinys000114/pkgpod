@@ -117,43 +117,49 @@ pub(crate) async fn people_page(st: St, v: Viewer) -> Response {
 
 async fn people_page_of(State(app): St, v: Viewer) -> Result<Response> {
     app.require_admin(&v.caller)?;
-    let all = app.engine.repos()?;
-    let users: Vec<UserRow> = app
-        .auth
-        .users()?
-        .into_iter()
-        .map(|u| UserRow {
-            repos: if u.admin {
-                Vec::new()
-            } else {
-                let caller = Caller {
-                    user: Some(u.clone()),
-                    scope: None,
-                };
-                all.iter()
-                    .filter_map(|r| {
-                        app.auth
-                            .role(&caller, &r.name, pkgpod_proto::Visibility::Private)
-                            .map(|role| (r.name.clone(), role.as_str().to_string()))
-                    })
-                    .collect()
-            },
-            name: u.name,
-            admin: u.admin,
-            disabled: u.disabled,
-            created: when(Some(u.created)),
-        })
-        .collect();
-    let teams = team_rows(&app, app.auth.teams()?, None)?;
-    let global = app
-        .auth
-        .grants(Some("*"))?
-        .into_iter()
-        .map(|g| GrantRow {
-            subject: g.subject,
-            role: g.role.as_str().into(),
-        })
-        .collect();
+    // Users, what each may use, teams and grants on every repository,
+    // read on a blocking thread.
+    let (users, teams, global) = api::blocking(&app, |app| {
+        let all = app.engine.repos()?;
+        let users: Vec<UserRow> = app
+            .auth
+            .users()?
+            .into_iter()
+            .map(|u| UserRow {
+                repos: if u.admin {
+                    Vec::new()
+                } else {
+                    let caller = Caller {
+                        user: Some(u.clone()),
+                        scope: None,
+                    };
+                    all.iter()
+                        .filter_map(|r| {
+                            app.auth
+                                .role(&caller, &r.name, pkgpod_proto::Visibility::Private)
+                                .map(|role| (r.name.clone(), role.as_str().to_string()))
+                        })
+                        .collect()
+                },
+                name: u.name,
+                admin: u.admin,
+                disabled: u.disabled,
+                created: when(Some(u.created)),
+            })
+            .collect();
+        let teams = team_rows(app, app.auth.teams()?, None)?;
+        let global: Vec<GrantRow> = app
+            .auth
+            .grants(Some("*"))?
+            .into_iter()
+            .map(|g| GrantRow {
+                subject: g.subject,
+                role: g.role.as_str().into(),
+            })
+            .collect();
+        Ok((users, teams, global))
+    })
+    .await?;
     Ok(render(&PeoplePage {
         s: v.shell("people"),
         grantable: users.iter().any(|u: &UserRow| !u.admin) || !teams.is_empty(),

@@ -68,21 +68,22 @@ pub(crate) async fn versions_part(
             provenance: provenance_line(&x["provenance"]),
         })
         .collect();
-    let role = app
-        .engine
-        .repo(&repo)
-        .ok()
-        .and_then(|r| crate::serving::role(&app, &v.caller, &r));
+    // The viewer's role, the address its labels are at and the labels,
+    // read on a blocking thread.
+    let (c, name, host) = (v.caller.clone(), repo.clone(), host_of(&headers));
+    let read = api::blocking(&app, move |app| {
+        let r = app.engine.repo(&name)?;
+        let role = crate::serving::role(app, &c, &r);
+        let base = base_url(app, &r, &r.setting_list("urls"), &host);
+        Ok((role, base, app.engine.labels(&name)?))
+    })
+    .await;
+    let (role, base, labels) = match read {
+        Ok(x) => x,
+        Err(e) => return err_part(e),
+    };
     let (can_write, can_admin) = (role >= Some(Role::Write), role >= Some(Role::Admin));
-    let base = app
-        .engine
-        .repo(&repo)
-        .map(|r| base_url(&app, &r, &r.setting_list("urls"), &host_of(&headers)))
-        .unwrap_or_default();
-    let labels: Vec<(String, i64, String, bool)> = app
-        .engine
-        .labels(&repo)
-        .unwrap_or_default()
+    let labels: Vec<(String, i64, String, bool)> = labels
         .into_iter()
         .map(|l| {
             let url = format!("{base}@{}/", l.name);

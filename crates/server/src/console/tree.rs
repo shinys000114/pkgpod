@@ -306,12 +306,9 @@ pub(crate) async fn pkg_detail(
     Path(repo): Path<String>,
     Query(q): Query<PathQ>,
 ) -> Response {
-    let r = match app.repo_for(&v.caller, &repo, Role::Read) {
-        Ok(r) => r,
-        Err(e) => return err_part(e),
-    };
-    let (app2, path) = (app.clone(), q.path.clone());
+    let (app2, path, c) = (app.clone(), q.path.clone(), v.caller.clone());
     let res = tokio::task::spawn_blocking(move || -> Result<PkgDetail> {
+        let r = app2.repo_for(&c, &repo, Role::Read)?;
         let cur = app2
             .engine
             .current(&r)?
