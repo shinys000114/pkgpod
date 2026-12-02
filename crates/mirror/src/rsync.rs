@@ -14,6 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use pkgpod_net::RsyncTarget;
 use serde::Serialize;
 
 use crate::Error;
@@ -52,6 +53,12 @@ pub struct RsyncMirror {
 }
 
 impl RsyncMirror {
+    /// Mirrors from `target`: the source's address as the server's
+    /// Egress checked it, its host written as that address.
+    pub fn to(target: &RsyncTarget, mode: Mode) -> Self {
+        Self::new(target.url(), mode)
+    }
+
     pub fn new(source: &str, mode: Mode) -> Self {
         Self {
             source: source.into(),
@@ -318,6 +325,20 @@ fn remove_update_markers(dest: &Path, log: &(dyn Fn(&str) + Sync)) {
     }
 }
 
+/// The rsync program with an environment of `PATH` alone, as
+/// [`RsyncTarget::command`] gives it: no `RSYNC_PROXY`,
+/// `RSYNC_CONNECT_PROG` or `RSYNC_RSH` takes it elsewhere than its
+/// source, no `RSYNC_PASSWORD` of the server's goes to whoever runs that
+/// daemon, and it speaks in the C locale its output is read in.
+fn rsync(program: &Path) -> Command {
+    let mut c = Command::new(program);
+    c.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        c.env("PATH", path);
+    }
+    c
+}
+
 fn run_pass(
     m: &RsyncMirror,
     ctx: &Ctx,
@@ -325,7 +346,7 @@ fn run_pass(
     extra: &[String],
     delete: bool,
 ) -> Result<Pass, Error> {
-    let mut cmd = Command::new(&m.rsync);
+    let mut cmd = rsync(&m.rsync);
     cmd.args([
         "--recursive",
         "--times",
@@ -467,30 +488,6 @@ fn wait(child: &mut Child, cancel: &AtomicBool) -> Result<i32, Error> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-}
-
-/// Lists the source (`--list-only`) without changing anything.
-pub fn probe(m: &RsyncMirror) -> Result<String, String> {
-    m.validate().map_err(|e| e.to_string())?;
-    let out = Command::new(&m.rsync)
-        .args(["--no-motd", "--list-only"])
-        .arg(format!("--contimeout={}", m.connect_timeout))
-        .arg(format!("--timeout={}", m.connect_timeout.max(30)))
-        .arg(&m.source)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("running {}: {e}", m.rsync.display()))?;
-    let code = out.status.code().unwrap_or(20);
-    if code != 0 {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "rsync exited {code} ({}): {}",
-            exit_meaning(code),
-            err.lines().last().unwrap_or("").trim()
-        ));
-    }
-    let n = String::from_utf8_lossy(&out.stdout).lines().count();
-    Ok(format!("reachable, {n} top-level entries"))
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
@@ -11,9 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Upstream, tree};
+use pkgpod_base::addr::{Address, Use};
 use pkgpod_deb::testutil::have;
 use pkgpod_mirror::Error;
 use pkgpod_mirror::rsync::{Ctx, Mode, RsyncMirror, RsyncReport, sync};
+use pkgpod_net::{Allow, Egress, Lookup, Names, Reach, Refused};
 
 struct Daemon {
     child: Child,
@@ -422,4 +425,75 @@ fn only_daemon_sources() {
     let (r, _) = run(&m, &out.path().join("x"), &AtomicBool::new(false));
     assert!(matches!(r, Err(Error::Config(_))), "{r:?}");
     let _ = PathBuf::new();
+}
+
+/// Made-up names: `mirror.example` is the loopback.
+struct Loopback;
+
+impl Names for Loopback {
+    fn lookup(&self, name: &str) -> Lookup {
+        let ips = match name {
+            "mirror.example" => vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            _ => vec![],
+        };
+        Box::pin(async move { Ok(ips) })
+    }
+}
+
+/// rsync runs against the address the Egress checked: its command line
+/// has the address in place of the name, and its environment is PATH
+/// alone. At public reach that name is refused: nothing is run.
+#[test]
+fn egress_rsync_runs_against_the_checked_address() {
+    if !have("rsync") {
+        return;
+    }
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("hello.txt"), "hello").unwrap();
+    let Some(d) = Daemon::start(src.path()) else {
+        return;
+    };
+    let port = d.url.split(':').nth(2).unwrap().split('/').next().unwrap();
+    // rsync, by a script that writes down what it was given.
+    let bin = tempfile::tempdir().unwrap();
+    let (args, env) = (bin.path().join("args"), bin.path().join("env"));
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\nexec rsync \"$@\"\n",
+        args.display(),
+        env.display()
+    );
+    let prog = bin.path().join("rsync");
+    std::fs::write(&prog, script).unwrap();
+    std::fs::set_permissions(&prog, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let text = format!("rsync://mirror.example:{port}/up/");
+    let Ok(Address::Rsync(addr)) = Address::parse(&text, Use::MirrorSource { format: "files" })
+    else {
+        panic!("{text}");
+    };
+    let egress = Egress::with_names(Allow::default(), None, std::sync::Arc::new(Loopback));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let e = rt.block_on(egress.rsync_target(&addr, Reach::Public));
+    assert_eq!(e, Err(Refused::Internal("mirror.example".into())));
+    let target = rt
+        .block_on(egress.rsync_target(&addr, Reach::Internal))
+        .unwrap();
+    let mut m = RsyncMirror::to(&target, Mode::Tree);
+    m.rsync = prog;
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("t");
+    ok(&m, &dest);
+    assert_eq!(tree(&dest), ["hello.txt"]);
+    let args = std::fs::read_to_string(&args).unwrap();
+    let at = format!("rsync://127.0.0.1:{port}/up/");
+    assert!(args.lines().any(|a| a == at), "{args}");
+    assert!(!args.contains("mirror.example"), "{args}");
+    let env = std::fs::read_to_string(&env).unwrap();
+    let shell = ["PATH", "PWD", "OLDPWD", "SHLVL", "_"];
+    let other: Vec<&str> = env
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .filter(|k| !shell.contains(k))
+        .collect();
+    assert!(other.is_empty(), "{env}");
 }
