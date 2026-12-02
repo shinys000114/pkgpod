@@ -60,6 +60,25 @@ install -D -m 0640 -g pkgpod debian/pkgpod.toml /etc/pkgpod/pkgpod.toml
 and a unit like `debian/pkgpod.service`, with `ExecStart` naming
 `/usr/local/bin/pkgpod`.
 
+### Checking a download
+
+Every file of a release (the `.deb` files, the source package, the
+bare binaries, `THIRD-PARTY-NOTICES` and `checksums.txt`) has a build
+provenance attestation: a statement of its SHA256 and of the commit and
+workflow run it came from, signed for the release workflow's run and
+kept by GitHub. Check a downloaded file with the GitHub CLI before
+installing it:
+
+```sh
+gh attestation verify pkgpod_<version>_linux_x86_64 \
+  --repo <owner>/pkgpod \
+  --signer-workflow <owner>/pkgpod/.github/workflows/release.yml
+```
+
+It fails for a file no run of that workflow attested (a file changed
+after the release, or one built elsewhere). `sha256sum -c checksums.txt`
+checks the other files against a `checksums.txt` verified that way.
+
 ## The configuration file and the database
 
 The configuration file holds only what is needed to start. Everything

@@ -541,7 +541,8 @@ Operations:
 - A release has the .deb files, the source package, static binaries
   for x86_64 and aarch64, `checksums.txt` and `THIRD-PARTY-NOTICES`
   (the licences of the crates the binary links, also in
-  `/usr/share/doc/pkgpod`), all from the CI run that tested them;
+  `/usr/share/doc/pkgpod`), all from the CI run that tested them, each
+  with a build provenance attestation (`gh attestation verify`);
   `cargo deny` checks the dependencies' advisories and licences first.
   `SECURITY.md` says how to report a vulnerability.
 

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # A tag v<semver> runs every check of ci.yml on the tagged commit, with
 # the packages built as that version; the release gets the packages that
-# passed them (linted and install-tested), not a build of its own.
+# passed them (linted and install-tested), not a build of its own, each
+# with a build provenance attestation of this run (`gh attestation
+# verify <file> --repo <owner>/pkgpod` checks one).
 name: release
 
 on:
@@ -18,18 +20,25 @@ jobs:
       version: ${{ github.ref_name }}
 
   # The only job that can write to the repository, and it runs no code
-  # from it.
+  # from it. It signs the attestations with its OIDC token (id-token)
+  # and stores them with the repository (attestations).
   release:
     needs: ci
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v7
         with:
           name: packages
           path: dist
+      # Before the release: none is published without its attestation.
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*
       - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
