@@ -1684,4 +1684,77 @@ mod tests {
         );
         assert!(new.engine.repo("gn").is_err() && new.engine.repo("gg").is_err());
     }
+
+    /// An import holds, in each hosted repository it takes in, every
+    /// package name its tree has, as a publish of it would, by its
+    /// format's key: a dump keeps no names, so one a repository held
+    /// before and no longer has, and the names a group kept of a member
+    /// that left it, are lost.
+    #[test]
+    fn choose_an_import_holds_the_names_of_each_hosted_tree() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        let make = |name: &str, kind, settings: Value| {
+            let n = NewRepo {
+                name: name.into(),
+                format: "pypi".into(),
+                kind,
+                storage: None,
+                settings,
+            };
+            old.engine.create_repo(n, "test").unwrap();
+        };
+        make("py", Kind::Hosted, json!({}));
+        make("py2", Kind::Hosted, json!({}));
+        make("g", Kind::Group, json!({"members": ["py", "py2"]}));
+        // Project `name` 1.0 of `repo` at `path`; or none there.
+        let put = |repo: &str, path: &str, name: Option<&str>| {
+            let r = old.engine.repo(repo).unwrap();
+            let (sha, size) = r.store().put_bytes(path.as_bytes()).unwrap();
+            old.engine
+                .change(&r, "test", |_, e| {
+                    match name {
+                        Some(n) => {
+                            let meta = json!({"name": n, "version": "1.0"});
+                            e.put(path, Entry::blob(sha, size, meta))?;
+                        }
+                        None => {
+                            e.remove(path)?;
+                        }
+                    }
+                    Ok("test".into())
+                })
+                .unwrap();
+        };
+        put(
+            "py",
+            "hello-world/hello_world-1.0.tar.gz",
+            Some("Hello_World"),
+        );
+        put("py", "gone/gone-1.0.tar.gz", Some("gone"));
+        put("py", "gone/gone-1.0.tar.gz", None);
+        put("py2", "acme/acme-1.0.tar.gz", Some("acme"));
+        old.engine
+            .update_settings("g", &json!({"members": ["py"]}))
+            .unwrap();
+        let ids = |app: &App, r: &[&str]| -> Vec<i64> {
+            r.iter().map(|r| app.engine.repo(r).unwrap().id).collect()
+        };
+        let held =
+            |app: &App, r: &[&str], k: &str| app.engine.held(&ids(app, r), &[k.into()]).unwrap();
+        assert!(held(&old, &["py"], "gone") && held(&old, &["g"], "acme"));
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        let new = open(&d.path().join("new"));
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(held(&new, &["py"], "hello-world"));
+        assert!(held(&new, &["py2"], "acme"));
+        assert!(!held(&new, &["py"], "gone"), "gone before the export");
+        assert!(!held(&new, &["g"], "acme"), "the group's");
+    }
 }
