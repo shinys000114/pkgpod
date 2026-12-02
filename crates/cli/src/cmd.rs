@@ -218,9 +218,10 @@ pub enum TokenCmd {
         /// May change repositories (default: read only).
         #[arg(long)]
         write: bool,
-        /// Of role admin (server admins only): without --repos it acts as
-        /// a server admin (users, keys, settings), with them as those
-        /// repositories' admin. Otherwise a token writes at most.
+        /// Of role admin: it does what you may, as an admin of the
+        /// repositories you administer; a server admin's without --repos
+        /// acts as one (users, keys, settings). It needs a login with
+        /// --admin (or such a token). Otherwise a token writes at most.
         #[arg(long)]
         admin: bool,
         /// Days until it stops working (default: never).
@@ -2713,7 +2714,7 @@ fn login(url: &str, user: &str, stdin: bool, admin: bool) -> Result<(), CliError
     })?;
     println!(
         "logged in as {user}{} until {}; token saved in {}",
-        if admin { " (server admin)" } else { "" },
+        if admin { " (role admin)" } else { "" },
         when(v["info"]["expires"].as_i64()),
         p.display()
     );

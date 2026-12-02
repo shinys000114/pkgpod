@@ -793,12 +793,23 @@ pub(crate) fn receiver(status: std::sync::Arc<std::sync::atomic::AtomicU16>) -> 
     (url, got)
 }
 
-/// A token of `user` (by password, as a script would make one).
+/// A token of `user` that writes (by password, as a script would make
+/// one).
 pub(crate) fn token_of(s: &Server, user: &str, password: &str) -> String {
+    token_of_role(s, user, password, "write")
+}
+
+/// A token of `user` of role admin: an admin of the repositories the
+/// user administers (by password, as `pkgpod login --admin` makes one).
+pub(crate) fn admin_token_of(s: &Server, user: &str, password: &str) -> String {
+    token_of_role(s, user, password, "admin")
+}
+
+fn token_of_role(s: &Server, user: &str, password: &str, role: &str) -> String {
     let v: Value = reqwest::blocking::Client::new()
         .post(format!("{}/api/v1/tokens", s.api))
         .basic_auth(user, Some(password))
-        .json(&json!({"name": "t", "role": "write"}))
+        .json(&json!({"name": "t", "role": role}))
         .send()
         .unwrap()
         .json()

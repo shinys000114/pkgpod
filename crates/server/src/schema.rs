@@ -66,8 +66,8 @@ CREATE TABLE trust_rules (
 -- A user's API tokens. `kind` is how it was made: 'user' by token
 -- create, 'login' by pkgpod login, 'trust' given by the trust rule
 -- `rule` for a CI's OIDC token (it goes with the rule). `role` is the
--- most it may do, whatever its user may: read, write, or admin (only
--- a server admin's that asked for it, never a trust rule's).
+-- most it may do, whatever its user may: read, write, or admin (when
+-- asked for, never a trust rule's).
 CREATE TABLE tokens (
     id INTEGER PRIMARY KEY,
     user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

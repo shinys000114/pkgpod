@@ -7,8 +7,9 @@
 //! teams; a grant on `*` covers every repository. A public repository
 //! may be read by anyone, an internal one by every caller with a user.
 //! A token acts for its user, limited to the repositories it names (all
-//! if none) and to its role: read, write, or admin (a server admin's
-//! that asked for it; the only token that acts as a server admin).
+//! if none) and to its role: read, write, or admin (when asked for): on
+//! a repository it does the least of its role and its user's. Only a
+//! server admin's of role admin naming no repository acts as one.
 
 pub mod keys;
 pub mod oidc;
@@ -137,7 +138,7 @@ impl TokenKind {
 pub struct Scope {
     pub repos: Vec<String>,
     /// The most it may do on a repository, whatever its user may; only
-    /// one of `admin` acts as a server admin.
+    /// a server admin's of `admin` naming no repository acts as one.
     pub role: Role,
     /// Given for a CI job's OIDC token (a trust rule): it changes no
     /// trust rule, whatever its user may.
@@ -533,13 +534,6 @@ impl Auth {
             if disabled {
                 tx.execute("DELETE FROM sessions WHERE user = ?1", [u.id])?;
             }
-            // A user no longer a server admin has no admin token.
-            if !admin {
-                tx.execute(
-                    "UPDATE tokens SET role = 'write' WHERE user = ?1 AND role = 'admin'",
-                    [u.id],
-                )?;
-            }
             Ok::<_, rusqlite::Error>(())
         })?;
         self.user(name)
@@ -850,14 +844,10 @@ impl Auth {
         if user.disabled || expires.is_some_and(|e| e <= t) {
             return None;
         }
-        // An admin token of a user no longer a server admin writes at
-        // most (its row is lowered as the user is: this is the backstop).
+        // Of role admin, it is its user's admin where the user is one
+        // ([`Auth::role`]), and a server admin only of a server admin's
+        // ([`Caller::is_admin`]).
         let role = Role::parse(&role).ok()?;
-        let role = if user.admin {
-            role
-        } else {
-            role.min(Role::Write)
-        };
         // "Last used" to the minute: no write on every request apt makes,
         // and none while another write holds the database (the request
         // would wait for it).
@@ -911,7 +901,6 @@ impl Auth {
 
     /// Makes a token of role `role`, made as `kind` says (a trust rule's
     /// are given by [`oidc`]); returns it (shown once) and its record.
-    /// Only a server admin's token may be of role admin.
     pub fn create_token(
         &self,
         user: &str,
@@ -924,11 +913,6 @@ impl Auth {
         let u = self.user(user)?;
         if name.trim().is_empty() {
             return Err(Error::Invalid("a token needs a name".into()));
-        }
-        if role == Role::Admin && !u.admin {
-            return Err(Error::Forbidden(format!(
-                "{user} is no server admin: a token of role admin is a server admin's"
-            )));
         }
         let (token, id) = self
             .db
@@ -1662,26 +1646,27 @@ mod tests {
             .create_token("root", "a", &[], Role::Admin, None, TokenKind::User)
             .unwrap();
         assert!(a.token(&at).unwrap().is_admin());
-        // A user's token is never above write unless the user is a
-        // server admin; one made admin's goes down with the user.
-        assert!(matches!(
-            a.create_token("dev", "a", &[], Role::Admin, None, TokenKind::User),
-            Err(Error::Forbidden(_))
-        ));
+        // Any user's token may be of role admin: it does what its user
+        // may, an admin where the user is one, and is no server admin.
+        repo(&a, "own");
+        a.grant("own", "user:dev", Role::Admin).unwrap();
+        let (dt, dinfo) = a
+            .create_token("dev", "a", &[], Role::Admin, None, TokenKind::User)
+            .unwrap();
+        assert_eq!(dinfo.role, Role::Admin);
+        let dt = a.token(&dt).unwrap();
+        assert!(!dt.is_admin());
+        assert_eq!(a.role(&dt, "own", Private), Some(Role::Admin));
+        assert_eq!(a.role(&dt, "ppa", Private), Some(Role::Write));
+        assert_eq!(a.role(&dt, "other", Private), None);
+        // A user no longer a server admin keeps the token, which is then
+        // as the user is: no server admin, no role without a grant.
         a.create_user("root2", "password4", true).unwrap();
         a.set_flags("root", Some(false), None).unwrap();
         let down = a.token(&at).unwrap();
         assert!(!down.is_admin());
-        let role_of = |id: &str| -> String {
-            a.db.read(|c| {
-                c.query_row("SELECT role FROM tokens WHERE name = ?1", [id], |r| {
-                    r.get(0)
-                })
-            })
-            .unwrap()
-        };
-        assert_eq!(role_of("a"), "write");
-        assert_eq!(down.scope.as_ref().unwrap().role, Role::Write);
+        assert_eq!(down.scope.as_ref().unwrap().role, Role::Admin);
+        assert_eq!(a.role(&down, "ppa", Private), None);
         // Expired tokens do not work.
         let (old, _) = a
             .create_token("dev", "old", &[], Role::Write, Some(1), TokenKind::User)

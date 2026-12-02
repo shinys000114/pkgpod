@@ -58,9 +58,10 @@ pub(crate) enum Cmd {
     },
     /// Log in and save a token for later commands.
     ///
-    /// The token writes at most and lasts 90 days; a server admin logs
-    /// in with `--admin` for one that acts as a server admin (users,
-    /// keys, listeners, settings), as long.
+    /// The token writes at most and lasts 90 days; with `--admin` it is
+    /// of role admin, as long: a repository's admin changes its
+    /// settings and grants with it, a server admin acts as one (users,
+    /// keys, listeners, settings).
     ///
     /// In a CI job, `--oidc` logs in with the CI's OIDC token instead of
     /// a password (GitHub Actions: `permissions: id-token: write`), as a
@@ -72,9 +73,9 @@ pub(crate) enum Cmd {
         /// Read the password from stdin.
         #[arg(long)]
         password_stdin: bool,
-        /// A token that acts as a server admin (server admins only):
-        /// users, keys, settings. Without it the token writes at most.
-        /// Either lasts 90 days.
+        /// A token of role admin: you as you are, an admin of the
+        /// repositories you administer (a server admin: of the server).
+        /// Without it the token writes at most. Either lasts 90 days.
         #[arg(long)]
         admin: bool,
         /// Exchange the CI's OIDC token (GitHub Actions', or the one in

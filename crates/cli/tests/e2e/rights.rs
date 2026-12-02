@@ -1412,12 +1412,15 @@ fn tokens_a_password_change_keeps_or_revokes_them() {
 }
 
 /// A token's role is its ceiling: one that writes is refused at a
-/// server admin's calls, whoever made it, and only a server admin makes
-/// one of role admin (`token create --admin`, `login --admin`), which
-/// acts as one; one a user no longer a server admin made writes at most.
-/// A repository's admin does not choose its signing key.
+/// server admin's calls, whoever made it, and only a server admin's of
+/// role admin acts as one. Any user may ask for role admin (`token
+/// create --admin`, `login --admin`, a password or such a token): it
+/// does what the user may and no more, so one a user no longer a server
+/// admin made stays of role admin and is no server admin. A token makes
+/// none above its own role. A repository's admin does not choose its
+/// signing key.
 #[test]
-fn tokens_role_is_a_ceiling_and_admin_a_server_admin_s() {
+fn tokens_role_is_a_ceiling_and_admin_acts_as_its_user() {
     let s = Server::start();
     add_users(&s, &["dev", "root2"]);
     cli_ok(&s, "repo create ppa -f deb");
@@ -1437,28 +1440,34 @@ fn tokens_role_is_a_ceiling_and_admin_a_server_admin_s() {
     // A write token writes, as its user may.
     let (st, v, _) = get("/api/v1/repos/ppa/grants", As::Token(&write));
     assert_eq!(st, 403, "{v}");
-    // Of role admin: a server admin's alone, asked by itself.
+    // Of role admin: anyone's who asks, never made by a token below it.
     let mk = |who: As, role: &str| {
         let body = json!({"name": "t", "role": role});
         call(&s, Method::POST, "/api/v1/tokens", who, body).0
     };
     let dev = As::User("dev", "dev-password");
-    assert_eq!(mk(dev, "admin"), 403);
+    assert_eq!(mk(dev, "admin"), 201);
     assert_eq!(mk(dev, "write"), 201);
     assert_eq!(mk(As::Token(&write), "admin"), 403);
     assert_eq!(mk(As::Token(&admin), "admin"), 201);
-    let e = tokens_login(&s, "dev", &["--admin"]).unwrap_err();
-    assert!(e.contains("server admin"), "{e}");
     let dev_login = tokens_login(&s, "dev", &[]).unwrap();
     assert_eq!(get("/api/v1/repos/ppa", As::Token(&dev_login)).0, 200);
-    // Not even a repository's admin by its token: it writes at most.
+    assert_eq!(mk(As::Token(&dev_login), "admin"), 403);
+    // A repository's admin by its admin token, not by one that writes.
     let (st, v, _) = get("/api/v1/repos/ppa/grants", As::Token(&dev_login));
     assert_eq!(st, 403, "{v}");
+    let dev_admin = tokens_login(&s, "dev", &["--admin"]).unwrap();
+    let (st, v, _) = get("/api/v1/repos/ppa/grants", As::Token(&dev_admin));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(get("/api/v1/users", As::Token(&dev_admin)).0, 403);
+    // A server admin's admin token goes on as its user does.
     cli_ok(&s, "user set root2 --admin true");
     let root2 = tokens_login(&s, "root2", &["--admin"]).unwrap();
     assert_eq!(get("/api/v1/users", As::Token(&root2)).0, 200);
+    assert_eq!(get("/api/v1/repos/ppa", As::Token(&root2)).0, 200);
     cli_ok(&s, "user set root2 --admin false");
     assert_eq!(get("/api/v1/users", As::Token(&root2)).0, 403);
+    assert_eq!(get("/api/v1/repos/ppa", As::Token(&root2)).0, 404);
     let all = s.json(&["token", "list", "--all"]);
     let roles: Vec<&str> = all
         .as_array()
@@ -1467,7 +1476,7 @@ fn tokens_role_is_a_ceiling_and_admin_a_server_admin_s() {
         .filter(|t| t["user"] == "root2")
         .map(|t| t["role"].as_str().unwrap())
         .collect();
-    assert_eq!(roles, ["write"]);
+    assert_eq!(roles, ["admin"]);
 
     // The signing key: a server admin's choice, sent back as it is by
     // the repository's admin (the console sends every field).
@@ -1491,6 +1500,201 @@ fn tokens_role_is_a_ceiling_and_admin_a_server_admin_s() {
     let (st, v, _) = patch(json!({"key": ""}));
     assert_eq!(st, 403, "{v}");
     assert_eq!(s.json(&["repo", "show", "ppa"])["settings"]["key"], "k");
+}
+
+/// Files repositories ppa (dev its admin), wr (dev writes it), rd (dev
+/// reads it) and hid (no grant), and user other; dev is no server
+/// admin. The server.
+fn tokens_repo_admin_server() -> Server {
+    let s = Server::start();
+    for r in ["ppa", "wr", "rd", "hid"] {
+        s.add_repo(&format!("{r} files"));
+    }
+    s.add_user("dev", &[("ppa", "admin"), ("wr", "write"), ("rd", "read")]);
+    add_users(&s, &["other"]);
+    s
+}
+
+/// `pkgpod <args>` with `token` and the JSON it prints, or its error.
+fn tokens_with(s: &Server, token: &str, args: &[&str]) -> Result<Value, String> {
+    let out = s
+        .cmd()
+        .env("PKGPOD_TOKEN", token)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(serde_json::from_slice(&out.stdout).unwrap_or(Value::Null))
+}
+
+/// A user who is no server admin asks for a token of role admin, by
+/// `pkgpod login --admin`, `token create --admin` with that login, the
+/// API with a password or the console's Account page (which offers the
+/// role and says what it gives): each changes the settings of the
+/// repository the user administers and its grants, by the API and the
+/// CLI, and is no server admin.
+#[test]
+fn tokens_repo_admin_token_changes_its_user_s_repository() {
+    let s = tokens_repo_admin_server();
+    let login = tokens_login(&s, "dev", &["--admin"]).unwrap();
+    let made = tokens_with(&s, &login, &["token", "create", "cli", "--admin"]).unwrap();
+    let made = made["token"].as_str().unwrap().to_string();
+    let by_pw = admin_token_of(&s, "dev", "dev-password");
+    let con = ConsoleUser::login(&s, "dev", "dev-password");
+    let page = con.page("/account");
+    assert!(
+        page.contains(r#"<option value="admin">admin</option>"#),
+        "{page}"
+    );
+    assert!(page.contains("you administer, and nothing more"), "{page}");
+    let r = con.post("/c/tokens", &[("name", "web"), ("role", "admin")]);
+    assert!(r.body.contains("Token made"), "{}", r.body);
+    let at = r.body.find("pkgpod_").expect("a token");
+    let by_console: String = r.body[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let mine = s.json(&["token", "list", "--all"]);
+    let roles: Vec<(&str, &str)> = mine
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["user"] == "dev")
+        .map(|t| (t["name"].as_str().unwrap(), t["role"].as_str().unwrap()))
+        .collect();
+    assert_eq!(roles.len(), 4, "{roles:?}");
+    assert!(roles.iter().all(|(_, r)| *r == "admin"), "{roles:?}");
+    for (i, tok) in [&login, &made, &by_pw, &by_console].into_iter().enumerate() {
+        let who = As::Token(tok);
+        let (st, v, _) = call(&s, Method::GET, "/api/v1/status", who, Value::Null);
+        assert_eq!((st, &v["admin"]), (200, &json!(false)), "{i}: {v}");
+        // Its settings, by the API and by the CLI.
+        let body = json!({"settings": {"description": format!("api {i}")}});
+        let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/ppa", who, body);
+        assert_eq!(st, 200, "{i}: {v}");
+        let cli = format!("description=cli {i}");
+        tokens_with(&s, tok, &["repo", "set", "ppa", &cli]).unwrap();
+        let shown = s.json(&["repo", "show", "ppa"]);
+        assert_eq!(shown["settings"]["description"], format!("cli {i}"));
+        // Its grants, by the API and by the CLI.
+        let body = json!({"subject": "user:other", "role": "read"});
+        let (st, v, _) = call(&s, Method::PUT, "/api/v1/repos/ppa/grants", who, body);
+        assert_eq!(st, 204, "{i}: {v}");
+        tokens_with(&s, tok, &["grant", "set", "ppa", "user:other", "write"]).unwrap();
+        let path = "/api/v1/repos/ppa/grants";
+        let (st, v, _) = call(&s, Method::GET, path, who, Value::Null);
+        assert_eq!(st, 200, "{i}: {v}");
+        let other = json!({"repo": "ppa", "subject": "user:other", "role": "write"});
+        assert!(v.as_array().unwrap().contains(&other), "{i}: {v}");
+        let path = "/api/v1/repos/ppa/grants/user:other";
+        let (st, v, _) = call(&s, Method::DELETE, path, who, Value::Null);
+        assert_eq!(st, 204, "{i}: {v}");
+    }
+}
+
+/// A token of role admin of a user who is no server admin gives what
+/// the user holds and nothing more: refused at a server admin's calls
+/// (users, server settings, storages, a grant on `*`, a new repository,
+/// a repository's signing key), it writes where the user writes, reads
+/// where the user reads, and does not see where the user has no grant.
+#[test]
+fn tokens_repo_admin_token_is_no_more_than_its_user() {
+    let s = tokens_repo_admin_server();
+    let tok = tokens_login(&s, "dev", &["--admin"]).unwrap();
+    let who = As::Token(&tok);
+    let at = |m: Method, path: &str, body: Value| call(&s, m, path, who, body);
+    for path in ["/api/v1/users", "/api/v1/settings", "/api/v1/storages"] {
+        let (st, v, _) = at(Method::GET, path, Value::Null);
+        assert_eq!(st, 403, "{path}: {v}");
+    }
+    let user = json!({"name": "x", "password": "a long password"});
+    assert_eq!(at(Method::POST, "/api/v1/users", user).0, 403);
+    let settings = json!({"console_url": "http://127.0.0.1:1/"});
+    assert_eq!(at(Method::PATCH, "/api/v1/settings", settings).0, 403);
+    let every = json!({"subject": "user:dev", "role": "admin"});
+    assert_eq!(at(Method::PUT, "/api/v1/repos/*/grants", every).0, 403);
+    let e = tokens_with(&s, &tok, &["repo", "create", "new", "-f", "files"]).unwrap_err();
+    assert!(e.contains("server admins only"), "{e}");
+    s.cli(&["key", "generate", "k", "K <k@example.invalid>"])
+        .unwrap();
+    let key = json!({"settings": {"key": "k"}});
+    let (st, v, _) = at(Method::PATCH, "/api/v1/repos/ppa", key);
+    assert_eq!(st, 403, "{v}");
+    // wr: it writes, as dev may, and does not administer it.
+    let put = |repo: &str| {
+        let url = s.url(&format!("/{repo}/hello.txt"));
+        send_as(Method::PUT, &url, Who::Bearer(&tok), "hello").status
+    };
+    assert_eq!(put("wr"), 201);
+    let desc = json!({"settings": {"description": "x"}});
+    let admin_needed = |r: &str| format!("dev may not do that on {r} (admin needed)");
+    for r in ["wr", "rd"] {
+        let (st, v, _) = at(Method::PATCH, &format!("/api/v1/repos/{r}"), desc.clone());
+        assert_eq!((st, v["error"].as_str()), (403, Some(&*admin_needed(r))));
+        let path = format!("/api/v1/repos/{r}/grants");
+        assert_eq!(at(Method::GET, &path, Value::Null).0, 403, "{r}");
+    }
+    // rd: it reads, as dev may.
+    assert_eq!(at(Method::GET, "/api/v1/repos/rd", Value::Null).0, 200);
+    assert_eq!(put("rd"), 403);
+    // hid: not there for it.
+    for (m, path, body) in [
+        (Method::GET, "/api/v1/repos/hid", Value::Null),
+        (Method::PATCH, "/api/v1/repos/hid", desc.clone()),
+        (Method::GET, "/api/v1/repos/hid/grants", Value::Null),
+    ] {
+        let (st, v, _) = at(m, path, body);
+        assert_eq!((st, v["error"].as_str()), (404, Some("no repository hid")));
+    }
+    assert_eq!(put("hid"), 404);
+}
+
+/// A token that writes, of a repository's admin (`pkgpod login`, or one
+/// made so), is refused at the repository admin's calls: its settings,
+/// its grants, its badge token and a trust rule for it; the user's
+/// password does each.
+#[test]
+fn tokens_repo_admin_write_token_is_refused_at_admin_calls() {
+    let s = tokens_repo_admin_server();
+    let login = tokens_login(&s, "dev", &[]).unwrap();
+    let made = token_of(&s, "dev", "dev-password");
+    let refused = "dev may not do that on ppa (admin needed)";
+    let desc = json!({"settings": {"description": "x"}});
+    let grant = json!({"subject": "user:other", "role": "read"});
+    let claims = json!({"repository": "org/app"});
+    let rule = json!({"name": "rel", "claims": claims, "repos": ["ppa"]});
+    let calls = [
+        (Method::PATCH, "/api/v1/repos/ppa", desc),
+        (Method::GET, "/api/v1/repos/ppa/grants", Value::Null),
+        (Method::PUT, "/api/v1/repos/ppa/grants", grant),
+        (Method::POST, "/api/v1/repos/ppa/badge-token", Value::Null),
+        (Method::POST, "/api/v1/trust", rule),
+    ];
+    for tok in [&login, &made] {
+        for (m, path, body) in calls.clone() {
+            let (st, v, _) = call(&s, m.clone(), path, As::Token(tok), body);
+            assert_eq!(st, 403, "{m} {path}: {v}");
+            if path != "/api/v1/trust" {
+                assert_eq!(v["error"].as_str(), Some(refused), "{m} {path}");
+            }
+        }
+        let e = tokens_with(&s, tok, &["repo", "set", "ppa", "description=y"]).unwrap_err();
+        assert!(e.contains(refused), "{e}");
+        let e = tokens_with(&s, tok, &["grant", "set", "ppa", "user:other", "read"]).unwrap_err();
+        assert!(e.contains(refused), "{e}");
+    }
+    let dev = As::User("dev", "dev-password");
+    for (m, path, body) in calls {
+        let (st, v, _) = call(&s, m.clone(), path, dev, body);
+        assert!((200..300).contains(&st), "{m} {path}: {st} {v}");
+    }
+    assert_eq!(
+        s.json(&["repo", "show", "ppa"])["settings"]["description"],
+        "x"
+    );
 }
 
 /// A write to a public proxy or group, or to a private proxy, names no
@@ -2372,9 +2576,9 @@ fn trusted_publishing_without_a_user() {
 
 /// A repository's admin is shown the trust rules naming it, but of
 /// their repositories only those they may read, the others counted, as
-/// a group's members are: the API's rules and the console's Access tab.
-/// Its token, which writes at most, is shown none (the CLI's list). A
-/// server admin is shown all of them.
+/// a group's members are: the API's rules, the CLI's list (with a
+/// token of role admin) and the console's Access tab. A server admin is
+/// shown all of them.
 #[test]
 fn trust_rule_names() {
     let s = Server::start();
@@ -2400,14 +2604,14 @@ fn trust_rule_names() {
     let (repos, hidden, _) = rules(As::User("admin", &pw));
     let every = json!(["zqmine", "zqread", "zqhidden"]);
     assert_eq!((repos, hidden), (every, json!(0)));
-    // The CLI, with lead's token: it admins nothing.
-    let tok = token_of(&s, "lead", "lead-password");
+    // The CLI, with lead's token of role admin.
+    let tok = admin_token_of(&s, "lead", "lead-password");
     let mut cli = s.cmd();
     let out = cli.env("PKGPOD_TOKEN", &tok).args(["trust", "list"]);
     let out = out.output().unwrap();
     let list = String::from_utf8_lossy(&out.stdout);
-    let none = list.lines().count() == 1 && !list.contains("wide");
-    assert!(out.status.success() && none, "{list}");
+    let shown = list.contains("zqmine,zqread (+1 not shown)") && !list.contains("zqhidden");
+    assert!(out.status.success() && shown, "{list}");
     // The console's Access tab.
     let page = ConsoleUser::login(&s, "lead", "lead-password").page("/r/zqmine/access");
     let shown = page.contains("zqmine, zqread and 1 other repository");

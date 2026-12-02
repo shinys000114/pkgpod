@@ -2224,8 +2224,9 @@ pub(crate) struct TokenReq {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) repos: Vec<String>,
-    /// The most it may do: read (the default), write, or admin (a
-    /// server admin's, who asks for it: the only token that acts as one).
+    /// The most it may do: read (the default), write, or admin, asked
+    /// for: its user's admin where the user is one, and a server admin
+    /// only of a server admin's that names no repository.
     #[serde(default)]
     pub(crate) role: Role,
     #[serde(default)]
@@ -2262,13 +2263,6 @@ pub(crate) async fn token_create(
                 "a token cannot make one for other repositories".into(),
             ));
         }
-    }
-    // Of role admin: a server admin's, who acts as one now (a session,
-    // a password, an admin token).
-    if req.role == Role::Admin && !c.is_admin() {
-        return Err(Error::Forbidden(
-            "a token of role admin is made by a server admin only".into(),
-        ));
     }
     // A login token (`pkgpod login`) is the caller's own, made as it
     // logs in: with its password or a console session, never by another

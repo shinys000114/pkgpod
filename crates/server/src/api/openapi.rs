@@ -705,7 +705,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "role",
-                        json!({"$ref": "#/components/schemas/Role", "description": "The most it may do, whatever its user may; only a token of role admin naming no repository acts as a server admin."}),
+                        json!({"$ref": "#/components/schemas/Role", "description": "The most it may do on a repository: the least of it and its user's role there; only a server admin's of role admin naming no repository acts as a server admin."}),
                     ),
                     ("expires", nullable("integer", "Unix time; null: never.")),
                     ("created", integer()),
@@ -1470,7 +1470,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "role",
-                        json!({"$ref": "#/components/schemas/Role", "description": "The most it may do (default read); admin only by a server admin, for a token that acts as one."}),
+                        json!({"$ref": "#/components/schemas/Role", "description": "The most it may do (default read): write, or admin, which is its user's own role where the user is an admin (a server admin's naming no repository acts as one)."}),
                     ),
                     (
                         "login",
@@ -1883,7 +1883,7 @@ fn ops() -> Vec<Op> {
         op("get", "/api/v1/tokens", "tokens", "The caller's tokens (?all=1: everyone's, server admin); not to a token limited to repositories, of role read, or given by a trust rule.")
             .query("all", string(), "Everyone's tokens (server admin); any value counts.")
             .reply(200, "The tokens.", array(sref("Token"))),
-        op("post", "/api/v1/tokens", "token_create", "Create {name, repos?, role?, expires_days?, login?}; the token is shown once. A token makes none that does more or lasts longer than itself, and one a trust rule gave makes none; role admin is made by a server admin only.")
+        op("post", "/api/v1/tokens", "token_create", "Create {name, repos?, role?, expires_days?, login?}; the token is shown once. A token makes none that does more or lasts longer than itself, and one a trust rule gave makes none; any user may ask for role admin, which does no more than the user may.")
             .body("TokenCreate")
             .reply(201, "The token and its description.", sref("TokenCreated")),
         op("delete", "/api/v1/tokens/{id}", "token_delete", "Delete a token (not with a limited token, as for the list).")

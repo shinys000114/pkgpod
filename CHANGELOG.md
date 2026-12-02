@@ -179,15 +179,16 @@ sent as JSON (signed when the hook has a secret), a GitHub
 minutes and 2 hours, with a delivery log kept 30 days.
 
 Rights: a token does at most what its user may, and at most its role:
-read, write, or admin, which only a server admin gives a token (`token
-create --admin`, `login --admin`) and only such a token naming no
-repository acts as a server admin (any other user's token writes at
-most; a user no longer a server admin has its admin tokens lowered to
-write); a token it makes does neither more nor lasts longer (one a
-trust rule gave makes none); `pkgpod login` makes a token that writes
-at most, or acts as a server admin with `--admin`, and lasts 90 days
-(only with a password: a token makes no login token), so a server
-admin logs in again with `--admin` (console sessions are unchanged);
+read, write, or admin, which a token has only when asked for (`token
+create --admin`, `login --admin`, by any user): it is its user's admin
+where the user is one, so a repository's admin changes its settings
+and grants with it, not with a token that writes, and only a server
+admin's naming no repository acts as a server admin; a token it makes
+does neither more nor lasts longer (one a trust rule gave makes none);
+`pkgpod login` makes a token that writes at most, or of role admin
+with `--admin`, and lasts 90 days (only with a password: a token makes
+no login token), so an admin of the server or of a repository logs in
+again with `--admin` (console sessions are unchanged);
 a password a server admin sets (`user set --password`, `admin
 password`) deletes the user's tokens unless `--keep-tokens`, one the
 user changes only with `--revoke-tokens`; only a
@@ -197,13 +198,14 @@ that is not there) and takes `--expires-days` from 1 to 36500 (left
 out, the token never expires; anything else is a 400); a repository's
 addresses (`urls`) are set by server admins, as an address takes the
 paths under it, and so is its signing key (`key`), as any of the
-server's keys could be named. A caller without a right to a repository gets 404, an
-anonymous one 401, from every protocol, whatever the request names (an
-`@label` too) and whatever its method (twine's upload too); 403 is for
-a reader who may not write. Search looks only in the repositories the
-caller may read, so its list and `x-pkgpod-more` tell nothing of the
-others, and one it names that the caller may not read answers as one
-that is not there. A token is `pkgpod_`, 30 random base62 characters and
+server's keys could be named. A caller without a right to a
+repository gets 404, an anonymous one 401, from every protocol,
+whatever the request names (an `@label` too) and whatever its method
+(twine's upload too); 403 is for a reader who may not write. Search
+looks only in the repositories the caller may read, so its list and
+`x-pkgpod-more` tell nothing of the others, and one it names that the
+caller may not read answers as one that is not there.
+A token is `pkgpod_`, 30 random base62 characters and
 their CRC32 in 6 more, so that leak scanners recognise one offline; a
 token that fails the check is refused before the database is read, and
 tokens of an earlier shape no longer work. A password beginning with

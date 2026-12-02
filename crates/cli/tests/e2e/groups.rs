@@ -321,13 +321,13 @@ fn group_members_added_are_refused_as_the_admin_may_see_them() {
         assert!(v.to_string().contains(want), "{m}: {v}");
     }
     assert_eq!(members(), json!(["a"]));
-    // Nor write on acme; the console's save is told alike. The CLI with
-    // u's token is refused before: the token writes at most.
+    // Nor write on acme; the CLI with u's token of role admin and the
+    // console's save are told alike.
     cli_ok(&s, "grant set acme user:u write");
     let (st, v) = patch_g(&s, U, json!({"members": ["a", "acme"]}));
     assert_eq!(st, 403, "{v}");
     assert!(v.to_string().contains(refused), "{v}");
-    let tok = token_of(&s, "u", "u-password");
+    let tok = admin_token_of(&s, "u", "u-password");
     let out = s
         .cmd()
         .env("PKGPOD_TOKEN", &tok)
@@ -335,8 +335,7 @@ fn group_members_added_are_refused_as_the_admin_may_see_them() {
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    let admin_needed = err.contains("u may not do that on g (admin needed)");
-    assert!(!out.status.success() && admin_needed, "{err}");
+    assert!(!out.status.success() && err.contains(refused), "{err}");
     let con = ConsoleUser::login(&s, "u", "u-password");
     let save = |m: &str| con.post("/c/r/g/settings", &[("members", m)]).body;
     let saved = save("a\r\nacme\r\n");
@@ -390,11 +389,11 @@ fn group_leave_server(users: &[&str]) -> (Server, String) {
 /// ("Leave"): a change of the group's settings that only takes out
 /// members the caller administers, the list sent as the caller is
 /// shown it (members it does not see stay where they are), through the
-/// API with its password (its token, `repo set`'s, writes at most). The
-/// group no longer serves it. One who may not
-/// read the group is answered its name, format and kind alone; one who
-/// may, the group as it sees it. The group's Activity tab shows each
-/// change under the caller's name, its members named as to any viewer.
+/// API or `repo set` with a token of role admin. The group no longer
+/// serves it. One who may not read the group is answered its name,
+/// format and kind alone; one who may, the group as it sees it. The
+/// group's Activity tab shows each change under the caller's name, its
+/// members named as to any viewer.
 #[test]
 fn group_leave_a_members_admin_takes_it_out() {
     let (s, pw) = group_leave_server(&["lea", "ler", "gw"]);
@@ -429,10 +428,9 @@ fn group_leave_a_members_admin_takes_it_out() {
     assert_eq!(stored(), json!(["hello", "secret", "tools"]));
     assert_eq!(through("acme.txt").0, 404);
     assert_eq!(through("tools.txt"), (200, "from tools".into()));
-    // ler reads g and is shown hello and tools of it: it leaves with its
-    // password (its token writes at most: the CLI's is refused), and is
-    // answered g as it sees it.
-    let tok = token_of(&s, "ler", "ler-password");
+    // ler reads g and is shown hello and tools of it: it leaves with the
+    // CLI and its token of role admin, and is answered g as it sees it.
+    let tok = admin_token_of(&s, "ler", "ler-password");
     let out = s
         .cmd()
         .env("PKGPOD_TOKEN", &tok)
@@ -440,13 +438,8 @@ fn group_leave_a_members_admin_takes_it_out() {
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && err.contains("admin needed"),
-        "{err}"
-    );
-    let ler = As::User("ler", "ler-password");
-    let (st, v) = patch_g(&s, ler, json!({"members": ["hello"]}));
-    assert_eq!(st, 200, "{v}");
+    assert!(out.status.success(), "{err}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["settings"]["members"], json!(["hello"]), "{v}");
     assert_eq!(v["hidden"], json!({"members": 1}), "{v}");
     assert_eq!(described(&v), Ok(()));
@@ -563,14 +556,13 @@ fn group_leave_is_not_for_a_members_writer() {
     assert_eq!((r.status, r.body.as_str()), (200, "from acme"));
 }
 
-/// A member's admin leaves a group with its password or a session,
-/// never with a token, which writes at most: one limited to the member
-/// it administers, to that member and another, or to nothing is refused
-/// as any change of a repository out of its reach (404 `no repository
-/// g`), one that names g too, which ler reads, as a change it may not
-/// make (403); g keeps its members. With the password it leaves.
+/// A token of role admin limited to some repositories leaves only a
+/// group it names: one limited to the member its user administers, or
+/// to that member and another, is refused the leave as any change of a
+/// repository out of its reach (404 `no repository g`), and g keeps its
+/// members. One that names g too leaves, as one limited to nothing does.
 #[test]
-fn group_leave_scope_a_member_s_admin_leaves_with_no_token() {
+fn group_leave_scope_a_limited_token_leaves_only_a_group_it_names() {
     let (s, _) = group_leave_server(&["lea", "ler"]);
     cli_each(
         &s,
@@ -581,7 +573,7 @@ fn group_leave_scope_a_member_s_admin_leaves_with_no_token() {
     );
     let leave = |user: &str, repos: &[&str]| {
         let pw = format!("{user}-password");
-        let body = json!({"name": "t", "repos": repos, "role": "write"});
+        let body = json!({"name": "t", "repos": repos, "role": "admin"});
         let (_, v, _) = call(
             &s,
             Method::POST,
@@ -593,28 +585,23 @@ fn group_leave_scope_a_member_s_admin_leaves_with_no_token() {
         patch_g(&s, As::Token(tok), json!({"members": ["hello"]}))
     };
     let all = json!(["hello", "secret", "acme", "tools"]);
-    let admin_needed = "ler may not do that on g (admin needed)";
-    for (user, repos, want) in [
-        ("lea", vec!["acme"], "no repository g"),
-        ("ler", vec!["tools"], "no repository g"),
-        ("ler", vec!["tools", "more"], "no repository g"),
-        ("lea", vec![], "no repository g"),
-        ("ler", vec!["tools", "g"], admin_needed),
-        ("ler", vec![], admin_needed),
+    // Each is shown hello and the member it administers.
+    for (user, repos) in [
+        ("lea", vec!["acme"]),
+        ("ler", vec!["tools"]),
+        ("ler", vec!["tools", "more"]),
     ] {
         let (st, v) = leave(user, &repos);
-        let code = if want == admin_needed { 403 } else { 404 };
         let got = (st, v["error"].as_str());
-        assert_eq!(got, (code, Some(want)), "{user} {repos:?}");
+        assert_eq!(got, (404, Some("no repository g")), "{user} {repos:?}");
         assert_eq!(g_setting(&s, "members"), all, "{user} {repos:?}");
     }
-    let (st, v) = patch_g(
-        &s,
-        As::User("ler", "ler-password"),
-        json!({"members": ["hello"]}),
-    );
+    let (st, v) = leave("ler", &["tools", "g"]);
     assert_eq!(st, 200, "{v}");
     assert_eq!(g_setting(&s, "members"), json!(["hello", "secret", "acme"]));
+    let (st, v) = leave("lea", &[]);
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(g_setting(&s, "members"), json!(["hello", "secret"]));
 }
 
 /// Two public groups of files repositories: `pkgs` of hello (public)
