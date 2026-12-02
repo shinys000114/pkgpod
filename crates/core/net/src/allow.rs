@@ -90,7 +90,9 @@ impl Allow {
 
     /// Whether a listed network holds `ip`.
     pub(crate) fn covers(&self, ip: IpAddr) -> bool {
-        self.nets.iter().any(|(net, len)| masked(ip, *len) == *net)
+        self.nets
+            .iter()
+            .any(|(net, len)| net.is_ipv4() == ip.is_ipv4() && masked(ip, *len) == *net)
     }
 
     /// Whether `ip` is listed as a single address.
@@ -156,17 +158,17 @@ fn width(ip: IpAddr) -> u32 {
     if ip.is_ipv4() { 32 } else { 128 }
 }
 
-/// `ip` with the bits past a prefix of `len` cleared; an address of the
-/// other family is left as it is (and so never equals the network).
+/// `ip` with the bits past a prefix of `len` (at most its width)
+/// cleared.
 fn masked(ip: IpAddr, len: u8) -> IpAddr {
     let len = u32::from(len);
     match ip {
         IpAddr::V4(a) => {
-            let m = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+            let m = u32::MAX.checked_shl(32 - len.min(32)).unwrap_or(0);
             IpAddr::V4((u32::from(a) & m).into())
         }
         IpAddr::V6(a) => {
-            let m = u128::MAX.checked_shl(128 - len).unwrap_or(0);
+            let m = u128::MAX.checked_shl(128 - len.min(128)).unwrap_or(0);
             IpAddr::V6((u128::from(a) & m).into())
         }
     }
@@ -209,6 +211,22 @@ mod tests {
         );
         assert!(Allow::parse(["0.0.0.0/0"]).unwrap().covers(ip("8.8.8.8")));
         assert!(Allow::parse(Vec::<&str>::new()).unwrap().is_empty());
+    }
+
+    /// An address is held against the networks of its own family only,
+    /// whatever their prefixes.
+    #[test]
+    fn net_allow_networks_of_the_other_family_hold_nothing() {
+        let a = Allow::parse(["fd00:ec2::254", "fd00:1::/48", "::/0", "10.0.0.0/8"]).unwrap();
+        for v4 in ["1.2.3.4", "10.0.0.5", "0.0.0.0"] {
+            assert_eq!(a.covers(ip(v4)), v4 == "10.0.0.5", "{v4}");
+            assert!(!a.lists(ip(v4)), "{v4}");
+        }
+        let b = Allow::parse(["10.0.0.0/8", "0.0.0.0/0", "192.0.2.1"]).unwrap();
+        for v6 in ["::a00:5", "fd00::1", "::"] {
+            assert!(!b.covers(ip(v6)), "{v6}");
+        }
+        assert!(a.covers(ip("fd00:1:0:ffff::1")) && a.covers(ip("2001:db8::1")));
     }
 
     #[test]
