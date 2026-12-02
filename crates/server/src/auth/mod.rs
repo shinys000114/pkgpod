@@ -12,6 +12,7 @@
 pub mod keys;
 pub mod oidc;
 pub mod rsa_key;
+pub mod seal;
 pub mod usign_key;
 
 use std::collections::{HashMap, HashSet};

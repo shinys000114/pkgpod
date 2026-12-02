@@ -158,6 +158,9 @@ pub struct App {
     /// What fetches from elsewhere go out by, and its generation
     /// ([`App::egress_now`]).
     egress: RwLock<(u64, Arc<pkgpod_net::Egress>)>,
+    /// The key upstream secrets are sealed with, once read or made
+    /// ([`auth::seal`]).
+    seal: Mutex<Option<Arc<auth::seal::Seal>>>,
     /// When this process opened the data (seconds).
     pub started: i64,
     /// Repositories' names: held alone while a repository is made or
@@ -290,6 +293,7 @@ impl App {
             stats: stats::Stats::default(),
             oidc: oidc::Verifier::default(),
             egress: RwLock::new((0, Arc::new(egress))),
+            seal: Mutex::new(None),
             started: pkgpod_base::now(),
             names: RwLock::new(()),
             changing: (Mutex::new(HashSet::new()), Condvar::new()),

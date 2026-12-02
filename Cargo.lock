@@ -2711,6 +2711,7 @@ dependencies = [
 name = "pkgpod-server"
 version = "0.0.0"
 dependencies = [
+ "aes-gcm",
  "argon2 0.6.0",
  "askama",
  "axum",

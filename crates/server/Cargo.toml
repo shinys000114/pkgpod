@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 semver.workspace = true
 rand.workspace = true
+aes-gcm.workspace = true
 ed25519-dalek.workspace = true
 rustix.workspace = true
 pkgpod-base.workspace = true
