@@ -15,7 +15,6 @@ use std::time::Duration;
 use common::{Resign, Server, Upstream};
 use pkgpod_deb::testutil::missing_tool;
 use pkgpod_deb::verify::Keyring;
-use pkgpod_mirror::fetch::Http;
 use pkgpod_mirror::http::{Ctx, HttpMirror, sync};
 
 const IMAGES: &[&str] = &[
@@ -163,7 +162,7 @@ fn apt_uses_the_mirror_with_the_upstream_key() {
     m.keyring = Some(Keyring::from_bytes(&up.key.public).unwrap());
     m.components = vec!["main".into()];
     m.architectures = vec!["amd64".into()];
-    let http = Http::new(Duration::from_secs(10)).unwrap();
+    let http = common::http(Duration::from_secs(10));
     let log = |l: &str| eprintln!("mirror: {l}");
     let r = sync(
         &m,

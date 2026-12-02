@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+use pkgpod_base::addr::HttpAddr;
 use pkgpod_deb::verify::{Keyring, verify_detached};
 use quick_xml::events::{BytesStart, Event};
 use serde::Serialize;
@@ -44,6 +45,11 @@ pub struct RpmMirror {
 }
 
 impl RpmMirror {
+    /// Mirrors the repositories `repos` under `src`.
+    pub fn at(src: &HttpAddr, repos: &[String]) -> Self {
+        Self::new(&src.to_string(), repos)
+    }
+
     pub fn new(url: &str, repos: &[String]) -> Self {
         RpmMirror {
             url: if url.ends_with('/') {

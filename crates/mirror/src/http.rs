@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use pkgpod_base::addr::Address;
 use pkgpod_deb::verify::{Keyring, inrelease_text_unverified, verify_detached, verify_inrelease};
 use serde::Serialize;
 
@@ -61,6 +62,23 @@ pub struct HttpMirror {
 }
 
 impl HttpMirror {
+    /// Mirrors the archive at `src`: an http(s) base, or a directory on
+    /// the server.
+    pub fn at(src: &Address, dists: &[&str]) -> Result<Self, Error> {
+        let url = match src {
+            Address::Http(a) => a.to_string(),
+            Address::Local(d) => reqwest::Url::from_directory_path(d.path())
+                .map_err(|()| Error::Config(format!("{d}: not a directory to read")))?
+                .to_string(),
+            Address::Rsync(_) | Address::Registry(_) => {
+                return Err(Error::Config(
+                    "an archive is read over http(s) or from a directory on the server".into(),
+                ));
+            }
+        };
+        Ok(Self::new(&url, dists))
+    }
+
     pub fn new(url: &str, dists: &[&str]) -> Self {
         Self {
             url: url.into(),
@@ -1357,9 +1375,25 @@ pub fn probe(m: &HttpMirror, http: &Http) -> Vec<(String, Result<String, String>
 
 #[cfg(test)]
 mod tests {
+    use pkgpod_base::addr::Use;
+
     use super::*;
-    use crate::fetch::sha256_hex;
+    use crate::fetch::{file_path, sha256_hex};
     use crate::testing::Places;
+
+    /// An archive is read from its typed source: an http(s) base as it
+    /// is written, a directory as the file:// URL that reads back to it.
+    #[test]
+    fn an_archive_is_read_from_its_typed_source() {
+        let src = |t: &str| Address::parse(t, Use::MirrorSource { format: "deb" }).unwrap();
+        let m = HttpMirror::at(&src("HTTPS://Deb.Example.org:443/debian"), &["stable"]).unwrap();
+        assert_eq!(m.url, "https://deb.example.org/debian/");
+        let m = HttpMirror::at(&src("/srv/a b/#1"), &["stable"]).unwrap();
+        assert_eq!(m.url, "file:///srv/a%20b/%231/");
+        assert_eq!(file_path(&m.url).unwrap(), Path::new("/srv/a b/#1/"));
+        let e = HttpMirror::at(&src("rsync://deb.example.org/debian/"), &["stable"]);
+        assert!(matches!(e, Err(Error::Config(_))), "{e:?}");
+    }
 
     /// An unsigned dist `stable` whose one Packages names `pool` with
     /// `content`.

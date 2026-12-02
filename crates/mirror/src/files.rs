@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
+use pkgpod_base::addr::HttpAddr;
 use reqwest::Url;
 use serde::Serialize;
 
@@ -51,6 +52,11 @@ pub struct FilesMirror {
 }
 
 impl FilesMirror {
+    /// Mirrors the tree under `src`.
+    pub fn at(src: &HttpAddr) -> Self {
+        Self::new(&src.to_string())
+    }
+
     pub fn new(url: &str) -> Self {
         Self {
             url: url.into(),

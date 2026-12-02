@@ -32,9 +32,7 @@ impl Env {
             up,
             srv,
             out: tempfile::tempdir().unwrap(),
-            http: Http::new(Duration::from_secs(10))
-                .unwrap()
-                .with_backoff(Duration::from_millis(10)),
+            http: common::http(Duration::from_secs(10)).with_backoff(Duration::from_millis(10)),
         })
     }
 
@@ -837,9 +835,7 @@ fn files_of_a_dist_that_failed_survive_and_are_not_fetched_again() {
 fn stalled_connection_times_out_and_resumes() {
     let Some(mut e) = Env::new() else { return };
     let timeout = Duration::from_millis(500);
-    e.http = Http::new(timeout)
-        .unwrap()
-        .with_backoff(Duration::from_millis(10));
+    e.http = common::http(timeout).with_backoff(Duration::from_millis(10));
     let a = e.up.deb("aa", "1.0", "amd64", "a");
     e.up.publish("stable", &["amd64"], &[("main", vec![a.clone()])]);
     let pa = e.up.pool_of("main", &a);

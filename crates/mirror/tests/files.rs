@@ -5,14 +5,26 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use pkgpod_base::addr::{Address, HttpAddr, Use};
 use pkgpod_mirror::fetch::Http;
 use pkgpod_mirror::files::{FilesCtx, FilesMirror, FilesReport, sync};
+use pkgpod_net::{Allow, Egress, Lookup, Names, Options, Reach, Scope};
+
+/// What these tests fetch by: a client of an Egress held to what a
+/// server admin's address reaches (the upstreams are on the loopback).
+fn http(read_timeout: Duration) -> Http {
+    let opts = Options::new("pkgpod-test")
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(read_timeout);
+    let egress = Egress::new(Allow::default(), None);
+    Http::with_client(egress.client(Scope::Admin, &opts).unwrap()).unwrap()
+}
 
 #[derive(Default)]
 struct Faults {
@@ -256,8 +268,7 @@ fn run(m: &FilesMirror, dest: &Path) -> FilesReport {
 }
 
 fn run_with(m: &FilesMirror, dest: &Path, state: Option<&Path>, kib: Option<u32>) -> FilesReport {
-    let http = Http::new(Duration::from_secs(5))
-        .unwrap()
+    let http = http(Duration::from_secs(5))
         .with_backoff(Duration::from_millis(10))
         .with_limit(kib);
     let log = |l: &str| eprintln!("files: {l}");
@@ -479,7 +490,7 @@ fn stop_does_not_wait_for_a_stalled_server() {
             held.push(c);
         }
     });
-    let http = Http::new(Duration::from_secs(60)).unwrap();
+    let http = http(Duration::from_secs(60));
     let cancel = Arc::new(AtomicBool::new(false));
     let c2 = cancel.clone();
     std::thread::spawn(move || {
@@ -564,4 +575,72 @@ fn etags_and_bandwidth() {
     // Without the state, everything comes again.
     let r = run_with(&m, &dest, None, None);
     assert_eq!(r.transferred, 6, "{r:?}");
+}
+
+/// Made-up names: `mirror.example` is the loopback; each lookup is
+/// counted.
+#[derive(Default)]
+struct Loopback {
+    lookups: AtomicUsize,
+}
+
+impl Names for Loopback {
+    fn lookup(&self, name: &str) -> Lookup {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        let ips = match name {
+            "mirror.example" => vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            _ => vec![],
+        };
+        Box::pin(async move { Ok(ips) })
+    }
+}
+
+fn source(text: &str) -> HttpAddr {
+    match Address::parse(text, Use::MirrorSource { format: "files" }) {
+        Ok(Address::Http(a)) => a,
+        a => panic!("{text}: {a:?}"),
+    }
+}
+
+/// A tree on the loopback is listed only by a client trusted with its
+/// host. One held to public addresses is refused before a request is
+/// sent, whether the source is written as the address or as a name that
+/// resolves to it, and the refusal is not tried again.
+#[test]
+fn egress_loopback_source_refused_at_public_reach() {
+    let up = upstream();
+    let faults = Arc::new(Mutex::new(Faults::default()));
+    let url = http_server(up.path(), faults.clone());
+    let port = url.trim_end_matches('/').rsplit(':').next().unwrap();
+    let named = format!("http://mirror.example:{port}/");
+    let names = Arc::new(Loopback::default());
+    let egress = Egress::with_names(Allow::default(), None, names.clone());
+    let opts = Options::new("pkgpod-test").read_timeout(Duration::from_secs(5));
+    let out = tempfile::tempdir().unwrap();
+    for (text, host) in [(url.as_str(), "127.0.0.1"), (&named, "mirror.example")] {
+        let src = source(text);
+        let sync_by = |scope: Scope, dest: &str| {
+            let http = Http::with_client(egress.client(scope, &opts).unwrap()).unwrap();
+            let log = |l: &str| eprintln!("files: {l}");
+            let ctx = FilesCtx {
+                http: &http,
+                dest: &out.path().join(dest),
+                state: None,
+                cancel: &AtomicBool::new(false),
+                log: &log,
+            };
+            sync(&FilesMirror::at(&src), &ctx).unwrap()
+        };
+        names.lookups.store(0, Ordering::SeqCst);
+        faults.lock().unwrap().bodies.clear();
+        let r = sync_by(Scope::Public, "public");
+        let e = r.error.clone().unwrap_or_default();
+        let refused = format!("{host}: an internal address is for server admins");
+        assert!(!r.ok && e.contains(&refused), "{r:?}");
+        let lookups = names.lookups.load(Ordering::SeqCst);
+        assert_eq!(lookups, usize::from(host == "mirror.example"), "{text}");
+        assert!(faults.lock().unwrap().bodies.is_empty());
+        let r = sync_by(Scope::of(src.host(), Reach::Internal), host);
+        assert!(r.ok && r.transferred == 6, "{r:?}");
+    }
 }

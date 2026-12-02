@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use pkgpod_base::addr::{Address, Use};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use sha2::{Digest, Sha256};
@@ -64,10 +65,46 @@ fn chain(e: &dyn std::error::Error) -> String {
 /// timeout with reading bodies). Create, use and drop it outside any tokio
 /// runtime.
 pub struct Http {
-    client: reqwest::Client,
+    client: Out,
     backoff: Duration,
     rt: tokio::runtime::Runtime,
     limit: Option<Arc<Limiter>>,
+}
+
+/// What requests go out by.
+enum Out {
+    /// A client made here ([`Http::new`]), held to nothing.
+    Own(reqwest::Client),
+    /// A client of the server's Egress ([`Http::with_client`]): held to
+    /// the reach of who set the address.
+    Egress(pkgpod_net::Client),
+}
+
+impl Out {
+    /// A GET of `url`. Through an Egress client, `url` is read as an
+    /// address that a document names, and its host is checked first.
+    fn get(&self, url: &str) -> Result<reqwest::RequestBuilder, FetchError> {
+        match self {
+            Out::Own(c) => Ok(c.get(url)),
+            Out::Egress(c) => {
+                let addr = match Address::parse(url, Use::Named) {
+                    Ok(Address::Http(a)) => a,
+                    Ok(_) => return Err(FetchError::Bad(format!("{url}: not an http(s) URL"))),
+                    Err(e) => return Err(FetchError::Bad(e.to_string())),
+                };
+                c.get(&addr).map_err(|e| FetchError::Bad(e.to_string()))
+            }
+        }
+    }
+}
+
+/// A request that got no answer: a fetch the Egress refused (an address
+/// outside the reach, a redirect it does not follow) is not tried again.
+fn unanswered(e: &reqwest::Error) -> FetchError {
+    match pkgpod_net::refused(e) {
+        Some(r) => FetchError::Bad(r.to_string()),
+        None => FetchError::Transient(chain(e)),
+    }
 }
 
 /// What a successful download did.
@@ -103,15 +140,34 @@ pub fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String, Error> {
     Ok(hex(&h.finalize()))
 }
 
+/// The runtime an [`Http`] runs its requests on.
+fn runtime() -> Result<tokio::runtime::Runtime, Error> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("pkgpod-http")
+        .enable_all()
+        .build()?)
+}
+
 impl Http {
+    /// Fetches through `client`, made by the server's Egress for the
+    /// source's address: the hosts it reaches, its timeouts (a read
+    /// timeout bounds every single read, so a stalled connection fails
+    /// while a large, slow file still finishes) and its proxy are that
+    /// client's.
+    pub fn with_client(client: pkgpod_net::Client) -> Result<Self, Error> {
+        Ok(Self {
+            client: Out::Egress(client),
+            backoff: Duration::from_millis(500),
+            rt: runtime()?,
+            limit: None,
+        })
+    }
+
     /// `read_timeout` bounds every single read, so a stalled connection
     /// fails while a large, slow file still finishes.
     pub fn new(read_timeout: Duration) -> Result<Self, Error> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("pkgpod-http")
-            .enable_all()
-            .build()?;
+        let rt = runtime()?;
         let client = reqwest::Client::builder()
             .user_agent(format!("pkgpod/{}", crate::version()))
             .connect_timeout(Duration::from_secs(30))
@@ -125,7 +181,7 @@ impl Http {
                 Error::Http(m)
             })?;
         Ok(Self {
-            client,
+            client: Out::Own(client),
             backoff: Duration::from_millis(500),
             rt,
             limit: None,
@@ -162,14 +218,13 @@ impl Http {
                 Err(e) => Err(FetchError::Bad(format!("{}: {e}", path.display()))),
             };
         }
+        let req = self.client.get(url)?;
         self.rt.block_on(async {
-            let mut resp = self
-                .client
-                .get(url)
+            let mut resp = req
                 .send()
                 .cancellable(cancel)
                 .await?
-                .map_err(|e| FetchError::Transient(chain(&e)))?;
+                .map_err(|e| unanswered(&e))?;
             if let Some(e) = Self::classify(resp.status()) {
                 return Err(e);
             }
@@ -319,7 +374,7 @@ impl Http {
         if have >= size {
             have = 0;
         }
-        let mut req = self.client.get(url);
+        let mut req = self.client.get(url).map_err(|e| (e, false))?;
         if have > 0 {
             req = req.header(RANGE, format!("bytes={have}-"));
         }
@@ -327,7 +382,7 @@ impl Http {
             .send()
             .cancellable(cancel)
             .await?
-            .map_err(|e| (FetchError::Transient(chain(&e)), false))?;
+            .map_err(|e| (unanswered(&e), false))?;
         let status = resp.status();
         let resumed = if have > 0 && status == StatusCode::PARTIAL_CONTENT {
             // The range must start where the partial file ends.
@@ -474,14 +529,13 @@ impl Http {
         if cancel.load(Ordering::Relaxed) {
             return Err(FetchError::Interrupted);
         }
+        let req = self.client.get(url)?;
         self.rt.block_on(async {
-            let mut resp = self
-                .client
-                .get(url)
+            let mut resp = req
                 .send()
                 .cancellable(cancel)
                 .await?
-                .map_err(|e| FetchError::Transient(chain(&e)))?;
+                .map_err(|e| unanswered(&e))?;
             if let Some(e) = Self::classify(resp.status()) {
                 return Err(e);
             }
@@ -595,7 +649,7 @@ impl Http {
         if cancel.load(Ordering::Relaxed) {
             return Err(FetchError::Interrupted);
         }
-        let mut req = self.client.get(url);
+        let mut req = self.client.get(url)?;
         let ranged = p.got > 0 && p.validator.is_some();
         if ranged {
             req = req
@@ -617,7 +671,7 @@ impl Http {
             .send()
             .cancellable(cancel)
             .await?
-            .map_err(|e| FetchError::Transient(chain(&e)))?;
+            .map_err(|e| unanswered(&e))?;
         let status = resp.status();
         if status == StatusCode::NOT_MODIFIED && have.is_some() && !ranged {
             return Ok(Fetched::Unchanged);

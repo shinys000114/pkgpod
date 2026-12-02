@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 pkgpod-base.workspace = true
+pkgpod-net.workspace = true
 pkgpod-deb.workspace = true
 pkgpod-apk.workspace = true
 reqwest.workspace = true

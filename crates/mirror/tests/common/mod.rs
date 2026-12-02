@@ -20,6 +20,17 @@ use pkgpod_deb::testutil::{TestKey, build_deb, have};
 use publish::PlaceMode;
 use publish::{ComponentSpec, DistSpec, PublishPackage, publish_dist};
 
+/// What these tests fetch by: a client of an Egress held to what a
+/// server admin's address reaches (the upstreams are on the loopback).
+pub fn http(read_timeout: std::time::Duration) -> pkgpod_mirror::fetch::Http {
+    let opts = pkgpod_net::Options::new("pkgpod-test")
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(read_timeout);
+    let egress = pkgpod_net::Egress::new(pkgpod_net::Allow::default(), None);
+    let client = egress.client(pkgpod_net::Scope::Admin, &opts).unwrap();
+    pkgpod_mirror::fetch::Http::with_client(client).unwrap()
+}
+
 /// What the server does wrong, per path relative to its root.
 #[derive(Default)]
 pub struct Faults {

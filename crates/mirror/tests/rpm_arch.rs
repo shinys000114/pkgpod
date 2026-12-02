@@ -30,9 +30,7 @@ impl Env {
             up,
             out: tempfile::tempdir().unwrap(),
             srv,
-            http: Http::new(Duration::from_secs(10))
-                .unwrap()
-                .with_backoff(Duration::from_millis(10)),
+            http: common::http(Duration::from_secs(10)).with_backoff(Duration::from_millis(10)),
         }
     }
 

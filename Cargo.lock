@@ -2579,6 +2579,7 @@ dependencies = [
  "pkgpod-apk",
  "pkgpod-base",
  "pkgpod-deb",
+ "pkgpod-net",
  "quick-xml",
  "reqwest",
  "rustix",

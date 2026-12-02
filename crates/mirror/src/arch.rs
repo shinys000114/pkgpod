@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::sync::atomic::Ordering;
 
+use pkgpod_base::addr::HttpAddr;
 use serde::Serialize;
 
 use crate::cache::HashCache;
@@ -36,6 +37,11 @@ pub struct ArchMirror {
 }
 
 impl ArchMirror {
+    /// Mirrors `repos` for `arches` under `src`.
+    pub fn at(src: &HttpAddr, repos: &[String], arches: &[String]) -> Self {
+        Self::new(&src.to_string(), repos, arches)
+    }
+
     pub fn new(url: &str, repos: &[String], arches: &[String]) -> Self {
         ArchMirror {
             url: if url.ends_with('/') {

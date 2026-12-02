@@ -17,6 +17,16 @@ use crate::cache::HashCache;
 use crate::fetch::Http;
 use crate::http::Ctx;
 
+/// What these tests fetch by: a client of an Egress held to what a
+/// server admin's address reaches (the upstreams are on the loopback).
+pub(crate) fn http(read_timeout: Duration) -> Http {
+    let opts = pkgpod_net::Options::new("pkgpod-test")
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(read_timeout);
+    let egress = pkgpod_net::Egress::new(pkgpod_net::Allow::default(), None);
+    Http::with_client(egress.client(pkgpod_net::Scope::Admin, &opts).unwrap()).unwrap()
+}
+
 /// A watched directory.
 struct Watch {
     dir: PathBuf,
@@ -130,7 +140,7 @@ impl Places {
             dest,
             state: out.path().join("state"),
             _out: out,
-            http: Http::new(Duration::from_secs(5)).unwrap(),
+            http: http(Duration::from_secs(5)),
             cancel: AtomicBool::new(false),
         }
     }

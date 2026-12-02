@@ -12,6 +12,7 @@ use std::io::Read;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use pkgpod_base::addr::HttpAddr;
 use serde::Serialize;
 
 use crate::cache::HashCache;
@@ -37,6 +38,11 @@ pub struct ApkMirror {
 }
 
 impl ApkMirror {
+    /// Mirrors `branches`, `repos` and `arches` under `src`.
+    pub fn at(src: &HttpAddr, branches: &[String], repos: &[String], arches: &[String]) -> Self {
+        Self::new(&src.to_string(), branches, repos, arches)
+    }
+
     pub fn new(url: &str, branches: &[String], repos: &[String], arches: &[String]) -> Self {
         ApkMirror {
             url: if url.ends_with('/') {
