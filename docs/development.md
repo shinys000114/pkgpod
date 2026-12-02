@@ -177,9 +177,10 @@ Some tests check the tree rather than the code:
   untracked and not ignored) has `SPDX-License-Identifier: AGPL-3.0-only`
   in its first three lines, except Markdown, `Cargo.toml` files and the
   few others it names.
-- `crates/server/src/api/openapi.rs`: every API route is in the
-  OpenAPI description and nothing else is, every reference resolves and
-  every operation is complete. A new route needs its entry there.
+- `crates/server/src/api/openapi.rs`: every API route (the routers of
+  `api/mod.rs` and `api/secrets.rs`) is in the OpenAPI description and
+  nothing else is, every reference resolves and every operation is
+  complete. A new route needs its entry there.
 
 ## Lints and formatting
 
@@ -392,9 +393,9 @@ end-to-end tests with its real client. See
 | Starting, stopping, daily cleanup and GC | `crates/server/src/lib.rs` (`App::open`, `run`) |
 | Which repository a request is for | `crates/server/src/routes.rs`; serving it: `serving/mod.rs` |
 | The formats compiled in, and what the server asks of each | `crates/server/src/registry.rs` |
-| The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from) |
+| The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from; a proxy's upstream secrets: `secrets.rs`) |
 | The console | `crates/server/src/console/`, `templates/`, `assets/` |
-| Users, teams, rights, tokens, sessions; trusted publishing; signing keys and server settings | `crates/server/src/auth/` (`mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`) |
+| Users, teams, rights, tokens, sessions; trusted publishing; signing keys and server settings; sealing upstream secrets | `crates/server/src/auth/` (`mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`, `seal.rs`) |
 | Jobs, mirror syncs, schedules, imports, cleanup, backup | `crates/server/src/jobs/` (`mod.rs`, `cron.rs`, `schedules.rs`, `import.rs`, `cleanup.rs`, `backup.rs`) |
 | Mirrors' packages, deb re-signing, promotion | `mirror_pkgs.rs`, `resign.rs`, `promote.rs` in `crates/server/src/jobs/` |
 | Proxies, groups, host pages, statistics, status, badges | `crates/server/src/serving/` (`proxy.rs`, `group.rs`, `hosts.rs`, `stats.rs`, `status.rs`, `badge.rs`); OCI's proxies and groups: `crates/formats/oci/src/protocol/`; the fetch coordinator: `crates/server/src/fetch/` (`mod.rs`, `flight.rs`, `follow.rs`; its invariants' tests `table.rs`), its port `crates/core/proto/src/fetch.rs` |
@@ -404,7 +405,7 @@ end-to-end tests with its real client. See
 | State trees | `crates/core/engine/src/tree.rs` |
 | Retention, GC, the consistency check | `crates/core/engine/src/gc.rs`, `check.rs` |
 | Repository settings common to all formats | `crates/core/engine/src/settings.rs` |
-| Proxies' caches | `crates/core/engine/src/cache.rs` |
+| Proxies' caches; their upstream secrets | `crates/core/engine/src/cache.rs`; `secrets.rs` |
 | The database and migrations | `crates/core/base/src/db.rs`; `schema.rs` of the engine and the server |
 | The content store | `crates/core/base/src/store.rs` |
 | Mirror engines | `crates/mirror/src/`: apt over HTTP `http.rs` (with `release.rs`, `fetch.rs`, `cache.rs`), dnf, Arch and Alpine `rpm.rs`, `arch.rs`, `apk.rs` (with `pkgs.rs`), `rsync.rs`, file trees `files.rs`; OCI imports: `oci.rs` |

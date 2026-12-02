@@ -454,6 +454,9 @@ not there or is empty (made with mode 0700), and holds:
 
 - `pkgpod.db`: a consistent copy of the database, taken first;
 - `keys/` and `rsa/`: the signing keys;
+- `secrets.key`: the key proxies' upstream secrets are sealed with
+  (mode 0600; without it they do not open, and a backup with secrets
+  and no key says so);
 - `storages/<name>/store/`: every storage's content store;
 - with `--mirrors`, `storages/<name>/trees/`: the mirrors' received
   trees, which can otherwise be synced again.
@@ -509,9 +512,10 @@ taken first) and goes into a directory that is not there or is empty
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
   settings, its `visibility` among them, whether a server admin set its
   address last, its upstream generation, current version, the labels
-  on it), `tree.jsonl` (each entry of its current tree, with when it
-  came in, which cleanup rules go by) and, for a proxy, `cache.jsonl`
-  (each row with the fetch it came from);
+  on it, the origins and kinds of its upstream secrets), `tree.jsonl`
+  (each entry of its current tree, with when it came in, which cleanup
+  rules go by) and, for a proxy, `cache.jsonl` (each row with the fetch
+  it came from);
 - with `--downloads` and `--audit`, the download counts and the audit
   log; `DUMP.json`, written last, says what the dump holds.
 
@@ -519,8 +523,8 @@ Left out on purpose: sessions, jobs and their logs, versions before the
 current one and labels on them (listed as warnings), uploads under way
 and what formats keep of their repositories outside their versions
 (OCI's record of blobs uploaded before a manifest names them), webhook
-deliveries, proxies' upstream secrets. A mirror's received tree stays
-in its storage.
+deliveries, proxies' upstream secrets and the key they are sealed
+with. A mirror's received tree stays in its storage.
 
 `--blobs none` (the default) writes no blob: they stay in the stores.
 `--blobs link` hard-links them in (refused across filesystems, never a
@@ -555,7 +559,10 @@ when its storage has them, else taken from the dump's `blobs/` or the
 and hashed. Its tree becomes one new version (its summary says which
 version it was), with the times its files came in; the labels on it
 come along. The import prints, per repository, whether its tree is the
-one exported, then runs the check `admin check` runs.
+one exported, then runs the check `admin check` runs. What it does not
+take in is printed to make again: trust rules, API tokens, and each
+proxy's upstream secret as the `pkgpod repo secret ... set` command
+that sets it.
 
 The dump's listeners replace the new data's (`--keep-listeners` keeps
 the new one, on 127.0.0.1:8080). The first admin the new data made is

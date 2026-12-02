@@ -21,10 +21,11 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   `group.rs`, `hosts.rs`), the fetch coordinator, whose fetches are
   tasks of its own that a stopping server aborts (`fetch/`: `mod.rs`,
   `flight.rs`, `follow.rs`), the management listener with the API
-  (`api/mod.rs`, `openapi.rs`) and the console (`console/`, askama
-  templates, htmx), rights, trusted publishing and signing keys
-  (`auth/`: `mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`,
-  `usign_key.rs`), jobs (`jobs/`: `mod.rs`, `import.rs`, `cron.rs`,
+  (`api/mod.rs`, `openapi.rs`, `secrets.rs`) and the console
+  (`console/`, askama templates, htmx), rights, trusted publishing,
+  signing keys and proxies' sealed upstream secrets (`auth/`:
+  `mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`,
+  `seal.rs`), jobs (`jobs/`: `mod.rs`, `import.rs`, `cron.rs`,
   `schedules.rs`), cleanup rules, backup and restore
   (`jobs/cleanup.rs`, `backup.rs`), download counts, status and badges
   (`serving/stats.rs`, `status.rs`, `badge.rs`), metrics, webhooks,
@@ -34,7 +35,9 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   (`ops/`; `App::egress`, which nothing fetches through yet).
 - **`pkgpod-engine`**: repositories of any format, their versions as
   state trees, labels, rollback, promotion, retention, the catalog,
-  the proxy cache table, garbage collection and the consistency check.
+  the proxy cache table, proxies' upstream secrets as the server
+  sealed them (`secrets.rs`), garbage collection and the consistency
+  check.
   It defines the `Format` trait and never looks inside a blob.
 - **`pkgpod-proto`**: what a format's client protocol is held to and
   given, whichever crate serves it: the rights rule (`gate.rs`), how
@@ -153,7 +156,9 @@ place; the release freezes it, and later steps are only appended.
   its upstream generation), `versions`, `labels`, `objects` (tree
   objects), `catalog`, `cache` (proxy caches, each row with the fetch
   it came from), `upstream_secrets` (what a proxy logs in to its
-  upstream with, sealed).
+  upstream with, per origin, Basic or Bearer, sealed by the server with
+  `<data_dir>/secrets.key` and bound to its repository, origin and
+  kind).
 - Server: `users`, `teams`, `team_members`, `grants`, `tokens`,
   `sessions`, `listeners`, `keys`, `settings` (server-wide), `audit`,
   `jobs`, `format_state` (formats' own state of their repositories),

@@ -225,6 +225,23 @@ headers, `Content-Length` too.
 `pkgpod cache <repo> [list|pin|unpin|evict|prefetch] [paths]` and the
 console's Cache tab manage what is kept.
 
+A proxy of a private registry is given an upstream secret to log in
+with: Basic (a user and a password) or Bearer (a token), for one
+origin (`scheme://host[:port]`), its upstream's unless another is
+named. Its admins set it, as they set the upstream; the value is never
+shown again, only the origin, the kind, who set it and when, and
+whether the upstream is at that origin now (one for another origin is
+kept, unused). It is sealed in the database with the server's key,
+`<data_dir>/secrets.key`, and goes with its repository. Fetches do not
+send it yet.
+
+```sh
+pkgpod repo secret npm-private set basic --user ci       # asks for the password
+pkgpod repo secret ghcr set bearer --secret-stdin < token.txt
+pkgpod repo secret ghcr list
+pkgpod repo secret ghcr rm                                # --origin for another one
+```
+
 A proxy's upstream, and a mirror's source, are shown only to those who
 may write the repository (and its admins): to anyone else, a reader of
 a public one too, a proxy's row on a host page says `proxy` (not
@@ -760,6 +777,7 @@ The main routes:
 | `POST /api/v1/repos/<repo>/sync`, `POST .../import` | Start a job; the reply names it (`{job}`). |
 | `GET /api/v1/jobs`, `.../repos/<repo>/jobs`, `.../jobs/<id>`, `.../jobs/<id>/log`, `POST .../jobs/<id>/cancel` | Jobs (a job with its log's end; `/log` the whole log). A job of a repository the caller may not read is answered as an id of no job. |
 | `GET, PUT /api/v1/repos/<repo>/grants`, `DELETE .../grants/<subject>` | Rights. |
+| `GET, PUT, DELETE /api/v1/repos/<repo>/secrets` | A proxy's upstream secrets (repository admins): listed without their values; set (`{kind: basic\|bearer, user, secret, origin}`, the origin its upstream's unless given); removed (`?origin=`). |
 | `GET, POST /api/v1/tokens`, `DELETE /api/v1/tokens/<id>` | Tokens. |
 | `GET /api/v1/repos/<repo>/key` | The public key the repository signs with. |
 | `GET /api/v1/repos/<repo>/status`, `.../downloads`, `.../cache`, `.../badge-token` | State, downloads, a proxy's cache, the badge token. |
@@ -801,6 +819,7 @@ pkgpod login --url https://pkg.example.org:8090 -u admin   # asks for the passwo
 | `repo set <name> key=value ...` | Change settings. |
 | `repo delete <name>` | Delete it with all its versions and its jobs (`--remove-tree`: a mirror's received files too). |
 | `repo republish <name>`, `repo packages <name> [query]`, `repo formats` | Publish again; list packages; every format's kinds, settings by kind and operations. |
+| `repo secret <name> set\|rm\|list` | A proxy's upstream secrets (repository admins); `set` asks for the password or token, or reads it with `--secret-stdin`. |
 | `upload <repo> <files>... -s key=value` | Upload; several files go in one version. |
 | `op <repo> <op> key=value ...` | A format operation (lists comma-separated); shows the plan first. |
 | `rm <repo> <paths>...` | Remove paths of the state tree (as `ls` shows them). |
