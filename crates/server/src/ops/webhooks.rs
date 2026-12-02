@@ -12,9 +12,11 @@
 //!
 //! A hook's kind says how a delivery is sent:
 //!
-//! - `json`: the event as JSON, signed when the hook has a secret
-//!   (`X-Pkgpod-Signature-256: sha256=<HMAC-SHA256 of the body>`, as
-//!   GitHub signs its own).
+//! - `json`: the event as JSON, signed when the hook has a secret:
+//!   `X-Pkgpod-Signature-256: sha256=<HMAC-SHA256 of "<time>.<body>">`,
+//!   where `<time>` is `X-Pkgpod-Timestamp`, the Unix seconds the
+//!   delivery was sent at (each attempt its own), so a receiver can
+//!   refuse one sent again long after.
 //! - `github`: a `repository_dispatch` to a GitHub repository (its URL
 //!   `https://api.github.com/repos/<owner>/<name>/dispatches`; the secret
 //!   is a token that may dispatch): `event_type` `pkgpod-<event>`, the
@@ -99,6 +101,17 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// `X-Pkgpod-Signature-256` of `body` sent at `time` (Unix seconds,
+/// `X-Pkgpod-Timestamp`): `sha256=` and the HMAC-SHA256 of
+/// `<time>.<body>` with the secret, in hex.
+pub fn signature(secret: &str, time: i64, body: &str) -> String {
+    let signed = format!("{time}.{body}");
+    format!(
+        "sha256={}",
+        hex(&hmac_sha256(secret.as_bytes(), signed.as_bytes()))
+    )
 }
 
 // ---- hooks ----
@@ -582,18 +595,16 @@ async fn send(
         "slack" => (json!({"text": text(p)}).to_string(), post),
         _ => (p.to_string(), post),
     };
+    // The time of this attempt: one tried again hours later is signed
+    // afresh.
+    let time = pkgpod_base::now();
     req = req
         .header("content-type", "application/json")
         .header("x-pkgpod-event", event)
-        .header("x-pkgpod-delivery", id.to_string());
+        .header("x-pkgpod-delivery", id.to_string())
+        .header("x-pkgpod-timestamp", time.to_string());
     if kind == "json" && !secret.is_empty() {
-        req = req.header(
-            "x-pkgpod-signature-256",
-            format!(
-                "sha256={}",
-                hex(&hmac_sha256(secret.as_bytes(), body.as_bytes()))
-            ),
-        );
+        req = req.header("x-pkgpod-signature-256", signature(secret, time, &body));
     }
     match req.body(body).send().await {
         Ok(r) if r.status().is_success() => Ok(r.status().as_u16()),
@@ -714,6 +725,20 @@ pub fn worker(app: Arc<App>) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A delivery is signed with the time it is sent: the HMAC of
+    /// "<time>.<body>", as a receiver computes it.
+    #[test]
+    fn hooks_sign_the_time_and_the_body() {
+        assert_eq!(
+            signature("s3cret", 1700000000, r#"{"event":"ping"}"#),
+            "sha256=6846770b4cb3a67aa55cb7edb85678c8c36b8caf1022a60693ee1a47db73c48d"
+        );
+        assert_ne!(
+            signature("s3cret", 1700000001, r#"{"event":"ping"}"#),
+            signature("s3cret", 1700000000, r#"{"event":"ping"}"#)
+        );
+    }
 
     #[test]
     fn hmac_matches_rfc_4231() {

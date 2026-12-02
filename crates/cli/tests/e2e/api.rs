@@ -1440,7 +1440,13 @@ fn webhooks_send_what_happens() {
     let said = (v["repo"].as_str(), v["event"].as_str());
     assert_eq!(said, (Some("f"), Some("version")));
     assert!(v["summary"].as_str().unwrap().contains("a.txt"), "{v}");
-    let mac = pkgpod_server::ops::webhooks::hmac_sha256(b"s3cret", body.as_bytes());
+    // Signed with the time it was sent: the HMAC of "<time>.<body>", as
+    // a receiver checks it, the time within its window.
+    let time = header(&h, "x-pkgpod-timestamp");
+    let sent: i64 = time.parse().unwrap();
+    assert!((pkgpod_base_now() - sent).abs() <= 300, "{time}");
+    let signed = format!("{time}.{body}");
+    let mac = pkgpod_server::ops::webhooks::hmac_sha256(b"s3cret", signed.as_bytes());
     let hexmac: String = mac.iter().map(|b| format!("{b:02x}")).collect();
     let signature = header(&h, "x-pkgpod-signature-256");
     assert_eq!(signature, format!("sha256={hexmac}"));

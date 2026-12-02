@@ -825,7 +825,7 @@ pkgpod webhook remove audit
 
 | Kind | Sends |
 | --- | --- |
-| `json` | The event as JSON; with a secret, signed: `X-Pkgpod-Signature-256: sha256=<HMAC-SHA256 of the body>`, as GitHub signs its own. `X-Pkgpod-Event` and `X-Pkgpod-Delivery` name it. |
+| `json` | The event as JSON; with a secret, signed: `X-Pkgpod-Signature-256: sha256=<HMAC-SHA256 of "<time>.<body>">`, where `<time>` is `X-Pkgpod-Timestamp` (below). `X-Pkgpod-Event` and `X-Pkgpod-Delivery` name it. |
 | `github` | A `repository_dispatch` to the GitHub repository of the URL, `event_type` `pkgpod-<event>`, the event as `client_payload`; the secret is a token that may dispatch. A workflow `on: repository_dispatch: types: [pkgpod-version]` runs on it. |
 | `slack` | A line of text, to a Slack (or compatible) incoming webhook. |
 
@@ -836,6 +836,28 @@ from what the server records, so none is missed whatever caused it. A
 webhook is sent what happens from the second it is made on, never what
 happened before, however late the server reads it. A delivery that fails is tried again after 1, 5 and 30
 minutes and 2 hours, and deliveries are kept 30 days.
+
+Every delivery carries `X-Pkgpod-Timestamp`, the Unix seconds it was
+sent at (each attempt its own). A `json` webhook's signature covers that
+time and the body, joined by a dot, so a receiver that checks both can
+refuse a delivery someone recorded and sends again later. In Python,
+with the secret given to `--secret-stdin`:
+
+```python
+import hashlib, hmac, time
+
+def verified(secret: bytes, headers, body: bytes) -> bool:
+    sent = headers.get("X-Pkgpod-Timestamp", "")
+    if not sent.isdigit() or abs(time.time() - int(sent)) > 300:
+        return False  # not sent in the last 5 minutes
+    mac = hmac.new(secret, sent.encode() + b"." + body, hashlib.sha256)
+    want = "sha256=" + mac.hexdigest()
+    return hmac.compare_digest(want, headers.get("X-Pkgpod-Signature-256", ""))
+```
+
+Take the body as the bytes received, before any JSON parsing; a
+delivery tried again has a new time and signature, and the same
+`X-Pkgpod-Delivery` (to take it once).
 
 ## Badges and status
 

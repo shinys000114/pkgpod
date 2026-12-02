@@ -974,7 +974,7 @@ fn schemas() -> Value {
                     ("url", string()),
                     (
                         "kind",
-                        json!({"type": "string", "enum": ["json", "github", "slack"], "description": "json: the event, signed with the secret (X-Pkgpod-Signature-256); github: a repository_dispatch (url .../repos/<owner>/<name>/dispatches, secret a token); slack: a line of text."}),
+                        json!({"type": "string", "enum": ["json", "github", "slack"], "description": "json: the event, signed with the secret (X-Pkgpod-Signature-256: sha256= and the HMAC-SHA256 of \"<X-Pkgpod-Timestamp>.<body>\"); github: a repository_dispatch (url .../repos/<owner>/<name>/dispatches, secret a token); slack: a line of text."}),
                     ),
                     (
                         "secret",
