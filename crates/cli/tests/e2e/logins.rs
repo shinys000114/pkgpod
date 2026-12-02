@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Password logins: slowed down and locked after failures, by user and
-//! client address, and unlocked.
+//! client address, and unlocked; the console session's cookie.
 
 use std::time::{Duration, Instant};
 
@@ -171,4 +171,116 @@ fn login_lock_by_client_address_behind_trusted_proxies() {
     );
     assert_eq!(get(Some("198.51.100.10")), 429);
     assert_eq!(get(None), 429);
+}
+
+/// The console's login over https (as a proxy says, X-Forwarded-Proto)
+/// sets `__Host-pkgpod_session`: Secure, Path=/, no Domain. Only that
+/// one is read over https, and only the plain `pkgpod_session` over
+/// http; logging out clears the one it was served.
+#[test]
+fn cookie_host_prefix_over_https() {
+    let s = Server::start();
+    s.add_user("dev", &[]);
+    let c = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let set_cookie = |r: &reqwest::blocking::Response, name: &str| {
+        r.headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| v.starts_with(&format!("{name}=")))
+            .map(String::from)
+    };
+    let login = |https: bool| {
+        let proto = if https { "https" } else { "http" };
+        let r = c
+            .get(format!("{}/login", s.api))
+            .header("x-forwarded-proto", proto)
+            .send()
+            .unwrap();
+        let lc = set_cookie(&r, "pkgpod_login").unwrap();
+        let lc = lc["pkgpod_login=".len()..]
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        c.post(format!("{}/login", s.api))
+            .header("x-forwarded-proto", proto)
+            .header("cookie", format!("pkgpod_login={lc}"))
+            .form(&[("user", "dev"), ("password", "dev-password"), ("csrf", &lc)])
+            .send()
+            .unwrap()
+    };
+    let r = login(true);
+    assert_eq!(r.status().as_u16(), 303);
+    assert_eq!(set_cookie(&r, "pkgpod_session"), None);
+    let full = set_cookie(&r, "__Host-pkgpod_session").expect("a __Host- cookie");
+    let attrs: Vec<&str> = full.split(';').map(str::trim).collect();
+    for a in ["Path=/", "Secure", "HttpOnly", "SameSite=Strict"] {
+        assert!(attrs.contains(&a), "{full}");
+    }
+    assert!(!full.to_ascii_lowercase().contains("domain="), "{full}");
+    let sid = attrs[0]["__Host-pkgpod_session=".len()..].to_string();
+    // The user it is, by API and console, by that name over https only.
+    let me = |proto: &str, name: &str| -> Value {
+        c.get(format!("{}/api/v1/me", s.api))
+            .header("x-forwarded-proto", proto)
+            .header("cookie", format!("{name}={sid}"))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(me("https", "__Host-pkgpod_session")["user"]["name"], "dev");
+    assert!(me("https", "pkgpod_session")["user"].is_null());
+    assert!(me("http", "__Host-pkgpod_session")["user"].is_null());
+    let home = |proto: &str, name: &str| {
+        c.get(format!("{}/", s.api))
+            .header("x-forwarded-proto", proto)
+            .header("cookie", format!("{name}={sid}"))
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(home("https", "__Host-pkgpod_session"), 200);
+    assert_eq!(home("https", "pkgpod_session"), 303);
+    // Logged out over https: that cookie cleared, the session ended.
+    let page = c
+        .get(format!("{}/", s.api))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", format!("__Host-pkgpod_session={sid}"))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    let csrf = page
+        .split("\"X-CSRF-Token\": \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let r = c
+        .post(format!("{}/logout", s.api))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", format!("__Host-pkgpod_session={sid}"))
+        .header("x-csrf-token", csrf)
+        .send()
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let gone = set_cookie(&r, "__Host-pkgpod_session").expect("cleared");
+    assert!(
+        gone.contains("Max-Age=0") && gone.contains("Secure"),
+        "{gone}"
+    );
+    assert_eq!(home("https", "__Host-pkgpod_session"), 303);
+    // Over plain http: the plain name, not Secure.
+    let r = login(false);
+    let plain = set_cookie(&r, "pkgpod_session").expect("a plain cookie");
+    assert!(!plain.contains("Secure"), "{plain}");
+    assert_eq!(set_cookie(&r, "__Host-pkgpod_session"), None);
 }

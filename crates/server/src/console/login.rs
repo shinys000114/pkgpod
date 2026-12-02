@@ -57,6 +57,8 @@ pub(crate) fn cookie_header(name: &str, value: &str, max_age: i64, secure: bool)
     .expect("cookie value")
 }
 
+/// Whether the console is served over https: by TLS of its own, or
+/// behind a proxy that says so (`X-Forwarded-Proto`).
 pub(crate) fn secure(app: &App, h: &HeaderMap) -> bool {
     app.cfg.tls_cert.is_some()
         || h.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https")
@@ -147,7 +149,7 @@ pub(crate) async fn login(
     let sec = secure(&app, &h);
     r.headers_mut().append(
         header::SET_COOKIE,
-        cookie_header(api::SESSION_COOKIE, &sid, 12 * 3600, sec),
+        cookie_header(api::session_cookie(&app, &h), &sid, 12 * 3600, sec),
     );
     r.headers_mut()
         .append(header::SET_COOKIE, cookie_header(LOGIN_CSRF, "", 0, sec));
@@ -156,7 +158,8 @@ pub(crate) async fn login(
 
 pub(crate) async fn logout(State(app): St, h: HeaderMap, v: Viewer) -> Response {
     let Who(c) = v.who();
-    if let Some(sid) = api::cookie(&h, api::SESSION_COOKIE) {
+    let name = api::session_cookie(&app, &h);
+    if let Some(sid) = api::cookie(&h, name) {
         app.auth.end_session(&sid);
     }
     app.auth.audit(c.name(), "logout", c.name(), "");
@@ -165,7 +168,7 @@ pub(crate) async fn logout(State(app): St, h: HeaderMap, v: Viewer) -> Response 
         .insert("HX-Redirect", HeaderValue::from_static("/login"));
     r.headers_mut().append(
         header::SET_COOKIE,
-        cookie_header(api::SESSION_COOKIE, "", 0, secure(&app, &h)),
+        cookie_header(name, "", 0, secure(&app, &h)),
     );
     r
 }

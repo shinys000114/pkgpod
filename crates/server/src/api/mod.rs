@@ -44,7 +44,24 @@ type St = State<Arc<App>>;
 /// The caller of an API request.
 pub struct Who(pub Caller);
 
+/// The console session's cookie over plain http.
 pub const SESSION_COOKIE: &str = "pkgpod_session";
+/// The console session's cookie when the console is served over https:
+/// a browser takes a `__Host-` cookie only from a secure page, marked
+/// Secure, for the whole host (Path=/) and without a Domain, so no
+/// other host and no page over plain http can set or shadow it.
+pub const SECURE_SESSION_COOKIE: &str = "__Host-pkgpod_session";
+
+/// The session cookie of a request: [`SECURE_SESSION_COOKIE`] over
+/// https (TLS, or a proxy that says so), else [`SESSION_COOKIE`]. Only
+/// that one is read: over https a plain one may be anyone's.
+pub fn session_cookie(app: &App, h: &axum::http::HeaderMap) -> &'static str {
+    if crate::console::login::secure(app, h) {
+        SECURE_SESSION_COOKIE
+    } else {
+        SESSION_COOKIE
+    }
+}
 
 pub fn cookie(h: &axum::http::HeaderMap, name: &str) -> Option<String> {
     h.get_all(header::COOKIE)
@@ -100,7 +117,7 @@ impl FromRequestParts<Arc<App>> for Who {
                 Err(e) => Err(crate::auth::lockout::after_delay(e).await),
             };
         }
-        if let Some(sid) = cookie(&p.headers, SESSION_COOKIE)
+        if let Some(sid) = cookie(&p.headers, session_cookie(app, &p.headers))
             && let Some((user, csrf)) = app.auth.session(&sid)
         {
             let safe = p.method == Method::GET || p.method == Method::HEAD;

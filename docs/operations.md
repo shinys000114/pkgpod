@@ -272,9 +272,12 @@ repository itself.
   outside at all, to the management listener (`127.0.0.1:8090`).
 - Pass the `Host` header unchanged: routing reads it, and so does the
   check that refuses writes a browser sends from another site.
-- Pass `X-Forwarded-Proto`: the console marks its cookie `Secure` when
-  it is `https`, and URLs of repositories without an address take their
-  scheme from it.
+- Pass `X-Forwarded-Proto`: when it is `https` the console's session
+  cookie is `__Host-pkgpod_session`, marked `Secure` (a browser then
+  takes it only from this host over https, and no other host or plain
+  http page can set one in its place), and URLs of repositories without
+  an address take their scheme from it. Over plain http the cookie is
+  `pkgpod_session`.
 - Pass `X-Forwarded-For` and list the proxy in the server setting
   `trusted_proxies`: failed password logins are then counted, and
   locked, by the client's address. Without it every request comes from

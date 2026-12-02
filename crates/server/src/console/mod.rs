@@ -291,8 +291,8 @@ impl FromRequestParts<Arc<App>> for Viewer {
     type Rejection = Response;
 
     async fn from_request_parts(p: &mut Parts, app: &Arc<App>) -> Result<Self, Response> {
-        let sid =
-            api::cookie(&p.headers, api::SESSION_COOKIE).ok_or_else(|| ToLogin.into_response())?;
+        let sid = api::cookie(&p.headers, api::session_cookie(app, &p.headers))
+            .ok_or_else(|| ToLogin.into_response())?;
         let (user, csrf) = app
             .auth
             .session(&sid)

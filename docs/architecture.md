@@ -691,7 +691,9 @@ console, the API, the CLI and every client.
   user, limited to the repositories it names (all if none) and to
   reading unless it may write; it may expire.
 - Console sessions are cookies (stored hashed); changes need the
-  session's CSRF token.
+  session's CSRF token. Over https (TLS, or `X-Forwarded-Proto`) the
+  cookie is `__Host-pkgpod_session` (Secure, Path=/, no Domain), over
+  plain http `pkgpod_session`; a request's own is the only one read.
 - A caller without a right to a repository gets 404, as if it were not
   there, whatever the method; an anonymous one gets 401, so clients
   send credentials. A path no repository holds gets the same 404, byte
