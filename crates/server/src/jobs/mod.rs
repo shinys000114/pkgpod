@@ -21,9 +21,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pkgpod_base::addr::{Address, Host, HttpAddr, RsyncAddr, Use};
 use pkgpod_base::db::Db;
 use pkgpod_base::now;
 use pkgpod_engine::{Kind, RepoInfo};
+use pkgpod_mirror::fetch::Http;
+use pkgpod_net::{Egress, Options, Reach, RsyncTarget, Scope};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -827,7 +830,102 @@ fn int_of(r: &RepoInfo, k: &str, d: i64) -> i64 {
     r.settings.get(k).and_then(Value::as_i64).unwrap_or(d)
 }
 
-/// Runs a mirror's engine into its tree: (all fine, summary, report).
+/// How a job fetches from its source: through the server's Egress, at
+/// the reach of who set the address (its host's; every other host,
+/// one its documents or redirects name, at public reach).
+pub(crate) struct Fetching {
+    egress: Arc<Egress>,
+    reach: Reach,
+}
+
+impl Fetching {
+    pub(crate) fn new(egress: Arc<Egress>, reach: Reach) -> Fetching {
+        Fetching { egress, reach }
+    }
+
+    /// A mirror's: internal addresses only from the host of a source a
+    /// server admin set last (`addr_trusted`), or that upstream_allow
+    /// lists.
+    fn of_mirror(app: &App, r: &RepoInfo) -> std::result::Result<Fetching, String> {
+        let trusted = app.engine.addr_trusted(r.id).map_err(|e| e.to_string())?;
+        let reach = if trusted {
+            Reach::Internal
+        } else {
+            Reach::Public
+        };
+        Ok(Fetching::new(app.egress(), reach))
+    }
+
+    /// The check before anything is fetched from `host`: refused when it
+    /// is, or resolves only to, addresses outside the reach (a name that
+    /// does not resolve here is left to the fetches).
+    fn check(&self, host: &Host) -> std::result::Result<(), String> {
+        block_on(self.egress.check(host, self.reach))?
+            .map(|_| ())
+            .map_err(|e| format!("the source: {e}"))
+    }
+
+    /// The HTTP fetcher of a source at `src` (None: a directory on the
+    /// server, which no request goes to).
+    pub(crate) fn http(&self, src: Option<&HttpAddr>) -> std::result::Result<Http, String> {
+        let scope = src.map_or(Scope::Public, |a| Scope::of(a.host(), self.reach));
+        let opts = Options::new(format!("pkgpod/{}", pkgpod_base::version()))
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(60));
+        let client = self
+            .egress
+            .client(scope, &opts)
+            .map_err(|e| format!("an HTTP client: {e}"))?;
+        Http::with_client(client).map_err(|e| e.to_string())
+    }
+
+    /// What rsync is run against for `src`: its host resolved and
+    /// checked here, written as the address.
+    fn rsync(
+        &self,
+        src: &RsyncAddr,
+        log: &(dyn Fn(&str) + Sync),
+    ) -> std::result::Result<RsyncTarget, String> {
+        let t = block_on(self.egress.rsync_target(src, self.reach))?
+            .map_err(|e| format!("the source: {e}"))?;
+        log(&format!("rsync from {src} at {}", t.url()));
+        Ok(t)
+    }
+}
+
+/// Waits for `f` on a job's thread, which is outside tokio.
+fn block_on<F: std::future::Future>(f: F) -> std::result::Result<F::Output, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("a runtime: {e}"))?;
+    Ok(rt.block_on(f))
+}
+
+/// A mirror's source, as its format reads it.
+fn source_of(r: &RepoInfo) -> std::result::Result<Address, String> {
+    let text = r.setting_str("source").trim().to_string();
+    if text.is_empty() {
+        return Err("the mirror has no source".into());
+    }
+    Address::parse(&text, Use::MirrorSource { format: &r.format })
+        .map_err(|e| format!("the source: {e}"))
+}
+
+/// What an rsync run did, in a line.
+fn rsync_summary(rep: &pkgpod_mirror::rsync::RsyncReport) -> String {
+    format!(
+        "{} file(s) transferred ({}), {} deleted{}",
+        rep.passes.iter().map(|p| p.files_transferred).sum::<u64>(),
+        crate::serving::human(rep.passes.iter().map(|p| p.bytes_transferred).sum()),
+        rep.passes.iter().map(|p| p.files_deleted).sum::<u64>(),
+        rep.error
+            .as_deref()
+            .map(|e| format!("; {e}"))
+            .unwrap_or_default()
+    )
+}
+
 /// How a plain tree is fetched.
 pub(crate) struct TreeOpts {
     pub excludes: Vec<String>,
@@ -837,11 +935,12 @@ pub(crate) struct TreeOpts {
     pub parallel: usize,
 }
 
-/// Brings `dest` to the tree at `source` (rsync or http(s) listings);
-/// `state` keeps what the engine needs between runs. Returns
-/// (ok, summary, report).
+/// Brings `dest` to the tree at `source` (rsync or http(s) listings),
+/// fetched as `out` says; `state` keeps what the engine needs between
+/// runs. Returns (ok, summary, report).
 pub(crate) fn fetch_tree(
-    source: &str,
+    source: &Address,
+    out: &Fetching,
     o: &TreeOpts,
     dest: &std::path::Path,
     state: &std::path::Path,
@@ -852,43 +951,32 @@ pub(crate) fn fetch_tree(
         pkgpod_mirror::Error::Interrupted => "interrupted".to_string(),
         e => e.to_string(),
     };
-    let kind = pkgpod_base::source_kind(source);
-    if kind == pkgpod_base::Source::Invalid {
-        return Err(format!(
-            "{source:?}: a source is rsync://, host::module or http(s)://"
-        ));
-    }
     std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     std::fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
-    if kind == pkgpod_base::Source::Rsync {
-        let mut m =
-            pkgpod_mirror::rsync::RsyncMirror::new(source, pkgpod_mirror::rsync::Mode::Tree);
-        m.delete = o.delete;
-        m.max_delete = o.max_delete;
-        m.bwlimit = o.bwlimit;
-        m.excludes = o.excludes.clone();
-        let ctx = pkgpod_mirror::rsync::Ctx { dest, cancel, log };
-        let rep = pkgpod_mirror::rsync::sync(&m, &ctx).map_err(interrupted)?;
-        let summary = format!(
-            "{} file(s) transferred ({}), {} deleted{}",
-            rep.passes.iter().map(|p| p.files_transferred).sum::<u64>(),
-            crate::serving::human(rep.passes.iter().map(|p| p.bytes_transferred).sum()),
-            rep.passes.iter().map(|p| p.files_deleted).sum::<u64>(),
-            rep.error
-                .as_deref()
-                .map(|e| format!("; {e}"))
-                .unwrap_or_default()
-        );
-        return Ok((rep.ok, summary, json!(rep)));
-    }
-    let mut m = pkgpod_mirror::files::FilesMirror::new(source);
+    let src = match source {
+        Address::Http(a) => a,
+        Address::Rsync(a) => {
+            let t = out.rsync(a, log)?;
+            let mut m = pkgpod_mirror::rsync::RsyncMirror::to(&t, pkgpod_mirror::rsync::Mode::Tree);
+            m.delete = o.delete;
+            m.max_delete = o.max_delete;
+            m.bwlimit = o.bwlimit;
+            m.excludes = o.excludes.clone();
+            let ctx = pkgpod_mirror::rsync::Ctx { dest, cancel, log };
+            let rep = pkgpod_mirror::rsync::sync(&m, &ctx).map_err(interrupted)?;
+            return Ok((rep.ok, rsync_summary(&rep), json!(rep)));
+        }
+        Address::Local(_) | Address::Registry(_) => {
+            return Err("a tree is fetched over rsync or http(s)".into());
+        }
+    };
+    out.check(src.host())?;
+    let mut m = pkgpod_mirror::files::FilesMirror::at(src);
     m.delete = o.delete;
     m.max_delete = o.max_delete;
     m.excludes = o.excludes.clone();
     m.parallel = o.parallel;
-    let http = pkgpod_mirror::fetch::Http::new(Duration::from_secs(60))
-        .map_err(|e| e.to_string())?
-        .with_limit(o.bwlimit);
+    let http = out.http(Some(src))?.with_limit(o.bwlimit);
     let ctx = pkgpod_mirror::files::FilesCtx {
         http: &http,
         dest,
@@ -916,16 +1004,16 @@ pub(crate) fn fetch_tree(
     Ok((rep.ok, summary, json!(rep)))
 }
 
+/// Runs a mirror's engine into its tree, fetching at the reach of who
+/// set its source: (all fine, summary, report).
 fn sync(
     app: &App,
     r: &RepoInfo,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
-    let source = r.setting_str("source").trim().to_string();
-    if source.is_empty() {
-        return Err("the mirror has no source".into());
-    }
+    let source = source_of(r)?;
+    let out = Fetching::of_mirror(app, r)?;
     let dest = r.tree_dir();
     let state = r.storage_path.join("state").join(&r.name);
     std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
@@ -937,10 +1025,10 @@ fn sync(
         pkgpod_mirror::Error::Interrupted => "interrupted".to_string(),
         e => e.to_string(),
     };
-    let _ = app;
     if r.format == "files" {
         let rep = fetch_tree(
             &source,
+            &out,
             &TreeOpts {
                 excludes: list_of(r, "excludes"),
                 delete: r.setting_bool("prune"),
@@ -955,42 +1043,41 @@ fn sync(
         )?;
         return Ok(rep);
     }
-    if pkgpod_base::source_kind(&source) == pkgpod_base::Source::Rsync {
-        // Packages first, then the indexes that name them.
-        let mode = match r.format.as_str() {
-            "rpm" => pkgpod_mirror::rsync::Mode::Rpm,
-            "arch" => pkgpod_mirror::rsync::Mode::Arch,
-            "apk" => pkgpod_mirror::rsync::Mode::Apk,
-            _ => pkgpod_mirror::rsync::Mode::Apt,
-        };
-        let mut m = pkgpod_mirror::rsync::RsyncMirror::new(&source, mode);
-        m.delete = r.setting_bool("prune");
-        m.max_delete = int_of(r, "max_delete", 10_000).max(0) as usize;
-        m.bwlimit = bwlimit;
-        if r.format == "deb" {
-            m.trace_host = trace_host(r);
+    // An http(s) base, or a deb mirror's directory on the server.
+    let web = match &source {
+        Address::Http(a) => {
+            out.check(a.host())?;
+            Some(a)
         }
-        let ctx = pkgpod_mirror::rsync::Ctx {
-            dest: &dest,
-            cancel,
-            log,
-        };
-        let rep = pkgpod_mirror::rsync::sync(&m, &ctx).map_err(interrupted)?;
-        let summary = format!(
-            "{} file(s) transferred ({}), {} deleted{}",
-            rep.passes.iter().map(|p| p.files_transferred).sum::<u64>(),
-            crate::serving::human(rep.passes.iter().map(|p| p.bytes_transferred).sum()),
-            rep.passes.iter().map(|p| p.files_deleted).sum::<u64>(),
-            rep.error
-                .as_deref()
-                .map(|e| format!("; {e}"))
-                .unwrap_or_default()
-        );
-        return Ok((rep.ok, summary, json!(rep)));
-    }
-    let http = pkgpod_mirror::fetch::Http::new(Duration::from_secs(60))
-        .map_err(|e| e.to_string())?
-        .with_limit(bwlimit);
+        Address::Local(_) => None,
+        Address::Registry(_) => return Err("the source: not a mirror's".into()),
+        Address::Rsync(a) => {
+            let t = out.rsync(a, log)?;
+            // Packages first, then the indexes that name them.
+            let mode = match r.format.as_str() {
+                "rpm" => pkgpod_mirror::rsync::Mode::Rpm,
+                "arch" => pkgpod_mirror::rsync::Mode::Arch,
+                "apk" => pkgpod_mirror::rsync::Mode::Apk,
+                _ => pkgpod_mirror::rsync::Mode::Apt,
+            };
+            let mut m = pkgpod_mirror::rsync::RsyncMirror::to(&t, mode);
+            m.delete = r.setting_bool("prune");
+            m.max_delete = int_of(r, "max_delete", 10_000).max(0) as usize;
+            m.bwlimit = bwlimit;
+            if r.format == "deb" {
+                m.trace_host = trace_host(r);
+            }
+            let ctx = pkgpod_mirror::rsync::Ctx {
+                dest: &dest,
+                cancel,
+                log,
+            };
+            let rep = pkgpod_mirror::rsync::sync(&m, &ctx).map_err(interrupted)?;
+            return Ok((rep.ok, rsync_summary(&rep), json!(rep)));
+        }
+    };
+    let base = || web.ok_or_else(|| format!("a {} mirror reads over http(s)", r.format));
+    let http = out.http(web)?.with_limit(bwlimit);
     let ctx = pkgpod_mirror::http::Ctx {
         http: &http,
         dest: &dest,
@@ -999,7 +1086,7 @@ fn sync(
         log,
     };
     if r.format == "rpm" {
-        let mut m = pkgpod_mirror::rpm::RpmMirror::new(&source, &list_of(r, "repos"));
+        let mut m = pkgpod_mirror::rpm::RpmMirror::at(base()?, &list_of(r, "repos"));
         m.prune = r.setting_bool("prune");
         m.allow_older = r.setting_bool("allow_older");
         m.max_delete = int_of(r, "max_delete", 10_000).max(0) as usize;
@@ -1033,8 +1120,8 @@ fn sync(
         return Ok((rep.ok(), s, json!(rep)));
     }
     if r.format == "apk" {
-        let mut m = pkgpod_mirror::apk::ApkMirror::new(
-            &source,
+        let mut m = pkgpod_mirror::apk::ApkMirror::at(
+            base()?,
             &list_of(r, "branches"),
             &list_of(r, "repos"),
             &list_of(r, "architectures"),
@@ -1062,8 +1149,8 @@ fn sync(
         return Ok((rep.ok(), s, json!(rep)));
     }
     if r.format == "arch" {
-        let mut m = pkgpod_mirror::arch::ArchMirror::new(
-            &source,
+        let mut m = pkgpod_mirror::arch::ArchMirror::at(
+            base()?,
             &list_of(r, "repos"),
             &list_of(r, "architectures"),
         );
@@ -1098,12 +1185,11 @@ fn sync(
     if dists.is_empty() {
         return Err("an http mirror needs dists to follow".into());
     }
-    // A directory on the server is kept as its path, and read by its
-    // file:// URL.
-    let mut m = pkgpod_mirror::http::HttpMirror::new(
-        &reqwest::Url::from_directory_path(&source).map_or(source.clone(), String::from),
+    let mut m = pkgpod_mirror::http::HttpMirror::at(
+        &source,
         &dists.iter().map(String::as_str).collect::<Vec<_>>(),
-    );
+    )
+    .map_err(|e| e.to_string())?;
     m.components = list_of(r, "components");
     m.architectures = list_of(r, "architectures");
     m.sources = r.setting_bool("sources");
@@ -1715,37 +1801,112 @@ mod tests {
         assert_eq!(part(Some(9), 1).next, 10);
     }
 
+    /// A mirror's source is read for its format: an IPv6 literal's "::"
+    /// is not rsync's; a remote shell's path ending in "::" is no source.
     #[test]
     fn a_source_is_fetched_as_what_it_names() {
-        let d = tempfile::tempdir().unwrap();
-        let o = TreeOpts {
-            excludes: vec![],
-            delete: false,
-            max_delete: 0,
-            bwlimit: None,
-            parallel: 1,
+        let of = |format: &str, source: &str| {
+            let mut r = repo(json!([]));
+            r.format = format.into();
+            r.settings = json!({ "source": source });
+            source_of(&r)
         };
-        let fetch = |source: &str| {
-            let lines = Mutex::new(Vec::new());
-            let r = fetch_tree(
-                source,
-                &o,
-                &d.path().join("tree"),
-                &d.path().join("state"),
-                &AtomicBool::new(false),
-                &|l: &str| lines.lock().unwrap().push(l.to_string()),
-            );
-            format!("{r:?} {:?}", lines.into_inner().unwrap())
-        };
-        // An IPv6 literal's "::" is not rsync's.
-        let out = fetch("http://[::1]:9/");
-        assert!(!out.contains("rsync"), "{out}");
-        // A remote shell's path ending in "::" runs nothing.
-        let out = fetch("localhost:/var/lib/::");
-        assert!(
-            out.starts_with("Err(") && out.contains("a source is"),
-            "{out}"
+        assert!(matches!(
+            of("files", "http://[::1]:9/"),
+            Ok(Address::Http(_))
+        ));
+        let e = of("files", "localhost:/var/lib/::").unwrap_err();
+        assert!(e.starts_with("the source: an rsync address is"), "{e}");
+        assert!(matches!(of("deb", "/srv/debian"), Ok(Address::Local(_))));
+        assert!(of("rpm", "/srv/fedora").is_err());
+        assert_eq!(of("deb", " ").unwrap_err(), "the mirror has no source");
+    }
+
+    /// An upstream on the loopback, counting its connections: a listing
+    /// of one file, `hello.txt`.
+    fn listing_upstream() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                seen2.fetch_add(1, Ordering::SeqCst);
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let body = if line.starts_with("GET / ") {
+                    "<a href=\"hello.txt\">hello.txt</a>"
+                } else {
+                    "hello"
+                };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    /// A mirror syncs at the reach of who set its source: on the
+    /// loopback, refused before anything is asked (rsync not run) while
+    /// its address is not trusted, unless upstream_allow lists it;
+    /// fetched once a server admin's.
+    #[test]
+    fn egress_a_mirror_syncs_at_the_reach_of_its_source() {
+        let (_d, app) = app();
+        let (url, seen) = listing_upstream();
+        let m = made(&app, "m", Kind::Mirror, json!({ "source": url }));
+        let r = made(
+            &app,
+            "r",
+            Kind::Mirror,
+            json!({"source": "rsync://localhost:9/m/"}),
         );
+        for name in ["m", "r"] {
+            app.engine.set_addr_trusted(name, false).unwrap();
+        }
+        let lines = Mutex::new(Vec::<String>::new());
+        let log = |l: &str| lines.lock().unwrap().push(l.to_string());
+        let run = |r: &RepoInfo| sync(&app, r, &AtomicBool::new(false), &log);
+        let refused = ": an internal address is for server admins (or upstream_allow)";
+        let e = run(&m).unwrap_err();
+        assert_eq!(e, format!("the source: 127.0.0.1{refused}"));
+        let e = run(&r).unwrap_err();
+        assert_eq!(e, format!("the source: localhost{refused}"));
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+        assert!(lines.lock().unwrap().is_empty(), "{lines:?}");
+
+        // Listed in upstream_allow: fetched, whoever set it.
+        let allow = crate::ops::egress::UPSTREAM_ALLOW;
+        crate::auth::keys::set_setting(&app.db, allow, Some("127.0.0.1")).unwrap();
+        app.egress_changed().unwrap();
+        let (ok, summary, _) = run(&m).unwrap();
+        assert!(
+            ok && summary.starts_with("1 file(s) transferred"),
+            "{summary}"
+        );
+        let tree = m.tree_dir().join("hello.txt");
+        assert_eq!(std::fs::read_to_string(&tree).unwrap(), "hello");
+        crate::auth::keys::set_setting(&app.db, allow, None).unwrap();
+        app.egress_changed().unwrap();
+        assert!(run(&m).is_err());
+
+        // A server admin's address: its host is reached.
+        app.engine.set_addr_trusted("m", true).unwrap();
+        let asked = seen.load(Ordering::SeqCst);
+        let (ok, summary, _) = run(&m).unwrap();
+        assert!(ok, "{summary}");
+        assert!(seen.load(Ordering::SeqCst) > asked);
     }
 
     #[test]

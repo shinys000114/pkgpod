@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use pkgpod_base::addr::{Address, Use};
 use pkgpod_engine::{RepoInfo, Upload};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -78,6 +79,13 @@ pub fn local_source(source: &str) -> Option<std::path::PathBuf> {
     } else {
         None
     }
+}
+
+/// How an import fetches: from its source's host as from a server
+/// admin's address (the reach of who asked for it is not passed yet),
+/// from every other host at public reach.
+fn importing(app: &App) -> crate::jobs::Fetching {
+    crate::jobs::Fetching::new(app.egress(), pkgpod_net::Reach::Internal)
 }
 
 /// A local source as a directory that is there.
@@ -284,8 +292,11 @@ fn fetch_and_take_in(
     } else {
         log("no keyring: the upstream's signature is not checked");
     }
-    let http =
-        pkgpod_mirror::fetch::Http::new(Duration::from_secs(60)).map_err(|e| e.to_string())?;
+    let web = match Address::parse(&req.source, Use::Import { format: "deb" }) {
+        Ok(Address::Http(a)) => Some(a),
+        _ => None,
+    };
+    let http = importing(app).http(web.as_ref())?;
     let ctx = pkgpod_mirror::http::Ctx {
         http: &http,
         dest: staging,
@@ -554,8 +565,11 @@ fn run_files(
     let (staging, state) = staging(r);
     let _ = std::fs::remove_dir_all(&staging);
     let res = (|| {
+        let source = Address::parse(req.source.trim(), Use::Import { format: "files" })
+            .map_err(|e| format!("the source: {e}"))?;
         let (ok, summary, _) = crate::jobs::fetch_tree(
-            req.source.trim(),
+            &source,
+            &importing(app),
             &crate::jobs::TreeOpts {
                 excludes: req.excludes.clone(),
                 delete: true,
