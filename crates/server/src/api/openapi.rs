@@ -1343,14 +1343,17 @@ fn schemas() -> Value {
                         "kind",
                         json!({"type": "string", "enum": ["basic", "bearer"]}),
                     ),
-                    ("user", text("Basic's user.")),
+                    ("user", nullable("string", "Basic's user.")),
                     (
                         "secret",
                         text("Basic's password, or the token; never shown again."),
                     ),
                     (
                         "origin",
-                        text("An address whose origin it is for (default: the upstream's)."),
+                        nullable(
+                            "string",
+                            "An address whose origin it is for; null: the upstream's.",
+                        ),
                     ),
                 ],
                 &["kind", "secret"],
