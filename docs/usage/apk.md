@@ -19,6 +19,7 @@ The index is signed with the server's RSA key, made on first use and
 kept with the data; its file name is
 `pkgpod-<8 hex digits>.rsa.pub`, as the repository's listing and the
 How to use tab show it. It is not one of the `pkgpod key` keys.
+A branch (or repository) is never named as a key, `<name>.rsa.pub`.
 Packages need no signature of their own: the signed index names the
 checksum of each package's control part, which apk checks. A `noarch`
 package is listed in every architecture's index.

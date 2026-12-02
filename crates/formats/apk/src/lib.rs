@@ -80,9 +80,11 @@ fn segment_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._+-~".contains(&b))
 }
 
-/// A branch (`v3.22`, `edge`) or repository (`main`) name.
+/// A branch (`v3.22`, `edge`) or repository (`main`) name; not one of a
+/// key as clients keep it (`<name>.rsa.pub`), which the served tree's
+/// key is, at the top, in place of a branch of its name.
 pub fn check_place(what: &str, s: &str) -> Result<()> {
-    if segment_ok(s) && s.bytes().all(|b| !b.is_ascii_uppercase()) {
+    if segment_ok(s) && s.bytes().all(|b| !b.is_ascii_uppercase()) && !s.ends_with(".rsa.pub") {
         Ok(())
     } else {
         Err(invalid(format!("{s:?} is not a {what} name")))
@@ -728,5 +730,19 @@ mod tests {
         assert!(check_place("branch", "v3.22").is_ok());
         assert!(check_place("branch", "V3").is_err());
         assert!(check_place("repository", "../x").is_err());
+    }
+
+    /// A branch is never named as the key, which would take its place
+    /// in the served tree (its repositories, packages and indexes gone):
+    /// not the server's (`pkgpod-<8 hex>.rsa.pub`), nor another's.
+    #[test]
+    fn apk_bug_key_name_is_no_branch() {
+        for name in ["pkgpod-0a1b2c3d.rsa.pub", "k.rsa.pub"] {
+            assert!(check_place("branch", name).is_err(), "{name}");
+            assert!(check_place("branches", name).is_err(), "{name}");
+        }
+        for name in ["pkgpod-0a1b2c3d.rsa.pubx", "rsa.pub", "edge", "v3.22"] {
+            assert!(check_place("branch", name).is_ok(), "{name}");
+        }
     }
 }
