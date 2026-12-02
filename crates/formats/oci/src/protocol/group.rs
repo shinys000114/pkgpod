@@ -6,7 +6,11 @@ use super::*;
 
 /// A group of registries: the first member that has the image answers
 /// alone (a proxy has it if its upstream does). Whoever may read the
-/// group reads every member through it.
+/// group reads every member through it. A proxy whose upstream cannot
+/// be asked ends the search for what a tag names, which a later member
+/// may name otherwise: the group answers its 502. What a digest names
+/// is the same wherever it is found, so the next member is asked; if
+/// none has it, the group answers 502 where a proxy failed, else 404.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn group(
     app: Arc<dyn Host>,
@@ -26,12 +30,24 @@ pub(super) async fn group(
         .filter(|m| m.format == "oci" && m.kind != Kind::Group)
         .collect();
     let method = req.method().clone();
+    let by_digest = match &target {
+        Target::Blob(_) => true,
+        Target::Manifest(re) => re.starts_with("sha256:"),
+        _ => false,
+    };
+    // The first proxy's failure, while the others are asked.
+    let mut failed = None;
     for m in members {
         if m.kind == Kind::Proxy {
             let (uri, headers) = (req.uri().clone(), req.headers().clone());
-            let r = proxy(&app, &m, &image, &target, &method, uri, headers).await;
-            if r.status() != StatusCode::NOT_FOUND {
-                return r;
+            let (said, r) = proxy(&app, &m, &image, &target, &method, uri, headers).await;
+            match said {
+                Said::Answer => return r,
+                Said::Missing => {}
+                Said::Failed if by_digest => {
+                    failed.get_or_insert(r);
+                }
+                Said::Failed => return r,
             }
             continue;
         }
@@ -65,9 +81,11 @@ pub(super) async fn group(
             return answer(cx, target, again).await;
         }
     }
-    oci_err(
-        StatusCode::NOT_FOUND,
-        "NAME_UNKNOWN",
-        format!("no member of {} has {image}", g.name),
-    )
+    failed.unwrap_or_else(|| {
+        oci_err(
+            StatusCode::NOT_FOUND,
+            "NAME_UNKNOWN",
+            format!("no member of {} has {image}", g.name),
+        )
+    })
 }

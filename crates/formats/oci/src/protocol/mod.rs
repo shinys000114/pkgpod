@@ -436,7 +436,11 @@ pub async fn handle(
     }
     if r.kind == Kind::Proxy {
         let (uri, headers) = (req.uri().clone(), req.headers().clone());
-        return Some(proxy(&app, &r, &image, &target, &method, uri, headers).await);
+        return Some(
+            proxy(&app, &r, &image, &target, &method, uri, headers)
+                .await
+                .1,
+        );
     }
     if r.kind == Kind::Group {
         return Some(group(app, caller, host, names, r, name, image, target, req).await);

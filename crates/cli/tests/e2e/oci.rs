@@ -1563,3 +1563,91 @@ fn oci_upstream_a_tag_not_there_is_kept_while_it_fails() {
     assert_eq!((said.0, said.1.as_str()), (404, "MANIFEST_UNKNOWN"));
     assert_eq!(oci_said(&s, Method::GET, "/v2/op/app/manifests/2").0, 502);
 }
+
+/// A group asks its proxies as their upstreams answer: what a tag names
+/// is the first member's that has it, so a proxy whose upstream says it
+/// has not goes on to the next member, and one whose upstream cannot be
+/// asked ends the search with its 502 (a later member's image of the
+/// name is not served instead; it used to be, as the proxy said 404).
+/// What a digest names is the same wherever it is found: a failing
+/// proxy goes on too, and the group answers 502 only where no member
+/// has it and a proxy failed, else 404 (a blob the upstream had not was
+/// a 502 that ended the search).
+#[test]
+fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public");
+    let tok = s.mktoken("ci --repos img --write");
+    let (_, md, layer) = Reg::of(&s, Some(&tok)).push_image("img/app", "1", b"hello layer");
+    let (none, _) = stand_in(|_, _| ("404 Not Found", String::new(), oci_error("NAME_UNKNOWN")));
+    let other = b"acme layer".to_vec();
+    let od = digest_of(&other);
+    let (od2, other2) = (od.clone(), other.clone());
+    let (has, _) = stand_in(move |path, _| {
+        if path == format!("/v2/x/app/blobs/{od2}") {
+            return ("200 OK", String::new(), other2.clone());
+        }
+        (
+            "404 Not Found",
+            String::new(),
+            oci_error("MANIFEST_UNKNOWN"),
+        )
+    });
+    let dead = format!("http://127.0.0.1:{}", dead_port());
+    for (name, up) in [
+        ("pnone", format!("{none}/x")),
+        ("phas", format!("{has}/x")),
+        ("pdead", dead),
+    ] {
+        s.mkrepo(&format!(
+            "{name} -f oci -k proxy -s upstream={up} -s visibility=public"
+        ));
+    }
+    for (g, members) in [
+        ("gnone", "pnone,img"),
+        ("gdead", "pdead,img"),
+        ("gdeadonly", "pdead"),
+        ("gnoneonly", "pnone"),
+        ("gtwo", "pdead,phas"),
+    ] {
+        s.mkrepo(&format!(
+            "{g} -f oci -k group -s members={members} -s visibility=public"
+        ));
+    }
+    let failed = "the proxy's upstream could not be asked";
+    let get = |p: &str| oci_said(&s, Method::GET, p);
+    for (p, want) in [
+        // Not there upstream: the next member.
+        ("/v2/gnone/app/manifests/1".to_string(), 200),
+        (format!("/v2/gnone/app/manifests/{md}"), 200),
+        (format!("/v2/gnone/app/blobs/{layer}"), 200),
+        // A tag where a proxy fails: its 502.
+        ("/v2/gdead/app/manifests/1".to_string(), 502),
+        ("/v2/gtwo/app/manifests/1".to_string(), 502),
+        // A digest where a proxy fails: the next member.
+        (format!("/v2/gdead/app/manifests/{md}"), 200),
+        (format!("/v2/gdead/app/blobs/{layer}"), 200),
+        (format!("/v2/gtwo/app/blobs/{od}"), 200),
+        // No member has it: 502 where a proxy failed, else 404.
+        (format!("/v2/gdeadonly/app/blobs/{layer}"), 502),
+        (format!("/v2/gdeadonly/app/manifests/{md}"), 502),
+        (format!("/v2/gnoneonly/app/blobs/{layer}"), 404),
+        (format!("/v2/gnoneonly/app/manifests/{md}"), 404),
+        ("/v2/gnoneonly/app/manifests/1".to_string(), 404),
+    ] {
+        let said = get(&p);
+        assert_eq!(said.0, want, "{p}: {said:?}");
+        if want == 502 {
+            assert_eq!(said.2, failed, "{p}");
+        }
+        assert_eq!(oci_said(&s, Method::HEAD, &p).0, want, "HEAD {p}");
+    }
+    // What a group answered from the next member is that member's.
+    let r = send_as(
+        Method::GET,
+        &s.url(&format!("/v2/gtwo/app/blobs/{od}")),
+        Who::Anon,
+        "",
+    );
+    assert_eq!(r.body.as_bytes(), other.as_slice());
+}

@@ -146,6 +146,19 @@ pub(super) fn shared(
 /// ([`Host::upstream_failed`]).
 const UPSTREAM_FAILED: &str = "the proxy's upstream could not be asked";
 
+/// What a proxy's answer says, as its group reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Said {
+    /// Its own: what was asked, or why it is not answered (a request
+    /// it refuses, the server's failure).
+    Answer,
+    /// That it has nothing there: its upstream has not (or is not asked
+    /// for it), or a proxy answers no such request.
+    Missing,
+    /// That its upstream could not be asked (logged).
+    Failed,
+}
+
 /// The server's own failure as a proxy's client is told it: 500, or 507
 /// when a disk is full, in words that name nothing (the log has what).
 fn here(f: pkgpod_proto::Failed) -> Response {
@@ -157,6 +170,7 @@ fn here(f: pkgpod_proto::Failed) -> Response {
 /// has not is not here (404); where it could not be asked, the proxy's
 /// own 502 ([`UPSTREAM_FAILED`]), unless a tag's manifest is kept; where
 /// what it sent could not be kept, the server's failure (500 or 507).
+/// With what the answer says, for a group.
 pub(super) async fn proxy(
     app: &Arc<dyn Host>,
     r: &RepoInfo,
@@ -165,7 +179,7 @@ pub(super) async fn proxy(
     method: &Method,
     uri: http::Uri,
     headers: http::HeaderMap,
-) -> Response {
+) -> (Said, Response) {
     use pkgpod_engine::cache::{CacheKind, CacheRow};
     let head = *method == Method::HEAD;
     let excluded = r
@@ -183,7 +197,7 @@ pub(super) async fn proxy(
         )
     };
     if excluded {
-        return unknown("excluded");
+        return (Said::Missing, unknown("excluded"));
     }
     let upstream = r.setting_str("upstream").to_string();
     if !app.state().upstream.names(&upstream, image) {
@@ -192,11 +206,12 @@ pub(super) async fn proxy(
             Failure::Nowhere,
             &format!("{upstream:?} with {image:?} names no image of a registry"),
         );
-        return oci_err(
+        let e = oci_err(
             StatusCode::BAD_GATEWAY,
             "UNKNOWN",
             "the proxy's upstream is not a registry",
         );
+        return (Said::Failed, e);
     }
     let up = (upstream, image.to_string());
     // A blocking client: made off the async threads, then kept by the
@@ -208,15 +223,10 @@ pub(super) async fn proxy(
         Some(Err(e)) => {
             // Its client could not be made.
             app.upstream_failed(&r.name, Failure::Here, &e);
-            return oci_err(StatusCode::BAD_GATEWAY, "UNKNOWN", UPSTREAM_FAILED);
+            let e = oci_err(StatusCode::BAD_GATEWAY, "UNKNOWN", UPSTREAM_FAILED);
+            return (Said::Failed, e);
         }
-        None => {
-            return oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                "the registry client",
-            );
-        }
+        None => return (Said::Answer, here(Default::default())),
     };
     let ttl = r
         .settings
@@ -388,17 +398,16 @@ pub(super) async fn proxy(
                     // too).
                     _ if have.is_some() => have.clone(),
                     Some(Err(Unfetched::Failed)) => {
-                        return oci_err(StatusCode::BAD_GATEWAY, "UNKNOWN", UPSTREAM_FAILED);
+                        let e = oci_err(StatusCode::BAD_GATEWAY, "UNKNOWN", UPSTREAM_FAILED);
+                        return (Said::Failed, e);
                     }
-                    Some(Err(Unfetched::Here(f))) => return here(f),
-                    None => return here(Default::default()),
+                    Some(Err(Unfetched::Here(f))) => return (Said::Answer, here(f)),
+                    None => return (Said::Answer, here(Default::default())),
                 }
             };
-            let Some(got) = got else {
-                return unknown(re);
-            };
-            let Some(sha) = got.sha256 else {
-                return unknown(re);
+            // Not there, or kept as not there.
+            let Some((got, sha)) = got.and_then(|g| g.sha256.map(|sha| (g, sha))) else {
+                return (Said::Missing, unknown(re));
             };
             // As a hosted repository's: its ETag the digest, a 304 to
             // an If-None-Match that names it (once the tag is settled
@@ -406,8 +415,9 @@ pub(super) async fn proxy(
             let file = r.store().path(&sha);
             let read = async move { tokio::fs::read(file).await.ok() };
             let m = (&sha, got.size, got.content_type.as_str());
+            // Kept, but gone from the store: not another's to answer.
             let Some(resp) = manifest_reply(&headers, head, !by_tag, m, read).await else {
-                return unknown(re);
+                return (Said::Answer, unknown(re));
             };
             // A client that has it already (a 304) did not pull it.
             if by_tag && !head && resp.status() == StatusCode::OK {
@@ -415,11 +425,12 @@ pub(super) async fn proxy(
             }
             used(app, r, &path);
             used(app, r, &format!("{image}/manifests/sha256:{}", sha.hex()));
-            resp
+            (Said::Answer, resp)
         }
         Target::Blob(d) => {
             let Ok(want) = parse_digest(d) else {
-                return oci_err(StatusCode::BAD_REQUEST, "DIGEST_INVALID", "not a digest");
+                let e = oci_err(StatusCode::BAD_REQUEST, "DIGEST_INVALID", "not a digest");
+                return (Said::Answer, e);
             };
             let path = format!("{image}/blobs/{d}");
             if cached(path.clone()).await.is_none() {
@@ -460,22 +471,24 @@ pub(super) async fn proxy(
                         shrink(app, r).await;
                     }
                     Some(Ok(Got::Missing)) => {
-                        return oci_err(
+                        let e = oci_err(
                             StatusCode::NOT_FOUND,
                             "BLOB_UNKNOWN",
                             format!("{image}@{d} is not here"),
                         );
+                        return (Said::Missing, e);
                     }
                     Some(Ok(Got::Failed(kind, e))) => {
                         app.upstream_failed(&r.name, kind, &format!("{path}: {e}"));
-                        return oci_err(StatusCode::BAD_GATEWAY, "BLOB_UNKNOWN", UPSTREAM_FAILED);
+                        let e = oci_err(StatusCode::BAD_GATEWAY, "BLOB_UNKNOWN", UPSTREAM_FAILED);
+                        return (Said::Failed, e);
                     }
                     Some(Err(e)) => {
                         let why = format!("{path}: storing the blob: {e}");
                         app.upstream_failed(&r.name, Failure::Here, &why);
-                        return here(pkgpod_proto::Failed { full: e.full() });
+                        return (Said::Answer, here(pkgpod_proto::Failed { full: e.full() }));
                     }
-                    None => return here(Default::default()),
+                    None => return (Said::Answer, here(Default::default())),
                 }
             }
             let mut again = Request::new(body::empty());
@@ -484,12 +497,16 @@ pub(super) async fn proxy(
             *again.headers_mut() = headers;
             used(app, r, &path);
             let resp = app.serve_blob(r.store().path(&want), want, again).await;
-            blob_reply(resp, &want)
+            (Said::Answer, blob_reply(resp, &want))
         }
-        _ => oci_err(
-            StatusCode::NOT_FOUND,
-            "UNSUPPORTED",
-            "a proxy answers manifests and blobs",
-        ),
+        // Its group asks the others.
+        _ => {
+            let e = oci_err(
+                StatusCode::NOT_FOUND,
+                "UNSUPPORTED",
+                "a proxy answers manifests and blobs",
+            );
+            (Said::Missing, e)
+        }
     }
 }
