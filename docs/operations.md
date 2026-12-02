@@ -1114,6 +1114,13 @@ has what failed, with its path. An API error's `id` is in its log line
   deletes the user's tokens too unless `--keep-tokens`, changed by the
   user only when asked (`pkgpod user passwd --revoke-tokens`).
 
+- A token (an API token, a login's, a trust rule's) is `pkgpod_`
+  followed by 36 letters and digits: 30 random ones (base62, about 178
+  bits), then the CRC32 of those 30 in 6 base62 characters
+  (`0-9A-Za-z`, most significant first, `0` filled). A secret scanner
+  recognises one by the pattern `pkgpod_[0-9A-Za-z]{36}` and checks its
+  last six characters offline; the server refuses a token that fails
+  the check (a typo) before it reads the database, as a failed login.
 - A badge token shows an internal or private repository's badges and
   nothing else.
 - On the API and the serving listeners, writes a browser sends from

@@ -208,6 +208,58 @@ impl Caller {
 /// Token prefix: lets a password field tell a token from a password.
 pub const TOKEN_PREFIX: &str = "pkgpod_";
 
+/// Random base62 characters of a token, after its prefix (178 bits).
+const TOKEN_RANDOM: usize = 30;
+
+/// Base62 characters of a token's checksum, after the random ones: the
+/// CRC32 of those, most significant first, `0` filled.
+const TOKEN_CHECK: usize = 6;
+
+const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// A new token (an API token or a publisher token): `pkgpod_`, 30
+/// random base62 characters and their checksum in 6 more. A leak
+/// scanner tells one by its shape and checksum offline, and a token
+/// mistyped is refused before the database is read ([`well_formed`]).
+pub(crate) fn new_token() -> String {
+    let mut random = String::with_capacity(TOKEN_RANDOM);
+    while random.len() < TOKEN_RANDOM {
+        // 248 is 4 * 62: the bytes above it would favour the first
+        // characters.
+        for b in rand::random::<[u8; 32]>() {
+            if b < 248 && random.len() < TOKEN_RANDOM {
+                random.push(BASE62[usize::from(b % 62)] as char);
+            }
+        }
+    }
+    let check = token_check(&random);
+    let check = std::str::from_utf8(&check).expect("base62");
+    format!("{TOKEN_PREFIX}{random}{check}")
+}
+
+/// The checksum of a token's random characters: their CRC32 in base62.
+fn token_check(random: &str) -> [u8; TOKEN_CHECK] {
+    let mut n = crc32fast::hash(random.as_bytes());
+    let mut out = [b'0'; TOKEN_CHECK];
+    for c in out.iter_mut().rev() {
+        *c = BASE62[(n % 62) as usize];
+        n /= 62;
+    }
+    out
+}
+
+/// Whether `token` has the shape of one pkgpod makes ([`new_token`]):
+/// its prefix, 30 base62 characters and their checksum. Anything else
+/// (a typo, an older shape) is no token, told without the database.
+pub fn well_formed(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix(TOKEN_PREFIX) else {
+        return false;
+    };
+    rest.len() == TOKEN_RANDOM + TOKEN_CHECK
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+        && token_check(&rest[..TOKEN_RANDOM]) == rest.as_bytes()[TOKEN_RANDOM..]
+}
+
 /// Days a login token (`pkgpod login`) lasts at most, and by default.
 pub const LOGIN_DAYS: i64 = 90;
 
@@ -765,8 +817,12 @@ impl Auth {
         None
     }
 
-    /// The caller a token stands for.
+    /// The caller a token stands for. One not of a token's shape is
+    /// refused before the database is read.
     pub fn token(&self, token: &str) -> Option<Caller> {
+        if !well_formed(token) {
+            return None;
+        }
         let h = sha(token);
         let t = now();
         type Row = (User, String, String, Option<i64>, i64, Option<i64>, bool);
@@ -1305,7 +1361,7 @@ pub(crate) fn insert_token(
     expires: Option<i64>,
     kind: TokenKind,
 ) -> rusqlite::Result<(String, i64)> {
-    let token = format!("{TOKEN_PREFIX}{}", random_hex(20));
+    let token = new_token();
     tx.execute(
         "INSERT INTO tokens (user, name, hash, kind, rule, repos, role, expires, created)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1331,7 +1387,7 @@ pub(crate) fn insert_publisher_token(
     rule_id: i64,
     expires: i64,
 ) -> rusqlite::Result<String> {
-    let token = format!("{TOKEN_PREFIX}{}", random_hex(20));
+    let token = new_token();
     let now = now();
     tx.execute("DELETE FROM publish_tokens WHERE expires < ?1", [now])?;
     tx.execute(
@@ -1689,6 +1745,78 @@ mod tests {
         assert_eq!(a.role(&trust(true), "ppa", Private), Some(Role::Write));
         assert_eq!(a.role(&trust(true), "acme", Internal), None);
         assert_eq!(a.role(&trust(true), "acme", Public), Some(Role::Read));
+    }
+
+    /// A token is `pkgpod_`, 30 random base62 characters and their
+    /// CRC32 in 6 more: any one character changed (a typo) is no token,
+    /// refused without a read of the database, though a row of its hash
+    /// were there. An older shape is no token either.
+    #[test]
+    fn tokens_shape_and_checksum() {
+        let (_d, a) = auth();
+        a.create_user("hello", "password1", false).unwrap();
+        let (tok, info) = a
+            .create_token("hello", "t", &[], Role::Read, None, TokenKind::User)
+            .unwrap();
+        assert!(tok.starts_with("pkgpod_") && tok.len() == 7 + 36, "{tok}");
+        assert!(tok[7..].bytes().all(|b| b.is_ascii_alphanumeric()), "{tok}");
+        assert!(well_formed(&tok));
+        assert!(a.token(&tok).is_some());
+        let mut typos = 0;
+        for i in 7..tok.len() {
+            for &c in BASE62.iter().filter(|&&c| c != tok.as_bytes()[i]) {
+                let mut t = tok.clone().into_bytes();
+                t[i] = c;
+                let t = String::from_utf8(t).unwrap();
+                assert!(!well_formed(&t), "{t}");
+                typos += 1;
+            }
+        }
+        assert_eq!(typos, 36 * 61);
+        // A typo whose hash a row holds is still refused: it is not read.
+        let typo = format!(
+            "{}{}",
+            &tok[..10],
+            if &tok[10..11] == "a" { "b" } else { "a" }
+        ) + &tok[11..];
+        a.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO tokens (user, name, hash, kind, repos, role, created)
+                 SELECT user, 'typo', ?1, kind, repos, role, created FROM tokens WHERE id = ?2",
+                params![sha(&typo), info.id],
+            )
+        })
+        .unwrap();
+        assert!(a.token(&typo).is_none());
+        // Shapes that are not a token's.
+        let old = format!("{TOKEN_PREFIX}{}", random_hex(20));
+        for t in [
+            old.as_str(),
+            &tok[..tok.len() - 1],
+            &format!("{tok}0"),
+            &tok[7..],
+            &format!("pkgpod-{}", &tok[7..]),
+            &format!("{}-{}", &tok[..20], &tok[21..]),
+        ] {
+            assert!(!well_formed(t), "{t}");
+        }
+        // Each new one random, and of the same shape: a publisher's too.
+        let more: HashSet<String> = (0..200).map(|_| new_token()).collect();
+        assert_eq!(more.len(), 200);
+        assert!(more.iter().all(|t| well_formed(t)));
+        let p = a
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO trust_rules (id, name, issuer, audience, claims, repos, write,
+                                              minutes, created)
+                     VALUES (1, 'ci', 'https://issuer.example.invalid', 'aud', '{}', '[]', 1, 15, 1)",
+                    [],
+                )?;
+                insert_publisher_token(tx, 1, now() + 600)
+            })
+            .unwrap();
+        assert!(well_formed(&p), "{p}");
     }
 
     #[test]

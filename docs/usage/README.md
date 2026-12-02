@@ -579,9 +579,12 @@ pkgpod token delete <id>
 `--repos` names repositories you may read: another name is answered
 404, as one that is not there.
 
-The token is printed once. Package clients send it as a password with
-Basic authentication (user name `token`; your own user name and
-`__token__` work too) or as `Authorization: Bearer <token>`. The
+The token is printed once: `pkgpod_` and 36 letters and digits, the
+last six a checksum of the others (a mistyped token is refused as no
+token; [Security notes](../operations.md#security-notes) give the
+shape). Package clients send it as a password with Basic
+authentication (user name `token`; your own user name and `__token__`
+work too) or as `Authorization: Bearer <token>`. The
 console's How to use tab makes a token for one repository and puts it
 in the commands it shows. A token cannot make a token that may do more
 than itself. A user who stops being a server admin has its admin

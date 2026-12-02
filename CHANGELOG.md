@@ -203,8 +203,11 @@ anonymous one 401, from every protocol, whatever the request names (an
 a reader who may not write. Search looks only in the repositories the
 caller may read, so its list and `x-pkgpod-more` tell nothing of the
 others, and one it names that the caller may not read answers as one
-that is not there. A password beginning with `pkgpod_`, as tokens do,
-is refused. Failed logins are logged as warnings and counted, every
+that is not there. A token is `pkgpod_`, 30 random base62 characters and
+their CRC32 in 6 more, so that leak scanners recognise one offline; a
+token that fails the check is refused before the database is read, and
+tokens of an earlier shape no longer work. A password beginning with
+`pkgpod_`, as tokens do, is refused. Failed logins are logged as warnings and counted, every
 one, in the audit log (counts held back are written every ten seconds
 and when the server stops); a refused token, however it is sent (as a
 password, `Bearer`, `Token`, alone, or as NuGet's API key), is counted

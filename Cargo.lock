@@ -2716,6 +2716,7 @@ dependencies = [
  "askama",
  "axum",
  "base64 0.22.1",
+ "crc32fast",
  "ed25519-dalek",
  "futures-util",
  "glob",
