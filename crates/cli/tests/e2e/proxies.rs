@@ -580,6 +580,69 @@ fn proxies_keep_what_a_slow_upstream_sends_late() {
     }
 }
 
+/// A maven SNAPSHOT's file, a document that may be as large as a file,
+/// sent by its upstream a part at a time, is fetched as a file is, with
+/// no cap on the whole (the server's paused-clock test of its fetches
+/// goes past a document's minute; this one takes a second): served
+/// whole, kept as a document, and asked for again once older than
+/// `metadata_minutes`, the new build then served.
+#[test]
+fn maven_snapshot_slow_file_is_served_whole_and_asked_again() {
+    let build = |n: u8| -> Vec<u8> { (0..64 * 1024u32).map(|i| (i % 251) as u8 ^ n).collect() };
+    let jar = Arc::new(Mutex::new(build(1)));
+    let asked = Arc::new(AtomicU64::new(0));
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (j, n) = (jar.clone(), asked.clone());
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let (j, n) = (j.clone(), n.clone());
+            std::thread::spawn(move || {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                n.fetch_add(1, Ordering::SeqCst);
+                let body = j.lock().unwrap().clone();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(head.as_bytes());
+                // Eight parts, 100 ms apart.
+                for part in body.chunks(body.len() / 8) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if c.write_all(part).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let s = Server::start();
+    let up = format!("http://127.0.0.1:{port}/");
+    proxy(&s, "snap", "maven", &up, "-s metadata_minutes=0");
+    let path = "/snap/org/acme/hello/1.0-SNAPSHOT/hello-1.0-SNAPSHOT.jar";
+    let c = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let got = || {
+        let r = c.get(s.url(path)).send().unwrap();
+        (r.status().as_u16(), r.bytes().unwrap().to_vec())
+    };
+    assert_eq!(got(), (200, build(1)));
+    let rows = s.json(&["cache", "snap"])["rows"].clone();
+    let row = (&rows[0]["kind"], &rows[0]["size"]);
+    assert_eq!(row, (&json!("meta"), &json!(64 * 1024)), "{rows}");
+    *jar.lock().unwrap() = build(2);
+    assert_eq!(got(), (200, build(2)));
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
 /// A fetch from a proxy's old upstream still running when the upstream
 /// is changed is stopped: its client is answered at once (the proxy's
 /// 502, not what the old upstream sends later), nothing of it is kept,
