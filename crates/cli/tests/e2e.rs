@@ -30661,6 +30661,71 @@ fn tf_sh(image: &str, work: &Path, rc: Option<&str>, script: &str) -> (bool, Str
     )
 }
 
+/// terraform: a module's archive cut short is refused, not taken in and
+/// served cut; a tree that cannot be read answers 500, not a module or
+/// provider not there.
+#[test]
+fn terraform_bug_cut_module_and_unreadable_tree() {
+    if !have("tar") {
+        return;
+    }
+    let mut s = Server::start();
+    s.cli(&["repo", "create", "tf", "-f", "terraform"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "tf", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let d = s.dir.path().join("tfbug/greeting");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("main.tf"), "variable \"x\" {}\n").unwrap();
+    let text: String = (0..4000).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(d.join("README.md"), text).unwrap();
+    let ok = Command::new("tar")
+        .args(["czf", "../module.tar.gz", "."])
+        .current_dir(&d)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let module = std::fs::read(s.dir.path().join("tfbug/module.tar.gz")).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let upload = |data: &[u8], version: &str| {
+        c.put(s.url(&format!(
+            "/tf/upload?namespace=team&name=greeting&system=null&version={version}"
+        )))
+        .basic_auth("token", Some(&tok))
+        .body(data.to_vec())
+        .send()
+        .unwrap()
+        .status()
+        .as_u16()
+    };
+    assert_eq!(upload(&module, "1.0.0"), 201);
+    for cut in [&module[..module.len() - 4], &module[..module.len() / 2]] {
+        assert_eq!(upload(cut, "1.1.0"), 400);
+    }
+    let get = |s: &Server, path: &str| {
+        c.get(s.url(path))
+            .basic_auth("token", Some(&tok))
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let versions = "/tf/v1/modules/team/greeting/null/versions";
+    assert_eq!(get(&s, versions), 200);
+    // Its tree objects gone, and none kept in memory.
+    sql(&s, "DELETE FROM objects");
+    s.restart();
+    for path in [
+        versions,
+        "/tf/v1/modules/team/greeting/null/1.0.0/download",
+        "/tf/v1/providers/team/hello/versions",
+    ] {
+        assert_eq!(get(&s, path), 500, "{path}");
+    }
+}
+
 #[test]
 fn terraform_registry_with_terraform_and_tofu() {
     let here = images_here(&[TERRAFORM_IMAGE, TOFU_IMAGE]);

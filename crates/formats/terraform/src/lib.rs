@@ -26,7 +26,7 @@
 //! The registry's JSON (versions, downloads) is made per request: its
 //! URLs are absolute.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 use pkgpod_base::Digest;
@@ -228,10 +228,7 @@ impl Format for Terraform {
             check_platform("os", &os)?;
             check_platform("arch", &arch)?;
             let members = zip::members(&data).map_err(|e| invalid(e.to_string()))?;
-            if !members
-                .iter()
-                .any(|m| m.name.starts_with(&format!("terraform-provider-{typ}")))
-            {
+            if !members.iter().any(|m| is_program(&m.name, &typ)) {
                 return Err(invalid(format!(
                     "the zip holds no terraform-provider-{typ} program"
                 )));
@@ -258,22 +255,7 @@ impl Format for Terraform {
             check_part("module name", &name)?;
             check_part("system", &system)?;
             check_version(&version)?;
-            let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(&data[..]));
-            let mut tf = false;
-            for f in ar
-                .entries()
-                .map_err(|e| invalid(format!("the module: {e}")))?
-            {
-                let f = f.map_err(|e| invalid(format!("the module: {e}")))?;
-                if f.path()
-                    .is_ok_and(|p| p.extension().is_some_and(|x| x == "tf" || x == "tofu"))
-                {
-                    tf = true;
-                }
-            }
-            if !tf {
-                return Err(invalid("the module's archive holds no .tf file"));
-            }
+            check_module(&data)?;
             (
                 format!("modules/{ns}/{name}/{system}/{version}.tar.gz"),
                 format!("module {ns}/{name}/{system} {version}"),
@@ -366,16 +348,51 @@ impl Format for Terraform {
     }
 }
 
+/// Whether `name` (a zip member's) is the program of provider type
+/// `typ`, as terraform finds it: the name, or the name and then a `_` or
+/// `.` (`terraform-provider-hello_v1.0.0`, `terraform-provider-hello.exe`),
+/// not another type's (`terraform-provider-helloworld`).
+fn is_program(name: &str, typ: &str) -> bool {
+    name.strip_prefix("terraform-provider-")
+        .and_then(|n| n.strip_prefix(typ))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['_', '.']))
+}
+
+/// Checks a module's archive: a `.tar.gz` holding a `.tf` (or `.tofu`)
+/// file, read to its end, so one cut short is refused, not taken in and
+/// served cut.
+pub fn check_module(data: &[u8]) -> Result<()> {
+    let bad = |e: std::io::Error| invalid(format!("the module: {e}"));
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(data));
+    let mut tf = false;
+    for f in ar.entries().map_err(bad)? {
+        let f = f.map_err(bad)?;
+        if f.path()
+            .is_ok_and(|p| p.extension().is_some_and(|x| x == "tf" || x == "tofu"))
+        {
+            tf = true;
+        }
+    }
+    // The rest of the gzip stream, and its trailer checked.
+    std::io::copy(&mut ar.into_inner(), &mut std::io::sink()).map_err(bad)?;
+    if !tf {
+        return Err(invalid("the module's archive holds no .tf file"));
+    }
+    Ok(())
+}
+
 /// A provider's versions document: each version with its protocols and
-/// platforms. `entries`: (version, os, arch, protocols).
+/// platforms. `entries`: (version, os, arch, protocols). A version's
+/// protocols are every one a platform of it speaks (each platform's own
+/// are in its download document), not the last platform's.
 pub fn provider_versions(entries: &[(String, String, String, Vec<String>)]) -> Value {
-    let mut by: BTreeMap<semver::Version, (Vec<String>, Vec<Value>)> = BTreeMap::new();
+    let mut by: BTreeMap<semver::Version, (BTreeSet<String>, Vec<Value>)> = BTreeMap::new();
     for (v, os, arch, protocols) in entries {
         let Ok(sv) = semver::Version::parse(v) else {
             continue;
         };
         let e = by.entry(sv).or_default();
-        e.0.clone_from(protocols);
+        e.0.extend(protocols.iter().cloned());
         e.1.push(json!({"os": os, "arch": arch}));
     }
     json!({"versions": by.into_iter().rev().map(|(v, (protocols, platforms))| json!({
@@ -452,5 +469,57 @@ mod tests {
         assert!(
             check_part("namespace", "team").is_ok() && check_part("namespace", "Team").is_err()
         );
+    }
+
+    /// A module's archive cut short is refused, not taken in and served
+    /// cut; a provider's zip holds its own type's program, not another's
+    /// named with it as a prefix; a version's protocols are every one its
+    /// platforms speak, not the last platform's.
+    #[test]
+    fn terraform_bug_cut_modules_programs_and_protocols() {
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (p, d) in [
+            ("main.tf", &b"variable \"x\" {}\n"[..]),
+            ("README.md", &[b'x'; 4096][..]),
+        ] {
+            let mut h = tar::Header::new_ustar();
+            h.set_size(d.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, p, d).unwrap();
+        }
+        let whole = b.into_inner().unwrap().finish().unwrap();
+        assert!(check_module(&whole).is_ok());
+        for cut in [4, 8, 12, whole.len() / 2] {
+            assert!(check_module(&whole[..whole.len() - cut]).is_err(), "{cut}");
+        }
+        for (name, typ, ok) in [
+            ("terraform-provider-hello", "hello", true),
+            ("terraform-provider-hello_v1.0.0", "hello", true),
+            ("terraform-provider-hello_v1.0.0_x5", "hello", true),
+            ("terraform-provider-hello.exe", "hello", true),
+            ("terraform-provider-helloworld", "hello", false),
+            ("terraform-provider-hell", "hello", false),
+            ("LICENSE", "hello", false),
+        ] {
+            assert_eq!(is_program(name, typ), ok, "{name}");
+        }
+        let p = |os: &str, protocols: &[&str]| {
+            (
+                "1.0.0".to_string(),
+                os.to_string(),
+                "amd64".to_string(),
+                protocols.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        for order in [
+            [p("linux", &["6.0"]), p("darwin", &["5.0"])],
+            [p("darwin", &["5.0"]), p("linux", &["6.0"])],
+        ] {
+            let v = provider_versions(&order);
+            assert_eq!(v["versions"][0]["protocols"], json!(["5.0", "6.0"]));
+        }
     }
 }

@@ -153,23 +153,29 @@ pub async fn read(
     };
     let r: Vec<&str> = rel.iter().map(String::as_str).collect();
     let (app2, root) = (app.clone(), v.root);
+    // A path that cannot be a tree's holds nothing; a tree that cannot
+    // be read is an error, not a registry without the package.
     let leaves = move |prefix: String| {
         let app2 = app2.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                app2.engine()
-                    .objects()
-                    .walk(&root, &prefix)
-                    .unwrap_or_default()
+                match app2.engine().objects().walk(&root, &prefix) {
+                    Err(pkgpod_engine::Error::Invalid(_)) => Ok(Vec::new()),
+                    r => r.map_err(|e| e.to_string()),
+                }
             })
             .await
-            .unwrap_or_default()
+            .map_err(|e| e.to_string())?
         }
     };
+    let failed = |e: String| reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"errors": [e]}));
     let s = |m: &Value, k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match r.as_slice() {
         ["v1", "providers", ns, typ, "versions"] => {
-            let found = leaves(format!("providers/{ns}/{typ}")).await;
+            let found = match leaves(format!("providers/{ns}/{typ}")).await {
+                Ok(f) => f,
+                Err(e) => return failed(e),
+            };
             if found.is_empty() {
                 return not_found();
             }
@@ -197,7 +203,10 @@ pub async fn read(
         ["v1", "providers", ns, typ, ver, "download", os, arch] => {
             let file = crate::provider_file(typ, ver, os, arch);
             let dir = format!("providers/{ns}/{typ}/{ver}");
-            let found = leaves(format!("{dir}/{file}")).await;
+            let found = match leaves(format!("{dir}/{file}")).await {
+                Ok(f) => f,
+                Err(e) => return failed(e),
+            };
             let Some((_, Entry::Blob { sha256, meta, .. })) = found.into_iter().next() else {
                 return not_found();
             };
@@ -237,7 +246,10 @@ pub async fn read(
             )
         }
         ["v1", "modules", ns, name, system, "versions"] => {
-            let found = leaves(format!("modules/{ns}/{name}/{system}")).await;
+            let found = match leaves(format!("modules/{ns}/{name}/{system}")).await {
+                Ok(f) => f,
+                Err(e) => return failed(e),
+            };
             if found.is_empty() {
                 return not_found();
             }
@@ -252,8 +264,10 @@ pub async fn read(
         }
         ["v1", "modules", ns, name, system, ver, "download"] => {
             let path = format!("modules/{ns}/{name}/{system}/{ver}.tar.gz");
-            if leaves(path.clone()).await.is_empty() {
-                return not_found();
+            match leaves(path.clone()).await {
+                Ok(f) if f.is_empty() => return not_found(),
+                Ok(_) => {}
+                Err(e) => return failed(e),
             }
             // go-getter takes the archive's type from its extension; it
             // sends no token: a signed URL.
@@ -268,12 +282,19 @@ pub async fn read(
             // The packages, sums and signatures: from the served tree.
             let path = rel.join("/");
             let (app2, view) = (app.clone(), v.served());
-            let found =
-                tokio::task::spawn_blocking(move || app2.engine().objects().resolve(&view, &path))
-                    .await
-                    .ok()
-                    .and_then(|x| x.ok())
-                    .flatten();
+            let found = tokio::task::spawn_blocking(move || {
+                match app2.engine().objects().resolve(&view, &path) {
+                    Err(pkgpod_engine::Error::Invalid(_)) => Ok(None),
+                    r => r.map_err(|e| e.to_string()),
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            let found = match found {
+                Ok(f) => f,
+                Err(e) => return failed(e),
+            };
             match found {
                 Some(Entry::Blob { sha256, .. }) if !rel.iter().any(|x| x.starts_with('_')) => {
                     let name = rel.last().cloned().unwrap_or_default();

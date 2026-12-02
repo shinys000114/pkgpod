@@ -67,7 +67,8 @@ A provider is uploaded as the zip its release makes for each platform,
 named `terraform-provider-<type>_<version>_<os>_<arch>.zip` (type,
 version and platform come from the name), with the namespace it goes
 in. `protocols` are its plugin protocols (default `5.0`; comma
-separated, as `5.0,6.0`).
+separated, as `5.0,6.0`); a version lists every protocol of its
+platforms, each platform's download its own.
 
 ```sh
 curl -u token:<token> -T terraform-provider-hello_1.0.0_linux_amd64.zip \
@@ -75,13 +76,16 @@ curl -u token:<token> -T terraform-provider-hello_1.0.0_linux_amd64.zip \
 pkgpod upload tf terraform-provider-hello_1.0.0_darwin_arm64.zip -s namespace=team
 ```
 
-The zip must hold the `terraform-provider-<type>` program. Its source in
-a configuration is `pkg.example.org/team/hello`.
+The zip must hold the `terraform-provider-<type>` program, named as
+terraform finds it: that name alone or followed by `_` or `.`
+(`terraform-provider-hello_v1.0.0`, `terraform-provider-hello.exe`).
+Its source in a configuration is `pkg.example.org/team/hello`.
 
 ### Modules
 
 A module is a `.tar.gz` of its `.tf` (or `.tofu`) files, uploaded with
-its namespace, name, target system and version:
+its namespace, name, target system and version (it is read to its end:
+an archive cut short is refused):
 
 ```sh
 tar czf module.tar.gz -C greeting .
