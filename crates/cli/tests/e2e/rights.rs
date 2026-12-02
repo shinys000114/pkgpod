@@ -1159,7 +1159,9 @@ fn trust_tokens_go_with_their_rule() {
 /// is refused before it says anything (404). npm's own endpoints there
 /// are writes too (a dist-tag's): an anonymous caller is asked to log
 /// in. `npm audit`'s POSTs are not writes: the hosted registry's 404 to
-/// every caller.
+/// every caller who may read the repository; at a public group whose
+/// first member is private (nsg), which is then not public, an
+/// anonymous caller is asked to log in there too.
 #[test]
 fn write_to_a_proxy_or_group_asks_to_log_in_then_says_it_is_read_only() {
     let s = Server::start();
@@ -1175,10 +1177,14 @@ fn write_to_a_proxy_or_group_asks_to_log_in_then_says_it_is_read_only() {
              repo create np -f npm -k proxy -s {up} -s visibility=public
              repo create npriv -f npm -k proxy -s {up} -s visibility=private
              repo create fg -f files -k group -s members=fa -s visibility=public
-             repo create ng -f npm -k group -s members=na -s visibility=public"
+             repo create ng -f npm -k group -s members=na -s visibility=public
+             repo create nsec -f npm -s visibility=public
+             repo create nsg -f npm -k group -s members=nsec,na -s visibility=public
+             repo set nsec visibility=private
+             grant set nsg user:dev read"
         ),
     );
-    let w = cli_token(&s, "w --repos fp,np,npriv,fg,ng --write");
+    let w = cli_token(&s, "w --repos fp,np,npriv,fg,ng,nsg --write");
     let o = cli_token(&s, "o --repos other --write");
     // (status, challenge, allow, body)
     let ask = |m: &Method, p: &str, who: Who| {
@@ -1203,6 +1209,10 @@ fn write_to_a_proxy_or_group_asks_to_log_in_then_says_it_is_read_only() {
         (Method::DELETE, "/ng/hello/-rev/1-x", true),
         (Method::POST, "/ng/hello", false),
         (Method::PUT, "/ng/-/package/hello/dist-tags/beta", false),
+        (Method::PUT, "/nsg/hello", true),
+        (Method::PUT, "/nsg/@team%2fhello", true),
+        (Method::DELETE, "/nsg/hello/-rev/1-x", true),
+        (Method::POST, "/nsg/hello", true),
     ] {
         let repo = p.split('/').nth(1).unwrap();
         let is_npm = repo.starts_with('n');
@@ -1239,12 +1249,15 @@ fn write_to_a_proxy_or_group_asks_to_log_in_then_says_it_is_read_only() {
     assert_eq!(ask(&Method::PUT, "/npriv/hello", Who::Bearer(&w)), want);
     assert_eq!(ask(&Method::PUT, "/npriv/hello", Who::Bearer(&o)).0, 404);
     let not_found = (404, None, None, json!({"error": "Not found"}).to_string());
-    for p in [
-        "/np/-/npm/v1/security/audits/quick",
-        "/ng/-/npm/v1/security/audits/quick",
-    ] {
+    for r in ["np", "ng", "nsg"] {
+        let p = format!("/{r}/-/npm/v1/security/audits/quick");
         for who in [Who::Anon, Who::User("dev"), Who::Bearer(&w)] {
-            assert_eq!(ask(&Method::POST, p, who), not_found, "POST {p} {who:?}");
+            let got = ask(&Method::POST, &p, who);
+            if r == "nsg" && matches!(who, Who::Anon) {
+                assert_eq!(got.0, 401, "POST {p} anonymous");
+            } else {
+                assert_eq!(got, not_found, "POST {p} {who:?}");
+            }
         }
     }
 }

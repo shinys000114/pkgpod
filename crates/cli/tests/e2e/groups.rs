@@ -1097,57 +1097,6 @@ fn group_listing_has_an_etag_of_its_page() {
     }
 }
 
-/// A group's write refusal names no member: every caller who logged in
-/// and may read the group (at a public group whose first member is
-/// private) is told it is read only, with the methods it takes, in the
-/// JSON npm reads a registry's reason from; an anonymous one is asked to
-/// log in first. npm's own endpoints answer as a hosted registry's do:
-/// `npm audit`'s 404 to every caller who may read the group; this one
-/// is not public, a member not being, so an anonymous caller is asked
-/// to log in there too.
-#[test]
-fn group_refusals_name_no_member() {
-    let s = Server::start();
-    // sec is made private once the public group lists it.
-    cli_each(
-        &s,
-        "repo create sec -f npm -s visibility=public
-         repo create pub -f npm -s visibility=public
-         repo create g -f npm -k group -s members=sec,pub -s visibility=public
-         repo set sec visibility=private",
-    );
-    let w = cli_token(&s, "gw --repos g --write");
-    let doc = json!({"name": "hello", "versions": {}}).to_string();
-    for (m, p) in [
-        (Method::PUT, "/g/hello"),
-        (Method::PUT, "/g/@team%2fhello"),
-        (Method::DELETE, "/g/hello/-rev/1-x"),
-        (Method::POST, "/g/hello"),
-    ] {
-        for who in [Who::Anon, Who::Bearer(&w)] {
-            let r = send_as(m.clone(), &s.url(p), who, &doc);
-            let want = match who {
-                Who::Anon => (401, r#"{"error":"authentication required"}"#, None),
-                _ => (
-                    405,
-                    r#"{"error":"g is a group: it is read only"}"#,
-                    Some("GET, HEAD".into()),
-                ),
-            };
-            let got = (r.status, r.body.as_str(), r.h("allow"));
-            assert_eq!(got, want, "{m} {p} {who:?}");
-        }
-    }
-    let audit = s.url("/g/-/npm/v1/security/audits/quick");
-    for (who, st) in [(Who::Anon, 401), (Who::Bearer(&w), 404)] {
-        assert_eq!(
-            send_as(Method::POST, &audit, who, "{}").status,
-            st,
-            "{who:?}"
-        );
-    }
-}
-
 /// An npm, cargo or go group's address answers the group's own note:
 /// how many members it lists and how a client reads through it, the
 /// same to every caller who may read it, with no member's name, no
