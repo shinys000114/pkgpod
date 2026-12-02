@@ -14,6 +14,7 @@
 //! /api/v1/plans/<id>/apply` applies it if the repository has not
 //! changed meanwhile.
 
+pub(crate) mod labels;
 pub mod logins;
 pub mod openapi;
 pub mod secrets;
@@ -532,8 +533,14 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/repos/{repo}/rollback", post(rollback))
         .route("/api/v1/repos/{repo}/promote", post(promote))
         .route("/api/v1/repos/{repo}/republish", post(republish))
-        .route("/api/v1/repos/{repo}/labels", post(label))
-        .route("/api/v1/repos/{repo}/labels/{label}", delete(unlabel))
+        .route(
+            "/api/v1/repos/{repo}/labels",
+            get(labels::labels).post(label),
+        )
+        .route(
+            "/api/v1/repos/{repo}/labels/{label}",
+            delete(unlabel).patch(labels::label_patch),
+        )
         .route("/api/v1/repos/{repo}/grants", get(grants).put(grant))
         .route("/api/v1/repos/{repo}/grants/{subject}", delete(revoke))
         .route("/api/v1/repos/{repo}/key", get(repo_key))

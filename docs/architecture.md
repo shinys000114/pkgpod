@@ -302,10 +302,17 @@ Every change goes the same way:
 **Labels** name a version (`pkgpod label <repo> <label>`); a label
 does not look like a version number and moves only with `force`. A
 labelled version is served at `<address>/@<label>/` (npm:
-`<address>/-/label/<label>/`); a version number works there too.
+`<address>/-/label/<label>/`); a version number works there too. A
+repository admin may protect a label (`labels.protected`,
+`Engine::set_label_protected`): `Engine::label` and `Engine::unlabel`
+refuse to move it, even forced, or remove it (a conflict, 409) until
+it is unprotected. A move writes the label's row anew, so webhooks see
+it; a forced move onto the version it names writes nothing.
 
 **Retention** (`Engine::prune`) deletes versions that are not current,
-not labelled, beyond `keep_versions` newest and older than `keep_days`.
+not labelled (protected or not), beyond `keep_versions` newest and
+older than `keep_days`. Cleanup rules take packages out of the current
+version, as a new one, so a labelled version keeps what it held.
 It runs after every commit and before garbage collection.
 
 **Rollback** is a new version with an old version's state; history is

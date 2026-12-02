@@ -313,6 +313,16 @@ fn console_changes_need_their_rights() {
         ch(Write, "/c/r/:repo=fl/promote", "Preview").form("to=fl2 path=a/a.txt"),
         ch(Write, "/c/r/:repo=web/republish", "republished"),
         ch(Write, "/c/r/:repo=web/labels", "l1").form("name=l1"),
+        ch(
+            RepoAdmin,
+            "/c/r/:repo=web/labels/:label=l1/protect",
+            "labels/l1/unprotect",
+        ),
+        ch(
+            RepoAdmin,
+            "/c/r/:repo=web/labels/:label=l1/unprotect",
+            "labels/l1/protect",
+        ),
         ch(Write, "/c/r/:repo=web/labels/:label=keep/delete", ""),
         Change {
             file: Some(("b.txt", "b")),

@@ -1471,6 +1471,36 @@ fn schemas() -> Value {
             ),
         ),
         (
+            "Label",
+            object(
+                "A label: a name for a version, served at its own address.",
+                vec![
+                    ("name", string()),
+                    ("version", text_int("The number of the version it names.")),
+                    ("note", string()),
+                    ("created", integer()),
+                    (
+                        "protected",
+                        text_bool(
+                            "Neither moved nor removed until a repository admin unprotects it.",
+                        ),
+                    ),
+                ],
+                &["name", "version", "note", "created", "protected"],
+            ),
+        ),
+        (
+            "LabelPatch",
+            object(
+                "",
+                vec![(
+                    "protected",
+                    text_bool("Protect the label (true) or unprotect it (false)."),
+                )],
+                &["protected"],
+            ),
+        ),
+        (
             "GrantSet",
             object(
                 "",
@@ -1949,11 +1979,16 @@ fn ops() -> Vec<Op> {
             .reply(200, "The plan or what was done.", plan()),
         op("post", "/api/v1/repos/{repo}/republish", "republish", "Publish the current state again (new version).")
             .reply(200, "The new version.", sref("Republished")),
-        op("post", "/api/v1/repos/{repo}/labels", "label", "Label a version {name, version?, note?, force?}.")
+        op("post", "/api/v1/repos/{repo}/labels", "label", "Label a version {name, version?, note?, force?}; a protected label is not moved (409).")
             .body("LabelCreate")
             .reply(200, "The labelled version.", sref("Version")),
-        op("delete", "/api/v1/repos/{repo}/labels/{label}", "unlabel", "Remove a label.")
+        op("delete", "/api/v1/repos/{repo}/labels/{label}", "unlabel", "Remove a label (409 while it is protected).")
             .empty(204, "Removed."),
+        op("get", "/api/v1/repos/{repo}/labels", "labels", "The repository's labels, by name.")
+            .reply(200, "The labels.", array(sref("Label"))),
+        op("patch", "/api/v1/repos/{repo}/labels/{label}", "label_patch", "Protect or unprotect a label {protected} (repository admin): a protected label is neither moved, even forced, nor removed (409).")
+            .body("LabelPatch")
+            .reply(200, "The label.", sref("Label")),
         op("get", "/api/v1/repos/{repo}/grants", "grants", "Rights on the repository (repository admin; * : those on every repository, server admin).")
             .reply(200, "The grants.", array(sref("Grant"))),
         op("put", "/api/v1/repos/{repo}/grants", "grant", "Give {subject: user:x|team:y, role}.")

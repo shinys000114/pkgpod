@@ -546,7 +546,8 @@ see [files](files.md#cleanup)):
 
 Each package's newest version in each place (a dist, a group) stays.
 `pkgpod cleanup <repo>` shows what the rules remove now, as a plan (`-y`
-applies it); the rules also run daily. `GET /api/v1/formats` (`pkgpod
+applies it); the rules also run daily. Cleanup takes packages out of
+the current version only: a labelled version keeps what it held. `GET /api/v1/formats` (`pkgpod
 repo formats`) gives every format's kinds, settings by kind and
 operations.
 
@@ -648,7 +649,7 @@ through a team:
 | --- | --- |
 | read | read the repository (and its versions, packages, downloads) |
 | write | upload, run operations, label, roll back, promote into it, import, sync, manage a proxy's cache |
-| admin | change its settings (its signing key `key` is the server admins' choice) and its grants, manage its badge token, add it to a group while it is not public, take it out of a group |
+| admin | change its settings (its signing key `key` is the server admins' choice) and its grants, manage its badge token, protect and unprotect its labels, add it to a group while it is not public, take it out of a group |
 
 ```sh
 pkgpod user add dev                           # asks for the password (--password-stdin, --admin)
@@ -1130,7 +1131,7 @@ your role):
 | --- | --- |
 | Packages (Images for OCI, All files for files) | The current version's packages, filtered by name (a name with several files, versions or places folded under one row, which chooses them all); a package's details and downloads; Remove… and Promote… on the checked ones. A mirror's Packages come from its own indexes: a deb mirror's by dist, component and architecture, with promotion of the checked ones into a hosted repository; an RPM, Arch or Alpine mirror's by repository (as its settings name them, or as found in an rsync tree), each file linked where the mirror serves it. |
 | Browse | The repository's tree, by directory. |
-| Versions | Versions and labels: compare two versions, label one, see its changes, roll back to it; where a CI deploy came from, under who made it. |
+| Versions | Versions and labels: compare two versions, label one, see its changes, roll back to it; protect or unprotect a label (repository admins); where a CI deploy came from, under who made it. |
 | How to use | The client commands for this repository with its address (for deb, per dist; rpm, per group; apk, per branch/repository; ipk, per feed); Make a token puts a token for this repository in them. |
 | Activity | What was done to the repository since it was made, and by whom (writers): not what was done to a deleted repository of its name, nor to a user, team, webhook or trust rule of that name (those stay in the server's audit log). |
 | Upload & change | Upload files first (all in one version, with the format's upload fields; not for OCI and npm, whose clients publish); then Change, the format's operations (each previewed as a plan before it is applied); then Import (deb, files, oci) and Promote into another repository of the format. |
@@ -1180,7 +1181,7 @@ The main routes:
 | `POST /api/v1/repos/<repo>/remove` | Remove paths (`{paths}`). |
 | `POST /api/v1/repos/<repo>/rollback` | `{version}`. |
 | `POST /api/v1/repos/<repo>/promote` | Copy `{from, version, paths}` into this repository; from a deb mirror `{from, dist, packages, components, architectures, into, component, replace}`. |
-| `POST /api/v1/repos/<repo>/labels`, `DELETE .../labels/<label>` | Label a version (`{name, version, note, force}`); remove a label. |
+| `GET, POST /api/v1/repos/<repo>/labels`, `PATCH, DELETE .../labels/<label>` | The labels (`{name, version, note, created, protected}`); label a version (`{name, version, note, force}`); protect or unprotect a label (`{protected}`, repository admins); remove a label. A protected label's move or removal is refused (409). |
 | `POST /api/v1/repos/<repo>/republish` | Publish the current state again. |
 | `POST /api/v1/repos/<repo>/sync`, `POST .../import` | Start a job; the reply names it (`{job}`). |
 | `GET /api/v1/jobs`, `.../repos/<repo>/jobs`, `.../jobs/<id>`, `.../jobs/<id>/log`, `POST .../jobs/<id>/cancel` | Jobs (a job with its log's end; `/log` the whole log). A job of a repository the caller may not read is answered as an id of no job. |

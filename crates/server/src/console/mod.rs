@@ -134,6 +134,11 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/r/{repo}/republish", post(republish))
         .route("/c/r/{repo}/labels", post(label))
         .route("/c/r/{repo}/labels/{label}/delete", post(unlabel))
+        .route("/c/r/{repo}/labels/{label}/protect", post(label_protect))
+        .route(
+            "/c/r/{repo}/labels/{label}/unprotect",
+            post(label_unprotect),
+        )
         .route("/c/r/{repo}/settings", post(settings_save))
         .route("/c/r/{repo}/grants", post(grant))
         .route("/c/r/{repo}/grants/{subject}/delete", post(revoke))

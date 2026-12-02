@@ -259,3 +259,39 @@ pub(crate) async fn unlabel(
         Err(e) => err_part(e),
     }
 }
+
+/// Protects a label (repository admin): neither moved nor removed until
+/// unprotected.
+pub(crate) async fn label_protect(
+    State(app): St,
+    v: Viewer,
+    Path((repo, l)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    label_protected(app, v, repo, l, headers, true).await
+}
+
+pub(crate) async fn label_unprotect(
+    State(app): St,
+    v: Viewer,
+    Path((repo, l)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    label_protected(app, v, repo, l, headers, false).await
+}
+
+async fn label_protected(
+    app: Arc<App>,
+    v: Viewer,
+    repo: String,
+    l: String,
+    headers: HeaderMap,
+    protected: bool,
+) -> Response {
+    let req = api::labels::LabelPatch { protected };
+    let path = Path((repo.clone(), l));
+    match api::labels::label_patch(State(app.clone()), v.who(), path, Json(req)).await {
+        Ok(_) => to_tab(versions_part(State(app), v, Path(repo), headers).await),
+        Err(e) => err_part(e),
+    }
+}

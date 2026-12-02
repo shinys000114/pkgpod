@@ -33,8 +33,13 @@ pub(crate) struct VersionsPart {
     pub(crate) repo: String,
     pub(crate) rows: Vec<VersionRow>,
     pub(crate) can_write: bool,
-    /// Labels: name, version, the address clients use for it.
-    pub(crate) labels: Vec<(String, i64, String)>,
+    /// Whether the viewer may protect and unprotect labels.
+    pub(crate) can_admin: bool,
+    /// Labels: name, version, the address clients use for it, whether
+    /// it is protected.
+    pub(crate) labels: Vec<(String, i64, String, bool)>,
+    /// The protected labels' names: not removed.
+    pub(crate) protected: Vec<String>,
 }
 
 pub(crate) async fn versions_part(
@@ -63,32 +68,35 @@ pub(crate) async fn versions_part(
             provenance: provenance_line(&x["provenance"]),
         })
         .collect();
-    let can_write = app
+    let role = app
         .engine
         .repo(&repo)
         .ok()
-        .and_then(|r| crate::serving::role(&app, &v.caller, &r))
-        >= Some(Role::Write);
+        .and_then(|r| crate::serving::role(&app, &v.caller, &r));
+    let (can_write, can_admin) = (role >= Some(Role::Write), role >= Some(Role::Admin));
     let base = app
         .engine
         .repo(&repo)
         .map(|r| base_url(&app, &r, &r.setting_list("urls"), &host_of(&headers)))
         .unwrap_or_default();
-    let mut labels: Vec<(String, i64, String)> = rows
-        .iter()
-        .flat_map(|r| {
-            r.labels
-                .iter()
-                .map(|l| (l.clone(), r.seq, format!("{base}@{l}/")))
-                .collect::<Vec<_>>()
+    let labels: Vec<(String, i64, String, bool)> = app
+        .engine
+        .labels(&repo)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| {
+            let url = format!("{base}@{}/", l.name);
+            (l.name, l.version, url, l.protected)
         })
         .collect();
-    labels.sort();
+    let protected = labels.iter().filter(|l| l.3).map(|l| l.0.clone()).collect();
     render(&VersionsPart {
         repo,
         rows,
         can_write,
+        can_admin,
         labels,
+        protected,
     })
 }
 

@@ -662,7 +662,17 @@ fn openapi_describes_what_the_api_sends() {
     let label = json!({"name": "stable", "note": "for the API test"});
     let v = a.ok("post", "/api/v1/repos/web/labels", Some(label), 200);
     assert_eq!(v["labels"], json!(["stable"]));
-    a.ok("delete", "/api/v1/repos/web/labels/stable", None, 204);
+    let stable = "/api/v1/repos/web/labels/stable";
+    let v = a.ok("patch", stable, Some(json!({"protected": true})), 200);
+    assert_eq!(v["protected"], true, "{v}");
+    let v = a.get("/api/v1/repos/web/labels");
+    assert_eq!(
+        (&v[0]["name"], &v[0]["protected"]),
+        (&json!("stable"), &json!(true))
+    );
+    a.ok("delete", stable, None, 409);
+    a.ok("patch", stable, Some(json!({"protected": false})), 200);
+    a.ok("delete", stable, None, 204);
 
     // People and rights.
     let dev = json!({"name": "dev", "password": "dev-password-1"});
