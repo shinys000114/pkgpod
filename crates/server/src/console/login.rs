@@ -2,6 +2,10 @@
 
 //! Logging in and out.
 
+use std::time::Duration;
+
+use crate::auth::lockout::{ClientAddr, Refused};
+
 use super::*;
 
 // ---- login ----
@@ -80,7 +84,12 @@ pub(crate) struct LoginForm {
     pub(crate) csrf: String,
 }
 
-pub(crate) async fn login(State(app): St, h: HeaderMap, Form(f): Form<LoginForm>) -> Response {
+pub(crate) async fn login(
+    State(app): St,
+    ClientAddr(addr): ClientAddr,
+    h: HeaderMap,
+    Form(f): Form<LoginForm>,
+) -> Response {
     let again = |e: &str| {
         let csrf = pkgpod_base::random_hex(16);
         let mut r = render(&LoginPage {
@@ -99,14 +108,29 @@ pub(crate) async fn login(State(app): St, h: HeaderMap, Form(f): Form<LoginForm>
         return again("The login form expired; try again.");
     }
     let (app2, user, pw) = (app.clone(), f.user.clone(), f.password.clone());
-    let who = tokio::task::spawn_blocking(move || app2.auth.login(&user, &pw, "console"))
+    let who = tokio::task::spawn_blocking(move || app2.auth.login(&user, &pw, "console", &addr))
         .await
-        .ok()
-        .flatten()
+        .unwrap_or(Err(Refused::Wrong(Duration::ZERO)));
+    let u = match who {
         // Tokens are for programs, not for the console.
-        .filter(|c| c.scope.is_none());
-    let Some(Caller { user: Some(u), .. }) = who else {
-        return again("Wrong user or password.");
+        Ok(Caller {
+            user: Some(u),
+            scope: None,
+        }) => u,
+        Err(Refused::Locked(secs)) => {
+            let mut r = again(&format!(
+                "Too many failed logins: try again in {} minutes.",
+                secs.div_ceil(60)
+            ));
+            *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            r.headers_mut().insert(header::RETRY_AFTER, secs.into());
+            return r;
+        }
+        Err(Refused::Wrong(d)) => {
+            tokio::time::sleep(d).await;
+            return again("Wrong user or password.");
+        }
+        Ok(_) => return again("Wrong user or password."),
     };
     let (sid, _) = match app.auth.create_session(&u) {
         Ok(s) => s,

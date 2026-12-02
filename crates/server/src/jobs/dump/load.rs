@@ -95,6 +95,7 @@ const SETTINGS: &[&str] = &[
     crate::ops::cli_dl::CI_ACTION,
     UPSTREAM_ALLOW,
     EGRESS_PROXY,
+    crate::auth::lockout::TRUSTED_PROXIES,
 ];
 
 fn bad(p: &Path, what: impl std::fmt::Display) -> Error {
@@ -1359,8 +1360,8 @@ mod tests {
         // People and rights by name; a password that still logs in.
         assert!(
             new.auth
-                .login("alice", "fixture password 1", "api")
-                .is_some()
+                .login("alice", "fixture password 1", "api", "")
+                .is_ok()
         );
         let grants = new.auth.grants(None).unwrap();
         assert_eq!(grants.len(), 2, "{grants:?}");

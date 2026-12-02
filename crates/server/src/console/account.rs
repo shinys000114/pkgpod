@@ -70,6 +70,7 @@ async fn account_page_of(State(app): St, v: Viewer) -> Result<Response> {
 pub(crate) async fn password(
     State(app): St,
     v: Viewer,
+    addr: crate::auth::lockout::ClientAddr,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
     if form_get(&form, "new") != form_get(&form, "again") {
@@ -80,7 +81,7 @@ pub(crate) async fn password(
         new: form_get(&form, "new").to_string(),
         revoke_tokens: form_get(&form, "revoke_tokens") == "on",
     };
-    match api::my_password(State(app), v.who(), Json(req)).await {
+    match api::my_password(State(app), v.who(), addr, Json(req)).await {
         Ok(_) => {
             let mut r = msg(true, "Password changed; log in again.");
             r.headers_mut()

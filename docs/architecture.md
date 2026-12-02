@@ -22,12 +22,12 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   tasks of its own that a stopping server aborts (`fetch/`: `mod.rs`,
   `flight.rs`, `follow.rs`, and `backend.rs`, its side in the server),
   the management listener with the API (`api/mod.rs`, `openapi.rs`,
-  `secrets.rs`; its errors' envelope, `envelope.rs`) and the console
-  (`console/`, askama templates, htmx), rights, trusted publishing,
-  signing keys and proxies' sealed upstream secrets (`auth/`:
-  `mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`,
-  `seal.rs`), jobs (`jobs/`: `mod.rs`, `import.rs`, `cron.rs`,
-  `schedules.rs`), cleanup rules, backup and restore
+  `secrets.rs`, `logins.rs`; its errors' envelope, `envelope.rs`) and
+  the console (`console/`, askama templates, htmx), rights, login
+  locks, trusted publishing, signing keys and proxies' sealed upstream
+  secrets (`auth/`: `mod.rs`, `lockout.rs`, `oidc.rs`, `keys.rs`,
+  `rsa_key.rs`, `usign_key.rs`, `seal.rs`), jobs (`jobs/`: `mod.rs`,
+  `import.rs`, `cron.rs`, `schedules.rs`), cleanup rules, backup and restore
   (`jobs/cleanup.rs`, `backup.rs`), download counts, status and badges
   (`serving/stats.rs`, `status.rs`, `badge.rs`), metrics, webhooks,
   the CLI it hands out, and the one `Egress` every fetch from elsewhere
@@ -714,6 +714,15 @@ retried until then. A failed login's row the database refuses is held
 with its count, the failures after it counted without a write of
 their own, and tried again every 10 seconds with a warning (`not in
 the audit log yet: ...`) each time it is refused.
+
+Failed password logins are also counted in memory by user and client
+address (`auth/lockout.rs`; the address from `X-Forwarded-For` only
+behind a proxy `trusted_proxies` lists): the answer waits from the
+third in a row, and past ten the logins are locked for 15 minutes. A
+lock is checked before the password, a cached one's too; an existing
+user's is also a `login_locks` row (none for a name that is no user's,
+so the table stays bounded), which a restart keeps and `pkgpod admin
+unlock` deletes: a lock in memory whose row is gone is lifted.
 
 ## Garbage collection and check
 

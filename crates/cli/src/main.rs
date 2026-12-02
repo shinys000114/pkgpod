@@ -415,6 +415,11 @@ pub(crate) enum Cmd {
         /// (http://proxy.lan:3128); "" clears it.
         #[arg(long)]
         egress_proxy: Option<String>,
+        /// The reverse proxies whose X-Forwarded-For says who a client
+        /// is (127.0.0.1, 10.0.0.0/8), comma-separated: failed logins
+        /// are then counted and locked by client address; "" clears it.
+        #[arg(long)]
+        trusted_proxies: Option<String>,
     },
     /// Collect garbage.
     Gc {
@@ -441,6 +446,10 @@ enum AdminCmd {
         #[arg(long)]
         keep_tokens: bool,
     },
+    /// Lift a user's login locks (from every address) and clear its
+    /// counts of failed logins: more than ten wrong passwords in a row
+    /// lock its password logins for 15 minutes.
+    Unlock { user: String },
     /// Back up the data into an empty directory: the database, the
     /// signing keys, the content stores (hard links on the same
     /// filesystem), with --mirrors the mirrors' trees. Safe while the
@@ -683,6 +692,14 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             } else {
                 app.auth.create_user(&user, &pw, true).map_err(err)?;
                 println!("admin {user} created");
+            }
+        }
+        AdminCmd::Unlock { user } => {
+            let n = app.auth.unlock(&user).map_err(err)?;
+            match n {
+                0 => println!("{user} was not locked; its count of failed logins is cleared"),
+                1 => println!("{user} unlocked (1 lock lifted)"),
+                n => println!("{user} unlocked ({n} locks lifted)"),
             }
         }
         AdminCmd::Backup { to, mirrors } => {

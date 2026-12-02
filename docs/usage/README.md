@@ -600,6 +600,12 @@ my tokens"); set by a server admin (`pkgpod user set <user>
 <user>`), it deletes them unless `--keep-tokens`, as for a password
 that may have leaked.
 
+More than ten wrong passwords in a row lock a user's password logins
+from that client for 15 minutes (429; the answers wait from the third
+wrong one), the right password too; tokens are not locked. A server
+admin lifts a lock with `pkgpod admin unlock <user>` on the server's
+machine (see the operations guide, Security notes).
+
 ## Trusted publishing (CI)
 
 A CI job can log in with the OIDC token its CI gives it instead of a
@@ -961,7 +967,7 @@ field, which a token may not send).
 | `cleanup [repo]`, `cache`, `downloads`, `badge`, `status` | Cleanup rules, a proxy's cache, statistics, badges. |
 | `user`, `team`, `grant`, `token` | People and rights. |
 | `key`, `listener`, `storage`, `settings`, `gc` | Server administration (server admins). |
-| `admin password`, `admin backup`, `admin restore`, `admin check` | Work on the database directly, without the server's API (on the server, `-c` its configuration). |
+| `admin password`, `admin unlock`, `admin backup`, `admin restore`, `admin check` | Work on the database directly, without the server's API (on the server, `-c` its configuration). |
 
 ## Formats
 

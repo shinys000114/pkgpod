@@ -2092,6 +2092,7 @@ pub fn run(
             ci_action,
             upstream_allow,
             egress_proxy,
+            trusted_proxies,
         } => {
             let v = if downloads_days.is_some()
                 || syncs_per_storage.is_some()
@@ -2100,15 +2101,21 @@ pub fn run(
                 || ci_action.is_some()
                 || upstream_allow.is_some()
                 || egress_proxy.is_some()
+                || trusted_proxies.is_some()
             {
                 let mut b = serde_json::Map::new();
-                if let Some(a) = upstream_allow {
-                    let items: Vec<&str> = a
-                        .split(',')
+                let items = |a: &str| -> Vec<String> {
+                    a.split(',')
                         .map(str::trim)
                         .filter(|i| !i.is_empty())
-                        .collect();
-                    b.insert("upstream_allow".into(), json!(items));
+                        .map(String::from)
+                        .collect()
+                };
+                if let Some(a) = upstream_allow {
+                    b.insert("upstream_allow".into(), json!(items(&a)));
+                }
+                if let Some(a) = trusted_proxies {
+                    b.insert("trusted_proxies".into(), json!(items(&a)));
                 }
                 if let Some(p) = egress_proxy {
                     b.insert("egress_proxy".into(), json!(p));
@@ -2148,6 +2155,13 @@ pub fn run(
                 println!("upstream_allow = {}", allow.join(", "));
                 let proxy = v["egress_proxy"].as_str().unwrap_or("");
                 println!("egress_proxy = {proxy}");
+                let trusted: Vec<&str> = v["trusted_proxies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                println!("trusted_proxies = {}", trusted.join(", "));
             });
         }
         Cmd::Gc {

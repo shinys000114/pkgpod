@@ -614,6 +614,10 @@ fn schemas() -> Value {
                         "egress_proxy",
                         json!({"type": ["string", "null"], "description": "The http(s) proxy every HTTP fetch from elsewhere goes through (http://proxy.lan:3128/): proxies', mirrors', imports', webhooks' and the OIDC issuers'; rsync does not. HTTP_PROXY, HTTPS_PROXY and ALL_PROXY in the server's environment are never used. The proxy resolves names, so the reach of a fetch is then checked by its host name only (a host written as an address by the address), which is weaker. \"\" clears it."}),
                     ),
+                    (
+                        "trusted_proxies",
+                        json!({"type": "array", "items": {"type": "string"}, "description": "The reverse proxies (networks such as 10.0.0.0/8, addresses such as 127.0.0.1) whose X-Forwarded-For says who a client is: failed password logins are counted, and locked after ten, by user and client address. None: by user alone, so that one client's failures lock the user for every client. In their normal form; no item clears it."}),
+                    ),
                 ],
                 &[],
             ),
@@ -1869,6 +1873,8 @@ fn ops() -> Vec<Op> {
             .reply(200, "The user as changed.", sref("User")),
         op("delete", "/api/v1/users/{user}", "user_delete", "Delete a user (server admin).")
             .empty(204, "Deleted."),
+        op("delete", "/api/v1/users/{user}/locks", "user_unlock", "Lift the user's login locks, from every address, and clear its counts of failed logins (server admin). Password logins are locked for 15 minutes after more than ten failures in a row (429 with Retry-After).")
+            .reply(200, "How many locks were lifted.", json!({"type": "object", "properties": {"user": string(), "unlocked": {"type": "integer"}}, "required": ["user", "unlocked"]})),
         op("get", "/api/v1/teams", "teams", "Teams: all for server admins, the caller's own for others.")
             .reply(200, "The teams.", array(sref("Team"))),
         op("post", "/api/v1/teams", "team_create", "Create {name} (server admin).")

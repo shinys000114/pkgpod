@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Password logins slowed down and locked after failures: the
+//! console's, and a password sent in Basic to the API or a serving
+//! listener (tokens are not: a token is never guessed).
+//!
+//! Failures are counted by user and client address, in memory. From the
+//! third in a row the answer waits ([`delay`]: 1 s, doubling to 8 s);
+//! past ten, logins of that user from that address are locked for
+//! [`LOCK_SECS`]: every one is answered 429 with the time left, the
+//! right password too. A success clears the count. A name that is no
+//! user's is counted and locked the same, in memory alone; an existing
+//! user's lock is also a row of `login_locks`, which a restart keeps
+//! and `pkgpod admin unlock` removes.
+//!
+//! The client address is the peer's; behind a proxy the server setting
+//! `trusted_proxies` lists, the one that proxy saw (`X-Forwarded-For`).
+//! Without `trusted_proxies` it is none: a user's failures are counted
+//! and locked from every address at once.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::HeaderMap;
+use axum::http::request::Parts;
+
+use crate::{App, Error, Result};
+
+/// The server setting: the reverse proxies whose `X-Forwarded-For` says
+/// who a client is, as networks and addresses; stored in their normal
+/// form, separated by `, `.
+pub const TRUSTED_PROXIES: &str = "trusted_proxies";
+
+/// Failures in a row from which the answer waits.
+const DELAYED_FROM: u32 = 3;
+/// The longest an answer waits, in seconds.
+const MAX_DELAY: u64 = 8;
+/// Failures in a row past which logins are locked.
+const LOCKED_AFTER: u32 = 10;
+/// How long a lock lasts, in seconds.
+pub const LOCK_SECS: i64 = 15 * 60;
+/// A count with no failure for this long starts again.
+const IDLE_SECS: i64 = LOCK_SECS;
+/// The most counts held; past it, the idle go, then the oldest.
+const MAX_COUNTS: usize = 16384;
+/// The longest user name a count keeps: longer is no user's.
+const MAX_NAME: usize = 65;
+
+/// Why a login was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Wrong: answered once this has passed.
+    Wrong(Duration),
+    /// Locked for this many seconds more.
+    Locked(u64),
+}
+
+impl From<Refused> for Error {
+    fn from(r: Refused) -> Error {
+        match r {
+            Refused::Wrong(d) => Error::LoginFailed(d),
+            Refused::Locked(s) => Error::LoginLocked(s),
+        }
+    }
+}
+
+/// How long the answer to the `n`th failure in a row waits.
+pub fn delay(n: u32) -> Duration {
+    if n < DELAYED_FROM {
+        return Duration::ZERO;
+    }
+    let s = 1u64
+        .checked_shl(n - DELAYED_FROM)
+        .unwrap_or(MAX_DELAY)
+        .min(MAX_DELAY);
+    Duration::from_secs(s)
+}
+
+/// `e` once the wait a failed login asks for has passed: a refused
+/// password's answer waits on the async threads, holding nothing.
+pub async fn after_delay(e: Error) -> Error {
+    if let Error::LoginFailed(d) = e
+        && !d.is_zero()
+    {
+        tokio::time::sleep(d).await;
+    }
+    e
+}
+
+/// The networks `trusted_proxies` lists: an address with its host bits
+/// clear, and the length of its prefix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Nets(Vec<(IpAddr, u8)>);
+
+impl Nets {
+    /// Reads networks (`10.0.0.0/8`) and addresses (`127.0.0.1`, as a
+    /// network of one); empty items are skipped.
+    pub fn parse<'a>(items: impl IntoIterator<Item = &'a str>) -> Result<Nets> {
+        let mut out = Vec::new();
+        for raw in items {
+            let item = raw.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let bad = |why: &str| Error::Invalid(format!("{item:?} in trusted_proxies: {why}"));
+            let (ip, len) = match item.split_once('/') {
+                Some((ip, len)) => {
+                    let ip: IpAddr = ip.parse().map_err(|_| bad(NET))?;
+                    let len: u8 = len
+                        .parse()
+                        .ok()
+                        .filter(|l| u32::from(*l) <= width(ip) && !len.starts_with('+'))
+                        .ok_or_else(|| bad(NET))?;
+                    (ip, len)
+                }
+                None => {
+                    let ip: IpAddr = item.parse().map_err(|_| bad(NET))?;
+                    (ip, width(ip) as u8)
+                }
+            };
+            // An IPv4 address written as IPv6 is the IPv4 one, as a
+            // peer's is ([`Nets::holds`]).
+            let (ip, len) = match ip.to_canonical() {
+                v4 @ IpAddr::V4(_) if ip.is_ipv6() && len >= 96 => (v4, len - 96),
+                _ => (ip, len),
+            };
+            if masked(ip, len) != ip {
+                return Err(bad("the address has bits set past the prefix"));
+            }
+            out.push((ip, len));
+        }
+        Ok(Nets(out))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The items in their normal form (an address alone without its
+    /// prefix).
+    pub fn items(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|(ip, len)| {
+                if u32::from(*len) == width(*ip) {
+                    ip.to_string()
+                } else {
+                    format!("{ip}/{len}")
+                }
+            })
+            .collect()
+    }
+
+    /// Whether a network listed holds `ip`.
+    pub fn holds(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.0
+            .iter()
+            .any(|(net, len)| net.is_ipv4() == ip.is_ipv4() && masked(ip, *len) == *net)
+    }
+}
+
+impl fmt::Display for Nets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.items().join(", "))
+    }
+}
+
+const NET: &str = "a network is an address, a '/' and the length of its prefix";
+
+fn width(ip: IpAddr) -> u32 {
+    if ip.is_ipv4() { 32 } else { 128 }
+}
+
+/// `ip` with the bits past a prefix of `len` cleared.
+fn masked(ip: IpAddr, len: u8) -> IpAddr {
+    let len = u32::from(len);
+    match ip {
+        IpAddr::V4(a) => {
+            let m = u32::MAX.checked_shl(32 - len.min(32)).unwrap_or(0);
+            IpAddr::V4((u32::from(a) & m).into())
+        }
+        IpAddr::V6(a) => {
+            let m = u128::MAX.checked_shl(128 - len.min(128)).unwrap_or(0);
+            IpAddr::V6((u128::from(a) & m).into())
+        }
+    }
+}
+
+/// `items` as `trusted_proxies` is stored: their normal form; None for
+/// no item (the setting is cleared).
+pub fn check_trusted<'a>(items: impl IntoIterator<Item = &'a str>) -> Result<Option<String>> {
+    let n = Nets::parse(items)?;
+    Ok((!n.is_empty()).then(|| n.to_string()))
+}
+
+/// The peer address of a request, as the listener gave it (none where
+/// no listener did: a test's request).
+pub fn peer_of(ext: &axum::http::Extensions) -> Option<IpAddr> {
+    ext.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip())
+}
+
+/// One hop of `X-Forwarded-For`: an address, perhaps with a port.
+fn hop(s: &str) -> Option<IpAddr> {
+    let s = s.trim();
+    s.parse::<IpAddr>()
+        .ok()
+        .or_else(|| s.parse::<SocketAddr>().ok().map(|a| a.ip()))
+        .map(|ip| ip.to_canonical())
+}
+
+/// The client address failed logins are counted by: none without
+/// `trusted` proxies; else the peer's, or, from a trusted proxy, the
+/// last hop of `X-Forwarded-For` that is not one (the first are the
+/// client's to write).
+pub fn client_addr(trusted: &Nets, peer: Option<IpAddr>, h: &HeaderMap) -> String {
+    if trusted.is_empty() {
+        return String::new();
+    }
+    let Some(mut ip) = peer.map(|p| p.to_canonical()) else {
+        return String::new();
+    };
+    if trusted.holds(ip) {
+        let hops: Vec<&str> = h
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .collect();
+        for h in hops.iter().rev() {
+            // One that is no address ends the hops told by trusted
+            // proxies: the one that told it is the client.
+            let Some(a) = hop(h) else { break };
+            ip = a;
+            if !trusted.holds(a) {
+                break;
+            }
+        }
+    }
+    ip.to_string()
+}
+
+/// The client address of a request ([`client_addr`]), for a handler
+/// that checks a password.
+pub struct ClientAddr(pub String);
+
+impl FromRequestParts<Arc<App>> for ClientAddr {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(p: &mut Parts, app: &Arc<App>) -> Result<Self, Infallible> {
+        let trusted = app.auth.trusted_proxies();
+        Ok(ClientAddr(client_addr(
+            &trusted,
+            peer_of(&p.extensions),
+            &p.headers,
+        )))
+    }
+}
+
+/// Whose failed logins a count is: a user name and a client address.
+pub(crate) type Key = (String, String);
+
+/// The key of `name`'s logins from `addr`.
+pub(crate) fn key(name: &str, addr: &str) -> Key {
+    (name.chars().take(MAX_NAME).collect(), addr.to_string())
+}
+
+/// Failed logins in a row of one key.
+struct Count {
+    failures: u32,
+    /// When the last was.
+    last: i64,
+    /// Locked until then (0: not locked).
+    until: i64,
+    /// A `login_locks` row says the lock too (an existing user's,
+    /// written): one gone says it was lifted.
+    row: bool,
+}
+
+/// Failed logins counted, by key.
+#[derive(Default)]
+pub(crate) struct Counts(Mutex<HashMap<Key, Count>>);
+
+impl Counts {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Count>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The lock on `key` at `now`: until when, and whether a row says
+    /// it too. A count whose lock ended, or idle for [`IDLE_SECS`],
+    /// starts again.
+    pub(crate) fn held(&self, key: &Key, now: i64) -> Option<(i64, bool)> {
+        let mut m = self.map();
+        let c = m.get(key)?;
+        if c.until > now {
+            return Some((c.until, c.row));
+        }
+        if c.until != 0 || c.last <= now - IDLE_SECS {
+            m.remove(key);
+        }
+        None
+    }
+
+    /// Counts a failure of `key` at `now`: the failures in a row, and
+    /// the lock on it, if any, with whether this failure started it.
+    pub(crate) fn failed(&self, key: &Key, now: i64) -> (u32, Option<(i64, bool)>) {
+        let mut m = self.map();
+        if m.len() >= MAX_COUNTS && !m.contains_key(key) {
+            m.retain(|_, c| c.until > now || c.last > now - IDLE_SECS);
+            if m.len() >= MAX_COUNTS {
+                // The oldest quarter goes, locks last.
+                let mut ages: Vec<(bool, i64)> =
+                    m.values().map(|c| (c.until > now, c.last)).collect();
+                ages.sort_unstable();
+                let cut = ages[MAX_COUNTS / 4];
+                m.retain(|_, c| (c.until > now, c.last) >= cut);
+            }
+        }
+        let c = m.entry(key.clone()).or_insert(Count {
+            failures: 0,
+            last: now,
+            until: 0,
+            row: false,
+        });
+        if (c.until != 0 && c.until <= now) || c.last <= now - IDLE_SECS {
+            (c.failures, c.until, c.row) = (0, 0, false);
+        }
+        c.failures += 1;
+        c.last = now;
+        if c.until > now {
+            return (c.failures, Some((c.until, false)));
+        }
+        if c.failures > LOCKED_AFTER {
+            (c.until, c.row) = (now + LOCK_SECS, false);
+            return (c.failures, Some((c.until, true)));
+        }
+        (c.failures, None)
+    }
+
+    /// Notes that a row says `key`'s lock until `until`.
+    pub(crate) fn written(&self, key: &Key, until: i64) {
+        if let Some(c) = self.map().get_mut(key)
+            && c.until == until
+        {
+            c.row = true;
+        }
+    }
+
+    /// Clears `key`'s count: a success, or a lock lifted.
+    pub(crate) fn clear(&self, key: &Key) {
+        self.map().remove(key);
+    }
+
+    /// Clears every count of `user`; returns the addresses of the locks
+    /// it held at `now`.
+    pub(crate) fn clear_user(&self, user: &str, now: i64) -> Vec<String> {
+        let mut locked = Vec::new();
+        self.map().retain(|(u, addr), c| {
+            if u != user {
+                return true;
+            }
+            if c.until > now {
+                locked.push(addr.clone());
+            }
+            false
+        });
+        locked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn login_lock_delays_double_to_eight_seconds() {
+        let d: Vec<u64> = (1..=12).map(|n| delay(n).as_secs()).collect();
+        assert_eq!(d, [0, 0, 1, 2, 4, 8, 8, 8, 8, 8, 8, 8]);
+        assert_eq!(delay(u32::MAX), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn login_lock_trusted_proxies_read_networks_and_addresses() {
+        let n = Nets::parse([
+            " 127.0.0.1 ",
+            "",
+            "10.0.0.0/8",
+            "fd00::/8",
+            "::ffff:192.0.2.1",
+            "::ffff:192.168.0.0/112",
+        ])
+        .unwrap();
+        let normal = "127.0.0.1, 10.0.0.0/8, fd00::/8, 192.0.2.1, 192.168.0.0/16";
+        assert_eq!(n.to_string(), normal);
+        assert!(n.holds(ip("10.1.2.3")) && n.holds(ip("::ffff:10.1.2.3")));
+        assert!(n.holds(ip("fd12::1")) && !n.holds(ip("fe80::1")));
+        assert!(!n.holds(ip("11.0.0.1")) && !n.holds(ip("127.0.0.2")));
+        for bad in [
+            "10.0.0.1/8",
+            "10.0.0.0/33",
+            "10.0.0.0/+8",
+            "proxy.lan",
+            "10.0.0.0/",
+        ] {
+            assert!(Nets::parse([bad]).is_err(), "{bad}");
+        }
+        assert_eq!(check_trusted([" ", ""]).unwrap(), None);
+    }
+
+    #[test]
+    fn login_lock_client_is_the_last_hop_not_a_trusted_proxy() {
+        let trusted = Nets::parse(["127.0.0.1", "10.0.0.0/8"]).unwrap();
+        let xff = |v: &[&str]| {
+            let mut h = HeaderMap::new();
+            for x in v {
+                h.append("x-forwarded-for", x.parse().unwrap());
+            }
+            h
+        };
+        let lo = Some(ip("127.0.0.1"));
+        let at = |peer, h: &HeaderMap| client_addr(&trusted, peer, h);
+        // The client writes the first hops: the last not trusted is it.
+        let h = xff(&["198.51.100.7, 203.0.113.9", "10.1.1.1"]);
+        assert_eq!(at(lo, &h), "203.0.113.9");
+        // No hop but trusted ones: the first that says.
+        assert_eq!(at(lo, &xff(&["10.2.2.2"])), "10.2.2.2");
+        // Words where an address goes: the proxy that passed them on.
+        assert_eq!(at(lo, &xff(&["nonsense, 10.2.2.2"])), "10.2.2.2");
+        assert_eq!(at(lo, &xff(&["[2001:db8::5]:443"])), "2001:db8::5");
+        // From a peer not trusted, its own address, whatever it says.
+        let peer = Some(ip("::ffff:192.0.2.4"));
+        assert_eq!(at(peer, &xff(&["10.2.2.2"])), "192.0.2.4");
+        assert_eq!(at(lo, &HeaderMap::new()), "127.0.0.1");
+        // Without trusted proxies (or a peer): none.
+        assert_eq!(client_addr(&Nets::default(), lo, &h), "");
+        assert_eq!(at(None, &h), "");
+    }
+
+    #[test]
+    fn login_lock_counts_lock_and_start_again() {
+        let c = Counts::default();
+        let k = key("dev", "");
+        let t = 1_000_000;
+        for n in 1..=10 {
+            assert_eq!(c.failed(&k, t), (n, None));
+        }
+        assert_eq!(c.held(&k, t), None);
+        let until = t + LOCK_SECS;
+        assert_eq!(c.failed(&k, t), (11, Some((until, true))));
+        assert_eq!(c.failed(&k, t + 1), (12, Some((until, false))));
+        assert_eq!(c.held(&k, t + 1), Some((until, false)));
+        c.written(&k, until);
+        assert_eq!(c.held(&k, until - 1), Some((until, true)));
+        // Ended, the count starts again.
+        assert_eq!(c.held(&k, until), None);
+        assert_eq!(c.failed(&k, until), (1, None));
+        // Idle as long, too; a success clears it.
+        assert_eq!(c.failed(&k, until + IDLE_SECS), (1, None));
+        c.clear(&k);
+        assert_eq!(c.failed(&k, until + IDLE_SECS), (1, None));
+        // Another address is another count; a user's go together.
+        let other = key("dev", "192.0.2.1");
+        for _ in 0..11 {
+            c.failed(&other, t);
+        }
+        assert_eq!(c.clear_user("dev", t), ["192.0.2.1"]);
+        assert_eq!(c.held(&other, t), None);
+    }
+
+    #[test]
+    fn login_lock_counts_are_bounded() {
+        let c = Counts::default();
+        let t = 1_000_000;
+        for i in 0..MAX_COUNTS {
+            c.failed(&key(&format!("u{i}"), ""), t + i as i64);
+        }
+        let locked = key("u0", "");
+        for _ in 0..11 {
+            c.failed(&locked, t);
+        }
+        c.failed(&key("one-more", ""), t + 20);
+        let left = c.map().len();
+        assert!(left <= MAX_COUNTS * 3 / 4 + 1, "{left}");
+        assert!(c.held(&locked, t + 20).is_some(), "a lock stays");
+    }
+}

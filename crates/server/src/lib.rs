@@ -54,6 +54,15 @@ pub enum Error {
     Field { field: String, message: String },
     #[error("authentication required")]
     Unauthorized,
+    /// A password that is wrong: a 401, answered once the wait the
+    /// failures before it ask for has passed
+    /// ([`auth::lockout::after_delay`]).
+    #[error("authentication required")]
+    LoginFailed(std::time::Duration),
+    /// Logins locked after too many failures: a 429 that says the
+    /// seconds left in Retry-After.
+    #[error("too many failed logins: try again in {} minutes", .0.div_ceil(60))]
+    LoginLocked(u64),
     #[error(transparent)]
     Engine(#[from] pkgpod_engine::Error),
     #[error(transparent)]
@@ -85,7 +94,8 @@ impl Error {
             }
             Error::Conflict(_) | Error::Engine(E::Conflict(_)) => StatusCode::CONFLICT,
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
-            Error::Unauthorized => StatusCode::UNAUTHORIZED,
+            Error::Unauthorized | Error::LoginFailed(_) => StatusCode::UNAUTHORIZED,
+            Error::LoginLocked(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Store(e) => e.status(),
             Error::Engine(e) if e.full() => StatusCode::INSUFFICIENT_STORAGE,
             Error::Base(e) if e.full() => StatusCode::INSUFFICIENT_STORAGE,
@@ -150,6 +160,10 @@ impl IntoResponse for Error {
                 axum::http::header::WWW_AUTHENTICATE,
                 axum::http::HeaderValue::from_static("Basic realm=\"pkgpod\""),
             );
+        }
+        if let Error::LoginLocked(secs) = self {
+            r.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, secs.into());
         }
         r
     }

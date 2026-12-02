@@ -12,6 +12,7 @@
 //! server admin's of role admin naming no repository acts as one.
 
 pub mod keys;
+pub mod lockout;
 pub mod oidc;
 pub mod rsa_key;
 pub mod seal;
@@ -19,7 +20,8 @@ pub mod usign_key;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
@@ -31,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::{Error, Result};
+use lockout::Refused;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -345,6 +348,29 @@ pub struct Auth {
     /// requests and argon2 is slow on purpose.
     verified: Mutex<HashSet<[u8; 32]>>,
     failed: Mutex<Failed>,
+    /// Failed password logins in a row, by user and client address
+    /// ([`lockout`]).
+    counts: lockout::Counts,
+    /// The proxies `trusted_proxies` lists, once read.
+    trusted: RwLock<Option<Arc<lockout::Nets>>>,
+}
+
+/// What a password check found.
+enum Checked {
+    Ok(Caller),
+    /// Logins locked until then.
+    Locked(i64),
+    /// Wrong: who `name` is for the audit ("" a user, or "unknown
+    /// users"), and whether it is a user's.
+    Wrong {
+        who: &'static str,
+        user: bool,
+    },
+}
+
+/// The seconds left of a lock until `until` at `now` (one at least).
+fn left(until: i64, now: i64) -> u64 {
+    (until - now).max(1) as u64
 }
 
 /// Failed logins by (user, who, where), each counted in an audit row.
@@ -452,6 +478,8 @@ impl Auth {
             db,
             verified: Mutex::new(HashSet::new()),
             failed: Mutex::new(HashMap::new()),
+            counts: lockout::Counts::default(),
+            trusted: RwLock::new(None),
         }
     }
 
@@ -600,40 +628,108 @@ impl Auth {
     // ---- authentication ----
 
     /// Checks a user name and password (or token), given at `surface`
-    /// (api, console, serving); a failure is logged and audited.
-    pub fn login(&self, name: &str, password: &str, surface: &'static str) -> Option<Caller> {
-        let (c, who) = self.check_login(name, password);
-        if c.is_none() {
-            self.login_failed(name, who, surface);
-        }
-        c
+    /// (api, console, serving) from client address `addr`
+    /// ([`lockout::client_addr`]); a failure is logged and audited, and
+    /// a password's counted toward a lock ([`lockout`]).
+    pub fn login(
+        &self,
+        name: &str,
+        password: &str,
+        surface: &'static str,
+        addr: &str,
+    ) -> Result<Caller, Refused> {
+        self.login_at(name, password, surface, addr, now())
     }
 
-    /// The caller, and for the audit who `name` is: "" a user, else
-    /// "unknown users" or "tokens".
-    fn check_login(&self, name: &str, password: &str) -> (Option<Caller>, &'static str) {
+    /// [`Auth::login`] at time `now`.
+    fn login_at(
+        &self,
+        name: &str,
+        password: &str,
+        surface: &'static str,
+        addr: &str,
+        now: i64,
+    ) -> Result<Caller, Refused> {
         if password.starts_with(TOKEN_PREFIX) {
-            return (self.token_login(name, password), "tokens");
+            // A token is not guessed: not counted toward a lock.
+            return self.token_login(name, password).ok_or_else(|| {
+                self.login_failed(name, "tokens", surface);
+                Refused::Wrong(Duration::ZERO)
+            });
         }
-        let row: Option<(User, String)> = match self.db.read(|c| {
-            c.query_row(
-                &format!("SELECT {USER_COLS}, password FROM users WHERE name = ?1"),
-                [name],
-                |r| Ok((row_user(r)?, r.get(5)?)),
-            )
+        let key = lockout::key(name, addr);
+        let (who, user) = match self.check_password(name, password, &key, now) {
+            Checked::Ok(c) => return Ok(c),
+            Checked::Locked(until) => return Err(Refused::Locked(left(until, now))),
+            Checked::Wrong { who, user } => (who, user),
+        };
+        self.login_failed(name, who, surface);
+        match self.counts.failed(&key, now) {
+            (n, None) => Err(Refused::Wrong(lockout::delay(n))),
+            (n, Some((until, started))) => {
+                if started {
+                    self.lock(&key, user, n, until, surface, now);
+                }
+                Err(Refused::Locked(left(until, now)))
+            }
+        }
+    }
+
+    /// A password check of `name` from the client of `key`, at `now`.
+    /// A lock is checked before the password, a cached one's too, and
+    /// again after it: a failure meanwhile may have started one.
+    fn check_password(&self, name: &str, password: &str, key: &lockout::Key, now: i64) -> Checked {
+        let held = self.counts.held(key, now);
+        // A lock no row says is the memory's alone: an unknown user's, or
+        // one whose row was not written.
+        if let Some((until, false)) = held {
+            return Checked::Locked(until);
+        }
+        let row: Option<(User, String, Option<i64>)> = match self.db.read(|c| {
+            c.prepare_cached(&format!(
+                "SELECT {USER_COLS}, password,
+                        (SELECT until FROM login_locks WHERE user = ?1 AND addr = ?2 AND until > ?3)
+                 FROM users WHERE name = ?1"
+            ))?
+            .query_row(params![name, key.1, now], |r| {
+                Ok((row_user(r)?, r.get(5)?, r.get(6)?))
+            })
             .optional()
         }) {
             Ok(r) => r,
-            Err(_) => return (None, "unknown users"),
+            Err(_) => {
+                return Checked::Wrong {
+                    who: "unknown users",
+                    user: false,
+                };
+            }
         };
-        let Some((user, hash)) = row else {
+        let Some((user, hash, locked)) = row else {
+            // A user deleted since its lock: locked as one unknown is.
+            if let Some((until, _)) = held {
+                return Checked::Locked(until);
+            }
             verify_password(password, dummy_hash());
-            return (None, "unknown users");
+            return Checked::Wrong {
+                who: "unknown users",
+                user: false,
+            };
         };
-        if user.disabled {
-            return (None, "");
+        if let Some(until) = locked {
+            return Checked::Locked(until);
         }
-        let key: [u8; 32] = {
+        if held.is_some() {
+            // Its row is gone: the lock was lifted (pkgpod admin unlock),
+            // and the count goes with it.
+            self.counts.clear(key);
+        }
+        if user.disabled {
+            return Checked::Wrong {
+                who: "",
+                user: true,
+            };
+        }
+        let digest: [u8; 32] = {
             let mut h = Sha256::new();
             for part in [name, &hash, password] {
                 h.update(part.as_bytes());
@@ -645,24 +741,126 @@ impl Auth {
             .verified
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&key);
+            .contains(&digest);
         if !seen {
             if !verify_password(password, &hash) {
-                return (None, "");
+                return Checked::Wrong {
+                    who: "",
+                    user: true,
+                };
             }
             let mut v = self.verified.lock().unwrap_or_else(|e| e.into_inner());
             if v.len() >= 4096 {
                 v.clear();
             }
-            v.insert(key);
+            v.insert(digest);
         }
-        (
-            Some(Caller {
-                user: Some(user),
-                scope: None,
-            }),
-            "",
-        )
+        if let Some((until, _)) = self.counts.held(key, now) {
+            return Checked::Locked(until);
+        }
+        self.counts.clear(key);
+        Checked::Ok(Caller {
+            user: Some(user),
+            scope: None,
+        })
+    }
+
+    /// Locks `key`'s logins until `until`, after `n` failures at
+    /// `surface`: logged, and for a `user` (an existing one: no row for
+    /// a name that is not, so that guesses do not fill the table) a
+    /// `login_locks` row, which a restart keeps, and an audit row.
+    fn lock(
+        &self,
+        key: &lockout::Key,
+        user: bool,
+        n: u32,
+        until: i64,
+        surface: &'static str,
+        now: i64,
+    ) {
+        let (name, addr) = key;
+        let from = if addr.is_empty() {
+            "every address".to_string()
+        } else {
+            addr.clone()
+        };
+        let mins = lockout::LOCK_SECS / 60;
+        tracing::warn!(
+            "logins locked for {mins} minutes: user {name:?} from {from}, {n} failures on {surface}"
+        );
+        if !user {
+            return;
+        }
+        let written = self.db.write(|tx| {
+            tx.execute("DELETE FROM login_locks WHERE until <= ?1", [now])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO login_locks (user, addr, until, failures)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![name, addr, until, n],
+            )
+        });
+        match written {
+            Ok(_) => self.counts.written(key, until),
+            Err(e) => tracing::warn!("the login lock of {name:?} is in memory alone: {e}"),
+        }
+        let detail = format!("{surface}, {n} failures, from {from}");
+        self.audit("anonymous", "login lock", name, &detail);
+    }
+
+    /// Lifts the login locks of `user`, from every address, and clears
+    /// its counts; returns how many locks there were.
+    pub fn unlock(&self, user: &str) -> Result<usize> {
+        self.user(user)?;
+        let now = now();
+        let mut addrs: Vec<String> = self.db.write(|tx| {
+            tx.execute("DELETE FROM login_locks WHERE until <= ?1", [now])?;
+            let mut st = tx.prepare("DELETE FROM login_locks WHERE user = ?1 RETURNING addr")?;
+            let v = st
+                .query_map([user], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok::<_, rusqlite::Error>(v)
+        })?;
+        addrs.extend(self.counts.clear_user(user, now));
+        addrs.sort();
+        addrs.dedup();
+        Ok(addrs.len())
+    }
+
+    /// The proxies the server setting `trusted_proxies` lists, read once
+    /// and again after [`Auth::trusted_changed`]; none for a value this
+    /// build does not read (logged).
+    pub fn trusted_proxies(&self) -> Arc<lockout::Nets> {
+        if let Some(n) = self
+            .trusted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return n.clone();
+        }
+        let n = match keys::get_setting(&self.db, lockout::TRUSTED_PROXIES) {
+            Ok(v) => v
+                .map(|v| {
+                    lockout::Nets::parse(v.split(',')).unwrap_or_else(|e| {
+                        tracing::error!("{e}: no proxy is trusted until it is set again");
+                        lockout::Nets::default()
+                    })
+                })
+                .unwrap_or_default(),
+            // Not kept: read again next time.
+            Err(e) => {
+                tracing::warn!("{}: {e}", lockout::TRUSTED_PROXIES);
+                return Arc::default();
+            }
+        };
+        let n = Arc::new(n);
+        *self.trusted.write().unwrap_or_else(|e| e.into_inner()) = Some(n.clone());
+        n
+    }
+
+    /// `trusted_proxies` was set: it is read again.
+    pub fn trusted_changed(&self) {
+        *self.trusted.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// A failed login: a warning in the log, and an audit row per user and
@@ -1341,7 +1539,7 @@ impl Auth {
 pub(crate) fn audit_kind(action: &str) -> &'static str {
     match action {
         "user create" | "user change" | "user delete" | "password" | "login" | "login failed"
-        | "logout" | "token create" | "token delete" => "user",
+        | "login lock" | "login unlock" | "logout" | "token create" | "token delete" => "user",
         "team create" | "team delete" | "team member" => "team",
         "host page" | "host page remove" => "host",
         "webhook" | "webhook remove" => "webhook",
@@ -1506,7 +1704,7 @@ mod tests {
             a.audit("admin", action, target, "");
         }
         a.audit_repo("admin", "repo delete", hello, "hello", "");
-        assert!(a.login("hello", "wrong-password", "api").is_none());
+        assert!(a.login("hello", "wrong-password", "api", "").is_err());
         let rows: Vec<(String, String, Option<i64>)> =
             a.db.read(|c| {
                 let mut st = c.prepare("SELECT action, kind, repo FROM audit ORDER BY id")?;
@@ -1560,7 +1758,7 @@ mod tests {
         a.grant("hello", "user:dev", Role::Admin).unwrap();
         a.grant("hello", "user:dev", Role::Write).unwrap();
         a.grant("hello", "team:ci", Role::Read).unwrap();
-        let dev = a.login("dev", "password2", "api").unwrap();
+        let dev = a.login("dev", "password2", "api", "").unwrap();
         assert_eq!(a.role(&dev, "hello", Private), Some(Role::Write));
         assert_eq!(a.grants(Some("hello")).unwrap().len(), 2);
         let ids: Vec<Option<i64>> =
@@ -1613,11 +1811,11 @@ mod tests {
         repo(&a, "ppa");
         a.grant("ppa", "user:dev", Role::Write).unwrap();
         a.grant("*", "team:ci", Role::Read).unwrap();
-        let dev = a.login("dev", "password2", "api").unwrap();
-        let ops = a.login("ops", "password3", "api").unwrap();
-        let root = a.login("root", "password1", "api").unwrap();
-        assert!(a.login("dev", "wrong-password", "api").is_none());
-        assert!(a.login("nobody", "password2", "api").is_none());
+        let dev = a.login("dev", "password2", "api", "").unwrap();
+        let ops = a.login("ops", "password3", "api", "").unwrap();
+        let root = a.login("root", "password1", "api", "").unwrap();
+        assert!(a.login("dev", "wrong-password", "api", "").is_err());
+        assert!(a.login("nobody", "password2", "api", "").is_err());
         assert_eq!(a.role(&dev, "ppa", Private), Some(Role::Write));
         assert_eq!(a.role(&dev, "other", Private), None);
         assert_eq!(a.role(&dev, "other", Public), Some(Role::Read));
@@ -1637,11 +1835,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(info.role, Role::Read);
-        let t = a.login("", &tok, "api").unwrap();
+        let t = a.login("", &tok, "api", "").unwrap();
         assert_eq!(a.role(&t, "ppa", Private), Some(Role::Read));
         assert_eq!(a.role(&t, "other", Public), Some(Role::Read));
         assert_eq!(a.role(&t, "other", Private), None);
-        assert!(a.login("someone-else", &tok, "api").is_none());
+        assert!(a.login("someone-else", &tok, "api", "").is_err());
         // An admin's scoped token is no server admin, nor is one that
         // writes: only one of role admin for every repository is.
         let (rt, _) = a
@@ -1708,7 +1906,7 @@ mod tests {
         a.create_user("dev", "password2", false).unwrap();
         repo(&a, "ppa");
         a.grant("ppa", "user:dev", Role::Write).unwrap();
-        let dev = a.login("dev", "password2", "api").unwrap();
+        let dev = a.login("dev", "password2", "api", "").unwrap();
         assert_eq!(a.role(&dev, "acme", Internal), Some(Role::Read));
         assert_eq!(a.role(&dev, "ppa", Internal), Some(Role::Write));
         assert_eq!(a.role(&Caller::anonymous(), "acme", Internal), None);
@@ -1830,7 +2028,7 @@ mod tests {
         assert!(a.bootstrap(&d.path().join("pw")).unwrap());
         assert!(!a.bootstrap(&d.path().join("pw")).unwrap());
         let pw = std::fs::read_to_string(d.path().join("pw")).unwrap();
-        assert!(a.login("admin", pw.trim(), "api").is_some());
+        assert!(a.login("admin", pw.trim(), "api", "").is_ok());
         assert!(a.set_flags("admin", Some(false), None).is_err());
         assert!(a.delete_user("admin").is_err());
         let u = a.user("admin").unwrap();
@@ -1865,18 +2063,18 @@ mod tests {
         let (_d, a) = auth();
         a.create_user("dev", "password2", false).unwrap();
         for _ in 0..3 {
-            assert!(a.login("dev", "wrong-password", "api").is_none());
+            assert!(a.login("dev", "wrong-password", "api", "").is_err());
         }
-        assert!(a.login("dev", "wrong-password", "console").is_none());
-        assert!(a.login("nobody", "password2", "api").is_none());
-        assert!(a.login("someone", "password2", "api").is_none());
-        assert!(a.login("dev", "pkgpod_not-a-token", "serving").is_none());
+        assert!(a.login("dev", "wrong-password", "console", "").is_err());
+        assert!(a.login("nobody", "password2", "api", "").is_err());
+        assert!(a.login("someone", "password2", "api", "").is_err());
+        assert!(a.login("dev", "pkgpod_not-a-token", "serving", "").is_err());
         // Refused without a password check, as fast as they come: the
         // count is written for the first ten, then now and then.
         for _ in 0..19 {
-            assert!(a.login("dev", "pkgpod_not-a-token", "serving").is_none());
+            assert!(a.login("dev", "pkgpod_not-a-token", "serving", "").is_err());
         }
-        assert!(a.login("dev", "password2", "api").is_some());
+        assert!(a.login("dev", "password2", "api", "").is_ok());
         let rows = || -> Vec<String> {
             a.audit_log(10)
                 .unwrap()
@@ -1906,6 +2104,115 @@ mod tests {
                 r#""dev" "api, 3 times""#,
             ]
         );
+    }
+
+    /// Password logins: answered later from the third failure in a row,
+    /// locked past ten for 15 minutes (the right password too), an
+    /// unknown name the same; a success clears the count; tokens are
+    /// not counted.
+    #[test]
+    fn login_lock_slows_then_locks() {
+        let (_d, a) = auth();
+        a.create_user("dev", "password2", false).unwrap();
+        let t = now();
+        let login =
+            |n: &str, pw: &str, addr: &str, at: i64| a.login_at(n, pw, "api", addr, at).err();
+        let wrong = |n: &str, at: i64| login(n, "wrong-password", "", at);
+        let secs = |s| Some(Refused::Wrong(Duration::from_secs(s)));
+        assert_eq!([wrong("dev", t), wrong("dev", t)], [secs(0), secs(0)]);
+        assert_eq!(wrong("dev", t), secs(1));
+        // A success clears the count.
+        assert_eq!(login("dev", "password2", "", t), None);
+        let said: Vec<_> = (0..10).map(|_| wrong("dev", t)).collect();
+        let waits = [0, 0, 1, 2, 4, 8, 8, 8, 8, 8].map(secs);
+        assert_eq!(said, waits);
+        assert_eq!(wrong("dev", t), Some(Refused::Locked(900)));
+        // Locked: the right password too, but not from elsewhere.
+        assert_eq!(
+            login("dev", "password2", "", t + 60),
+            Some(Refused::Locked(840))
+        );
+        assert_eq!(login("dev", "password2", "192.0.2.1", t + 60), None);
+        // An unknown name: the same answers.
+        let said: Vec<_> = (0..11).map(|_| wrong("nobody", t)).collect();
+        assert_eq!(said[..10], waits);
+        assert_eq!(said[10], Some(Refused::Locked(900)));
+        assert_eq!(
+            login("nobody", "password2", "", t + 1),
+            Some(Refused::Locked(899))
+        );
+        // A token is not guessed: never locked.
+        for _ in 0..20 {
+            assert_eq!(login("dev", "pkgpod_not-a-token", "192.0.2.2", t), secs(0));
+        }
+        assert_eq!(login("dev", "password2", "192.0.2.2", t), None);
+        // Over, the count starts again.
+        assert_eq!(login("dev", "password2", "", t + 900), None);
+        assert_eq!(wrong("dev", t + 900), secs(0));
+    }
+
+    /// A user's lock is a row (a name that is no user's gets none), kept
+    /// across a restart, its expired ones purged; unlock lifts it, in
+    /// another process too, and the count goes with it.
+    #[test]
+    fn login_lock_rows_and_unlock() {
+        let (_d, a) = auth();
+        a.create_user("dev", "password2", false).unwrap();
+        let t = now();
+        let lock = |a: &Auth, n: &str, addr: &str, at: i64| {
+            for _ in 0..11 {
+                let _ = a.login_at(n, "wrong-password", "api", addr, at);
+            }
+        };
+        lock(&a, "dev", "", t - 1000);
+        lock(&a, "dev", "", t);
+        lock(&a, "dev", "192.0.2.1", t);
+        lock(&a, "nobody", "", t);
+        let rows = || -> Vec<(String, String, i64, i64)> {
+            a.db.read(|c| {
+                let mut st =
+                    c.prepare("SELECT user, addr, until, failures FROM login_locks ORDER BY addr")?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+        };
+        let until = t + lockout::LOCK_SECS;
+        assert_eq!(
+            rows(),
+            [
+                ("dev".into(), "".into(), until, 11),
+                ("dev".into(), "192.0.2.1".into(), until, 11)
+            ]
+        );
+        let audited: Vec<String> = a
+            .audit_log(20)
+            .unwrap()
+            .iter()
+            .filter(|r| r["action"] == "login lock")
+            .map(|r| format!("{} {}", r["target"], r["detail"]))
+            .collect();
+        assert_eq!(
+            audited,
+            [
+                r#""dev" "api, 11 failures, from 192.0.2.1""#,
+                r#""dev" "api, 11 failures, from every address""#,
+                r#""dev" "api, 11 failures, from every address""#,
+            ]
+        );
+        // Another process (a restart) reads the rows.
+        let b = Auth::new(a.db.clone());
+        let locked = b.login_at("dev", "password2", "api", "", t + 1).err();
+        assert_eq!(locked, Some(Refused::Locked(lockout::LOCK_SECS as u64 - 1)));
+        assert!(b.login_at("nobody", "x", "api", "", t + 1).is_err());
+        // Lifted by another (pkgpod admin unlock), this one finds the
+        // row gone: the lock and its count go.
+        assert_eq!(b.unlock("dev").unwrap(), 2);
+        assert!(rows().is_empty());
+        assert!(a.login_at("dev", "password2", "api", "", t + 2).is_ok());
+        let again = a.login_at("dev", "wrong-password", "api", "", t + 2);
+        assert_eq!(again.err(), Some(Refused::Wrong(Duration::ZERO)));
+        assert!(a.unlock("nobody").is_err(), "no such user");
     }
 
     /// A count held back is written by the next failure a while later,

@@ -70,8 +70,16 @@ pub fn router(app: Arc<App>) -> Router {
 }
 
 /// The caller from a Basic `Authorization` header (anonymous without one;
-/// `Err` for wrong credentials), sent to `surface` (api or serving).
-pub fn basic_caller(app: &App, h: &HeaderMap, surface: &'static str) -> Result<Caller, Error> {
+/// `Err` for wrong credentials), sent to `surface` (api or serving) by
+/// `peer`: a password's failures are counted by the client's address
+/// ([`crate::auth::lockout`]), and their answer may have to wait
+/// ([`crate::auth::lockout::after_delay`]).
+pub fn basic_caller(
+    app: &App,
+    h: &HeaderMap,
+    surface: &'static str,
+    peer: Option<std::net::IpAddr>,
+) -> Result<Caller, Error> {
     use base64::Engine;
     let Some(v) = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
         return Ok(Caller::anonymous());
@@ -106,9 +114,8 @@ pub fn basic_caller(app: &App, h: &HeaderMap, surface: &'static str) -> Result<C
                 .map(|(u, p)| (u.to_string(), p.to_string()))
         })
         .ok_or(Error::Unauthorized)?;
-    app.auth
-        .login(&user, &pw, surface)
-        .ok_or(Error::Unauthorized)
+    let addr = crate::auth::lockout::client_addr(&app.auth.trusted_proxies(), peer, h);
+    Ok(app.auth.login(&user, &pw, surface, &addr)?)
 }
 
 /// Request path segments, percent-decoded; `None` for unsafe ones.
@@ -543,13 +550,20 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     let keyed = req.headers().contains_key(API_KEY);
     let (caller, found) = if authorized {
         let (app2, h) = (app.clone(), req.headers().clone());
+        let peer = crate::auth::lockout::peer_of(req.extensions());
         let both = tokio::task::spawn_blocking(move || {
-            let c = basic_caller(&app2, &h, "serving")?;
+            let c = basic_caller(&app2, &h, "serving", peer)?;
             let found = reaches.map(|r| repo_and_role(&app2, &c, &r));
             Ok::<_, Error>((c, found))
         });
         match both.await {
             Ok(Ok(both)) => both,
+            // Logins locked: told so, with the time left.
+            Ok(Err(e @ Error::LoginLocked(_))) => return drained(req, e.into_response()).await,
+            Ok(Err(e @ Error::LoginFailed(_))) => {
+                crate::auth::lockout::after_delay(e).await;
+                return drained(req, deny(&Caller::anonymous())).await;
+            }
             _ => return drained(req, deny(&Caller::anonymous())).await,
         }
     } else {

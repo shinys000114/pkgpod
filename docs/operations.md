@@ -154,7 +154,8 @@ set): one that writes at most, or with `--admin` one of role admin,
 as an admin's commands need (a server admin's acts as one, a
 repository admin's changes its repositories' settings and grants);
 either lasts 90 days. `pkgpod admin password <user>` sets a password
-on the database and deletes the user's tokens unless `--keep-tokens`.
+on the database and deletes the user's tokens unless `--keep-tokens`;
+`pkgpod admin unlock <user>` lifts its login locks (see Security notes).
 
 ### API errors
 
@@ -274,6 +275,12 @@ repository itself.
 - Pass `X-Forwarded-Proto`: the console marks its cookie `Secure` when
   it is `https`, and URLs of repositories without an address take their
   scheme from it.
+- Pass `X-Forwarded-For` and list the proxy in the server setting
+  `trusted_proxies`: failed password logins are then counted, and
+  locked, by the client's address. Without it every request comes from
+  the proxy, so pkgpod counts a user's failures from every address at
+  once, and one client guessing wrong ten times locks that user out for
+  everyone for 15 minutes (see Security notes).
 - Pass the path unchanged (no prefix stripped), and the whole host when
   OCI, Terraform or badges are used: those are at the host's root.
 - Uploads may be up to 8 GiB; raise the proxy's limit on request bodies.
@@ -286,8 +293,9 @@ repository itself.
 - A job's log in the console streams (Server-Sent Events,
   `/jobs/<id>/stream`): do not buffer the console's responses.
 
-Caddy (it passes `Host` and sets `X-Forwarded-Proto` by default, has no
-limit on bodies and flushes event streams):
+Caddy (it passes `Host`, and sets `X-Forwarded-Proto` and
+`X-Forwarded-For` by default, has no limit on bodies and flushes event
+streams):
 
 ```
 apt.example.org, npm.example.org {
@@ -298,6 +306,19 @@ pkgpod.example.org {
 	reverse_proxy 127.0.0.1:8090
 }
 ```
+
+```sh
+pkgpod settings --trusted-proxies 127.0.0.1   # Caddy on the same machine
+```
+
+`trusted_proxies` takes addresses and networks (`127.0.0.1`,
+`10.0.0.0/8`, `::1`), comma-separated; `''` clears it. From a peer it
+lists, the client is the last address of `X-Forwarded-For` that it does
+not list (the first ones are the client's to write), so list every
+proxy between the clients and pkgpod: with a CDN in front of Caddy, its
+networks too, unless Caddy itself takes the client's address from the
+CDN (its `trusted_proxies`). A peer it does not list is the client
+itself, whatever it sends.
 
 nginx:
 
@@ -313,6 +334,7 @@ server {
         proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_request_buffering off;
     }
 }
@@ -1125,6 +1147,22 @@ has what failed, with its path. An API error's `id` is in its log line
   recognises one by the pattern `pkgpod_[0-9A-Za-z]{36}` and checks its
   last six characters offline; the server refuses a token that fails
   the check (a typo) before it reads the database, as a failed login.
+- Password logins (the console's, and a password in HTTP Basic on the
+  API and the serving listeners) are counted when they fail, by user
+  and client address: from the third wrong one in a row the answer
+  waits a second, doubling up to 8; after more than ten that user's
+  password logins from that address are locked for 15 minutes, answered
+  429 with `Retry-After`, the right password too. A name that is no
+  user's gets the same answers. A success clears the count; tokens are
+  never counted or locked, so a user's CI and clients with tokens go on
+  working. The client address is the peer's, or behind a proxy that
+  `trusted_proxies` lists the one it passes in `X-Forwarded-For` (see
+  Behind a reverse proxy); without that setting the count and the lock
+  are the user's from every address, and one client locks the user out
+  for everyone. A lock is in the audit log (`login lock`) and kept
+  across a restart; `pkgpod admin unlock <user>` on the server's
+  machine, or a server admin's `DELETE /api/v1/users/<user>/locks`,
+  lifts it.
 - A badge token shows an internal or private repository's badges and
   nothing else.
 - On the API and the serving listeners, writes a browser sends from

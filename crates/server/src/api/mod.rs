@@ -14,6 +14,7 @@
 //! /api/v1/plans/<id>/apply` applies it if the repository has not
 //! changed meanwhile.
 
+pub mod logins;
 pub mod openapi;
 pub mod secrets;
 pub(crate) mod trust;
@@ -34,6 +35,7 @@ use pkgpod_engine::{Kind, NewRepo, Outcome, Plan, RepoInfo, Trust, Upload};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth::lockout::ClientAddr;
 use crate::auth::{Caller, Role, TokenKind};
 use crate::{App, Error, Result};
 
@@ -88,10 +90,15 @@ impl FromRequestParts<Arc<App>> for Who {
         if p.headers.contains_key(header::AUTHORIZATION) {
             let app = app.clone();
             let h = p.headers.clone();
-            let c =
-                tokio::task::spawn_blocking(move || crate::serving::basic_caller(&app, &h, "api"))
-                    .await??;
-            return Ok(Who(c));
+            let peer = crate::auth::lockout::peer_of(&p.extensions);
+            let c = tokio::task::spawn_blocking(move || {
+                crate::serving::basic_caller(&app, &h, "api", peer)
+            })
+            .await?;
+            return match c {
+                Ok(c) => Ok(Who(c)),
+                Err(e) => Err(crate::auth::lockout::after_delay(e).await),
+            };
         }
         if let Some(sid) = cookie(&p.headers, SESSION_COOKIE)
             && let Some((user, csrf)) = app.auth.session(&sid)
@@ -498,6 +505,7 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/users/{user}",
             axum::routing::patch(user_patch).delete(user_delete),
         )
+        .route("/api/v1/users/{user}/locks", delete(logins::user_unlock))
         .route("/api/v1/teams", get(teams).post(team_create))
         .route("/api/v1/teams/{team}", delete(team_delete))
         .route(
@@ -924,6 +932,7 @@ fn settings_json(app: &App) -> Value {
         "ci_action": crate::ops::cli_dl::ci_action(app),
         "upstream_allow": egress.allow().items(),
         "egress_proxy": egress.proxy().map(ToString::to_string),
+        "trusted_proxies": app.auth.trusted_proxies().items(),
     })
 }
 
@@ -978,6 +987,9 @@ pub(crate) struct SettingsReq {
     /// "" clears it.
     #[serde(default)]
     pub(crate) egress_proxy: Option<String>,
+    /// No item clears it.
+    #[serde(default)]
+    pub(crate) trusted_proxies: Option<Vec<String>>,
 }
 
 pub(crate) async fn settings_patch(
@@ -1055,6 +1067,12 @@ pub(crate) async fn settings_patch(
                 .map_err(at_field("upstream_allow"))?;
             set.push((name, format!("{name}={}", v.as_deref().unwrap_or("")), v));
         }
+        if let Some(items) = &req.trusted_proxies {
+            let name = crate::auth::lockout::TRUSTED_PROXIES;
+            let v = crate::auth::lockout::check_trusted(items.iter().map(String::as_str))
+                .map_err(at_field("trusted_proxies"))?;
+            set.push((name, format!("{name}={}", v.as_deref().unwrap_or("")), v));
+        }
         if let Some(p) = req.schedules_paused {
             set.push((
                 crate::jobs::PAUSE_SETTING,
@@ -1074,6 +1092,9 @@ pub(crate) async fn settings_patch(
         }
         if req.upstream_allow.is_some() || req.egress_proxy.is_some() {
             app.egress_changed()?;
+        }
+        if req.trusted_proxies.is_some() {
+            app.auth.trusted_changed();
         }
         if let Some(d) = req.downloads_days {
             crate::serving::stats::days_changed(app, old_days, d)?;
@@ -2008,18 +2029,24 @@ pub(crate) struct PasswordReq {
 pub(crate) async fn my_password(
     State(app): St,
     Who(c): Who,
+    ClientAddr(addr): ClientAddr,
     Json(req): Json<PasswordReq>,
 ) -> Result<StatusCode> {
     let name = app.require_user(&c)?.name.clone();
-    blocking(&app, move |app| {
-        if app
-            .auth
-            .login(&name, &req.old, "api")
-            .filter(|x| x.scope.is_none())
-            .is_none()
-        {
+    // The current password is a password login's: counted, and locked
+    // as one is ([`crate::auth::lockout`]).
+    let (n2, old) = (name.clone(), req.old.clone());
+    let checked = blocking(&app, move |app| Ok(app.auth.login(&n2, &old, "api", &addr))).await?;
+    match checked {
+        Ok(x) if x.scope.is_none() => {}
+        Err(r @ crate::auth::lockout::Refused::Locked(_)) => return Err(r.into()),
+        Err(crate::auth::lockout::Refused::Wrong(d)) => {
+            tokio::time::sleep(d).await;
             return Err(Error::Forbidden("the current password is wrong".into()));
         }
+        Ok(_) => return Err(Error::Forbidden("the current password is wrong".into())),
+    }
+    blocking(&app, move |app| {
         let n = app.auth.set_password(&name, &req.new, req.revoke_tokens)?;
         app.auth.audit(&name, "password", &name, &tokens_gone(n));
         Ok(StatusCode::NO_CONTENT)
