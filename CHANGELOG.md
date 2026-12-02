@@ -210,7 +210,8 @@ to, another is refused as it is set (403), and such an import fails
 before anything is fetched. One a server admin set may be on an
 internal network (the loopback, private networks), on its own host
 only: the URLs a proxy's documents name and the hosts redirects go to
-are held to public reach. A cloud metadata service is reached only
+are held to public reach (an OIDC issuer's key set too, off the
+issuer's own origin). A cloud metadata service is reached only
 where `upstream_allow` lists its own address. A name is checked by the
 addresses it resolves to as each connection is made; redirects stop
 after five and never go from https to http. Whether a server admin set

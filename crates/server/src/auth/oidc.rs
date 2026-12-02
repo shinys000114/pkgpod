@@ -374,14 +374,15 @@ pub struct Verifier {
     seen: Mutex<HashMap<String, i64>>,
 }
 
-/// The client issuers are asked by: the server's Egress, at the reach
-/// of a server admin's address (trust rules are theirs to set), held to
-/// what that reaches still (no cloud metadata service, say).
-fn client(egress: &Egress) -> std::result::Result<Client, String> {
+/// A client issuers are asked by at `scope`: the server's Egress, held
+/// to what that reaches (no cloud metadata service, say). An issuer is
+/// a server admin's address (trust rules are theirs to set), asked at
+/// [`Scope::Admin`].
+fn client(egress: &Egress, scope: Scope) -> std::result::Result<Client, String> {
     let opts =
         Options::new(format!("pkgpod/{}", pkgpod_base::version())).timeout(Duration::from_secs(10));
     egress
-        .client(Scope::Admin, &opts)
+        .client(scope, &opts)
         .map_err(|e| format!("an HTTP client: {e}"))
 }
 
@@ -429,18 +430,27 @@ async fn fetch_json(client: &Client, url: &str) -> std::result::Result<Value, St
 }
 
 /// An issuer's keys, from the key set its discovery document names,
-/// asked for through `egress`.
+/// asked for through `egress`. That address is the document's: it is
+/// asked at the issuer's reach on the issuer's own origin, and at
+/// public reach elsewhere, as the URLs a proxy's documents name are.
 async fn fetch_keys(egress: &Egress, issuer: &str) -> std::result::Result<Vec<Jwk>, String> {
-    let client = client(egress)?;
+    let own = named(issuer)?.origin();
+    let admin = client(egress, Scope::Admin)?;
     let doc = fetch_json(
-        &client,
+        &admin,
         &format!("{issuer}/.well-known/openid-configuration"),
     )
     .await?;
     let uri = doc["jwks_uri"]
         .as_str()
         .ok_or("no jwks_uri in its discovery document")?;
-    let set = fetch_json(&client, uri)
+    let at = named(uri).map_err(|e| format!("jwks_uri: {e}"))?;
+    let keys = if at.origin() == own {
+        admin
+    } else {
+        client(egress, Scope::Public)?
+    };
+    let set = fetch_json(&keys, uri)
         .await
         .map_err(|e| format!("jwks_uri: {e}"))?;
     Ok(serde_json::from_value(set["keys"].clone()).unwrap_or_default())
@@ -1142,6 +1152,70 @@ mod tests {
             e.contains("jwks_uri: http://keys.example.org/keys: an https address"),
             "{e}"
         );
+    }
+
+    /// The key set's address is the issuer's document's: off the
+    /// issuer's own origin (another port on its host too) it is asked
+    /// at public reach, so an internal one is refused unless
+    /// upstream_allow lists it; on that origin it is asked as the issuer
+    /// is.
+    #[tokio::test]
+    async fn egress_oidc_jwks_uri_elsewhere_is_at_public_reach() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// Answers every request with `body`, counting them.
+        fn serve(l: std::net::TcpListener, body: String, asked: Arc<AtomicUsize>) {
+            std::thread::spawn(move || {
+                for conn in l.incoming() {
+                    let Ok(mut conn) = conn else { continue };
+                    let mut r = BufReader::new(conn.try_clone().unwrap());
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                    }
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+        }
+        let (l, k) = (
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        );
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let keys = format!("http://127.0.0.1:{}/keys", k.local_addr().unwrap().port());
+        let iss = testutil::Issuer::new(&url);
+        let doc = json!({"issuer": url, "jwks_uri": keys}).to_string();
+        let (by_doc, by_keys) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        serve(l, doc, by_doc.clone());
+        serve(k, iss.jwks().to_string(), by_keys.clone());
+        let t = iss.token(json!({"aud": "pkgpod"}));
+        let issuers = std::slice::from_ref(&url);
+        let egress = Egress::new(pkgpod_net::Allow::default(), None);
+        let e = Verifier::default()
+            .verify(&egress, &t, issuers)
+            .await
+            .unwrap_err()
+            .to_string();
+        let why =
+            "jwks_uri: 127.0.0.1: an internal address is for server admins (or upstream_allow)";
+        assert!(e.ends_with(why), "{e}");
+        assert_eq!(by_doc.load(Ordering::SeqCst), 1);
+        assert_eq!(by_keys.load(Ordering::SeqCst), 0);
+        // Listed, it is asked.
+        let allow = pkgpod_net::Allow::parse(["127.0.0.1"]).unwrap();
+        let egress = Egress::new(allow, None);
+        Verifier::default()
+            .verify(&egress, &t, issuers)
+            .await
+            .unwrap();
+        assert_eq!(by_keys.load(Ordering::SeqCst), 1);
     }
 
     /// Keys kept fresh are used while their issuer is asked (for a key

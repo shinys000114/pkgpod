@@ -361,7 +361,10 @@ over http(s) and rsync:
   `RSYNC_PASSWORD` of the server's reaches it, so a daemon that asks
   for a password is not given one.
 - Webhooks and OIDC issuers are a server admin's: they reach internal
-  addresses, a cloud metadata service only where it is listed.
+  addresses, a cloud metadata service only where it is listed. The key
+  set an issuer's document names (`jwks_uri`) is fetched so only on
+  the issuer's own origin (scheme, host and port); elsewhere it reaches
+  global addresses and what `upstream_allow` lists.
 - An import reaches as who started it: a server admin's reaches
   internal addresses from its source's host (and may read a directory
   on the server); anyone else's reaches global addresses and what
