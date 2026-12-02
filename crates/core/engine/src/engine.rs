@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::format::{Cx, Format, PublishCx, RepoInfo, Signer, Upload};
-use crate::group::{self, Listed};
+use crate::group::{self, Leave, Left, Listed};
 use crate::settings::{self, Addresses, Field};
 use crate::tree::{self, Change, Edit, Entry, Objects};
 use crate::{Error, Kind, Result, check_label, check_name};
@@ -535,8 +535,23 @@ impl Engine {
     /// Changes settings: fields in `patch` replace the stored ones. The
     /// addresses fetched from are trusted after as `trust` says, written
     /// with the settings: no fetch sees a new address with the trust of
-    /// the one before.
+    /// the one before. A group keeps the names of a member it takes out
+    /// ([`Leave::Keep`]).
     pub fn update_settings_as(&self, name: &str, patch: &Value, trust: Trust) -> Result<RepoInfo> {
+        self.update_settings_leaving(name, patch, trust, Leave::Keep)
+    }
+
+    /// [`Engine::update_settings_as`], where a member a group's change
+    /// takes out leaves the group as `leave` says: by default the group
+    /// keeps the names it held, copied under the group's id with the
+    /// settings, so none of them comes from the group's proxies after.
+    pub fn update_settings_leaving(
+        &self,
+        name: &str,
+        patch: &Value,
+        trust: Trust,
+        leave: Leave,
+    ) -> Result<RepoInfo> {
         let r = self.repo(name)?;
         let fields = self.fields(&r.format, r.kind)?;
         mirror_only(&fields, r.kind, patch)?;
@@ -574,6 +589,10 @@ impl Engine {
                 )?;
             }
             let address_changed = fields.iter().any(|f| fetched_from(f) && changed(f));
+            // Members taken out, as the stored list had them.
+            if r.kind == Kind::Group {
+                group::taken_out(tx, r.id, &was, &s, leave)?;
+            }
             tx.execute(
                 "UPDATE repos SET settings = ?1, addr_trusted = ?2 WHERE id = ?3",
                 params![s.to_string(), trust.after(address_changed, trusted), r.id],
@@ -583,17 +602,42 @@ impl Engine {
         self.repo(name)
     }
 
-    /// Deletes a repository and its versions; its blobs go at the next GC.
-    pub fn delete_repo(&self, name: &str) -> Result<()> {
+    /// Deletes a repository and its versions; its blobs go at the next
+    /// GC. It leaves every group that lists it, each keeping the names
+    /// it held ([`Engine::delete_repo_leaving`]).
+    pub fn delete_repo(&self, name: &str) -> Result<Vec<Left>> {
+        self.delete_repo_leaving(name, Leave::Keep)
+    }
+
+    /// Deletes a repository and its versions, as [`Engine::delete_repo`].
+    /// In the same transaction, before its rows go, it is taken out of
+    /// every group that lists it, each group keeping the names it held
+    /// (copied under the group's id) unless `leave` releases them; the
+    /// groups it left are returned.
+    pub fn delete_repo_leaving(&self, name: &str, leave: Leave) -> Result<Vec<Left>> {
         let r = self.repo(name)?;
         let l = self.lock(r.id);
         let _g = l.lock().unwrap_or_else(|e| e.into_inner());
-        self.db.write(|tx| {
+        let left = self.db.write(|tx| {
+            let left = group::leave_all(tx, &r.name, leave)?;
             tx.execute("DELETE FROM labels WHERE repo = ?1", [r.id])?;
-            tx.execute("DELETE FROM repos WHERE id = ?1", [r.id])
+            tx.execute("DELETE FROM repos WHERE id = ?1", [r.id])?;
+            Ok::<_, Error>(left)
         })?;
         self.bump();
-        Ok(())
+        Ok(left)
+    }
+
+    /// Takes `member` out of every group that lists it, each keeping
+    /// what `leave` says of it, in one transaction; the groups it left.
+    /// A repository's delete does so itself: this is for a name no
+    /// repository has, which a group taken in from a dump may list.
+    pub fn leave_groups(&self, member: &str, leave: Leave) -> Result<Vec<Left>> {
+        let left = self.db.write(|tx| group::leave_all(tx, member, leave))?;
+        if !left.is_empty() {
+            self.bump();
+        }
+        Ok(left)
     }
 
     // ---- versions ----

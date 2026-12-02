@@ -23,7 +23,7 @@ mod gc;
 pub use engine::{CatalogRow, Engine, Found, NewRepo, Outcome, Plan, Trust, Version};
 pub use format::{Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload};
 pub use gc::{GRACE, GcReport};
-pub use group::{Listed, read_members};
+pub use group::{Leave, Left, Listed, read_members};
 pub use tree::{Change, Edit, Entry, Objects};
 
 use serde::{Deserialize, Serialize};

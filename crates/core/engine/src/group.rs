@@ -9,12 +9,106 @@
 //! the console, which go through it), `admin import` and the server's
 //! own changes (a member deleted leaves its groups) agree. Who may add
 //! which member is the API's to check, before this.
+//!
+//! A member that leaves a group, taken out by a change of the group's
+//! settings or deleted, leaves the names it held with the group
+//! ([`Leave`]), in the transaction that takes it out: whoever changes
+//! the list, the API, `admin import` or a delete.
 
+use rusqlite::{Transaction, params};
 use serde_json::Value;
 
 use crate::engine::Engine;
 use crate::format::RepoInfo;
 use crate::{Error, Kind, Result};
+
+/// What a group keeps of a member that leaves it, taken out by a change
+/// of its settings or deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Leave {
+    /// The names it has held (a hosted member's `names` rows), copied
+    /// under the group's id, `origin` the member's name: the group
+    /// holds them as the member did.
+    #[default]
+    Keep,
+    /// Nothing: the names it held are released for the group
+    /// (`--release`).
+    Release,
+}
+
+/// A group a deleted repository left ([`Engine::delete_repo_leaving`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    pub id: i64,
+    pub name: String,
+}
+
+/// Copies the names repository `member` (by its name, its row still
+/// there) has held under group `group`'s id, `origin` its name; a name
+/// the group holds already keeps the row it has.
+fn keep_names(tx: &Transaction, group: i64, member: &str) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT OR IGNORE INTO names (repo, name, first, origin)
+         SELECT ?1, n.name, n.first, r.name FROM names n JOIN repos r ON r.id = n.repo
+         WHERE r.name = ?2",
+        params![group, member],
+    )
+}
+
+/// What group `group` (its id) keeps of the members a change of its
+/// settings from `was` (as stored) to `now` takes out, as `leave` says.
+pub(crate) fn taken_out(
+    tx: &Transaction,
+    group: i64,
+    was: &Value,
+    now: &Value,
+    leave: Leave,
+) -> rusqlite::Result<()> {
+    if leave == Leave::Release {
+        return Ok(());
+    }
+    let now = listed(now);
+    for m in listed(was).iter().filter(|m| !now.contains(m)) {
+        keep_names(tx, group, m)?;
+    }
+    Ok(())
+}
+
+/// Takes repository `member` out of every group that lists it (of any
+/// format: one taken in from a dump may), each keeping what `leave`
+/// says, in `tx`; the groups it left.
+pub(crate) fn leave_all(
+    tx: &Transaction,
+    member: &str,
+    leave: Leave,
+) -> rusqlite::Result<Vec<Left>> {
+    let groups: Vec<(i64, String, String)> = tx
+        .prepare("SELECT id, name, settings FROM repos WHERE kind = 'group' ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut left = Vec::new();
+    for (id, name, settings) in groups {
+        let mut s: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
+        let members = listed(&s);
+        let Some(o) = s.as_object_mut() else {
+            continue;
+        };
+        if !members.iter().any(|m| m == member) {
+            continue;
+        }
+        if leave == Leave::Keep {
+            keep_names(tx, id, member)?;
+        }
+        let kept: Vec<String> = members.into_iter().filter(|m| m != member).collect();
+        o.insert("members".into(), Value::from(kept));
+        tx.execute(
+            "UPDATE repos SET settings = ?1 WHERE id = ?2",
+            params![s.to_string(), id],
+        )?;
+        left.push(Left { id, name });
+    }
+    Ok(left)
+}
 
 /// What a list of members [`Engine::check_group`] checks is.
 #[derive(Debug, Clone, Copy)]

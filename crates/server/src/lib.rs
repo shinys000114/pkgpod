@@ -28,7 +28,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use pkgpod_base::db::Db;
-use pkgpod_engine::{Engine, Kind, Plan, RepoInfo, Version};
+use pkgpod_engine::{Engine, Kind, Leave, Plan, RepoInfo, Version};
 
 use crate::auth::keys::Keys;
 use crate::auth::{Auth, oidc};
@@ -592,7 +592,9 @@ impl App {
     /// after. A drop that fails is logged: the next making of the name
     /// does it. A tree removed is set aside at once and removed once
     /// repositories may be made and deleted again: none waits for a
-    /// removal of terabytes.
+    /// removal of terabytes. The engine takes it out of every group
+    /// that lists it as it deletes it, each group keeping the names it
+    /// held; each group's "repo settings" audit row says so.
     pub fn delete_repo(&self, repo: &str, actor: &str, remove_tree: bool) -> Result<()> {
         self.delete_repo_then(repo, actor, remove_tree, remove_set_aside)
     }
@@ -618,7 +620,10 @@ impl App {
             let r = self.engine.repo(repo)?;
             // Its jobs go with it; their logs after it.
             let jobs = jobs::ids_of(self, r.id).unwrap_or_default();
-            self.engine.delete_repo(repo)?;
+            for g in self.engine.delete_repo(repo)? {
+                self.auth
+                    .audit_repo(actor, "repo settings", g.id, &g.name, &member_deleted(repo));
+            }
             // Its fetches stop, and nothing of them is left for one made
             // again under its id.
             self.fetch.forget_repo(r.id);
@@ -670,10 +675,12 @@ impl App {
     }
 
     /// Drops what is kept by repository name `repo` outside the engine:
-    /// its place in publisher trust rules and in groups, its downloads
-    /// and badge token. Each is tried, a failure logged; the first is
-    /// returned. (What is kept by its id, its grants, jobs and the
-    /// formats' state, goes with its row.)
+    /// its place in publisher trust rules and in groups (a delete takes
+    /// it out of its groups itself; a group taken in from a dump may
+    /// list a name no repository has), its downloads and badge token.
+    /// Each is tried, a failure logged; the first is returned. (What is
+    /// kept by its id, its grants, jobs and the formats' state, goes
+    /// with its row.)
     fn forget_name(&self, repo: &str, actor: &str) -> Result<()> {
         let dropped = [
             ("place in trust rules", oidc::forget_repo(self, repo)),
@@ -693,15 +700,9 @@ impl App {
 
     /// Takes `repo` out of every group that lists it.
     fn leave_groups(&self, repo: &str, actor: &str) -> Result<()> {
-        for g in self.engine.repos()? {
-            let ms = g.setting_list("members");
-            if g.kind == Kind::Group && ms.iter().any(|m| m == repo) {
-                let left: Vec<String> = ms.into_iter().filter(|m| m != repo).collect();
-                self.engine
-                    .update_settings(&g.name, &serde_json::json!({"members": left}))?;
-                self.auth
-                    .audit_repo(actor, "repo settings", g.id, &g.name, &member_deleted(repo));
-            }
+        for g in self.engine.leave_groups(repo, Leave::Keep)? {
+            self.auth
+                .audit_repo(actor, "repo settings", g.id, &g.name, &member_deleted(repo));
         }
         Ok(())
     }

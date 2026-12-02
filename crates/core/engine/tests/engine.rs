@@ -1737,3 +1737,116 @@ fn names_a_hosted_repository_keeps_every_name_it_held() {
     e.create_repo(m, "test").unwrap();
     assert!(held(&e, "px").is_empty() && held(&e, "m").is_empty());
 }
+
+/// A member a change of a group's settings takes out leaves the names
+/// it held with the group: copied under the group's id, `origin` its
+/// name, its first time kept, in the change. One taken out with
+/// Leave::Release leaves none, nor does a member that held none (a
+/// proxy). A name the group holds already keeps the row it has; the
+/// member keeps its own.
+#[test]
+fn names_a_member_taken_out_leaves_its_names_with_the_group() {
+    let (_d, e) = group_engine();
+    upload(&e, "h", "a/hello_1.0", "hello");
+    upload(&e, "h2", "a/acme_1.0", "acme");
+    upload(&e, "h2", "a/Hello_2.0", "hello 2");
+    group(&e, "g", &["h", "h2", "px"]).unwrap();
+    assert!(held(&e, "g").is_empty());
+    let of_h = names(&e, "h");
+    e.update_settings("g", &json!({"members": ["h2", "px"]}))
+        .unwrap();
+    assert_eq!(members(&e, "g"), ["h2", "px"]);
+    assert_eq!(
+        names(&e, "g"),
+        [("hello".to_string(), of_h[0].1, "h".to_string())]
+    );
+    assert_eq!(names(&e, "h"), of_h);
+    // Released: h2's names stay h2's alone; the proxy held none.
+    e.update_settings_leaving(
+        "g",
+        &json!({"members": []}),
+        Trust::Other,
+        pkgpod_engine::Leave::Release,
+    )
+    .unwrap();
+    assert!(members(&e, "g").is_empty());
+    assert_eq!(held(&e, "g"), ["hello"]);
+    // h2 added and taken out again: its acme comes, its hello is the
+    // group's already (from h).
+    e.update_settings("g", &json!({"members": ["h2"]})).unwrap();
+    e.update_settings("g", &json!({"members": []})).unwrap();
+    assert_eq!(
+        names(&e, "g")
+            .into_iter()
+            .map(|n| (n.0, n.2))
+            .collect::<Vec<_>>(),
+        [("acme".into(), "h2".into()), ("hello".into(), "h".into())]
+    );
+    // Another setting changed, or members moved, takes out none.
+    e.update_settings("g0", &json!({"members": ["h"], "description": "hi"}))
+        .unwrap();
+    assert!(held(&e, "g0").is_empty());
+}
+
+/// A deleted repository leaves every group that lists it in its delete,
+/// each group keeping the names it held, and the groups it left are
+/// returned; with Leave::Release they keep none. What the group holds
+/// goes with the group. A name no repository has, which a group taken
+/// in from a dump may list, leaves the groups that list it too.
+#[test]
+fn names_a_deleted_member_leaves_its_names_with_each_group() {
+    let (_d, e) = group_engine();
+    upload(&e, "h", "a/hello_1.0", "hello");
+    upload(&e, "h2", "a/acme_1.0", "acme");
+    group(&e, "g1", &["h", "h2", "px"]).unwrap();
+    group(&e, "g2", &["h2", "h"]).unwrap();
+    let left: Vec<String> = e
+        .delete_repo("h")
+        .unwrap()
+        .into_iter()
+        .map(|l| l.name)
+        .collect();
+    assert_eq!(left, ["g0", "g1", "g2"]);
+    assert!(e.repo("h").is_err());
+    assert!(members(&e, "g0").is_empty());
+    assert_eq!(members(&e, "g1"), ["h2", "px"]);
+    assert_eq!(members(&e, "g2"), ["h2"]);
+    for g in ["g0", "g1", "g2"] {
+        let n = names(&e, g);
+        assert_eq!(n.len(), 1, "{g}: {n:?}");
+        assert_eq!((n[0].0.as_str(), n[0].2.as_str()), ("hello", "h"), "{g}");
+    }
+    let left = e
+        .delete_repo_leaving("h2", pkgpod_engine::Leave::Release)
+        .unwrap();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert_eq!(members(&e, "g1"), ["px"]);
+    assert_eq!(held(&e, "g1"), ["hello"]);
+    // Deleted, a group's names go with it.
+    let id = e.repo("g1").unwrap().id;
+    e.delete_repo("g1").unwrap();
+    let rows: i64 = e
+        .db()
+        .read(|c| {
+            c.query_row("SELECT count(*) FROM names WHERE repo = ?1", [id], |r| {
+                r.get(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(rows, 0);
+    // A name no repository has leaves a group taken in with it.
+    let n = new_repo("gi", "toy", Kind::Group, json!({"members": ["gone", "px"]}));
+    e.create_repo_imported(n, "import").unwrap();
+    let left = e.leave_groups("gone", pkgpod_engine::Leave::Keep).unwrap();
+    assert_eq!(
+        left.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        ["gi"]
+    );
+    assert_eq!(members(&e, "gi"), ["px"]);
+    assert!(held(&e, "gi").is_empty());
+    assert!(
+        e.leave_groups("gone", pkgpod_engine::Leave::Keep)
+            .unwrap()
+            .is_empty()
+    );
+}
