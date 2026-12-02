@@ -237,20 +237,35 @@ impl Spec {
     }
 }
 
-/// Reads a gem: a tar whose metadata.gz is the gemspec in YAML.
+/// Whether `v` is a version as Gem::Version writes it: a number, then
+/// dot-separated runs of letters and digits. A `-` is not one (gem
+/// writes 1.0-beta as 1.0.pre.beta), and would make a version's file
+/// name another's with a platform.
+fn version_ok(v: &str) -> bool {
+    v.starts_with(|c: char| c.is_ascii_digit())
+        && v.split('.')
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Reads a gem: a tar whose metadata.gz is the gemspec in YAML. The tar
+/// is read to its end, so a gem cut short in a file past its metadata
+/// is refused, not taken in and served cut; metadata over its limit is
+/// refused, not read cut to it.
 pub fn read_gem(data: &[u8]) -> Result<Spec> {
     let mut ar = tar::Archive::new(data);
     let mut meta = None;
     for f in ar.entries().map_err(|e| invalid(format!("the gem: {e}")))? {
         let f = f.map_err(|e| invalid(format!("the gem: {e}")))?;
-        if f.path().is_ok_and(|p| p.as_os_str() == "metadata.gz") {
+        if meta.is_none() && f.path().is_ok_and(|p| p.as_os_str() == "metadata.gz") {
             let mut text = String::new();
             flate2::read::GzDecoder::new(f)
-                .take(MAX_META)
+                .take(MAX_META + 1)
                 .read_to_string(&mut text)
                 .map_err(|e| invalid(format!("the gem's metadata: {e}")))?;
+            if text.len() as u64 > MAX_META {
+                return Err(invalid("the gem's metadata is over 4 MiB unpacked"));
+            }
             meta = Some(text);
-            break;
         }
     }
     let text = meta.ok_or_else(|| invalid("the gem has no metadata.gz"))?;
@@ -284,6 +299,9 @@ pub fn read_gem(data: &[u8]) -> Result<Spec> {
                 "the gem's {what} {v:?} cannot be a file name"
             )));
         }
+    }
+    if !version_ok(&version) {
+        return Err(invalid(format!("{version:?} is not a gem version")));
     }
     // The day of `date: 2026-11-24 00:00:00.000000000 Z`.
     let date = {
@@ -583,6 +601,21 @@ impl Format for Gems {
                 spec.full_version()
             )));
         }
+        // Nor another spelling of a version there (1.0 of 1.0.0): to gem
+        // and bundler they are one.
+        for (_, e) in e.walk(&spec.name)? {
+            if let Entry::Blob { meta, .. } = e
+                && meta["platform"] == spec.platform.as_str()
+                && let Some(v) = meta["version"].as_str()
+                && version_cmp(v, &spec.version).is_eq()
+            {
+                return Err(Error::Conflict(format!(
+                    "Repushing of gem versions is not allowed: {} {} is already here as {v}",
+                    spec.name,
+                    spec.full_version()
+                )));
+            }
+        }
         let (quick, _) = cx.store.put_bytes(&spec.quick())?;
         e.put(
             &path,
@@ -776,6 +809,38 @@ mod tests {
         assert!(latest.starts_with(b"\x04\x08[\x06[\x08"), "{latest:?}");
         assert!(latest.windows(6).any(|w| w == b"1.10.0"));
         assert!(unz(&idx[2].1).windows(9).any(|w| w == b"2.0.0.pre"));
+    }
+
+    /// A gem cut short past its metadata, or with metadata over its
+    /// limit, is refused, not taken in (and served) cut; so is a version
+    /// gem does not write, which may name another's file.
+    #[test]
+    fn gems_bug_cut_gems_big_metadata_and_odd_versions_are_refused() {
+        let mut whole = gem(META);
+        let mut b = tar::Builder::new(Vec::new());
+        let data = vec![b'x'; 4096];
+        let mut h = tar::Header::new_ustar();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o444);
+        b.append_data(&mut h, "data.tar.gz", &data[..]).unwrap();
+        let more = b.into_inner().unwrap();
+        // Before the first's end-of-archive blocks.
+        whole.truncate(whole.len() - 1024);
+        whole.extend_from_slice(&more);
+        assert!(read_gem(&whole).is_ok());
+        let cut = &whole[..whole.len() - 1024 - 2048];
+        assert!(read_gem(cut).is_err());
+        let big = format!("{META}description: {}\n", "d".repeat(4 << 20));
+        let e = read_gem(&gem(&big)).unwrap_err();
+        assert_eq!(e.to_string(), "the gem's metadata is over 4 MiB unpacked");
+        for bad in ["1.0-", "1-a", "a.1", "1..2", "1.0."] {
+            let m = META.replace("version: 1.0.0", &format!("version: '{bad}'"));
+            assert!(read_gem(&gem(&m)).is_err(), "{bad}");
+        }
+        for good in ["1.0.0.pre1", "2.0.0.rc1", "0.1.a"] {
+            let m = META.replace("version: 1.0.0", &format!("version: {good}"));
+            assert_eq!(read_gem(&gem(&m)).unwrap().version, good);
+        }
     }
 
     #[test]

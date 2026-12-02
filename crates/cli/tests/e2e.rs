@@ -17955,6 +17955,96 @@ fn gems_compact_index_etags_are_md5() {
     assert_eq!(info.etag, format!("\"{}\"", md5(&info.body)));
 }
 
+/// gems: a push of the same gem again, or a yank of a version yanked
+/// before, changes nothing and writes no audit row; another spelling of
+/// a version there (1.0 of 1.0.0) is refused; a yank whose body is over
+/// its limit is refused, not done by its query, and one naming no file
+/// a gem could have is refused.
+#[test]
+fn gems_bug_repush_reyank_spellings_and_yank_bodies() {
+    if !have("tar") || !have("gzip") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&["repo", "create", "rb", "-f", "gems"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "rb", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let work = s.dir.path().join("gembug");
+    let make = |version: &str, summary: &str| {
+        let d = work.join(format!("{version}-{summary}"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("metadata"),
+            format!(
+                "--- !ruby/object:Gem::Specification\nname: hello-pk\nversion: !ruby/object:Gem::Version\n  version: '{version}'\nplatform: ruby\nauthors:\n- t\nsummary: {summary}\n"
+            ),
+        )
+        .unwrap();
+        let run = |cmd: &str, args: &[&str]| {
+            let ok = Command::new(cmd)
+                .args(args)
+                .current_dir(&d)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "{cmd}");
+        };
+        run("gzip", &["-n", "metadata"]);
+        run("tar", &["-cf", "a.gem", "metadata.gz"]);
+        std::fs::read(d.join("a.gem")).unwrap()
+    };
+    let c = reqwest::blocking::Client::new();
+    let push = |gem: Vec<u8>| {
+        let r = c
+            .post(s.url("/rb/api/v1/gems"))
+            .header("authorization", &tok)
+            .body(gem)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let one = make("1.0.0", "one");
+    assert_eq!(push(one.clone()).0, 200);
+    let (st, out) = push(one);
+    assert!(st == 200 && out.contains("already there"), "{out}");
+    assert_eq!(audited_rows(&s, "rb", "push").len(), 1);
+    let (st, out) = push(make("1.0", "two"));
+    assert_eq!(st, 409, "{out}");
+    let yank = |query: &str, body: String| {
+        let r = c
+            .delete(s.url(&format!("/rb/api/v1/gems/yank?{query}")))
+            .header("authorization", &tok)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let named = "gem_name=hello-pk&version=1.0.0".to_string();
+    // Over its limit: refused, though its query names the version.
+    let (st, out) = yank(&named, format!("{named}&pad={}", "x".repeat(64 << 10)));
+    assert_eq!(st, 400, "{out}");
+    for q in ["gem_name=..&version=1.0.0", "gem_name=a%2Fb&version=1", ""] {
+        let (st, out) = yank(q, String::new());
+        assert_eq!(st, 400, "{q}: {out}");
+    }
+    let info = || {
+        c.get(s.url("/rb/info/hello-pk"))
+            .header("authorization", &tok)
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(info(), 200);
+    assert_eq!(yank(&named, String::new()).0, 200);
+    assert_eq!(yank(&named, String::new()).0, 200);
+    assert_eq!(audited_rows(&s, "rb", "yank").len(), 1);
+    assert_eq!(info(), 404);
+}
+
 /// A host page for a host that no address names: its root lists what
 /// every serving listener serves without an address, and its link is of
 /// the scheme it is served by.

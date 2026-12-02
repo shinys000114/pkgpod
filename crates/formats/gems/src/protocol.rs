@@ -78,24 +78,27 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         let res = tokio::task::spawn_blocking(move || {
             app2.engine()
                 .upload(&r, &up, &serde_json::json!({}), &actor)
+                // The same gem again changes nothing: no row.
                 .inspect(|o| {
-                    app2.audit_in(&actor, "push", &r, &o.summary);
+                    if o.version.is_some() {
+                        app2.audit_in(&actor, "push", &r, &o.summary);
+                    }
                 })
         })
         .await;
         return match res {
             Ok(Ok(o)) => text(StatusCode::OK, o.summary),
-            Ok(Err(pkgpod_engine::Error::Conflict(m))) => text(StatusCode::CONFLICT, m),
-            Ok(Err(pkgpod_engine::Error::Deleted(m))) => text(StatusCode::NOT_FOUND, m),
-            Ok(Err(e)) => text(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+            Ok(Err(e)) => failed(e),
             Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
     }
-    // Yank: gem_name, version, platform, in the body or the query.
+    // Yank: gem_name, version, platform, in the body or the query. A
+    // body that cannot be read whole is refused, not yanked by the query.
     let query = req.uri().query().unwrap_or("").to_string();
-    let body = pkgpod_proto::body::to_bytes(req.into_body(), 64 << 10)
-        .await
-        .unwrap_or_default();
+    let body = match pkgpod_proto::body::to_bytes(req.into_body(), 64 << 10).await {
+        Ok(b) => b,
+        Err(e) => return text(StatusCode::BAD_REQUEST, format!("the yank's body: {e}")),
+    };
     let mut p = pkgpod_proto::query::params(&query);
     if let serde_json::Value::Object(b) =
         pkgpod_proto::query::params(&String::from_utf8_lossy(&body))
@@ -104,6 +107,16 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     }
     let s = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let (gem, version, platform) = (s("gem_name"), s("version"), s("platform"));
+    // Each a part of a file name, as a pushed gem's are.
+    if !crate::part_ok(&gem)
+        || !crate::part_ok(&version)
+        || !(platform.is_empty() || crate::part_ok(&platform))
+    {
+        return text(
+            StatusCode::BAD_REQUEST,
+            "a yank names a gem_name and a version (and a platform)",
+        );
+    }
     let full = if platform.is_empty() || platform == "ruby" {
         version.clone()
     } else {
@@ -114,7 +127,12 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
             .change(&r, &actor, |_, e| crate::Gems::yank(e, &g, &f, true))
-            .inspect(|o| app2.audit_in(&actor, "yank", &r, &o.summary))
+            // A version yanked before changes nothing: no row.
+            .inspect(|o| {
+                if o.version.is_some() {
+                    app2.audit_in(&actor, "yank", &r, &o.summary);
+                }
+            })
     })
     .await;
     match res {
@@ -122,10 +140,21 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             StatusCode::OK,
             format!("Successfully yanked gem: {gem} ({full})"),
         ),
-        Ok(Err(pkgpod_engine::Error::NotFound(m) | pkgpod_engine::Error::Deleted(m))) => {
-            text(StatusCode::NOT_FOUND, m)
-        }
-        Ok(Err(e)) => text(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Ok(Err(e)) => failed(e),
         Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+/// An error of the engine as the API answers it: what was asked is
+/// refused (422) or not there (404), or clashes (409); the server's own
+/// failures (its store, its database) are a 500.
+fn failed(e: pkgpod_engine::Error) -> Response {
+    use pkgpod_engine::Error as E;
+    let st = match &e {
+        E::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        E::Conflict(_) => StatusCode::CONFLICT,
+        E::NotFound(_) | E::Deleted(_) => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    text(st, e.to_string())
 }

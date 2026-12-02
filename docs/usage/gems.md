@@ -52,8 +52,11 @@ GEM_HOST_API_KEY=<token> gem push --host https://pkg.example.org/rubygems/ hello
 ```
 
 A version is pushed once: the same gem again changes nothing, another
-gem of the same name and version is refused ("Repushing of gem versions
-is not allowed"). A gem is at most 512 MiB.
+gem of the same name and version, or of another spelling of it (1.0 of
+1.0.0, one version to gem), is refused ("Repushing of gem versions is
+not allowed"). A version is as gem writes it (digits, then dotted runs
+of letters and digits; no `-`). A gem is at most 512 MiB, its unpacked
+metadata 4 MiB; it is read to its end, so a gem cut short is refused.
 
 ### pkgpod upload and the API
 
