@@ -921,6 +921,27 @@ fn download_counts() {
     assert_eq!(s.json(&["downloads", "f"])["total"], 0);
 }
 
+/// A download is named as it is served: a file removed right after,
+/// before the counts are written, is still counted as what it was.
+#[test]
+fn counts_a_file_removed_right_after_its_download() {
+    let s = Server::start();
+    s.mkrepo("f -f files");
+    let tok = s.mktoken("ci --repos f --write");
+    let path = "hello/1.0.0/hello.tar.gz";
+    let at = s.url(&format!("/f/{path}"));
+    assert_eq!(put_with(&at, ("token", &tok), "hello").0, 201);
+    assert_eq!(get(&at, Some(("token", &tok))).0, 200);
+    s.cli(&["rm", "f", path, "-y"]).unwrap();
+    assert_eq!(get(&at, Some(("token", &tok))).0, 404);
+    let d = s.json(&["downloads", "f"]);
+    assert_eq!(d["total"], 1, "{d}");
+    let row = &d["packages"][0];
+    let named = (&row["name"], &row["version"], &row["n"]);
+    let want = (&json!("hello.tar.gz"), &json!("1.0.0"), &json!(1));
+    assert_eq!(named, want, "{d}");
+}
+
 /// A repository's status, its badges (open when public, behind the
 /// badge token when not) and /metrics.
 #[test]
