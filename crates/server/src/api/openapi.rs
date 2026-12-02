@@ -545,7 +545,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "sync",
-                        json!({"type": ["object", "null"], "description": "Mirrors: the last sync (state, started, finished, summary: to a caller who may not write the mirror, only that it is shown to those who may sync it), when one last went well (last_ok), the next scheduled (next).", "properties": {"state": {"type": ["string", "null"]}, "started": {"type": ["integer", "null"]}, "finished": {"type": ["integer", "null"]}, "summary": {"type": ["string", "null"]}, "last_ok": {"type": ["integer", "null"]}, "next": {"type": ["integer", "null"], "description": "Unix seconds."}}}),
+                        json!({"type": ["object", "null"], "description": "Mirrors: the last sync (state, started, finished, summary: to a caller who may not write the mirror, only that it is shown to those who may sync it; retry_of: the sync the server stopped under that it runs again), when one last went well (last_ok), the next scheduled (next).", "properties": {"state": {"type": ["string", "null"]}, "started": {"type": ["integer", "null"]}, "finished": {"type": ["integer", "null"]}, "summary": {"type": ["string", "null"]}, "retry_of": {"type": ["integer", "null"]}, "last_ok": {"type": ["integer", "null"]}, "next": {"type": ["integer", "null"], "description": "Unix seconds."}}}),
                     ),
                     (
                         "offline",
