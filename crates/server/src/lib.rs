@@ -813,9 +813,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
                 })
                 .await;
                 let e = app.engine.clone();
-                match tokio::task::spawn_blocking(move || e.gc(Duration::from_secs(86400), false))
-                    .await
-                {
+                match tokio::task::spawn_blocking(move || e.gc(pkgpod_engine::GRACE, false)).await {
                     Ok(Ok(r)) => {
                         tracing::info!(
                             "gc: {} versions, {} objects, {} blobs ({} bytes) removed",

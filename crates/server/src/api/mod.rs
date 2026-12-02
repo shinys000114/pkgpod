@@ -2914,7 +2914,9 @@ pub(crate) async fn gc(
     blocking(&app, move |app| {
         // Too long a grace period is the engine's to refuse, not an
         // overflow here.
-        let grace = Duration::from_secs(req.grace_hours.unwrap_or(24).saturating_mul(3600));
+        let grace = req.grace_hours.map_or(pkgpod_engine::GRACE, |h| {
+            Duration::from_secs(h.saturating_mul(3600))
+        });
         let r = app.engine.gc(grace, req.dry_run)?;
         if !req.dry_run {
             app.auth.audit(

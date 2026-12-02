@@ -21,7 +21,7 @@ mod gc;
 
 pub use engine::{CatalogRow, Engine, Found, NewRepo, Outcome, Plan, Trust, Version};
 pub use format::{Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload};
-pub use gc::GcReport;
+pub use gc::{GRACE, GcReport};
 pub use tree::{Change, Edit, Entry, Objects};
 
 use serde::{Deserialize, Serialize};
