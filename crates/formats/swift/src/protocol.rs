@@ -401,7 +401,12 @@ async fn publish(
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
             .upload(&r, &up, &params, &actor)
-            .inspect(|o| app2.audit_in(&actor, "publish", &r, &o.summary))
+            // The same archive again changes nothing: no row.
+            .inspect(|o| {
+                if o.version.is_some() {
+                    app2.audit_in(&actor, "publish", &r, &o.summary);
+                }
+            })
     })
     .await;
     match res {
