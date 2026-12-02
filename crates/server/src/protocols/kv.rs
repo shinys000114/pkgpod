@@ -5,11 +5,14 @@
 //!
 //! Every format's is in one table, `format_state`: a row by format,
 //! repository (its id) and key, with the value as the format gave it
-//! (bytes, the server reads nothing in them) and the time it was put.
-//! OCI keeps the blobs uploaded to a repository there, by their
-//! digest's hex, with an empty value. No format asks for an expiry
-//! yet: `expires` is left empty and nothing reads it.
+//! (bytes, the server reads nothing in them), the time it was put and
+//! the time it expires, as the format gave it (none: it does not).
+//! A row past its expiry is not there to the format, and garbage
+//! collection drops it ([`sweep`]). OCI keeps there the blobs uploaded
+//! to a repository, for as long as one nothing names is kept.
 //!
+//! A format's handle is bound to its repository's format, which the
+//! server takes from the repository: no format names another's state.
 //! Rows are by the repository's id, which the engine gives no other
 //! repository, a deleted one's neither, and go with the repository (the
 //! database drops them with its row). A format's handle is of the
@@ -17,36 +20,72 @@
 //! deleted (an upload begun before) lands nowhere, though one of the
 //! same name was made meanwhile.
 
+use pkgpod_proto::Failed;
 use pkgpod_proto::host::Kv;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::App;
 
-/// Format `format`'s state of one repository, kept in the server's
-/// database.
+/// A format's state of one repository, kept in the server's database.
 pub(super) struct FormatState<'a> {
     pub(super) app: &'a App,
-    pub(super) format: &'static str,
+    /// The repository's format, whose state it is.
+    pub(super) format: String,
     /// The repository, as the request found it: its id and name.
     pub(super) id: i64,
     pub(super) repo: String,
 }
 
+impl FormatState<'_> {
+    /// What the format is told of the database's failure `e` to `what`:
+    /// the server logs it; the format is told fixed words.
+    fn failed(&self, what: &str, e: &rusqlite::Error) -> Failed {
+        tracing::error!(
+            "{} state of {} (id {}): {what}: {e}",
+            self.format,
+            self.repo,
+            self.id
+        );
+        Failed {
+            full: pkgpod_base::db_full(e),
+        }
+    }
+}
+
 impl Kv for FormatState<'_> {
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.app
+            .db
+            .read(|c| {
+                c.query_row(
+                    "SELECT value FROM format_state
+                     WHERE repo = ?1 AND format = ?2 AND key = ?3
+                       AND (expires IS NULL OR expires > ?4)",
+                    params![self.id, self.format, key, pkgpod_base::now()],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+    }
+
     fn has(&self, key: &str) -> bool {
         self.app
             .db
             .read(|c| {
                 c.query_row(
-                    "SELECT 1 FROM format_state WHERE repo = ?1 AND format = ?2 AND key = ?3",
-                    params![self.id, self.format, key],
+                    "SELECT 1 FROM format_state
+                     WHERE repo = ?1 AND format = ?2 AND key = ?3
+                       AND (expires IS NULL OR expires > ?4)",
+                    params![self.id, self.format, key, pkgpod_base::now()],
                     |_| Ok(()),
                 )
             })
             .is_ok()
     }
 
-    fn put(&self, key: &str, value: &[u8]) -> Result<(), String> {
+    fn put(&self, key: &str, value: &[u8], expires: Option<i64>) -> Result<(), Failed> {
         // One statement, so the repository is there when the row goes in
         // (writes are one at a time: a delete is before or after it).
         let n = self
@@ -54,40 +93,89 @@ impl Kv for FormatState<'_> {
             .db
             .write(|tx| {
                 tx.execute(
-                    "INSERT OR REPLACE INTO format_state (format, repo, key, value, created)
-                     SELECT ?1, ?2, ?3, ?4, ?5
+                    "INSERT OR REPLACE INTO format_state (format, repo, key, value, created, expires)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6
                      WHERE EXISTS (SELECT 1 FROM repos WHERE id = ?2)",
-                    params![self.format, self.id, key, value, pkgpod_base::now()],
+                    params![
+                        self.format,
+                        self.id,
+                        key,
+                        value,
+                        pkgpod_base::now(),
+                        expires
+                    ],
                 )
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.failed("put", &e))?;
         if n == 0 {
-            return Err(format!("{} was deleted", self.repo));
+            tracing::warn!(
+                "{} state of {} (id {}) not kept: the repository was deleted",
+                self.format,
+                self.repo,
+                self.id
+            );
+            return Err(Failed::default());
         }
         Ok(())
     }
+
+    fn delete(&self, key: &str) -> Result<(), Failed> {
+        self.app
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "DELETE FROM format_state WHERE repo = ?1 AND format = ?2 AND key = ?3",
+                    params![self.id, self.format, key],
+                )
+            })
+            .map(drop)
+            .map_err(|e| self.failed("delete", &e))
+    }
+}
+
+/// Drops every format's state past its expiry, as garbage is
+/// collected; how many rows (none if it could not, which it logs).
+/// Blocks.
+pub(crate) fn sweep(app: &App) -> usize {
+    app.db
+        .write(|tx| {
+            tx.execute(
+                "DELETE FROM format_state WHERE expires <= ?1",
+                [pkgpod_base::now()],
+            )
+        })
+        .unwrap_or_else(|e| {
+            tracing::error!("dropping the formats' expired state: {e}");
+            0
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use pkgpod_engine::{Kind, NewRepo, RepoInfo};
+    use pkgpod_proto::Failed;
     use pkgpod_proto::host::Host;
+    use rusqlite::OptionalExtension;
     use serde_json::json;
 
     use crate::App;
     use crate::serving::proxy::tests::app;
 
-    fn make(app: &App, name: &str) -> crate::Result<RepoInfo> {
+    fn make_of(app: &App, name: &str, format: &str) -> crate::Result<RepoInfo> {
         app.create_repo(
             NewRepo {
                 name: name.into(),
-                format: "oci".into(),
+                format: format.into(),
                 kind: Kind::Hosted,
                 storage: None,
                 settings: json!({}),
             },
             "test",
         )
+    }
+
+    fn make(app: &App, name: &str) -> crate::Result<RepoInfo> {
+        make_of(app, name, "oci")
     }
 
     /// The rows kept of the repository of id `repo`, whatever the
@@ -104,6 +192,22 @@ mod tests {
             .unwrap()
     }
 
+    /// The row of format `format`, repository `repo` and key `key`, as
+    /// kept: its value, when it was put and when it expires.
+    fn row(app: &App, format: &str, repo: i64, key: &str) -> Option<(Vec<u8>, i64, Option<i64>)> {
+        app.db
+            .read(|c| {
+                c.query_row(
+                    "SELECT value, created, expires FROM format_state
+                     WHERE format = ?1 AND repo = ?2 AND key = ?3",
+                    rusqlite::params![format, repo, key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+            })
+            .unwrap()
+    }
+
     /// What a format puts is its own and its repository's, kept with its
     /// value and the time it was put, and goes when the repository is
     /// deleted, whatever the format.
@@ -111,24 +215,24 @@ mod tests {
     fn a_formats_state_is_its_repositorys_until_it_is_deleted() {
         let (_d, app) = app();
         let (img, other) = (make(&app, "img").unwrap(), make(&app, "other").unwrap());
+        let cpp = make_of(&app, "cpp", "conan").unwrap();
         let t0 = pkgpod_base::now();
         let (hex, hex2) = ("ab".repeat(32), "cd".repeat(32));
-        let oci = app.kv("oci", &img);
+        let oci = app.kv(&img);
         assert!(!oci.has(&hex));
-        oci.put(&hex, b"").unwrap();
-        oci.put(&hex, b"").unwrap();
+        oci.put(&hex, b"", None).unwrap();
+        oci.put(&hex, b"", None).unwrap();
         assert!(oci.has(&hex));
         assert!(!oci.has(&hex2));
-        assert!(!app.kv("oci", &other).has(&hex), "another repository's");
-        // Every format's is kept, each apart.
-        let conan = app.kv("conan", &other);
-        conan.put(&hex, b"hello").unwrap();
+        assert!(!app.kv(&other).has(&hex), "another repository's");
+        // Every format's is kept, each its repository's.
+        let conan = app.kv(&cpp);
+        conan.put(&hex, b"hello", None).unwrap();
         assert!(conan.has(&hex), "conan's state is kept too");
-        assert!(!app.kv("oci", &other).has(&hex), "another format's");
-        assert!(!app.kv("conan", &img).has(&hex), "another format's");
-        conan.put(&hex, b"acme 1.0.0").unwrap();
-        app.kv("conan", &img).put("hello", b"").unwrap();
-        app.kv("oci", &other).put(&hex, b"").unwrap();
+        assert!(!app.kv(&other).has(&hex), "another repository's");
+        conan.put(&hex, b"acme 1.0.0", None).unwrap();
+        conan.put("hello", b"", None).unwrap();
+        app.kv(&other).put(&hex, b"", None).unwrap();
         // One row a key, the value last put, no expiry.
         type Row = (String, String, String, Vec<u8>, i64, Option<i64>);
         let rows: Vec<Row> = app
@@ -159,8 +263,8 @@ mod tests {
         assert_eq!(
             kept,
             [
-                ("conan", "img", "hello", &b""[..]),
-                ("conan", "other", &hex, b"acme 1.0.0"),
+                ("conan", "cpp", hex.as_str(), &b"acme 1.0.0"[..]),
+                ("conan", "cpp", "hello", b""),
                 ("oci", "img", &hex, b""),
                 ("oci", "other", &hex, b""),
             ]
@@ -174,8 +278,10 @@ mod tests {
         app.engine.delete_repo("img").unwrap();
         assert_eq!(kept_of(&app, img.id), 0, "a deleted repository's is gone");
         assert!(!oci.has(&hex));
-        assert!(app.kv("oci", &other).has(&hex), "the others' stay");
+        assert!(app.kv(&other).has(&hex), "the others' stay");
         assert!(conan.has(&hex), "the others' stay");
+        app.engine.delete_repo("cpp").unwrap();
+        assert_eq!(kept_of(&app, cpp.id), 0, "conan's goes with its repository");
     }
 
     /// A put that comes after its repository was deleted (an upload
@@ -188,15 +294,23 @@ mod tests {
         let (_d, app) = app();
         make(&app, "other").unwrap();
         let old = make(&app, "img").unwrap();
-        let late = app.kv("oci", &old);
+        let late = app.kv(&old);
         let (hex, hex2) = ("ab".repeat(32), "cd".repeat(32));
-        late.put(&hex2, b"").unwrap();
+        late.put(&hex2, b"", None).unwrap();
         app.engine.delete_repo("img").unwrap();
-        assert!(late.put(&hex, b"").is_err(), "the repository is deleted");
+        assert_eq!(
+            late.put(&hex, b"", None),
+            Err(Failed::default()),
+            "the repository is deleted"
+        );
         let new = make(&app, "img").unwrap();
-        assert!(late.put(&hex, b"").is_err(), "the old one is still deleted");
+        assert!(
+            late.put(&hex, b"", None).is_err(),
+            "the old one is still deleted"
+        );
         assert!(!late.has(&hex2), "the old one holds nothing");
-        let now = app.kv("oci", &new);
+        assert_eq!(late.get(&hex2), None, "the old one holds nothing");
+        let now = app.kv(&new);
         assert!(
             !now.has(&hex),
             "a put after the delete is not the new one's"
@@ -204,9 +318,11 @@ mod tests {
         assert_eq!(kept_of(&app, old.id), 0);
         assert_ne!(new.id, old.id, "an id names one repository");
         // The new one's own puts land.
-        now.put(&hex2, b"").unwrap();
+        now.put(&hex2, b"", None).unwrap();
         assert!(now.has(&hex2));
         assert!(!late.has(&hex2), "the old one holds nothing still");
+        assert_eq!(late.delete(&hex2), Ok(()), "nothing to drop");
+        assert!(now.has(&hex2), "a late delete is not the new one's");
     }
 
     /// A repository deleted by the engine alone (as an import that
@@ -218,17 +334,17 @@ mod tests {
         let (_d, app) = app();
         let old = make(&app, "img").unwrap();
         let hex = "ab".repeat(32);
-        app.kv("oci", &old).put(&hex, b"").unwrap();
-        app.kv("conan", &old).put("hello", b"acme").unwrap();
+        app.kv(&old).put(&hex, b"", None).unwrap();
+        app.kv(&old).put("hello", b"acme", None).unwrap();
         assert_eq!(kept_of(&app, old.id), 2);
         app.engine.delete_repo("img").unwrap();
         assert_eq!(kept_of(&app, old.id), 0, "gone with its repository");
         let new = make(&app, "img").unwrap();
-        assert!(!app.kv("oci", &new).has(&hex), "the deleted one's");
-        assert!(!app.kv("conan", &new).has("hello"), "the deleted one's");
-        app.kv("oci", &new).put(&hex, b"").unwrap();
+        assert!(!app.kv(&new).has(&hex), "the deleted one's");
+        assert!(!app.kv(&new).has("hello"), "the deleted one's");
+        app.kv(&new).put(&hex, b"", None).unwrap();
         assert!(make(&app, "img").is_err(), "img is there");
-        assert!(app.kv("oci", &new).has(&hex), "the live one's stays");
+        assert!(app.kv(&new).has(&hex), "the live one's stays");
         // No row of a repository that is not there.
         let orphan = app.db.write(|tx| {
             tx.execute(
@@ -238,5 +354,123 @@ mod tests {
             )
         });
         assert!(orphan.is_err(), "a row of a deleted repository");
+    }
+
+    /// A value past its expiry is not there, to `has` and `get` alike,
+    /// though its row is still kept; one that has not expired, or has
+    /// no expiry, is. Garbage collection's sweep drops the expired rows
+    /// of every repository and format, and only those.
+    #[test]
+    fn kv_a_value_past_its_expiry_is_not_there_and_is_swept() {
+        let (_d, app) = app();
+        let (img, cpp) = (
+            make(&app, "img").unwrap(),
+            make_of(&app, "cpp", "conan").unwrap(),
+        );
+        let (oci, conan) = (app.kv(&img), app.kv(&cpp));
+        let now = pkgpod_base::now();
+        oci.put("never", b"hello", None).unwrap();
+        oci.put("later", b"acme", Some(now + 3600)).unwrap();
+        oci.put("now", b"1.0.0", Some(now)).unwrap();
+        oci.put("past", b"1.0.0", Some(now - 1)).unwrap();
+        conan.put("past", b"acme", Some(1)).unwrap();
+        conan.put("later", b"acme", Some(now + 60)).unwrap();
+        assert_eq!(oci.get("never").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(oci.get("later").as_deref(), Some(&b"acme"[..]));
+        assert!(oci.has("never") && oci.has("later") && conan.has("later"));
+        for (kv, key) in [(&oci, "now"), (&oci, "past"), (&conan, "past")] {
+            assert!(!kv.has(key), "{key}: expired");
+            assert_eq!(kv.get(key), None, "{key}: expired");
+        }
+        assert_eq!(kept_of(&app, img.id) + kept_of(&app, cpp.id), 6);
+        assert_eq!(super::sweep(&app), 3, "the expired rows");
+        assert_eq!(row(&app, "oci", img.id, "past"), None);
+        assert_eq!(row(&app, "oci", img.id, "now"), None);
+        assert_eq!(row(&app, "conan", cpp.id, "past"), None);
+        assert_eq!(kept_of(&app, img.id) + kept_of(&app, cpp.id), 3);
+        assert!(oci.has("never") && oci.has("later") && conan.has("later"));
+        assert_eq!(super::sweep(&app), 0, "nothing more");
+        // An expired key put again is there again.
+        oci.put("past", b"1.0.1", Some(now + 60)).unwrap();
+        assert_eq!(oci.get("past").as_deref(), Some(&b"1.0.1"[..]));
+    }
+
+    /// A put keeps the expiry it is given, in place of the one the key
+    /// had (none too), with its value and the time it was put.
+    #[test]
+    fn kv_put_keeps_the_expiry_it_is_given() {
+        let (_d, app) = app();
+        let img = make(&app, "img").unwrap();
+        let kv = app.kv(&img);
+        let t0 = pkgpod_base::now();
+        let (t1, t2) = (t0 + 86_400, t0 + 60);
+        let expiry = || row(&app, "oci", img.id, "hello").map(|(_, _, e)| e);
+        kv.put("hello", b"acme", Some(t1)).unwrap();
+        assert_eq!(expiry(), Some(Some(t1)));
+        kv.put("hello", b"acme", Some(t2)).unwrap();
+        assert_eq!(expiry(), Some(Some(t2)), "an earlier one too");
+        kv.put("hello", b"1.0.0", None).unwrap();
+        assert_eq!(expiry(), Some(None), "none: it does not expire");
+        kv.put("hello", b"1.0.1", Some(t1)).unwrap();
+        let (value, created, expires) = row(&app, "oci", img.id, "hello").unwrap();
+        assert_eq!((value.as_slice(), expires), (&b"1.0.1"[..], Some(t1)));
+        assert!((t0..=pkgpod_base::now()).contains(&created), "{created}");
+        assert_eq!(kv.get("hello").as_deref(), Some(&b"1.0.1"[..]));
+    }
+
+    /// A delete drops its key, and that alone: the repository's other
+    /// keys stay, another repository's same key too. A key not held is
+    /// no error.
+    #[test]
+    fn kv_delete_drops_a_key() {
+        let (_d, app) = app();
+        let (img, other) = (make(&app, "img").unwrap(), make(&app, "other").unwrap());
+        let kv = app.kv(&img);
+        kv.put("hello", b"acme", None).unwrap();
+        kv.put("acme", b"hello", Some(pkgpod_base::now() + 60))
+            .unwrap();
+        app.kv(&other).put("hello", b"acme", None).unwrap();
+        assert_eq!(kv.delete("hello"), Ok(()));
+        assert!(!kv.has("hello"));
+        assert_eq!(kv.get("hello"), None);
+        assert_eq!(row(&app, "oci", img.id, "hello"), None, "its row is gone");
+        assert!(kv.has("acme"), "its other key stays");
+        assert!(app.kv(&other).has("hello"), "another repository's stays");
+        assert_eq!(kv.delete("hello"), Ok(()), "not held");
+        assert_eq!(kv.delete("1.0.0"), Ok(()), "never held");
+        assert_eq!(kept_of(&app, img.id), 1);
+    }
+
+    /// A repository's handle is its format's: a row another format keeps
+    /// of the same repository, under the same key, is not there to it.
+    /// It neither reads, replaces nor drops that row.
+    #[test]
+    fn kv_another_formats_key_is_unreachable() {
+        let (_d, app) = app();
+        let img = make(&app, "img").unwrap();
+        // conan's row of img, as the database would hold it.
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO format_state (format, repo, key, value, created)
+                     VALUES ('conan', ?1, 'hello', CAST('acme' AS BLOB), 0)",
+                    [img.id],
+                )
+            })
+            .unwrap();
+        let kv = app.kv(&img);
+        assert!(!kv.has("hello"), "conan's");
+        assert_eq!(kv.get("hello"), None, "conan's");
+        assert_eq!(kv.delete("hello"), Ok(()));
+        let conans = || row(&app, "conan", img.id, "hello");
+        assert_eq!(conans(), Some((b"acme".to_vec(), 0, None)), "not dropped");
+        kv.put("hello", b"1.0.0", Some(1)).unwrap();
+        assert_eq!(conans(), Some((b"acme".to_vec(), 0, None)), "not replaced");
+        assert!(!kv.has("hello"), "its own has expired");
+        assert_eq!(super::sweep(&app), 1, "its own alone");
+        assert_eq!(conans(), Some((b"acme".to_vec(), 0, None)), "not swept");
+        kv.put("hello", b"1.0.0", None).unwrap();
+        assert_eq!(kv.get("hello").as_deref(), Some(&b"1.0.0"[..]));
+        assert_eq!(kept_of(&app, img.id), 2, "one row of each format");
     }
 }

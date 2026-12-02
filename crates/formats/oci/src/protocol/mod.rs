@@ -260,20 +260,16 @@ fn referenced(app: &dyn Host, r: &RepoInfo) -> Arc<HashSet<Digest>> {
 /// blobs uploaded to it (it may serve them before a manifest names
 /// them), by their digest's hex.
 fn uploaded<'a>(app: &'a dyn Host, r: &RepoInfo) -> Box<dyn pkgpod_proto::host::Kv + 'a> {
-    app.kv("oci", r)
+    app.kv(r)
 }
 
 /// Records that blob `d` was uploaded to `r`; if that fails (`r` was
-/// deleted meanwhile, say), the reply: the client is not told the blob
-/// is there. Blocks.
+/// deleted meanwhile, say), the reply, in the server's fixed words: the
+/// client is not told the blob is there. Blocks.
 fn record_upload(app: &dyn Host, r: &RepoInfo, d: &Digest) -> Result<(), Response> {
-    uploaded(app, r).put(&d.hex(), b"").map_err(|e| {
-        oci_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "UNKNOWN",
-            format!("recording the upload: {e}"),
-        )
-    })
+    uploaded(app, r)
+        .put(&d.hex(), b"", None)
+        .map_err(|f| oci_err(f.status(), "UNKNOWN", f.to_string()))
 }
 
 /// May `r` serve blob `d`: referenced by its manifests or uploaded to

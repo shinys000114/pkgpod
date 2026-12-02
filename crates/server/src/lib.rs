@@ -810,6 +810,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
                 let app2 = app.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     cleanup::daily(&app2);
+                    protocols::kv::sweep(&app2);
                 })
                 .await;
                 let e = app.engine.clone();
@@ -1068,7 +1069,7 @@ mod tests {
         app.auth
             .grant("hello", "user:dev", auth::Role::Write)
             .unwrap();
-        app.kv("files", &r).put("hello", b"").unwrap();
+        app.kv(&r).put("hello", b"", None).unwrap();
         crate::serving::badge::new_token(app, "hello").unwrap();
         app.db
             .write(|tx| {
@@ -1301,7 +1302,7 @@ mod tests {
         let made = rx.recv().unwrap().unwrap();
         t.join().unwrap();
         assert_eq!(kept(&app), [0; 7], "the deleted hello's");
-        assert!(!app.kv("files", &made).has("hello"));
+        assert!(!app.kv(&made).has("hello"));
     }
 
     /// A delete waits for a create of its name under way: one that found
@@ -1369,7 +1370,7 @@ mod tests {
             .create_repo(new("hello", Kind::Hosted, json!({})), "test")
             .unwrap();
         assert_eq!(kept(&app), [0; 7], "the deleted hello's");
-        assert!(!app.kv("files", &made).has("hello"));
+        assert!(!app.kv(&made).has("hello"));
         assert!(deleted.is_ok(), "{deleted:?}: hello is deleted");
     }
 

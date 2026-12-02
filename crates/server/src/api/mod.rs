@@ -2919,6 +2919,7 @@ pub(crate) async fn gc(
         });
         let r = app.engine.gc(grace, req.dry_run)?;
         if !req.dry_run {
+            crate::protocols::kv::sweep(app);
             app.auth.audit(
                 c.name(),
                 "gc",

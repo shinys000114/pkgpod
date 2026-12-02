@@ -120,10 +120,10 @@ impl Host for App {
         Some(f)
     }
 
-    fn kv(&self, format: &'static str, repo: &pkgpod_engine::RepoInfo) -> Box<dyn Kv + '_> {
+    fn kv(&self, repo: &pkgpod_engine::RepoInfo) -> Box<dyn Kv + '_> {
         Box::new(super::kv::FormatState {
             app: self,
-            format,
+            format: repo.format.clone(),
             id: repo.id,
             repo: repo.name.clone(),
         })

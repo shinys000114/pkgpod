@@ -180,7 +180,8 @@ place; the release freezes it, and later steps are only appended.
   selects by), `jobs` (of a repository by its id, dropped
   with its row; an id never given again; with the job one runs again),
   `format_state` (formats' own state of their repositories, by the
-  repository's id: the database drops it with the repository's row),
+  repository's id: the database drops it with the repository's row;
+  a row past its expiry is dropped when garbage is collected),
   `downloads`, `badge_tokens`, `webhooks`, `webhook_deliveries`,
   `host_pages`.
 

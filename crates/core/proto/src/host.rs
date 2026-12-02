@@ -81,9 +81,11 @@ pub trait Host: Send + Sync {
     /// the path it may name; the [`Failed`] returned names none. `None`:
     /// the client's, answered in its words with the format's 4xx.
     fn failed(&self, e: &pkgpod_engine::Error) -> Option<Failed>;
-    /// Format `format`'s state of repository `repo`, the one the request
-    /// found (not another made later under its name).
-    fn kv(&self, format: &'static str, repo: &pkgpod_engine::RepoInfo) -> Box<dyn Kv + '_>;
+    /// The state its format keeps of repository `repo`, the one the
+    /// request found (not another made later under its name). The
+    /// server takes the format from the repository: no format names
+    /// another's state.
+    fn kv(&self, repo: &pkgpod_engine::RepoInfo) -> Box<dyn Kv + '_>;
 }
 
 /// Why a request's body was not stored ([`Host::store_body`]): the
@@ -187,20 +189,32 @@ impl std::fmt::Display for Failed {
 }
 
 /// A format's own state of one repository, which the server keeps:
-/// values by key, with the time each was put. It is that repository's
-/// only while it lives: once it is deleted, the state is gone, a put
-/// fails and nothing is held, even if a repository of the same name is
-/// made meanwhile (that one starts with none). So no format drops
-/// anything itself. `pkgpod admin export` does not carry it: keep there
-/// only what may be lost.
+/// values by key, with the time each was put and the time it expires,
+/// if it was given one. A value past that time is not there (the
+/// server drops it when it collects garbage). The state is that
+/// repository's only while it lives: once it is deleted, the state is
+/// gone, a put fails and nothing is held, even if a repository of the
+/// same name is made meanwhile (that one starts with none). So no
+/// format drops anything itself. `pkgpod admin export` does not carry
+/// it: keep there only what may be lost.
 pub trait Kv {
-    /// Whether the repository holds `key` (not if it cannot be read, or
-    /// the repository is deleted). Blocks.
+    /// The value at `key`, if the repository holds it and it has not
+    /// expired (none if it cannot be read, or the repository is
+    /// deleted). Blocks.
+    fn get(&self, key: &str) -> Option<Vec<u8>>;
+    /// Whether the repository holds `key`, not expired (not if it cannot
+    /// be read, or the repository is deleted). Blocks.
     fn has(&self, key: &str) -> bool;
-    /// Holds `value` at `key` as of now, in place of what was there; an
-    /// error if it could not be written or the repository is deleted.
+    /// Holds `value` at `key` as of now, in place of what was there,
+    /// until `expires` (seconds since the Unix epoch, as
+    /// [`pkgpod_base::now`]; none: while the repository lives). If it
+    /// could not be written or the repository is deleted, the server
+    /// logs why and gives what to answer: [`Failed`], in fixed words.
     /// Blocks.
-    fn put(&self, key: &str, value: &[u8]) -> Result<(), String>;
+    fn put(&self, key: &str, value: &[u8], expires: Option<i64>) -> Result<(), Failed>;
+    /// Drops `key`, if it is held; [`Failed`] as for [`Kv::put`] if it
+    /// could not be. Blocks.
+    fn delete(&self, key: &str) -> Result<(), Failed>;
 }
 
 #[cfg(test)]
