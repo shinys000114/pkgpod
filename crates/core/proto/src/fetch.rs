@@ -51,7 +51,8 @@ impl Key {
     }
 
     /// The HEAD of `path`: what a file not kept is, asked without its
-    /// body, and kept nowhere.
+    /// body, and kept nowhere. It is answered as a [`Answer::Stream`]
+    /// whose body is empty, with what the upstream said of the file.
     pub fn head(repo: i64, generation: i64, path: impl Into<String>) -> Key {
         Key {
             verb: Verb::Head,
@@ -125,7 +126,9 @@ pub struct Want {
     pub renewable: bool,
     /// How long what is kept is fresh, in seconds.
     pub ttl: i64,
-    /// What is kept at the path, as the caller read it.
+    /// What is kept at the path, as the caller read it: answered from
+    /// at once where it is fresh; read again before the upstream is
+    /// asked.
     pub have: Option<CacheRow>,
     /// Where it is asked.
     pub from: From,
@@ -137,6 +140,11 @@ pub struct Want {
     pub limit: u64,
     /// The rows kept with it.
     pub also: Vec<Derived>,
+    /// Whether an answer from another address than the one asked (a
+    /// redirect followed) is [`Answer::Moved`], for the client to go
+    /// there, and not kept: a file server's directory asked without its
+    /// slash.
+    pub moves: bool,
     /// The package and the version it is a file of (statistics, pins).
     pub name: String,
     pub version: String,
@@ -157,6 +165,7 @@ impl Want {
             expect: None,
             limit,
             also: Vec::new(),
+            moves: false,
             name: String::new(),
             version: String::new(),
         }
@@ -171,7 +180,8 @@ pub enum Answer {
     /// What is kept, old: the upstream did not answer in time, or could
     /// not be asked.
     Stale(CacheRow),
-    /// A file as it arrives, while it is kept.
+    /// A file as it arrives, while it is kept; for a HEAD
+    /// ([`Key::head`]), what the upstream said of it, with no body.
     Stream(Follower),
     /// The upstream has nothing there.
     Missing,
@@ -186,14 +196,22 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
     /// The upstream's: not reached, not in time, an error, not what its
-    /// digest says, larger than is kept. Why, in words that may name
-    /// its address: the server logs them, a group's log and a writer's
-    /// prefetch report them; a client is told only that the upstream
-    /// could not be asked (a 502).
-    Upstream(String),
+    /// digest says, larger than is kept. Its kind, which the server's
+    /// log is told by, and why, in words that may name its address: the
+    /// server logs them, a group's log and a writer's prefetch report
+    /// them; a client is told only that the upstream could not be asked
+    /// (a 502).
+    Upstream(Failure, String),
     /// The server's own: what the upstream sent could not be stored or
     /// recorded (logged where it failed).
     Here(Failed),
+}
+
+/// An upstream's failure to answer, as a proxy is told it.
+impl std::convert::From<UpError> for Fault {
+    fn from(e: UpError) -> Fault {
+        Fault::Upstream(e.failure(), e.to_string())
+    }
 }
 
 /// A file as it is fetched: what the upstream said of it, and its
@@ -273,7 +291,9 @@ pub trait Upstream: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct UpRequest {
     pub verb: Verb,
-    /// An absolute http or https URL.
+    /// Of a [`From::Url`], its address, an absolute http or https URL;
+    /// of a [`From::Via`], the path in the proxy's cache
+    /// ([`Key::path`]), which that upstream knows where to ask for.
     pub url: String,
     /// Accept, and the validators of what is kept (If-None-Match,
     /// If-Modified-Since).
@@ -441,6 +461,7 @@ mod tests {
         assert_eq!(w.ttl, 0);
         assert!(w.have.is_none() && w.accept.is_none() && w.expect.is_none());
         assert!(w.also.is_empty() && w.name.is_empty() && w.version.is_empty());
+        assert!(!w.moves);
         assert_eq!(w.limit, 1 << 20);
         assert_eq!(format!("{:?}", w.from), "Url(\"http://127.0.0.1:9/hello\")");
     }
@@ -483,6 +504,7 @@ mod tests {
         ] {
             assert_eq!(e.failure(), kind, "{e:?}");
             assert_eq!(e.to_string(), words);
+            assert_eq!(Fault::from(e), Fault::Upstream(kind, words.into()));
         }
     }
 
