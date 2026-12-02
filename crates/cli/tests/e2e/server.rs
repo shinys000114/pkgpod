@@ -1245,15 +1245,23 @@ fn storage_f27_a_storage_not_mounted_is_offline_alone() {
         .cli(&["logs", "--level", "error", "--grep", "is offline"])
         .unwrap();
     assert!(log.contains("storage hdd"), "{log}");
-    // Garbage collection leaves it alone.
+    // Garbage collection leaves it alone, and the empty mount point is
+    // not adopted.
     s.pkgpod("gc");
+    let e = s.try_pkgpod("storage adopt hdd").unwrap_err();
+    assert!(e.contains("mount its disk"), "{e}");
     assert!(std::fs::read_dir(&hdd).unwrap().next().is_none());
+    // A group is changed (its own storage is online): without the
+    // member, it serves.
+    s.pkgpod("repo set all members=acme");
+    assert_eq!(code(&s, "/all/acme.txt"), 200);
 
     // Mounted again.
     std::fs::remove_dir(&hdd).unwrap();
     std::fs::rename(&away, &hdd).unwrap();
     s.restart();
     assert_eq!(code(&s, "/f/hello.txt"), 200);
+    s.pkgpod("repo set all members=f,acme");
     assert_eq!(code(&s, "/all/hello.txt"), 200);
     assert_eq!(storage_of(&s, "hdd")["offline"], json!(null));
 }

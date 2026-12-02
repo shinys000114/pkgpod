@@ -531,8 +531,9 @@ ever. Until the storage is back:
 
 - its repositories answer 503, "the repository's storage is offline:
   try again later" (`Retry-After: 300`), and so does a group that lists
-  one (a member skipped would let another answer for its names); the
-  management API refuses writes to them alike;
+  one (a member skipped would let another answer for its names; take it
+  out of the group's members to serve the rest); the management API
+  refuses writes to them alike, a change of settings or a delete too;
 - nothing is written there: no upload, version, republish, sync or new
   repository; garbage collection and the cleanup at start leave its
   directory alone (so an empty mount point is never taken for an empty
@@ -555,7 +556,9 @@ pkgpod storage adopt <name>
 
 which writes the storage's mark there, in place of none or of another's
 (it says whose), and brings it online at once. It refuses a directory
-that is not there: mount it first. Adopt only what is this storage's:
+that is not there or empty, a disk not mounted: mount it first (a
+storage to start empty again is set again: `pkgpod storage set <name>
+<path>` marks an empty directory). Adopt only what is this storage's:
 two servers sharing one storage collect each other's blobs.
 
 ## Signing keys
@@ -1107,8 +1110,9 @@ laid out as its source is at the top (a Debian archive's `dists/` and
 it to the server's user, then make the mirror and sync it:
 
 ```sh
-install -d -o pkgpod -g pkgpod -m 0750 /srv/pkgpod /srv/pkgpod/trees
-pkgpod storage set big /srv/pkgpod
+install -d -o pkgpod -g pkgpod -m 0750 /srv/pkgpod
+pkgpod storage set big /srv/pkgpod      # empty: its mark is written
+install -d -o pkgpod -g pkgpod -m 0750 /srv/pkgpod/trees
 mv /srv/mirror/debian /srv/pkgpod/trees/debian
 chown -R pkgpod:pkgpod /srv/pkgpod/trees/debian
 pkgpod repo create debian -k mirror --storage big \

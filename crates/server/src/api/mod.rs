@@ -155,8 +155,13 @@ impl App {
             e => e.into(),
         })?;
         match crate::serving::role(self, c, &r) {
-            // Nothing is written to a storage found offline.
-            Some(role) if role >= need && need >= Role::Write && storages::offline(self, &r) => {
+            // Nothing is written to a storage found offline (a group's
+            // own writes nothing there: its members may be changed).
+            Some(role)
+                if role >= need
+                    && need >= Role::Write
+                    && self.engine.offline(&r.storage).is_some() =>
+            {
                 Err(pkgpod_engine::Error::Offline(format!("{name}: {}", storages::OFFLINE)).into())
             }
             Some(role) if role >= need => {

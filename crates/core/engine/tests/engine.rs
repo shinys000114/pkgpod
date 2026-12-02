@@ -635,9 +635,12 @@ fn storage_f27_an_offline_storage_is_not_written() {
     hosted(&e, "hello");
     hosted_on(&e, "acme", "hdd");
     upload(&e, "acme", "f/x_1", "kept");
-    // Unmounted: the mount point is empty.
+    // Unmounted: the mount point is empty, which is not adopted.
     std::fs::rename(&hdd, d.path().join("hdd.away")).unwrap();
     std::fs::create_dir(&hdd).unwrap();
+    let err = e.adopt_storage("hdd").unwrap_err();
+    assert!(err.to_string().contains("mount its disk"), "{err}");
+    assert!(!hdd.join(MARK).exists());
     // Something in it that GC would take for garbage.
     let stray = e.repo("acme").unwrap().store();
     let (sha, _) = stray.put_bytes(b"stray").unwrap();
@@ -674,7 +677,8 @@ fn storage_f27_an_offline_storage_is_not_written() {
     assert!(stray.has(&sha), "GC swept an offline storage");
     // The others go on.
     assert!(upload(&e, "hello", "f/x_1", "hello").is_some());
-    // Adopted: its mark written, online.
+    // With files there (the stray blob): adopted, its mark written,
+    // online.
     assert_eq!(e.adopt_storage("hdd").unwrap(), None);
     assert!(hdd.join(MARK).is_file());
     assert_eq!(e.offline("hdd"), None);

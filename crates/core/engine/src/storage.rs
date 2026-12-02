@@ -259,21 +259,35 @@ impl Engine {
 
     /// Takes the files in storage `name`'s directory for its own: writes
     /// its mark there, in place of none or of another storage's (whose
-    /// id is returned), and brings it online. The directory must be
-    /// there: a missing mount is mounted first.
+    /// id is returned), and brings it online. The directory must hold
+    /// files: one not there or empty is a disk not mounted, mounted
+    /// first (a storage started empty again is set, not adopted).
     pub fn adopt_storage(&self, name: &str) -> Result<Option<String>> {
         let (path, id) = self.storage_row(name)?;
-        if !path.is_dir() {
-            return Err(Error::Invalid(format!(
-                "storage {name}: its directory is not there (mount it, or set another)"
-            )));
-        }
         let was = read_mark(&path).map_err(|e| io_at(&path, e))?;
         if was.as_deref() != Some(id.as_str()) {
+            if empty(&path).map_err(|e| io_at(&path, e))? {
+                return Err(Error::Invalid(format!(
+                    "storage {name}: its directory is not there or empty: mount its disk \
+                     (to start it empty, storage set it)"
+                )));
+            }
             write_mark(&path, name, &id)?;
         }
         self.recheck_storage(name)?;
         Ok(was.filter(|w| *w != id))
+    }
+
+    /// What to do of a storage offline for `why` ([`problem`]'s words).
+    pub fn storage_remedy(name: &str, why: &str) -> String {
+        if why.contains("not there") || why.contains("empty") {
+            "mount its disk and start the server again".into()
+        } else {
+            format!(
+                "if the files are this storage's, adopt them (pkgpod storage adopt {name}); \
+                 else set it where its files are"
+            )
+        }
     }
 
     /// Writes every storage's mark, from its id (a restore, whose copies

@@ -863,13 +863,12 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     // A storage whose directory does not hold its mark is offline: its
     // repositories answer 503, and nothing below touches its directory.
     for s in app.engine.check_storages().map_err(|e| e.to_string())? {
+        let why = s.offline.as_deref().unwrap_or("");
         tracing::error!(
-            "storage {} ({}) is offline: {}; its repositories answer 503 until it is mounted \
-             and the server started again, or it is adopted (pkgpod storage adopt {})",
+            "storage {} ({}) is offline: {why}; its repositories answer 503 until it is back: {}",
             s.name,
             s.path.display(),
-            s.offline.as_deref().unwrap_or(""),
-            s.name
+            pkgpod_engine::Engine::storage_remedy(&s.name, why)
         );
     }
     // Only the running server owns jobs: admin commands open the same
