@@ -12,6 +12,7 @@
 //! words its refusals in the API's ([`Refusals`]); what it needs of
 //! the server comes through pkgpod-proto's [`Host`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::MAX_CHART;
@@ -109,25 +110,44 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             };
             let app2 = app.clone();
             let prefix = path.first().map(|s| s.to_string()).unwrap_or_default();
+            // A name that cannot be a path holds no chart; a tree that
+            // cannot be read is an error, not a repository without charts.
             let leaves = tokio::task::spawn_blocking(move || {
-                app2.engine()
-                    .objects()
-                    .walk(&v.root, &prefix)
-                    .unwrap_or_default()
+                match app2.engine().objects().walk(&v.root, &prefix) {
+                    Err(pkgpod_engine::Error::Invalid(_)) => Ok(Vec::new()),
+                    r => r.map_err(|e| e.to_string()),
+                }
             })
             .await
-            .unwrap_or_default();
-            let mut all: Map<String, Value> = Map::new();
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            let leaves = match leaves {
+                Ok(l) => l,
+                Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            let mut by: BTreeMap<String, Vec<(semver::Version, Value)>> = BTreeMap::new();
             for (p, e) in &leaves {
                 let Entry::Blob { sha256, meta, .. } = e else {
                     continue;
                 };
                 let file = p.rsplit('/').next().unwrap_or("");
                 let name = meta["chart"]["name"].as_str().unwrap_or("").to_string();
-                let doc = version_doc(meta, sha256, file);
-                let list = all.entry(name).or_insert_with(|| json!([]));
-                list.as_array_mut().expect("array").push(doc);
+                let v = meta["chart"]["version"].as_str().unwrap_or("");
+                let sv = semver::Version::parse(v.trim_start_matches('v'))
+                    .unwrap_or(semver::Version::new(0, 0, 0));
+                by.entry(name)
+                    .or_default()
+                    .push((sv, version_doc(meta, sha256, file)));
             }
+            // Each chart's versions newest first, as index.yaml lists
+            // them (not by file name, 0.10.0 before 0.2.0).
+            let all: Map<String, Value> = by
+                .into_iter()
+                .map(|(name, mut vs)| {
+                    vs.sort_by(|a, b| b.0.cmp(&a.0));
+                    (name, Value::Array(vs.into_iter().map(|x| x.1).collect()))
+                })
+                .collect();
             match path {
                 [] => reply(StatusCode::OK, Value::Object(all)),
                 [name] => match all.get(*name) {
@@ -176,15 +196,23 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
 }
 
 async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Request) -> Response {
-    let force = req.uri().query().is_some_and(|q| {
-        q.split('&')
-            .any(|p| p == "force" || p.starts_with("force="))
-    });
+    // ?force (as cm-push sends it), not ?force=false or ?force=0.
+    let force = pkgpod_proto::query::params(req.uri().query().unwrap_or(""))
+        .get("force")
+        .and_then(Value::as_str)
+        .is_some_and(|v| !matches!(v, "false" | "0"));
+    // The media type, whatever its case, parameters aside.
     let multipart = req
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|c| c.starts_with("multipart/form-data"));
+        .is_some_and(|c| {
+            c.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("multipart/form-data")
+        });
     let stored = if multipart {
         let mut m = match Form::of(req, pkgpod_proto::body::MAX_UPLOAD) {
             Ok(m) => m,
@@ -230,7 +258,12 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
             .upload(&r, &up, &json!({"replace": force}), &actor)
-            .inspect(|o| app2.audit_in(&actor, "upload", &r, &o.summary))
+            // The same chart again changes nothing: no row.
+            .inspect(|o| {
+                if o.version.is_some() {
+                    app2.audit_in(&actor, "upload", &r, &o.summary);
+                }
+            })
     })
     .await;
     match res {
@@ -239,7 +272,9 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
             error(StatusCode::CONFLICT, "file already exists")
         }
         Ok(Err(pkgpod_engine::Error::Deleted(m))) => error(StatusCode::NOT_FOUND, m),
-        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e.to_string()),
+        Ok(Err(pkgpod_engine::Error::Invalid(m))) => error(StatusCode::BAD_REQUEST, m),
+        // The server's own failures (its store, its database).
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

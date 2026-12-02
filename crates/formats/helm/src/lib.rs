@@ -208,31 +208,35 @@ impl Chart {
 }
 
 /// Reads a packaged chart: a gzipped tar with `<name>/Chart.yaml`, whose
-/// name and version (semver) it takes.
+/// name and version (semver) it takes. The chart is read to its end, so
+/// one cut short anywhere (in its Chart.yaml, past it, or in the gzip
+/// stream) is refused, not taken in and served cut; a Chart.yaml over
+/// its limit is refused, not read cut to it.
 pub fn read_chart(data: &[u8]) -> Result<Chart> {
+    let bad = |e: std::io::Error| invalid(format!("the chart: {e}"));
     let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(data));
     let mut found = None;
-    for f in ar
-        .entries()
-        .map_err(|e| invalid(format!("the chart: {e}")))?
-    {
-        let mut f = f.map_err(|e| invalid(format!("the chart: {e}")))?;
-        let path = f
-            .path()
-            .map_err(|e| invalid(format!("the chart: {e}")))?
-            .to_string_lossy()
-            .into_owned();
+    for f in ar.entries().map_err(bad)? {
+        let mut f = f.map_err(bad)?;
+        let path = f.path().map_err(bad)?.to_string_lossy().into_owned();
         let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() == 2 && parts[1] == "Chart.yaml" {
+        if found.is_none() && parts.len() == 2 && parts[1] == "Chart.yaml" {
+            if f.size() > MAX_CHART_YAML {
+                return Err(invalid("its Chart.yaml is over 1 MiB"));
+            }
             let mut text = String::new();
             f.by_ref()
                 .take(MAX_CHART_YAML)
                 .read_to_string(&mut text)
                 .map_err(|e| invalid(format!("its Chart.yaml: {e}")))?;
+            if text.len() as u64 != f.size() {
+                return Err(invalid("its Chart.yaml is cut short"));
+            }
             found = Some((parts[0].to_string(), text));
-            break;
         }
     }
+    // The rest of the gzip stream, and its trailer checked.
+    std::io::copy(&mut ar.into_inner(), &mut std::io::sink()).map_err(bad)?;
     let (dir, text) = found.ok_or_else(|| invalid("the chart has no <name>/Chart.yaml"))?;
     // Aliases may stand for at most as much as the file may hold.
     let docs = pkgpod_base::yaml::load(&text, MAX_CHART_YAML)
@@ -451,6 +455,46 @@ mod tests {
             b.append_data(&mut h, p, d.as_bytes()).unwrap();
         }
         b.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// A chart cut short (in its Chart.yaml, past it, or in its gzip
+    /// stream) is refused, not taken in and served cut; so is a
+    /// Chart.yaml over its limit, not read cut to it.
+    #[test]
+    fn helm_bug_cut_charts_and_big_chart_yamls_are_refused() {
+        let gz = |tar: &[u8]| {
+            let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut z, tar).unwrap();
+            z.finish().unwrap()
+        };
+        let mut b = tar::Builder::new(Vec::new());
+        for (p, d) in [
+            (
+                "web/Chart.yaml",
+                &b"apiVersion: v2\nname: web\nversion: 0.1.0\n"[..],
+            ),
+            ("web/templates/a.yaml", &[b'x'; 4096][..]),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(d.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, p, d).unwrap();
+        }
+        let tar = b.into_inner().unwrap();
+        let whole = gz(&tar);
+        assert!(read_chart(&whole).is_ok());
+        for cut in [4, 8, 12, whole.len() / 2] {
+            assert!(read_chart(&whole[..whole.len() - cut]).is_err(), "{cut}");
+        }
+        assert!(read_chart(&gz(&tar[..2048])).is_err());
+        let e = read_chart(&gz(&tar[..512 + 20])).unwrap_err();
+        assert_eq!(e.to_string(), "its Chart.yaml is cut short");
+        let big = format!(
+            "apiVersion: v2\nname: web\nversion: 0.1.0\ndescription: {}\n",
+            "d".repeat(1 << 20)
+        );
+        let e = read_chart(&chart_tgz("web", &big)).unwrap_err();
+        assert_eq!(e.to_string(), "its Chart.yaml is over 1 MiB");
     }
 
     #[test]

@@ -26613,6 +26613,96 @@ fn rpm_packages_with_dnf() {
     );
 }
 
+/// helm (ChartMuseum's API): ?force=false and ?force=0 do not replace a
+/// chart, ?force does; a form is a form whatever the case of its type;
+/// the same chart again writes no audit row; a chart's versions are
+/// listed newest first; a tree that cannot be read is a 500, not a
+/// repository without charts.
+#[test]
+fn helm_bug_force_forms_order_audit_and_unreadable_tree() {
+    if !have("tar") {
+        return;
+    }
+    let mut s = Server::start();
+    s.cli(&["repo", "create", "hc", "-f", "helm"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "hc", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let work = s.dir.path().join("helmbug");
+    let chart = |version: &str, values: &str| {
+        let d = work.join(format!("{version}-{values}"));
+        std::fs::create_dir_all(d.join("web")).unwrap();
+        std::fs::write(
+            d.join("web/Chart.yaml"),
+            format!("apiVersion: v2\nname: web\nversion: {version}\n"),
+        )
+        .unwrap();
+        std::fs::write(d.join("web/values.yaml"), format!("a: {values}\n")).unwrap();
+        let ok = Command::new("tar")
+            .args(["czf", "web.tgz", "web"])
+            .current_dir(&d)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        std::fs::read(d.join("web.tgz")).unwrap()
+    };
+    let c = reqwest::blocking::Client::new();
+    let push = |query: &str, ct: &str, body: Vec<u8>| {
+        let r = c
+            .post(s.url(&format!("/hc/api/charts{query}")))
+            .basic_auth("token", Some(&tok))
+            .header("content-type", ct)
+            .body(body)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let raw = "application/gzip";
+    let one = chart("0.2.0", "one");
+    assert_eq!(push("", raw, one.clone()).0, 201);
+    assert_eq!(push("", raw, one).0, 201);
+    assert_eq!(audited_rows(&s, "hc", "upload").len(), 1);
+    for q in ["?force=false", "?force=0", ""] {
+        let (st, out) = push(q, raw, chart("0.2.0", "two"));
+        assert_eq!(st, 409, "{q}: {out}");
+    }
+    let (st, out) = push("?force", raw, chart("0.2.0", "two"));
+    assert_eq!(st, 201, "{out}");
+    let (ct, body) = form_of("chart", &chart("0.10.0", "one"));
+    let (st, out) = push(
+        "",
+        &ct.replace("multipart/form-data", "Multipart/Form-Data"),
+        body,
+    );
+    assert_eq!(st, 201, "{out}");
+    let get = |s: &Server, path: &str| {
+        let r = c
+            .get(s.url(path))
+            .basic_auth("token", Some(&tok))
+            .send()
+            .unwrap();
+        let st = r.status().as_u16();
+        (st, r.json::<Value>().unwrap_or(Value::Null))
+    };
+    let (st, list) = get(&s, "/hc/api/charts/web");
+    assert_eq!(st, 200);
+    let versions: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(versions, ["0.10.0", "0.2.0"]);
+    // Its tree objects gone, and none kept in memory.
+    sql(&s, "DELETE FROM objects");
+    s.restart();
+    for path in ["/hc/api/charts", "/hc/api/charts/web"] {
+        assert_eq!(get(&s, path).0, 500, "{path}");
+    }
+}
+
 #[test]
 fn helm_charts_with_helm() {
     let images = images_here(&["alpine/helm:3.19.0", "alpine/helm:4.3.2"]);

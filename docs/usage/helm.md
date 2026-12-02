@@ -42,7 +42,8 @@ A chart is uploaded as `helm package` makes it. Upload parameter:
 
 A version is uploaded once: the same chart again changes nothing,
 other content under the same name and version is refused unless
-replaced.
+replaced. A chart is read to its end (a chart cut short is refused),
+its Chart.yaml at most 1 MiB.
 
 As the How to use tab gives it, for `charts` at
 `https://pkg.example.org/charts/`:
@@ -66,9 +67,9 @@ At `<address>api/charts`, with a write token for changes:
 
 | Request | What |
 | --- | --- |
-| `POST api/charts` | Upload a chart: the body, or a form's `chart` field; `?force` replaces a version. |
-| `GET api/charts` | Every chart and its versions. |
-| `GET api/charts/<name>` | A chart's versions. |
+| `POST api/charts` | Upload a chart: the body, or a form's `chart` field; `?force` replaces a version (`?force=false` or `?force=0` does not). |
+| `GET api/charts` | Every chart and its versions, newest first. |
+| `GET api/charts/<name>` | A chart's versions, newest first. |
 | `GET api/charts/<name>/<version>` | One version. |
 | `DELETE api/charts/<name>/<version>` | Remove a version (a new version of the repository). |
 
