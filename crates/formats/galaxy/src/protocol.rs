@@ -146,13 +146,17 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         ),
         (m, ["api", "v3", "collections", ns, name]) if *m == Method::GET || *m == Method::HEAD => {
             let vs = versions(&app, &a.version, ns, name).await;
-            let Some((hv, _, _, meta)) = vs.last() else {
+            let Some((hv, ..)) = vs.last() else {
                 return error(
                     StatusCode::NOT_FOUND,
                     format!("collection {ns}.{name} not found"),
                 );
             };
-            let t = |m: &Value| crate::time(m["time"].as_i64().unwrap_or(0));
+            // Made with its first upload, updated with its last, in
+            // whatever order of versions they came.
+            let times = vs.iter().map(|x| x.3["time"].as_i64().unwrap_or(0));
+            let (first, last) = (times.clone().min(), times.max());
+            let t = |at: Option<i64>| crate::time(at.unwrap_or(0));
             reply(
                 StatusCode::OK,
                 json!({
@@ -160,7 +164,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                     "namespace": ns, "name": name, "deprecated": false,
                     "versions_url": format!("{}versions/", coll_url(ns, name)),
                     "highest_version": {"href": format!("{}versions/{hv}/", coll_url(ns, name)), "version": hv.to_string()},
-                    "created_at": t(&vs[0].3), "updated_at": t(meta),
+                    "created_at": t(first), "updated_at": t(last),
                 }),
             )
         }
@@ -393,9 +397,10 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     let Some((sha256, size)) = file else {
         return error(StatusCode::BAD_REQUEST, "no file in the upload");
     };
+    // Hex in either case.
     if let Some(given) = sha_given
         && !given.is_empty()
-        && given != sha256.hex()
+        && !given.eq_ignore_ascii_case(&sha256.hex())
     {
         return error(
             StatusCode::BAD_REQUEST,

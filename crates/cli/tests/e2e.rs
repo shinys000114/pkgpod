@@ -31229,6 +31229,85 @@ fn galaxy_collections_with_ansible_galaxy() {
     assert!(ok && out.contains("\"msg\": \"hello 1.0.0\""), "{out}");
 }
 
+/// A sha256 given in upper case is the file's; a collection was made
+/// with its first upload and updated with its last, whatever their
+/// versions' order.
+#[test]
+fn galaxy_bug_sha256_in_any_case_and_times_by_upload() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&["repo", "create", "ans", "-f", "galaxy"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "ans", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let work = s.dir.path().join("galaxybug");
+    let collection = |ver: &str| {
+        let d = work.join(ver);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("MANIFEST.json"),
+            format!(
+                r#"{{"collection_info": {{"namespace": "acme", "name": "hello", "version": "{ver}"}}}}"#
+            ),
+        )
+        .unwrap();
+        let ok = Command::new("tar")
+            .args(["czf", "a.tar.gz", "MANIFEST.json"])
+            .current_dir(&d)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        std::fs::read(d.join("a.tar.gz")).unwrap()
+    };
+    use reqwest::blocking::multipart::{Form, Part};
+    let c = reqwest::blocking::Client::new();
+    let publish = |data: Vec<u8>, sha: String| {
+        let form = Form::new()
+            .text("sha256", sha)
+            .part("file", Part::bytes(data).file_name("a.tar.gz"));
+        let r = c
+            .post(s.url("/ans/api/v3/artifacts/collections/"))
+            .basic_auth("token", Some(&tok))
+            .multipart(form)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let read = |path: &str| {
+        let r = c
+            .get(s.url(path))
+            .basic_auth("token", Some(&tok))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{path}");
+        r.json::<Value>().unwrap()
+    };
+    let one = collection("1.0.0");
+    let sha = pkgpod_deb::hash::hash_bytes(&one)
+        .sha256
+        .to_ascii_uppercase();
+    let (st, out) = publish(one, sha);
+    assert_eq!(st, 202, "{out}");
+    // A later second, for a lower version.
+    std::thread::sleep(Duration::from_millis(1100));
+    let old = collection("0.9.0");
+    let sha = pkgpod_deb::hash::hash_bytes(&old).sha256;
+    let (st, out) = publish(old, sha);
+    assert_eq!(st, 202, "{out}");
+    let at = |v: &str| {
+        read(&format!("/ans/api/v3/collections/acme/hello/versions/{v}/"))["created_at"].clone()
+    };
+    let (first, last) = (at("1.0.0"), at("0.9.0"));
+    assert_ne!(first, last);
+    let coll = read("/ans/api/v3/collections/acme/hello/");
+    assert_eq!(coll["highest_version"]["version"], "1.0.0");
+    assert_eq!((&coll["created_at"], &coll["updated_at"]), (&first, &last));
+}
+
 #[test]
 fn upload_forms_bound_their_fields() {
     if !have("tar") {
