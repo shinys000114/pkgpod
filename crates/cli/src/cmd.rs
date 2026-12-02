@@ -2426,10 +2426,18 @@ fn secret(x: &Ctx, repo: &str, cmd: SecretCmd) -> Result<(), CliError> {
             origin,
             secret_stdin,
         } => {
-            let what = if kind == "bearer" {
-                "token"
-            } else {
-                "password"
+            // Refused before the value is asked for.
+            let what = match (kind.as_str(), &user) {
+                ("basic", Some(_)) => "password",
+                ("basic", None) => {
+                    return Err(CliError::usage("a basic secret needs --user"));
+                }
+                ("bearer", _) => "token",
+                _ => {
+                    return Err(CliError::usage(format!(
+                        "{kind:?}: a secret is basic or bearer"
+                    )));
+                }
             };
             let value = if secret_stdin {
                 term::read_stdin_line()

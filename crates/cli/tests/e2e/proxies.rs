@@ -649,6 +649,11 @@ fn secret_sealed_at_rest_and_never_echoed() {
         out.unwrap().trim(),
         "px: basic secret set for http://127.0.0.1:9"
     );
+    // The CLI refuses what it can before it asks for the value.
+    let err = cli_fails(&s, "repo secret px set basic --secret-stdin");
+    assert!(err.contains("needs --user"), "{err}");
+    let err = cli_fails(&s, "repo secret px set digest --secret-stdin");
+    assert!(err.contains("basic or bearer"), "{err}");
     let at = "/api/v1/repos/px/secrets";
     let boss = As::User("boss", "boss-password");
     let other = json!({"kind": "bearer", "secret": token,
