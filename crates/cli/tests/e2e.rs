@@ -31426,6 +31426,110 @@ fn drain_refused_api_bodies_and_keep_the_connection() {
     }
 }
 
+/// The registry's 429 (too many uploads under way) sheds load: what
+/// the refused POST sent is not read off, and its HTTP/1.1 connection
+/// closes after the answer, where a refusal of another kind keeps it.
+/// Over HTTP/2 a refusal ends its own stream: it is answered at once,
+/// not after the body still coming is read for its five seconds.
+#[test]
+fn drain_skip_a_429_and_http2_refusals() {
+    use std::io::Write;
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
+    s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
+    s.cli(&["grant", "set", "img", "user:dev", "write"])
+        .unwrap();
+    let c = reqwest::blocking::Client::new();
+    // Each repository holds 64 uploads under way at most.
+    for _ in 0..64 {
+        let r = c
+            .post(s.url("/v2/img/app/blobs/uploads/"))
+            .basic_auth("dev", Some("dev-password"))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 202);
+    }
+    let dev = basic_field("dev", "dev-password");
+    let mut t = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
+    t.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    t.write_all(
+        format!(
+            "POST /v2/img/app/blobs/uploads/ HTTP/1.1\r\nHost: t\r\n{dev}Content-Length: 5\r\n\r\nhello"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let (head, body) = answer_on(&mut t).expect("an answer");
+    assert!(head.starts_with("HTTP/1.1 429 "), "{head}");
+    assert!(
+        String::from_utf8_lossy(&body).contains("TOOMANYREQUESTS"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("\r\nconnection: close\r\n"),
+        "{head}"
+    );
+    let (closed, more) = closed_after(&mut t);
+    assert!(
+        closed && more.is_empty(),
+        "the connection stayed open: {:?}",
+        String::from_utf8_lossy(&more)
+    );
+    // Over HTTP/2 (prior knowledge), a PUT to no repository, its body
+    // still coming: its 404 comes before a drain's five seconds.
+    let frame = |kind: u8, flags: u8, stream: u32, payload: &[u8]| {
+        let mut f = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+        f.extend([kind, flags]);
+        f.extend(stream.to_be_bytes());
+        f.extend(payload);
+        f
+    };
+    let auth = dev
+        .trim_end()
+        .strip_prefix("Authorization: ")
+        .unwrap()
+        .to_string();
+    // :method PUT, :scheme http, :path, :authority, authorization: each
+    // a literal of a name in the static table, not indexed.
+    let mut block = vec![0x02, 3];
+    block.extend(b"PUT");
+    block.push(0x86);
+    block.extend([0x04, 14]);
+    block.extend(b"/nowhere/b.bin");
+    block.extend([0x01, 1, b't']);
+    block.extend([0x0f, 23 - 15, auth.len() as u8]);
+    block.extend(auth.as_bytes());
+    let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    hello.extend(frame(4, 0, 0, &[]));
+    hello.extend(frame(1, 4, 1, &block));
+    hello.extend(frame(0, 0, 1, b"hello"));
+    let mut t = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
+    t.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let at = std::time::Instant::now();
+    t.write_all(&hello).unwrap();
+    let answer = loop {
+        use std::io::Read;
+        let mut head = [0u8; 9];
+        t.read_exact(&mut head).expect("a frame");
+        let mut payload = vec![0u8; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+        t.read_exact(&mut payload).expect("a frame's payload");
+        let stream = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+        match (head[3], head[4] & 1) {
+            (1, _) if stream == 1 => break payload,
+            (4, 0) => t.write_all(&frame(4, 1, 0, &[])).unwrap(),
+            (7, _) => panic!("GOAWAY: {payload:?}"),
+            _ => {}
+        }
+    };
+    let took = at.elapsed();
+    // :status 404, from the static table.
+    assert_eq!(answer.first(), Some(&0x8d), "{answer:?}");
+    assert!(took < Duration::from_secs(5), "answered after {took:?}");
+}
+
 /// A refused body sent slowly is read off for a few seconds at most:
 /// then the refusal is answered, says the connection closes, and
 /// closes it. An anonymous caller at a private repository cannot hold

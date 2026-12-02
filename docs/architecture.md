@@ -306,7 +306,10 @@ close`. What any other refusal leaves of a body is read off alike, on
 the serving listeners and the management one, whoever refused it (the
 registry, a format past its body limit or at an endpoint it does not
 offer, as npm's 404 to `npm audit`'s POSTs, the API), the bytes read
-before counting toward the 16 MiB (`serving::drain_refused`).
+before counting toward the 16 MiB (`serving::drain_refused`). Only
+over HTTP/1: over HTTP/2 a refusal ends its own stream, the connection
+goes on, and it is answered at once. A 429 or a 503 sheds load: its
+body is not read, and its connection closes after it.
 Downloads served whole are counted by package, version and day
 (`serving/stats.rs`).
 Every answer's `Cache-Control` comes from its cache class

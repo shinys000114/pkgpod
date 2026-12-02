@@ -312,16 +312,35 @@ pub(crate) fn resolve_links_at(
 /// asked for it (`Expect: 100-continue`: it is answered at once, not
 /// asked): `r` then says the connection closes after it. A body that
 /// cannot be read is answered as before (its connection is closed too).
+/// Not over HTTP/2 or later, nor for a 429 or a 503 ([`rest_drained`]).
 pub(crate) async fn drained(req: Request, r: Response) -> Response {
     let asks = asks(req.headers());
-    rest_drained(asks, req.into_body(), 0, r).await
+    let version = req.version();
+    rest_drained(version, asks, req.into_body(), 0, r).await
 }
 
 /// [`drained`], of what is left of a body of which `read` bytes were
-/// read already (they count toward [`DRAIN_BODY`]); `asks`, whether its
-/// client still waits to be asked for it.
-async fn rest_drained(asks: bool, body: Body, read: u64, mut r: Response) -> Response {
-    if !drain(asks, body, read).await {
+/// read already (they count toward [`DRAIN_BODY`]) of a request of HTTP
+/// `version`; `asks`, whether its client still waits to be asked for
+/// it. Over HTTP/2 or later `r` is answered at once, as it is: it ends
+/// its own stream only, and the connection goes on, so there is none to
+/// save. A 429 or a 503 sheds load: none of the body is read, as if
+/// its client waited to be asked (the connection closes after it).
+async fn rest_drained(
+    version: axum::http::Version,
+    asks: bool,
+    body: Body,
+    read: u64,
+    mut r: Response,
+) -> Response {
+    if version >= axum::http::Version::HTTP_2 {
+        return r;
+    }
+    let busy = matches!(
+        r.status(),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    );
+    if !drain(asks || busy, body, read).await {
         r.headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
@@ -380,13 +399,15 @@ const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 /// the registry (its own refusals, and the server's 404 when the
 /// repository a name went to is gone), a body refused past its limit as
 /// it came, the management listener. Not if the handler still holds
-/// the body (a task of its own reads it).
+/// the body (a task of its own reads it). Not over HTTP/2 or later, nor
+/// for a 429 or a 503 ([`rest_drained`]).
 pub(crate) async fn drain_refused(req: Request, next: axum::middleware::Next) -> Response {
     use axum::body::HttpBody;
     if req.body().is_end_stream() {
         return next.run(req).await;
     }
     let asks = asks(req.headers());
+    let version = req.version();
     let (parts, body) = req.into_parts();
     let (body, lent) = pkgpod_proto::body::lend(pkgpod_proto::body::boxed(body));
     let r = next.run(Request::from_parts(parts, Body::new(body))).await;
@@ -402,7 +423,14 @@ pub(crate) async fn drain_refused(req: Request, next: axum::middleware::Next) ->
         return r;
     };
     // Asked for, its client was told to send it.
-    rest_drained(asks && !left.asked, Body::new(left.body), left.read, r).await
+    rest_drained(
+        version,
+        asks && !left.asked,
+        Body::new(left.body),
+        left.read,
+        r,
+    )
+    .await
 }
 
 pub(crate) fn status(s: StatusCode) -> Response {
@@ -2355,6 +2383,74 @@ th, td {{ text-align:left; padding:.45rem .6rem; border-bottom:1px solid var(--l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused body is read off over HTTP/1 only, and not for a 429 or
+    /// a 503: over HTTP/2 the refusal ends its stream alone, so reading
+    /// the body would only hold its answer back (up to DRAIN_TIME), and
+    /// a 429 or 503 sheds load (the HTTP/1 connection then closes). The
+    /// body here is still coming; time is the test's own.
+    #[tokio::test(start_paused = true)]
+    async fn drain_skip_http2_and_busy_refusals() {
+        use axum::http::Version;
+        let answer = |code: u16| status(StatusCode::from_u16(code).unwrap());
+        let app = Router::new()
+            .route(
+                "/{code}",
+                axum::routing::any(move |axum::extract::Path(code): axum::extract::Path<u16>| {
+                    std::future::ready(answer(code))
+                }),
+            )
+            .route(
+                "/drained/{code}",
+                axum::routing::any(
+                    move |axum::extract::Path(code): axum::extract::Path<u16>, req: Request| {
+                        drained(req, answer(code))
+                    },
+                ),
+            )
+            .layer(axum::middleware::from_fn(drain_refused));
+        for (version, path, coming, drains, closes) in [
+            (Version::HTTP_11, "/403", true, true, true),
+            (Version::HTTP_11, "/drained/403", true, true, true),
+            (Version::HTTP_2, "/403", true, false, false),
+            (Version::HTTP_2, "/drained/403", true, false, false),
+            (Version::HTTP_2, "/429", true, false, false),
+            (Version::HTTP_11, "/429", true, false, true),
+            (Version::HTTP_11, "/503", true, false, true),
+            (Version::HTTP_11, "/drained/429", true, false, true),
+            (Version::HTTP_11, "/drained/503", true, false, true),
+            (Version::HTTP_11, "/429", false, false, false),
+        ] {
+            let case = format!("{version:?} {path} coming={coming}");
+            let body = if coming {
+                Body::from_stream(
+                    futures_util::stream::once(std::future::ready(Ok::<_, std::io::Error>(
+                        axum::body::Bytes::from_static(b"hello"),
+                    )))
+                    .chain(futures_util::stream::pending()),
+                )
+            } else {
+                Body::empty()
+            };
+            let req = axum::http::Request::builder()
+                .method(Method::PUT)
+                .uri(path)
+                .version(version)
+                .body(body)
+                .unwrap();
+            let t = tokio::time::Instant::now();
+            let r = app.clone().oneshot(req).await.unwrap();
+            let took = t.elapsed();
+            assert_eq!(took >= DRAIN_TIME, drains, "{case}: {took:?}");
+            assert_eq!(
+                r.headers()
+                    .get(header::CONNECTION)
+                    .is_some_and(|v| v == "close"),
+                closes,
+                "{case}"
+            );
+        }
+    }
 
     /// Which handler, by name.
     fn which(h: Handler) -> &'static str {
