@@ -819,4 +819,78 @@ mod tests {
             json!({})
         );
     }
+
+    /// The settings form, and the new-repository form, set who may read
+    /// a repository with a select of public, internal and private (the
+    /// current one chosen), not a box; a save sets it, and a value that
+    /// is none of them is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn visibility_surface_settings_form_has_a_visibility_select() {
+        let d = tempfile::tempdir().unwrap();
+        let app = App::open(crate::Config {
+            data_dir: d.path().join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        let n = pkgpod_engine::NewRepo {
+            name: "hello".into(),
+            format: probe::ID.into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({"visibility": "internal"}),
+        };
+        app.engine.create_repo(n, "test").unwrap();
+        let u = app.auth.create_user("ann", "ann-password", true).unwrap();
+        let (sid, csrf) = app.auth.create_session(&u).unwrap();
+        let page = |path: &str| {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .header(header::HOST, "localhost")
+                .header(header::COOKIE, format!("{}={sid}", api::SESSION_COOKIE))
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let resp = crate::web::router(app).oneshot(req).await.unwrap();
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+                String::from_utf8(body.unwrap().to_vec()).unwrap()
+            }
+        };
+        let select = |html: &str| {
+            let at = html
+                .find("<select name=\"visibility\">")
+                .unwrap_or_else(|| panic!("no visibility select in:\n{html}"));
+            let end = at + html[at..].find("</select>").unwrap();
+            html[at..end].to_string()
+        };
+        let form = page("/r/hello/settings").await;
+        assert!(!form.contains("name=\"public\""), "{form}");
+        assert_eq!(
+            select(&form),
+            "<select name=\"visibility\"><option>public</option>\
+             <option selected>internal</option><option>private</option>"
+        );
+        let new = page("/new").await;
+        assert!(
+            select(&new).contains("<option selected>private</option>"),
+            "{new}"
+        );
+        let saved = save(&app, &sid, &csrf, "hello", "visibility=public").await;
+        assert!(saved.contains("Saved."), "{saved}");
+        assert_eq!(
+            app.engine.repo("hello").unwrap().settings["visibility"],
+            "public"
+        );
+        let form = page("/r/hello/settings").await;
+        assert!(
+            select(&form).contains("<option selected>public</option>"),
+            "{form}"
+        );
+        let saved = save(&app, &sid, &csrf, "hello", "visibility=open").await;
+        assert!(!saved.contains("Saved."), "{saved}");
+        assert_eq!(
+            app.engine.repo("hello").unwrap().settings["visibility"],
+            "public"
+        );
+    }
 }

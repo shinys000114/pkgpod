@@ -361,4 +361,61 @@ mod tests {
         let r = serve(&app, &anon, &open, "", None);
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
+
+    /// An internal repository's badges, and a public group's with an
+    /// internal member, are not there to an anonymous caller; a user
+    /// and its badge token are shown them, never shared: only a public
+    /// one's are kept by caches in between.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn visibility_surface_an_internal_badge_is_never_shared() {
+        use crate::serving::status::tests::repo;
+        use serde_json::json;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        repo(&app, "hello", Kind::Hosted, json!({"visibility": "public"}));
+        repo(
+            &app,
+            "acme",
+            Kind::Hosted,
+            json!({"visibility": "internal"}),
+        );
+        let g = json!({"members": ["hello", "acme"], "visibility": "public"});
+        repo(&app, "pkgs", Kind::Group, g);
+        let dev = app.auth.create_user("dev", "dev-password", false).unwrap();
+        let dev = Caller {
+            user: Some(dev),
+            scope: None,
+        };
+        let anon = Caller::anonymous();
+        let cc = |r: &Response| {
+            r.headers()
+                .get(header::CACHE_CONTROL)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        let ask = |who: &Caller, repo: &str, q: &str| {
+            serve(&app, who, &[repo.into(), "status.svg".into()], q, None)
+        };
+        let r = ask(&anon, "hello", "");
+        assert_eq!(
+            (r.status(), cc(&r)),
+            (StatusCode::OK, Some("no-cache".into()))
+        );
+        for repo in ["acme", "pkgs"] {
+            let t = new_token(&app, repo).unwrap();
+            assert_eq!(
+                ask(&anon, repo, "").status(),
+                StatusCode::NOT_FOUND,
+                "{repo}"
+            );
+            let r = ask(&anon, repo, "token=nope");
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{repo}");
+            for (who, q) in [(&dev, String::new()), (&anon, format!("token={t}"))] {
+                let r = ask(who, repo, &q);
+                assert_eq!(
+                    (r.status(), cc(&r)),
+                    (StatusCode::OK, Some("private, no-cache".into())),
+                    "{repo} {q}"
+                );
+            }
+        }
+    }
 }

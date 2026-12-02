@@ -843,6 +843,46 @@ mod tests {
         assert!(e.to_string().contains("--storage inside=PATH"), "{e}");
     }
 
+    /// Each repository's visibility goes into its repo.json and comes
+    /// back as it was: a public one, an internal one, and a private one
+    /// (the default, written out as such).
+    #[test]
+    fn visibility_surface_a_dump_carries_each_repository_s_visibility() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
+        let n = NewRepo {
+            name: "plain".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        old.engine.create_repo(n, "test").unwrap();
+        let one = d.path().join("one");
+        export(&old, &one, all(), &mut |_| {}).unwrap();
+        let want = [
+            ("tree", "public"),
+            ("prox", "internal"),
+            ("plain", "private"),
+        ];
+        for (r, vis) in want {
+            let j = json_file(&one.join(format!("repos/{r}/repo.json")));
+            assert_eq!(j["settings"]["visibility"], vis, "{r}");
+        }
+        let new = open(&d.path().join("new"));
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let rep = import(&new, &one, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        for (r, vis) in want {
+            let info = new.engine.repo(r).unwrap();
+            assert_eq!(pkgpod_proto::Visibility::of(&info).as_str(), vis, "{r}");
+        }
+    }
+
     /// A dump the last build before the schema baseline made (the bridge
     /// build, from data of every kind but keys) is taken in whole by
     /// this one: kept in the repository, so that every edit of the

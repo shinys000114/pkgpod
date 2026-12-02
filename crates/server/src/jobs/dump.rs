@@ -921,7 +921,7 @@ pub(super) mod tests {
             format: "files".into(),
             kind: pkgpod_engine::Kind::Proxy,
             storage: None,
-            settings: json!({"upstream": "http://127.0.0.1:9/"}),
+            settings: json!({"upstream": "http://127.0.0.1:9/", "visibility": "internal"}),
         };
         let prox = app.engine.create_repo(n, "test").unwrap();
         let (sha, size) = prox.store().put_bytes(b"cached").unwrap();
