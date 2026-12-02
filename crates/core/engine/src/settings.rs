@@ -49,6 +49,20 @@ pub struct Field {
     /// is for: it is parsed for that and kept in its normal form.
     #[serde(skip)]
     pub addr: Option<Use<'static>>,
+    /// What a list of package names takes ([`Field::patterns`],
+    /// [`Field::names`]): each item is checked for it.
+    #[serde(skip)]
+    pub pattern: Option<Pattern>,
+}
+
+/// What each item of a list of package names may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pattern {
+    /// A name, or a prefix ending in `*` (`@acme/*`, `com.acme:*`):
+    /// a `*` anywhere else is refused.
+    Prefix,
+    /// A name alone: a `*` is refused.
+    Exact,
 }
 
 impl Field {
@@ -61,6 +75,7 @@ impl Field {
             min: None,
             max: None,
             addr: None,
+            pattern: None,
         }
     }
     /// An address for `u` (empty: none), kept in its normal form.
@@ -86,6 +101,7 @@ impl Field {
             min: None,
             max: None,
             addr: None,
+            pattern: None,
         }
     }
     pub fn int(name: &'static str, default: i64, help: &'static str) -> Field {
@@ -97,6 +113,7 @@ impl Field {
             min: Some(0),
             max: None,
             addr: None,
+            pattern: None,
         }
     }
 
@@ -105,6 +122,21 @@ impl Field {
         Field {
             max: Some(max),
             ..self
+        }
+    }
+    /// A list of package names, each a name or a prefix ending in `*`
+    /// ([`Pattern::Prefix`]).
+    pub fn patterns(name: &'static str, help: &'static str) -> Field {
+        Field {
+            pattern: Some(Pattern::Prefix),
+            ..Field::list(name, help)
+        }
+    }
+    /// A list of package names, each one name ([`Pattern::Exact`]).
+    pub fn names(name: &'static str, help: &'static str) -> Field {
+        Field {
+            pattern: Some(Pattern::Exact),
+            ..Field::list(name, help)
         }
     }
     pub fn list(name: &'static str, help: &'static str) -> Field {
@@ -116,6 +148,7 @@ impl Field {
             min: None,
             max: None,
             addr: None,
+            pattern: None,
         }
     }
     pub fn choice(
@@ -134,6 +167,7 @@ impl Field {
             min: None,
             max: None,
             addr: None,
+            pattern: None,
         }
     }
     pub fn multi(name: &'static str, choices: Vec<String>, help: &'static str) -> Field {
@@ -145,6 +179,7 @@ impl Field {
             min: None,
             max: None,
             addr: None,
+            pattern: None,
         }
     }
     pub fn long(name: &'static str, help: &'static str) -> Field {
@@ -156,6 +191,7 @@ impl Field {
             min: None,
             max: None,
             addr: None,
+            pattern: None,
         }
     }
     pub fn json(name: &'static str, default: Value, help: &'static str) -> Field {
@@ -167,6 +203,7 @@ impl Field {
             min: None,
             max: None,
             addr: None,
+            pattern: None,
         }
     }
 }
@@ -274,7 +311,11 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
             )
             .at_most(1 << 40),
         );
-        v.push(Field::list(
+        v.push(Field::patterns(
+            "include",
+            "Names only asked for upstream, where there are any (a * at the end matches the rest): a vendor's registry asked only for its own scope (@vendor/*). Empty: every name not excluded.",
+        ));
+        v.push(Field::patterns(
             "exclude",
             "Names never asked for upstream (a * at the end matches the rest): your own packages' names, so they are not looked up in a public registry.",
         ));
@@ -283,6 +324,18 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
         v.insert(0, Field::list(
             "members",
             "Repositories of the same format it reads, in this order, hosted and mirror ones before proxies: for each package, the first that has it answers alone.",
+        ));
+        v.insert(1, Field::patterns(
+            "reserve",
+            "Names that never come from a proxy member (a * at the end matches the rest), published here yet or not: your own scope (@acme/*, com.acme:*).",
+        ));
+        v.insert(2, Field::patterns(
+            "block",
+            "Names no member answers (a * at the end matches the rest), and listings and searches leave out.",
+        ));
+        v.insert(3, Field::names(
+            "release",
+            "Exact names that come from a proxy member again where no hosted or mirror member has them, though the group holds or reserves them.",
         ));
     }
     v
@@ -351,9 +404,35 @@ pub fn read(fields: &[Field], v: &Value) -> Result<(Value, Addresses)> {
         if let Some(u) = f.addr {
             val = addresses(f, u, &val, &mut addrs)?;
         }
+        if let Some(p) = f.pattern {
+            check_patterns(f, p, &val)?;
+        }
         out.insert(f.name.to_string(), val);
     }
     Ok((Value::Object(out), addrs))
+}
+
+/// Checks the items of list field `f`'s value `v`, package names, as
+/// `p` says they may be.
+fn check_patterns(f: &Field, p: Pattern, v: &Value) -> Result<()> {
+    for item in v.as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let bad = |why: &str| {
+            Err(Error::Invalid(format!(
+                "setting {}: {item:?}: {why}",
+                f.name
+            )))
+        };
+        if item.is_empty() || item.contains(char::is_whitespace) {
+            return bad("a name has no blanks");
+        }
+        match (p, item.find('*')) {
+            (_, None) => {}
+            (Pattern::Prefix, Some(i)) if i + 1 == item.len() => {}
+            (Pattern::Prefix, Some(_)) => return bad("a * only at the end, after a prefix"),
+            (Pattern::Exact, Some(_)) => return bad("exact names only, no *"),
+        }
+    }
+    Ok(())
 }
 
 /// An address field's value (a text, or a list's items) parsed for

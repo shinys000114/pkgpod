@@ -13,7 +13,9 @@
 //! A member that leaves a group, taken out by a change of the group's
 //! settings or deleted, leaves the names it held with the group
 //! ([`Leave`]), in the transaction that takes it out: whoever changes
-//! the list, the API, `admin import` or a delete.
+//! the list, the API, `admin import` or a delete. What the group holds,
+//! its hosted members' names and those, keeps a name from its proxies
+//! ([`Engine::held`]).
 
 use rusqlite::{Transaction, params};
 use serde_json::Value;
@@ -137,7 +139,8 @@ impl Engine {
     ///   hosted and mirror members first, so a public registry's
     ///   package never answers for a name they have).
     ///
-    /// `deploy` and name patterns are not settings yet.
+    /// Its name patterns (`reserve`, `block`, `release`) are checked as
+    /// its settings are read ([`crate::settings::Pattern`]).
     pub fn check_group(
         &self,
         group: &str,
@@ -221,6 +224,30 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+impl Engine {
+    /// Whether one of repositories `repos` (by id: a group and the
+    /// hosted members it lists) holds one of `keys`, canonical keys of
+    /// package names ([`crate::Format::name_key`]): a `names` row, of a
+    /// name a hosted repository has held or a member that left a group
+    /// held.
+    pub fn held(&self, repos: &[i64], keys: &[String]) -> Result<bool> {
+        if repos.is_empty() || keys.is_empty() {
+            return Ok(false);
+        }
+        self.db().read(|c| {
+            let mut st = c.prepare_cached("SELECT 1 FROM names WHERE repo = ?1 AND name = ?2")?;
+            for r in repos {
+                for k in keys {
+                    if st.exists(params![r, k])? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
     }
 }
 

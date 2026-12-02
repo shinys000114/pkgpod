@@ -1850,3 +1850,101 @@ fn names_a_deleted_member_leaves_its_names_with_each_group() {
             .is_empty()
     );
 }
+
+/// A group holds a name one of its hosted members has held, or a
+/// member that left it held: asked by the group's id and its hosted
+/// members', by any of several keys.
+#[test]
+fn choose_held_reads_the_names_of_a_group_and_its_hosted_members() {
+    let (_d, e) = group_engine();
+    upload(&e, "h", "a/hello_1.0", "hello");
+    upload(&e, "h2", "a/acme_1.0", "acme");
+    group(&e, "g", &["h", "h2", "px"]).unwrap();
+    let id = |r: &str| e.repo(r).unwrap().id;
+    let keys = |k: &[&str]| k.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+    let (g, h, h2) = (id("g"), id("h"), id("h2"));
+    assert!(e.held(&[g, h, h2], &keys(&["hello"])).unwrap());
+    assert!(e.held(&[g, h, h2], &keys(&["nothere", "acme"])).unwrap());
+    assert!(!e.held(&[g, h], &keys(&["acme"])).unwrap());
+    assert!(!e.held(&[g, h, h2], &keys(&["nothere"])).unwrap());
+    assert!(!e.held(&[], &keys(&["hello"])).unwrap());
+    assert!(!e.held(&[g, h], &[]).unwrap());
+    // h2 taken out: the group holds its acme.
+    e.update_settings("g", &json!({"members": ["h", "px"]}))
+        .unwrap();
+    assert!(e.held(&[g, h], &keys(&["acme"])).unwrap());
+}
+
+/// A group's `reserve` and `block` and a proxy's `include` and
+/// `exclude` take names and prefixes ending in `*`, a group's `release`
+/// exact names: anything else is refused where the settings are set,
+/// at create and at a change, naming the setting and the item.
+#[test]
+fn choose_name_patterns_are_checked_where_they_are_set() {
+    let (_d, e) = group_engine();
+    let ok = json!({
+        "members": ["h", "px"], "reserve": "@acme/* com.acme:*",
+        "block": ["evil", "bad*"], "release": ["@acme/open"],
+    });
+    let n = new_repo("gp", "toy", Kind::Group, ok);
+    let g = e.create_repo(n, "test").unwrap();
+    assert_eq!(g.setting_list("reserve"), ["@acme/*", "com.acme:*"]);
+    assert_eq!(g.setting_list("block"), ["evil", "bad*"]);
+    assert_eq!(g.setting_list("release"), ["@acme/open"]);
+    for (patch, why) in [
+        (
+            json!({"block": ["a*b"]}),
+            r#"setting block: "a*b": a * only at the end, after a prefix"#,
+        ),
+        (
+            json!({"reserve": ["**"]}),
+            r#"setting reserve: "**": a * only at the end, after a prefix"#,
+        ),
+        (
+            json!({"release": "hello@acme/*"}),
+            r#"setting release: "hello@acme/*": exact names only, no *"#,
+        ),
+        (
+            json!({"block": [""]}),
+            r#"setting block: "": a name has no blanks"#,
+        ),
+        (
+            json!({"reserve": ["a b"]}),
+            r#"setting reserve: "a b": a name has no blanks"#,
+        ),
+    ] {
+        let err = e.update_settings("gp", &patch).unwrap_err().to_string();
+        assert_eq!(err, why, "{patch}");
+        let mut s = json!({"members": ["h"]});
+        s.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let err = e
+            .create_repo(new_repo("gq", "toy", Kind::Group, s), "test")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, why, "create {patch}");
+    }
+    e.update_settings("px", &json!({"include": "@vendor/*", "exclude": "x*"}))
+        .unwrap();
+    let err = e
+        .update_settings("px", &json!({"include": ["*@vendor"]}))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        r#"setting include: "*@vendor": a * only at the end, after a prefix"#
+    );
+    let err = e
+        .update_settings("px", &json!({"exclude": ["a*b*"]}))
+        .unwrap_err();
+    assert!(err.to_string().starts_with("setting exclude:"), "{err}");
+    // A hosted repository has none of them.
+    let err = e
+        .update_settings("h", &json!({"reserve": ["x"]}))
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with("unknown setting \"reserve\""),
+        "{err}"
+    );
+}
