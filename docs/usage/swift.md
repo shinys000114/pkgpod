@@ -93,8 +93,9 @@ A release is published once: another for the same version is refused
 ### pkgpod upload and the API
 
 The source archive is a zip with `Package.swift` at its top or in its
-one top directory (as `swift package archive-source` makes it); scope,
-name and version are parameters:
+one top directory (as `swift package archive-source` makes it; two top
+directories each with one are refused); scope, name and version are
+parameters:
 
 ```sh
 pkgpod upload sw Greeting.zip -s scope=team -s name=Greeting -s version=1.0.0
