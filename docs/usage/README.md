@@ -610,6 +610,7 @@ says so, before it is applied and with what was done: `warning: link
 
 ```sh
 pkgpod versions ppa                   # number, time, who, labels, summary
+pkgpod labels ppa                     # labels, their versions, protected or not
 pkgpod diff ppa 4                     # what changed from version 4 to the current one
 pkgpod diff ppa release-1 release-2   # between two labels (or numbers)
 pkgpod ls ppa dists/noble -v 4        # the state tree of version 4
@@ -619,8 +620,12 @@ pkgpod ls ppa --served                # the tree clients are served
 A **label** names a version (letters, digits, `.`, `_`, `-`, `+`;
 `pkgpod label ppa release-1`, by default
 the current one; `-v <version>` another, `--note` a note, `--force`
-moves an existing label; `pkgpod unlabel ppa release-1`). A labelled
-version is kept whatever `keep_versions` says, and is served as it was
+moves an existing label; `pkgpod unlabel ppa release-1`; `pkgpod
+labels ppa` lists them). A repository admin may protect a label
+(`pkgpod label ppa release-1 --protect`): until it is unprotected
+(`--unprotect`), no one moves it, even with `--force`, or removes it
+(409 `label release-1 is protected`); the audit log has who protected
+and unprotected it. A labelled version is kept whatever `keep_versions` says, and is served as it was
 at its own address: `<address>@<label>/`, for example
 `https://pkg.example.org/ppa/@release-1/`. A version number works there
 too (`@12/`). Such an address is read only: an upload to it is refused
@@ -1241,7 +1246,7 @@ field, which a token may not send).
 | `op <repo> <op> key=value ...` | A format operation (lists comma-separated); shows the plan first. |
 | `rm <repo> <paths>...` | Remove paths of the state tree (as `ls` shows them). |
 | `ls <repo> [path]` | A directory (`-v` a version, `--served` the client tree). |
-| `versions`, `diff`, `label`, `unlabel`, `rollback` | History (see above). |
+| `versions`, `diff`, `label`, `labels`, `unlabel`, `rollback` | History (see above); `label --protect`, `--unprotect` (repository admins). |
 | `promote <from> <to> <paths>...` | Copy paths of one repository into another of the same format (`-v` a version); from a deb mirror, packages of one dist (`--dist`). |
 | `search <query> [-r repo]` | Packages by name. |
 | `apply <plan>` | Apply a plan shown earlier. |

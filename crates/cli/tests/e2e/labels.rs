@@ -184,3 +184,42 @@ fn labels_protect_in_the_console() {
         "{v}"
     );
 }
+
+/// `pkgpod label --protect` and `--unprotect`, and `pkgpod labels`.
+#[test]
+fn labels_protect_with_the_cli() {
+    let s = Server::start();
+    s.add_repo("acme files");
+    s.cli_upload_text("hello.txt", "hello", "acme");
+    s.cli(&["label", "acme", "stable", "--note", "the first"])
+        .unwrap();
+    let out = s.pkgpod("label acme stable --protect");
+    assert_eq!(out.trim(), "stable -> version 2, protected");
+    let out = s.pkgpod("labels acme");
+    let row = out.lines().find(|l| l.starts_with("stable")).unwrap();
+    assert!(row.contains(" yes ") && row.ends_with("the first"), "{out}");
+    let v = s.json(&["labels", "acme"]);
+    assert_eq!(
+        (&v[0]["name"], &v[0]["protected"]),
+        (&json!("stable"), &json!(true))
+    );
+    s.cli_upload_text("hello-2.txt", "hello again", "acme");
+    for line in ["label acme stable --force", "unlabel acme stable"] {
+        let e = s.try_pkgpod(line).unwrap_err();
+        assert!(e.contains("label stable is protected"), "{line}: {e}");
+    }
+    let e = s
+        .try_pkgpod("label acme stable --protect --force")
+        .unwrap_err();
+    assert!(e.contains("cannot be used with"), "{e}");
+    let e = s.try_pkgpod("label acme other --protect").unwrap_err();
+    assert!(e.contains("acme has no label other"), "{e}");
+    let out = s.pkgpod("label acme stable --unprotect");
+    assert_eq!(out.trim(), "stable -> version 2, not protected");
+    assert_eq!(
+        s.pkgpod("label acme stable --force").trim(),
+        "stable -> version 3"
+    );
+    s.pkgpod("unlabel acme stable");
+    assert_eq!(s.json(&["labels", "acme"]), json!([]));
+}

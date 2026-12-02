@@ -951,15 +951,59 @@ pub fn run(
         Cmd::Label {
             repo,
             name,
+            protect,
+            unprotect,
+            ..
+        } if protect || unprotect => {
+            let v = c.send(
+                Method::PATCH,
+                &format!("/api/v1/repos/{}/labels/{}", enc(&repo), enc(&name)),
+                &json!({"protected": protect}),
+            )?;
+            x.print(&v, |v| {
+                let state = if v["protected"] == true {
+                    "protected"
+                } else {
+                    "not protected"
+                };
+                println!("{name} -> version {}, {state}", s(&v["version"]))
+            });
+        }
+        Cmd::Label {
+            repo,
+            name,
             version,
             note,
             force,
+            ..
         } => {
             let v = c.post(
                 &format!("/api/v1/repos/{}/labels", enc(&repo)),
                 &json!({"name": name, "version": version, "note": note, "force": force}),
             )?;
             x.print(&v, |v| println!("{name} -> version {}", s(&v["seq"])));
+        }
+        Cmd::Labels { repo } => {
+            let v = c.get(&format!("/api/v1/repos/{}/labels", enc(&repo)))?;
+            x.print(&v, |v| {
+                let mut rows = vec![vec![
+                    "LABEL".into(),
+                    "VERSION".into(),
+                    "WHEN".into(),
+                    "PROTECTED".into(),
+                    "NOTE".into(),
+                ]];
+                for e in v.as_array().into_iter().flatten() {
+                    rows.push(vec![
+                        s(&e["name"]),
+                        s(&e["version"]),
+                        when(e["created"].as_i64()),
+                        if e["protected"] == true { "yes" } else { "" }.into(),
+                        s(&e["note"]),
+                    ]);
+                }
+                table(rows);
+            });
         }
         Cmd::Unlabel { repo, name } => {
             c.send(

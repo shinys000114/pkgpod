@@ -142,7 +142,8 @@ pub(crate) enum Cmd {
         from: String,
         to: Option<String>,
     },
-    /// Name a version (default: the current one).
+    /// Name a version (default: the current one); protect or unprotect
+    /// a label.
     Label {
         repo: String,
         name: String,
@@ -155,7 +156,16 @@ pub(crate) enum Cmd {
         /// Move an existing label.
         #[arg(long)]
         force: bool,
+        /// Protect the label (repository admins): it is neither moved
+        /// nor removed until it is unprotected.
+        #[arg(long, conflicts_with_all = ["version", "note", "force", "unprotect"])]
+        protect: bool,
+        /// Unprotect a protected label (repository admins).
+        #[arg(long, conflicts_with_all = ["version", "note", "force"])]
+        unprotect: bool,
     },
+    /// The labels of a repository.
+    Labels { repo: String },
     /// Remove a label.
     Unlabel { repo: String, name: String },
     /// Make a new version with the state of an old one.
