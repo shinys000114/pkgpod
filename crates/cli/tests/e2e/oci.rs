@@ -1848,3 +1848,113 @@ fn oci_upstream_caps_a_manifest_and_a_token_reply() {
     assert!(!kept.is_empty(), "{rows}");
     assert!(kept.iter().all(|p| p.starts_with("fit/")), "{rows}");
 }
+
+/// What a stand-in registry was asked: each request's method, path and
+/// Authorization (empty if none).
+type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+/// A stand-in registry like [`stand_in`], that also hears each
+/// request's method; its base URL is given to `answer` too (a realm's).
+fn stand_in_heard(
+    answer: impl Fn(&str, &str, &str, &str) -> (&'static str, String, Vec<u8>) + Send + Sync + 'static,
+) -> (String, Heard) {
+    use std::io::{BufRead, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let heard = Heard::default();
+    let (answer, log, b2) = (std::sync::Arc::new(answer), heard.clone(), base.clone());
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let (answer, log, base) = (answer.clone(), log.clone(), b2.clone());
+            std::thread::spawn(move || {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).is_err() {
+                    return;
+                }
+                let mut auth = String::new();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = v.trim().to_string();
+                    }
+                }
+                let mut it = line.split_whitespace();
+                let m = it.next().unwrap_or("").to_string();
+                let path = it.next().unwrap_or("").to_string();
+                log.lock()
+                    .unwrap()
+                    .push((m.clone(), path.clone(), auth.clone()));
+                let (st, hdrs, body) = answer(&base, &m, &path, &auth);
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {st}\r\n{hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if m != "HEAD" {
+                    let _ = c.write_all(&body);
+                }
+            });
+        }
+    });
+    (base, heard)
+}
+
+/// A HEAD of a blob an OCI proxy does not keep asks its upstream for
+/// the HEAD alone (the whole blob was fetched for it), and answers its
+/// length and digest; nothing is kept. One the upstream has not is a
+/// 404 (its error's code read from a GET of it, the HEAD's having no
+/// body). A GET then fetches and keeps it.
+#[test]
+fn oci_fetch_a_head_of_a_blob_not_kept_asks_its_upstream_for_the_head() {
+    let s = Server::start();
+    let layer = b"hello acme layer".to_vec();
+    let d = digest_of(&layer);
+    let (d2, l2) = (d.clone(), layer.clone());
+    let (up, heard) = stand_in_heard(move |_, _, path, _| {
+        if path == format!("/v2/x/app/blobs/{d2}") {
+            return ("200 OK", String::new(), l2.clone());
+        }
+        ("400 Bad Request", String::new(), oci_error("BLOB_UNKNOWN"))
+    });
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+    ));
+    let p = format!("/v2/op/app/blobs/{d}");
+    let r = send_as(Method::HEAD, &s.url(&p), Who::Anon, "");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.h("content-length"), Some(layer.len().to_string()));
+    assert_eq!(r.h("docker-content-digest"), Some(d.clone()));
+    let asked = heard.lock().unwrap().clone();
+    let want = format!("/v2/x/app/blobs/{d}");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!((asked[0].0.as_str(), asked[0].1.as_str()), ("HEAD", &*want));
+    assert_eq!(s.json(&["cache", "op"])["rows"], json!([]));
+    // Not there: a 404, as a GET's.
+    let gone = format!("/v2/op/gone/blobs/{d}");
+    assert_eq!(oci_said(&s, Method::HEAD, &gone).0, 404);
+    // A GET fetches it, then it is kept.
+    let r = send_as(Method::GET, &s.url(&p), Who::Anon, "");
+    assert_eq!((r.status, r.body.as_bytes()), (200, layer.as_slice()));
+    let rows = s.json(&["cache", "op"])["rows"].clone();
+    let paths: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "file")
+        .map(|r| r["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, [format!("app/blobs/{d}")], "{rows}");
+    let gets = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, path, _)| m == "GET" && *path == want)
+        .count();
+    assert_eq!(gets, 1);
+}

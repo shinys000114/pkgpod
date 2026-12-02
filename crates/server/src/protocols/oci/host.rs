@@ -3,12 +3,15 @@
 //! The server as the registry's [`Host`]: its proxy engine, how blobs
 //! are served, downloads counted.
 
+use std::sync::Arc;
+
 use futures_util::future::BoxFuture;
 use http::StatusCode;
 use pkgpod_base::Digest;
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::CacheRow;
 use pkgpod_proto::body::{self, Request, Response};
+use pkgpod_proto::fetch;
 use pkgpod_proto::rules::Failure;
 
 use super::{Fetch, Fetched, Host, Names, State};
@@ -49,6 +52,18 @@ impl Host for App {
         Box::pin(async move {
             proxy::waited(&repo, &path, fetch, move |g| async move { got(&g) }).await
         })
+    }
+
+    fn upstream(&self, repo: i64) -> Result<(i64, Arc<dyn fetch::Upstream>), fetch::Fault> {
+        self.oci_upstreams.of(self, repo)
+    }
+
+    fn cached(&self, repo: i64, path: &str) -> Result<Option<CacheRow>, pkgpod_proto::Failed> {
+        crate::fetch::live_row(&self.engine, repo, path)
+    }
+
+    fn lookup(&self, want: fetch::Want) -> BoxFuture<'_, fetch::Answer> {
+        Box::pin(self.fetch.lookup(want))
     }
 
     fn serve_blob(

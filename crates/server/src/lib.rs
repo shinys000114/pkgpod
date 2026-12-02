@@ -146,8 +146,10 @@ pub struct App {
     pub plans: Mutex<HashMap<String, Kept>>,
     /// Conan revisions being uploaded: their files before the manifest.
     pub conan_staged: conan::Staged,
-    /// The registry's uploads in progress, caches and fetches.
+    /// The registry's uploads in progress and caches.
     pub oci: crate::protocols::oci::State,
+    /// OCI proxies' upstream registries, as its fetches ask them.
+    pub(crate) oci_upstreams: crate::protocols::oci::Upstreams,
     /// What proxies fetch from their upstreams, stopped as the server
     /// stops ([`run`]).
     pub fetch: fetch::Coordinator,
@@ -286,9 +288,8 @@ impl App {
             jobs: jobs::Jobs::default(),
             plans: Mutex::new(HashMap::new()),
             conan_staged: conan::Staged::default(),
-            oci: crate::protocols::oci::State::new(Box::new(
-                crate::protocols::oci::Registries::default(),
-            )),
+            oci: Default::default(),
+            oci_upstreams: Default::default(),
             fetch: fetch::Coordinator::wired(me.clone(), last_seq),
             resigner: resign::Resigner::default(),
             stats: stats::Stats::default(),

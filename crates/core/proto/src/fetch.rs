@@ -335,6 +335,9 @@ pub enum UpError {
     Timeout,
     /// The answer was cut off as it was read.
     Cut(String),
+    /// What it answered cannot be used: a token reply (an OCI
+    /// registry's) with no token, or larger than is read.
+    Unusable(String),
 }
 
 impl UpError {
@@ -343,6 +346,7 @@ impl UpError {
         match self {
             UpError::Refused(_) => Failure::Nowhere,
             UpError::Unreachable(_) | UpError::Timeout | UpError::Cut(_) => Failure::Unanswered,
+            UpError::Unusable(_) => Failure::Unusable,
         }
     }
 }
@@ -350,9 +354,10 @@ impl UpError {
 impl std::fmt::Display for UpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            UpError::Refused(why) | UpError::Unreachable(why) | UpError::Cut(why) => {
-                f.write_str(why)
-            }
+            UpError::Refused(why)
+            | UpError::Unreachable(why)
+            | UpError::Cut(why)
+            | UpError::Unusable(why) => f.write_str(why),
             UpError::Timeout => f.write_str("no answer in time"),
         }
     }
@@ -489,8 +494,9 @@ mod tests {
         );
     }
 
-    /// Refused is told as nothing to ask; every other failure as no
-    /// answer. Their words are their own.
+    /// Refused is told as nothing to ask, an answer that cannot be used
+    /// as such; every other failure as no answer. Their words are their
+    /// own.
     #[test]
     fn fetch_upstream_errors_as_logged() {
         for (e, kind, words) in [
@@ -509,6 +515,11 @@ mod tests {
                 UpError::Cut("reset after 10 bytes".into()),
                 Failure::Unanswered,
                 "reset after 10 bytes",
+            ),
+            (
+                UpError::Unusable("token: the reply has no token".into()),
+                Failure::Unusable,
+                "token: the reply has no token",
             ),
         ] {
             assert_eq!(e.failure(), kind, "{e:?}");

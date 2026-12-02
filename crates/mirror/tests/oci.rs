@@ -7,8 +7,19 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-use pkgpod_mirror::oci::{Registry, parse_ref};
+use pkgpod_mirror::oci::{Blocking, Creds, Registry, parse_ref};
 use sha2::Digest as _;
+
+/// A blocking client of a registry on the loopback, with `creds`.
+fn registry(creds: Option<Creds>) -> Blocking {
+    let client = pkgpod_net::Egress::new(pkgpod_net::Allow::default(), None)
+        .client(
+            pkgpod_net::Scope::Admin,
+            &pkgpod_net::Options::new("pkgpod-test"),
+        )
+        .unwrap();
+    Blocking::new(Registry::new(client, creds)).unwrap()
+}
 
 fn sha(b: &[u8]) -> String {
     format!(
@@ -125,7 +136,7 @@ fn bearer_tokens_like_docker_hub() {
         ),
     ];
     let (base, seen) = fake(files, None);
-    let reg = Registry::new(None).unwrap();
+    let reg = registry(None);
     let r = parse_ref(&base, "team/app:1.0").unwrap();
     let (body, got_mt, digest) = reg.manifest(&r, &r.reference).unwrap();
     assert_eq!(body, m.as_bytes());
@@ -164,7 +175,10 @@ fn token_with_credentials() {
     // "user:pw" in Basic.
     let (base, _) = fake(files, Some("dXNlcjpwdw=="));
     let r = parse_ref(&base, "x").unwrap();
-    assert!(Registry::new(None).unwrap().manifest(&r, "latest").is_err());
-    let reg = Registry::new(Some(("user".into(), "pw".into()))).unwrap();
+    assert!(registry(None).manifest(&r, "latest").is_err());
+    let reg = registry(Some(Creds::Basic {
+        user: "user".into(),
+        password: "pw".into(),
+    }));
     assert_eq!(reg.manifest(&r, "latest").unwrap().0, m);
 }

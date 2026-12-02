@@ -2,8 +2,9 @@
 
 //! The OCI registry's side in the server: its protocol is pkgpod-oci's
 //! ([`pkgpod_oci::protocol`]); here are what the server lends it (the
-//! App as its [`Host`], the routes' names, the upstream registries'
-//! clients) and which requests are its.
+//! App as its [`Host`], the routes' names, the proxies' upstream
+//! registries, which its fetch coordinator asks) and which requests are
+//! its.
 
 mod host;
 mod upstream;
@@ -20,10 +21,8 @@ use pkgpod_proto::Route;
 use crate::App;
 use crate::serving::{At, client_note, note_route};
 
-pub use pkgpod_oci::protocol::{
-    Fetch, Fetched, Got, Host, Names, State, Upstream, handle, pin_closure,
-};
-pub(crate) use upstream::Registries;
+pub use pkgpod_oci::protocol::{Fetch, Fetched, Host, Names, State, handle, pin_closure};
+pub(crate) use upstream::Upstreams;
 
 /// Is `/v2/<rest>` on `host` the registry's: a name that resolves to an
 /// OCI repository, or the bare `/v2/` (the version check clients make
@@ -200,6 +199,24 @@ mod tests {
         .into_bytes()
     }
 
+    /// A public OCI proxy `name` of `upstream` whose tags are old at
+    /// once, its address a server admin's (the stand-ins are on the
+    /// loopback).
+    fn oci_proxy(app: &crate::App, name: &str, upstream: &str) -> RepoInfo {
+        let n = pkgpod_engine::NewRepo {
+            name: name.into(),
+            format: "oci".into(),
+            kind: pkgpod_engine::Kind::Proxy,
+            storage: None,
+            settings: serde_json::json!({
+                "upstream": upstream, "metadata_minutes": 0, "visibility": "public"
+            }),
+        };
+        app.engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap()
+    }
+
     /// A stand-in registry with image `x/app`, whose tag 1.0 names the
     /// manifest `answer` gives for the `n`th request (from 1), after its
     /// delay. Also how many were made.
@@ -222,19 +239,32 @@ mod tests {
         (format!("{up}x"), asked)
     }
 
-    /// Tag 1.0 of proxy `r`'s image app, as it is served to an anonymous
-    /// caller: the digest.
-    async fn tag(app: &Arc<crate::App>, r: &RepoInfo) -> String {
-        let path = format!("/v2/{}/app/manifests/1.0", r.name);
-        let rest: Vec<String> = path[4..].split('/').map(String::from).collect();
-        let req = http::Request::get(path)
+    /// `m` of `/v2/<r>/<rest>` from proxy `r`, as an anonymous caller
+    /// asks it.
+    async fn send(
+        app: &Arc<crate::App>,
+        r: &RepoInfo,
+        m: http::Method,
+        rest: &str,
+    ) -> http::Response<pkgpod_proto::body::Body> {
+        let path = format!("/v2/{}/{rest}", r.name);
+        let segs: Vec<String> = path[4..].split('/').map(String::from).collect();
+        let req = http::Request::builder()
+            .method(m)
+            .uri(path)
             .body(pkgpod_proto::body::empty())
             .unwrap();
         let caller = crate::protocols::who(app, &crate::auth::Caller::anonymous());
         let names = app.routes().unwrap();
-        let resp = handle(app.clone(), caller, "localhost", names, &rest, req)
+        handle(app.clone(), caller, "localhost", names, &segs, req)
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Tag 1.0 of proxy `r`'s image app, as it is served to an anonymous
+    /// caller: the digest.
+    async fn tag(app: &Arc<crate::App>, r: &RepoInfo) -> String {
+        let resp = send(app, r, http::Method::GET, "app/manifests/1.0").await;
         assert_eq!(resp.status(), StatusCode::OK);
         resp.headers()["docker-content-digest"]
             .to_str()
@@ -245,16 +275,7 @@ mod tests {
     /// What proxy `r` answers an anonymous GET of `/v2/<r>/<rest>`: its
     /// status, and its error's code and words.
     async fn ask(app: &Arc<crate::App>, r: &RepoInfo, rest: &str) -> (u16, String, String) {
-        let path = format!("/v2/{}/{rest}", r.name);
-        let segs: Vec<String> = path[4..].split('/').map(String::from).collect();
-        let req = http::Request::get(path)
-            .body(pkgpod_proto::body::empty())
-            .unwrap();
-        let caller = crate::protocols::who(app, &crate::auth::Caller::anonymous());
-        let names = app.routes().unwrap();
-        let resp = handle(app.clone(), caller, "localhost", names, &segs, req)
-            .await
-            .unwrap();
+        let resp = send(app, r, http::Method::GET, rest).await;
         let st = resp.status().as_u16();
         let b = pkgpod_proto::body::to_bytes(resp.into_body(), 1 << 20)
             .await
@@ -269,13 +290,13 @@ mod tests {
     /// client is told only that the upstream could not be asked.
     #[tokio::test]
     async fn oci_upstream_failures_are_logged_with_why() {
-        use crate::serving::proxy::tests::{Warned, app, proxy_repo, reply, stub};
+        use crate::serving::proxy::tests::{Warned, app, reply, stub};
         use tracing_subscriber::layer::SubscriberExt;
         let w = Warned::default();
         let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
         let (_d, app) = app();
         let up = stub(|_, _, c| reply(c, "503 Service Unavailable", b""));
-        let r = proxy_repo(&app, "olog", "oci", &format!("{up}x"));
+        let r = oci_proxy(&app, "olog", &format!("{up}x"));
         let failed = "the proxy's upstream could not be asked".to_string();
         let said = ask(&app, &r, "app/manifests/1.0").await;
         assert_eq!(said, (502, "UNKNOWN".into(), failed));
@@ -286,7 +307,7 @@ mod tests {
                 .filter(|m| m.starts_with("olog: "))
                 .cloned()
                 .collect();
-        let why = format!("app/manifests/1.0: {up}v2/x/app/manifests/1.0: 503 Service Unavailable");
+        let why = "app/manifests/1.0: the upstream answered 503 Service Unavailable for app/manifests/1.0";
         let why = format!(
             "olog: its upstream could not be asked: {}",
             why.escape_debug()
@@ -298,15 +319,26 @@ mod tests {
         format!("sha256:{}", Digest::of(m).hex())
     }
 
+    /// What proxy `r` keeps at `path` now.
+    async fn kept(app: &Arc<crate::App>, r: &RepoInfo, path: &str) -> Option<String> {
+        let (app2, id, path) = (app.clone(), r.id, path.to_string());
+        tokio::task::spawn_blocking(move || crate::fetch::live_row(&app2.engine, id, &path))
+            .await
+            .unwrap()
+            .unwrap()
+            .and_then(|row| row.sha256)
+            .map(|sha| format!("sha256:{}", sha.hex()))
+    }
+
     /// Requests for a tag while it is fetched again share that fetch:
-    /// each would hold a thread and a connection while the registry is
-    /// slow, for as long as its client lets it.
+    /// each would hold a connection while the registry is slow. Each is
+    /// answered with what is kept once it waited a while.
     #[tokio::test(flavor = "multi_thread")]
     async fn requests_for_a_tag_share_one_fetch() {
-        use crate::serving::proxy::tests::{app, proxy_repo};
+        use crate::serving::proxy::tests::app;
         let (_d, app) = app();
         let (up, asked) = registry(|n| if n == 1 { (0, '0') } else { (8, '1') });
-        let r = proxy_repo(&app, "oci-shared", "oci", &up);
+        let r = oci_proxy(&app, "oci-shared", &up);
         assert_eq!(tag(&app, &r).await, digest(&manifest('0')));
         let all: Vec<_> = (0..10)
             .map(|_| {
@@ -321,12 +353,12 @@ mod tests {
     }
 
     /// A request that goes away while its tag is fetched leaves the fetch
-    /// to be kept; one made meanwhile waits for it rather than ask itself,
+    /// to be kept; one made meanwhile follows it rather than ask itself,
     /// so what it would be sent is not replaced by the earlier answer when
     /// that comes (later, and older).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_tag_fetched_for_no_one_does_not_replace_a_newer_one() {
-        use crate::serving::proxy::tests::{app, proxy_repo};
+        use crate::serving::proxy::tests::app;
         use std::time::Duration;
         let (_d, app) = app();
         let (up, asked) = registry(|n| match n {
@@ -334,7 +366,7 @@ mod tests {
             2 => (10, '1'),
             _ => (0, '2'),
         });
-        let r = proxy_repo(&app, "oci-gone", "oci", &up);
+        let r = oci_proxy(&app, "oci-gone", &up);
         tag(&app, &r).await;
         // Its client gives up at 2 s.
         assert!(
@@ -345,21 +377,168 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(tag(&app, &r).await, digest(&manifest('0')));
         let t = std::time::Instant::now();
-        while app.oci.fetching(&r.name) {
+        let want = digest(&manifest('1'));
+        while kept(&app, &r, "app/manifests/1.0").await.as_ref() != Some(&want) {
             assert!(t.elapsed() < Duration::from_secs(20), "the fetch goes on");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let (app2, name) = (app.clone(), r.name.clone());
-        let kept =
-            tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, "app/manifests/1.0"))
+        assert_eq!(*asked.lock().unwrap(), [1, 2]);
+    }
+
+    /// What a stand-in registry was asked: each request's method and
+    /// path.
+    type Asked = Arc<Mutex<Vec<String>>>;
+
+    /// A stand-in registry that has blob `body` of image `x/app`: a GET
+    /// is sent its first half, then the rest once `go` is told (or at
+    /// once if not given); a HEAD its length.
+    fn blob_registry(body: Vec<u8>, go: Option<std::sync::mpsc::Receiver<()>>) -> (String, Asked) {
+        use std::io::{BufRead, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = format!("http://{}/x", l.local_addr().unwrap());
+        let asked = Asked::default();
+        let asked2 = asked.clone();
+        let go = Arc::new(Mutex::new(go));
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let (asked, body, go) = (asked2.clone(), body.clone(), go.clone());
+                std::thread::spawn(move || {
+                    let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                    let mut line = String::new();
+                    let _ = r.read_line(&mut line);
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let mut it = line.split_whitespace();
+                    let (m, path) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+                    asked.lock().unwrap().push(format!("{m} {path}"));
+                    if !path.starts_with("/v2/x/app/blobs/") {
+                        let _ = write!(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        return;
+                    }
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if m == "HEAD" {
+                        return;
+                    }
+                    let half = body.len() / 2;
+                    let _ = c.write_all(&body[..half]);
+                    let _ = c.flush();
+                    if let Some(go) = go.lock().unwrap().take() {
+                        let _ = go.recv_timeout(std::time::Duration::from_secs(20));
+                    }
+                    let _ = c.write_all(&body[half..]);
+                });
+            }
+        });
+        (up, asked)
+    }
+
+    /// A HEAD of a blob the proxy does not keep asks its upstream for
+    /// the blob's HEAD alone, and keeps nothing: its length and digest
+    /// are answered. The GET then fetches it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oci_fetch_a_head_of_a_blob_not_kept_asks_only_its_head() {
+        use crate::serving::proxy::tests::app;
+        let (_d, app) = app();
+        let layer = b"hello acme layer".to_vec();
+        let d = digest(&layer);
+        let (up, asked) = blob_registry(layer.clone(), None);
+        let r = oci_proxy(&app, "ohead", &up);
+        let p = format!("app/blobs/{d}");
+        let resp = send(&app, &r, http::Method::HEAD, &p).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let h = resp.headers();
+        assert_eq!(h["content-length"], layer.len().to_string().as_str());
+        assert_eq!(h["docker-content-digest"], d.as_str());
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [format!("HEAD /v2/x/app/blobs/{d}")]
+        );
+        assert_eq!(kept(&app, &r, &p).await, None);
+        let resp = send(&app, &r, http::Method::GET, &p).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let b = pkgpod_proto::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(b.as_ref(), layer.as_slice());
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        assert_eq!(kept(&app, &r, &p).await, Some(d));
+    }
+
+    /// A blob not kept is sent to its client as it arrives, not once it
+    /// is all there: the client has its first half while the upstream
+    /// holds back the rest. Then it is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oci_fetch_a_blob_streams_to_its_client() {
+        use crate::serving::proxy::tests::app;
+        use futures_util::StreamExt;
+        let (_d, app) = app();
+        let layer: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
+        let d = digest(&layer);
+        let (go, wait) = std::sync::mpsc::channel();
+        let (up, _) = blob_registry(layer.clone(), Some(wait));
+        let r = oci_proxy(&app, "ostream", &up);
+        let p = format!("app/blobs/{d}");
+        let resp = send(&app, &r, http::Method::GET, &p).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = axum::body::Body::new(resp.into_body()).into_data_stream();
+        let mut got = Vec::new();
+        let half = layer.len() / 2;
+        // The last chunk written is held back until the blob is whole.
+        while got.len() < half / 2 {
+            let b = tokio::time::timeout(std::time::Duration::from_secs(10), body.next())
                 .await
-                .unwrap()
+                .expect("the first half, before the rest is sent")
                 .unwrap()
                 .unwrap();
-        assert_eq!(*asked.lock().unwrap(), [1, 2]);
-        assert_eq!(
-            format!("sha256:{}", kept.sha256.unwrap().hex()),
-            digest(&manifest('1'))
-        );
+            got.extend_from_slice(&b);
+        }
+        go.send(()).unwrap();
+        while let Some(b) = body.next().await {
+            got.extend_from_slice(&b.unwrap());
+        }
+        assert_eq!(got, layer);
+        let t = std::time::Instant::now();
+        while kept(&app, &r, &p).await.is_none() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A proxy's upstream client, its tokens with it, is one for the
+    /// proxy and its upstream as it is: asked again, the same; for
+    /// another proxy, or once the upstream changed (its generation),
+    /// another (A20).
+    #[test]
+    fn oci_fetch_tokens_are_kept_per_proxy_and_generation() {
+        use crate::serving::proxy::tests::app;
+        let (_d, app) = app();
+        let a = oci_proxy(&app, "oa", "http://127.0.0.1:9/x");
+        let b = oci_proxy(&app, "ob", "http://127.0.0.1:9/x");
+        let of = |id| {
+            let (g, up) = app.oci_upstreams.of(&app, id).unwrap();
+            (g, Arc::as_ptr(&up) as *const ())
+        };
+        let first = of(a.id);
+        assert_eq!(first.0, 0);
+        assert_eq!(of(a.id), first);
+        assert_ne!(of(b.id).1, first.1);
+        app.engine
+            .update_settings(
+                "oa",
+                &serde_json::json!({"upstream": "http://127.0.0.1:8/x"}),
+            )
+            .unwrap();
+        let moved = of(a.id);
+        assert_eq!(moved.0, 1);
+        assert_ne!(moved.1, first.1);
+        assert_eq!(of(a.id), moved);
     }
 }

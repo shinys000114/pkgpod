@@ -39,7 +39,8 @@ use pkgpod_engine::cache::CacheRow;
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{Kind, RepoInfo};
 use pkgpod_proto::body::{self, Request, Response};
-use pkgpod_proto::rules::Failure;
+use pkgpod_proto::fetch;
+use pkgpod_proto::rules::{Expect, Failure};
 use serde_json::{Value, json};
 
 pub use pkgpod_proto::{Caller, Who};
@@ -179,12 +180,15 @@ pub trait Names: Send + Sync {
 pub trait Host: pkgpod_proto::host::Host {
     /// Keeps a proxy's cache row, unless one was kept for its path
     /// after `began` or the proxy's upstream changed meanwhile; whether
-    /// it was kept. Blocks.
+    /// it was kept. Blocks. (Not asked by the registry's proxies, which
+    /// fetch through [`Host::lookup`]; it goes with the server's.)
     fn keep(&self, r: &RepoInfo, row: &CacheRow, began: Option<i64>) -> Result<bool, String>;
     /// Whether proxy `repo`'s upstream is quiet: it did not answer in
-    /// time lately, and what is kept is served without asking it.
+    /// time lately, and what is kept is served without asking it. (Not
+    /// asked by the registry's proxies.)
     fn is_quiet(&self, repo: &str, path: &str) -> bool;
-    /// How long a proxy's upstream has to answer (seconds).
+    /// How long a proxy's upstream has to answer (seconds). (Not asked
+    /// by the registry's proxies.)
     fn quiet_secs(&self) -> i64;
     /// Logs that proxy `repo`'s upstream could not be asked, and why
     /// (`why`, which may name its address; of kind `kind`), for the
@@ -193,7 +197,7 @@ pub trait Host: pkgpod_proto::host::Host {
     fn upstream_failed(&self, repo: &str, kind: Failure, why: &str);
     /// `fetch` waited for a while; past that `None` (and what is kept
     /// is served), the fetch going on: what it brings is kept if `got`
-    /// says it got something.
+    /// says it got something. (Not asked by the registry's proxies.)
     fn waited(
         &self,
         repo: &str,
@@ -201,6 +205,17 @@ pub trait Host: pkgpod_proto::host::Host {
         fetch: Fetch,
         got: fn(&Option<Fetched>) -> bool,
     ) -> futures_util::future::BoxFuture<'static, Option<Option<Fetched>>>;
+    /// Proxy `repo`'s upstream as it is now: the generation of it, and
+    /// what asks it (its registry, as the proxy is logged in there).
+    /// Blocks.
+    fn upstream(&self, repo: i64) -> Result<(i64, Arc<dyn fetch::Upstream>), fetch::Fault>;
+    /// What proxy `repo` keeps at `path` from its upstream now (nothing
+    /// kept for an earlier upstream). Blocks.
+    fn cached(&self, repo: i64, path: &str) -> Result<Option<CacheRow>, pkgpod_proto::Failed>;
+    /// The answer to `want`, through the server's fetch coordinator:
+    /// what is kept, or the one fetch of its key, which requests follow
+    /// and which goes on when they leave.
+    fn lookup(&self, want: fetch::Want) -> futures_util::future::BoxFuture<'_, fetch::Answer>;
     /// Answers a request for blob `sha` at `file` as stored files are
     /// served (ranges, validators).
     fn serve_blob(
@@ -218,83 +233,16 @@ pub trait Host: pkgpod_proto::host::Host {
     fn repo(&self, name: &str) -> Option<RepoInfo>;
 }
 
-/// What a proxy's upstream gave for what it was asked: it, that it has
-/// nothing there, or why it could not be had (of kind `Failure`, in
-/// words that may name its address, for the log).
-#[derive(Debug, PartialEq)]
-pub enum Got<T> {
-    Found(T),
-    Missing,
-    Failed(Failure, String),
-}
-
-/// A proxy's upstream registry, as the registry's code asks it; calls
-/// block (they are made off the async threads). `proxy` is the proxy's
-/// id, `upstream` its setting, `image` the name asked for.
-pub trait Upstream: Send + Sync {
-    /// Whether `upstream` and `image` name an image of a registry.
-    fn names(&self, upstream: &str, image: &str) -> bool;
-    /// Makes proxy `proxy`'s client for `upstream` ready: one for each
-    /// proxy and upstream, kept with its tokens, which so never go to
-    /// another upstream (or another proxy, made later under its name).
-    fn ready(&self, proxy: i64, upstream: &str) -> Result<(), String>;
-    /// A manifest by tag or digest, given up after `within`: its bytes,
-    /// media type and digest.
-    fn manifest(
-        &self,
-        proxy: i64,
-        upstream: &str,
-        image: &str,
-        reference: &str,
-        within: std::time::Duration,
-    ) -> Got<(Vec<u8>, String, String)>;
-    /// A blob of at most `max` bytes, written to `w`: its size. One
-    /// larger is a failure, read no further. An error where `w` could
-    /// not be written (the server's failure, not the upstream's).
-    fn blob(
-        &self,
-        proxy: i64,
-        upstream: &str,
-        image: &str,
-        digest: &str,
-        max: u64,
-        w: &mut dyn Write,
-    ) -> std::io::Result<Got<u64>>;
-}
-
 /// What a repository's manifests reference, by the version's root.
 type Referenced = HashMap<String, (Digest, Arc<HashSet<Digest>>)>;
 
 /// What the registry keeps in memory, one for the server: uploads in
-/// progress, what each repository's manifests reference (by the
-/// version's root), the proxies' upstream and the manifests proxies are
-/// fetching.
+/// progress, and what each repository's manifests reference (by the
+/// version's root).
+#[derive(Default)]
 pub struct State {
     sessions: Mutex<HashMap<String, Session>>,
     referenced: Mutex<Referenced>,
-    upstream: Box<dyn Upstream>,
-    fetching: Mutex<HashMap<(String, String), Fetch>>,
-}
-
-impl State {
-    /// The state of a server whose proxies fetch through `upstream`.
-    pub fn new(upstream: Box<dyn Upstream>) -> Self {
-        State {
-            sessions: Default::default(),
-            referenced: Default::default(),
-            upstream,
-            fetching: Default::default(),
-        }
-    }
-
-    /// Whether a manifest of proxy `repo` is being fetched.
-    pub fn fetching(&self, repo: &str) -> bool {
-        self.fetching
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .any(|k| k.0 == repo)
-    }
 }
 
 /// Blobs a repository's manifests reference (and the manifests), by

@@ -131,8 +131,9 @@ pub fn start(
             Box::new(move |app, r, cancel, log| {
                 // The registry's host, checked before anything is asked
                 // of it.
-                Fetching::new(app.egress(), reach).check(reg.origin().host())?;
-                run_oci(app, r, &req, &reg, &actor2, cancel, log)
+                let out = Fetching::new(app.egress(), reach);
+                out.check(reg.origin().host())?;
+                run_oci(app, r, &req, &reg, &out, &actor2, cancel, log)
             }),
         );
     }
@@ -784,19 +785,27 @@ struct Fetched {
 /// Imports chosen images from a registry into an OCI repository as one
 /// version: manifests (an index's children, or only the chosen
 /// platforms'), their blobs, and the tags.
+#[allow(clippy::too_many_arguments)]
 fn run_oci(
     app: &App,
     r: &RepoInfo,
     req: &ImportReq,
     src: &RegistryAddr,
+    out: &Fetching,
     actor: &str,
     cancel: &AtomicBool,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<(bool, String, Value), String> {
-    use pkgpod_mirror::oci::{Registry, parse_ref};
+    use pkgpod_mirror::oci::{Blocking, Creds, Registry, parse_ref};
     let source = src.to_string();
-    let creds = (!req.username.is_empty()).then(|| (req.username.clone(), req.password.clone()));
-    let reg = Registry::new(creds).map_err(|e| e.to_string())?;
+    let creds = (!req.username.is_empty()).then(|| Creds::Basic {
+        user: req.username.clone(),
+        password: req.password.clone(),
+    });
+    // The registry's host at the caller's reach; any other (a token
+    // realm, a redirect's) at public reach.
+    let client = out.client(Some(src.root()))?;
+    let reg = Blocking::new(Registry::new(client, creds)).map_err(|e| e.to_string())?;
     let store = r.store();
     let prefix = req.path.trim_matches('/').to_string();
     let mut manifests: Vec<Fetched> = Vec::new();

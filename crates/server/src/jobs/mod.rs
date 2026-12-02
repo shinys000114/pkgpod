@@ -26,7 +26,7 @@ use pkgpod_base::db::Db;
 use pkgpod_base::now;
 use pkgpod_engine::{Kind, RepoInfo};
 use pkgpod_mirror::fetch::Http;
-use pkgpod_net::{Egress, Options, Reach, RsyncTarget, Scope};
+use pkgpod_net::{Client, Egress, Options, Reach, RsyncTarget, Scope};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -885,18 +885,21 @@ impl Fetching {
             .map_err(|e| format!("the source: {e}"))
     }
 
-    /// The HTTP fetcher of a source at `src` (None: a directory on the
+    /// The HTTP client of a source at `src` (None: a directory on the
     /// server, which no request goes to).
-    pub(crate) fn http(&self, src: Option<&HttpAddr>) -> std::result::Result<Http, String> {
+    pub(crate) fn client(&self, src: Option<&HttpAddr>) -> std::result::Result<Client, String> {
         let scope = src.map_or(Scope::Public, |a| Scope::of(a.host(), self.reach));
         let opts = Options::new(format!("pkgpod/{}", pkgpod_base::version()))
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(60));
-        let client = self
-            .egress
+        self.egress
             .client(scope, &opts)
-            .map_err(|e| format!("an HTTP client: {e}"))?;
-        Http::with_client(client).map_err(|e| e.to_string())
+            .map_err(|e| format!("an HTTP client: {e}"))
+    }
+
+    /// The HTTP fetcher of a source at `src` (as [`Fetching::client`]).
+    pub(crate) fn http(&self, src: Option<&HttpAddr>) -> std::result::Result<Http, String> {
+        Http::with_client(self.client(src)?).map_err(|e| e.to_string())
     }
 
     /// What rsync is run against for `src`: its host resolved and

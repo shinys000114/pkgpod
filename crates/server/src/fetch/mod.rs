@@ -34,7 +34,7 @@ mod follow;
 #[cfg(test)]
 mod table;
 
-pub(crate) use backend::upstream_now;
+pub(crate) use backend::{live_row, upstream_now};
 
 use std::collections::HashMap;
 use std::future::Future;

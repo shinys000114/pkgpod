@@ -1,130 +1,273 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The server's [`Upstream`]: pkgpod-mirror's registry client, one per
-//! proxy and upstream.
+//! An OCI proxy's upstream, as the fetch coordinator asks it: the
+//! registry client of pkgpod-mirror on a client of the Egress (at the
+//! reach of who set the address). One is made for each proxy and
+//! generation of its upstream, and again when the server's egress
+//! settings change: its Bearer tokens, kept by realm and scope, never go
+//! to another upstream, nor to another proxy made later under the name.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use pkgpod_mirror::oci::{Asked, Fault, Registry};
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+use pkgpod_base::addr::{Address, HttpAddr, RegistryAddr, Use};
+use pkgpod_mirror::oci::{self as client, Lack, Registry};
+use pkgpod_net::{Options, Scope};
+use pkgpod_proto::Failed;
+use pkgpod_proto::fetch::{Fault, UpError, UpRequest, UpResponse, Upstream, Verb};
 use pkgpod_proto::rules::Failure;
+use reqwest::Method;
+use rusqlite::OptionalExtension;
+use serde_json::Value;
 
-use super::{Got, Upstream};
+use crate::App;
 
-/// Upstream registry clients, by proxy (its id) and upstream: their
-/// Bearer tokens kept, which so never go to another upstream, nor to
-/// another proxy made later under the name.
+/// A proxy's client not asked for this long goes, its tokens with it
+/// (registries' tokens last minutes).
+const IDLE: Duration = Duration::from_secs(3600);
+
+/// Proxies' upstream registries: the one of each proxy's upstream now.
 #[derive(Default)]
-pub(crate) struct Registries {
-    clients: Mutex<HashMap<(i64, String), Arc<Registry>>>,
+pub(crate) struct Upstreams {
+    held: Mutex<HashMap<i64, Held>>,
 }
 
-impl Registries {
-    fn client(&self, proxy: i64, upstream: &str) -> Result<Arc<Registry>, String> {
-        let mut m = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (proxy, upstream.to_string());
-        if let Some(x) = m.get(&key) {
-            return Ok(x.clone());
-        }
-        // The proxy's client of another upstream goes, with its tokens.
-        m.retain(|k, _| k.0 != proxy);
-        let x = Arc::new(Registry::new(None).map_err(|e| e.to_string())?);
-        m.insert(key, x.clone());
-        Ok(x)
-    }
+struct Held {
+    made: Made,
+    up: Arc<RegistryUpstream>,
+    used: Instant,
 }
 
-/// The upstream image a proxy's image is: `upstream` is a registry
-/// (`docker.io`, `https://ghcr.io`), with a name prefix as a path
-/// (`http://host/team`: `team/<image>`).
-fn upstream_ref(upstream: &str, image: &str) -> Option<pkgpod_mirror::oci::ImageRef> {
-    let u = upstream.trim().trim_end_matches('/');
-    let (source, prefix) = match u.split_once("://") {
-        Some((scheme, rest)) => match rest.split_once('/') {
-            Some((host, p)) => (format!("{scheme}://{host}"), p.to_string()),
-            None => (u.to_string(), String::new()),
-        },
-        None => match u.split_once('/') {
-            Some((host, p)) => (host.to_string(), p.to_string()),
-            None => (u.to_string(), String::new()),
-        },
-    };
-    let name = if prefix.is_empty() {
-        image.to_string()
-    } else {
-        format!("{prefix}/{image}")
-    };
-    pkgpod_mirror::oci::parse_ref(&source, &name).ok()
+/// What a proxy's client is made of.
+#[derive(PartialEq)]
+struct Made {
+    generation: i64,
+    /// The generation of the server's Egress (its `upstream_allow` and
+    /// `egress_proxy`).
+    egress: u64,
+    addr: RegistryAddr,
+    trusted: bool,
 }
 
-/// What the client's request came to, as the port says it.
-fn got<T>(a: Asked<T>) -> Got<T> {
-    match a {
-        Asked::Found(x) => Got::Found(x),
-        Asked::Missing(_) => Got::Missing,
-        Asked::Failed(f) => {
-            let kind = match &f {
-                Fault::Unanswered(_) => Failure::Unanswered,
-                Fault::Answered(st, _) => Failure::Answered(*st),
-                Fault::Digest(_) => Failure::Digest,
-                Fault::Unusable(_) => Failure::Unusable,
-            };
-            Got::Failed(kind, f.to_string())
-        }
-    }
+/// The server's own failure, logged.
+fn here(what: &str, e: impl std::fmt::Display) -> Fault {
+    tracing::error!("{what}: {e}");
+    Fault::Here(Failed::default())
 }
 
-impl Upstream for Registries {
-    fn names(&self, upstream: &str, image: &str) -> bool {
-        upstream_ref(upstream, image).is_some()
-    }
-
-    fn ready(&self, proxy: i64, upstream: &str) -> Result<(), String> {
-        self.client(proxy, upstream).map(|_| ())
-    }
-
-    fn manifest(
-        &self,
-        proxy: i64,
-        upstream: &str,
-        image: &str,
-        reference: &str,
-        within: Duration,
-    ) -> Got<(Vec<u8>, String, String)> {
-        let Some(up) = upstream_ref(upstream, image) else {
-            return Got::Failed(Failure::Nowhere, "not a registry".into());
+impl Upstreams {
+    /// Proxy `repo`'s upstream as it is now: the generation of it, and
+    /// what asks it. Its address, whether a server admin set it and its
+    /// generation are read together, so that what is fetched from one
+    /// address is never kept as another's. Blocks.
+    pub(crate) fn of(&self, app: &App, repo: i64) -> Result<(i64, Arc<dyn Upstream>), Fault> {
+        let now: Option<(String, bool, i64)> = app
+            .db
+            .read(|c| {
+                c.query_row(
+                    "SELECT settings, addr_trusted, upstream_gen FROM repos WHERE id = ?1",
+                    [repo],
+                    |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+                )
+                .optional()
+            })
+            .map_err(|e: rusqlite::Error| here("reading a proxy's upstream", e))?;
+        let Some((settings, trusted, generation)) = now else {
+            return Err(Fault::Upstream(
+                Failure::Nowhere,
+                format!("proxy {repo} is gone"),
+            ));
         };
-        match self.client(proxy, upstream) {
-            Ok(c) => got(c.ask_manifest(&up, reference, Some(within))),
-            Err(e) => Got::Failed(Failure::Here, e),
+        let v: Value = serde_json::from_str(&settings).unwrap_or_default();
+        let text = v["upstream"].as_str().unwrap_or("");
+        let addr = match Address::parse(text, Use::ProxyUpstream { format: "oci" }) {
+            Ok(Address::Registry(a)) => a,
+            _ => {
+                return Err(Fault::Upstream(
+                    Failure::Nowhere,
+                    format!("{text:?} is not a registry"),
+                ));
+            }
+        };
+        let (egress, out) = app.egress_now();
+        let made = Made {
+            generation,
+            egress,
+            addr,
+            trusted,
+        };
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let at = Instant::now();
+        held.retain(|_, h| at.duration_since(h.used) < IDLE);
+        if let Some(h) = held.get_mut(&repo)
+            && h.made == made
+        {
+            h.used = at;
+            return Ok((generation, h.up.clone()));
         }
+        let scope = match made.trusted {
+            true => Scope::Trusted(made.addr.root().host().clone()),
+            false => Scope::Public,
+        };
+        let opts = Options::new(format!("pkgpod/{}", pkgpod_base::version()))
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(60));
+        let http = out
+            .client(scope, &opts)
+            .map_err(|e| here("making an HTTP client", e))?;
+        let up = Arc::new(RegistryUpstream(Arc::new(Asker {
+            reg: Registry::new(http, None),
+            addr: made.addr.clone(),
+        })));
+        held.insert(
+            repo,
+            Held {
+                made,
+                up: up.clone(),
+                used: at,
+            },
+        );
+        Ok((generation, up))
+    }
+}
+
+/// A proxy's upstream registry, asked for what is at a path of the
+/// proxy's cache (`<image>/manifests/<reference>`,
+/// `<image>/blobs/<digest>`).
+pub(crate) struct RegistryUpstream(Arc<Asker>);
+
+struct Asker {
+    reg: Registry,
+    addr: RegistryAddr,
+}
+
+impl Upstream for RegistryUpstream {
+    fn send(&self, req: UpRequest) -> BoxFuture<'static, Result<UpResponse, UpError>> {
+        let me = self.0.clone();
+        Box::pin(async move { me.ask(req).await })
+    }
+}
+
+/// An answer without a body, of status `status`.
+fn bare(status: StatusCode, headers: HeaderMap, path: &str) -> UpResponse {
+    UpResponse {
+        status,
+        headers,
+        final_url: path.to_string(),
+        body: futures_util::stream::empty().boxed(),
+    }
+}
+
+/// A registry's answer as the coordinator reads it: a manifest's media
+/// type without its parameters.
+fn answer(resp: reqwest::Response, path: &str) -> UpResponse {
+    let status = resp.status();
+    let mut headers = resp.headers().clone();
+    let mt = client::media_type(&headers);
+    if let Ok(v) = HeaderValue::from_str(&mt)
+        && !mt.is_empty()
+    {
+        headers.insert(header::CONTENT_TYPE, v);
+    }
+    let body = resp
+        .bytes_stream()
+        .map(|c| c.map_err(|e| UpError::Cut(e.to_string())))
+        .boxed();
+    UpResponse {
+        status,
+        headers,
+        final_url: path.to_string(),
+        body,
+    }
+}
+
+/// What a request with no answer to read came to: that the registry
+/// has nothing there, a 404; its error status; or why it was not
+/// answered.
+fn lacking(l: Lack, path: &str) -> Result<UpResponse, UpError> {
+    use client::Fault as F;
+    match l {
+        Lack::Missing(_) => Ok(bare(StatusCode::NOT_FOUND, HeaderMap::new(), path)),
+        Lack::Failed(F::Answered(st, _)) => {
+            let st = StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_GATEWAY);
+            Ok(bare(st, HeaderMap::new(), path))
+        }
+        Lack::Failed(F::Refused(e)) => Err(UpError::Refused(e)),
+        Lack::Failed(F::Unanswered(e)) => Err(UpError::Unreachable(e)),
+        Lack::Failed(F::Unusable(e) | F::Digest(e)) => Err(UpError::Unusable(e)),
+    }
+}
+
+impl Asker {
+    /// Where the proxy's cache path `path` is at the registry, the
+    /// image's name there, and whether it is a manifest's.
+    fn at(&self, path: &str) -> Result<(HttpAddr, String, bool), UpError> {
+        let bad = || UpError::Refused(format!("{path}: not a manifest's or a blob's path"));
+        let (rest, last) = path.rsplit_once('/').ok_or_else(bad)?;
+        let (image, kind) = rest.rsplit_once('/').ok_or_else(bad)?;
+        if !matches!(kind, "manifests" | "blobs") {
+            return Err(bad());
+        }
+        let name = client::upstream_name(&self.addr, image);
+        let url = self
+            .addr
+            .root()
+            .join(&format!("v2/{name}/{kind}/{last}"))
+            .map_err(|e| UpError::Refused(e.to_string()))?;
+        Ok((url, name, kind == "manifests"))
     }
 
-    fn blob(
-        &self,
-        proxy: i64,
-        upstream: &str,
-        image: &str,
-        digest: &str,
-        max: u64,
-        mut w: &mut dyn Write,
-    ) -> std::io::Result<Got<u64>> {
-        let Some(up) = upstream_ref(upstream, image) else {
-            return Ok(Got::Failed(Failure::Nowhere, "not a registry".into()));
+    /// What the registry answers `req`. That it has nothing there, as
+    /// it says it ([`client::missing`]: an unknown code, an anonymous
+    /// refusal), is a 404; another error is its status. A HEAD's error
+    /// has no body to say which: the GET's is read for it (a HEAD that
+    /// is answered asks for no body).
+    async fn ask(&self, req: UpRequest) -> Result<UpResponse, UpError> {
+        let path = req.url;
+        let (url, name, manifest) = self.at(&path)?;
+        let mut headers = req.headers;
+        if manifest && !headers.contains_key(header::ACCEPT) {
+            headers.insert(
+                header::ACCEPT,
+                HeaderValue::from_static(client::ACCEPT_MANIFESTS),
+            );
+        }
+        let method = req.verb.method();
+        let resp = match self.reg.ask(method, &url, &name, &headers).await {
+            Ok(r) => r,
+            Err(l) => return lacking(l, &path),
         };
-        Ok(match self.client(proxy, upstream) {
-            Ok(c) => got(c.ask_blob(&up, digest, max, &mut w)?),
-            Err(e) => Got::Failed(Failure::Here, e),
-        })
+        let st = resp.status();
+        let plain = matches!(
+            st,
+            StatusCode::NOT_MODIFIED | StatusCode::NOT_FOUND | StatusCode::GONE
+        );
+        if st.is_success() || plain {
+            return Ok(answer(resp, &path));
+        }
+        let what = url.to_string();
+        let lack = if req.verb == Verb::Head {
+            drop(resp);
+            match self.reg.ask(Method::GET, &url, &name, &headers).await {
+                Ok(r) if r.status().is_success() => {
+                    return Ok(bare(r.status(), r.headers().clone(), &path));
+                }
+                Ok(r) => self.reg.refused(&what, r).await,
+                Err(l) => l,
+            }
+        } else {
+            self.reg.refused(&what, resp).await
+        };
+        lacking(lack, &path)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     /// A proxy reads a manifest as large as a push may be.
     #[test]
     fn caps_a_proxy_reads_a_manifest_as_large_as_a_push() {
@@ -132,22 +275,5 @@ mod tests {
             pkgpod_mirror::oci::MAX_MANIFEST,
             pkgpod_oci::MAX_MANIFEST as u64
         );
-    }
-
-    /// A client is kept for each proxy and upstream (A20): asked again,
-    /// the same one, its tokens with it; for another upstream of the
-    /// proxy, or another proxy, a new one, whose tokens are its own. The
-    /// proxy's client of an upstream it no longer has is dropped.
-    #[test]
-    fn oci_upstream_clients_by_proxy_and_upstream() {
-        let r = Registries::default();
-        let a = r.client(1, "http://a.test/x").unwrap();
-        assert!(Arc::ptr_eq(&a, &r.client(1, "http://a.test/x").unwrap()));
-        let other = r.client(2, "http://a.test/x").unwrap();
-        assert!(!Arc::ptr_eq(&a, &other));
-        let b = r.client(1, "http://b.test/x").unwrap();
-        assert!(!Arc::ptr_eq(&a, &b));
-        assert!(!Arc::ptr_eq(&a, &r.client(1, "http://a.test/x").unwrap()));
-        assert_eq!(r.clients.lock().unwrap().len(), 2);
     }
 }
