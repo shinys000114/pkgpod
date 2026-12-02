@@ -6878,6 +6878,173 @@ fn cache_class_trees_keep_by_their_format() {
     }
 }
 
+/// Each tree is kept by its own format's rules: a files mirror's
+/// `dists/` is revalidated as a stored file is, not kept by deb's rows;
+/// rpm's content-named repodata (`<sha256>-*.xml.gz`, `*.sqlite.bz2`)
+/// is kept a year, by shared caches only where the repository is
+/// public, and repomd.xml revalidated; deb's Release, InRelease and
+/// Packages are revalidated and its by-hash kept, but not a package in
+/// the pool directory of a source named by-hash.
+#[test]
+fn tree_cache_by_each_format_s_rules() {
+    if !have("dpkg-deb") {
+        return;
+    }
+    const YEAR: &str = "public, max-age=31536000, immutable";
+    const MINE: &str = "private, max-age=31536000, immutable";
+    let s = Server::start();
+    let pw = admin_password(&s);
+    let admin = ("admin", pw.as_str());
+    let hex = "ab".repeat(32);
+    let primary = format!("el/repodata/{hex}-primary.xml.gz");
+    let sqlite = format!("el/repodata/{hex}-primary.sqlite.bz2");
+    let by_hash = format!("dists/x/main/binary-amd64/by-hash/SHA256/{hex}");
+    let pool = "pool/main/b/by-hash/by-hash_1.0_all.deb";
+    cache_class_mirror(
+        &s,
+        "fmir",
+        "files",
+        &[("dists/x/InRelease", "a file"), (&by_hash, "a file")],
+    );
+    cache_class_mirror(
+        &s,
+        "dmir",
+        "deb",
+        &[
+            ("dists/x/Release", "release"),
+            ("dists/x/InRelease", "release"),
+            ("dists/x/main/binary-amd64/Packages", "index"),
+            ("dists/x/main/binary-amd64/Packages.xz", "index"),
+            (&by_hash, "index"),
+            (pool, "package"),
+        ],
+    );
+    for name in ["rmir", "rmirp"] {
+        cache_class_mirror(
+            &s,
+            name,
+            "rpm",
+            &[
+                (&primary, "primary"),
+                (&sqlite, "primary"),
+                ("el/repodata/repomd.xml", "repomd"),
+            ],
+        );
+    }
+    s.cli(&["repo", "set", "rmirp", "visibility=private"])
+        .unwrap();
+    // Hosted rpm repositories, one public and one private.
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/rpm/tests/fixtures");
+    let mut hosted = vec![];
+    for (name, vis) in [("rpub", "public"), ("rpriv", "private")] {
+        s.cli(&[
+            "repo",
+            "create",
+            name,
+            "-f",
+            "rpm",
+            "-s",
+            "sign=false",
+            "-s",
+            &format!("visibility={vis}"),
+        ])
+        .unwrap();
+        let r = reqwest::blocking::Client::new()
+            .put(s.url(&format!("/{name}/upload?group=el")))
+            .basic_auth(admin.0, Some(admin.1))
+            .body(std::fs::read(fixtures.join("hello-rpm-1.0-1.noarch.rpm")).unwrap())
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201);
+        let repomd = format!("/{name}/el/repodata/repomd.xml");
+        let body = cache_class_get(&s, &repomd, Some(admin), None).body;
+        let named = body
+            .split("href=\"")
+            .skip(1)
+            .map(|h| h.split('"').next().unwrap())
+            .find(|h| h.ends_with("-primary.xml.gz"))
+            .unwrap();
+        hosted.push((repomd, format!("/{name}/el/{named}")));
+    }
+    // A hosted deb repository, signed, with a source named by-hash.
+    s.cli(&["key", "generate", "main", "acme <acme@example.invalid>"])
+        .unwrap();
+    s.cli(&["repo", "create", "debs", "-s", "visibility=public"])
+        .unwrap();
+    s.cli(&["op", "debs", "dist-set", "name=noble", "-y"])
+        .unwrap();
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    let deb = build_deb(&debs, "by-hash", "1.0", "all", "xz", "");
+    s.cli(&["upload", "debs", deb.to_str().unwrap()]).unwrap();
+    let packages = "/debs/dists/noble/main/binary-all/Packages";
+    let filename = cache_class_get(&s, packages, None, None)
+        .body
+        .lines()
+        .find_map(|l| l.strip_prefix("Filename: "))
+        .unwrap()
+        .to_string();
+    assert_eq!(filename, pool);
+    let release = cache_class_get(&s, "/debs/dists/noble/Release", None, None).body;
+    let deb_by_hash = format!(
+        "/debs/dists/noble/main/binary-all/by-hash/SHA256/{}",
+        release_sha256(&release, "main/binary-all/Packages")
+    );
+
+    let (rpub, rpriv) = (&hosted[0], &hosted[1]);
+    for (path, private, want) in [
+        ("/fmir/dists/x/InRelease".to_string(), false, "no-cache"),
+        (format!("/fmir/{by_hash}"), false, "no-cache"),
+        ("/dmir/dists/x/Release".into(), false, "no-cache"),
+        ("/dmir/dists/x/InRelease".into(), false, "no-cache"),
+        (
+            "/dmir/dists/x/main/binary-amd64/Packages".into(),
+            false,
+            "no-cache",
+        ),
+        (
+            "/dmir/dists/x/main/binary-amd64/Packages.xz".into(),
+            false,
+            "no-cache",
+        ),
+        (format!("/dmir/{by_hash}"), false, YEAR),
+        (format!("/dmir/{pool}"), false, "no-cache"),
+        (format!("/rmir/{primary}"), false, YEAR),
+        (format!("/rmir/{sqlite}"), false, YEAR),
+        ("/rmir/el/repodata/repomd.xml".into(), false, "no-cache"),
+        (format!("/rmirp/{primary}"), true, MINE),
+        (
+            "/rmirp/el/repodata/repomd.xml".into(),
+            true,
+            "private, no-cache",
+        ),
+        (rpub.1.clone(), false, YEAR),
+        (rpub.0.clone(), false, "no-cache"),
+        (rpriv.1.clone(), true, MINE),
+        (rpriv.0.clone(), true, "private, no-cache"),
+        ("/debs/dists/noble/Release".into(), false, "no-cache"),
+        ("/debs/dists/noble/InRelease".into(), false, "no-cache"),
+        (packages.into(), false, "no-cache"),
+        (deb_by_hash, false, YEAR),
+        (format!("/debs/{pool}"), false, "no-cache"),
+    ] {
+        let auth = private.then_some(admin);
+        let r = cache_class_get(&s, &path, auth, None);
+        assert_eq!((r.status, r.cache.as_str()), (200, want), "{path}");
+        assert_eq!(r.vary.contains("Authorization"), private, "{path}");
+        // Its 304 says the same.
+        let n = cache_class_get(&s, &path, auth, Some(&r.etag));
+        assert_eq!(
+            (n.status, n.cache.as_str(), n.etag.as_str()),
+            (304, want, r.etag.as_str()),
+            "{path}"
+        );
+        if private {
+            assert_eq!(cache_class_get(&s, &path, None, None).status, 401, "{path}");
+        }
+    }
+}
+
 /// A conditional GET of each kind of answer, of a tree, a format's
 /// document, a proxy, a group and a badge, with credentials and
 /// without: its 304 carries the GET's Cache-Control, ETag and Vary, and
