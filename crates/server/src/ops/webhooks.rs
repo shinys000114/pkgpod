@@ -689,7 +689,8 @@ fn source_key(c: &SourceChange) -> SourceKey {
 /// is over, then told if the source did not answer meanwhile. A
 /// `recovered` is told only for a source whose `failing` was, so a
 /// receiver sees them in pairs, and an outage after a flap is told late
-/// but never lost.
+/// but never lost. What it keeps of a proxy deleted since, or of an
+/// upstream it left, goes ([`Gate::keep_only`]).
 #[derive(Default)]
 struct Gate {
     /// When each proxy's last `failing` was told.
@@ -734,6 +735,42 @@ impl Gate {
         }
         out
     }
+
+    /// The proxies it keeps a source of, told or held.
+    fn repos(&self) -> Vec<i64> {
+        let mut v: Vec<i64> = self.told.iter().map(|t| t.0).collect();
+        v.extend(self.held.iter().map(|h| h.repo));
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Of the sources it keeps, those of the proxies in `now` at the
+    /// generation `now` gives each (the upstream it has now), as
+    /// [`generations`] read them for [`Gate::repos`]: no answer comes
+    /// for those of a proxy deleted since or of an upstream it left,
+    /// which would stay told for good, or be told late for nothing.
+    fn keep_only(&mut self, now: &HashMap<i64, i64>) {
+        let live = |repo: i64, generation: i64| now.get(&repo) == Some(&generation);
+        self.told.retain(|t| live(t.0, t.1));
+        self.held.retain(|h| live(h.repo, h.generation));
+    }
+}
+
+/// The upstream generation now of each of proxies `repos` there still
+/// is (a deleted one is left out).
+fn generations(app: &App, repos: &[i64]) -> Result<HashMap<i64, i64>> {
+    let mut out = HashMap::new();
+    for &r in repos {
+        match app.engine.upstream_gen(r) {
+            Ok(g) => {
+                out.insert(r, g);
+            }
+            Err(pkgpod_engine::Error::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(out)
 }
 
 /// `upstream` events of what proxies' sources did: the repository and
@@ -1022,15 +1059,27 @@ pub fn worker(app: Arc<App>) -> tokio::task::JoinHandle<()> {
             tick.tick().await;
             rounds += 1;
             let sources = gate.pass(app.fetch.source_changes(), pkgpod_base::now());
+            let watched = gate.repos();
             let app2 = app.clone();
             let found = tokio::task::spawn_blocking(move || {
-                let mut ev = scan(&app2)?;
-                ev.extend(upstream_events(&app2, &sources)?);
-                fan_out(&app2, &ev)
+                // Where the gate keeps anything, its proxies as they are now.
+                let now = (!watched.is_empty()).then(|| generations(&app2, &watched));
+                let sent = scan(&app2).and_then(|mut ev| {
+                    ev.extend(upstream_events(&app2, &sources)?);
+                    fan_out(&app2, &ev)
+                });
+                (now, sent)
             })
             .await;
-            if let Ok(Err(e)) = found {
-                tracing::warn!("webhooks: {e}");
+            if let Ok((now, sent)) = found {
+                match now {
+                    Some(Ok(now)) => gate.keep_only(&now),
+                    Some(Err(e)) => tracing::warn!("webhooks: {e}"),
+                    None => {}
+                }
+                if let Err(e) = sent {
+                    tracing::warn!("webhooks: {e}");
+                }
             }
             if let Err(e) = deliver(&app).await {
                 tracing::warn!("webhooks: {e}");
@@ -1305,6 +1354,35 @@ mod tests {
         assert!(g.pass(vec![next.clone()], 7500).is_empty());
         assert_eq!(g.pass(vec![], 10800), [next]);
         assert!(g.held.is_empty(), "{:?}", g.held);
+    }
+
+    /// What the gate keeps of a source whose proxy's upstream changed
+    /// while it failed, with no change of the new one since, or whose
+    /// proxy was deleted, goes: a failing told, and one held. The
+    /// proxies' sources of their upstream as it is stay.
+    #[test]
+    fn hooks_upstream_sources_of_an_upstream_left_are_forgotten() {
+        let c = |repo: i64, fallback: Option<&str>| SourceChange {
+            repo,
+            generation: 0,
+            fallback: fallback.map(String::from),
+            origin: None,
+            failing: true,
+        };
+        let fb = Some("http://127.0.0.1:8/");
+        let mut g = Gate::default();
+        let told = g.pass(vec![c(1, None), c(1, fb), c(2, None), c(3, None)], 0);
+        assert_eq!(told, [c(1, None), c(2, None), c(3, None)]);
+        assert_eq!(g.repos(), [1, 2, 3]);
+        // 1's upstream changed, 2 was deleted, 3 is as it was.
+        g.keep_only(&HashMap::from([(1, 1), (3, 0)]));
+        assert_eq!(g.repos(), [3]);
+        assert!(g.held.is_empty(), "{:?}", g.held);
+        // An answer of the upstream 1 left tells nothing; 3's is told.
+        let mut back = vec![c(1, None), c(3, None)];
+        back.iter_mut().for_each(|x| x.failing = false);
+        assert_eq!(g.pass(back.clone(), 60), [back[1].clone()]);
+        assert!(g.repos().is_empty());
     }
 
     /// An upstream event names the proxy and the origin, no more: the
