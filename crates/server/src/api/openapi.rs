@@ -337,8 +337,19 @@ fn schemas() -> Value {
                         json!({"type": "array", "items": sref("Change"), "description": "At most 2000."}),
                     ),
                     ("total_changes", integer()),
+                    (
+                        "warnings",
+                        json!({"type": "array", "items": string(), "description": "The links it leaves pointing at nothing."}),
+                    ),
                 ],
-                &["repo", "base", "summary", "changes", "total_changes"],
+                &[
+                    "repo",
+                    "base",
+                    "summary",
+                    "changes",
+                    "total_changes",
+                    "warnings",
+                ],
             ),
         ),
         (
@@ -368,8 +379,19 @@ fn schemas() -> Value {
                         json!({"type": "array", "items": sref("Change"), "description": "At most 2000."}),
                     ),
                     ("total_changes", integer()),
+                    (
+                        "warnings",
+                        json!({"type": "array", "items": string(), "description": "The links it leaves pointing at nothing."}),
+                    ),
                 ],
-                &["applied", "summary", "version", "changes", "total_changes"],
+                &[
+                    "applied",
+                    "summary",
+                    "version",
+                    "changes",
+                    "total_changes",
+                    "warnings",
+                ],
             ),
         ),
         (

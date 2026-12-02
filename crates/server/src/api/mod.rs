@@ -259,6 +259,7 @@ pub fn plan_json(p: &Plan) -> Value {
         "summary": p.summary,
         "changes": p.changes.iter().take(MAX_CHANGES).map(change_json).collect::<Vec<_>>(),
         "total_changes": p.changes.len(),
+        "warnings": p.warnings,
     })
 }
 
@@ -269,6 +270,7 @@ pub fn outcome_json(o: &Outcome) -> Value {
         "version": o.version.as_ref().map(|v| v.seq),
         "changes": o.changes.iter().take(MAX_CHANGES).map(change_json).collect::<Vec<_>>(),
         "total_changes": o.changes.len(),
+        "warnings": o.warnings,
     })
 }
 

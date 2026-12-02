@@ -10,7 +10,8 @@ use super::*;
 #[template(path = "plan.html")]
 pub(crate) struct PlanPart {
     pub(crate) summary: String,
-    /// Why (a cleanup's versions and reasons, rules that wait).
+    /// Why (a cleanup's versions and reasons, rules that wait), and
+    /// what it leaves pointing at nothing.
     pub(crate) notes: Vec<String>,
     pub(crate) lines: Vec<ChangeLine>,
     pub(crate) more: u64,
@@ -42,6 +43,8 @@ pub(crate) fn plan_part(v: Value) -> Response {
         })
         .collect();
     notes.extend(v["notes"].as_array().into_iter().flatten().map(s));
+    let warnings = v["warnings"].as_array().into_iter().flatten();
+    notes.extend(warnings.map(|w| format!("Warning: {}", s(w))));
     render(&PlanPart {
         summary: s(&v["summary"]),
         notes,

@@ -103,6 +103,9 @@ pub struct Plan {
     pub root: Digest,
     pub summary: String,
     pub changes: Vec<Change>,
+    /// What it should be told before it is applied: the links it leaves
+    /// pointing at nothing ([`dangling`]).
+    pub warnings: Vec<String>,
     /// The repository it was computed on (its id, when it was made and
     /// its format), so it is not applied to another made since under the
     /// same name (which may get the same id).
@@ -117,6 +120,8 @@ pub struct Outcome {
     pub version: Option<Version>,
     pub summary: String,
     pub changes: Vec<Change>,
+    /// Its plan's warnings.
+    pub warnings: Vec<String>,
 }
 
 pub struct Engine {
@@ -888,12 +893,15 @@ impl Engine {
             &mut edit,
         )?;
         let new = edit.finish()?;
+        let changes = self.objects.diff(&root, &new)?;
+        let warnings = dangling(&self.objects, &root, &new, &changes)?;
         Ok(Plan {
             repo: r.name.clone(),
             base,
             root: new,
             summary,
-            changes: self.objects.diff(&root, &new)?,
+            changes,
+            warnings,
             origin: origin(r),
         })
     }
@@ -938,6 +946,7 @@ impl Engine {
             version: v,
             summary: plan.summary.clone(),
             changes: plan.changes.clone(),
+            warnings: plan.warnings.clone(),
         })
     }
 
@@ -977,6 +986,7 @@ impl Engine {
             version: v,
             summary: p.summary,
             changes: p.changes,
+            warnings: p.warnings,
         })
     }
 
@@ -1006,6 +1016,7 @@ impl Engine {
                     .unwrap_or_else(tree::empty),
                 summary: out.summary.clone(),
                 changes: out.changes.clone(),
+                warnings: out.warnings.clone(),
                 origin: origin(&r),
             };
             return Ok((plan, Some(out)));
@@ -1510,6 +1521,54 @@ impl Engine {
 }
 
 /// Which repository `r` is, beyond its name: see [`Plan`].
+/// Warnings a plan gives at most, before one that says how many more.
+const MAX_WARNINGS: usize = 100;
+
+/// The links a change from tree `old` to `new` (its `changes`) leaves
+/// pointing at nothing: a files tree's links, an image's or a package's
+/// tags, whose target (followed as a client's request is) is not in
+/// `new`, where it was in `old` or the change made the link. The whole
+/// tree's links are looked at only where the change removes something.
+fn dangling(objs: &Objects, old: &Digest, new: &Digest, changes: &[Change]) -> Result<Vec<String>> {
+    let links = if changes.iter().any(|c| c.old.is_some() && c.new.is_none()) {
+        objs.links(new)?
+    } else {
+        changes
+            .iter()
+            .filter_map(|c| match &c.new {
+                Some(Entry::Ref { target }) => Some((c.path.clone(), target.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    let mut more = 0;
+    for (path, target) in links {
+        if objs.follow(new, &path)?.is_some() {
+            continue;
+        }
+        // Pointing at nothing before too: not this change's doing.
+        let same = objs.resolve(old, &path)?
+            == Some(Entry::Ref {
+                target: target.clone(),
+            });
+        if same && objs.follow(old, &path)?.is_none() {
+            continue;
+        }
+        if out.len() < MAX_WARNINGS {
+            out.push(format!(
+                "link {path} points at {target}, which is not there"
+            ));
+        } else {
+            more += 1;
+        }
+    }
+    if more > 0 {
+        out.push(format!("and {more} more links whose target is not there"));
+    }
+    Ok(out)
+}
+
 fn origin(r: &RepoInfo) -> (i64, i64, String) {
     (r.id, r.created, r.format.clone())
 }

@@ -334,6 +334,69 @@ fn promotion_copies_entries_not_bytes() {
     );
 }
 
+/// D16: a plan says which links it leaves pointing at nothing: the
+/// target removed (a whole directory too), a lone link promoted, a link
+/// made to nothing; never one that still reaches its target (through
+/// another link too), nor one that pointed at nothing before; and an
+/// applied change carries the warnings.
+#[test]
+fn d16_a_plan_warns_of_the_links_it_leaves_pointing_at_nothing() {
+    let (_d, e) = engine();
+    hosted(&e, "b");
+    upload(&e, "b", "rel/1.0/app_1", "one");
+    upload(&e, "b", "rel/2.0/app_2", "two");
+    upload(&e, "b", "notes_1", "notes");
+    let link = |path: &str, to: &str| {
+        let (path, to) = (path.to_string(), to.to_string());
+        e.preview("b", "test", move |_, ed| {
+            ed.put(&path, Entry::Ref { target: to })?;
+            Ok("linked".into())
+        })
+        .unwrap()
+    };
+    let warned = |p: &pkgpod_engine::Plan| p.warnings.clone();
+    let stable = link("stable", "rel/1.0");
+    assert!(warned(&stable).is_empty(), "{:?}", stable.warnings);
+    e.apply(&stable, "test").unwrap();
+    e.apply(&link("latest", "rel/2.0/app_2"), "test").unwrap();
+    // Through another link: it still reaches a file.
+    e.apply(&link("current", "stable/app_1"), "test").unwrap();
+    let old = link("old", "rel/0.9");
+    assert_eq!(
+        warned(&old),
+        ["link old points at rel/0.9, which is not there"]
+    );
+    e.apply(&old, "test").unwrap();
+    // Another file removed: no link loses its target; one that pointed
+    // at nothing before is not this plan's.
+    let p = e.plan_remove("b", &["notes_1".into()], "test").unwrap();
+    assert!(warned(&p).is_empty(), "{:?}", p.warnings);
+    // The target's directory removed: both links that reached it.
+    let p = e.plan_remove("b", &["rel/1.0".into()], "test").unwrap();
+    assert_eq!(
+        warned(&p),
+        [
+            "link current points at stable/app_1, which is not there",
+            "link stable points at rel/1.0, which is not there",
+        ]
+    );
+    let out = e.apply(&p, "test").unwrap();
+    assert_eq!(out.warnings, p.warnings);
+    // A lone link promoted: its target is not in the other repository.
+    hosted(&e, "c");
+    let p = e
+        .plan_promote("b", None, &["latest".into()], "c", "test")
+        .unwrap();
+    assert_eq!(
+        warned(&p),
+        ["link latest points at rel/2.0/app_2, which is not there"]
+    );
+    // With its target, nothing to say.
+    let both = ["latest".to_string(), "rel/2.0".to_string()];
+    let p = e.plan_promote("b", None, &both, "c", "test").unwrap();
+    assert!(warned(&p).is_empty(), "{:?}", p.warnings);
+}
+
 #[test]
 fn settings_are_checked() {
     let (_d, e) = engine();

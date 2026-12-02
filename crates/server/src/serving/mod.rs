@@ -250,57 +250,14 @@ pub(crate) fn resolve_links(
     Ok(resolve_links_at(objs, root, path)?.map(|(_, e)| e))
 }
 
-/// [`resolve_links`], with the path the entry is really at. A link's
-/// target is a path of the same tree: it never leaves the repository,
-/// and one naming `.` or `..` (or a loop, past eight links) resolves to
-/// nothing.
+/// [`resolve_links`], with the path the entry is really at
+/// ([`pkgpod_engine::Objects::follow`]).
 pub(crate) fn resolve_links_at(
     objs: &pkgpod_engine::Objects,
     root: &Digest,
     path: &str,
 ) -> pkgpod_engine::Result<Option<(String, Entry)>> {
-    let names = |s: &str| -> Option<Vec<String>> {
-        let v: Vec<String> = s
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
-        (!v.iter().any(|s| s == "." || s == "..")).then_some(v)
-    };
-    let Some(mut segs) = names(path) else {
-        return Ok(None);
-    };
-    let mut hops = 0;
-    'path: loop {
-        if segs.is_empty() {
-            return Ok(objs.resolve(root, "")?.map(|e| (String::new(), e)));
-        }
-        let mut at = String::new();
-        for (i, seg) in segs.iter().enumerate() {
-            if !at.is_empty() {
-                at.push('/');
-            }
-            at.push_str(seg);
-            match objs.resolve(root, &at)? {
-                Some(Entry::Ref { target }) => {
-                    hops += 1;
-                    if hops > 8 {
-                        return Ok(None);
-                    }
-                    let Some(mut next) = names(&target) else {
-                        return Ok(None);
-                    };
-                    next.extend(segs[i + 1..].iter().cloned());
-                    segs = next;
-                    continue 'path;
-                }
-                Some(e) if i + 1 == segs.len() => return Ok(Some((at, e))),
-                Some(Entry::Dir { .. }) => {}
-                _ => return Ok(None),
-            }
-        }
-        unreachable!("the last segment returns");
-    }
+    objs.follow(root, path)
 }
 
 /// Answers `r` to `req`, refused before anything read its body: what

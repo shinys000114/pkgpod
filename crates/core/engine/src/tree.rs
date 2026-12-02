@@ -392,6 +392,75 @@ impl Objects {
         Ok(Some(cur))
     }
 
+    /// The entry `path` under `root` comes to with its links followed (a
+    /// link names another path of the same tree; at most 8 are
+    /// followed), and the path it is really at. A link's target never
+    /// leaves the tree: one naming `.` or `..` (or a loop, past eight
+    /// links) comes to nothing.
+    pub fn follow(&self, root: &Digest, path: &str) -> Result<Option<(String, Entry)>> {
+        let names = |s: &str| -> Option<Vec<String>> {
+            Some(split(s).ok()?.into_iter().map(String::from).collect())
+        };
+        let Some(mut segs) = names(path) else {
+            return Ok(None);
+        };
+        let mut hops = 0;
+        'path: loop {
+            if segs.is_empty() {
+                return Ok(self.resolve(root, "")?.map(|e| (String::new(), e)));
+            }
+            let mut at = String::new();
+            for (i, seg) in segs.iter().enumerate() {
+                if !at.is_empty() {
+                    at.push('/');
+                }
+                at.push_str(seg);
+                match self.resolve(root, &at)? {
+                    Some(Entry::Ref { target }) => {
+                        hops += 1;
+                        if hops > 8 {
+                            return Ok(None);
+                        }
+                        let Some(mut next) = names(&target) else {
+                            return Ok(None);
+                        };
+                        next.extend(segs[i + 1..].iter().cloned());
+                        segs = next;
+                        continue 'path;
+                    }
+                    Some(e) if i + 1 == segs.len() => return Ok(Some((at, e))),
+                    Some(Entry::Dir { .. }) => {}
+                    _ => return Ok(None),
+                }
+            }
+            unreachable!("the last segment returns");
+        }
+    }
+
+    /// Every link under `root` (its path, and the path it names), in
+    /// path order.
+    pub fn links(&self, root: &Digest) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        self.links_into(root, "", &mut out)?;
+        Ok(out)
+    }
+
+    fn links_into(&self, id: &Digest, prefix: &str, out: &mut Vec<(String, String)>) -> Result<()> {
+        for (name, e) in self.get(id)?.iter() {
+            let p = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            match e {
+                Entry::Dir { id } => self.links_into(id, &p, out)?,
+                Entry::Ref { target } => out.push((p, target.clone())),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The directory at `path`, if it is one.
     pub fn dir(&self, root: &Digest, path: &str) -> Result<Option<Arc<Tree>>> {
         match self.resolve(root, path)? {

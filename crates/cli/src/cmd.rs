@@ -576,12 +576,22 @@ fn show_changes(v: &Value) {
 fn show_plan(v: &Value) {
     println!("{} (from version {})", s(&v["summary"]), s(&v["base"]));
     show_changes(v);
+    show_warnings(v);
 }
 
 fn show_outcome(v: &Value) {
     match v["version"].as_i64() {
         Some(n) => println!("{}: version {n}", s(&v["summary"])),
         None => println!("{}: nothing changed", s(&v["summary"])),
+    }
+    show_warnings(v);
+}
+
+/// What a plan says before it is applied (links it leaves pointing at
+/// nothing).
+fn show_warnings(v: &Value) {
+    for w in v["warnings"].as_array().into_iter().flatten() {
+        println!("warning: {}", s(w));
     }
 }
 

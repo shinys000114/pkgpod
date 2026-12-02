@@ -94,6 +94,13 @@ pkgpod op tools link path=stable to= -y                                  # remov
 `path` ending in `/`) or at the file. A link is part of the version,
 like a file: a labelled version keeps the links it had.
 
+A plan that leaves a link pointing at nothing (`pkgpod rm` or a move
+of what it points at, a promotion of the link without it) says so
+before it is applied, and again with what was done:
+`warning: link stable points at tool/1.0, which is not there`. The
+link stays, and answers 404 until it is pointed elsewhere or what it
+pointed at is back.
+
 ## Cleanup
 
 Builds that pile up (a directory per CI run) are removed by the

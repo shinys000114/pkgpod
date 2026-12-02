@@ -467,7 +467,10 @@ Changes to a repository's tree are **plans**: the CLI first shows what
 would change and asks; `-y` applies without asking; when not run on a
 terminal it prints `pkgpod apply <plan>` instead. A plan is kept for an
 hour and is applied only if the repository has not changed meanwhile.
-Uploads are applied at once.
+Uploads are applied at once. A plan that leaves a link (a files
+repository's link, an image's or a package's tag) pointing at nothing
+says so, before it is applied and with what was done: `warning: link
+<path> points at <target>, which is not there`.
 
 ```sh
 pkgpod versions ppa                   # number, time, who, labels, summary
@@ -847,8 +850,9 @@ curl -u token:<token> https://pkg.example.org:8090/api/v1/repos/ppa/versions
 ```
 
 Calls that change a repository's tree (operations, remove, rollback,
-promote, cleanup) return a plan: what would change and a plan id. Add
-`?apply=1` to apply at once, or `POST /api/v1/plans/<id>/apply` later.
+promote, cleanup) return a plan: what would change, its `warnings`
+(links it leaves pointing at nothing) and a plan id. Add `?apply=1` to
+apply at once, or `POST /api/v1/plans/<id>/apply` later.
 
 The main routes:
 

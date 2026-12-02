@@ -268,8 +268,11 @@ Every change goes the same way:
    another repository of the same format, checked by
    `Format::check_copy`). `Edit::finish` writes the changed
    directories and gives the new root. The result is a `Plan`: the
-   version it was computed from, the new root, the summary and the
-   changes.
+   version it was computed from, the new root, the summary, the
+   changes, and warnings: the links (`Entry::Ref`: files links, OCI
+   and npm tags) it leaves pointing at nothing, followed as a request
+   is (`Objects::follow`), that reached their target before or are
+   new. Only a change that removes something reads all the links.
 2. **Apply.** The API keeps a plan for an hour and returns its id; it
    is applied with `apply=1` (the CLI's `-y`) or later by
    `POST /api/v1/plans/<id>/apply`. Applying fails with a conflict if
