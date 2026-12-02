@@ -435,7 +435,8 @@ taken first) and goes into a directory that is not there or is empty
   settings, listeners, badge tokens, keys; API tokens with `--tokens`;
 - `keys/` and `rsa/`: the signing keys' files;
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
-  settings, current version, the labels on it), `tree.jsonl` (each
+  settings, its `visibility` among them, current version, the labels
+  on it), `tree.jsonl` (each
   entry of its current tree, with when it came in, which cleanup rules
   go by) and, for a proxy, `cache.jsonl`;
 - with `--downloads` and `--audit`, the download counts and the audit
@@ -661,7 +662,8 @@ the jobs again.
 `/metrics` on the management listener, in Prometheus' text format:
 
 - `pkgpod_info{version}`, `pkgpod_start_time_seconds`;
-- `pkgpod_repository_info{repo,format,kind,public}`,
+- `pkgpod_repository_info{repo,format,kind,visibility}` (`public`,
+  `internal` or `private`, a group's as it is read),
   `pkgpod_repository_packages`, `pkgpod_repository_version`,
   `pkgpod_repository_updated_timestamp_seconds`;
 - `pkgpod_mirror_sync_ok` (1 if the last finished sync went well),
@@ -671,8 +673,8 @@ the jobs again.
   the process started).
 
 A repository's series are there for callers who may read it: anonymous
-callers see the public ones. Scrape with a token of a user who may read
-the rest:
+callers see the public ones, every user the internal ones too. Scrape
+with a token of a user who may read the rest:
 
 ```yaml
 scrape_configs:
@@ -874,7 +876,9 @@ The same address is in How to use.
   `internal`. Reading a private one needs a user's password or a token
   (HTTP Basic, or `Authorization: Bearer`) and a grant; an internal one
   is read by every user who logs in, a token only if it names the
-  repository or none.
+  repository or none. Set it with `pkgpod repo set <repo>
+  visibility=internal` (or the console's Settings tab); `pkgpod repo
+  show <repo>` says it, a group's as it is read too.
 - Server admins may do everything: users and teams, listeners, storages,
   keys, server settings, making and deleting repositories, garbage
   collection, and reading directories on the server's disk (imports, a

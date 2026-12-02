@@ -95,8 +95,10 @@ not logged in is asked to (401, with the format's challenge, docker's
 and cargo's too: its `config.json` then says `auth-required`), and one
 who has, without a role on the group, is told it is not there (404).
 Its badges, its row on a host page and the API show it only to its
-readers, its status and the API's repository say the `visibility` it
-is read with, and How to use gives the token lines. A group whose
+readers; its status says the `visibility` it is read with, as do the
+API's repository (`effective_visibility`, beside its own `visibility`),
+`pkgpod repo show` (`visibility public, read as internal`) and the
+console's tags; and How to use gives the token lines. A group whose
 members are all public, as it is, answers every caller alike, and
 caches in front may keep its answers.
 
@@ -234,7 +236,7 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | --- | --- | --- | --- | --- |
 | `description` | Description | empty | all | What the repository is for. |
 | `urls` | Addresses | none | all | Addresses it is served at (`https://host/path/`); without one, `/<name>/` on every serving listener. Set by server admins, since an address takes the paths under it. |
-| `visibility` | Visibility | private | all | Who may read it without a grant: `public`, anyone without logging in; `internal`, every user who logs in; `private`, those granted read. |
+| `visibility` | Visibility | private | all | Who may read it without a grant: `public`, anyone without logging in; `internal`, every user who logs in; `private`, those granted read. The console sets it with a select. |
 | `keep_versions` | Versions to keep | 50 | hosted | Versions kept besides labelled ones and the current one. |
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
 | `members` | Members | none | group | The repositories it reads, in order. |
@@ -269,7 +271,9 @@ stands (a mirror's last sync, a hosted repository's version) and how to
 use it (as its How to use tab says, without what only publishing
 needs; for a public repository, whose readers need no token, without
 what asks for a token either: its logins and credentials, and a
-client file that held nothing else). A tree (files, deb, rpm, ...) is
+client file that held nothing else). A repository that is not public
+is tagged `internal` or `private` (a group as it is read). A tree
+(files, deb, rpm, ...) is
 linked to be browsed; a registry (npm, OCI, ...) is named with its
 clients' commands. A shared prefix (`/team/` above `/team/ppa/`) shows
 the same list.
@@ -367,7 +371,21 @@ no repository), not by an anonymous caller (401) and not by a trust
 rule's token without a user unless its rule names the repository.
 Answers of an internal repository are the caller's alone
 (`Cache-Control: private`, `Vary: Authorization`), and a host page
-lists it only to those who may read it.
+lists it only to those who may read it. Its How to use begins with a
+line on logging in (a token of the reader's own, `pkgpod token
+create <repo>-read --repos <repo>`), and its commands ask for a token
+as a private repository's do.
+
+```sh
+pkgpod repo create docs -f files -s visibility=internal
+pkgpod repo set docs visibility=public
+pkgpod repo show docs        # visibility public
+```
+
+The console's list and repository header tag a public and an internal
+repository (a group as it is read), and its Settings tab sets the
+visibility with a select; the Access tab says who reads it without a
+grant.
 
 A token belongs to the user who made it and can do at most what that
 user may. It may be limited to some repositories and is read-only
@@ -540,7 +558,8 @@ A group's badges, every kind, say `group of N`, the number of
 repositories it lists: what it serves is its members'.
 
 A public repository's badges are open. An internal or private one's
-need its badge token (`?token=`), which grants nothing else: `pkgpod
+need its badge token (`?token=`), which grants nothing else, and are
+never kept by a cache in between (`private, no-cache`): `pkgpod
 badge <repo>` shows it, `--new` makes a new one (the old one stops
 working), `--remove` removes it (repository admins). The console's Settings &
 rights tab shows the badges with their addresses.
@@ -664,8 +683,8 @@ The main routes:
 | --- | --- |
 | `GET /api/v1/status` | Server version and who you are. |
 | `GET /api/v1/formats` | Every format: kinds, settings per kind, operations. |
-| `GET, POST /api/v1/repos` | Repositories you may read; create one (`{name, format, kind, storage, settings}`). |
-| `GET, PATCH, DELETE /api/v1/repos/<repo>` | One repository; change settings (`{settings: {...}}`; a member's admin may take it out of a group, see groups above); delete. |
+| `GET, POST /api/v1/repos` | Repositories you may read; create one (`{name, format, kind, storage, settings}`, `settings.visibility` among them). A repository says its own `visibility`, and a group as it is read `effective_visibility`. |
+| `GET, PATCH, DELETE /api/v1/repos/<repo>` | One repository; change settings (`{settings: {...}}`, `{"settings": {"visibility": "internal"}}` too; a member's admin may take it out of a group, see groups above); delete. |
 | `GET /api/v1/repos/<repo>/versions`, `.../versions/<n>` | Versions. |
 | `GET /api/v1/repos/<repo>/diff?from=&to=` | What changed. |
 | `GET /api/v1/repos/<repo>/tree?path=&version=&served=1` | A directory of a version. |
@@ -716,7 +735,7 @@ pkgpod login --url https://pkg.example.org:8090 -u admin   # asks for the passwo
 
 | Command | What |
 | --- | --- |
-| `repo list`, `repo show <name>` | Repositories you may read; one with its settings. |
+| `repo list`, `repo show <name>` | Repositories you may read; one with its visibility (a group's as it is read too) and settings. |
 | `repo create <name> -f <format> -k <kind> -s key=value ...` | Make a repository (server admins); `--storage` picks a storage. |
 | `repo set <name> key=value ...` | Change settings. |
 | `repo delete <name>` | Delete it with all its versions and its jobs (`--remove-tree`: a mirror's received files too). |
