@@ -3,289 +3,222 @@
 //! Groups: members, consent, leaving, member names, listings and
 //! refusals.
 
-use std::process::Command;
-
 use pkgpod_deb::testutil::have;
+use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::common::*;
+
+/// User u, the admin of group g in the tests of members.
+const U: As = As::User("u", "u-password");
+
+/// g's settings changed by the API, as `who`: the status and answer.
+fn patch_g(s: &Server, who: As, settings: Value) -> (u16, Value) {
+    let body = json!({ "settings": settings });
+    let (st, v, _) = call(s, Method::PATCH, "/api/v1/repos/g", who, body);
+    (st, v)
+}
+
+/// Group g's setting `k`, as stored.
+fn g_setting(s: &Server, k: &str) -> Value {
+    s.json(&["repo", "show", "g"])["settings"][k].clone()
+}
+
+/// Makes group g of files repositories `members` (there already), and
+/// user u its admin.
+fn g_with_admin_u(s: &Server, members: &str) {
+    cli_ok(
+        s,
+        &format!("repo create g -f files -k group -s members={members}"),
+    );
+    add_users(s, &["u"]);
+    cli_ok(s, "grant set g user:u admin");
+}
 
 /// A group of files repositories: the first member with a path answers;
 /// listings show all; who may set members and read through it.
 #[test]
 fn group_of_files_repositories() {
     let s = Server::start();
-    for r in ["a", "b"] {
-        s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
-    }
-    s.cli(&["repo", "set", "b", "visibility=public"]).unwrap();
-    let w = s
-        .cli(&["token", "create", "w", "--repos", "a,b", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let c = reqwest::blocking::Client::new();
-    for (r, p, body) in [
-        ("a", "shared.txt", "from a"),
-        ("a", "only-a/x.txt", "x"),
-        ("b", "shared.txt", "from b"),
-        ("b", "only-b/y.txt", "y"),
+    cli_ok(&s, "repo create a -f files");
+    cli_ok(&s, "repo create b -f files -s visibility=public");
+    let w = cli_token(&s, "w --repos a,b --write");
+    for (p, body) in [
+        ("/a/shared.txt", "from a"),
+        ("/a/only-a/x.txt", "x"),
+        ("/b/shared.txt", "from b"),
+        ("/b/only-b/y.txt", "y"),
     ] {
-        let st = c
-            .put(s.url(&format!("/{r}/{p}")))
-            .basic_auth("token", Some(&w))
-            .body(body)
-            .send()
-            .unwrap()
-            .status();
-        assert_eq!(st, 201);
+        let r = send_as(Method::PUT, &s.url(p), Who::Basic(&w), body);
+        assert_eq!(r.status, 201, "{p}");
     }
-    s.cli(&[
-        "repo",
-        "create",
-        "g",
-        "-f",
-        "files",
-        "-k",
-        "group",
-        "-s",
-        "members=a,b",
-    ])
-    .unwrap();
+    cli_ok(&s, "repo create g -f files -k group -s members=a,b");
     // A token for the group alone reads through it, not the members.
-    let gt = s
-        .cli(&["token", "create", "r", "--repos", "g"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let get = |p: &str, t: Option<&str>| {
-        let mut b = c.get(s.url(p));
-        if let Some(t) = t {
-            b = b.basic_auth("token", Some(t));
-        }
-        let r = b.send().unwrap();
-        (r.status().as_u16(), r.text().unwrap())
+    let gt = cli_token(&s, "r --repos g");
+    let gr = Who::Basic(&gt);
+    let get = |p: &str, who: Who| {
+        let r = send_as(Method::GET, &s.url(p), who, "");
+        (r.status, r.body)
     };
-    assert_eq!(get("/g/shared.txt", Some(&gt)), (200, "from a".into()));
-    assert_eq!(get("/g/only-b/y.txt", Some(&gt)), (200, "y".into()));
-    let (st, list) = get("/g/", Some(&gt));
+    assert_eq!(get("/g/shared.txt", gr), (200, "from a".into()));
+    assert_eq!(get("/g/only-b/y.txt", gr), (200, "y".into()));
+    let (st, list) = get("/g/", gr);
     assert_eq!(st, 200);
     for n in ["shared.txt", "only-a/", "only-b/"] {
         assert!(list.contains(&format!("href=\"{n}\"")), "{n}: {list}");
     }
-    assert_ne!(get("/a/shared.txt", Some(&gt)).0, 200);
-    assert_eq!(get("/g/nothing.txt", Some(&gt)).0, 404);
-    assert_eq!(get("/g/@first/shared.txt", Some(&gt)).0, 404);
-    assert_eq!(get("/g/shared.txt", None).0, 401);
+    assert_ne!(get("/a/shared.txt", gr).0, 200);
+    assert_eq!(get("/g/nothing.txt", gr).0, 404);
+    assert_eq!(get("/g/@first/shared.txt", gr).0, 404);
+    assert_eq!(get("/g/shared.txt", Who::Anon).0, 401);
     // Read through, downloads count on the member.
     assert_eq!(s.json(&["downloads", "a"])["total"], 1);
     assert_eq!(s.json(&["downloads", "g"])["total"], 0);
     // Publishing goes to a member: the group is read only.
-    let r = c
-        .put(s.url("/g/new.txt"))
-        .basic_auth("token", Some(&gt))
-        .body("x")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 405);
-    assert_eq!(r.text().unwrap(), "g is a group: it is read only\n");
+    let r = send_as(Method::PUT, &s.url("/g/new.txt"), gr, "x");
+    let refused = "g is a group: it is read only\n";
+    assert_eq!((r.status, r.body.as_str()), (405, refused));
     // A public group with a member made private is not public:
     // anonymous callers are asked to log in, its readers read every
     // member.
-    s.cli(&["repo", "set", "a", "visibility=public"]).unwrap();
-    s.cli(&["repo", "set", "g", "visibility=public"]).unwrap();
-    s.cli(&["repo", "set", "a", "visibility=private"]).unwrap();
-    assert_eq!(get("/g/shared.txt", None).0, 401);
-    assert_eq!(get("/g/only-a/x.txt", None).0, 401);
-    assert_eq!(get("/g/shared.txt", Some(&gt)), (200, "from a".into()));
-    assert_eq!(get("/g/only-a/x.txt", Some(&gt)), (200, "x".into()));
+    cli_each(
+        &s,
+        "repo set a visibility=public
+         repo set g visibility=public
+         repo set a visibility=private",
+    );
+    assert_eq!(get("/g/shared.txt", Who::Anon).0, 401);
+    assert_eq!(get("/g/only-a/x.txt", Who::Anon).0, 401);
+    assert_eq!(get("/g/shared.txt", gr), (200, "from a".into()));
+    assert_eq!(get("/g/only-a/x.txt", gr), (200, "x".into()));
     // Its status and badges say what it is, a group of two, not an
     // empty repository; it is not public.
     let st = s.json(&["status", "g"]);
     assert_eq!((&st["kind"], &st["members"]), (&json!("group"), &json!(2)));
     assert!(st["packages"].is_null() && st["version"].is_null(), "{st}");
     assert_eq!(st["visibility"], json!("private"), "{st}");
-    let out = s.cli(&["status", "g"]).unwrap();
-    assert!(
-        out.contains("group of 2\n") && !out.contains("packages"),
-        "{out}"
-    );
+    let out = cli_ok(&s, "status g");
+    let says = out.contains("group of 2\n") && !out.contains("packages");
+    assert!(says, "{out}");
     for b in [
         "status.svg",
         "packages.svg",
         "version.svg",
         "version.svg?package=shared.txt",
     ] {
-        let (st, svg) = get(&format!("/.well-known/pkgpod/badges/g/{b}"), Some(&gt));
+        let p = format!("/.well-known/pkgpod/badges/g/{b}");
+        let (st, svg) = get(&p, gr);
         assert!(st == 200 && svg.contains(">group of 2<"), "{b}: {st} {svg}");
-        let (st, _) = get(&format!("/.well-known/pkgpod/badges/g/{b}"), None);
-        assert_eq!(st, 404, "{b}");
+        assert_eq!(get(&p, Who::Anon).0, 404, "{b}");
     }
-    let r = c
-        .head(s.url("/.well-known/pkgpod/badges/g/status.svg"))
-        .basic_auth("token", Some(&gt))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    // Members: existing, of the format, not groups, readable by who sets
-    // them.
-    let e = s
-        .cli(&[
-            "repo",
-            "create",
-            "g2",
-            "-f",
-            "files",
-            "-k",
-            "group",
-            "-s",
-            "members=nosuch",
-        ])
-        .unwrap_err();
+    let badge = s.url("/.well-known/pkgpod/badges/g/status.svg");
+    assert_eq!(send_as(Method::HEAD, &badge, gr, "").status, 200);
+    // Members: existing, of the format, not groups (who may read them is
+    // group_members_added_are_refused_as_the_admin_may_see_them's).
+    let e = cli_fails(&s, "repo create g2 -f files -k group -s members=nosuch");
     assert!(e.contains("no repository nosuch"), "{e}");
-    s.cli(&["repo", "create", "n", "-f", "npm"]).unwrap();
-    let e = s.cli(&["repo", "set", "g", "members=a,n"]).unwrap_err();
+    cli_ok(&s, "repo create n -f npm");
+    let e = cli_fails(&s, "repo set g members=a,n");
     assert!(e.contains("n is of format npm, not files"), "{e}");
-    let e = s.cli(&["repo", "set", "g", "members=g"]).unwrap_err();
+    let e = cli_fails(&s, "repo set g members=g");
     assert!(e.contains("own member"), "{e}");
-    let e = s
-        .cli(&["repo", "create", "dg", "-f", "deb", "-k", "group"])
-        .unwrap_err();
+    let e = cli_fails(&s, "repo create dg -f deb -k group");
     assert!(e.contains("deb repositories have no groups (yet)"), "{e}");
-    s.cli(&["repo", "create", "p", "-f", "files"]).unwrap();
-    s.cli_in(&["user", "add", "u", "--password-stdin"], "u-password")
-        .unwrap();
-    s.cli(&["grant", "set", "g", "user:u", "admin"]).unwrap();
-    let r = c
-        .patch(format!("{}/api/v1/repos/g", s.api))
-        .basic_auth("u", Some("u-password"))
-        .json(&serde_json::json!({"settings": {"members": ["a", "b", "p"]}}))
-        .send()
-        .unwrap();
-    // One u may not read, as one there is not.
-    assert_eq!(r.status().as_u16(), 404);
-    assert!(r.text().unwrap().contains("no repository p"));
     // The console's pages of a group.
-    let (cc, sid, _) = console_session(&s, "gc", "gc-password");
-    let page = |p: &str| {
-        let r = cc
-            .get(format!("{}{p}", s.api))
-            .header("cookie", format!("pkgpod_session={sid}"))
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
-    };
-    let (st, body) = page("/r/g");
-    assert!(
-        st == 200 && body.contains("Members") && body.contains("a, b"),
-        "{body}"
-    );
-    let (st, body) = page("/r/g/members");
-    assert!(st == 200 && body.contains("href=\"/r/a\""), "{body}");
-    for p in ["/r/g/use", "/r/g/settings"] {
-        assert_eq!(page(p).0, 200, "{p}");
-    }
+    let con = ConsoleUser::login(&s, "admin", &admin_password(&s));
+    let body = con.page("/r/g");
+    assert!(body.contains("Members") && body.contains("a, b"), "{body}");
+    let body = con.page("/r/g/members");
+    assert!(body.contains("href=\"/r/a\""), "{body}");
+    con.page("/r/g/use");
+    con.page("/r/g/settings");
     let f = s.json(&["repo", "formats"]);
-    let files = f
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["id"] == "files")
-        .unwrap();
-    assert!(
-        files["kinds"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("group")),
-        "{files}"
-    );
-    assert!(
-        files["settings"]["group"].to_string().contains("members"),
-        "{files}"
-    );
+    let files = f.as_array().unwrap().iter().find(|x| x["id"] == "files");
+    let files = files.unwrap();
+    let kinds = files["kinds"].as_array().unwrap();
+    assert!(kinds.contains(&json!("group")), "{files}");
+    let group = files["settings"]["group"].to_string();
+    assert!(group.contains("members"), "{files}");
     // A deleted member leaves its groups.
-    s.cli(&["repo", "delete", "a", "-y"]).unwrap();
-    let g = s.json(&["repo", "show", "g"]);
-    assert_eq!(g["settings"]["members"], serde_json::json!(["b"]), "{g}");
-    assert_eq!(get("/g/shared.txt", Some(&gt)), (200, "from b".into()));
-    let (_, svg) = get("/.well-known/pkgpod/badges/g/status.svg", None);
+    cli_ok(&s, "repo delete a -y");
+    assert_eq!(g_setting(&s, "members"), json!(["b"]));
+    assert_eq!(get("/g/shared.txt", gr), (200, "from b".into()));
+    let (_, svg) = get("/.well-known/pkgpod/badges/g/status.svg", Who::Anon);
     assert!(svg.contains(">group of 1<"), "{svg}");
 }
 
-/// A group's members are checked where a change adds them: its admin,
-/// who may read one member and not the other, still saves the group's
-/// settings with both listed (as the console sends them) and may take
-/// the other out, but adds none it may not read.
+/// A group's members are checked where a change adds them, not where it
+/// keeps, moves or takes them out: its admin u, who may read one member
+/// (acme) and not another (b), saves the group's settings with both
+/// listed (as the console sends them), moves them, and still does once
+/// it has no role on acme; takes them out; but adds none it may not
+/// read, and acme, put back, only with admin on it.
 #[test]
-fn group_members_are_checked_where_added() {
+fn group_members_are_checked_where_added_not_where_kept() {
     let s = Server::start();
-    for r in ["a", "b", "c"] {
-        s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
+    cli_ok(&s, "repo create hello -f files -s visibility=public");
+    for r in ["acme", "b", "c"] {
+        cli_ok(&s, &format!("repo create {r} -f files"));
     }
-    s.cli(&[
-        "repo",
-        "create",
-        "g",
-        "-f",
-        "files",
-        "-k",
-        "group",
-        "-s",
-        "members=a,b",
-    ])
-    .unwrap();
-    s.cli_in(&["user", "add", "u", "--password-stdin"], "u-password")
-        .unwrap();
-    s.cli(&["grant", "set", "g", "user:u", "admin"]).unwrap();
-    s.cli(&["grant", "set", "a", "user:u", "read"]).unwrap();
-    let c = reqwest::blocking::Client::new();
-    let patch = |settings: Value| {
-        let r = c
-            .patch(format!("{}/api/v1/repos/g", s.api))
-            .basic_auth("u", Some("u-password"))
-            .json(&json!({ "settings": settings }))
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
-    };
-    let stored = |k: &str| s.json(&["repo", "show", "g"])["settings"][k].clone();
-    // Another setting, the members as they are: b is kept, not checked.
-    let (st, body) = patch(json!({"description": "api", "members": ["a", "b"]}));
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(stored("description"), json!("api"));
-    assert_eq!(stored("members"), json!(["a", "b"]));
+    g_with_admin_u(&s, "hello,acme,b");
+    cli_ok(&s, "grant set acme user:u read");
+    let all = json!(["hello", "acme", "b"]);
+    // Another setting, the members as they are: kept, not checked.
+    let (st, v) = patch_g(&s, U, json!({"description": "api", "members": all}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(g_setting(&s, "description"), json!("api"));
+    assert_eq!(g_setting(&s, "members"), all);
     // An added member u may not read is refused, as one there is not.
-    let (st, body) = patch(json!({"members": ["a", "b", "c"]}));
-    assert_eq!(st, 404, "{body}");
-    assert!(body.contains("no repository c"), "{body}");
-    assert_eq!(stored("members"), json!(["a", "b"]));
+    let (st, v) = patch_g(&s, U, json!({"members": ["hello", "acme", "b", "c"]}));
+    assert_eq!(st, 404, "{v}");
+    assert!(v.to_string().contains("no repository c"), "{v}");
+    assert_eq!(g_setting(&s, "members"), all);
     // The console's save sends every field, the members too.
-    let (cc, sid, csrf) = console_login(&s, "u", "u-password");
-    let save = |form: &[(&str, &str)]| {
-        cc.post(format!("{}/c/r/g/settings", s.api))
-            .header("cookie", format!("pkgpod_session={sid}"))
-            .header("x-csrf-token", &csrf)
-            .form(form)
-            .send()
-            .unwrap()
-            .text()
-            .unwrap()
+    let con = ConsoleUser::login(&s, "u", "u-password");
+    let save = |members: &str| {
+        let form = [("description", "console"), ("members", members)];
+        con.post("/c/r/g/settings", &form).body
     };
-    let saved = save(&[("description", "console"), ("members", "a, b")]);
+    let saved = save("hello, acme, b");
     assert!(saved.contains("Saved."), "{saved}");
-    assert_eq!(stored("description"), json!("console"));
-    let saved = save(&[("description", "console"), ("members", "a, b, c")]);
+    assert_eq!(g_setting(&s, "description"), json!("console"));
+    let saved = save("hello, acme, b, c");
     assert!(saved.contains("no repository c"), "{saved}");
-    assert_eq!(stored("members"), json!(["a", "b"]));
-    // b taken out: a member removed is not checked either.
-    let (st, body) = patch(json!({"members": ["a"]}));
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(stored("members"), json!(["a"]));
-    // Out of the list, b is added again if put back.
-    let (st, body) = patch(json!({"members": ["a", "b"]}));
-    assert_eq!(st, 404, "{body}");
-    assert!(body.contains("no repository b"), "{body}");
-    assert_eq!(stored("members"), json!(["a"]));
+    assert_eq!(g_setting(&s, "members"), all);
+    // Moved, by one who reads acme.
+    let moved = json!(["acme", "hello", "b"]);
+    let (st, v) = patch_g(&s, U, json!({ "members": moved }));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(g_setting(&s, "members"), moved);
+    // Kept and moved back by one with no role on acme at all: through
+    // the API with another setting, and the console's save.
+    cli_ok(&s, "grant revoke acme user:u");
+    let (st, v) = patch_g(&s, U, json!({"description": "api", "members": moved}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(g_setting(&s, "description"), json!("api"));
+    let saved = save("hello\r\nacme\r\nb\r\n");
+    assert!(saved.contains("Saved."), "{saved}");
+    assert_eq!(g_setting(&s, "description"), json!("console"));
+    assert_eq!(g_setting(&s, "members"), all);
+    // Taken out: a member removed is not checked either.
+    let (st, v) = patch_g(&s, U, json!({"members": ["hello"]}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(g_setting(&s, "members"), json!(["hello"]));
+    // Out of the list, each is added again if put back, so asked again.
+    let (st, v) = patch_g(&s, U, json!({"members": ["hello", "b"]}));
+    assert_eq!(st, 404, "{v}");
+    assert!(v.to_string().contains("no repository b"), "{v}");
+    assert_eq!(g_setting(&s, "members"), json!(["hello"]));
+    cli_ok(&s, "grant set acme user:u write");
+    let (st, v) = patch_g(&s, U, json!({"members": ["hello", "acme"]}));
+    assert_eq!(st, 403, "{v}");
+    let refused = "adding acme needs admin on it: it is not public";
+    assert!(v.to_string().contains(refused), "{v}");
+    assert_eq!(g_setting(&s, "members"), json!(["hello"]));
+    cli_ok(&s, "grant set acme user:u admin");
+    let (st, v) = patch_g(&s, U, json!({"members": ["hello", "acme"]}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(g_setting(&s, "members"), json!(["hello", "acme"]));
 }
 
 /// A group's members given as text are the names the engine stores: a
@@ -294,10 +227,8 @@ fn group_members_are_checked_where_added() {
 #[test]
 fn group_members_given_as_text_are_checked_as_stored() {
     let s = Server::start();
-    for r in ["a", "b"] {
-        s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
-    }
-    let members = |g: &str| s.json(&["repo", "show", g])["settings"]["members"].clone();
+    cli_ok(&s, "repo create a -f files");
+    cli_ok(&s, "repo create b -f files");
     // One per line, at create.
     s.cli(&[
         "repo",
@@ -311,297 +242,113 @@ fn group_members_given_as_text_are_checked_as_stored() {
         "members=a\nb",
     ])
     .unwrap();
-    assert_eq!(members("g"), json!(["a", "b"]));
+    assert_eq!(g_setting(&s, "members"), json!(["a", "b"]));
     // Between spaces, at a change that adds one.
-    s.cli(&["repo", "set", "g", "members=b"]).unwrap();
+    cli_ok(&s, "repo set g members=b");
     s.cli(&["repo", "set", "g", "members=b a"]).unwrap();
-    assert_eq!(members("g"), json!(["b", "a"]));
+    assert_eq!(g_setting(&s, "members"), json!(["b", "a"]));
     // The console's form, one per line as a browser sends a text box.
-    s.cli(&["repo", "set", "g", "members=a"]).unwrap();
-    let (cc, sid, csrf) = console_session(&s, "gc", "gc-password");
-    let saved = cc
-        .post(format!("{}/c/r/g/settings", s.api))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .header("x-csrf-token", &csrf)
-        .form(&[("members", "a\r\nb\r\n")])
-        .send()
-        .unwrap()
-        .text()
-        .unwrap();
-    assert!(saved.contains("Saved."), "{saved}");
-    assert_eq!(members("g"), json!(["a", "b"]));
+    cli_ok(&s, "repo set g members=a");
+    let con = ConsoleUser::login(&s, "admin", &admin_password(&s));
+    let saved = con.post("/c/r/g/settings", &[("members", "a\r\nb\r\n")]);
+    assert!(saved.body.contains("Saved."), "{}", saved.body);
+    assert_eq!(g_setting(&s, "members"), json!(["a", "b"]));
     // A name there is not, among them, is refused as itself.
     let e = s
         .cli(&["repo", "set", "g", "members=a b nosuch"])
         .unwrap_err();
     assert!(e.contains("no repository nosuch"), "{e}");
-    assert_eq!(members("g"), json!(["a", "b"]));
+    assert_eq!(g_setting(&s, "members"), json!(["a", "b"]));
 }
 
-/// A member a group's admin adds and may not read is refused as one
-/// there is not, with the same status and text, which name only what was
-/// given: not whether it is there, its format or that it is a group. A
-/// member the admin may read is told apart: of another format, a group.
+/// A member a group's admin adds is refused as it may see it. One it may
+/// not read is refused as one there is not, with the same status and
+/// text, which name only what was given: not whether it is there, its
+/// format, that it is a group or that it is not public. One it may read
+/// is told apart: of another format, a group; and, not being public, it
+/// is added only by its admin (read or write on it are not enough), as
+/// its readers then read it through the group: 403 naming it by the
+/// API, the CLI and the console alike, the group keeping its members. A
+/// public member needs read alone, which anyone has.
 #[test]
-fn group_members_not_readable_are_refused_as_not_there() {
+fn group_members_added_are_refused_as_the_admin_may_see_them() {
     let s = Server::start();
-    for (r, f) in [("a", "files"), ("p", "files"), ("n", "npm"), ("rn", "npm")] {
-        s.cli(&["repo", "create", r, "-f", f]).unwrap();
+    cli_ok(&s, "repo create tools -f files -s visibility=public");
+    for r in ["a", "p", "acme"] {
+        cli_ok(&s, &format!("repo create {r} -f files"));
     }
-    for g in ["g", "hg", "rg"] {
-        s.cli(&[
-            "repo",
-            "create",
-            g,
-            "-f",
-            "files",
-            "-k",
-            "group",
-            "-s",
-            "members=a",
-        ])
-        .unwrap();
+    cli_each(
+        &s,
+        "repo create n -f npm
+         repo create rn -f npm
+         repo create hg -f files -k group -s members=a
+         repo create rg -f files -k group -s members=a",
+    );
+    g_with_admin_u(&s, "a");
+    for r in ["a", "rn", "rg", "acme"] {
+        cli_ok(&s, &format!("grant set {r} user:u read"));
     }
-    s.cli_in(&["user", "add", "u", "--password-stdin"], "u-password")
-        .unwrap();
-    s.cli(&["grant", "set", "g", "user:u", "admin"]).unwrap();
-    for r in ["a", "rn", "rg"] {
-        s.cli(&["grant", "set", r, "user:u", "read"]).unwrap();
-    }
-    let c = reqwest::blocking::Client::new();
-    let patch = |members: Value| {
-        let r = c
-            .patch(format!("{}/api/v1/repos/g", s.api))
-            .basic_auth("u", Some("u-password"))
-            .json(&json!({"settings": {"members": members}}))
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
-    };
+    let members = || g_setting(&s, "members");
     // Not there; there and not readable by u: of the group's format, of
     // another, a group. One answer, but for the name.
-    let (st, nosuch) = patch(json!(["a", "nosuch"]));
+    let (st, nosuch) = patch_g(&s, U, json!({"members": ["a", "nosuch"]}));
+    let nosuch = nosuch.to_string();
+    assert_eq!(st, 404, "{nosuch}");
+    assert!(nosuch.contains("no repository nosuch"), "{nosuch}");
+    assert!(!nosuch.contains("public"), "{nosuch}");
     for m in ["p", "n", "hg"] {
+        let (st, v) = patch_g(&s, U, json!({"members": ["a", m]}));
         assert_eq!(
-            patch(json!(["a", m])),
-            (st, nosuch.replace("nosuch", m)),
+            (st, v.to_string()),
+            (404, nosuch.replace("nosuch", m)),
             "{m}"
         );
     }
-    assert_eq!(st, 404, "{nosuch}");
-    assert!(nosuch.contains("no repository nosuch"), "{nosuch}");
     // What u may read is said what it is.
-    let (st, body) = patch(json!(["a", "rn"]));
-    assert_eq!(st, 400, "{body}");
-    assert!(body.contains("rn is of format npm, not files"), "{body}");
-    let (st, body) = patch(json!(["a", "rg"]));
-    assert_eq!(st, 400, "{body}");
-    assert!(
-        body.contains("rg is a group: groups are not members"),
-        "{body}"
-    );
-    assert_eq!(
-        s.json(&["repo", "show", "g"])["settings"]["members"],
-        json!(["a"])
-    );
-    // The console's save answers alike.
-    let (cc, sid, csrf) = console_login(&s, "u", "u-password");
-    let save = |members: &str| {
-        cc.post(format!("{}/c/r/g/settings", s.api))
-            .header("cookie", format!("pkgpod_session={sid}"))
-            .header("x-csrf-token", &csrf)
-            .form(&[("members", members)])
-            .send()
-            .unwrap()
-            .text()
-            .unwrap()
-    };
-    let nosuch = save("a, nosuch");
-    assert!(nosuch.contains("no repository nosuch"), "{nosuch}");
-    assert_eq!(save("a, p"), nosuch.replace("nosuch", "p"));
-}
-
-/// A group's admin adds a member that is not public only with admin on
-/// it, as its readers then read it through the group: one who may read
-/// or write it is refused 403, naming it, by the API, the CLI and the
-/// console alike, and the group keeps its members. A public member
-/// needs read alone, which anyone has; one the admin may not read is
-/// still refused as one there is not.
-#[test]
-fn group_consent_a_private_member_is_added_by_its_admin_alone() {
-    let s = Server::start();
-    for r in ["hello", "tools"] {
-        s.cli(&[
-            "repo",
-            "create",
-            r,
-            "-f",
-            "files",
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    for r in ["acme", "secret"] {
-        s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
-    }
-    s.cli(&[
-        "repo",
-        "create",
-        "g",
-        "-f",
-        "files",
-        "-k",
-        "group",
-        "-s",
-        "members=hello",
-    ])
-    .unwrap();
-    s.cli_in(&["user", "add", "u", "--password-stdin"], "u-password")
-        .unwrap();
-    s.cli(&["grant", "set", "g", "user:u", "admin"]).unwrap();
-    let c = reqwest::blocking::Client::new();
-    let patch = |members: Value| {
-        let r = c
-            .patch(format!("{}/api/v1/repos/g", s.api))
-            .basic_auth("u", Some("u-password"))
-            .json(&json!({"settings": {"members": members}}))
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
-    };
-    let members = || s.json(&["repo", "show", "g"])["settings"]["members"].clone();
     let refused = "adding acme needs admin on it: it is not public";
-    // Read or write on acme is not enough.
-    for role in ["read", "write"] {
-        s.cli(&["grant", "set", "acme", "user:u", role]).unwrap();
-        let (st, body) = patch(json!(["hello", "acme"]));
-        assert_eq!(st, 403, "{role}: {body}");
-        assert!(body.contains(refused), "{role}: {body}");
-        assert_eq!(members(), json!(["hello"]), "{role}");
+    for (m, want) in [
+        ("rn", "rn is of format npm, not files"),
+        ("rg", "rg is a group: groups are not members"),
+        ("acme", refused),
+    ] {
+        let (st, v) = patch_g(&s, U, json!({"members": ["a", m]}));
+        let st_want = if m == "acme" { 403 } else { 400 };
+        assert_eq!(st, st_want, "{m}: {v}");
+        assert!(v.to_string().contains(want), "{m}: {v}");
     }
-    // The CLI, with u's token, and the console's save are told alike.
+    assert_eq!(members(), json!(["a"]));
+    // Nor write on acme; the CLI with u's token and the console's save
+    // are told alike.
+    cli_ok(&s, "grant set acme user:u write");
+    let (st, v) = patch_g(&s, U, json!({"members": ["a", "acme"]}));
+    assert_eq!(st, 403, "{v}");
+    assert!(v.to_string().contains(refused), "{v}");
     let tok = token_of(&s, "u", "u-password");
     let out = s
         .cmd()
         .env("PKGPOD_TOKEN", &tok)
-        .args(["repo", "set", "g", "members=hello acme"])
+        .args(["repo", "set", "g", "members=a acme"])
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{err}");
-    assert!(err.contains(refused), "{err}");
-    let (cc, sid, csrf) = console_login(&s, "u", "u-password");
-    let saved = cc
-        .post(format!("{}/c/r/g/settings", s.api))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .header("x-csrf-token", &csrf)
-        .form(&[("members", "hello\r\nacme\r\n")])
-        .send()
-        .unwrap()
-        .text()
-        .unwrap();
+    assert!(!out.status.success() && err.contains(refused), "{err}");
+    let con = ConsoleUser::login(&s, "u", "u-password");
+    let save = |m: &str| con.post("/c/r/g/settings", &[("members", m)]).body;
+    let saved = save("a\r\nacme\r\n");
     assert!(saved.contains(refused), "{saved}");
-    assert_eq!(members(), json!(["hello"]));
-    // One u may not read is one there is not, whatever it is.
-    let (st, body) = patch(json!(["hello", "secret"]));
-    assert_eq!(st, 404, "{body}");
-    assert!(body.contains("no repository secret"), "{body}");
-    assert!(!body.contains("public"), "{body}");
+    let nosuch = save("a, nosuch");
+    assert!(nosuch.contains("no repository nosuch"), "{nosuch}");
+    assert_eq!(save("a, p"), nosuch.replace("nosuch", "p"));
+    assert_eq!(members(), json!(["a"]));
     // A public member needs read alone: tools, where u has no role.
-    let (st, body) = patch(json!(["hello", "tools"]));
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(members(), json!(["hello", "tools"]));
+    let (st, v) = patch_g(&s, U, json!({"members": ["a", "tools"]}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(members(), json!(["a", "tools"]));
     // acme's admin adds it.
-    s.cli(&["grant", "set", "acme", "user:u", "admin"]).unwrap();
-    let (st, body) = patch(json!(["hello", "tools", "acme"]));
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(members(), json!(["hello", "tools", "acme"]));
-}
-
-/// A member a group lists was let in when it was added: the group's
-/// admin keeps and moves it with no role on it, through the API and the
-/// console's save (which sends the list each time); taken out, it is
-/// added again only by one with admin on it.
-#[test]
-fn group_consent_is_asked_of_added_members_only() {
-    let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "hello",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&["repo", "create", "acme", "-f", "files"]).unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "g",
-        "-f",
-        "files",
-        "-k",
-        "group",
-        "-s",
-        "members=hello,acme",
-    ])
-    .unwrap();
-    s.cli_in(&["user", "add", "u", "--password-stdin"], "u-password")
-        .unwrap();
-    s.cli(&["grant", "set", "g", "user:u", "admin"]).unwrap();
-    s.cli(&["grant", "set", "acme", "user:u", "read"]).unwrap();
-    let c = reqwest::blocking::Client::new();
-    let patch = |settings: Value| {
-        let r = c
-            .patch(format!("{}/api/v1/repos/g", s.api))
-            .basic_auth("u", Some("u-password"))
-            .json(&json!({ "settings": settings }))
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
-    };
-    let stored = |k: &str| s.json(&["repo", "show", "g"])["settings"][k].clone();
-    // Moved, by one who reads acme.
-    let (st, body) = patch(json!({"members": ["acme", "hello"]}));
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(stored("members"), json!(["acme", "hello"]));
-    // Kept and moved back by one with no role on it at all: through the
-    // API with another setting, and the console's save.
-    s.cli(&["grant", "revoke", "acme", "user:u"]).unwrap();
-    let (st, body) = patch(json!({"description": "api", "members": ["acme", "hello"]}));
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(stored("description"), json!("api"));
-    let (cc, sid, csrf) = console_login(&s, "u", "u-password");
-    let saved = cc
-        .post(format!("{}/c/r/g/settings", s.api))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .header("x-csrf-token", &csrf)
-        .form(&[("description", "console"), ("members", "hello\r\nacme\r\n")])
-        .send()
-        .unwrap()
-        .text()
-        .unwrap();
-    assert!(saved.contains("Saved."), "{saved}");
-    assert_eq!(stored("description"), json!("console"));
-    assert_eq!(stored("members"), json!(["hello", "acme"]));
-    // Taken out, then put back: added again, so asked again.
-    let (st, body) = patch(json!({"members": ["hello"]}));
-    assert_eq!(st, 200, "{body}");
-    s.cli(&["grant", "set", "acme", "user:u", "write"]).unwrap();
-    let (st, body) = patch(json!({"members": ["hello", "acme"]}));
-    assert_eq!(st, 403, "{body}");
-    assert!(
-        body.contains("adding acme needs admin on it: it is not public"),
-        "{body}"
-    );
-    assert_eq!(stored("members"), json!(["hello"]));
-    s.cli(&["grant", "set", "acme", "user:u", "admin"]).unwrap();
-    let (st, body) = patch(json!({"members": ["hello", "acme"]}));
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(stored("members"), json!(["hello", "acme"]));
+    cli_ok(&s, "grant set acme user:u admin");
+    let (st, v) = patch_g(&s, U, json!({"members": ["a", "tools", "acme"]}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(members(), json!(["a", "tools", "acme"]));
 }
 
 /// Files repositories hello (public), secret, acme, tools and more (not
@@ -611,53 +358,26 @@ fn group_consent_is_asked_of_added_members_only() {
 /// `<name>-password`. Returns the server and the admin's password.
 fn group_leave_server(users: &[&str]) -> (Server, String) {
     let s = Server::start();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password"))
-        .unwrap()
-        .trim()
-        .to_string();
-    s.cli(&[
-        "repo",
-        "create",
-        "hello",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    let pw = admin_password(&s);
+    cli_ok(&s, "repo create hello -f files -s visibility=public");
     for r in ["secret", "acme", "tools", "more"] {
-        s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
+        cli_ok(&s, &format!("repo create {r} -f files"));
     }
-    let c = reqwest::blocking::Client::new();
     for r in ["hello", "secret", "acme", "tools"] {
-        let st = c
-            .put(s.url(&format!("/{r}/{r}.txt")))
-            .basic_auth("admin", Some(&pw))
-            .body(format!("from {r}"))
-            .send()
-            .unwrap()
-            .status();
-        assert_eq!(st, 201, "{r}");
+        let url = s.url(&format!("/{r}/{r}.txt"));
+        let put = send_as(
+            Method::PUT,
+            &url,
+            Who::Pw("admin", &pw),
+            format!("from {r}"),
+        );
+        assert_eq!(put.status, 201, "{r}");
     }
-    s.cli(&[
-        "repo",
-        "create",
-        "g",
-        "-f",
-        "files",
-        "-k",
-        "group",
-        "-s",
-        "members=hello,secret,acme,tools",
-    ])
-    .unwrap();
-    for u in users {
-        s.cli_in(
-            &["user", "add", u, "--password-stdin"],
-            &format!("{u}-password"),
-        )
-        .unwrap();
-    }
+    cli_ok(
+        &s,
+        "repo create g -f files -k group -s members=hello,secret,acme,tools",
+    );
+    add_users(&s, users);
     (s, pw)
 }
 
@@ -671,49 +391,32 @@ fn group_leave_server(users: &[&str]) -> (Server, String) {
 /// change under the caller's name, its members named as to any viewer.
 #[test]
 fn group_leave_a_members_admin_takes_it_out() {
-    use reqwest::Method;
     let (s, pw) = group_leave_server(&["lea", "ler", "gw"]);
-    s.cli(&["grant", "set", "acme", "user:lea", "admin"])
-        .unwrap();
-    s.cli(&["grant", "set", "tools", "user:ler", "admin"])
-        .unwrap();
-    s.cli(&["grant", "set", "g", "user:ler", "read"]).unwrap();
-    s.cli(&["grant", "set", "g", "user:gw", "write"]).unwrap();
-    let c = reqwest::blocking::Client::new();
+    cli_each(
+        &s,
+        "grant set acme user:lea admin
+         grant set tools user:ler admin
+         grant set g user:ler read
+         grant set g user:gw write",
+    );
     let through = |f: &str| {
-        let r = c
-            .get(s.url(&format!("/g/{f}")))
-            .basic_auth("admin", Some(&pw))
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
+        let url = s.url(&format!("/g/{f}"));
+        let r = send_as(Method::GET, &url, Who::Pw("admin", &pw), "");
+        (r.status, r.body)
     };
-    let stored = || s.json(&["repo", "show", "g"])["settings"]["members"].clone();
+    let stored = || g_setting(&s, "members");
     // Each answer is one the API's document describes.
-    let doc: Value = c
-        .get(format!("{}/api/v1/openapi.json", s.api))
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    let described = |v: &Value| {
-        let at =
-            "/paths/~1api~1v1~1repos~1{repo}/patch/responses/200/content/application~1json/schema";
-        validate(&doc, doc.pointer(at).expect(at), v, "")
-    };
+    let doc = get(&format!("{}/api/v1/openapi.json", s.api), None).1;
+    let doc: Value = serde_json::from_str(&doc).unwrap();
+    let at = "/paths/~1api~1v1~1repos~1{repo}/patch/responses/200/content/application~1json/schema";
+    let described = |v: &Value| validate(&doc, doc.pointer(at).expect(at), v, "");
     assert_eq!(through("acme.txt"), (200, "from acme".into()));
     assert_eq!(through("tools.txt"), (200, "from tools".into()));
     // lea may not read g; of its members, it is shown hello and acme.
     let lea = As::User("lea", "lea-password");
     let (st, v, _) = call(&s, Method::GET, "/api/v1/repos/g", lea, Value::Null);
     assert_eq!(st, 404, "{v}");
-    let (st, v, _) = call(
-        &s,
-        Method::PATCH,
-        "/api/v1/repos/g",
-        lea,
-        json!({"settings": {"members": ["hello"]}}),
-    );
+    let (st, v) = patch_g(&s, lea, json!({"members": ["hello"]}));
     assert_eq!(st, 200, "{v}");
     assert_eq!(v, json!({"name": "g", "format": "files", "kind": "group"}));
     assert_eq!(described(&v), Ok(()));
@@ -742,17 +445,7 @@ fn group_leave_a_members_admin_takes_it_out() {
     // Two changes of g's settings, each under its caller's name: gw, who
     // may write g and read hello alone, is told how many others each
     // named; the admin sees them.
-    let activity = |who: &str, password: &str| {
-        let (c, sid, _) = console_login(&s, who, password);
-        let r = c
-            .get(format!("{}/r/g/activity", s.api))
-            .header("cookie", format!("pkgpod_session={sid}"))
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 200, "{who}");
-        r.text().unwrap()
-    };
-    let page = activity("gw", "gw-password");
+    let page = ConsoleUser::login(&s, "gw", "gw-password").page("/r/g/activity");
     assert_eq!(page.matches("repo settings").count(), 2, "{page}");
     for who in ["lea", "ler"] {
         assert!(page.contains(&format!("<td>{who}</td>")), "{who}: {page}");
@@ -763,7 +456,7 @@ fn group_leave_a_members_admin_takes_it_out() {
     for m in ["secret", "acme", "tools"] {
         assert!(!page.contains(m), "gw sees {m}: {page}");
     }
-    let page = activity("admin", &pw);
+    let page = ConsoleUser::login(&s, "admin", &pw).page("/r/g/activity");
     assert_eq!(page.matches("repo settings").count(), 2, "{page}");
     assert!(page.contains("secret") && page.contains("tools"), "{page}");
     assert!(!page.contains("not shown"), "{page}");
@@ -778,22 +471,14 @@ fn group_leave_a_members_admin_takes_it_out() {
 /// and changing or naming another setting.
 #[test]
 fn group_leave_refuses_any_other_change() {
-    use reqwest::Method;
     let (s, _) = group_leave_server(&["lea", "ler"]);
     for u in ["lea", "ler"] {
         for r in ["acme", "tools", "more"] {
-            s.cli(&["grant", "set", r, &format!("user:{u}"), "admin"])
-                .unwrap();
+            cli_ok(&s, &format!("grant set {r} user:{u} admin"));
         }
     }
-    s.cli(&["grant", "set", "g", "user:ler", "read"]).unwrap();
-    let show = || {
-        let v = s.json(&["repo", "show", "g"]);
-        (
-            v["settings"]["members"].clone(),
-            v["settings"]["description"].clone(),
-        )
-    };
+    cli_ok(&s, "grant set g user:ler read");
+    let show = || (g_setting(&s, "members"), g_setting(&s, "description"));
     let before = show();
     assert_eq!(before.0, json!(["hello", "secret", "acme", "tools"]));
     // Each is shown hello, acme and tools of g.
@@ -815,38 +500,19 @@ fn group_leave_refuses_any_other_change() {
             json!({"members": ["hello", "tools"], "visibility": "private"}),
             json!({"description": "x"}),
         ] {
-            let (st, v, _) = call(
-                &s,
-                Method::PATCH,
-                "/api/v1/repos/g",
-                who,
-                json!({ "settings": settings }),
-            );
-            assert_eq!(
-                (st, v["error"].as_str()),
-                (status, Some(refused)),
-                "{u}: {settings}"
-            );
+            let (st, v) = patch_g(&s, who, settings.clone());
+            let got = (st, v["error"].as_str());
+            assert_eq!(got, (status, Some(refused)), "{u}: {settings}");
             assert_eq!(show(), before, "{u}: {settings}");
         }
     }
     // Their leaves are not: as a list, and as text as the CLI sends it.
-    let (st, v, _) = call(
-        &s,
-        Method::PATCH,
-        "/api/v1/repos/g",
-        As::User("lea", "lea-password"),
-        json!({"settings": {"members": ["hello", "tools"]}}),
-    );
+    let lea = As::User("lea", "lea-password");
+    let (st, v) = patch_g(&s, lea, json!({"members": ["hello", "tools"]}));
     assert_eq!(st, 200, "{v}");
     assert_eq!(show().0, json!(["hello", "secret", "tools"]));
-    let (st, v, _) = call(
-        &s,
-        Method::PATCH,
-        "/api/v1/repos/g",
-        As::User("ler", "ler-password"),
-        json!({"settings": {"members": "hello"}}),
-    );
+    let ler = As::User("ler", "ler-password");
+    let (st, v) = patch_g(&s, ler, json!({"members": "hello"}));
     assert_eq!(st, 200, "{v}");
     assert_eq!(show(), (json!(["hello", "secret"]), before.1));
 }
@@ -857,38 +523,32 @@ fn group_leave_refuses_any_other_change() {
 /// may, and 401 to an anonymous caller; the group still serves it.
 #[test]
 fn group_leave_is_not_for_a_members_writer() {
-    use reqwest::Method;
     let (s, pw) = group_leave_server(&["mw"]);
-    s.cli(&["grant", "set", "acme", "user:mw", "write"])
-        .unwrap();
+    cli_ok(&s, "grant set acme user:mw write");
     let mw = As::User("mw", "mw-password");
     // mw is shown hello and acme of g.
-    let leave = json!({"settings": {"members": ["hello"]}});
-    let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/g", mw, leave.clone());
+    let leave = json!({"members": ["hello"]});
+    let (st, v) = patch_g(&s, mw, leave.clone());
     assert_eq!((st, v["error"].as_str()), (404, Some("no repository g")));
-    s.cli(&["grant", "set", "g", "user:mw", "read"]).unwrap();
-    let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/g", mw, leave.clone());
-    assert_eq!(
-        (st, v["error"].as_str()),
-        (403, Some("mw may not do that on g (admin needed)"))
-    );
+    cli_ok(&s, "grant set g user:mw read");
+    let (st, v) = patch_g(&s, mw, leave.clone());
+    let refused = "mw may not do that on g (admin needed)";
+    assert_eq!((st, v["error"].as_str()), (403, Some(refused)));
     let r = reqwest::blocking::Client::new()
         .patch(format!("{}/api/v1/repos/g", s.api))
-        .json(&leave)
+        .json(&json!({ "settings": leave }))
         .send()
         .unwrap();
     assert_eq!(r.status().as_u16(), 401);
-    assert_eq!(
-        s.json(&["repo", "show", "g"])["settings"]["members"],
-        json!(["hello", "secret", "acme", "tools"])
+    let all = json!(["hello", "secret", "acme", "tools"]);
+    assert_eq!(g_setting(&s, "members"), all);
+    let r = send_as(
+        Method::GET,
+        &s.url("/g/acme.txt"),
+        Who::Pw("admin", &pw),
+        "",
     );
-    let r = reqwest::blocking::Client::new()
-        .get(s.url("/g/acme.txt"))
-        .basic_auth("admin", Some(&pw))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(r.text().unwrap(), "from acme");
+    assert_eq!((r.status, r.body.as_str()), (200, "from acme"));
 }
 
 /// A token limited to some repositories leaves only a group it names:
@@ -898,35 +558,26 @@ fn group_leave_is_not_for_a_members_writer() {
 /// that names g too leaves, as one limited to nothing does.
 #[test]
 fn group_leave_scope_a_limited_token_leaves_only_a_group_it_names() {
-    use reqwest::Method;
     let (s, _) = group_leave_server(&["lea", "ler"]);
-    s.cli(&["grant", "set", "acme", "user:lea", "admin"])
-        .unwrap();
-    for r in ["tools", "more"] {
-        s.cli(&["grant", "set", r, "user:ler", "admin"]).unwrap();
-    }
-    s.cli(&["grant", "set", "g", "user:ler", "read"]).unwrap();
-    let token = |user: &str, repos: &[&str]| -> String {
-        let v: Value = reqwest::blocking::Client::new()
-            .post(format!("{}/api/v1/tokens", s.api))
-            .basic_auth(user, Some(format!("{user}-password")))
-            .json(&json!({"name": "t", "repos": repos, "write": true}))
-            .send()
-            .unwrap()
-            .json()
-            .unwrap();
-        v["token"].as_str().expect("a token").to_string()
-    };
-    let stored = || s.json(&["repo", "show", "g"])["settings"]["members"].clone();
-    let leave = |tok: &str, members: &[&str]| {
-        let (st, v, _) = call(
+    cli_each(
+        &s,
+        "grant set acme user:lea admin
+         grant set tools user:ler admin
+         grant set more user:ler admin
+         grant set g user:ler read",
+    );
+    let leave = |user: &str, repos: &[&str]| {
+        let pw = format!("{user}-password");
+        let body = json!({"name": "t", "repos": repos, "write": true});
+        let (_, v, _) = call(
             &s,
-            Method::PATCH,
-            "/api/v1/repos/g",
-            As::Token(tok),
-            json!({"settings": {"members": members}}),
+            Method::POST,
+            "/api/v1/tokens",
+            As::User(user, &pw),
+            body,
         );
-        (st, v)
+        let tok = v["token"].as_str().expect("a token");
+        patch_g(&s, As::Token(tok), json!({"members": ["hello"]}))
     };
     let all = json!(["hello", "secret", "acme", "tools"]);
     // Each is shown hello and the member it administers.
@@ -935,20 +586,17 @@ fn group_leave_scope_a_limited_token_leaves_only_a_group_it_names() {
         ("ler", vec!["tools"]),
         ("ler", vec!["tools", "more"]),
     ] {
-        let (st, v) = leave(&token(user, &repos), &["hello"]);
-        assert_eq!(
-            (st, v["error"].as_str()),
-            (404, Some("no repository g")),
-            "{user} {repos:?}"
-        );
-        assert_eq!(stored(), all, "{user} {repos:?}");
+        let (st, v) = leave(user, &repos);
+        let got = (st, v["error"].as_str());
+        assert_eq!(got, (404, Some("no repository g")), "{user} {repos:?}");
+        assert_eq!(g_setting(&s, "members"), all, "{user} {repos:?}");
     }
-    let (st, v) = leave(&token("ler", &["tools", "g"]), &["hello"]);
+    let (st, v) = leave("ler", &["tools", "g"]);
     assert_eq!(st, 200, "{v}");
-    assert_eq!(stored(), json!(["hello", "secret", "acme"]));
-    let (st, v) = leave(&token("lea", &[]), &["hello"]);
+    assert_eq!(g_setting(&s, "members"), json!(["hello", "secret", "acme"]));
+    let (st, v) = leave("lea", &[]);
     assert_eq!(st, 200, "{v}");
-    assert_eq!(stored(), json!(["hello", "secret"]));
+    assert_eq!(g_setting(&s, "members"), json!(["hello", "secret"]));
 }
 
 /// Two public groups of files repositories: `pkgs` of hello (public)
@@ -958,49 +606,21 @@ fn group_leave_scope_a_limited_token_leaves_only_a_group_it_names() {
 /// nothing else), each with the password `<name>-password`.
 fn member_names_server() -> Server {
     let s = Server::start();
-    for r in ["hello", "acme"] {
-        s.cli(&[
-            "repo",
-            "create",
-            r,
-            "-f",
-            "files",
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    for (g, members) in [("pkgs", "members=hello,acme"), ("lone", "members=acme")] {
-        s.cli(&[
-            "repo",
-            "create",
-            g,
-            "-f",
-            "files",
-            "-k",
-            "group",
-            "-s",
-            members,
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    for u in ["gr", "mr", "ga"] {
-        s.cli_in(
-            &["user", "add", u, "--password-stdin"],
-            &format!("{u}-password"),
-        )
-        .unwrap();
-    }
+    cli_each(
+        &s,
+        "repo create hello -f files -s visibility=public
+         repo create acme -f files -s visibility=public
+         repo create pkgs -f files -k group -s members=hello,acme -s visibility=public
+         repo create lone -f files -k group -s members=acme -s visibility=public",
+    );
+    add_users(&s, &["gr", "mr", "ga"]);
     for g in ["pkgs", "lone"] {
-        s.cli(&["grant", "set", g, "user:gr", "read"]).unwrap();
-        s.cli(&["grant", "set", g, "user:mr", "read"]).unwrap();
-        s.cli(&["grant", "set", g, "user:ga", "admin"]).unwrap();
+        cli_ok(&s, &format!("grant set {g} user:gr read"));
+        cli_ok(&s, &format!("grant set {g} user:mr read"));
+        cli_ok(&s, &format!("grant set {g} user:ga admin"));
     }
-    s.cli(&["grant", "set", "acme", "user:mr", "read"]).unwrap();
-    s.cli(&["repo", "set", "acme", "visibility=private"])
-        .unwrap();
+    cli_ok(&s, "grant set acme user:mr read");
+    cli_ok(&s, "repo set acme visibility=private");
     s
 }
 
@@ -1015,78 +635,61 @@ fn member_names_server() -> Server {
 #[test]
 fn group_member_names_on_the_host_index_and_in_the_api() {
     let s = member_names_server();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let c = reqwest::blocking::Client::new();
-    let who: [(&str, Option<(&str, String)>); 5] = [
-        ("anonymous", None),
-        ("gr", Some(("gr", "gr-password".into()))),
-        ("mr", Some(("mr", "mr-password".into()))),
-        ("ga", Some(("ga", "ga-password".into()))),
-        ("admin", Some(("admin", pw.trim().to_string()))),
-    ];
-    let ask = |url: String, auth: &Option<(&str, String)>| {
-        let mut r = c.get(url);
-        if let Some((u, p)) = auth {
-            r = r.basic_auth(u, Some(p));
-        }
-        let r = r.send().unwrap();
-        (r.status().as_u16(), r.text().unwrap())
+    let pw = admin_password(&s);
+    let ask = |url: String, who: Who| {
+        let r = send_as(Method::GET, &url, who, "");
+        (r.status, r.body)
     };
-    for (name, auth) in &who {
-        let sees = matches!(*name, "mr" | "ga" | "admin");
-        let (st, index) = ask(s.url("/"), auth);
+    let api = |p: &str| format!("{}/api/v1/repos{p}", s.api);
+    let (st, index) = ask(s.url("/"), Who::Anon);
+    assert_eq!(st, 200, "anonymous: {index}");
+    let (_, all) = ask(api(""), Who::Anon);
+    for g in ["pkgs", "lone", "acme"] {
+        assert!(!index.contains(&format!(">{g}<")), "anonymous: {index}");
+        assert!(!all.contains(&format!("\"{g}\"")), "anonymous: {all}");
+    }
+    for g in ["pkgs", "lone"] {
+        let (st, v) = ask(api(&format!("/{g}")), Who::Anon);
+        assert_eq!(st, 401, "anonymous: {v}");
+    }
+    for (name, who) in [
+        ("gr", Who::User("gr")),
+        ("mr", Who::User("mr")),
+        ("ga", Who::User("ga")),
+        ("admin", Who::Pw("admin", &pw)),
+    ] {
+        let sees = name != "gr";
+        let (st, index) = ask(s.url("/"), who);
         assert_eq!(st, 200, "{name}: {index}");
-        if auth.is_none() {
-            let (_, all) = ask(format!("{}/api/v1/repos", s.api), auth);
-            for g in ["pkgs", "lone", "acme"] {
-                assert!(!index.contains(&format!(">{g}<")), "{name}: {index}");
-                assert!(!all.contains(&format!("\"{g}\"")), "{name}: {all}");
-            }
-            for g in ["pkgs", "lone"] {
-                let (st, v) = ask(format!("{}/api/v1/repos/{g}", s.api), auth);
-                assert_eq!(st, 401, "{name}: {v}");
-            }
-            continue;
-        }
-        let (st, pkgs) = ask(format!("{}/api/v1/repos/pkgs", s.api), auth);
-        assert_eq!(st, 200, "{name}: {pkgs}");
-        let (st, lone) = ask(format!("{}/api/v1/repos/lone", s.api), auth);
-        assert_eq!(st, 200, "{name}: {lone}");
-        let (st, all) = ask(format!("{}/api/v1/repos", s.api), auth);
+        let (st, all) = ask(api(""), who);
         assert_eq!(st, 200, "{name}: {all}");
-        let (pkgs, lone): (Value, Value) = (
-            serde_json::from_str(&pkgs).unwrap(),
-            serde_json::from_str(&lone).unwrap(),
-        );
-        if sees {
-            assert!(
+        let mut got = Vec::new();
+        for g in ["/pkgs", "/lone"] {
+            let (st, v) = ask(api(g), who);
+            assert_eq!(st, 200, "{name}: {v}");
+            let v: Value = serde_json::from_str(&v).unwrap();
+            got.push((v["settings"]["members"].clone(), v["hidden"].clone()));
+        }
+        let (shown, groups) = if sees {
+            (
                 index.contains("group of hello, acme") && index.contains("group of acme"),
-                "{name}: {index}"
-            );
-            assert_eq!(
-                pkgs["settings"]["members"],
-                json!(["hello", "acme"]),
-                "{name}"
-            );
-            assert_eq!(pkgs["hidden"], json!({"members": 0}), "{name}: {pkgs}");
-            assert_eq!(lone["settings"]["members"], json!(["acme"]), "{name}");
-            assert_eq!(lone["hidden"], json!({"members": 0}), "{name}: {lone}");
+                [(json!(["hello", "acme"]), 0), (json!(["acme"]), 0)],
+            )
         } else {
-            assert!(
+            (
                 index.contains("group of hello and 1 other member")
                     && index.contains("group of 1 member")
-                    && !index.contains("acme"),
-                "{name}: {index}"
-            );
-            assert_eq!(pkgs["settings"]["members"], json!(["hello"]), "{name}");
-            assert_eq!(pkgs["hidden"], json!({"members": 1}), "{name}: {pkgs}");
-            assert_eq!(lone["settings"]["members"], json!([]), "{name}");
-            assert_eq!(lone["hidden"], json!({"members": 1}), "{name}: {lone}");
-            assert!(!all.contains("acme"), "{name}: {all}");
-        }
+                    && !index.contains("acme")
+                    && !all.contains("acme"),
+                [(json!(["hello"]), 1), (json!([]), 1)],
+            )
+        };
+        assert!(shown, "{name}: {index} {all}");
+        let groups = groups.map(|(m, n)| (m, json!({ "members": n })));
+        assert_eq!(got, groups, "{name}");
     }
     // A server admin's CLI shows the list whole.
-    let out = s.cli(&["repo", "show", "pkgs"]).unwrap();
+    let out = cli_ok(&s, "repo show pkgs");
     assert!(out.contains("members = [\"hello\",\"acme\"]"), "{out}");
 }
 
@@ -1098,60 +701,38 @@ fn group_member_names_on_the_host_index_and_in_the_api() {
 fn group_member_names_in_the_console() {
     let s = member_names_server();
     for (name, sees) in [("gr", false), ("mr", true), ("ga", true)] {
-        let (c, sid, _) = console_login(&s, name, &format!("{name}-password"));
-        let text = |p: &str| {
-            let r = c
-                .get(format!("{}{p}", s.api))
-                .header("cookie", format!("pkgpod_session={sid}"))
-                .send()
-                .unwrap();
-            assert_eq!(r.status().as_u16(), 200, "{name} {p}");
-            r.text().unwrap()
-        };
+        let con = ConsoleUser::login(&s, name, &format!("{name}-password"));
+        let text = |p: &str| con.page(p);
         let home = text("/");
-        assert!(
-            home.contains("2 members") && home.contains("1 member"),
-            "{name}: {home}"
-        );
-        for p in [
-            "/r/pkgs",
-            "/r/pkgs/members",
-            "/r/pkgs/use",
-            "/r/pkgs/settings",
-            "/r/lone",
-            "/r/lone/members",
-            "/r/lone/use",
-            "/r/lone/settings",
-        ] {
-            let page = text(p);
-            assert_eq!(page.contains("acme"), sees, "{name} {p}: {page}");
+        let counts = home.contains("2 members") && home.contains("1 member");
+        assert!(counts, "{name}: {home}");
+        for g in ["pkgs", "lone"] {
+            for tab in ["", "/members", "/use", "/settings"] {
+                let page = text(&format!("/r/{g}{tab}"));
+                assert_eq!(page.contains("acme"), sees, "{name} {g}{tab}: {page}");
+            }
         }
-        if sees {
-            assert!(text("/r/pkgs").contains("hello, acme"), "{name}");
-            assert!(
-                text("/r/pkgs/use").contains("A group of hello, acme:"),
-                "{name}"
-            );
+        // The page and what it says there.
+        let says: &[(&str, &[&str])] = if sees {
+            &[
+                ("/r/pkgs", &["hello, acme"]),
+                ("/r/pkgs/use", &["A group of hello, acme:"]),
+            ]
         } else {
-            let page = text("/r/pkgs");
-            assert!(page.contains("hello and 1 other member"), "{name}: {page}");
-            let page = text("/r/lone");
-            assert!(page.contains("1 member"), "{name}: {page}");
-            let members = text("/r/pkgs/members");
-            assert!(
-                members.contains("href=\"/r/hello\"") && members.contains("1 other member"),
-                "{name}: {members}"
-            );
-            let members = text("/r/lone/members");
-            assert!(
-                members.contains("1 member") && !members.contains("No members yet"),
-                "{name}: {members}"
-            );
-            let usage = text("/r/pkgs/use");
-            assert!(
-                usage.contains("A group of hello and 1 other member:"),
-                "{name}: {usage}"
-            );
+            &[
+                ("/r/pkgs", &["hello and 1 other member"]),
+                ("/r/lone", &["1 member"]),
+                ("/r/pkgs/members", &["href=\"/r/hello\"", "1 other member"]),
+                ("/r/lone/members", &["1 member"]),
+                ("/r/pkgs/use", &["A group of hello and 1 other member:"]),
+            ]
+        };
+        for (p, words) in says {
+            let page = text(p);
+            for w in *words {
+                assert!(page.contains(w), "{name} {p} {w}: {page}");
+            }
+            assert!(!page.contains("No members yet"), "{name} {p}: {page}");
         }
     }
 }
@@ -1165,91 +746,54 @@ fn group_member_names_in_the_console() {
 /// audit log is its admins' alone.
 #[test]
 fn group_member_names_in_the_activity_tab() {
-    use reqwest::Method;
     let s = member_names_server();
     let up = format!("http://127.0.0.1:{}/files/", dead_port());
     // Public while they are added to the public group, private after.
-    s.cli(&[
-        "repo",
-        "create",
-        "gone",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "fp",
-        "-f",
-        "files",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream={up}"),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    for u in ["gw", "gm"] {
-        s.cli_in(
-            &["user", "add", u, "--password-stdin"],
-            &format!("{u}-password"),
-        )
-        .unwrap();
-        s.cli(&["grant", "set", "pkgs", &format!("user:{u}"), "write"])
-            .unwrap();
-    }
-    s.cli(&["grant", "set", "acme", "user:gm", "read"]).unwrap();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    cli_ok(&s, "repo create gone -f files -s visibility=public");
+    cli_ok(
+        &s,
+        &format!("repo create fp -f files -k proxy -s upstream={up} -s visibility=public"),
+    );
+    add_users(&s, &["gw", "gm"]);
+    cli_each(
+        &s,
+        "grant set pkgs user:gw write
+         grant set pkgs user:gm write
+         grant set acme user:gm read",
+    );
+    let pw = admin_password(&s);
     let (st, v, _) = call(
         &s,
         Method::PATCH,
         "/api/v1/repos/pkgs",
-        As::User("admin", pw.trim()),
+        As::User("admin", &pw),
         json!({"settings": {"members": ["hello", "acme", "gone", "fp"]}}),
     );
     assert_eq!(st, 200, "{v}");
-    s.cli(&["repo", "set", "pkgs", "members=fp,gone,acme,hello"])
-        .unwrap();
-    let (c, sid, csrf) = console_login(&s, "ga", "ga-password");
-    let saved = c
-        .post(format!("{}/c/r/pkgs/settings", s.api))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .header("x-csrf-token", &csrf)
-        .form(&[
+    cli_ok(&s, "repo set pkgs members=fp,gone,acme,hello");
+    let saved = ConsoleUser::login(&s, "ga", "ga-password").post(
+        "/c/r/pkgs/settings",
+        &[
             ("members", "hello\nacme\ngone\nfp"),
             ("visibility", "public"),
             ("description", "all of them"),
-        ])
-        .send()
-        .unwrap()
-        .text()
-        .unwrap();
-    assert!(saved.contains("Saved."), "{saved}");
-    for r in ["gone", "fp"] {
-        s.cli(&["repo", "set", r, "visibility=private"]).unwrap();
-    }
-    s.cli(&["repo", "delete", "gone", "-y"]).unwrap();
-    let activity = |who: &str| {
-        let (c, sid, _) = console_login(&s, who, &format!("{who}-password"));
-        let r = c
-            .get(format!("{}/r/pkgs/activity", s.api))
-            .header("cookie", format!("pkgpod_session={sid}"))
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 200, "{who}");
-        r.text().unwrap()
-    };
+        ],
+    );
+    assert!(saved.body.contains("Saved."), "{}", saved.body);
+    cli_each(
+        &s,
+        "repo set gone visibility=private
+         repo set fp visibility=private
+         repo delete gone -y",
+    );
     // Four changes of its settings: three sent, one a member deleted.
     for (who, seen, unseen) in [
         ("gw", &["hello"][..], &["acme", "gone", "fp"][..]),
         ("gm", &["hello", "acme"][..], &["gone", "fp"][..]),
         ("ga", &["hello", "acme", "gone", "fp"][..], &[][..]),
     ] {
-        let page = activity(who);
+        let con = ConsoleUser::login(&s, who, &format!("{who}-password"));
+        let page = con.page("/r/pkgs/activity");
         assert_eq!(page.matches("repo settings").count(), 4, "{who}: {page}");
         assert!(page.contains("all of them"), "{who}: {page}");
         for m in seen {
@@ -1259,19 +803,15 @@ fn group_member_names_in_the_activity_tab() {
             assert!(!page.contains(m), "{who} does not see {m}: {page}");
         }
         assert!(!page.contains("127.0.0.1"), "{who}: {page}");
-        if unseen.contains(&"gone") {
-            assert!(page.contains("a member deleted"), "{who}: {page}");
+        let deleted = if unseen.contains(&"gone") {
+            "a member deleted"
         } else {
-            assert!(page.contains("member gone deleted"), "{who}: {page}");
-        }
+            "member gone deleted"
+        };
+        assert!(page.contains(deleted), "{who}: {page}");
     }
-    let (st, v, _) = call(
-        &s,
-        Method::GET,
-        "/api/v1/audit",
-        As::User("gw", "gw-password"),
-        Value::Null,
-    );
+    let gw = As::User("gw", "gw-password");
+    let (st, v, _) = call(&s, Method::GET, "/api/v1/audit", gw, Value::Null);
     assert_eq!(st, 403, "{v}");
 }
 
@@ -1282,31 +822,22 @@ fn group_member_names_in_the_activity_tab() {
 /// members.
 #[test]
 fn group_of_a_format_without_groups_is_refused_alike() {
-    use reqwest::Method;
     let s = Server::start();
     let pw = admin_password(&s);
     let admin = As::User("admin", &pw);
-    s.cli(&["repo", "create", "d", "-f", "deb"]).unwrap();
-    let answer = |(st, v, _): (u16, Value, reqwest::header::HeaderMap)| {
-        (st, v["error"].as_str().unwrap_or_default().to_string())
+    cli_ok(&s, "repo create d -f deb");
+    let api = |m: Method, path: &str, body: Value| {
+        let (st, v, _) = call(&s, m, path, admin, body);
+        (st, v)
     };
+    let refused = |(st, v): (u16, Value)| (st, v["error"].as_str().unwrap_or_default().to_string());
     let create = |settings: Value| {
-        answer(call(
-            &s,
-            Method::POST,
-            "/api/v1/repos",
-            admin,
-            json!({"name": "dg", "format": "deb", "kind": "group", "settings": settings}),
-        ))
+        let body = json!({"name": "dg", "format": "deb", "kind": "group", "settings": settings});
+        refused(api(Method::POST, "/api/v1/repos", body))
     };
     let patch = |settings: Value| {
-        answer(call(
-            &s,
-            Method::PATCH,
-            "/api/v1/repos/dg",
-            admin,
-            json!({ "settings": settings }),
-        ))
+        let body = json!({ "settings": settings });
+        refused(api(Method::PATCH, "/api/v1/repos/dg", body))
     };
     let mut got = vec![create(json!({"members": ["d"]})), create(json!({}))];
     // No request makes one: a group stored as one from a build whose
@@ -1323,30 +854,26 @@ fn group_of_a_format_without_groups_is_refused_alike() {
     assert_eq!(got, vec![(400, refused.to_string()); 4]);
     assert_eq!(s.json(&["repo", "show", "dg"])["settings"], before);
     // A files group: made and changed without members.
-    let (st, v, _) = call(
-        &s,
-        Method::POST,
-        "/api/v1/repos",
-        admin,
-        json!({"name": "fg", "format": "files", "kind": "group"}),
-    );
+    let body = json!({"name": "fg", "format": "files", "kind": "group"});
+    let (st, v) = api(Method::POST, "/api/v1/repos", body);
     assert_eq!(st, 201, "{v}");
-    let (st, v, _) = call(
-        &s,
-        Method::PATCH,
-        "/api/v1/repos/fg",
-        admin,
-        json!({"settings": {"description": "changed"}}),
-    );
+    let body = json!({"settings": {"description": "changed"}});
+    let (st, v) = api(Method::PATCH, "/api/v1/repos/fg", body);
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["settings"]["description"], json!("changed"), "{v}");
 }
 
 /// A pypi and a cargo group whose last member is a proxy: a package of
 /// the proxy's upstream through the group, then from the proxy itself.
+/// A proxy member whose upstream fails stops a group's search for that
+/// name: a later member's package of the same name is not served in
+/// its place, and the group's 502 names neither the member nor its
+/// upstream.
 #[test]
-fn group_with_a_proxy_member() {
+fn group_with_a_proxy_member_reads_through_it_and_stops_where_it_fails() {
     let s = Server::start();
+    let krate = json!({"name": "remote_crate", "vers": "1.0.0", "deps": [],
+                       "cksum": "0".repeat(64), "features": {}, "yanked": false});
     let port = stub_upstream_on(
         0,
         vec![
@@ -1355,137 +882,64 @@ fn group_with_a_proxy_member() {
                 pypi_doc("remote-pkg", "remote_pkg-1.0.tar.gz"),
             ),
             (
+                "/simple/shared-pkg/".into(),
+                pypi_doc("shared-pkg", "shared_pkg-9.9.tar.gz"),
+            ),
+            (
                 "/re/mo/remote_crate".into(),
-                format!(
-                    "{}\n",
-                    json!({"name": "remote_crate", "vers": "1.0.0", "deps": [],
-                           "cksum": "0".repeat(64), "features": {}, "yanked": false})
-                )
-                .into_bytes(),
+                format!("{krate}\n").into_bytes(),
             ),
         ],
     );
-    for (f, hosted, proxy, group, upstream) in [
-        (
-            "pypi",
-            "ph",
-            "pp",
-            "pg",
-            format!("http://127.0.0.1:{port}/simple/"),
+    let (up, dead) = (
+        format!("127.0.0.1:{port}"),
+        format!("127.0.0.1:{}", dead_port()),
+    );
+    cli_each(
+        &s,
+        &format!(
+            "repo create ph -f pypi -s visibility=public
+             repo create pp -f pypi -k proxy -s upstream=http://{up}/simple/ -s visibility=public
+             repo create pg -f pypi -k group -s members=ph,pp -s visibility=public
+             repo create ch -f cargo -s visibility=public
+             repo create cp -f cargo -k proxy -s upstream=http://{up}/ -s visibility=public
+             repo create cg -f cargo -k group -s members=ch,cp -s visibility=public
+             repo create pdown -f pypi -k proxy -s upstream=http://{dead}/simple/ -s visibility=public
+             repo create pgd -f pypi -k group -s members=pdown,pp -s visibility=public
+             repo create pgd1 -f pypi -k group -s members=pdown -s visibility=public"
         ),
-        (
-            "cargo",
-            "ch",
-            "cp",
-            "cg",
-            format!("http://127.0.0.1:{port}/"),
-        ),
-    ] {
-        s.cli(&["repo", "create", hosted, "-f", f, "-s", "visibility=public"])
-            .unwrap();
-        s.cli(&[
-            "repo",
-            "create",
-            proxy,
-            "-f",
-            f,
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream={upstream}"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-        s.cli(&[
-            "repo",
-            "create",
-            group,
-            "-f",
-            f,
-            "-k",
-            "group",
-            "-s",
-            &format!("members={hosted},{proxy}"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
+    );
     let get = |p: &str| {
-        let r = reqwest::blocking::get(s.url(p)).unwrap();
-        (r.status().as_u16(), r.text().unwrap())
+        let r = send_as(Method::GET, &s.url(p), Who::Anon, "");
+        (r.status, r.body)
     };
-    for repo in ["pg", "pp"] {
-        let (st, body) = get(&format!("/{repo}/simple/remote-pkg/"));
-        assert_eq!(st, 200, "{repo}: {body}");
-        assert!(body.contains("remote_pkg-1.0.tar.gz"), "{repo}: {body}");
+    for (repo, path, has) in [
+        ("pg", "simple/remote-pkg/", "remote_pkg-1.0.tar.gz"),
+        ("pp", "simple/remote-pkg/", "remote_pkg-1.0.tar.gz"),
+        ("cg", "index/re/mo/remote_crate", "\"remote_crate\""),
+        ("cp", "index/re/mo/remote_crate", "\"remote_crate\""),
+        ("pp", "simple/shared-pkg/", "shared_pkg-9.9.tar.gz"),
+    ] {
+        let (st, body) = get(&format!("/{repo}/{path}"));
+        assert!(st == 200 && body.contains(has), "{repo}: {st} {body}");
     }
-    for repo in ["cg", "cp"] {
-        let (st, body) = get(&format!("/{repo}/index/re/mo/remote_crate"));
-        assert_eq!(st, 200, "{repo}: {body}");
-        assert!(body.contains("\"remote_crate\""), "{repo}: {body}");
+    for g in ["pgd", "pgd1"] {
+        let (st, body) = get(&format!("/{g}/simple/shared-pkg/"));
+        let want = format!("{g}: a member could not be asked\n");
+        assert_eq!((st, body), (502, want));
     }
 }
 
-/// A proxy member whose upstream fails stops a group's search for that
-/// name: a later member's package of the same name is not served in
-/// its place, and the group's 502 names neither the member nor its
-/// upstream.
-#[test]
-fn group_stops_at_a_failing_proxy_member() {
+/// Files repository h (public) with a/own.txt, and fdown, a files
+/// proxy whose upstream is not there (public).
+fn listing_server() -> Server {
     let s = Server::start();
-    let port = stub_upstream_on(
-        0,
-        vec![(
-            "/simple/shared-pkg/".into(),
-            pypi_doc("shared-pkg", "shared_pkg-9.9.tar.gz"),
-        )],
-    );
-    for (r, port) in [("pdown", dead_port()), ("pup", port)] {
-        s.cli(&[
-            "repo",
-            "create",
-            r,
-            "-f",
-            "pypi",
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream=http://127.0.0.1:{port}/simple/"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    for (g, members) in [("pg", "pdown,pup"), ("pg1", "pdown")] {
-        s.cli(&[
-            "repo",
-            "create",
-            g,
-            "-f",
-            "pypi",
-            "-k",
-            "group",
-            "-s",
-            &format!("members={members}"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    let get = |p: &str| {
-        let r = reqwest::blocking::get(s.url(p)).unwrap();
-        (r.status().as_u16(), r.text().unwrap())
-    };
-    assert_eq!(get("/pup/simple/shared-pkg/").0, 200);
-    for g in ["pg", "pg1"] {
-        let (st, body) = get(&format!("/{g}/simple/shared-pkg/"));
-        assert_eq!(
-            (st, body.as_str()),
-            (502, format!("{g}: a member could not be asked\n").as_str())
-        );
-    }
+    cli_ok(&s, "repo create h -f files -s visibility=public");
+    upload_text(&s, "h", "a/own.txt", "own");
+    let dead = format!("http://127.0.0.1:{}/", dead_port());
+    let proxy = format!("repo create fdown -f files -k proxy -s upstream={dead}");
+    cli_ok(&s, &format!("{proxy} -s visibility=public"));
+    s
 }
 
 /// A group's listing says when a member could not be read: a files
@@ -1497,21 +951,6 @@ fn group_stops_at_a_failing_proxy_member() {
 /// none of whose members could be read answers as it did.
 #[test]
 fn group_listing_says_a_member_could_not_be_read() {
-    let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "h",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let f = s.dir.path().join("own.txt");
-    std::fs::write(&f, "own").unwrap();
-    s.cli(&["upload", "h", f.to_str().unwrap(), "-s", "path=a/own.txt"])
-        .unwrap();
     let live = stub_upstream_on(
         0,
         vec![(
@@ -1519,77 +958,42 @@ fn group_listing_says_a_member_could_not_be_read() {
             b"<html><body><a href=\"up.txt\">up.txt</a></body></html>\n".to_vec(),
         )],
     );
-    for (r, port) in [("fdown", dead_port()), ("flive", live)] {
-        s.cli(&[
-            "repo",
-            "create",
-            r,
-            "-f",
-            "files",
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream=http://127.0.0.1:{port}/"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    for (g, members) in [("g", "fdown,h"), ("gok", "flive,h"), ("g0", "fdown")] {
-        s.cli(&[
-            "repo",
-            "create",
-            g,
-            "-f",
-            "files",
-            "-k",
-            "group",
-            "-s",
-            &format!("members={members}"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    let c = reqwest::blocking::Client::new();
-    let ask = |m: reqwest::Method, p: &str| {
-        let r = c.request(m, s.url(p)).send().unwrap();
-        let said = r
-            .headers()
-            .get("pkgpod-incomplete")
-            .map(|v| v.to_str().unwrap().to_string());
-        (r.status().as_u16(), said, r.text().unwrap())
+    let s = listing_server();
+    let proxy = format!("repo create flive -f files -k proxy -s upstream=http://127.0.0.1:{live}/");
+    cli_ok(&s, &format!("{proxy} -s visibility=public"));
+    cli_each(
+        &s,
+        "repo create g -f files -k group -s members=fdown,h -s visibility=public
+         repo create gok -f files -k group -s members=flive,h -s visibility=public
+         repo create g0 -f files -k group -s members=fdown -s visibility=public",
+    );
+    let ask = |m: Method, p: &str| {
+        let r = send_as(m, &s.url(p), Who::Anon, "");
+        (r.status, r.h("pkgpod-incomplete"), r.body)
     };
     let words = "1 of 2 members could not be read";
     for (p, entry) in [("/g/", "href=\"a/\""), ("/g/a/", "href=\"own.txt\"")] {
-        let (st, said, body) = ask(reqwest::Method::GET, p);
+        let (st, said, body) = ask(Method::GET, p);
         assert_eq!((st, said.as_deref()), (200, Some(words)), "{p}: {body}");
-        assert!(
-            body.contains(entry) && body.contains(&format!("Incomplete: {words}.")),
-            "{p}: {body}"
-        );
-        assert!(!body.contains("fdown"), "{p}: {body}");
+        let line = format!("Incomplete: {words}.");
+        let says = body.contains(entry) && body.contains(&line) && !body.contains("fdown");
+        assert!(says, "{p}: {body}");
     }
-    let (st, said, _) = ask(reqwest::Method::HEAD, "/g/");
+    let (st, said, _) = ask(Method::HEAD, "/g/");
     assert_eq!((st, said.as_deref()), (200, Some(words)), "HEAD /g/");
-    let (st, said, body) = ask(reqwest::Method::GET, "/g/nothere/");
-    assert_eq!(
-        (st, said.as_deref()),
-        (404, Some(words)),
-        "/g/nothere/: {body}"
-    );
+    let (st, said, body) = ask(Method::GET, "/g/nothere/");
+    let got = (st, said.as_deref());
+    assert_eq!(got, (404, Some(words)), "/g/nothere/: {body}");
     for (p, entry) in [
         ("/gok/", "href=\"up.txt\""),
         ("/gok/a/", "href=\"own.txt\""),
     ] {
-        let (st, said, body) = ask(reqwest::Method::GET, p);
+        let (st, said, body) = ask(Method::GET, p);
         assert_eq!((st, said.as_deref()), (200, None), "{p}: {body}");
-        assert!(
-            body.contains(entry) && !body.contains("could not be read"),
-            "{p}: {body}"
-        );
+        let says = body.contains(entry) && !body.contains("could not be read");
+        assert!(says, "{p}: {body}");
     }
-    let (st, said, body) = ask(reqwest::Method::GET, "/g0/");
+    let (st, said, body) = ask(Method::GET, "/g0/");
     assert_eq!((st, said.as_deref()), (404, None), "/g0/: {body}");
 }
 
@@ -1605,74 +1009,26 @@ fn group_listing_says_a_member_could_not_be_read() {
 #[test]
 fn group_listing_has_an_etag_of_its_page() {
     use sha2::Digest as _;
-    let s = Server::start();
-    for (r, f) in [("h", "files"), ("mh", "maven")] {
-        s.cli(&["repo", "create", r, "-f", f, "-s", "visibility=public"])
-            .unwrap();
-    }
-    let upload = |name: &str| {
-        let f = s.dir.path().join(name);
-        std::fs::write(&f, format!("{name}\n")).unwrap();
-        s.cli(&[
-            "upload",
-            "h",
-            f.to_str().unwrap(),
-            "-s",
-            &format!("path=a/{name}"),
-        ])
-        .unwrap();
-    };
-    upload("own.txt");
-    s.cli(&[
-        "repo",
-        "create",
-        "fdown",
-        "-f",
-        "files",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream=http://127.0.0.1:{}/", dead_port()),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    for (g, f, members) in [
-        ("g", "files", "h"),
-        ("gdown", "files", "fdown,h"),
-        ("mg", "maven", "mh"),
-    ] {
-        s.cli(&[
-            "repo",
-            "create",
-            g,
-            "-f",
-            f,
-            "-k",
-            "group",
-            "-s",
-            &format!("members={members}"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    let c = reqwest::blocking::Client::new();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let s = listing_server();
+    cli_ok(&s, "repo create mh -f maven -s visibility=public");
+    cli_each(
+        &s,
+        "repo create g -f files -k group -s members=h -s visibility=public
+         repo create gdown -f files -k group -s members=fdown,h -s visibility=public
+         repo create mg -f maven -k group -s members=mh -s visibility=public",
+    );
+    let pw = admin_password(&s);
     let dir = "org/acme/hello/1.0.0";
     let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
                <artifactId>hello</artifactId><version>1.0.0</version></project>";
     for (file, body) in [("hello-1.0.0.pom", pom), ("hello-1.0.0.jar", "hello jar")] {
-        let r = c
-            .put(s.url(&format!("/mh/{dir}/{file}")))
-            .basic_auth("admin", Some(pw.trim()))
-            .body(body)
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201, "{file}");
+        let url = s.url(&format!("/mh/{dir}/{file}"));
+        let r = send_as(Method::PUT, &url, Who::Pw("admin", &pw), body);
+        assert_eq!(r.status, 201, "{file}");
     }
     // Status, ETag, Cache-Control, Pkgpod-Incomplete and body.
     let ask = |head: bool, p: &str, inm: Option<&str>| {
+        let c = reqwest::blocking::Client::new();
         let mut r = if head {
             c.head(s.url(p))
         } else {
@@ -1705,17 +1061,11 @@ fn group_listing_has_an_etag_of_its_page() {
             ""
         };
         let (st, etag, cache, inc, body) = ask(false, p, None);
-        assert_eq!(
-            (st, etag.clone(), cache.as_str(), inc.as_str()),
-            (200, tag(&body), "no-cache", said),
-            "GET {p}"
-        );
+        let got = (st, etag.clone(), cache.as_str(), inc.as_str());
+        assert_eq!(got, (200, tag(&body), "no-cache", said), "GET {p}");
         let (st, e, _, inc, b) = ask(true, p, None);
-        assert_eq!(
-            (st, e.as_str(), inc.as_str(), b.len()),
-            (200, etag.as_str(), said, 0),
-            "HEAD {p}"
-        );
+        let got = (st, e.as_str(), inc.as_str(), b.len());
+        assert_eq!(got, (200, etag.as_str(), said, 0), "HEAD {p}");
         let weak = format!("W/{etag}");
         let listed = format!("\"other\", {etag}");
         for inm in [etag.as_str(), "*", weak.as_str(), listed.as_str()] {
@@ -1729,17 +1079,14 @@ fn group_listing_has_an_etag_of_its_page() {
             }
         }
         let (st, e, _, _, b) = ask(false, p, Some("\"other\""));
-        assert_eq!(
-            (st, e.as_str(), b == body),
-            (200, etag.as_str(), true),
-            "{p}"
-        );
+        let got = (st, e.as_str(), b == body);
+        assert_eq!(got, (200, etag.as_str(), true), "{p}");
     }
     let (_, by_name, ..) = ask(false, "/g/a/", None);
     let (st, by_size, _, _, b) = ask(false, "/g/a/?sort=size&order=desc", None);
     assert_eq!((st, by_size.clone()), (200, tag(&b)));
     assert_ne!(by_size, by_name, "sorted by size");
-    upload("two.txt");
+    upload_text(&s, "h", "a/two.txt", "two.txt\n");
     let (st, now, _, _, b) = ask(false, "/g/a/", Some(&by_name));
     assert_eq!((st, now.clone()), (200, tag(&b)), "after an upload");
     assert_ne!(now, by_name, "after an upload");
@@ -1761,88 +1108,43 @@ fn group_listing_has_an_etag_of_its_page() {
 #[test]
 fn group_refusals_name_no_member() {
     let s = Server::start();
-    // Made private once the public group lists it.
-    s.cli(&[
-        "repo",
-        "create",
-        "sec",
-        "-f",
-        "npm",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "pub",
-        "-f",
-        "npm",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "g",
-        "-f",
-        "npm",
-        "-k",
-        "group",
-        "-s",
-        "members=sec,pub",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&["repo", "set", "sec", "visibility=private"])
-        .unwrap();
-    let w = s
-        .cli(&["token", "create", "gw", "--repos", "g", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let c = reqwest::blocking::Client::new();
+    // sec is made private once the public group lists it.
+    cli_each(
+        &s,
+        "repo create sec -f npm -s visibility=public
+         repo create pub -f npm -s visibility=public
+         repo create g -f npm -k group -s members=sec,pub -s visibility=public
+         repo set sec visibility=private",
+    );
+    let w = cli_token(&s, "gw --repos g --write");
     let doc = json!({"name": "hello", "versions": {}}).to_string();
     for (m, p) in [
-        (reqwest::Method::PUT, "/g/hello"),
-        (reqwest::Method::PUT, "/g/@team%2fhello"),
-        (reqwest::Method::DELETE, "/g/hello/-rev/1-x"),
-        (reqwest::Method::POST, "/g/hello"),
+        (Method::PUT, "/g/hello"),
+        (Method::PUT, "/g/@team%2fhello"),
+        (Method::DELETE, "/g/hello/-rev/1-x"),
+        (Method::POST, "/g/hello"),
     ] {
-        for t in [None, Some(w.as_str())] {
-            let mut b = c.request(m.clone(), s.url(p)).body(doc.clone());
-            if let Some(t) = t {
-                b = b.bearer_auth(t);
-            }
-            let r = b.send().unwrap();
-            let st = r.status().as_u16();
-            let allow = r
-                .headers()
-                .get("allow")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from);
-            let body = r.text().unwrap();
-            let want = match t {
-                Some(_) => (
+        for who in [Who::Anon, Who::Bearer(&w)] {
+            let r = send_as(m.clone(), &s.url(p), who, &doc);
+            let want = match who {
+                Who::Anon => (401, r#"{"error":"authentication required"}"#, None),
+                _ => (
                     405,
                     r#"{"error":"g is a group: it is read only"}"#,
-                    Some("GET, HEAD"),
+                    Some("GET, HEAD".into()),
                 ),
-                None => (401, r#"{"error":"authentication required"}"#, None),
             };
-            assert_eq!((st, body.as_str(), allow.as_deref()), want, "{m} {p} {t:?}");
+            let got = (r.status, r.body.as_str(), r.h("allow"));
+            assert_eq!(got, want, "{m} {p} {who:?}");
         }
     }
-    for (t, st) in [(None, 401), (Some(w.as_str()), 404)] {
-        let mut b = c
-            .post(s.url("/g/-/npm/v1/security/audits/quick"))
-            .body("{}");
-        if let Some(t) = t {
-            b = b.bearer_auth(t);
-        }
-        assert_eq!(b.send().unwrap().status().as_u16(), st, "{t:?}");
+    let audit = s.url("/g/-/npm/v1/security/audits/quick");
+    for (who, st) in [(Who::Anon, 401), (Who::Bearer(&w), 404)] {
+        assert_eq!(
+            send_as(Method::POST, &audit, who, "{}").status,
+            st,
+            "{who:?}"
+        );
     }
 }
 
@@ -1857,62 +1159,25 @@ fn group_answers_its_own_note() {
     let s = Server::start();
     // The proxy members' upstream: nothing listens there.
     let dead = format!("127.0.0.1:{}/", dead_port());
-    let c = reqwest::blocking::Client::new();
     for (f, p) in [("npm", "n"), ("cargo", "c"), ("go", "g")] {
         let (sec, publ, up) = (format!("{p}sec"), format!("{p}pub"), format!("{p}up"));
-        // Made private once the public group lists it.
-        s.cli(&["repo", "create", &sec, "-f", f, "-s", "visibility=public"])
-            .unwrap();
-        s.cli(&["repo", "create", &publ, "-f", f, "-s", "visibility=public"])
-            .unwrap();
-        s.cli(&[
-            "repo",
-            "create",
-            &up,
-            "-f",
-            f,
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream=http://{dead}"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-        // A public group whose first member is private, and a private
-        // group of one member.
+        // A public group whose first member is private (made private
+        // once the group lists it), and a private group of one member.
         let (g, one) = (format!("{p}g"), format!("{p}one"));
-        for (name, members, public) in [
-            (&g, format!("{sec},{publ},{up}"), "true"),
-            (&one, publ.clone(), "false"),
-        ] {
-            s.cli(&[
-                "repo",
-                "create",
-                name,
-                "-f",
-                f,
-                "-k",
-                "group",
-                "-s",
-                &format!("members={members}"),
-                "-s",
-                &visibility_of(public),
-            ])
-            .unwrap();
-        }
-        s.cli(&["repo", "set", &sec, "visibility=private"]).unwrap();
-        let token = |repos: &str| {
-            s.cli(&["token", "create", repos, "--repos", repos])
-                .unwrap()
-                .trim()
-                .to_string()
-        };
+        cli_each(
+            &s,
+            &format!(
+                "repo create {sec} -f {f} -s visibility=public
+                 repo create {publ} -f {f} -s visibility=public
+                 repo create {up} -f {f} -k proxy -s upstream=http://{dead} -s visibility=public
+                 repo create {g} -f {f} -k group -s members={sec},{publ},{up} -s visibility=public
+                 repo create {one} -f {f} -k group -s members={publ} -s visibility=private
+                 repo set {sec} visibility=private"
+            ),
+        );
+        let token = |repos: &str| cli_token(&s, &format!("{repos} --repos {repos}"));
         let (gt, onet, other) = (token(&g), token(&one), token(&publ));
-        for (g, n, ts) in [
-            (&g, "3 repositories", vec![Some(&gt)]),
-            (&one, "1 repository", vec![Some(&onet)]),
-        ] {
+        for (g, n, t) in [(&g, "3 repositories", &gt), (&one, "1 repository", &onet)] {
             let base = s.url(&format!("/{g}/"));
             let lines = match f {
                 "npm" => format!("  npm install --registry {base} <package>\n"),
@@ -1926,44 +1191,31 @@ fn group_answers_its_own_note() {
                 "{g}: a group of {n} {f} {what}, read through: for each package the first of them that has it answers.\n\n{lines}\nPublish to a hosted repository.\n"
             );
             for path in [format!("/{g}"), format!("/{g}/")] {
-                for t in &ts {
-                    let auth = |b: reqwest::blocking::RequestBuilder| match t {
-                        Some(t) => b.bearer_auth(t),
-                        None => b,
-                    };
-                    let r = auth(c.get(s.url(&path))).send().unwrap();
-                    let st = r.status().as_u16();
-                    let body = r.text().unwrap();
-                    assert_eq!((st, body.as_str()), (200, note.as_str()), "{path} {t:?}");
-                    for m in [&sec, &publ, &up, &dead] {
-                        assert!(!body.contains(m.as_str()), "{path}: names {m}: {body}");
-                    }
-                    let r = auth(c.head(s.url(&path))).send().unwrap();
-                    let len = r
-                        .headers()
-                        .get("content-length")
-                        .and_then(|v| v.to_str().ok())
-                        .map(String::from);
-                    assert_eq!(
-                        (r.status().as_u16(), len),
-                        (200, Some(note.len().to_string())),
-                        "HEAD {path} {t:?}"
+                let r = send_as(Method::GET, &s.url(&path), Who::Bearer(t), "");
+                assert_eq!((r.status, r.body.as_str()), (200, note.as_str()), "{path}");
+                for m in [&sec, &publ, &up, &dead] {
+                    assert!(
+                        !r.body.contains(m.as_str()),
+                        "{path}: names {m}: {}",
+                        r.body
                     );
                 }
+                let r = send_as(Method::HEAD, &s.url(&path), Who::Bearer(t), "");
+                let got = (r.status, r.h("content-length"));
+                assert_eq!(got, (200, Some(note.len().to_string())), "HEAD {path}");
             }
         }
         // Refused as before: anonymously (401), and by a token for
         // another repository (404).
-        for path in [
-            format!("/{one}"),
-            format!("/{one}/"),
-            format!("/{g}"),
-            format!("/{g}/"),
-        ] {
-            let r = c.get(s.url(&path)).send().unwrap();
-            assert_eq!(r.status().as_u16(), 401, "{path}");
-            let r = c.get(s.url(&path)).bearer_auth(&other).send().unwrap();
-            assert_eq!(r.status().as_u16(), 404, "{path}");
+        for path in [&one, &format!("{one}/"), &g, &format!("{g}/")] {
+            let url = s.url(&format!("/{path}"));
+            assert_eq!(
+                send_as(Method::GET, &url, Who::Anon, "").status,
+                401,
+                "{path}"
+            );
+            let r = send_as(Method::GET, &url, Who::Bearer(&other), "");
+            assert_eq!(r.status, 404, "{path}");
         }
     }
 }
@@ -1980,11 +1232,7 @@ fn group_address_shows_no_proxy_note() {
     let s = Server::start();
     // The proxy members' upstream: nothing listens there.
     let dead = format!("127.0.0.1:{}/", dead_port());
-    let c = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let pw = admin_password(&s);
     let d = s.dir.path().join("dists");
     std::fs::create_dir_all(&d).unwrap();
     for (f, p) in [("pypi", "p"), ("maven", "m")] {
@@ -1992,23 +1240,16 @@ fn group_address_shows_no_proxy_note() {
         if f == "pypi" && !have("python3") {
             continue;
         }
+        // The proxy first, and the hosted member first.
         let (up, publ) = (format!("{p}up"), format!("{p}pub"));
-        s.cli(&["repo", "create", &publ, "-f", f, "-s", "visibility=public"])
-            .unwrap();
-        s.cli(&[
-            "repo",
-            "create",
-            &up,
-            "-f",
-            f,
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream=http://{dead}"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
+        let (g, mix) = (format!("{p}g"), format!("{p}mix"));
+        cli_each(
+            &s,
+            &format!(
+                "repo create {publ} -f {f} -s visibility=public
+                 repo create {up} -f {f} -k proxy -s upstream=http://{dead} -s visibility=public"
+            ),
+        );
         if f == "pypi" {
             let w = make_dist(&d, "hello", "1.0", "wheel", "", 0);
             s.cli(&["upload", &publ, w.to_str().unwrap()]).unwrap();
@@ -2017,61 +1258,21 @@ fn group_address_shows_no_proxy_note() {
             let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
                        <artifactId>hello</artifactId><version>1.0.0</version></project>";
             for (file, body) in [("hello-1.0.0.pom", pom), ("hello-1.0.0.jar", "hello")] {
-                let r = c
-                    .put(s.url(&format!("/{publ}/{dir}/{file}")))
-                    .basic_auth("admin", Some(pw.trim()))
-                    .body(body)
-                    .send()
-                    .unwrap();
-                assert_eq!(r.status().as_u16(), 201, "{file}");
+                let url = s.url(&format!("/{publ}/{dir}/{file}"));
+                let r = send_as(Method::PUT, &url, Who::Pw("admin", &pw), body);
+                assert_eq!(r.status, 201, "{file}");
             }
         }
-        // The proxy first, and the hosted member first.
-        let (g, mix) = (format!("{p}g"), format!("{p}mix"));
-        for (name, members) in [(&g, format!("{up},{publ}")), (&mix, format!("{publ},{up}"))] {
-            s.cli(&[
-                "repo",
-                "create",
-                name,
-                "-f",
-                f,
-                "-k",
-                "group",
-                "-s",
-                &format!("members={members}"),
-                "-s",
-                "visibility=public",
-            ])
-            .unwrap();
-        }
-        let token = s
-            .cli(&["token", "create", &g, "--repos", &format!("{g},{mix}")])
-            .unwrap()
-            .trim()
-            .to_string();
-        for t in [None, Some(&token)] {
-            // Status, Location, Content-Type, Content-Length, body.
-            let ask = |head: bool, path: &str| {
-                let b = if head {
-                    c.head(s.url(path))
-                } else {
-                    c.get(s.url(path))
-                };
-                let b = match t {
-                    Some(t) => b.bearer_auth(t),
-                    None => b,
-                };
-                let r = b.send().unwrap();
-                let h = |n: &str| {
-                    r.headers()
-                        .get(n)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string()
-                };
-                let (loc, ty, len) = (h("location"), h("content-type"), h("content-length"));
-                (r.status().as_u16(), loc, ty, len, r.text().unwrap())
-            };
+        cli_each(
+            &s,
+            &format!(
+                "repo create {g} -f {f} -k group -s members={up},{publ} -s visibility=public
+                 repo create {mix} -f {f} -k group -s members={publ},{up} -s visibility=public"
+            ),
+        );
+        let token = cli_token(&s, &format!("{g} --repos {g},{mix}"));
+        for who in [Who::Anon, Who::Bearer(&token)] {
+            let ask = |m: Method, path: &str| send_as(m, &s.url(path), who, "");
             if f == "pypi" {
                 for g in [&g, &mix] {
                     let base = s.url(&format!("/{g}/"));
@@ -2079,43 +1280,36 @@ fn group_address_shows_no_proxy_note() {
                         "{g}: a group of 2 pypi repositories, read through: for each package the first of them that has it answers.\n\n  pip install --index-url {base}simple/ <project>\n\nPublish to a hosted repository.\n"
                     );
                     for path in [format!("/{g}"), format!("/{g}/")] {
-                        let (st, _, _, _, body) = ask(false, &path);
-                        assert_eq!((st, body.as_str()), (200, note.as_str()), "{path} {t:?}");
+                        let r = ask(Method::GET, &path);
+                        let got = (r.status, r.body.as_str());
+                        assert_eq!(got, (200, note.as_str()), "{path} {who:?}");
                         for m in [&up, &publ, &dead] {
-                            assert!(!body.contains(m.as_str()), "{path}: names {m}: {body}");
+                            assert!(
+                                !r.body.contains(m.as_str()),
+                                "{path}: names {m}: {}",
+                                r.body
+                            );
                         }
-                        let (st, _, _, len, _) = ask(true, &path);
-                        assert_eq!(
-                            (st, len),
-                            (200, note.len().to_string()),
-                            "HEAD {path} {t:?}"
-                        );
+                        let r = ask(Method::HEAD, &path);
+                        let got = (r.status, r.h("content-length"));
+                        let want = (200, Some(note.len().to_string()));
+                        assert_eq!(got, want, "HEAD {path} {who:?}");
                     }
                 }
                 continue;
             }
-            for head in [false, true] {
-                let (st, loc, _, _, body) = ask(head, &format!("/{g}"));
-                assert_eq!(
-                    (st, loc.as_str(), body.as_str()),
-                    (308, format!("/{g}/").as_str(), ""),
-                    "/{g} head {head} {t:?}"
-                );
+            for (m, path) in [(Method::GET, &g), (Method::HEAD, &g), (Method::GET, &mix)] {
+                let r = ask(m.clone(), &format!("/{path}"));
+                let got = (r.status, r.h("location"), r.body.as_str());
+                let want = (308, Some(format!("/{path}/")), "");
+                assert_eq!(got, want, "{m} /{path} {who:?}");
             }
-            let (st, _, ty, _, _) = ask(false, &format!("/{g}/"));
-            assert_eq!(
-                (st, ty.as_str()),
-                (200, "text/html; charset=utf-8"),
-                "/{g}/"
-            );
-            let (st, loc, _, _, _) = ask(false, &format!("/{mix}"));
-            assert_eq!((st, loc), (308, format!("/{mix}/")), "/{mix} {t:?}");
-            let (st, _, ty, _, _) = ask(false, &format!("/{mix}/"));
-            assert_eq!(
-                (st, ty.as_str()),
-                (200, "text/html; charset=utf-8"),
-                "/{mix}/"
-            );
+            for path in [&g, &mix] {
+                let r = ask(Method::GET, &format!("/{path}/"));
+                let got = (r.status, r.h("content-type"));
+                let want = (200, Some("text/html; charset=utf-8".to_string()));
+                assert_eq!(got, want, "/{path}/ {who:?}");
+            }
         }
     }
 }
@@ -2131,40 +1325,28 @@ fn group_search_pages_after_the_merge() {
         return;
     }
     let s = Server::start();
+    cli_each(
+        &s,
+        "repo create sa -f npm -s visibility=public
+         repo create sb -f npm -s visibility=public
+         repo create sg -f npm -k group -s members=sa,sb -s visibility=public
+         repo create ca -f cargo -s visibility=public
+         repo create cb -f cargo -s visibility=public
+         repo create cg -f cargo -k group -s members=ca,cb -s visibility=public",
+    );
+    let w = cli_token(&s, "w --repos sa,sb,ca,cb --write");
     let c = reqwest::blocking::Client::new();
-    for (f, members, g) in [("npm", ["sa", "sb"], "sg"), ("cargo", ["ca", "cb"], "cg")] {
-        for r in members {
-            s.cli(&["repo", "create", r, "-f", f, "-s", "visibility=public"])
-                .unwrap();
-        }
-        s.cli(&[
-            "repo",
-            "create",
-            g,
-            "-f",
-            f,
-            "-k",
-            "group",
-            "-s",
-            &format!("members={}", members.join(",")),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    let w = s
-        .cli(&["token", "create", "w", "--repos", "sa,sb,ca,cb", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
-    // Both members have both-pkg: the group's is the first's.
-    for (r, n, v) in [
-        ("sa", "alpha-pkg", "1.0.0"),
-        ("sa", "both-pkg", "1.0.0"),
-        ("sb", "both-pkg", "2.0.0"),
-        ("sb", "beta-pkg", "1.0.0"),
-        ("sb", "gamma-pkg", "1.0.0"),
-    ] {
+    // Both members have both-pkg (both_crate): the group's is the
+    // first's.
+    let published = [
+        ("a", "alpha", "1.0.0"),
+        ("a", "both", "1.0.0"),
+        ("b", "both", "2.0.0"),
+        ("b", "beta", "1.0.0"),
+        ("b", "gamma", "1.0.0"),
+    ];
+    for (r, n, v) in published {
+        let n = format!("{n}-pkg");
         let tgz = format!("{n} {v}").into_bytes();
         let doc = json!({
             "name": n,
@@ -2172,70 +1354,51 @@ fn group_search_pages_after_the_merge() {
             "dist-tags": {"latest": v},
             "_attachments": {format!("{n}-{v}.tgz"): {"data": b64(&tgz), "length": tgz.len()}},
         });
-        let r = c
-            .put(s.url(&format!("/{r}/{n}")))
-            .bearer_auth(&w)
-            .json(&doc)
-            .send()
-            .unwrap();
+        let url = s.url(&format!("/s{r}/{n}"));
+        let r = c.put(url).bearer_auth(&w).json(&doc).send().unwrap();
         assert_eq!(r.status().as_u16(), 201, "{n} {v}: {}", r.text().unwrap());
     }
-    let cache = |r: &reqwest::blocking::Response| {
-        r.headers()
-            .get("cache-control")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string()
-    };
-    let npm = |q: &str| {
-        let r = c
-            .get(s.url(&format!("/sg/-/v1/search?{q}")))
-            .send()
-            .unwrap();
-        let (st, cc) = (r.status().as_u16(), cache(&r));
-        let body = r.text().unwrap();
-        let v: Value = serde_json::from_str(&body).unwrap();
-        let names: Vec<String> = v["objects"]
+    // The page's names (`name@version`, at `list` and `version`), its
+    // total at `total`, and its Cache-Control.
+    let page = |url: &str, list: &str, version: &str, total: &str| {
+        let r = send_as(Method::GET, url, Who::Anon, "");
+        let v: Value = serde_json::from_str(&r.body).unwrap();
+        let names: Vec<String> = v[list]
             .as_array()
             .unwrap()
             .iter()
             .map(|o| {
-                let p = &o["package"];
+                let p = if list == "objects" { &o["package"] } else { o };
                 format!(
                     "{}@{}",
                     p["name"].as_str().unwrap(),
-                    p["version"].as_str().unwrap()
+                    p[version].as_str().unwrap()
                 )
             })
             .collect();
-        (st, cc, names, v["total"].clone(), v, body)
+        let total = v.pointer(total).cloned();
+        (r.status, r.h("cache-control"), names, total, v, r.body)
     };
-    let all = [
-        "alpha-pkg@1.0.0",
-        "both-pkg@1.0.0",
-        "beta-pkg@1.0.0",
-        "gamma-pkg@1.0.0",
-    ];
+    let all =
+        |suffix: &str| ["alpha", "both", "beta", "gamma"].map(|n| format!("{n}{suffix}@1.0.0"));
+    let (npm, want_total) = (all("-pkg"), Some(json!(4)));
     for (q, want) in [
-        ("text=pkg", &all[..]),
-        ("text=pkg&size=2&from=1", &all[1..3]),
-        ("text=pkg&from=3", &all[3..]),
-        ("text=pkg&size=0", &all[..1]),
-        ("text=pkg&from=9", &all[..0]),
+        ("text=pkg", &npm[..]),
+        ("text=pkg&size=2&from=1", &npm[1..3]),
+        ("text=pkg&from=3", &npm[3..]),
+        ("text=pkg&size=0", &npm[..1]),
+        ("text=pkg&from=9", &npm[..0]),
     ] {
-        let (st, cc, names, total, _, body) = npm(q);
+        let url = s.url(&format!("/sg/-/v1/search?{q}"));
+        let (st, cc, names, total, _, body) = page(&url, "objects", "version", "/total");
         assert_eq!(
-            (st, cc.as_str(), names, total),
-            (
-                200,
-                "no-cache",
-                want.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
-                json!(4)
-            ),
+            (st, cc.as_deref(), &names[..], &total),
+            (200, Some("no-cache"), want, &want_total),
             "npm {q}: {body}"
         );
     }
-    let (_, _, _, _, v, body) = npm("text=pkg");
+    let url = s.url("/sg/-/v1/search?text=pkg");
+    let (_, _, _, _, v, body) = page(&url, "objects", "version", "/total");
     let t = v["time"].as_str().unwrap_or("");
     let whole = t.len() == 24
         && t.ends_with(".000Z")
@@ -2247,109 +1410,47 @@ fn group_search_pages_after_the_merge() {
             _ => b.is_ascii_digit(),
         });
     assert!(whole, "the time in whole seconds: {t}");
-    let r = c.head(s.url("/sg/-/v1/search?text=pkg")).send().unwrap();
-    let len = r
-        .headers()
-        .get("content-length")
-        .map(|v| v.to_str().unwrap().to_string());
-    assert_eq!(
-        (r.status().as_u16(), cache(&r), len),
-        (200, "no-cache".into(), Some(body.len().to_string())),
-        "HEAD of the search"
-    );
-    // cargo: a publish as cargo sends it, of a .crate made with tar.
+    let r = send_as(Method::HEAD, &url, Who::Anon, "");
+    let got = (r.status, r.h("cache-control"), r.h("content-length"));
+    let want = (200, Some("no-cache".into()), Some(body.len().to_string()));
+    assert_eq!(got, want, "HEAD of the search");
+    // cargo: a publish as cargo sends it.
     let dir = s.dir.path().join("crates");
-    for (r, n, v) in [
-        ("ca", "alpha_crate", "1.0.0"),
-        ("ca", "both_crate", "1.0.0"),
-        ("cb", "both_crate", "2.0.0"),
-        ("cb", "beta_crate", "1.0.0"),
-        ("cb", "gamma_crate", "1.0.0"),
-    ] {
-        let top = format!("{n}-{v}");
-        std::fs::create_dir_all(dir.join(r).join(&top)).unwrap();
-        std::fs::write(
-            dir.join(r).join(&top).join("Cargo.toml"),
-            format!("[package]\nname = \"{n}\"\nversion = \"{v}\"\n"),
-        )
-        .unwrap();
-        let file = dir.join(r).join(format!("{top}.crate"));
-        let ok = Command::new("tar")
-            .arg("-czf")
-            .arg(&file)
-            .arg("-C")
-            .arg(dir.join(r))
-            .arg(&top)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "tar {top}");
-        let krate = std::fs::read(&file).unwrap();
-        let meta = json!({"name": n, "vers": v, "deps": []}).to_string();
-        let mut body = (meta.len() as u32).to_le_bytes().to_vec();
-        body.extend_from_slice(meta.as_bytes());
-        body.extend_from_slice(&(krate.len() as u32).to_le_bytes());
-        body.extend_from_slice(&krate);
+    for (r, n, v) in published {
+        let body = crate_publish_body(&dir.join(r), &format!("{n}_crate"), v);
+        let url = s.url(&format!("/c{r}/api/v1/crates/new"));
         let r = c
-            .put(s.url(&format!("/{r}/api/v1/crates/new")))
+            .put(url)
             .header("authorization", &w)
             .body(body)
             .send()
             .unwrap();
-        assert_eq!(r.status().as_u16(), 200, "{top}: {}", r.text().unwrap());
+        assert_eq!(r.status().as_u16(), 200, "{n}: {}", r.text().unwrap());
     }
-    let all = [
-        "alpha_crate@1.0.0",
-        "both_crate@1.0.0",
-        "beta_crate@1.0.0",
-        "gamma_crate@1.0.0",
-    ];
+    let cargo = all("_crate");
     // With no query (none, an empty one, the address with its slash),
     // the hosted search lists every crate: so does the merge.
     for (q, want) in [
-        ("?q=crate", &all[..]),
-        ("?q=crate&per_page=2&page=2", &all[2..]),
-        ("?q=crate&per_page=3", &all[..3]),
-        ("?q=crate&per_page=0", &all[..1]),
-        ("?q=crate&per_page=2&page=3", &all[..0]),
-        ("?q=crate&page=0", &all[..]),
-        ("", &all[..]),
-        ("?", &all[..]),
-        ("/", &all[..]),
-        ("?per_page=2&page=2", &all[2..]),
+        ("?q=crate", &cargo[..]),
+        ("?q=crate&per_page=2&page=2", &cargo[2..]),
+        ("?q=crate&per_page=3", &cargo[..3]),
+        ("?q=crate&per_page=0", &cargo[..1]),
+        ("?q=crate&per_page=2&page=3", &cargo[..0]),
+        ("?q=crate&page=0", &cargo[..]),
+        ("", &cargo[..]),
+        ("?", &cargo[..]),
+        ("/", &cargo[..]),
+        ("?per_page=2&page=2", &cargo[2..]),
     ] {
-        for head in [false, true] {
-            let u = s.url(&format!("/cg/api/v1/crates{q}"));
-            let r = if head { c.head(u) } else { c.get(u) }.send().unwrap();
-            let (st, cc) = (r.status().as_u16(), cache(&r));
-            if head {
-                assert_eq!((st, cc.as_str()), (200, "no-cache"), "cargo HEAD {q}");
-                continue;
-            }
-            let body = r.text().unwrap();
-            let v: Value = serde_json::from_str(&body).unwrap();
-            let names: Vec<String> = v["crates"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| {
-                    format!(
-                        "{}@{}",
-                        c["name"].as_str().unwrap(),
-                        c["max_version"].as_str().unwrap()
-                    )
-                })
-                .collect();
-            assert_eq!(
-                (st, cc.as_str(), names, &v["meta"]["total"]),
-                (
-                    200,
-                    "no-cache",
-                    want.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
-                    &json!(4)
-                ),
-                "cargo {q}: {body}"
-            );
-        }
+        let url = s.url(&format!("/cg/api/v1/crates{q}"));
+        let (st, cc, names, total, _, body) = page(&url, "crates", "max_version", "/meta/total");
+        assert_eq!(
+            (st, cc.as_deref(), &names[..], &total),
+            (200, Some("no-cache"), want, &want_total),
+            "cargo {q}: {body}"
+        );
+        let r = send_as(Method::HEAD, &url, Who::Anon, "");
+        let got = (r.status, r.h("cache-control"));
+        assert_eq!(got, (200, Some("no-cache".into())), "cargo HEAD {q}");
     }
 }

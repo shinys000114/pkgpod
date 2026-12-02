@@ -1329,3 +1329,191 @@ pub(crate) fn form_of(field: &str, data: &[u8]) -> (String, Vec<u8>) {
     body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
     (format!("multipart/form-data; boundary={b}"), body)
 }
+
+// ---- fixtures (lane a)
+
+/// `pkgpod <line>`, the line split at spaces (no argument holds one):
+/// its output. It must succeed.
+pub(crate) fn cli_ok(s: &Server, line: &str) -> String {
+    let args: Vec<&str> = line.split_whitespace().collect();
+    s.cli(&args).unwrap_or_else(|e| panic!("{line}: {e}"))
+}
+
+/// [`cli_ok`] of a line that must fail: its error.
+pub(crate) fn cli_fails(s: &Server, line: &str) -> String {
+    let args: Vec<&str> = line.split_whitespace().collect();
+    s.cli(&args).expect_err(line)
+}
+
+/// Adds users with no role, each with the password `<name>-password`.
+pub(crate) fn add_users(s: &Server, names: &[&str]) {
+    for u in names {
+        s.cli_in(
+            &["user", "add", u, "--password-stdin"],
+            &format!("{u}-password"),
+        )
+        .unwrap();
+    }
+}
+
+/// The token `pkgpod token create <args>` makes.
+pub(crate) fn cli_token(s: &Server, args: &str) -> String {
+    cli_ok(s, &format!("token create {args}"))
+        .trim()
+        .to_string()
+}
+
+/// Who sends a request: no one; a user with the password
+/// `<name>-password`, or with the one given; a token, as Bearer or as
+/// Basic's password (as docker, cargo's sparse index and twine send it).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Who<'a> {
+    Anon,
+    User(&'a str),
+    Pw(&'a str, &'a str),
+    Bearer(&'a str),
+    Basic(&'a str),
+}
+
+/// A request's answer: its status, headers and body.
+#[derive(Debug)]
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) headers: reqwest::header::HeaderMap,
+    pub(crate) body: String,
+}
+
+impl Reply {
+    /// Header `k`'s first value, if it has one.
+    pub(crate) fn h(&self, k: &str) -> Option<String> {
+        self.headers.get(k).map(|v| v.to_str().unwrap().to_string())
+    }
+}
+
+/// `m url` sent by `who` with `body` (none when empty), redirects not
+/// followed: its answer.
+pub(crate) fn send_as(m: reqwest::Method, url: &str, who: Who, body: impl AsRef<[u8]>) -> Reply {
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut r = c.request(m, url);
+    if !body.as_ref().is_empty() {
+        r = r.body(body.as_ref().to_vec());
+    }
+    let r = match who {
+        Who::Anon => r,
+        Who::User(u) => r.basic_auth(u, Some(format!("{u}-password"))),
+        Who::Pw(u, p) => r.basic_auth(u, Some(p)),
+        Who::Bearer(t) => r.bearer_auth(t),
+        Who::Basic(t) => r.basic_auth("token", Some(t)),
+    };
+    let r = r.send().unwrap();
+    let (status, headers) = (r.status().as_u16(), r.headers().clone());
+    let body = r.text().unwrap_or_default();
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// A console session of a user there is: its pages, and its forms as
+/// the console's script posts them.
+pub(crate) struct ConsoleUser {
+    c: reqwest::blocking::Client,
+    api: String,
+    sid: String,
+    csrf: String,
+}
+
+impl ConsoleUser {
+    pub(crate) fn login(s: &Server, user: &str, password: &str) -> ConsoleUser {
+        let (c, sid, csrf) = console_login(s, user, password);
+        let api = s.api.clone();
+        ConsoleUser { c, api, sid, csrf }
+    }
+
+    /// GET `path`: its status and body.
+    pub(crate) fn get(&self, path: &str) -> (u16, String) {
+        let r = self
+            .c
+            .get(format!("{}{path}", self.api))
+            .header("cookie", format!("pkgpod_session={}", self.sid))
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    }
+
+    /// The page at `path`, which answers 200.
+    pub(crate) fn page(&self, path: &str) -> String {
+        let (st, body) = self.get(path);
+        assert_eq!(st, 200, "{path}: {body}");
+        body
+    }
+
+    /// `form` posted to `path`: the answer.
+    pub(crate) fn post(&self, path: &str, form: &[(&str, &str)]) -> Reply {
+        let r = self
+            .c
+            .post(format!("{}{path}", self.api))
+            .header("cookie", format!("pkgpod_session={}", self.sid))
+            .header("x-csrf-token", &self.csrf)
+            .form(form)
+            .send()
+            .unwrap();
+        let (status, headers) = (r.status().as_u16(), r.headers().clone());
+        let body = r.text().unwrap();
+        Reply {
+            status,
+            headers,
+            body,
+        }
+    }
+}
+
+/// Writes `content` to a file named as `path`'s last part and uploads
+/// it to files repository `repo` at `path` with the CLI.
+pub(crate) fn upload_text(s: &Server, repo: &str, path: &str, content: &str) {
+    let f = s.dir.path().join(path.rsplit('/').next().unwrap());
+    std::fs::write(&f, content).unwrap();
+    let to = format!("path={path}");
+    s.cli(&["upload", repo, f.to_str().unwrap(), "-s", &to])
+        .unwrap();
+}
+
+/// [`cli_ok`] of each line of `lines` that is not blank.
+pub(crate) fn cli_each(s: &Server, lines: &str) {
+    for l in lines.lines().filter(|l| !l.trim().is_empty()) {
+        cli_ok(s, l);
+    }
+}
+
+/// The body cargo sends to publish crate `name` `version`: its metadata
+/// and a .crate of its Cargo.toml alone, made with tar in `dir`.
+pub(crate) fn crate_publish_body(dir: &Path, name: &str, version: &str) -> Vec<u8> {
+    let top = format!("{name}-{version}");
+    std::fs::create_dir_all(dir.join(&top)).unwrap();
+    std::fs::write(
+        dir.join(&top).join("Cargo.toml"),
+        format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n"),
+    )
+    .unwrap();
+    let file = dir.join(format!("{top}.crate"));
+    let ok = Command::new("tar")
+        .arg("-czf")
+        .arg(&file)
+        .arg("-C")
+        .arg(dir)
+        .arg(&top)
+        .status()
+        .unwrap();
+    assert!(ok.success(), "tar {top}");
+    let krate = std::fs::read(&file).unwrap();
+    let meta = json!({"name": name, "vers": version, "deps": []}).to_string();
+    let mut body = (meta.len() as u32).to_le_bytes().to_vec();
+    body.extend_from_slice(meta.as_bytes());
+    body.extend_from_slice(&(krate.len() as u32).to_le_bytes());
+    body.extend_from_slice(&krate);
+    body
+}
