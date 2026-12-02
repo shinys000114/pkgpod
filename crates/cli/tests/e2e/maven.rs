@@ -271,15 +271,9 @@ fn maven_proxy_cache() {
         (st, said.as_str()),
         (502, "bad: its upstream could not be asked\n")
     );
-    // Not kept; the .sha1 beside it is, as a request for it keeps it.
+    // Not kept, nor the .sha1 beside it, which the proxy peeked at.
     let rows = s.json(&["cache", "bad"])["rows"].clone();
-    let kept: Vec<&str> = rows
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["path"].as_str().unwrap())
-        .collect();
-    assert_eq!(kept, ["org/x/bad/1.0/bad-1.0.jar.sha1"], "{rows}");
+    assert_eq!(rows, serde_json::json!([]), "{rows}");
     // Without a checksum upstream, as it came; cached: the upstream is
     // not asked again (not even for its .sha1).
     let good = s.url("/bad/org/x/good/1.0/good-1.0.jar");

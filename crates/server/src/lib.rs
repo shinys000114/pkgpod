@@ -274,7 +274,8 @@ impl App {
         }
         listeners::ensure_default(&db)?;
         let egress = crate::ops::egress::load(&db)?;
-        Ok(Arc::new(App {
+        let last_seq = engine.cache_last_seq()?;
+        Ok(Arc::new_cyclic(|me| App {
             cfg,
             db,
             engine,
@@ -288,7 +289,7 @@ impl App {
             oci: crate::protocols::oci::State::new(Box::new(
                 crate::protocols::oci::Registries::default(),
             )),
-            fetch: fetch::Coordinator::new(),
+            fetch: fetch::Coordinator::wired(me.clone(), last_seq),
             resigner: resign::Resigner::default(),
             stats: stats::Stats::default(),
             oidc: oidc::Verifier::default(),

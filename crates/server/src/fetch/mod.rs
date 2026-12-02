@@ -27,10 +27,13 @@
 //! those running are aborted, so that what they fetched is not kept
 //! half done.
 
+mod backend;
 mod flight;
 mod follow;
 #[cfg(test)]
 mod table;
+
+pub(crate) use backend::upstream_now;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -161,10 +164,12 @@ impl Clock for SystemClock {
     }
 }
 
-/// The backend of a coordinator no proxy asks through yet: it knows no
+/// The backend of a coordinator of no server (a test's): it knows no
 /// proxy, so it asks nowhere and keeps nothing.
+#[cfg(test)]
 struct Unwired;
 
+#[cfg(test)]
 impl Backend for Unwired {
     fn last_seq(&self) -> Result<i64, Failed> {
         Ok(0)
@@ -372,17 +377,11 @@ fn ready(file: bool, p: &Progress) -> bool {
     p.end.is_some() || (file && p.decided.is_some())
 }
 
-impl Default for Coordinator {
-    fn default() -> Coordinator {
-        Coordinator::new()
-    }
-}
-
 impl Coordinator {
-    /// A coordinator no proxy asks through yet, which needs no runtime
-    /// (a server's commands that do not serve open one): it knows no
-    /// proxy, so asks nowhere.
-    pub fn new() -> Coordinator {
+    /// A coordinator of no server, which knows no proxy, so asks
+    /// nowhere.
+    #[cfg(test)]
+    fn new() -> Coordinator {
         Coordinator::build(Arc::new(Unwired), Arc::new(SystemClock), 0)
     }
 
@@ -640,6 +639,13 @@ impl Coordinator {
             Ok(v) => v.expect("an answer"),
             Err(_) => Err(stopping()),
         }
+    }
+
+    /// What proxy `repo`'s URLs at `generation` of its upstream are
+    /// asked through: the upstream its flights ask, for a request the
+    /// coordinator does not run yet (a files proxy's own).
+    pub async fn upstream(&self, repo: i64, generation: i64) -> Result<Arc<dyn Upstream>, Fault> {
+        self.inner.client(repo, generation).await
     }
 
     /// Proxy `repo`'s upstream changed to generation `below`: its
@@ -1027,8 +1033,8 @@ mod tests {
     }
 
     /// The server opens its coordinator without a runtime (`pkgpod
-    /// admin` does), and stops it with none running. It knows no proxy
-    /// yet: what is asked of it is asked nowhere.
+    /// admin` does), and stops it with none running. What is asked of
+    /// it for no proxy is asked nowhere.
     #[test]
     fn fetch_coordinator_opens_without_a_runtime() {
         let d = tempfile::tempdir().unwrap();

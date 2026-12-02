@@ -80,11 +80,12 @@ pub trait ProxyCx: Send + Sync {
     /// server's, in words the proxy's answer gives.
     fn doc<'a>(&'a self, a: &'a Asked) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>>;
     /// The text at `path` under the upstream's base (maven's `.sha1`
-    /// beside a file), read as a request for `path` reads it: kept as
-    /// that keeps it, and from what is kept. `None` where the upstream
-    /// has none, it is not text or larger than [`MAX_PEEK`], or it
-    /// could not be had. A proxy that has no upstream to ask (a test's)
-    /// answers `None`.
+    /// beside a file): what a request for `path` kept, while it is
+    /// fresh; else asked of the upstream once for all who peek at it
+    /// meanwhile, and kept nowhere. `None` where the upstream has none,
+    /// it is not text or larger than [`MAX_PEEK`], or it could not be
+    /// had. A proxy that has no upstream to ask (a test's) answers
+    /// `None`.
     fn peek<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Option<String>> {
         Box::pin(async { None })
     }

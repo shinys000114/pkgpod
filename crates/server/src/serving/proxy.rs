@@ -10,11 +10,18 @@
 //! `metadata_minutes`, with the validators it came with, and served as
 //! it was while the upstream is not there). Metadata is asked of the
 //! upstream, at paths under its base; a file may come from where that
-//! metadata says (npm's tarball URLs, cargo's `dl`, pypi's file links,
-//! on any http(s) host), checked against the digest it gives. Names in
-//! `exclude` are never asked for, so the names of your own packages are
-//! not looked up in a public registry. Downloads count by package and
-//! version, as for hosted repositories.
+//! metadata says (npm's tarball URLs, cargo's `dl`, pypi's file links),
+//! checked against the digest it gives. Names in `exclude` are never
+//! asked for, so the names of your own packages are not looked up in a
+//! public registry. Downloads count by package and version, as for
+//! hosted repositories.
+//!
+//! What a proxy asks its upstream goes through the server's fetch
+//! coordinator (one fetch of a path at a time, which the requests that
+//! want it follow) and the Egress: the upstream's host is reached at the
+//! reach of who set it, every other host a document or a redirect names
+//! at public reach, and the proxy's upstream secret goes to its
+//! upstream's own origin alone (see [`crate::fetch`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,9 +32,10 @@ use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_base::Digest;
-use pkgpod_base::addr::Address;
+use pkgpod_base::addr::{Address, HttpAddr, Use};
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
+use pkgpod_proto::fetch::{self, Answer, Fault, Follower, Key, Want};
 use pkgpod_proto::rules::{Doc, Failure, Made, Own, ProxyCx, ProxyRules};
 use serde_json::{Value, json};
 
@@ -72,16 +80,12 @@ async fn prepare(
     a: &mut Asked,
 ) -> std::result::Result<bool, Failed> {
     // A file there already needs nothing from the upstream.
-    if a.kind == CacheKind::File {
-        let have = {
-            let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
-            tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
-                .await
-                .map_err(|e| Error::Invalid(e.to_string()))??
-        };
-        if have.is_some_and(|h| h.kind == CacheKind::File) {
-            return Ok(true);
-        }
+    if a.kind == CacheKind::File
+        && kept_row(app, r, &a.path)
+            .await?
+            .is_some_and(|h| h.kind == CacheKind::File)
+    {
+        return Ok(true);
     }
     match rules(&r.format) {
         Some(rules) => {
@@ -136,18 +140,33 @@ impl ProxyCx for Cx<'_> {
 
     fn peek<'b>(&'b self, path: &'b str) -> futures_util::future::BoxFuture<'b, Option<String>> {
         Box::pin(async move {
-            // As a request for it is read ([`get`]): the same row, and
-            // the upstream not asked again for it while it is kept.
+            // What a request for it kept, while it needs no upstream;
+            // else asked of the upstream once for all who peek at it
+            // meanwhile, and kept nowhere.
             let rel = crate::serving::segments(path)?;
             let a = rules(&self.r.format)?.classify(&rel)?;
             let max = limit(self.r, &a).min(MAX_PEEK);
-            let Ok(Got::Row(row)) = get_up_to(self.app, self.r, self.up, &a, max).await else {
-                return None;
-            };
-            if row.size > MAX_PEEK {
-                return None;
+            let have = kept_row(self.app, self.r, &a.path).await.ok().flatten();
+            let now = pkgpod_base::now();
+            match have {
+                Some(row) if row.kind == CacheKind::Miss && now - row.fetched < self.up.ttl => {
+                    return None;
+                }
+                Some(row)
+                    if row.kind == CacheKind::File
+                        || (row.kind == CacheKind::Meta && now - row.fetched < self.up.ttl) =>
+                {
+                    if row.size > max {
+                        return None;
+                    }
+                    return String::from_utf8(read_bytes(self.r, &row).await?).ok();
+                }
+                _ => {}
             }
-            String::from_utf8(read_bytes(self.r, &row).await?).ok()
+            let from = fetch::From::Url(from_of(self.up, &a).ok()?);
+            let key = Key::get(self.r.id, self.up.generation, a.path);
+            let bytes = self.app.fetch.side(key, from, max).await.ok()??;
+            String::from_utf8(bytes.to_vec()).ok()
         })
     }
 }
@@ -205,21 +224,37 @@ fn hash_file(p: &std::path::Path, e: &Expect) -> std::io::Result<bool> {
 /// A proxy's settings.
 #[derive(Clone)]
 struct Upstream {
+    /// Its upstream's address, in its normal form (ending in `/`).
     base: String,
+    /// Its upstream's generation, read with it: what is fetched is kept
+    /// for it alone.
+    generation: i64,
     ttl: i64,
     max: u64,
     exclude: Vec<String>,
 }
 
 impl Upstream {
-    fn of(r: &RepoInfo) -> Result<Upstream> {
-        let base = r.setting_str("upstream").trim().to_string();
-        if !(base.starts_with("https://") || base.starts_with("http://")) {
-            return Err(Error::Invalid(format!(
-                "{}: its upstream is not an http(s) address",
-                r.name
-            )));
-        }
+    /// Proxy `r`'s upstream as it is now, read with its generation (so
+    /// that what is fetched from it is never kept for another), and its
+    /// other settings as `r` has them.
+    async fn of(app: &Arc<App>, r: &RepoInfo) -> std::result::Result<Upstream, Failed> {
+        let (app2, id) = (app.clone(), r.id);
+        let now = tokio::task::spawn_blocking(move || crate::fetch::upstream_now(&app2, id))
+            .await
+            .map_err(|e| Failed::new(Failure::Here, e.to_string()))??;
+        let Some(now) = now else {
+            return Err(Failed::new(
+                Failure::Nowhere,
+                format!("{} was deleted", r.name),
+            ));
+        };
+        let Some(base) = now.upstream else {
+            return Err(Failed::new(
+                Failure::Nowhere,
+                format!("{}: its upstream is not an http(s) address", r.name),
+            ));
+        };
         let n = |k: &str, d: i64| {
             r.settings
                 .get(k)
@@ -228,11 +263,8 @@ impl Upstream {
                 .max(0)
         };
         Ok(Upstream {
-            base: if base.ends_with('/') {
-                base
-            } else {
-                format!("{base}/")
-            },
+            base: base.to_string(),
+            generation: now.generation,
             ttl: n("metadata_minutes", 30) * 60,
             max: (n("max_mib", 0) as u64) << 20,
             exclude: r.setting_list("exclude"),
@@ -418,6 +450,17 @@ impl From<Error> for Failed {
 impl From<pkgpod_engine::Error> for Failed {
     fn from(e: pkgpod_engine::Error) -> Failed {
         Error::from(e).into()
+    }
+}
+
+/// What the fetch coordinator answered: the upstream's failure, or the
+/// server's (logged where it failed).
+impl From<Fault> for Failed {
+    fn from(f: Fault) -> Failed {
+        match f {
+            Fault::Upstream(kind, why) => Failed::new(kind, why),
+            Fault::Here(f) => Failed::new(Failure::Here, f.to_string()),
+        }
     }
 }
 
@@ -612,6 +655,34 @@ fn limit(r: &RepoInfo, a: &Asked) -> u64 {
     rules(&r.format).map_or_else(|| pkgpod_proto::rules::limit_of(a.kind), |x| x.limit(a))
 }
 
+/// What proxy `r` keeps at `path` from its upstream now.
+async fn kept_row(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    path: &str,
+) -> std::result::Result<Option<CacheRow>, Failed> {
+    let (app2, id, path) = (app.clone(), r.id, path.to_string());
+    let row = tokio::task::spawn_blocking(move || app2.engine.cache_row(id, &path))
+        .await
+        .map_err(|e| Failed::new(Failure::Here, e.to_string()))??;
+    Ok(row)
+}
+
+/// Where `a` is asked: the URL its upstream's metadata named, or its
+/// path under the upstream's base, read as a URL a document names
+/// (`Use::Named`): what is not one is asked nowhere.
+fn from_of(up: &Upstream, a: &Asked) -> std::result::Result<HttpAddr, Failed> {
+    let text = a
+        .url
+        .clone()
+        .unwrap_or_else(|| format!("{}{}", up.base, a.path));
+    match Address::parse(&text, Use::Named) {
+        Ok(Address::Http(h)) => Ok(h),
+        Ok(_) => Err(Failed::new(Failure::Nowhere, "not an http(s) address")),
+        Err(e) => Err(Failed::new(Failure::Nowhere, format!("a URL to ask: {e}"))),
+    }
+}
+
 /// The cache row for `a`, fetched from the upstream when it is not
 /// there (or, for metadata, too old), at most as large as its format's
 /// rules say ([`limit`]): past that the fetch fails, and nothing is
@@ -622,76 +693,80 @@ async fn get(
     up: &Upstream,
     a: &Asked,
 ) -> std::result::Result<Got, Failed> {
-    get_up_to(app, r, up, a, limit(r, a)).await
-}
-
-/// [`get`], of at most `max` bytes fetched.
-async fn get_up_to(
-    app: &Arc<App>,
-    r: &RepoInfo,
-    up: &Upstream,
-    a: &Asked,
-    max: u64,
-) -> std::result::Result<Got, Failed> {
-    let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
-    let have = tokio::task::spawn_blocking(move || app2.engine.cache_get(&name, &path))
-        .await
-        .map_err(|e| Error::Invalid(e.to_string()))??;
-    let now = pkgpod_base::now();
-    if let Some(row) = &have {
-        let fresh = now - row.fetched < up.ttl;
-        match row.kind {
-            CacheKind::File if fresh || !renews(r, row) => {
-                return Ok(Got::Row(Box::new(row.clone())));
-            }
-            CacheKind::Meta if fresh => return Ok(Got::Row(Box::new(row.clone()))),
-            CacheKind::Miss if fresh => return Ok(Got::Missing),
-            _ => {}
-        }
-    }
-    let stale = have.clone().filter(|row| renews(r, row));
-    if let Some(row) = &stale
-        && is_quiet(&r.name, &a.path)
-    {
-        return Ok(Got::Row(Box::new(row.clone())));
-    }
-    let url = a
-        .url
-        .clone()
-        .unwrap_or_else(|| format!("{}{}", up.base, a.path));
-    let mut req = client().get(&url);
+    let from = from_of(up, a)?;
+    let mut want = Want::new(
+        Key::get(r.id, up.generation, a.path.clone()),
+        a.kind,
+        fetch::From::Url(from),
+        limit(r, a),
+    );
+    want.renewable = file_server(&r.format);
+    want.ttl = up.ttl;
+    want.have = kept_row(app, r, &a.path).await?;
     // What to ask the upstream for a document in, as the format's
     // rules say (pypi's JSON).
-    if let Some(a) = rules(&r.format).and_then(|x| x.accept(a)) {
-        req = req.header(header::ACCEPT, a);
-    }
-    if let Some(row) = &stale {
-        if !row.etag.is_empty() {
-            req = req.header(header::IF_NONE_MATCH, &row.etag);
-        }
-        if !row.last_modified.is_empty() {
-            req = req.header(header::IF_MODIFIED_SINCE, &row.last_modified);
-        }
-    }
-    let sent = match &stale {
-        // A copy to serve: not waited for long (what comes later is
-        // still kept).
-        Some(row) => {
-            let (app2, r2, up2, a2) = (app.clone(), r.clone(), up.clone(), a.clone());
-            let (have2, url2) = (have.clone(), url.clone());
-            let then = move |sent: reqwest::Result<reqwest::Response>| async move {
-                let answered = answered(&sent);
-                let _ = got(&app2, &r2, &up2, &a2, have2, &url2, sent, now, max).await;
-                answered
-            };
-            match waited(&r.name, &a.path, req.send(), then).await {
-                Some(sent) => sent,
-                None => return Ok(Got::Row(Box::new(row.clone()))),
+    want.accept = rules(&r.format).and_then(|x| x.accept(a));
+    want.expect = a.expect.clone();
+    // A file server's directory without its slash is moved, for the
+    // client to follow.
+    want.moves = file_server(&r.format) && a.kind == CacheKind::Meta;
+    want.name = a.name.clone();
+    want.version = a.version.clone();
+    match app.fetch.lookup(want).await {
+        Answer::Fresh(row) | Answer::Stale(row) => Ok(Got::Row(Box::new(row))),
+        Answer::Stream(f) => {
+            let row = whole(a, f).await?;
+            if up.max > 0 {
+                let (app2, name, max) = (app.clone(), r.name.clone(), up.max);
+                let _ =
+                    tokio::task::spawn_blocking(move || app2.engine.cache_shrink(&name, max)).await;
             }
+            Ok(Got::Row(Box::new(row)))
         }
-        None => req.send().await,
-    };
-    got(app, r, up, a, have, &url, sent, now, max).await
+        Answer::Missing => Ok(Got::Missing),
+        Answer::Moved(to) => Ok(Got::Moved(to)),
+        Answer::Failed(f) => Err(f.into()),
+    }
+}
+
+/// A file the coordinator fetches for `a`, followed to its end: its
+/// row, as it is served from the store (its bytes are there once its
+/// follower ends cleanly, kept or not: a later fetch's row kept first,
+/// or its upstream changed meanwhile, as it was asked of the old one).
+async fn whole(a: &Asked, f: Follower) -> std::result::Result<CacheRow, Failed> {
+    use futures_util::StreamExt;
+    use sha2::Digest as _;
+    let (content_type, etag, last_modified) = (
+        f.content_type.clone(),
+        f.etag.clone(),
+        f.last_modified.clone(),
+    );
+    let mut body = f.body();
+    let mut sha = sha2::Sha256::new();
+    let mut size = 0u64;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| match crate::fetch::Broken::of(&e) {
+            Some(f) => Failed::from(f.clone()),
+            None => Failed::new(Failure::Unanswered, e.to_string()),
+        })?;
+        sha.update(&chunk);
+        size += chunk.len() as u64;
+    }
+    let now = pkgpod_base::now();
+    Ok(CacheRow {
+        path: a.path.clone(),
+        kind: a.kind,
+        sha256: Some(Digest(sha.finalize().into())),
+        size,
+        content_type,
+        etag,
+        last_modified,
+        fetched: now,
+        used: now,
+        pinned: false,
+        name: a.name.clone(),
+        version: a.version.clone(),
+    })
 }
 
 /// What the upstream sent for `a` at `url` (`have`: what was kept),
@@ -861,7 +936,7 @@ pub enum Has {
 /// Whether the upstream has package `name` (for groups): its metadata,
 /// as cached; never asked for an excluded name.
 pub async fn has_name(app: &Arc<App>, m: &Served, name: &str) -> Has {
-    let up = match Upstream::of(&m.repo) {
+    let up = match Upstream::of(app, &m.repo).await {
         Ok(u) => u,
         Err(e) => return Has::Failed(e.to_string()),
     };
@@ -968,9 +1043,9 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let Some(mut a) = own.and_then(|own| own.classify(view.unwrap_or(&at.rel))) else {
         return lost();
     };
-    let up = match Upstream::of(&r) {
+    let up = match Upstream::of(&app, &r).await {
         Ok(u) => u,
-        Err(e) => return upstream_failed(&r.name, Failure::Nowhere, &e.to_string()),
+        Err(e) => return e.answer(&r.name),
     };
     if up.excluded(&a.name) {
         return lost();
@@ -1055,7 +1130,14 @@ const REFUSED_PATH: &str = "not a path: '.', '..', a NUL, a backslash or bytes n
 /// Fetches what `paths` name now (as a client asking would), so they are
 /// there when the upstream is not; returns what each came to.
 pub async fn prefetch(app: &Arc<App>, r: &RepoInfo, paths: &[String]) -> Result<Vec<Value>> {
-    let up = Upstream::of(r)?;
+    let up = match Upstream::of(app, r).await {
+        Ok(up) => up,
+        // Nothing to ask (deleted, or no address): each path says so.
+        Err(e) => {
+            let failed = |p: &String| json!({"path": p, "state": format!("failed: {e}")});
+            return Ok(paths.iter().map(failed).collect());
+        }
+    };
     let mut out = Vec::new();
     for p in paths {
         // As a request's path is read: an encoded slash separates, and
@@ -1123,9 +1205,9 @@ pub fn row_json(r: &CacheRow) -> Value {
 /// keep the client waiting until it is all here.
 async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
     let r = at.served.repo.clone();
-    let up = match Upstream::of(&r) {
+    let up = match Upstream::of(&app, &r).await {
         Ok(u) => u,
-        Err(e) => return upstream_failed(&r.name, Failure::Nowhere, &e.to_string()),
+        Err(e) => return e.answer(&r.name),
     };
     let head = req.method() == Method::HEAD;
     if at.rel.is_empty() || at.raw_path.ends_with('/') {
@@ -1915,7 +1997,9 @@ pub(crate) async fn group_entries(
     m: &Served,
     rel: &[String],
 ) -> std::result::Result<Option<Vec<crate::serving::ListEntry>>, String> {
-    let up = Upstream::of(&m.repo).map_err(|e| e.to_string())?;
+    let up = Upstream::of(app, &m.repo)
+        .await
+        .map_err(|e| e.to_string())?;
     match files_entries(app, &m.repo, &up, rel).await {
         Ok(es) => Ok(Some(es)),
         Err(Listed::Missing) => Ok(None),
@@ -2739,6 +2823,7 @@ pub(crate) mod tests {
         assert!(classify("go", &v(&["@v", "list"])).is_none());
         let up = Upstream {
             base: String::new(),
+            generation: 0,
             ttl: 0,
             max: 0,
             exclude: v(&["example.com/internal/*", "corp.example/x"]),
@@ -3133,7 +3218,7 @@ pub(crate) mod tests {
                     "the upstream answered 503 Service Unavailable for {up}acme"
                 )),
                 said(&format!(
-                    "{up}hello/-/hello-1.0.0.tgz: its digest is not the one the upstream's metadata gives (SHA-1 or integrity)"
+                    "{up}hello/-/hello-1.0.0.tgz: its digest is not the one the upstream's metadata gives"
                 )),
                 said("the upstream's document is not JSON"),
             ]
@@ -3151,7 +3236,9 @@ pub(crate) mod tests {
         (d, app)
     }
 
-    /// A public proxy `name` of `upstream`, whose metadata is old at once.
+    /// A public proxy `name` of `upstream`, whose metadata is old at once,
+    /// made by a server admin (its upstream, a stub on the loopback, is
+    /// reached).
     pub(crate) fn proxy_repo(app: &App, name: &str, format: &str, upstream: &str) -> RepoInfo {
         let n = pkgpod_engine::NewRepo {
             name: name.into(),
@@ -3160,7 +3247,9 @@ pub(crate) mod tests {
             storage: None,
             settings: json!({"upstream": upstream, "metadata_minutes": 0, "visibility": "public"}),
         };
-        app.engine.create_repo(n, "test").unwrap()
+        app.engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap()
     }
 
     /// A stand-in upstream at the address returned: `answer` writes the
@@ -3277,19 +3366,20 @@ pub(crate) mod tests {
     }
 
     /// A document is fetched up to [`MAX_META`], not a file's 4 GiB: one
-    /// whose length says more is not read, and its proxy answers 502
-    /// (logged as what cannot be used) and keeps the copy it had.
+    /// whose length says more is not read, nothing is kept, and its proxy
+    /// answers as when its upstream could not be asked: 502 (logged as
+    /// what cannot be used), or the copy it had, as it was.
     #[tokio::test(flavor = "multi_thread")]
     async fn caps_a_proxy_s_metadata_past_256_mib_is_not_read() {
         use pkgpod_proto::rules::MAX_META;
         let (_d, app) = app();
         let up = stub(|n, path, c| {
             use std::io::Write;
-            if path != "/hello" {
+            if path != "/hello" && path != "/acme" {
                 return reply(c, "404 Not Found", b"");
             }
-            if n == 1 {
-                let doc = json!({"name": "hello", "versions": {}});
+            if n == 1 && path == "/acme" {
+                let doc = json!({"name": "acme", "versions": {}});
                 return reply(c, "200 OK", doc.to_string().as_bytes());
             }
             let head = format!(
@@ -3299,11 +3389,14 @@ pub(crate) mod tests {
             let _ = c.write_all(head.as_bytes());
         });
         proxy_repo(&app, "capmeta", "npm", &up);
-        assert_eq!(get(&app, "/capmeta/hello").await.0, 200);
-        let kept = app.engine.cache_get("capmeta", "hello").unwrap().unwrap();
         assert_eq!(get(&app, "/capmeta/hello").await.0, 502);
         assert!(logged("capmeta", Failure::Unusable));
-        let now = app.engine.cache_get("capmeta", "hello").unwrap().unwrap();
+        assert!(app.engine.cache_get("capmeta", "hello").unwrap().is_none());
+        assert_eq!(get(&app, "/capmeta/acme").await.0, 200);
+        let kept = app.engine.cache_get("capmeta", "acme").unwrap().unwrap();
+        let (st, body) = get(&app, "/capmeta/acme").await;
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+        let now = app.engine.cache_get("capmeta", "acme").unwrap().unwrap();
         assert_eq!((now.sha256, now.fetched), (kept.sha256, kept.fetched));
     }
 
@@ -3359,14 +3452,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// A maven proxy reads the `.sha1` beside a file as a request for it
-    /// reads it, up to 4 KiB: kept, so that a request for it then asks
-    /// the upstream nothing. 4 KiB that names another digest refuses the
-    /// file; one larger, its length not said, is read no further and
-    /// kept nowhere, and the file is fetched as it comes, as where the
-    /// upstream has no `.sha1` (a request for it is the proxy's 502).
+    /// A maven proxy peeks at the `.sha1` beside a file up to 4 KiB, by a
+    /// side fetch that keeps it nowhere (a request for it asks the
+    /// upstream as any), or from what a request for it kept. 4 KiB that
+    /// names another digest refuses the file; one larger, its length not
+    /// said, is read no further, and the file is fetched as it comes, as
+    /// where the upstream has no `.sha1` (a request for it is the proxy's
+    /// 502).
     #[tokio::test(flavor = "multi_thread")]
-    async fn caps_a_maven_sha1_is_peeked_up_to_4_kib_through_the_cache() {
+    async fn caps_a_maven_sha1_is_peeked_up_to_4_kib_by_a_side_fetch() {
         use sha1::Digest as _;
         let (_d, app) = app();
         let jar = b"hello jar".to_vec();
@@ -3401,12 +3495,20 @@ pub(crate) mod tests {
         proxy_repo(&app, "capsha", "maven", &up);
         let p = |a: &str, ext: &str| format!("org/acme/{a}/1.0.0/{a}-1.0.0.{ext}");
         let at = |a: &str, ext: &str| format!("/capsha/{}", p(a, ext));
+        let times = |path: String| {
+            let asked = asked.lock().unwrap();
+            asked.iter().filter(|p| **p == format!("/{path}")).count()
+        };
         assert_eq!(get(&app, &at("good", "jar")).await, (200, jar.clone()));
         let kept = app.engine.cache_get("capsha", &p("good", "jar.sha1"));
-        assert_eq!(kept.unwrap().unwrap().kind, CacheKind::File);
-        let n = asked.lock().unwrap().len();
+        assert!(kept.unwrap().is_none(), "the .sha1 peeked at is kept");
+        assert_eq!(times(p("good", "jar.sha1")), 1);
         assert_eq!(get(&app, &at("good", "jar.sha1")).await.0, 200);
-        assert_eq!(asked.lock().unwrap().len(), n, "asked again");
+        assert_eq!(times(p("good", "jar.sha1")), 2);
+        // Kept by a request for it: read from there.
+        assert_eq!(get(&app, &at("kept", "jar.sha1")).await.0, 200);
+        assert_eq!(get(&app, &at("kept", "jar")).await.0, 502);
+        assert_eq!(times(p("kept", "jar.sha1")), 1);
         assert_eq!(get(&app, &at("fit", "jar")).await.0, 502);
         assert_eq!(get(&app, &at("big", "jar")).await, (200, jar.clone()));
         let big = app.engine.cache_get("capsha", &p("big", "jar.sha1"));
@@ -3476,56 +3578,73 @@ pub(crate) mod tests {
         }
     }
 
-    /// A late answer is not kept over one that a request made after it
-    /// kept first (a node lagging behind a balancer): what is served then
-    /// is the newer one, also when it was kept in the second the late
-    /// one was asked in.
+    /// Requests for a document while the upstream is asked for it again
+    /// follow that one fetch, the upstream asked once for them all: each
+    /// is served what is kept once it waited a few seconds, one after the
+    /// first timed out at once, without asking; and the late answer is
+    /// kept. (Which answer wins where two fetches race is the order they
+    /// were sent in: the coordinator's table, C4 and C5.)
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_late_answer_does_not_replace_a_newer_one() {
-        for (name, gap) in [("late-race", 2000), ("late-race-same", 100)] {
-            let (_d, app) = app();
-            let answered = Arc::new(Mutex::new(false));
-            let answered2 = answered.clone();
-            let up = stub(move |n, path, c| {
-                if path != "/example.com/m/@v/list" {
-                    return reply(c, "404 Not Found", b"");
-                }
-                match n {
-                    1 => reply(c, "200 OK", b"v1.0.0\n"),
-                    2 => {
-                        std::thread::sleep(Duration::from_secs(8));
-                        reply(c, "200 OK", b"OLD-A\n");
-                        *answered2.lock().unwrap() = true;
-                    }
-                    3 => reply(c, "200 OK", b"NEW-B\n"),
-                    // Not there: what is kept is served.
-                    _ => reply(c, "503 Service Unavailable", b""),
-                }
-            });
-            proxy_repo(&app, name, "go", &up);
-            let path = format!("/{name}/example.com/m/@v/list");
-            assert_eq!(get(&app, &path).await.1, b"v1.0.0\n");
-            // A is asked early in a second after the first was kept.
-            let ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_millis();
-            tokio::time::sleep(Duration::from_millis(1050 - ms as u64)).await;
-            let (app2, path2) = (app.clone(), path.clone());
-            let a = tokio::spawn(async move { get(&app2, &path2).await });
-            tokio::time::sleep(Duration::from_millis(gap)).await;
-            assert_eq!(get(&app, &path).await.1, b"NEW-B\n", "{name}");
-            assert_eq!(a.await.unwrap().1, b"v1.0.0\n", "{name}");
-            let t = std::time::Instant::now();
-            while !*answered.lock().unwrap() || holds(name) {
-                assert!(
-                    t.elapsed() < Duration::from_secs(20),
-                    "{name}: no late answer"
-                );
-                tokio::time::sleep(Duration::from_millis(100)).await;
+    async fn meta_fetch_requests_meanwhile_follow_one_late_fetch() {
+        use std::time::Instant;
+        let (_d, app) = app();
+        let answered = Arc::new(Mutex::new(false));
+        let answered2 = answered.clone();
+        let up = stub(move |n, path, c| {
+            if path != "/example.com/m/@v/list" {
+                return reply(c, "404 Not Found", b"");
             }
-            assert_eq!(get(&app, &path).await, (200, b"NEW-B\n".to_vec()), "{name}");
+            match n {
+                1 => reply(c, "200 OK", b"v1.0.0\n"),
+                2 => {
+                    std::thread::sleep(Duration::from_secs(8));
+                    reply(c, "200 OK", b"v1.1.0\n");
+                    *answered2.lock().unwrap() = true;
+                }
+                _ => reply(c, "200 OK", b"v1.2.0\n"),
+            }
+        });
+        let name = "late-follow";
+        proxy_repo(&app, name, "go", &up);
+        let path = format!("/{name}/example.com/m/@v/list");
+        assert_eq!(get(&app, &path).await.1, b"v1.0.0\n");
+        let asked = |app: &Arc<App>, path: &String| {
+            let (app, path) = (app.clone(), path.clone());
+            tokio::spawn(async move {
+                let t = Instant::now();
+                (get(&app, &path).await, t.elapsed())
+            })
+        };
+        let t = Instant::now();
+        let a = asked(&app, &path);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let b = asked(&app, &path);
+        for (who, r) in [("a", a), ("b", b)] {
+            let ((st, body), took) = r.await.unwrap();
+            assert_eq!((st, body.as_slice()), (200, &b"v1.0.0\n"[..]), "{who}");
+            assert!(took < Duration::from_secs(7), "{who}: {took:?}");
         }
+        // The fetch known slow: served at once, nothing asked.
+        let ((st, body), took) = asked(&app, &path).await.unwrap();
+        assert_eq!((st, body.as_slice()), (200, &b"v1.0.0\n"[..]));
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(t.elapsed() < Duration::from_secs(8), "answered late");
+        while !*answered.lock().unwrap() {
+            assert!(t.elapsed() < Duration::from_secs(20), "no late answer");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Kept, once it landed; the upstream asked once in all for it.
+        let late = Some(Digest::of(b"v1.1.0\n"));
+        let at = "example.com/m/@v/list";
+        while app.engine.cache_get(name, at).unwrap().unwrap().sha256 != late {
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "the late answer not kept"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Asked again (its metadata is old at once): the upstream answers.
+        assert_eq!(get(&app, &path).await, (200, b"v1.2.0\n".to_vec()));
     }
 
     /// A late answer whose body is slow to come holds its path a minute

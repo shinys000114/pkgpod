@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The coordinator's backend in the server: proxies' rows in the
+//! engine, their files in their stores, and their upstreams asked
+//! through the Egress.
+//!
+//! A proxy's URLs are asked through an Egress client held to the reach
+//! of who set its upstream (`addr_trusted`): internal addresses for the
+//! upstream's own host only where a server admin set it; every other
+//! host, one its documents or redirects name, at public reach (and what
+//! `upstream_allow` lists). One is kept for each proxy and generation of
+//! its upstream, made again when the server's egress settings or the
+//! trust change, and asks nothing once the upstream changed. The
+//! proxy's upstream secret goes to its upstream's own origin only: not
+//! to another host a document names, and a redirect to another origin
+//! drops it.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use futures_util::{StreamExt, TryStreamExt};
+use http::{HeaderValue, header};
+use pkgpod_base::addr::{Address, HttpAddr, Use};
+use pkgpod_base::store::Store;
+use pkgpod_engine::cache::{CacheRow, Commit};
+use pkgpod_net::{Client, Egress, Options, Reach, Scope};
+use pkgpod_proto::Failed;
+use pkgpod_proto::fetch::{Fault, UpError, UpRequest, UpResponse, Upstream};
+use pkgpod_proto::rules::BoxFuture;
+use rusqlite::OptionalExtension;
+
+use super::{Backend, Coordinator, Kept, SystemClock};
+use crate::App;
+use crate::auth::seal::Secret;
+
+/// How long a connection to an upstream may take to open, and a read
+/// may wait for more of its answer.
+const CONNECT: Duration = Duration::from_secs(10);
+const READ: Duration = Duration::from_secs(60);
+
+impl Coordinator {
+    /// The server's coordinator: it keeps what proxies of `app` fetch,
+    /// its seqs after `last`, the latest of the rows kept.
+    pub(crate) fn wired(app: Weak<App>, last: i64) -> Coordinator {
+        let backend = Wired {
+            app,
+            names: Mutex::new(HashMap::new()),
+        };
+        Coordinator::build(Arc::new(backend), Arc::new(SystemClock), last)
+    }
+}
+
+/// A proxy's upstream as it is now.
+pub(crate) struct Now {
+    pub(crate) name: String,
+    /// Its upstream generation.
+    pub(crate) generation: i64,
+    /// Its upstream (an OCI proxy's registry's root): none where it is
+    /// not an address a proxy asks.
+    pub(crate) upstream: Option<HttpAddr>,
+    /// A server admin set it last: its host may be internal.
+    pub(crate) trusted: bool,
+}
+
+impl Now {
+    /// What its upstream's host is fetched at: its own reach, and every
+    /// other host's public.
+    fn scope(&self, upstream: &HttpAddr) -> Scope {
+        let reach = if self.trusted {
+            Reach::Internal
+        } else {
+            Reach::Public
+        };
+        Scope::of(upstream.host(), reach)
+    }
+}
+
+/// Proxy `repo`'s upstream as it is now, read in one go with its
+/// generation and trust (none where there is no such repository).
+pub(crate) fn upstream_now(app: &App, repo: i64) -> crate::Result<Option<Now>> {
+    let row: Option<(String, String, i64, bool, String)> = app.db.read(|c| {
+        c.query_row(
+            "SELECT name, format, upstream_gen, addr_trusted, settings FROM repos WHERE id = ?1",
+            [repo],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+    })?;
+    let Some((name, format, generation, trusted, settings)) = row else {
+        return Ok(None);
+    };
+    let settings: serde_json::Value = serde_json::from_str(&settings).unwrap_or_default();
+    let text = settings["upstream"].as_str().unwrap_or("");
+    let upstream = match Address::parse(text, Use::ProxyUpstream { format: &format }) {
+        Ok(Address::Http(a)) => Some(a),
+        Ok(Address::Registry(r)) => Some(r.root().clone()),
+        _ => None,
+    };
+    Ok(Some(Now {
+        name,
+        generation,
+        upstream,
+        trusted,
+    }))
+}
+
+/// The server's side of the coordinator.
+struct Wired {
+    app: Weak<App>,
+    /// Proxies' names by id, as their upstreams were last made: for the
+    /// log, which may not wait for the database.
+    names: Mutex<HashMap<i64, String>>,
+}
+
+/// The server's failure `e` as a fetch is told it (logged here).
+fn failed(e: impl Into<crate::Error>) -> Failed {
+    let e = e.into();
+    tracing::error!("a proxy's fetch: {e}");
+    Failed {
+        full: e.status() == http::StatusCode::INSUFFICIENT_STORAGE,
+    }
+}
+
+impl Wired {
+    fn app(&self) -> Result<Arc<App>, Failed> {
+        self.app.upgrade().ok_or(Failed { full: false })
+    }
+}
+
+fn kept(c: Commit) -> Kept {
+    match c {
+        Commit::Kept => Kept::Kept,
+        Commit::Newer => Kept::Newer,
+        Commit::Stale => Kept::Changed,
+    }
+}
+
+impl Backend for Wired {
+    fn last_seq(&self) -> Result<i64, Failed> {
+        self.app()?.engine.cache_last_seq().map_err(failed)
+    }
+
+    fn generation(&self, repo: i64) -> Result<Option<i64>, Failed> {
+        match self.app()?.engine.upstream_gen(repo) {
+            Ok(g) => Ok(Some(g)),
+            Err(pkgpod_engine::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(failed(e)),
+        }
+    }
+
+    fn row(&self, repo: i64, path: &str) -> Result<Option<CacheRow>, Failed> {
+        self.app()?.engine.cache_row(repo, path).map_err(failed)
+    }
+
+    fn store(&self, repo: i64) -> Result<Store, Failed> {
+        let app = self.app()?;
+        let name: Option<String> = app
+            .db
+            .read(|c| {
+                c.query_row("SELECT name FROM repos WHERE id = ?1", [repo], |r| r.get(0))
+                    .optional()
+            })
+            .map_err(failed)?;
+        let name = name.ok_or(Failed { full: false })?;
+        Ok(app.engine.repo(&name).map_err(failed)?.store())
+    }
+
+    fn commit(
+        &self,
+        repo: i64,
+        generation: i64,
+        seq: i64,
+        rows: &[CacheRow],
+    ) -> Result<Kept, Failed> {
+        let Some((row, also)) = rows.split_first() else {
+            return Ok(Kept::Kept);
+        };
+        let app = self.app()?;
+        let c = app
+            .engine
+            .cache_commit(repo, generation, seq, row, also)
+            .map_err(failed)?;
+        Ok(kept(c))
+    }
+
+    fn renew(
+        &self,
+        repo: i64,
+        generation: i64,
+        seq: i64,
+        path: &str,
+        validated: Option<&pkgpod_base::Digest>,
+        fetched: i64,
+    ) -> Result<Kept, Failed> {
+        let app = self.app()?;
+        let c = app
+            .engine
+            .cache_renew(repo, generation, seq, path, validated, fetched)
+            .map_err(failed)?;
+        Ok(kept(c))
+    }
+
+    fn upstream(&self, repo: i64, generation: i64) -> Result<Arc<dyn Upstream>, Fault> {
+        let app = self.app().map_err(Fault::Here)?;
+        if let Ok(Some(now)) = upstream_now(&app, repo) {
+            let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+            names.insert(repo, now.name);
+        }
+        Ok(Arc::new(ProxyUpstream {
+            app: self.app.clone(),
+            repo,
+            generation,
+            made: Arc::new(Mutex::new(None)),
+        }))
+    }
+
+    fn name(&self, repo: i64) -> String {
+        let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        names
+            .get(&repo)
+            .cloned()
+            .unwrap_or_else(|| format!("proxy {repo}"))
+    }
+}
+
+/// What a proxy's URLs are asked through, for one generation of its
+/// upstream (see the module's words).
+struct ProxyUpstream {
+    app: Weak<App>,
+    repo: i64,
+    generation: i64,
+    made: Arc<Mutex<Option<Made>>>,
+}
+
+/// A client made, and of what.
+struct Made {
+    /// The Egress's generation ([`App::egress_now`]).
+    egress: u64,
+    scope: Scope,
+    client: Client,
+}
+
+/// The client of `scope` from `egress` (of generation `g`): the one made
+/// before, where it is of both.
+fn client_of(
+    made: &Mutex<Option<Made>>,
+    (g, egress): (u64, Arc<Egress>),
+    scope: Scope,
+) -> Result<Client, UpError> {
+    let mut m = made.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(x) = &*m
+        && x.egress == g
+        && x.scope == scope
+    {
+        return Ok(x.client.clone());
+    }
+    let opts = Options::new(format!("pkgpod/{}", pkgpod_base::version()))
+        .connect_timeout(CONNECT)
+        .read_timeout(READ);
+    let client = egress
+        .client(scope.clone(), &opts)
+        .map_err(|e| UpError::Refused(format!("an HTTP client: {e}")))?;
+    *m = Some(Made {
+        egress: g,
+        scope,
+        client: client.clone(),
+    });
+    Ok(client)
+}
+
+/// `e` and what it says came under it, without the URL (the caller
+/// names it).
+fn words(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut s = e.to_string();
+    let mut under = std::error::Error::source(&e);
+    while let Some(x) = under {
+        s.push_str(": ");
+        s.push_str(&x.to_string());
+        under = x.source();
+    }
+    s
+}
+
+/// An HTTP client's error as the coordinator is told it: refused where
+/// the Egress refused where it went.
+fn up_error(e: reqwest::Error) -> UpError {
+    if let Some(r) = pkgpod_net::refused(&e) {
+        return UpError::Refused(r.to_string());
+    }
+    if e.is_timeout() {
+        return UpError::Timeout;
+    }
+    UpError::Unreachable(words(e))
+}
+
+impl Upstream for ProxyUpstream {
+    fn send(&self, req: UpRequest) -> BoxFuture<'static, Result<UpResponse, UpError>> {
+        let (app, repo, generation, made) = (
+            self.app.clone(),
+            self.repo,
+            self.generation,
+            self.made.clone(),
+        );
+        Box::pin(async move {
+            let addr = match Address::parse(&req.url, Use::Named) {
+                Ok(Address::Http(a)) => a,
+                Ok(_) => return Err(UpError::Refused("not an http(s) address".into())),
+                Err(e) => return Err(UpError::Refused(e.to_string())),
+            };
+            let app = app
+                .upgrade()
+                .ok_or_else(|| UpError::Refused("the server is stopping".into()))?;
+            // The proxy as it is now, and its secret for its upstream's
+            // origin, read off the request's thread.
+            let read = app.clone();
+            let now = tokio::task::spawn_blocking(move || {
+                let Some(now) = upstream_now(&read, repo)? else {
+                    return Ok(None);
+                };
+                let secret = match &now.upstream {
+                    Some(u) if now.generation == generation => {
+                        read.upstream_secret(repo, &u.origin())?
+                    }
+                    _ => None,
+                };
+                Ok::<_, crate::Error>(Some((now, secret)))
+            })
+            .await
+            .map_err(|e| UpError::Refused(format!("the server: {e}")))?
+            .map_err(|e| UpError::Refused(format!("the proxy's upstream: {e}")))?;
+            let changed = || UpError::Refused("the upstream changed; ask again".into());
+            let Some((now, secret)) = now else {
+                return Err(UpError::Refused("the proxy is gone".into()));
+            };
+            if now.generation != generation {
+                return Err(changed());
+            }
+            let Some(upstream) = &now.upstream else {
+                return Err(UpError::Refused(
+                    "its upstream is not an address to ask".into(),
+                ));
+            };
+            let client = client_of(&made, app.egress_now(), now.scope(upstream))?;
+            let mut rb = client
+                .request(req.verb.method(), &addr)
+                .map_err(|e| UpError::Refused(e.to_string()))?
+                .headers(req.headers);
+            if let Some(s) = secret.filter(|_| addr.origin() == upstream.origin()) {
+                rb = rb.header(header::AUTHORIZATION, authorization(&s)?);
+            }
+            let resp = rb.send().await.map_err(up_error)?;
+            let final_url = if *resp.url() == addr.url() {
+                req.url
+            } else {
+                resp.url().to_string()
+            };
+            Ok(UpResponse {
+                status: resp.status(),
+                headers: resp.headers().clone(),
+                final_url,
+                body: resp
+                    .bytes_stream()
+                    .map_err(|e| UpError::Cut(words(e)))
+                    .boxed(),
+            })
+        })
+    }
+}
+
+/// The `Authorization` of secret `s`, marked sensitive (never logged).
+fn authorization(s: &Secret) -> Result<HeaderValue, UpError> {
+    let mut v = HeaderValue::from_str(&s.authorization())
+        .map_err(|_| UpError::Refused("its upstream secret is no header value".into()))?;
+    v.set_sensitive(true);
+    Ok(v)
+}
