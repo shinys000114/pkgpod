@@ -33,8 +33,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use pkgpod_base::Digest;
+use pkgpod_base::addr::Use;
 use pkgpod_engine::format::{OpSpec, PublishCx};
-use pkgpod_engine::settings::Field;
+use pkgpod_engine::settings::{Addresses, Field};
 use pkgpod_engine::tree::{Edit, Entry};
 use pkgpod_engine::{Cx, Error, Format, Item, Kind, Result, Upload};
 use pkgpod_proto::tree::TreeRules;
@@ -611,11 +612,10 @@ impl Format for Rpm {
         &[Kind::Hosted, Kind::Mirror]
     }
 
-    fn check_settings(&self, kind: Kind, settings: &Value) -> Result<()> {
+    fn check_settings(&self, kind: Kind, settings: &Value, _: &Addresses) -> Result<()> {
         if kind != Kind::Mirror {
             return Ok(());
         }
-        pkgpod_engine::settings::check_mirror_source(settings)?;
         for r in settings["repos"].as_array().into_iter().flatten() {
             let r = r.as_str().unwrap_or("").trim_matches('/');
             if r.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
@@ -630,9 +630,9 @@ impl Format for Rpm {
     fn settings(&self, kind: Kind) -> Vec<Field> {
         if kind == Kind::Mirror {
             let mut v = vec![
-                Field::text(
+                Field::address(
                     "source",
-                    "",
+                    Use::MirrorSource { format: "rpm" },
                     "The upstream: http(s)://host/rocky/9/ (its repositories below are followed through their repodata: packages and metadata) or rsync://host/module/path/ (the whole tree, installer images too).",
                 ),
                 Field::list(

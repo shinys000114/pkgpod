@@ -762,6 +762,53 @@ fn imports_from_addresses_with_secrets_are_refused() {
     assert!(s.json(&["jobs"]).as_array().unwrap().is_empty());
 }
 
+/// A deb mirror of a directory on the server: its source, written
+/// `file:///` in any case, is kept as the directory's path, which the
+/// sync reads as an http source is (by its Release files). Setting one
+/// is for server admins, however it is written.
+#[test]
+fn addr_setting_deb_mirror_of_a_directory() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    key(&s, "main");
+    public_deb(&s, "old", "name=focal components=main suite=stable");
+    upload_deb(&s, "old", "one", "1.0", "amd64", "-s dists=focal");
+    let spec = format!("m1 deb mirror source={} dists=focal", s.url("/old/"));
+    s.add_repo(&format!("{spec} visibility=public"));
+    s.pkgpod("sync m1 --wait");
+    let tree = s.dir.path().join("data/storages/main/trees/m1");
+    let src = format!("source=FILE://{}", tree.display());
+    let m2 = [
+        "repo", "create", "m2", "-f", "deb", "-k", "mirror", "-s", &src,
+    ];
+    let e = s.cli(&m2).unwrap_err();
+    assert!(e.contains("needs the dists"), "{e}");
+    let more = ["-s", "dists=focal", "-s", "visibility=public"];
+    s.cli(&[&m2[..], &more[..]].concat()).unwrap();
+    let shown = s.json(&["repo", "show", "m2"]);
+    let kept = format!("{}/", tree.display());
+    assert_eq!(shown["settings"]["source"], kept.as_str(), "{shown}");
+    let out = s.pkgpod("sync m2 --wait");
+    assert!(out.contains("ok"), "{out}");
+    let release = |r: &str| get(&s.url(&format!("/{r}/dists/focal/Release")), None);
+    assert_eq!(release("m2").0, 200);
+    assert_eq!(release("m2"), release("m1"));
+    let pool = s.url("/m2/pool/main/o/one/one_1.0_amd64.deb");
+    assert_eq!(get(&pool, None).0, 200);
+    // A repository's admin may not set one, written any way.
+    s.add_user("w", &[("m1", "admin")]);
+    let w = As::User("w", "w-password");
+    for src in ["FILE:///etc/", "file:///etc", "/etc", " /etc/ "] {
+        let body = json!({"settings": {"source": src}});
+        let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/m1", w, body);
+        assert_eq!(st, 403, "{src}: {v}");
+    }
+    let shown = s.json(&["repo", "show", "m1"]);
+    assert_eq!(shown["settings"]["source"], s.url("/old/").as_str());
+}
+
 #[test]
 fn import_an_apt_repository_as_one_version() {
     if !have("dpkg-deb") || !have("gpg") {

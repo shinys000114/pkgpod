@@ -1530,14 +1530,16 @@ fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
         ("proxy", "upstream", "http:/u:secret@files.example.org/"),
         ("proxy", "upstream", "https://u:a/secret@files.example.org/"),
     ] {
+        // Refused as the setting's, in words that quote nothing of it
+        // (which say why where the parser can tell: not for a password
+        // holding a '/', which does not parse at all).
         let e = create(&format!("{kind} -f files -k {kind} -s {setting}={address}"));
         let e = e.unwrap_err();
-        let said = e.contains("no user or password") && !e.contains("secret");
+        let said = e.contains(&format!("setting {setting}: ")) && !e.contains("secret");
         assert!(said, "{address}: {e}");
     }
-    // A registry named by its host, with a :// further on; whatever the
-    // source's scheme, also in a deb mirror, which checks no more of its
-    // source (a file:/// one is a server admin's).
+    // A registry named by its host, with a :// further on; a source of
+    // any scheme, an rsync daemon's user with a password.
     for (name, format, setting) in [
         ("proxy", "oci", "upstream=u:secret@ghcr.io/x://y"),
         (
@@ -1567,7 +1569,8 @@ fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
     ] {
         let e = create(&format!("{name} -f {format} -k {name} -s {setting}"));
         let e = e.unwrap_err();
-        let said = e.contains("no user or password") && !e.contains("secret");
+        let which = setting.split('=').next().unwrap();
+        let said = e.contains(&format!("setting {which}: ")) && !e.contains("secret");
         assert!(said, "{setting}: {e}");
     }
     // A user name alone is no secret to rsync, which takes the password
@@ -1591,4 +1594,75 @@ fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
         .cli(&["gc", "--grace-hours", "3000000000000000"])
         .unwrap_err();
     assert!(e.contains("at most"), "{e}");
+}
+
+/// A repository's addresses (a mirror's source, a proxy's upstream)
+/// are kept in their normal form, which is what `repo
+/// show` gives back and what is fetched from or served at; the same
+/// address written another way is no change of it (a proxy's upstream
+/// stays the same upstream, its cache with it).
+#[test]
+fn addr_setting_kept_in_normal_form() {
+    let s = Server::start();
+    let settings = |repo: &str| s.json(&["repo", "show", repo])["settings"].clone();
+    let upstream_gen = |repo: &str| -> i64 {
+        let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        c.query_row(
+            "SELECT upstream_gen FROM repos WHERE name = ?1",
+            [repo],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    s.mkrepo("fm -f files -k mirror -s source=RSYNC://Files.Example.org:873/tools");
+    assert_eq!(settings("fm")["source"], "rsync://files.example.org/tools/");
+    s.cli(&["repo", "set", "fm", "source=files.example.org::tools/a"])
+        .unwrap();
+    assert_eq!(
+        settings("fm")["source"],
+        "rsync://files.example.org/tools/a/"
+    );
+    // An OCI proxy's default, Docker Hub, by its registry's address.
+    s.mkrepo("hub -f oci -k proxy");
+    assert_eq!(settings("hub")["upstream"], "https://registry-1.docker.io");
+    let was = upstream_gen("hub");
+    for same in [
+        "docker.io",
+        "index.docker.io",
+        "HTTPS://registry-1.docker.io/",
+    ] {
+        let v = s.json(&["repo", "set", "hub", &format!("upstream={same}")]);
+        assert!(v.get("evicted").is_none(), "{same}: {v}");
+        assert_eq!(upstream_gen("hub"), was, "{same}: the same upstream");
+    }
+    s.cli(&["repo", "set", "hub", "upstream=ghcr.io/Team"])
+        .unwrap_err();
+    s.cli(&["repo", "set", "hub", "upstream=ghcr.io/team"])
+        .unwrap();
+    assert_eq!(settings("hub")["upstream"], "https://ghcr.io/team");
+    assert_eq!(upstream_gen("hub"), was + 1, "another upstream");
+    // An npm proxy reads its upstream as written, its path a base.
+    s.mkrepo("np -f npm -k proxy -s upstream=HTTP://127.0.0.1:9");
+    assert_eq!(settings("np")["upstream"], "http://127.0.0.1:9/");
+    let e = s
+        .cli(&["repo", "set", "np", "upstream=registry.example.org/x"])
+        .unwrap_err();
+    assert!(e.contains("setting upstream"), "{e}");
+    assert_eq!(settings("np")["upstream"], "http://127.0.0.1:9/");
+    // A files proxy needs one: an empty one is none.
+    let e = s
+        .cli(&[
+            "repo",
+            "create",
+            "fp",
+            "-f",
+            "files",
+            "-k",
+            "proxy",
+            "-s",
+            "upstream= ",
+        ])
+        .unwrap_err();
+    assert!(e.contains("needs upstream"), "{e}");
 }

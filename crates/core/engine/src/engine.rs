@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use pkgpod_base::addr::{Address, Use};
 use pkgpod_base::db::Db;
 use pkgpod_base::{Digest, now};
 use rusqlite::{OptionalExtension, Row, params};
@@ -14,7 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::format::{Cx, Format, PublishCx, RepoInfo, Signer, Upload};
-use crate::settings::{self, Field};
+use crate::settings::{self, Addresses, Field};
 use crate::tree::{self, Change, Edit, Entry, Objects};
 use crate::{Error, Kind, Result, check_label, check_name};
 
@@ -180,9 +181,15 @@ impl Engine {
             // A group holds nothing: only which repositories it reads; a
             // proxy, where it fetches from (the public registry unless
             // told) and how long it keeps it.
-            let up = fmt.proxy_upstream();
             if let Some(u) = f.iter_mut().find(|x| x.name == "upstream") {
-                u.default = serde_json::json!(up);
+                let read = Use::ProxyUpstream { format: fmt.id() };
+                u.addr = Some(read);
+                // In its normal form, as a value given is kept: the
+                // same upstream written either way is one.
+                let up = fmt.proxy_upstream();
+                u.default = serde_json::json!(
+                    Address::parse(up, read).map_or(up.to_string(), |a| a.to_string())
+                );
             }
             return Ok(f);
         }
@@ -359,12 +366,9 @@ impl Engine {
                 kinds.join(", ")
             )));
         }
-        let fields = self.fields(&n.format, n.kind)?;
-        mirror_only(&fields, n.kind, &n.settings)?;
-        let settings = settings::check(&fields, &n.settings)?;
-        settings::check_no_credentials(n.kind, &settings)?;
+        let (settings, addrs) = self.read_settings(&n.format, n.kind, &n.settings)?;
         if !matches!(n.kind, Kind::Group | Kind::Proxy) {
-            f.check_settings(n.kind, &settings)?;
+            f.check_settings(n.kind, &settings, &addrs)?;
         }
         let storage = n.storage.unwrap_or_else(|| "main".into());
         let exists = self.db.read(|c| {
@@ -438,16 +442,30 @@ impl Engine {
         self.repo(&n.name)
     }
 
+    /// `settings` of a `kind` repository of `format` checked against its
+    /// fields ([`settings::read`]), and the addresses among them, parsed.
+    /// `settings` may be a patch merged into what is stored: a mirror's
+    /// setting is refused as that where the kind has none.
+    pub fn read_settings(
+        &self,
+        format: &str,
+        kind: Kind,
+        settings: &Value,
+    ) -> Result<(Value, Addresses)> {
+        let fields = self.fields(format, kind)?;
+        mirror_only(&fields, kind, settings)?;
+        settings::read(&fields, settings)
+    }
+
     /// Changes settings: fields in `patch` replace the stored ones.
     pub fn update_settings(&self, name: &str, patch: &Value) -> Result<RepoInfo> {
         let r = self.repo(name)?;
         let fields = self.fields(&r.format, r.kind)?;
         mirror_only(&fields, r.kind, patch)?;
         let merged = settings::merge(&r.settings, patch);
-        let s = settings::check(&fields, &merged)?;
-        settings::check_no_credentials(r.kind, &s)?;
+        let (s, addrs) = settings::read(&fields, &merged)?;
         if !matches!(r.kind, Kind::Group | Kind::Proxy) {
-            self.format(&r.format)?.check_settings(r.kind, &s)?;
+            self.format(&r.format)?.check_settings(r.kind, &s, &addrs)?;
         }
         self.db.write(|tx| {
             // Another upstream: a fetch sent to the one before is not

@@ -9,6 +9,7 @@
 //! format says only what is its own, and its own tests can ask it.
 
 use http::HeaderMap;
+use pkgpod_base::addr::Address;
 use pkgpod_engine::cache::CacheKind;
 use serde_json::Value;
 
@@ -239,10 +240,10 @@ pub trait ProxyRules: Send + Sync {
     fn not_found(&self) -> Option<Response> {
         None
     }
-    /// Whether a proxy's settings, as they are set, are the format's:
-    /// else the words of the refusal. (Whether its upstream is an
-    /// address the proxy reads is the server's, asked after.)
-    fn check_settings(&self, _settings: &Value) -> Result<(), String> {
+    /// Whether a proxy's upstream, as it is set (parsed for the
+    /// format's proxies already; `None`: none), is one the format's
+    /// proxies take: else the words of the refusal.
+    fn check_settings(&self, _upstream: Option<&Address>) -> Result<(), String> {
         Ok(())
     }
     /// Whether the upstream is a file server, whose directories are

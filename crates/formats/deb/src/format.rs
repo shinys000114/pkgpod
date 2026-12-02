@@ -27,7 +27,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pkgpod_base::Digest;
-use pkgpod_engine::settings::Field;
+use pkgpod_base::addr::{Address, Use};
+use pkgpod_engine::settings::{Addresses, Field};
 use pkgpod_engine::tree::{Edit, Entry};
 use pkgpod_engine::{Cx, Error, FormHints, Format, Item, Kind, PublishCx, Result, Upload};
 use pkgpod_proto::tree::TreeRules;
@@ -115,9 +116,9 @@ fn content_type(path: &str) -> Option<&'static str> {
 /// Settings of a deb mirror.
 pub fn mirror_settings() -> Vec<Field> {
     vec![
-        Field::text(
+        Field::address(
             "source",
-            "",
+            Use::MirrorSource { format: "deb" },
             "The upstream archive: http(s)://host/debian/ (follows its Release files) or rsync://host/module/ (the whole tree).",
         ),
         Field::list(
@@ -1014,18 +1015,22 @@ impl Format for Deb {
         &[Kind::Hosted, Kind::Mirror]
     }
 
-    fn check_settings(&self, kind: Kind, settings: &Value) -> Result<()> {
+    fn check_settings(&self, kind: Kind, settings: &Value, addrs: &Addresses) -> Result<()> {
         for k in ["origin", "label"] {
             check_line(k, str_of(settings, k))?;
         }
         if kind != Kind::Mirror {
             return Ok(());
         }
-        let source = settings["source"].as_str().unwrap_or("").trim();
-        let http = source.starts_with("http://") || source.starts_with("https://");
+        // A directory on the server is read as an http source is: by
+        // its Release files, their signature checked.
+        let http = matches!(
+            addrs.get("source"),
+            Some(Address::Http(_) | Address::Local(_))
+        );
         if http && str_list(settings, "dists").is_empty() {
             return Err(Error::Invalid(
-                "an http(s) source needs the dists to mirror (an rsync one takes the whole tree)"
+                "an http(s) source or a directory on the server needs the dists to mirror (an rsync one takes the whole tree)"
                     .into(),
             ));
         }
@@ -1034,7 +1039,7 @@ impl Format for Deb {
         }
         if !http {
             return Err(Error::Invalid(
-                "resign needs an http(s) source: an rsync tree is copied as it is, without its signature checked".into(),
+                "resign needs an http(s) source or a directory on the server: an rsync tree is copied as it is, without its signature checked".into(),
             ));
         }
         if settings["keyring"].as_str().unwrap_or("").trim().is_empty() {
@@ -1806,6 +1811,40 @@ fn generate_dist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mirror's source is read as its address is: an http(s) one or
+    /// a directory on the server is followed through the dists' Release
+    /// files (which it needs, and which resign checks), an rsync one is
+    /// the whole tree.
+    #[test]
+    fn addr_setting_deb_mirror_source_rules() {
+        let check = |v: Value| {
+            let fields = mirror_settings();
+            let (s, a) = pkgpod_engine::settings::read(&fields, &v)?;
+            Deb.check_settings(Kind::Mirror, &s, &a)
+        };
+        let key = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+        for src in [
+            "HTTPS://Deb.example.org/debian",
+            "file:///srv/apt",
+            "/srv/apt",
+        ] {
+            let e = check(json!({"source": src})).unwrap_err().to_string();
+            assert!(e.contains("needs the dists"), "{src}: {e}");
+            check(json!({"source": src, "dists": ["x"]})).unwrap();
+            let resign = json!({"source": src, "dists": ["x"], "resign": true, "keyring": key});
+            check(resign).unwrap();
+        }
+        for src in ["rsync://h.example.org/debian/", "h.example.org::debian", ""] {
+            check(json!({"source": src})).unwrap();
+            let e = check(json!({"source": src, "resign": true, "keyring": key}))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("resign needs an http(s) source"), "{src}: {e}");
+        }
+        let e = check(json!({"source": "ftp://h.example.org/"})).unwrap_err();
+        assert!(e.to_string().contains("setting source"), "{e}");
+    }
 
     /// Only an index's by-hash name under dists/ is named by its
     /// content: a package in the pool directory of a source named

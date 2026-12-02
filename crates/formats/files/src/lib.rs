@@ -10,6 +10,7 @@
 //! separate served tree.
 
 use pkgpod_base::Digest;
+use pkgpod_base::addr::Use;
 use pkgpod_engine::format::OpSpec;
 use pkgpod_engine::settings::Field;
 use pkgpod_engine::tree::{Edit, Entry};
@@ -99,9 +100,9 @@ fn bool_of(v: &Value, k: &str) -> bool {
 /// Settings of a files mirror.
 pub fn mirror_settings() -> Vec<Field> {
     vec![
-        Field::text(
+        Field::address(
             "source",
-            "",
+            Use::MirrorSource { format: "files" },
             "The upstream directory: rsync://host/module/path/, http(s)://host/path/ (its directory listings).",
         ),
         Field::list(
@@ -242,20 +243,6 @@ impl Format for Files {
                 "Cleanup: when the daily run would remove more subdirectories than this, it removes none; preview and apply such a cleanup by hand.",
             ),
         ]
-    }
-
-    fn check_settings(&self, kind: Kind, settings: &Value) -> Result<()> {
-        if kind != Kind::Mirror {
-            return Ok(());
-        }
-        let s = str_of(settings, "source").trim();
-        let ok = s.is_empty() || pkgpod_base::source_kind(s) != pkgpod_base::Source::Invalid;
-        if !ok {
-            return Err(Error::Invalid(format!(
-                "{s:?}: a source is rsync://, host::module or http(s)://"
-            )));
-        }
-        Ok(())
     }
 
     fn ops(&self) -> Vec<OpSpec> {

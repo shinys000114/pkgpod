@@ -581,6 +581,43 @@ mod tests {
         assert_eq!(given, order);
     }
 
+    /// Every mirror's source and proxy's upstream is read as an address
+    /// for its format (none is kept as text it was given), and a
+    /// proxy's built-in upstream is in its normal form.
+    #[test]
+    fn addr_setting_every_source_and_upstream_is_an_address() {
+        use pkgpod_base::addr::{Address, Use};
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let mut mirrors = Vec::new();
+        for f in app.engine.formats() {
+            let id = f.id();
+            if f.kinds().contains(&Kind::Mirror) {
+                let fields = app.engine.fields(id, Kind::Mirror).unwrap();
+                let src = fields.iter().find(|x| x.name == "source").unwrap();
+                assert_eq!(src.addr, Some(Use::MirrorSource { format: id }), "{id}");
+                mirrors.push(id);
+            }
+            if f.proxy() {
+                let fields = app.engine.fields(id, Kind::Proxy).unwrap();
+                let up = fields.iter().find(|x| x.name == "upstream").unwrap();
+                let read = Use::ProxyUpstream { format: id };
+                assert_eq!(up.addr, Some(read), "{id}");
+                let default = up.default.as_str().unwrap();
+                assert_eq!(default.is_empty(), id == "files", "{id}");
+                if !default.is_empty() {
+                    let a = Address::parse(default, read).unwrap();
+                    assert_eq!(a.to_string(), default, "{id}");
+                    assert_eq!(Address::parse(f.proxy_upstream(), read), Ok(a), "{id}");
+                }
+            }
+            let urls = app.engine.fields(id, Kind::Hosted).unwrap();
+            let urls = urls.iter().find(|x| x.name == "urls").unwrap();
+            assert_eq!(urls.addr, Some(Use::Served), "{id}");
+        }
+        mirrors.sort();
+        assert_eq!(mirrors, ["apk", "arch", "deb", "files", "rpm"]);
+    }
+
     #[test]
     fn the_derived_sets_are_the_lists_they_replaced() {
         let r = get();
@@ -614,7 +651,7 @@ mod tests {
         use crate::serving::proxy;
         assert_eq!(set(proxy::LISTED), proxies);
         assert_eq!(proxy::LISTED.len(), proxies.len());
-        let refused = proxy::check_settings("deb", &serde_json::json!({})).unwrap_err();
+        let refused = proxy::check_settings("deb", None).unwrap_err();
         assert_eq!(
             refused.to_string(),
             "deb repositories have no proxies (yet): go, maven, npm, pypi, cargo, oci, files"

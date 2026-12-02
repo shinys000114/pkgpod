@@ -26,6 +26,7 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
+use pkgpod_base::addr::Address;
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{Kind, NewRepo, Outcome, Plan, RepoInfo, Upload};
 use serde::Deserialize;
@@ -624,10 +625,12 @@ pub(crate) async fn repo_create(
                 )?;
             }
             if req.kind == "proxy" {
-                crate::serving::proxy::check_settings(&req.format, &req.settings)?;
-                if req.format == "files" && req.settings.get("upstream").is_none() {
-                    crate::serving::proxy::check_settings(&req.format, &json!({"upstream": ""}))?;
-                }
+                // Its upstream as the engine will keep it: parsed for
+                // the format's proxies, its default if none is given.
+                let (_, addrs) =
+                    app.engine
+                        .read_settings(&req.format, Kind::Proxy, &req.settings)?;
+                crate::serving::proxy::check_settings(&req.format, addrs.get("upstream"))?;
             }
             Ok(NewRepo {
                 name: req.name,
@@ -1094,8 +1097,12 @@ pub(crate) fn patch_held(app: &App, c: &Caller, repo: &str, req: PatchReq) -> Re
         }
     }
     app.check_urls(repo, &req.settings)?;
-    if let Some(src) = req.settings.get("source").and_then(Value::as_str)
-        && crate::jobs::import::local_source(src).is_some()
+    // The settings as they would be, their addresses parsed as they
+    // would be kept: what is checked is what is used.
+    let merged = pkgpod_engine::settings::merge(&r0.settings, &req.settings);
+    let (_, addrs) = app.engine.read_settings(&r0.format, r0.kind, &merged)?;
+    if req.settings.get("source").is_some()
+        && matches!(addrs.get("source"), Some(Address::Local(_)))
         && !c.is_admin()
     {
         return Err(Error::Forbidden(
@@ -1115,7 +1122,7 @@ pub(crate) fn patch_held(app: &App, c: &Caller, repo: &str, req: PatchReq) -> Re
         )?;
     }
     if r0.kind == Kind::Proxy {
-        crate::serving::proxy::check_settings(&r0.format, &req.settings)?;
+        crate::serving::proxy::check_settings(&r0.format, addrs.get("upstream"))?;
     }
     #[cfg(test)]
     app.before_settings_write(repo);

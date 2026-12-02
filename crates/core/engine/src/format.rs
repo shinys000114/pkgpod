@@ -15,7 +15,7 @@ use pkgpod_base::store::Store;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::settings::Field;
+use crate::settings::{Addresses, Field};
 use crate::tree::{Edit, Entry, Objects};
 use crate::{Kind, Result};
 
@@ -208,9 +208,10 @@ pub trait Format: Send + Sync {
         vec![]
     }
     /// Rules across settings (checked after their fields are), for a
-    /// repository of `kind` being made or changed.
-    fn check_settings(&self, kind: Kind, settings: &Value) -> Result<()> {
-        let _ = (kind, settings);
+    /// repository of `kind` being made or changed. An address is read
+    /// from `addrs`, parsed, never from its text in `settings`.
+    fn check_settings(&self, kind: Kind, settings: &Value, addrs: &Addresses) -> Result<()> {
+        let _ = (kind, settings, addrs);
         Ok(())
     }
     /// Operations on its repositories' trees.

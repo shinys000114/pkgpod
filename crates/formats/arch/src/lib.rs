@@ -31,8 +31,9 @@ use std::io::Read;
 
 use base64::Engine as _;
 use pkgpod_base::Digest;
+use pkgpod_base::addr::{Address, Use};
 use pkgpod_engine::format::{OpSpec, PublishCx};
-use pkgpod_engine::settings::Field;
+use pkgpod_engine::settings::{Addresses, Field};
 use pkgpod_engine::tree::{Edit, Entry};
 use pkgpod_engine::{Cx, Error, Format, Item, Kind, Result, Upload};
 use pkgpod_proto::tree::TreeRules;
@@ -426,11 +427,11 @@ impl Format for Arch {
         &[Kind::Hosted, Kind::Mirror]
     }
 
-    fn check_settings(&self, kind: Kind, settings: &Value) -> Result<()> {
+    fn check_settings(&self, kind: Kind, settings: &Value, addrs: &Addresses) -> Result<()> {
         if kind != Kind::Mirror {
             return Ok(());
         }
-        let source = pkgpod_engine::settings::check_mirror_source(settings)?;
+        let http = matches!(addrs.get("source"), Some(Address::Http(_)));
         let list = |k: &str| -> Vec<String> {
             settings[k]
                 .as_array()
@@ -452,9 +453,7 @@ impl Format for Arch {
                 return Err(invalid(format!("{k}: {bad:?}")));
             }
         }
-        if source.starts_with("http")
-            && (list("repos").is_empty() || list("architectures").is_empty())
-        {
+        if http && (list("repos").is_empty() || list("architectures").is_empty()) {
             return Err(invalid(
                 "an http(s) source needs the repositories and architectures to mirror (an rsync one takes the whole tree)",
             ));
@@ -476,9 +475,9 @@ impl Format for Arch {
     fn settings(&self, kind: Kind) -> Vec<Field> {
         if kind == Kind::Mirror {
             let mut v = vec![
-                Field::text(
+                Field::address(
                     "source",
-                    "",
+                    Use::MirrorSource { format: "arch" },
                     "The upstream: http(s)://host/archlinux/ (its repositories below are followed through their databases: packages and databases) or rsync://host/archlinux/ (the whole tree, ISOs too).",
                 ),
                 Field::list(

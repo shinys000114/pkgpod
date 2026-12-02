@@ -30,7 +30,11 @@ impl Format for Toy {
     fn settings(&self, k: Kind) -> Vec<Field> {
         let mut v = vec![Field::text("greeting", "hello", "A test setting.")];
         if k == Kind::Mirror {
-            v.push(Field::text("source", "", "Where it mirrors from."));
+            v.push(Field::address(
+                "source",
+                pkgpod_base::addr::Use::MirrorSource { format: "toy" },
+                "Where it mirrors from.",
+            ));
         }
         v
     }
@@ -775,13 +779,18 @@ fn an_address_with_a_password_is_refused() {
             "{err}"
         );
     }
-    mirror("https://deb.example.org/debian?a@b").unwrap();
+    // An '@' in the path is no user's; a query is no source's.
+    let m = mirror("https://deb.example.org/a@b").unwrap();
+    assert_eq!(m.setting_str("source"), "https://deb.example.org/a@b/");
+    let err = mirror("https://deb.example.org/debian?a@b").unwrap_err();
+    assert!(err.to_string().contains("no query"), "{err}");
     let err = e
         .update_settings("m", &json!({"source": "https://u:secret@deb.example.org/"}))
         .unwrap_err()
         .to_string();
     assert!(err.contains("no user or password"), "{err}");
-    // A proxy's upstream, also one named by its host alone (a registry).
+    // A proxy's upstream, also one written as a registry named by its
+    // host alone (what only OCI's upstreams are).
     let proxy = |upstream: &str| {
         e.create_repo(
             NewRepo {
@@ -804,7 +813,10 @@ fn an_address_with_a_password_is_refused() {
             "{err}"
         );
     }
-    proxy("up.example.org/team").unwrap();
+    let err = proxy("up.example.org/team").unwrap_err().to_string();
+    assert!(err.contains("an upstream is http(s)://"), "{err}");
+    let px = proxy("HTTPS://Up.example.org:443/team").unwrap();
+    assert_eq!(px.setting_str("upstream"), "https://up.example.org/team/");
 }
 
 #[test]

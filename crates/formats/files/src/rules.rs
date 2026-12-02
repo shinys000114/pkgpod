@@ -9,10 +9,10 @@
 //! followed by a second client, kept) and of its listings is the
 //! server's, as for any format whose rules say it reads a file server.
 
+use pkgpod_base::addr::Address;
 use pkgpod_base::percent::percent_encode;
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::rules::{Asked, GroupAsk, GroupRules, ProxyRules};
-use serde_json::Value;
 
 /// The files format's rules, for its proxies and its groups.
 pub struct Rules;
@@ -52,12 +52,12 @@ impl ProxyRules for Rules {
     }
 
     /// No public default: the file server is the user's choice.
-    fn check_settings(&self, settings: &Value) -> Result<(), String> {
-        match settings.get("upstream").and_then(Value::as_str) {
-            Some(u) if u.trim().is_empty() => {
+    fn check_settings(&self, upstream: Option<&Address>) -> Result<(), String> {
+        match upstream {
+            None => {
                 Err("a files proxy needs upstream: the file server's base URL (https://…/)".into())
             }
-            _ => Ok(()),
+            Some(_) => Ok(()),
         }
     }
 
@@ -88,8 +88,6 @@ impl GroupRules for Rules {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn v(s: &[&str]) -> Vec<String> {
@@ -146,25 +144,15 @@ mod tests {
         assert!(Rules.file_server());
     }
 
-    /// A files proxy needs its upstream, as it is set: one of only
-    /// blanks is refused, in these words; none set, or one not text, is
-    /// not the format's to refuse.
+    /// A files proxy needs its upstream (none: blank, as it is set),
+    /// refused in these words.
     #[test]
     fn a_proxy_needs_its_upstream() {
         let words = "a files proxy needs upstream: the file server's base URL (https://…/)";
-        for u in ["", " ", "\t\n"] {
-            let got = Rules.check_settings(&json!({"upstream": u}));
-            assert_eq!(got, Err(words.to_string()), "{u:?}");
-        }
-        for s in [
-            json!({}),
-            json!({"upstream": 1}),
-            json!({"upstream": null}),
-            json!({"upstream": "http://127.0.0.1:9/"}),
-            json!({"upstream": "x"}),
-        ] {
-            assert_eq!(Rules.check_settings(&s), Ok(()), "{s}");
-        }
+        assert_eq!(Rules.check_settings(None), Err(words.to_string()));
+        let files = pkgpod_base::addr::Use::ProxyUpstream { format: "files" };
+        let up = Address::parse("http://127.0.0.1:9/", files).unwrap();
+        assert_eq!(Rules.check_settings(Some(&up)), Ok(()));
     }
 
     /// What a files group asks: a label (a first segment starting with

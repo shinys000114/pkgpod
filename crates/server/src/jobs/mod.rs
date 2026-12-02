@@ -1098,8 +1098,10 @@ fn sync(
     if dists.is_empty() {
         return Err("an http mirror needs dists to follow".into());
     }
+    // A directory on the server is kept as its path, and read by its
+    // file:// URL.
     let mut m = pkgpod_mirror::http::HttpMirror::new(
-        &source,
+        &reqwest::Url::from_directory_path(&source).map_or(source.clone(), String::from),
         &dists.iter().map(String::as_str).collect::<Vec<_>>(),
     );
     m.components = list_of(r, "components");

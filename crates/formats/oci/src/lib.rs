@@ -22,8 +22,9 @@ pub mod protocol;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pkgpod_base::Digest;
+use pkgpod_base::addr::Address;
 use pkgpod_engine::format::{OpSpec, PublishCx};
-use pkgpod_engine::settings::Field;
+use pkgpod_engine::settings::{Addresses, Field};
 use pkgpod_engine::tree::{Edit, Entry};
 use pkgpod_engine::{Cx, Error, Format, Item, Kind, Result, Upload};
 use serde_json::{Value, json};
@@ -420,23 +421,13 @@ impl Format for Oci {
         vec![]
     }
 
-    fn check_settings(&self, _kind: Kind, settings: &Value) -> Result<()> {
+    fn check_settings(&self, _kind: Kind, _settings: &Value, addrs: &Addresses) -> Result<()> {
         // A host root, or a host and a path whose components are image
         // name components (the first part of every image name).
-        for u in settings
-            .get("urls")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            let path = u
-                .split_once("://")
-                .map_or(u, |x| x.1)
-                .split_once('/')
-                .map_or("", |x| x.1)
-                .trim_matches('/');
-            if !path.is_empty() && check_name(path).is_err() {
+        for u in addrs.all("urls") {
+            let Address::Http(h) = u else { continue };
+            let path = h.segments().join("/");
+            if !path.is_empty() && check_name(&path).is_err() {
                 return Err(Error::Invalid(format!(
                     "{u}: an OCI repository's address is a host root, or a path of image name components (lowercase)"
                 )));
@@ -549,6 +540,30 @@ impl Format for Oci {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An OCI repository's own address is a host root or a path of
+    /// image name components, read from the parsed address (its path
+    /// as served, the host's case and a default port aside).
+    #[test]
+    fn addr_setting_oci_urls_are_name_components() {
+        let check = |urls: Value| {
+            let fields = pkgpod_engine::settings::common(Kind::Hosted);
+            let (s, a) = pkgpod_engine::settings::read(&fields, &json!({ "urls": urls }))?;
+            Oci.check_settings(Kind::Hosted, &s, &a)
+        };
+        check(json!([
+            "https://Reg.example.org:443",
+            "http://reg.example.org/team/x/"
+        ]))
+        .unwrap();
+        for bad in [
+            "https://reg.example.org/Team/",
+            "https://reg.example.org/a_/",
+        ] {
+            let e = check(json!([bad])).unwrap_err().to_string();
+            assert!(e.contains("image name components"), "{bad}: {e}");
+        }
+    }
 
     #[test]
     fn names_and_tags() {

@@ -25,6 +25,7 @@ use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_base::Digest;
+use pkgpod_base::addr::Address;
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
 use pkgpod_proto::rules::{Doc, Failure, Made, Own, ProxyCx, ProxyRules};
@@ -246,25 +247,20 @@ impl Upstream {
     }
 }
 
-/// Checks a proxy's settings as they are set.
-pub fn check_settings(format: &str, settings: &Value) -> Result<()> {
+/// Checks a proxy of `format` whose settings are being set: its format
+/// has proxies, and takes `upstream` (parsed with the settings, for the
+/// format's proxies; `None`: none).
+pub fn check_settings(format: &str, upstream: Option<&Address>) -> Result<()> {
     if !crate::registry::get().proxy(format) {
         return Err(Error::Invalid(format!(
             "{format} repositories have no proxies (yet): {}",
             LISTED.join(", ")
         )));
     }
-    // What the format refuses itself (a files proxy's upstream left
-    // empty: no public default).
+    // What the format refuses itself (a files proxy without upstream:
+    // no public default).
     if let Some(rules) = rules(format) {
-        rules.check_settings(settings).map_err(Error::Invalid)?;
-    }
-    if let Some(u) = settings.get("upstream").and_then(Value::as_str) {
-        let u = u.trim();
-        // A registry may be named by its host (docker.io, ghcr.io/team).
-        if !u.is_empty() && !(format == "oci" && !u.contains("://")) {
-            crate::routes::parse_upstream(u).map_err(Error::Invalid)?;
-        }
+        rules.check_settings(upstream).map_err(Error::Invalid)?;
     }
     Ok(())
 }
@@ -2670,16 +2666,19 @@ pub(crate) mod tests {
             assert!(renews(&r, &row(CacheKind::Meta)), "{format}");
             assert!(!renews(&r, &row(CacheKind::Miss)), "{format}");
         }
-        let refused = check_settings("files", &json!({"upstream": " "})).unwrap_err();
+        let refused = check_settings("files", None).unwrap_err();
         assert_eq!(
             refused.to_string(),
             "a files proxy needs upstream: the file server's base URL (https://…/)"
         );
-        assert!(check_settings("files", &json!({})).is_ok());
-        assert!(check_settings("files", &json!({"upstream": 1})).is_ok());
-        assert!(check_settings("files", &json!({"upstream": "http://127.0.0.1:9/"})).is_ok());
+        let up = |format| {
+            let u = pkgpod_base::addr::Use::ProxyUpstream { format };
+            Address::parse("http://127.0.0.1:9/", u).unwrap()
+        };
+        assert!(check_settings("files", Some(&up("files"))).is_ok());
         for f in ["npm", "pypi", "cargo", "go", "maven"] {
-            assert!(check_settings(f, &json!({"upstream": " "})).is_ok(), "{f}");
+            assert!(check_settings(f, None).is_ok(), "{f}");
+            assert!(check_settings(f, Some(&up(f))).is_ok(), "{f}");
         }
     }
 

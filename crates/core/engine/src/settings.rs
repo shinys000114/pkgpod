@@ -4,6 +4,7 @@
 //! format's own. The console builds its forms from the same schema the
 //! API checks against.
 
+use pkgpod_base::addr::{Address, Use};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -44,6 +45,10 @@ pub struct Field {
     pub min: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<i64>,
+    /// What an address field's value (a text, or each item of a list)
+    /// is for: it is parsed for that and kept in its normal form.
+    #[serde(skip)]
+    pub addr: Option<Use<'static>>,
 }
 
 impl Field {
@@ -55,6 +60,21 @@ impl Field {
             default: json!(default),
             min: None,
             max: None,
+            addr: None,
+        }
+    }
+    /// An address for `u` (empty: none), kept in its normal form.
+    pub fn address(name: &'static str, u: Use<'static>, help: &'static str) -> Field {
+        Field {
+            addr: Some(u),
+            ..Field::text(name, "", help)
+        }
+    }
+    /// A list of addresses for `u`, each kept in its normal form.
+    pub fn addresses(name: &'static str, u: Use<'static>, help: &'static str) -> Field {
+        Field {
+            addr: Some(u),
+            ..Field::list(name, help)
         }
     }
     pub fn bool(name: &'static str, default: bool, help: &'static str) -> Field {
@@ -65,6 +85,7 @@ impl Field {
             default: json!(default),
             min: None,
             max: None,
+            addr: None,
         }
     }
     pub fn int(name: &'static str, default: i64, help: &'static str) -> Field {
@@ -75,6 +96,7 @@ impl Field {
             default: json!(default),
             min: Some(0),
             max: None,
+            addr: None,
         }
     }
 
@@ -93,6 +115,7 @@ impl Field {
             default: json!([]),
             min: None,
             max: None,
+            addr: None,
         }
     }
     pub fn choice(
@@ -110,6 +133,7 @@ impl Field {
             default: json!(default),
             min: None,
             max: None,
+            addr: None,
         }
     }
     pub fn multi(name: &'static str, choices: Vec<String>, help: &'static str) -> Field {
@@ -120,6 +144,7 @@ impl Field {
             default: json!([]),
             min: None,
             max: None,
+            addr: None,
         }
     }
     pub fn long(name: &'static str, help: &'static str) -> Field {
@@ -130,6 +155,7 @@ impl Field {
             default: json!(""),
             min: None,
             max: None,
+            addr: None,
         }
     }
     pub fn json(name: &'static str, default: Value, help: &'static str) -> Field {
@@ -140,6 +166,7 @@ impl Field {
             default,
             min: None,
             max: None,
+            addr: None,
         }
     }
 }
@@ -181,45 +208,10 @@ pub fn mirror_common() -> Vec<Field> {
     ]
 }
 
-/// A mirror's source: http(s) (followed through its indexes) or rsync
-/// (the whole tree).
-pub fn check_mirror_source(settings: &Value) -> Result<String> {
-    let s = settings["source"].as_str().unwrap_or("").trim().to_string();
-    if !s.is_empty() && pkgpod_base::source_kind(&s) == pkgpod_base::Source::Invalid {
-        // Not echoed when what is before an @ may be a password.
-        let quoted = if s.contains('@') {
-            String::new()
-        } else {
-            format!(" {s:?}")
-        };
-        return Err(crate::Error::Invalid(format!(
-            "source{quoted}: http(s)://… or rsync://…"
-        )));
-    }
-    Ok(s)
-}
-
-/// Refuses a mirror's source or a proxy's upstream with a user or a
-/// password in its address: settings are shown to every reader of the
-/// repository (anyone, for a public one), so the secret would be too.
-pub fn check_no_credentials(kind: crate::Kind, settings: &Value) -> Result<()> {
-    let name = match kind {
-        crate::Kind::Mirror => "source",
-        crate::Kind::Proxy => "upstream",
-        _ => return Ok(()),
-    };
-    if has_credentials(settings[name].as_str().unwrap_or(""), name == "upstream") {
-        // Not echoed: the error goes into logs and replies.
-        return Err(Error::Invalid(format!(
-            "{name}: an address takes no user or password (settings are shown to every reader)"
-        )));
-    }
-    Ok(())
-}
-
 /// Whether an address, or with `bare` a registry named by its host
 /// alone (docker.io, ghcr.io/team), holds a user or a password: for an
-/// rsync daemon, more than a user name.
+/// rsync daemon, more than a user name. Only an import's source is
+/// still read this way; settings are parsed ([`Field::address`]).
 pub fn has_credentials(address: &str, bare: bool) -> bool {
     let s = address.trim();
     // As the HTTP client reads it (reqwest parses with url), which skips
@@ -287,8 +279,9 @@ pub fn has_credentials(address: &str, bare: bool) -> bool {
 pub fn common(kind: crate::Kind) -> Vec<Field> {
     let mut v = vec![
         Field::text("description", "", "What the repository is for."),
-        Field::list(
+        Field::addresses(
             "urls",
+            Use::Served,
             "Addresses the repository is served at (https://host/path/). Without one it is served at /<name>/ on every serving listener.",
         ),
         Field::choice(
@@ -315,11 +308,12 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
     }
     if kind == crate::Kind::Proxy {
         // What it is a proxy of comes first.
+        // Read for the proxy's format, which the engine's fields name.
         v.insert(
             0,
-            Field::text(
+            Field::address(
                 "upstream",
-                "",
+                Use::ProxyUpstream { format: "" },
                 "The registry it fetches from (its base URL, as clients would use it).",
             ),
         );
@@ -383,8 +377,14 @@ pub fn cleanup_fields() -> Vec<Field> {
 
 /// Checks `v` against `fields`, coercing strings where a CLI gives them
 /// (`"true"`, `"5"`, `"a,b"`), and fills in defaults. Unknown names are
-/// refused.
+/// refused. An address is kept in its normal form ([`read`]).
 pub fn check(fields: &[Field], v: &Value) -> Result<Value> {
+    read(fields, v).map(|(v, _)| v)
+}
+
+/// [`check`], and the addresses among the settings, parsed: what the
+/// rules across settings read ([`crate::Format::check_settings`]).
+pub fn read(fields: &[Field], v: &Value) -> Result<(Value, Addresses)> {
     let empty = Map::new();
     let given = match v {
         Value::Object(m) => m,
@@ -401,14 +401,68 @@ pub fn check(fields: &[Field], v: &Value) -> Result<Value> {
         }
     }
     let mut out = Map::new();
+    let mut addrs = Addresses::default();
     for f in fields {
-        let val = match given.get(f.name) {
+        let mut val = match given.get(f.name) {
             None | Some(Value::Null) => f.default.clone(),
             Some(x) => coerce(f, x)?,
         };
+        if let Some(u) = f.addr {
+            val = addresses(f, u, &val, &mut addrs)?;
+        }
         out.insert(f.name.to_string(), val);
     }
-    Ok(Value::Object(out))
+    Ok((Value::Object(out), addrs))
+}
+
+/// An address field's value (a text, or a list's items) parsed for
+/// `u` into `addrs`, and given back in its normal form: what is stored
+/// is what is fetched from or served at. Blank is none.
+fn addresses(f: &Field, u: Use<'static>, v: &Value, addrs: &mut Addresses) -> Result<Value> {
+    let mut one = |text: &str| -> Result<Option<String>> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        // The parser's words quote the text only when it holds no
+        // secret.
+        let a = Address::parse(text, u)
+            .map_err(|e| Error::Invalid(format!("setting {}: {e}", f.name)))?;
+        let normal = a.to_string();
+        addrs.0.push((f.name, a));
+        Ok(Some(normal))
+    };
+    Ok(match v {
+        Value::String(s) => json!(one(s)?.unwrap_or_default()),
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for x in items {
+                out.extend(one(x.as_str().unwrap_or(""))?);
+            }
+            json!(out)
+        }
+        v => v.clone(),
+    })
+}
+
+/// The addresses among a repository's settings, parsed ([`read`]): by
+/// setting, in the order of a list's items.
+#[derive(Debug, Clone, Default)]
+pub struct Addresses(Vec<(&'static str, Address)>);
+
+impl Addresses {
+    /// The address setting `name` holds (a list's first), if any.
+    pub fn get(&self, name: &str) -> Option<&Address> {
+        self.0.iter().find(|(n, _)| *n == name).map(|(_, a)| a)
+    }
+
+    /// Every address setting `name` holds.
+    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Address> + 'a {
+        self.0
+            .iter()
+            .filter(move |(n, _)| *n == name)
+            .map(|(_, a)| a)
+    }
 }
 
 /// Checks the parameters of an operation or an upload (`what`) against
@@ -565,12 +619,12 @@ mod tests {
         let f = common(crate::Kind::Hosted);
         let v = check(
             &f,
-            &json!({"visibility": "internal", "keep_versions": "7", "urls": "a, b"}),
+            &json!({"visibility": "internal", "keep_versions": "7", "urls": "http://a.test, http://b.test/x"}),
         )
         .unwrap();
         assert_eq!(v["visibility"], json!("internal"));
         assert_eq!(v["keep_versions"], json!(7));
-        assert_eq!(v["urls"], json!(["a", "b"]));
+        assert_eq!(v["urls"], json!(["http://a.test/", "http://b.test/x/"]));
         assert_eq!(v["keep_days"], json!(30));
         assert_eq!(check(&f, &json!({})).unwrap()["visibility"], "private");
         assert!(check(&f, &json!({"nope": 1})).is_err());
@@ -704,42 +758,120 @@ mod tests {
         ] {
             assert!(!has_credentials(a, true), "{a:?}");
         }
-        // Mirrors' sources and proxies' upstreams, not echoed.
-        for (kind, name, a) in [
-            (
-                crate::Kind::Mirror,
-                "source",
-                "http:///u:secret@h.example.org/",
-            ),
-            (
-                crate::Kind::Mirror,
-                "source",
-                "https://u:a/secret@h.example.org/",
-            ),
-            (crate::Kind::Proxy, "upstream", "u:a/secret@ghcr.io"),
-            (
-                crate::Kind::Mirror,
-                "source",
-                "rsync://u:secret@h.example.org/m/",
-            ),
-            (crate::Kind::Mirror, "source", "u:secret@h.example.org::m"),
+    }
+
+    /// A mirror's source and a proxy's upstream as the engine's fields
+    /// have them: what their format's `Use` takes, in its normal form.
+    fn addr_fields() -> Vec<Field> {
+        vec![
+            Field::address("source", Use::MirrorSource { format: "deb" }, ""),
+            Field::address("upstream", Use::ProxyUpstream { format: "oci" }, ""),
+            Field::addresses("urls", Use::Served, ""),
+        ]
+    }
+
+    /// What is stored is the normal form, which reads back as itself;
+    /// blank is none; the parsed addresses come with it.
+    #[test]
+    fn addr_setting_keeps_the_normal_form() {
+        let f = addr_fields();
+        let (v, a) = read(
+            &f,
+            &json!({
+                "source": " HTTPS://Deb.Debian.org:443/debian ",
+                "upstream": "docker.io",
+                "urls": "https://H.example.org/a, http://h.example.org:8080/b/",
+            }),
+        )
+        .unwrap();
+        assert_eq!(v["source"], "https://deb.debian.org/debian/");
+        assert_eq!(v["upstream"], "https://registry-1.docker.io");
+        assert_eq!(
+            v["urls"],
+            json!(["https://h.example.org/a/", "http://h.example.org:8080/b/"])
+        );
+        assert_eq!(check(&f, &v).unwrap(), v, "read back as itself");
+        let parsed = |k: &str, u| Address::parse(v[k].as_str().unwrap(), u).unwrap();
+        let deb = Use::MirrorSource { format: "deb" };
+        assert_eq!(a.get("source"), Some(&parsed("source", deb)));
+        assert!(matches!(a.get("upstream"), Some(Address::Registry(r)) if r.hub()));
+        let urls: Vec<String> = a.all("urls").map(|u| u.to_string()).collect();
+        assert_eq!(json!(urls), v["urls"]);
+        // A directory on the server, for deb: its path.
+        let v = check(&f, &json!({"source": "file:///srv/apt%20x"})).unwrap();
+        assert_eq!(v["source"], "/srv/apt x/");
+        // Blank is none, and so is an empty list item.
+        let (v, a) = read(&f, &json!({"source": " ", "urls": ["", " "]})).unwrap();
+        assert_eq!(
+            (v["source"].clone(), v["urls"].clone()),
+            (json!(""), json!([]))
+        );
+        assert!(a.get("source").is_none() && a.get("upstream").is_none());
+        // A field that is no address is kept as given.
+        let t = [Field::text("source", "", "")];
+        assert_eq!(
+            check(&t, &json!({"source": " x "})).unwrap()["source"],
+            " x "
+        );
+    }
+
+    /// An address with a user or a password however it is written is
+    /// refused, and the refusal does not quote it.
+    #[test]
+    fn addr_setting_refuses_a_password_without_quoting_it() {
+        let f = addr_fields();
+        for (k, a) in [
+            ("source", "http:///u:secret@h.example.org/"),
+            ("source", "https://u:a/secret@h.example.org/"),
+            ("source", "HTTPS://u:secret@h.example.org/"),
+            ("source", "https://u:12#secret@h.example.org/"),
+            ("source", "rsync://u:secret@h.example.org/m/"),
+            ("source", "u:secret@h.example.org::m"),
+            ("source", "ftp://u:secret@h.example.org/"),
+            ("source", "//u:secret@h.example.org/x/"),
+            ("upstream", "u:a/secret@ghcr.io"),
+            ("upstream", "u:secret@ghcr.io/x://y"),
+            ("urls", "https://u:secret@h.example.org/"),
         ] {
-            let e = check_no_credentials(kind, &json!({ name: a }))
-                .unwrap_err()
-                .to_string();
+            let e = check(&f, &json!({ k: a })).unwrap_err().to_string();
             assert!(
-                e.contains("no user or password") && !e.contains("secret"),
-                "{e}"
+                e.starts_with(&format!("setting {k}: ")) && !e.contains("secret"),
+                "{a}: {e}"
             );
         }
-        // Nor by the check of a mirror's source, should one get there.
-        let e = check_mirror_source(&json!({"source": "ftp://u:secret@h.example.org/"}))
+        // Without an '@', what is refused is quoted.
+        let e = check(&f, &json!({"source": "ftp://h.example.org/"}))
             .unwrap_err()
             .to_string();
-        assert!(e.contains("rsync://") && !e.contains("secret"), "{e}");
-        let e = check_mirror_source(&json!({"source": "ftp://h.example.org/"}))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("ftp://h.example.org/"), "{e}");
+        assert!(e.contains("\"ftp://h.example.org/\""), "{e}");
+    }
+
+    /// Each setting takes the forms its `Use` takes.
+    #[test]
+    fn addr_setting_takes_what_its_use_takes() {
+        let one = |u: Use<'static>, a: &str| {
+            check(&[Field::address("a", u, "")], &json!({ "a": a })).map(|v| v["a"].clone())
+        };
+        let deb = Use::MirrorSource { format: "deb" };
+        let rpm = Use::MirrorSource { format: "rpm" };
+        let npm = Use::ProxyUpstream { format: "npm" };
+        let files = Use::ProxyUpstream { format: "files" };
+        assert_eq!(one(deb, "/srv/apt").unwrap(), "/srv/apt/");
+        assert!(
+            one(rpm, "file:///srv/rpm/").is_err(),
+            "a directory only for deb"
+        );
+        assert_eq!(
+            one(rpm, "mirror.example.org::rocky/9").unwrap(),
+            "rsync://mirror.example.org/rocky/9/"
+        );
+        assert!(one(npm, "ghcr.io/team").is_err(), "a registry only for oci");
+        assert!(one(npm, "https://h.example.org/?q").is_err());
+        assert_eq!(
+            one(files, "https://h.example.org/@scope/x").unwrap(),
+            "https://h.example.org/@scope/x/"
+        );
+        assert!(one(Use::Served, "https://h.example.org/@x/").is_err());
+        assert!(one(Use::Served, "h.example.org/x/").is_err());
     }
 }
