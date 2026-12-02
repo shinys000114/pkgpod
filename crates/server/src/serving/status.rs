@@ -52,10 +52,11 @@ pub fn status(app: &App, r: &RepoInfo, package: Option<&str>) -> Result<Value> {
             .find(|j| j.state == "ok")
             .and_then(|j| j.finished);
         let last = syncs.first();
-        // Running or queued: as good as the sync before.
+        // Running or queued, or stopped with the server (run again as it
+        // starts): as good as the sync before.
         let ok = match last.map(|j| j.state.as_str()) {
             Some("ok") => true,
-            Some("running" | "queued") => last_ok.is_some(),
+            Some("running" | "queued" | "stopped") => last_ok.is_some(),
             _ => false,
         };
         // A mirror has no catalog: what its last good sync counted (the
@@ -70,6 +71,8 @@ pub fn status(app: &App, r: &RepoInfo, package: Option<&str>) -> Result<Value> {
             "started": last.and_then(|j| j.started),
             "finished": last.and_then(|j| j.finished),
             "summary": last.map(|j| j.summary.clone()),
+            // The sync the server stopped under that it runs again.
+            "retry_of": last.and_then(|j| j.retry_of),
             "last_ok": last_ok,
             "next": crate::jobs::next_run_at(app, r).map(|t| t.timestamp().as_second()),
         });

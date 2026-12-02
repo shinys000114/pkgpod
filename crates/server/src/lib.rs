@@ -862,6 +862,8 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     // database while a server runs.
     jobs::recover(&app.db).map_err(|e| e.to_string())?;
     jobs::remove_leftovers(&app);
+    // The syncs the server stopped under, run again.
+    jobs::requeue(&app);
     // Trees deleted mirrors' deletes set aside and did not remove, aside
     // from the start: they may be large.
     let a = app.clone();
@@ -1116,7 +1118,7 @@ mod tests {
         let j = jobs::get(&app.db, id).unwrap();
         assert_eq!(
             (j.state.as_str(), j.summary.as_str(), j.finished.is_some()),
-            ("cancelled", "the server stopped", true)
+            ("stopped", "the server stopped", true)
         );
         go_on.store(true, Ordering::Relaxed);
         while !app.jobs.idle() {

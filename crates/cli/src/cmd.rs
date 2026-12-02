@@ -1958,6 +1958,9 @@ pub fn run(
                     s(&j["state"]),
                     s(&j["summary"])
                 );
+                if let Some(r) = j["retry_of"].as_i64() {
+                    println!("(it runs job {r} again, which the server stopped under)");
+                }
                 if j["log_from"].as_u64().is_some_and(|n| n > 0) {
                     println!(
                         "(the log's end; all of it: GET /api/v1/jobs/{}/log)",

@@ -137,7 +137,7 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
     for (name, state, last_ok) in &syncs {
         let good = match state.as_deref() {
             Some("ok") => 1,
-            Some("running" | "queued") if last_ok.is_some() => 1,
+            Some("running" | "queued" | "stopped") if last_ok.is_some() => 1,
             _ => 0,
         };
         o.line("pkgpod_mirror_sync_ok", &[("repo", name)], good);
@@ -155,6 +155,25 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
                 t,
             );
         }
+    }
+    let stops = crate::jobs::stops(&app.db)?;
+    o.help(
+        "pkgpod_jobs_stopped",
+        "gauge",
+        "A repository's jobs kept that the server stopped under.",
+    );
+    for r in &repos {
+        let (stopped, _) = stops.get(&r.id).copied().unwrap_or_default();
+        o.line("pkgpod_jobs_stopped", &[("repo", &r.name)], stopped);
+    }
+    o.help(
+        "pkgpod_jobs_retried",
+        "gauge",
+        "A repository's jobs kept that ran a stopped one again.",
+    );
+    for r in &repos {
+        let (_, retried) = stops.get(&r.id).copied().unwrap_or_default();
+        o.line("pkgpod_jobs_retried", &[("repo", &r.name)], retried);
     }
     o.help(
         "pkgpod_proxy_cache_bytes",

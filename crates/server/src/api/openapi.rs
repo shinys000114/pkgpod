@@ -1189,9 +1189,16 @@ fn schemas() -> Value {
                     ("kind", text("sync or import.")),
                     (
                         "state",
-                        json!({"type": "string", "enum": ["queued", "running", "ok", "failed", "cancelled"]}),
+                        json!({"type": "string", "enum": ["queued", "running", "ok", "failed", "cancelled", "stopped"]}),
                     ),
                     ("actor", string()),
+                    (
+                        "retry_of",
+                        nullable(
+                            "integer",
+                            "The job the server stopped under that this one runs again.",
+                        ),
+                    ),
                     ("created", integer()),
                     ("started", nullable("integer", "")),
                     ("finished", nullable("integer", "")),
@@ -1978,7 +1985,7 @@ fn ops() -> Vec<Op> {
         op("get", "/api/v1/jobs", "all_jobs", "Every repository's jobs, filtered (server admin).")
             .query("repo", string(), "Only this repository's.")
             .query("kind", json!({"type": "string", "enum": ["sync", "import"]}), "Only syncs or imports.")
-            .query("state", json!({"type": "string", "enum": ["queued", "running", "ok", "failed", "cancelled", "active"]}), "Only in this state; active: queued or running.")
+            .query("state", json!({"type": "string", "enum": ["queued", "running", "ok", "failed", "cancelled", "stopped", "active"]}), "Only in this state; active: queued or running.")
             .query("before", integer(), "Only jobs older than this one (the next page).")
             .query("limit", integer(), "At most this many (1 to 500, default 200).")
             .reply(200, "Newest first.", array(sref("Job"))),

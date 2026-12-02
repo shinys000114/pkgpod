@@ -67,6 +67,7 @@ pub(crate) fn sync_words(
         "queued" => ("sync queued ·", Some(created), "run"),
         "ok" => ("synced ·", finished, "ok"),
         "cancelled" => ("sync cancelled ·", finished, "bad"),
+        "stopped" => ("sync stopped with the server ·", finished, "bad"),
         _ => ("sync failed ·", finished, "bad"),
     };
     (words.into(), when(at), colour.into())

@@ -314,7 +314,8 @@ pub(crate) enum Cmd {
     Jobs {
         repo: Option<String>,
         /// Only those in this state: queued, running, ok, failed,
-        /// cancelled, or active (queued or running); server admins.
+        /// cancelled, stopped, or active (queued or running); server
+        /// admins.
         #[arg(long)]
         state: Option<String>,
         /// Only syncs or imports (server admins).

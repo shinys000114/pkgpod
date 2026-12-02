@@ -67,9 +67,13 @@ pub struct Job {
     pub id: i64,
     pub repo: String,
     pub kind: String,
-    /// queued, running, ok, failed, cancelled
+    /// queued, running, ok, failed, cancelled, stopped (the server
+    /// stopped under it)
     pub state: String,
     pub actor: String,
+    /// The stopped job this one runs again ([`requeue`]).
+    #[serde(default)]
+    pub retry_of: Option<i64>,
     pub created: i64,
     pub started: Option<i64>,
     pub finished: Option<i64>,
@@ -107,8 +111,8 @@ impl Job {
 
 /// A job's columns, its repository by name: of `jobs j JOIN repos r`
 /// ([`FROM`]).
-const COLS: &str =
-    "j.id, r.name, j.kind, j.state, j.actor, j.created, j.started, j.finished, j.summary, j.report";
+const COLS: &str = "j.id, r.name, j.kind, j.state, j.actor, j.created, j.started, j.finished, \
+                    j.summary, j.report, j.retry_of";
 /// Jobs with their repositories, which they go with.
 const FROM: &str = "jobs j JOIN repos r ON r.id = j.repo";
 
@@ -127,6 +131,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
         report: report
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(Value::Null),
+        retry_of: r.get(10)?,
     })
 }
 
@@ -161,7 +166,8 @@ pub struct Filter {
     /// sync, import
     #[serde(default)]
     pub kind: Option<String>,
-    /// queued, running, ok, failed, cancelled; "active": queued or running
+    /// queued, running, ok, failed, cancelled, stopped; "active":
+    /// queued or running
     #[serde(default)]
     pub state: Option<String>,
     /// Only jobs older than this one (the next page).
@@ -430,15 +436,126 @@ fn char_end(b: &[u8]) -> usize {
     if b.len() - i < len { i } else { b.len() }
 }
 
-/// Jobs that were running when the server stopped did not finish.
+/// Jobs that were running when the server stopped (it was killed, or
+/// it crashed) did not finish: they are stopped, as those a stopping
+/// server cuts, and [`requeue`] starts them again.
 pub fn recover(db: &Db) -> Result<()> {
     db.write(|tx| {
         tx.execute(
-            "UPDATE jobs SET state = 'failed', finished = ?1, summary = 'the server stopped during the job'
+            "UPDATE jobs SET state = 'stopped', finished = ?1, summary = ?2
              WHERE state IN ('queued', 'running')",
-            [now()],
+            params![now(), STOPPED_DURING],
         )
     })?;
+    Ok(())
+}
+
+/// The summary of a job the server stopped under without a stop of its
+/// own: it was killed, or it crashed.
+const STOPPED_DURING: &str = "the server stopped during the job";
+
+/// How often a job that the server stopped under, and the jobs that ran
+/// it again, may have started before it is not run again: a job that
+/// kills the server would otherwise start with every start.
+pub const STARTS: i64 = 3;
+
+/// The kinds of job [`requeue`] starts again: those its repository
+/// alone says how to run. An import is not: what it imports (and a
+/// registry's password) is not kept.
+const AGAIN: &[&str] = &["sync"];
+
+/// At start, after [`recover`]: starts again every stopped job of a kind
+/// in [`AGAIN`] that is its repository's newest of its kind and that no
+/// job runs again yet, as a new job (`retry_of` it, by `server`). One
+/// whose chain of runs has started [`STARTS`] times fails instead.
+pub fn requeue(app: &Arc<App>) {
+    let found: Result<Vec<(i64, i64, String)>> = app.db.read(|c| {
+        let mut st = c.prepare(
+            "SELECT j.id, j.repo, j.kind FROM jobs j
+             WHERE j.state = 'stopped'
+               AND NOT EXISTS (SELECT 1 FROM jobs k WHERE k.retry_of = j.id)
+               AND NOT EXISTS (SELECT 1 FROM jobs k
+                               WHERE k.repo = j.repo AND k.kind = j.kind AND k.id > j.id)
+             ORDER BY j.id",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Error::from)
+    });
+    let found = match found {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::error!("jobs the server stopped under: {e}");
+            return;
+        }
+    };
+    for (id, repo, kind) in found {
+        if !AGAIN.contains(&kind.as_str()) {
+            continue;
+        }
+        if let Err(e) = again(app, id, repo, &kind) {
+            tracing::warn!("job {id}: {kind} stopped with the server, not started again: {e}");
+        }
+    }
+}
+
+/// By repository id, how many of its jobs kept the server stopped
+/// under, and how many ran a stopped one again.
+pub fn stops(db: &Db) -> Result<HashMap<i64, (i64, i64)>> {
+    Ok(db.read(|c| {
+        let mut st = c.prepare(
+            "SELECT repo, sum(state = 'stopped'), sum(retry_of IS NOT NULL) FROM jobs
+             WHERE state = 'stopped' OR retry_of IS NOT NULL GROUP BY repo",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()
+    })?)
+}
+
+/// How many of the jobs in the chain of job `id` (it, the job it ran
+/// again, and so on) started.
+fn starts(db: &Db, id: i64) -> Result<i64> {
+    Ok(db.read(|c| {
+        c.query_row(
+            "WITH RECURSIVE chain(id, retry_of, started) AS (
+                 SELECT id, retry_of, started FROM jobs WHERE id = ?1
+                 UNION ALL
+                 SELECT k.id, k.retry_of, k.started FROM jobs k JOIN chain c ON k.id = c.retry_of
+             )
+             SELECT count(*) FROM chain WHERE started IS NOT NULL",
+            [id],
+            |r| r.get(0),
+        )
+    })?)
+}
+
+/// [`requeue`] of stopped job `id`, a `kind` of the repository of id
+/// `repo`.
+fn again(app: &Arc<App>, id: i64, repo: i64, kind: &str) -> Result<()> {
+    let n = starts(&app.db, id)?;
+    if n >= STARTS {
+        let why = format!("the server stopped during it {n} times: not started again");
+        app.db.write(|tx| {
+            tx.execute(
+                "UPDATE jobs SET state = 'failed', summary = ?1 WHERE id = ?2 AND state = 'stopped'",
+                params![why, id],
+            )
+        })?;
+        tracing::warn!("job {id}: {kind}: {why}");
+        return Ok(());
+    }
+    let names = app.hold_names();
+    let Some(r) = app.engine.repos()?.into_iter().find(|r| r.id == repo) else {
+        return Ok(());
+    };
+    let new = match kind {
+        "sync" => sync_job(app, &names, &r, "server", Some(id))?,
+        _ => return Ok(()),
+    };
+    tracing::info!(
+        "job {new}: {kind} of {} started again (job {id} stopped with the server)",
+        r.name
+    );
     Ok(())
 }
 
@@ -563,7 +680,7 @@ pub fn stopped(app: &App) {
         tracing::warn!("job {id} did not stop in time: cut");
         let _ = app.db.write(|tx| {
             tx.execute(
-                "UPDATE jobs SET state = 'cancelled', finished = ?1, summary = ?2
+                "UPDATE jobs SET state = 'stopped', finished = ?1, summary = ?2
                  WHERE id = ?3 AND state IN ('queued', 'running')",
                 params![now(), STOPPED, id],
             )
@@ -571,7 +688,7 @@ pub fn stopped(app: &App) {
     }
 }
 
-/// The summary of a job the server cancelled as it stopped.
+/// The summary of a job the server stopped as it stopped.
 const STOPPED: &str = "the server stopped";
 
 /// What a job runs: (all fine, summary, report) or why it failed.
@@ -589,6 +706,18 @@ type Work = Box<
 /// id. Refused if `r` was deleted since (whether or not another was made
 /// under its name).
 pub fn start_sync(app: &Arc<App>, names: &Names, r: &RepoInfo, actor: &str) -> Result<i64> {
+    sync_job(app, names, r, actor, None)
+}
+
+/// [`start_sync`], the sync running stopped job `retry_of` again if
+/// given.
+fn sync_job(
+    app: &Arc<App>,
+    names: &Names,
+    r: &RepoInfo,
+    actor: &str,
+    retry_of: Option<i64>,
+) -> Result<i64> {
     // As it is now (its settings), if it is still the one found.
     let r = match app.engine.repo(&r.name) {
         Ok(now) if now.id == r.id => now,
@@ -600,12 +729,13 @@ pub fn start_sync(app: &Arc<App>, names: &Names, r: &RepoInfo, actor: &str) -> R
     if r.kind != Kind::Mirror {
         return Err(Error::Invalid(format!("{} is not a mirror", r.name)));
     }
-    start(
+    start_again(
         app,
         names,
         r,
         "sync",
         actor,
+        retry_of,
         Box::new(|app, r, cancel, log| sync(app, r, cancel, log)),
     )
 }
@@ -701,10 +831,26 @@ impl Drop for Held<'_> {
 /// as one made again under its name.
 pub fn start(
     app: &Arc<App>,
+    names: &Names,
+    r: RepoInfo,
+    kind: &str,
+    actor: &str,
+    work: Work,
+) -> Result<i64> {
+    start_again(app, names, r, kind, actor, None, work)
+}
+
+/// [`start`], the job running stopped job `retry_of` again if given.
+/// Its `started` is when its work starts: a sync that waits for a slot
+/// has none until then, so a stop while it waits is no start of its
+/// chain's ([`STARTS`]).
+fn start_again(
+    app: &Arc<App>,
     _names: &Names,
     r: RepoInfo,
     kind: &str,
     actor: &str,
+    retry_of: Option<i64>,
     work: Work,
 ) -> Result<i64> {
     let repo = r.name.clone();
@@ -723,10 +869,10 @@ pub fn start(
         // In one statement, only while `r` is there.
         let id = app.db.write(|tx| {
             let n = tx.execute(
-                "INSERT INTO jobs (repo, kind, state, actor, created, started)
-                 SELECT ?1, ?2, 'running', ?3, ?4, ?4
+                "INSERT INTO jobs (repo, kind, state, actor, created, started, retry_of)
+                 SELECT ?1, ?2, 'running', ?3, ?4, ?4, ?5
                  WHERE EXISTS (SELECT 1 FROM repos WHERE id = ?1)",
-                params![r.id, kind, actor, now()],
+                params![r.id, kind, actor, now(), retry_of],
             )?;
             Ok::<_, rusqlite::Error>((n == 1).then(|| tx.last_insert_rowid()))
         })?;
@@ -777,15 +923,13 @@ pub fn start(
                             syncs_per_storage(&app2)
                         ));
                         let _ = app2.db.write(|tx| {
-                            tx.execute("UPDATE jobs SET state = 'queued' WHERE id = ?1", [id])
+                            tx.execute(
+                                "UPDATE jobs SET state = 'queued', started = NULL WHERE id = ?1",
+                                [id],
+                            )
                         });
                     });
-                    let _ = app2.db.write(|tx| {
-                        tx.execute(
-                            "UPDATE jobs SET state = 'running', started = ?1 WHERE id = ?2 AND state = 'queued'",
-                            params![now(), id],
-                        )
-                    });
+                    // Cancelled while it waited: it never started.
                     if !took {
                         return (
                             "cancelled",
@@ -793,6 +937,12 @@ pub fn start(
                             Value::Null,
                         );
                     }
+                    let _ = app2.db.write(|tx| {
+                        tx.execute(
+                            "UPDATE jobs SET state = 'running', started = ?1 WHERE id = ?2 AND state = 'queued'",
+                            params![now(), id],
+                        )
+                    });
                     held = Some(app2.jobs.slots.held(&storage));
                 }
                 let res = work(&app2, &r, &cancel, &log);
@@ -804,7 +954,7 @@ pub fn start(
                     Err(e) => ("failed", e, Value::Null),
                 }
             }));
-            let (state, mut summary, report) = ended.unwrap_or_else(|p| {
+            let (mut state, mut summary, report) = ended.unwrap_or_else(|p| {
                 let why = p
                     .downcast_ref::<String>()
                     .map(String::as_str)
@@ -814,6 +964,7 @@ pub fn start(
                 ("failed", "internal error".to_string(), Value::Null)
             });
             if state == "cancelled" && app2.jobs.stopping.load(Ordering::Relaxed) {
+                state = "stopped";
                 summary = STOPPED.to_string();
             }
             log(&format!("{state}: {summary}"));
@@ -1893,10 +2044,7 @@ mod tests {
         app.jobs.cancel_all();
         let j = ended(&app, id);
         assert!(app.jobs.idle());
-        assert_eq!(
-            (j.state.as_str(), j.summary.as_str()),
-            ("cancelled", STOPPED)
-        );
+        assert_eq!((j.state.as_str(), j.summary.as_str()), ("stopped", STOPPED));
         let e = start(
             &app,
             &app.hold_names(),
@@ -2094,6 +2242,125 @@ mod tests {
         let (ok, summary, _) = run(&m).unwrap();
         assert!(ok, "{summary}");
         assert!(seen.load(Ordering::SeqCst) > asked);
+    }
+
+    /// Rows of jobs of the repository of id `repo`: (kind, state,
+    /// started, retry_of), ids from 1 on; returns them.
+    fn rows(app: &App, repo: i64, rows: &[(&str, &str, Option<i64>, Option<i64>)]) -> Vec<i64> {
+        app.db
+            .write(|tx| {
+                let mut ids = Vec::new();
+                for (kind, state, started, retry_of) in rows {
+                    tx.execute(
+                        "INSERT INTO jobs (repo, kind, state, actor, created, started, retry_of)
+                         VALUES (?1, ?2, ?3, 'ann', 1, ?4, ?5)",
+                        params![repo, kind, state, started, retry_of],
+                    )?;
+                    ids.push(tx.last_insert_rowid());
+                }
+                Ok::<_, rusqlite::Error>(ids)
+            })
+            .unwrap()
+    }
+
+    /// A mirror whose syncs fail at once: its source is on the loopback,
+    /// which only `upstream_allow` lets a sync reach.
+    fn failing_mirror(app: &App) -> RepoInfo {
+        made(
+            app,
+            "debian",
+            Kind::Mirror,
+            json!({"source": "http://127.0.0.1:1/files/"}),
+        )
+    }
+
+    /// A sync the server stopped under (killed: left running) is stopped
+    /// at start and run again by the server as a new job naming it; a
+    /// second start does not run it a third time, and an import stopped
+    /// so is not run again (what it imports is not kept).
+    #[test]
+    fn jobs_d4_a_stopped_sync_runs_again_once() {
+        let (_d, app) = app();
+        let m = failing_mirror(&app);
+        let h = made(&app, "hello", Kind::Hosted, json!({}));
+        let sync = rows(&app, m.id, &[("sync", "running", Some(1), None)])[0];
+        let import = rows(&app, h.id, &[("import", "running", Some(1), None)])[0];
+        recover(&app.db).unwrap();
+        for id in [sync, import] {
+            let j = get(&app.db, id).unwrap();
+            assert_eq!(
+                (j.state.as_str(), j.summary.as_str()),
+                ("stopped", STOPPED_DURING)
+            );
+        }
+        requeue(&app);
+        all_ended(&app);
+        let ran = list(&app.db, Some(m.id), 10).unwrap();
+        assert_eq!(ran.len(), 2, "{ran:?}");
+        assert_eq!(
+            (ran[0].kind.as_str(), ran[0].actor.as_str(), ran[0].retry_of),
+            ("sync", "server", Some(sync))
+        );
+        assert_eq!(ran[1].state, "stopped");
+        assert_eq!(list(&app.db, Some(h.id), 10).unwrap().len(), 1);
+        requeue(&app);
+        all_ended(&app);
+        assert_eq!(list(&app.db, Some(m.id), 10).unwrap().len(), 2);
+    }
+
+    /// A chain of runs that has started three times (the server stopped
+    /// under each) fails instead of starting a fourth; a run stopped as
+    /// it waited for a slot, never started, is no start of it.
+    #[test]
+    fn jobs_d4_a_chain_started_three_times_fails() {
+        let (_d, app) = app();
+        let m = failing_mirror(&app);
+        let a = rows(&app, m.id, &[("sync", "stopped", Some(1), None)])[0];
+        let b = rows(&app, m.id, &[("sync", "stopped", Some(2), Some(a))])[0];
+        let waited = rows(&app, m.id, &[("sync", "stopped", None, Some(b))])[0];
+        assert_eq!(starts(&app.db, waited).unwrap(), 2);
+        requeue(&app);
+        all_ended(&app);
+        let ran = list(&app.db, Some(m.id), 10).unwrap();
+        assert_eq!(ran[0].retry_of, Some(waited), "{ran:?}");
+        assert_eq!(starts(&app.db, ran[0].id).unwrap(), 3);
+        // That run stopped too: the chain has started three times.
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE jobs SET state = 'stopped' WHERE id = ?1",
+                    [ran[0].id],
+                )
+            })
+            .unwrap();
+        requeue(&app);
+        all_ended(&app);
+        let now = list(&app.db, Some(m.id), 10).unwrap();
+        assert_eq!(now.len(), ran.len(), "{now:?}");
+        assert_eq!(now[0].state, "failed");
+        assert_eq!(
+            now[0].summary,
+            "the server stopped during it 3 times: not started again"
+        );
+    }
+
+    /// A stopped sync after which another sync ran is not run again: the
+    /// mirror has synced since.
+    #[test]
+    fn jobs_d4_only_a_repositorys_newest_stopped_job_runs_again() {
+        let (_d, app) = app();
+        let m = failing_mirror(&app);
+        rows(
+            &app,
+            m.id,
+            &[
+                ("sync", "stopped", Some(1), None),
+                ("sync", "ok", Some(2), None),
+            ],
+        );
+        requeue(&app);
+        all_ended(&app);
+        assert_eq!(list(&app.db, Some(m.id), 10).unwrap().len(), 2);
     }
 
     #[test]

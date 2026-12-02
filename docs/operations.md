@@ -842,8 +842,8 @@ pkgpod job 42                    # its state, summary and log's end
 pkgpod job 42 --cancel
 ```
 
-A job ends `ok`, `failed` or `cancelled` (a sync waiting for a slot on
-its storage is `queued`). The console's job page streams its log while
+A job ends `ok`, `failed`, `cancelled` or `stopped` (the server stopped
+under it; a sync waiting for a slot on its storage is `queued`). The console's job page streams its log while
 it runs, and its state as it changes (a queued job starting). Server
 admins have every repository's jobs on the Server page, Jobs: filtered
 by repository, kind and state, a hundred a page, following those that
@@ -866,13 +866,25 @@ pkgpod settings --jobs-days 30   # 0: keep all
 pkgpod cleanup                   # the daily run now: cleanup rules and old jobs
 ```
 
-When the server stops, it cancels the running jobs and waits up to 10
+When the server stops, it stops the running jobs and waits up to 10
 seconds for them to end (a sync's rsync stops with it): they end
-cancelled, "the server stopped". A job that did not end by then is
+`stopped`, "the server stopped". A job that did not end by then is
 recorded so too. On the next start, a job still recorded as running (the
-server was killed) is marked failed ("the server stopped during the
-job"), and what imports and uploads left half done is removed. Start
-the jobs again.
+server was killed) is marked `stopped` ("the server stopped during the
+job"), and what imports and uploads left half done is removed.
+
+Then the server runs each stopped sync again, as a new job by `server`
+whose `retry_of` names the stopped one (`pkgpod job` says so), when it
+is still its mirror's newest sync. A sync that keeps stopping the
+server (it runs it out of memory, say) is not started forever: once
+three runs of it have started, the stopped one is marked failed ("the
+server stopped during it 3 times: not started again"). A run that
+stopped as it waited for a slot never started and does not count. An
+import is not run again: what it imports, and a registry's password,
+are not kept; start it again by hand. The repository's status and the
+console count a stopped sync as running, as good as the sync before it;
+`/metrics` has each repository's stopped jobs and the jobs that ran
+them again (`pkgpod_jobs_stopped`, `pkgpod_jobs_retried`).
 
 ## Monitoring
 
@@ -885,6 +897,8 @@ the jobs again.
   `pkgpod_repository_updated_timestamp_seconds`;
 - `pkgpod_mirror_sync_ok` (1 if the last finished sync went well),
   `pkgpod_mirror_last_success_timestamp_seconds`;
+- `pkgpod_jobs_stopped` and `pkgpod_jobs_retried` (a repository's jobs
+  kept that the server stopped under, and that ran one again);
 - `pkgpod_proxy_cache_bytes`;
 - `pkgpod_served_files_total`, `pkgpod_downloads_total` (counters since
   the process started).

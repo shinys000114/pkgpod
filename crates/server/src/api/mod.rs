@@ -3249,10 +3249,19 @@ pub(crate) async fn all_jobs(
         return Err(Error::Invalid(format!("kind {k:?}: sync or import")));
     }
     if let Some(st) = given(&q.state)
-        && !["queued", "running", "ok", "failed", "cancelled", "active"].contains(&st)
+        && ![
+            "queued",
+            "running",
+            "ok",
+            "failed",
+            "cancelled",
+            "stopped",
+            "active",
+        ]
+        .contains(&st)
     {
         return Err(Error::Invalid(format!(
-            "state {st:?}: queued, running, ok, failed, cancelled or active"
+            "state {st:?}: queued, running, ok, failed, cancelled, stopped or active"
         )));
     }
     let f = crate::jobs::Filter {

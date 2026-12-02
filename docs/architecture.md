@@ -641,8 +641,9 @@ the job is given the typed address and the reach of who asked: a server
 admin's import may read a directory on the server and fetch from an
 internal network, anyone else's fetches at public reach.
 
-A job is a row in `jobs` (state `running`, then `ok`, `failed` or
-`cancelled`, a summary and a JSON report) and a log file,
+A job is a row in `jobs` (state `running`, then `ok`, `failed`,
+`cancelled` or `stopped` by the server's stop, a summary, a JSON report,
+and `retry_of`, the stopped job it runs again) and a log file,
 `<data_dir>/jobs/<id>.log`. The console's job page reads the log as
 Server-Sent Events from `/jobs/<id>/stream`: `log` events carry the
 lines written after a byte offset (the event id, so a browser that

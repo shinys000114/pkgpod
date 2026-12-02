@@ -489,6 +489,7 @@ mod tests {
             finished: None,
             summary: String::new(),
             report: json!({"missing_upstream": ["pool/b.deb"]}),
+            retry_of: None,
         };
         let change = api::repo_patch(
             State(app.clone()),

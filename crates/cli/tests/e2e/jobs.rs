@@ -426,9 +426,10 @@ fn rsyncs_in(dir: &Path) -> Vec<u32> {
 }
 
 /// A stopping server stops its jobs first: a sync's rsync goes with it,
-/// and the job ends cancelled by the server's stop.
+/// and the job ends stopped by the server's stop. The next start runs it
+/// again, as a new job by the server that names it.
 #[test]
-fn a_stopping_server_stops_its_syncs() {
+fn jobs_d4_a_stopping_server_stops_its_syncs_and_runs_them_again() {
     if !have("rsync") {
         return;
     }
@@ -466,13 +467,108 @@ fn a_stopping_server_stops_its_syncs() {
     }
     assert!(left.is_empty(), "rsync left running: {left:?}");
     s.restart();
-    let j = &s.json(&["jobs", "rs"])[0];
-    let ended = (j["state"].as_str(), j["summary"].as_str());
+    let jobs = s.json(&["jobs", "rs"]);
+    let (again, stopped) = (&jobs[0], &jobs[1]);
+    let ended = (stopped["state"].as_str(), stopped["summary"].as_str());
     assert_eq!(
         ended,
-        (Some("cancelled"), Some("the server stopped")),
-        "{j}"
+        (Some("stopped"), Some("the server stopped")),
+        "{stopped}"
     );
+    assert_eq!(again["retry_of"], stopped["id"], "{again}");
+    assert_eq!(again["actor"], "server", "{again}");
+    // The run again is stopped here, and its rsync with it.
+    let _ = s.try_pkgpod(&format!("job {} --cancel", again["id"]));
+    ended_job(&s, "rs");
+    let t = Instant::now();
+    while !rsyncs_in(s.dir.path()).is_empty() && t.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let left = rsyncs_in(s.dir.path());
+    for p in &left {
+        let _ = Command::new("kill")
+            .args(["-KILL", &p.to_string()])
+            .status();
+    }
+    assert!(left.is_empty(), "rsync of the run again left: {left:?}");
+}
+
+/// `repo`'s jobs, newest first.
+fn jobs_of(s: &Server, repo: &str) -> Vec<Value> {
+    s.json(&["jobs", repo]).as_array().unwrap().clone()
+}
+
+/// A server killed during a sync (its row left running) marks it
+/// stopped as it starts and runs it again; the status and /metrics say
+/// so. A chain of runs that has started three times fails instead.
+#[test]
+fn jobs_d4_a_killed_server_runs_its_sync_again_up_to_three_starts() {
+    let mut s = Server::start();
+    // Nothing listens there: each run fails at once.
+    let up = format!("http://127.0.0.1:{}/files/", free_port());
+    s.add_repo(&format!("m files mirror source={up}"));
+    let running = |s: &Server, retry_of: &str| {
+        sql(
+            s,
+            &format!(
+                "INSERT INTO jobs (repo, kind, state, actor, created, started, retry_of)
+                 SELECT id, 'sync', 'running', 'admin', 1, 1, {retry_of} FROM repos WHERE name = 'm'"
+            ),
+        )
+    };
+    running(&s, "NULL");
+    s.restart();
+    ended_job(&s, "m");
+    let jobs = jobs_of(&s, "m");
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    let (again, stopped) = (&jobs[0], &jobs[1]);
+    assert_eq!(
+        (stopped["state"].as_str(), stopped["summary"].as_str()),
+        (Some("stopped"), Some("the server stopped during the job")),
+        "{stopped}"
+    );
+    assert_eq!(again["retry_of"], stopped["id"], "{again}");
+    assert_eq!(again["state"], "failed", "{again}");
+    let st = s.json(&["status", "m"]);
+    assert_eq!(st["sync"]["retry_of"], stopped["id"], "{st}");
+    let pw = admin_password(&s);
+    let tok = admin_token_of(&s, "admin", &pw);
+    let metrics = reqwest::blocking::Client::new()
+        .get(format!("{}/metrics", s.api))
+        .bearer_auth(&tok)
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    for line in [
+        "pkgpod_jobs_stopped{repo=\"m\"} 1",
+        "pkgpod_jobs_retried{repo=\"m\"} 1",
+    ] {
+        assert!(metrics.lines().any(|l| l == line), "{line}:\n{metrics}");
+    }
+
+    // The run again stopped too, and a third run that started: the chain
+    // has started three times.
+    sql(
+        &s,
+        &format!(
+            "UPDATE jobs SET state = 'stopped' WHERE id = {}",
+            again["id"]
+        ),
+    );
+    running(&s, &again["id"].to_string());
+    s.restart();
+    let jobs = jobs_of(&s, "m");
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    assert_eq!(
+        (jobs[0]["state"].as_str(), jobs[0]["summary"].as_str()),
+        (
+            Some("failed"),
+            Some("the server stopped during it 3 times: not started again")
+        ),
+        "{jobs:?}"
+    );
+    assert_eq!(s.json(&["status", "m"])["sync"]["state"], "failed");
 }
 
 /// Sets whether `repo`'s address counts as a server admin's (what a
