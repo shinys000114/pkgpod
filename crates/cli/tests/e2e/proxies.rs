@@ -890,12 +890,14 @@ fn meta_fetch_named_urls_and_redirects_stay_within_reach() {
     }
     assert!(asked.iter().any(|a| a == "/acme"), "{asked:?}");
     let rows = s.json(&["cache", "np"])["rows"].clone();
-    let kept: Vec<&str> = rows
+    // Rows come newest use first; the three may fall in two seconds.
+    let mut kept: Vec<&str> = rows
         .as_array()
         .unwrap()
         .iter()
         .map(|r| r["path"].as_str().unwrap())
         .collect();
+    kept.sort_unstable();
     assert_eq!(kept, ["hello", "hello/-/hello-1.0.0.tgz", "near"], "{rows}");
 }
 
