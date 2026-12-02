@@ -742,11 +742,19 @@ fn tagged(mut r: Response, etag: &str) -> Response {
 /// Checks a group as `who` makes or changes it: its format has groups
 /// (whether or not the change names members), and its members, read as
 /// the engine stores the list, are repositories `who` may read, of the
-/// group's format and not groups. One `who` may not read is refused as
-/// one there is not, before anything is said of what it is. Only the
-/// members the change adds are checked: one in `stored`, the group's
-/// list before the change (none at create), was checked when it was
-/// added, so keeping, moving or taking it out needs no right on it.
+/// group's format and not groups, and, as the group's readers read
+/// every member through it, ones `who` administers unless anyone may
+/// read them ([`crate::serving::public`]): a member's admin consents to
+/// its being read through a group. One `who` may not read is refused
+/// as one there is not, before anything is said of what it is; one it
+/// may read is told what it is (another format, a group) before it is
+/// told it needs admin on it (403). Only the members the change adds
+/// are checked: one in `stored`, the group's list before the change
+/// (none at create), was checked when it was added, so keeping, moving
+/// or taking it out needs no right on it. The API's create and settings
+/// change ask this, and so the CLI and the console; `admin import`
+/// asks nothing of a caller, and takes the members a dump lists as the
+/// server that wrote it let them be added.
 pub fn check_members(
     app: &App,
     who: &crate::auth::Caller,
@@ -797,6 +805,13 @@ pub fn check_members(
         if r.kind == Kind::Group {
             return Err(crate::Error::Invalid(format!(
                 "{m} is a group: groups are not members"
+            )));
+        }
+        if !crate::serving::public(app, &r)
+            && app.auth.role(who, m, false).is_none_or(|x| x < Role::Admin)
+        {
+            return Err(crate::Error::Forbidden(format!(
+                "adding {m} needs admin on it: it is not public"
             )));
         }
     }

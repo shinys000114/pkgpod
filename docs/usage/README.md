@@ -124,9 +124,20 @@ group refuses a write in the registry API's words: 401 to an anonymous
 caller, 405 `<group> is read through: push to a hosted repository` to
 any who logged in and may read it. Publish to a member. A group cannot
 be a member.
-Whoever adds a member must be able to read it: one they may not read
-is refused as a name there is not (404, `no repository <name>`);
-members the change keeps, moves or takes out are not checked again.
+Whoever adds a member must be able to read it and, as the group's
+readers read every member through it, be its admin unless it is
+public: a member's admin consents to its being read through a group.
+One they may not read is refused as a name there is not (404, `no
+repository <name>`); one they may read, not public, without admin on
+it, with 403 `adding <name> needs admin on it: it is not public`. A
+public member needs read alone, which anyone has. This holds wherever
+members are set: the API's create and settings change, and so `pkgpod
+repo create` and `repo set` and the console's settings. Members the
+change keeps, moves or takes out are not checked again, so a group's
+admin may reorder members it has no role on, and a member made private
+after it was added stays. `pkgpod admin import` checks no rights: it
+takes the members a dump lists, as the server that wrote it let them
+be added.
 
 A member's name is shown only to the group's admins and to those who
 may read the member by itself; anyone else is told how many others
@@ -308,7 +319,7 @@ through a team:
 | --- | --- |
 | read | read the repository (and its versions, packages, downloads) |
 | write | upload, run operations, label, roll back, promote into it, import, sync, manage a proxy's cache |
-| admin | change its settings and its grants, manage its badge token |
+| admin | change its settings and its grants, manage its badge token, add it to a group while it is not public |
 
 ```sh
 pkgpod user add dev                           # asks for the password (--password-stdin, --admin)

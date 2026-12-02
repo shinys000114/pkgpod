@@ -7847,6 +7847,181 @@ fn group_members_not_readable_are_refused_as_not_there() {
     assert_eq!(save("a, p"), nosuch.replace("nosuch", "p"));
 }
 
+/// A group's admin adds a member that is not public only with admin on
+/// it, as its readers then read it through the group: one who may read
+/// or write it is refused 403, naming it, by the API, the CLI and the
+/// console alike, and the group keeps its members. A public member
+/// needs read alone, which anyone has; one the admin may not read is
+/// still refused as one there is not.
+#[test]
+fn group_consent_a_private_member_is_added_by_its_admin_alone() {
+    let s = Server::start();
+    for r in ["hello", "tools"] {
+        s.cli(&["repo", "create", r, "-f", "files", "-s", "public=true"])
+            .unwrap();
+    }
+    for r in ["acme", "secret"] {
+        s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
+    }
+    s.cli(&[
+        "repo",
+        "create",
+        "g",
+        "-f",
+        "files",
+        "-k",
+        "group",
+        "-s",
+        "members=hello",
+    ])
+    .unwrap();
+    s.cli_in(&["user", "add", "u", "--password-stdin"], "u-password")
+        .unwrap();
+    s.cli(&["grant", "set", "g", "user:u", "admin"]).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let patch = |members: Value| {
+        let r = c
+            .patch(format!("{}/api/v1/repos/g", s.api))
+            .basic_auth("u", Some("u-password"))
+            .json(&json!({"settings": {"members": members}}))
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let members = || s.json(&["repo", "show", "g"])["settings"]["members"].clone();
+    let refused = "adding acme needs admin on it: it is not public";
+    // Read or write on acme is not enough.
+    for role in ["read", "write"] {
+        s.cli(&["grant", "set", "acme", "user:u", role]).unwrap();
+        let (st, body) = patch(json!(["hello", "acme"]));
+        assert_eq!(st, 403, "{role}: {body}");
+        assert!(body.contains(refused), "{role}: {body}");
+        assert_eq!(members(), json!(["hello"]), "{role}");
+    }
+    // The CLI, with u's token, and the console's save are told alike.
+    let tok = token_of(&s, "u", "u-password");
+    let out = s
+        .cmd()
+        .env("PKGPOD_TOKEN", &tok)
+        .args(["repo", "set", "g", "members=hello acme"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains(refused), "{err}");
+    let (cc, sid, csrf) = console_login(&s, "u", "u-password");
+    let saved = cc
+        .post(format!("{}/c/r/g/settings", s.api))
+        .header("cookie", format!("pkgpod_session={sid}"))
+        .header("x-csrf-token", &csrf)
+        .form(&[("members", "hello\r\nacme\r\n")])
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert!(saved.contains(refused), "{saved}");
+    assert_eq!(members(), json!(["hello"]));
+    // One u may not read is one there is not, whatever it is.
+    let (st, body) = patch(json!(["hello", "secret"]));
+    assert_eq!(st, 404, "{body}");
+    assert!(body.contains("no repository secret"), "{body}");
+    assert!(!body.contains("public"), "{body}");
+    // A public member needs read alone: tools, where u has no role.
+    let (st, body) = patch(json!(["hello", "tools"]));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(members(), json!(["hello", "tools"]));
+    // acme's admin adds it.
+    s.cli(&["grant", "set", "acme", "user:u", "admin"]).unwrap();
+    let (st, body) = patch(json!(["hello", "tools", "acme"]));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(members(), json!(["hello", "tools", "acme"]));
+}
+
+/// A member a group lists was let in when it was added: the group's
+/// admin keeps and moves it with no role on it, through the API and the
+/// console's save (which sends the list each time); taken out, it is
+/// added again only by one with admin on it.
+#[test]
+fn group_consent_is_asked_of_added_members_only() {
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "hello",
+        "-f",
+        "files",
+        "-s",
+        "public=true",
+    ])
+    .unwrap();
+    s.cli(&["repo", "create", "acme", "-f", "files"]).unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "g",
+        "-f",
+        "files",
+        "-k",
+        "group",
+        "-s",
+        "members=hello,acme",
+    ])
+    .unwrap();
+    s.cli_in(&["user", "add", "u", "--password-stdin"], "u-password")
+        .unwrap();
+    s.cli(&["grant", "set", "g", "user:u", "admin"]).unwrap();
+    s.cli(&["grant", "set", "acme", "user:u", "read"]).unwrap();
+    let c = reqwest::blocking::Client::new();
+    let patch = |settings: Value| {
+        let r = c
+            .patch(format!("{}/api/v1/repos/g", s.api))
+            .basic_auth("u", Some("u-password"))
+            .json(&json!({ "settings": settings }))
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let stored = |k: &str| s.json(&["repo", "show", "g"])["settings"][k].clone();
+    // Moved, by one who reads acme.
+    let (st, body) = patch(json!({"members": ["acme", "hello"]}));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(stored("members"), json!(["acme", "hello"]));
+    // Kept and moved back by one with no role on it at all: through the
+    // API with another setting, and the console's save.
+    s.cli(&["grant", "revoke", "acme", "user:u"]).unwrap();
+    let (st, body) = patch(json!({"description": "api", "members": ["acme", "hello"]}));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(stored("description"), json!("api"));
+    let (cc, sid, csrf) = console_login(&s, "u", "u-password");
+    let saved = cc
+        .post(format!("{}/c/r/g/settings", s.api))
+        .header("cookie", format!("pkgpod_session={sid}"))
+        .header("x-csrf-token", &csrf)
+        .form(&[("description", "console"), ("members", "hello\r\nacme\r\n")])
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert!(saved.contains("Saved."), "{saved}");
+    assert_eq!(stored("description"), json!("console"));
+    assert_eq!(stored("members"), json!(["hello", "acme"]));
+    // Taken out, then put back: added again, so asked again.
+    let (st, body) = patch(json!({"members": ["hello"]}));
+    assert_eq!(st, 200, "{body}");
+    s.cli(&["grant", "set", "acme", "user:u", "write"]).unwrap();
+    let (st, body) = patch(json!({"members": ["hello", "acme"]}));
+    assert_eq!(st, 403, "{body}");
+    assert!(
+        body.contains("adding acme needs admin on it: it is not public"),
+        "{body}"
+    );
+    assert_eq!(stored("members"), json!(["hello"]));
+    s.cli(&["grant", "set", "acme", "user:u", "admin"]).unwrap();
+    let (st, body) = patch(json!({"members": ["hello", "acme"]}));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(stored("members"), json!(["hello", "acme"]));
+}
+
 /// Two public groups of files repositories: `pkgs` of hello (public)
 /// and acme (not), `lone` of acme alone; neither is public to anyone,
 /// a member not being. Users: gr reads the groups only, mr the groups
