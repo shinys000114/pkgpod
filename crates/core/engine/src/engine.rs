@@ -397,8 +397,8 @@ impl Engine {
     /// Makes a repository taken in from a dump (`admin import`), as a
     /// server admin would ([`Engine::create_repo_as`], its addresses
     /// trusted). A group's members are checked as the list a dump
-    /// keeps ([`Listed::Imported`]): one not there is taken, as the
-    /// group reads it.
+    /// keeps ([`Listed::Imported`]): one not there and their order are
+    /// taken, as the group reads them.
     pub fn create_repo_imported(&self, n: NewRepo, actor: &str) -> Result<RepoInfo> {
         self.make_repo(n, actor, Trust::Admin, Listed::Imported)
     }

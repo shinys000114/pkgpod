@@ -71,10 +71,14 @@ an upstream's content into a hosted repository as one version (see
 A **group** answers, for each package, from the first member that has
 it, alone: a package's versions are not merged with a later member's,
 so a package of the same name further down (a public registry's,
-through a proxy) never adds to or outranks it. A member is a
-repository there, of the group's format, not a group and not the group
-itself (`<name> is of format <format>, not <format>`, `<name> is a
-group: groups are not members`). A proxy member whose
+through a proxy) never adds to or outranks it. It asks its hosted and
+mirror members first, in the order it lists them, then its proxies, in
+theirs: a list that puts a proxy before a hosted or mirror member is
+refused with 400, `<proxy> is a proxy, listed before hosted repository
+<name>: list proxies after hosted and mirror members`, not reordered.
+A member is a repository there, of the group's format, not a group and
+not the group itself (`<name> is of format <format>, not <format>`,
+`<name> is a group: groups are not members`). A proxy member whose
 upstream fails (not there, or an error) and that keeps nothing for the
 name ends the search: the group answers 502 for it, rather than serve
 a later member's package of the same name. A server error of the
@@ -165,9 +169,10 @@ there are). A member's own change is never refused: its groups are
 read as less open at once, and a save of the group that keeps its
 `visibility` (the console sends every field) is not refused for it.
 `pkgpod admin import` checks no rights, and takes a group's list as
-the group reads it: a member not there is kept and read without, said
-in a warning; a member of another format or a group leaves that group
-out, as at create.
+the group reads it: a member not there is kept and read without, and
+a proxy listed before a hosted or mirror member is kept there and
+asked after them, each said in a warning; a member of another format
+or a group leaves that group out, as at create.
 
 A member's name is shown only to the group's admins and to those who
 may read the member by itself; anyone else is told how many others

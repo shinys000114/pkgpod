@@ -204,18 +204,18 @@ there, `@scope%2Fname`.
 
 ## Groups
 
-A group reads its members in order. For each package, the first member
-that has it answers alone: a later member's versions of the same name
-are not added, so a hosted repository before a proxy of npmjs keeps your
-names from being taken by public ones. Search lists each package once,
-the first member's that has it. A package's dist-tags (`npm dist-tag
-ls`) are those of the member that has it, as its document and tarballs
-are. A lone `@scope` names no package: it is a 404, and no member is
-asked for it.
+A group reads its members in order, hosted ones before proxies. For each
+package, the first member that has it answers alone: a later member's
+versions of the same name are not added, so a hosted repository before a
+proxy of npmjs keeps your names from being taken by public ones. Search
+lists each package once, the first member's that has it. A package's
+dist-tags (`npm dist-tag ls`) are those of the member that has it, as
+its document and tarballs are. A lone `@scope` names no package: it is a
+404, and no member is asked for it.
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | npm repositories it reads, in this order. |
+| `members` | none | npm repositories it reads, in this order, hosted ones before proxies. |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh

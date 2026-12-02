@@ -216,16 +216,16 @@ there.
 
 ## Groups
 
-A group reads its members in order: for each image, the first member
-that has it answers. A proxy as the last member gives one address for
-your own images and the upstream's. A proxy whose upstream does not
-have the image goes on to the next member. One whose upstream could
-not be asked ends the search for a tag with its 502, as a later
-member's image of the same name is not served instead. A digest (a
+A group reads its members in order, hosted ones before proxies: for each
+image, the first member that has it answers. A proxy as the last member
+gives one address for your own images and the upstream's. A proxy whose
+upstream does not have the image goes on to the next member. One whose
+upstream could not be asked ends the search for a tag with its 502, as a
+later member's image of the same name is not served instead. A digest (a
 manifest by digest, a blob) is the same wherever it is found: the next
 member is asked where a proxy failed or a member does not have it (a
-hosted one that has the image too), and the group answers 502 only
-when no member has it and a proxy failed.
+hosted one that has the image too), and the group answers 502 only when
+no member has it and a proxy failed.
 
 ```sh
 pkgpod repo create all -f oci -k group -s members=img,hub -s visibility=public

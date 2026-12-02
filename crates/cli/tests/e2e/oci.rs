@@ -2123,15 +2123,16 @@ fn oci_upstream_a_tag_not_there_is_kept_while_it_fails() {
     assert_eq!(oci_said(&s, Method::GET, "/v2/op/app/manifests/2").0, 502);
 }
 
-/// A group asks its proxies as their upstreams answer: what a tag names
-/// is the first member's that has it, so a proxy whose upstream says it
-/// has not goes on to the next member, and one whose upstream cannot be
-/// asked ends the search with its 502 (a later member's image of the
-/// name is not served instead; it used to be, as the proxy said 404).
-/// What a digest names is the same wherever it is found: a failing
-/// proxy goes on too, and the group answers 502 only where no member
-/// has it and a proxy failed, else 404 (a blob the upstream had not was
-/// a 502 that ended the search).
+/// A group asks its proxies, after its hosted members, as their
+/// upstreams answer: what a tag names is the first member's that has
+/// it, so a hosted member that has it answers before a proxy is asked,
+/// a proxy whose upstream says it has not goes on to the next member,
+/// and one whose upstream cannot be asked ends the search with its 502
+/// (a later member's image of the name is not served instead; it used
+/// to be, as the proxy said 404). What a digest names is the same
+/// wherever it is found: a failing proxy goes on too, and the group
+/// answers 502 only where no member has it and a proxy failed, else 404
+/// (a blob the upstream had not was a 502 that ended the search).
 #[test]
 fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
     let s = Server::start();
@@ -2163,11 +2164,12 @@ fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
         ));
     }
     for (g, members) in [
-        ("gnone", "pnone,img"),
-        ("gdead", "pdead,img"),
+        ("gnone", "img,pnone"),
+        ("gdead", "img,pdead"),
         ("gdeadonly", "pdead"),
         ("gnoneonly", "pnone"),
         ("gtwo", "pdead,phas"),
+        ("gnext", "pnone,phas"),
     ] {
         s.mkrepo(&format!(
             "{g} -f oci -k group -s members={members} -s visibility=public"
@@ -2176,16 +2178,19 @@ fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
     let failed = "the proxy's upstream could not be asked";
     let get = |p: &str| oci_said(&s, Method::GET, p);
     for (p, want) in [
-        // Not there upstream: the next member.
+        // The hosted member's, before a proxy is asked.
         ("/v2/gnone/app/manifests/1".to_string(), 200),
         (format!("/v2/gnone/app/manifests/{md}"), 200),
         (format!("/v2/gnone/app/blobs/{layer}"), 200),
+        ("/v2/gdead/app/manifests/1".to_string(), 200),
+        (format!("/v2/gdead/app/blobs/{layer}"), 200),
+        // Not there upstream: the next member.
+        (format!("/v2/gnext/app/blobs/{od}"), 200),
+        ("/v2/gnone/other/manifests/1".to_string(), 404),
         // A tag where a proxy fails: its 502.
-        ("/v2/gdead/app/manifests/1".to_string(), 502),
+        ("/v2/gdead/other/manifests/1".to_string(), 502),
         ("/v2/gtwo/app/manifests/1".to_string(), 502),
         // A digest where a proxy fails: the next member.
-        (format!("/v2/gdead/app/manifests/{md}"), 200),
-        (format!("/v2/gdead/app/blobs/{layer}"), 200),
         (format!("/v2/gtwo/app/blobs/{od}"), 200),
         // No member has it: 502 where a proxy failed, else 404.
         (format!("/v2/gdeadonly/app/blobs/{layer}"), 502),
@@ -2213,8 +2218,8 @@ fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
 
 /// A hosted member that has the image but not a digest asked for goes
 /// on to the next member, as a proxy whose upstream has it not: a
-/// group answers 502 where no member has the digest and a proxy failed,
-/// before the hosted member or after it (it was the hosted member's 404
+/// group answers 502 where no member has the digest and a proxy after
+/// the hosted member failed (it was the hosted member's 404
 /// BLOB_UNKNOWN), its 404 where none failed, and what a later proxy's
 /// upstream has (it was a 404).
 #[test]
@@ -2244,9 +2249,8 @@ fn oci_group_502_where_a_proxy_failed_and_a_hosted_member_lacks_the_digest() {
         ));
     }
     for (g, members) in [
-        ("gdeadfirst", "pdead,img"),
-        ("gdeadlast", "img,pdead"),
-        ("gnone", "pnone,img"),
+        ("gdead", "img,pdead"),
+        ("gnone", "img,pnone"),
         ("ghas", "img,phas"),
     ] {
         s.mkrepo(&format!(
@@ -2256,26 +2260,8 @@ fn oci_group_502_where_a_proxy_failed_and_a_hosted_member_lacks_the_digest() {
     let unknown = format!("sha256:{}", "1".repeat(64));
     let failed = "the proxy's upstream could not be asked";
     for (g, what, want) in [
-        (
-            "gdeadfirst",
-            format!("blobs/{unknown}"),
-            (502, "BLOB_UNKNOWN"),
-        ),
-        (
-            "gdeadlast",
-            format!("blobs/{unknown}"),
-            (502, "BLOB_UNKNOWN"),
-        ),
-        (
-            "gdeadfirst",
-            format!("manifests/{unknown}"),
-            (502, "UNKNOWN"),
-        ),
-        (
-            "gdeadlast",
-            format!("manifests/{unknown}"),
-            (502, "UNKNOWN"),
-        ),
+        ("gdead", format!("blobs/{unknown}"), (502, "BLOB_UNKNOWN")),
+        ("gdead", format!("manifests/{unknown}"), (502, "UNKNOWN")),
         ("gnone", format!("blobs/{unknown}"), (404, "BLOB_UNKNOWN")),
         (
             "gnone",

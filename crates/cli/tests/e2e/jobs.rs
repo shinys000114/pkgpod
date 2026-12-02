@@ -2275,6 +2275,70 @@ fn secret_kept_across_a_backup_and_restore() {
     assert!(!d3.join("secrets.key").exists());
 }
 
+/// A dump's group is taken in as it is read: a proxy listed before a
+/// hosted member and a member not there (as a dump of another server
+/// may list them) are kept, the import says how the group reads them,
+/// and the new server asks the hosted member first: its file is
+/// answered, not the proxy's failing upstream.
+#[test]
+fn group_check_import_takes_a_group_as_it_is_read() {
+    let mut s = Server::start();
+    cli_ok(&s, "repo create h -f files -s visibility=public");
+    upload_text(&s, "h", "a/own.txt", "own");
+    let dead = format!("http://127.0.0.1:{}/", dead_port());
+    let proxy = format!("repo create px -f files -k proxy -s upstream={dead}");
+    cli_ok(&s, &format!("{proxy} -s visibility=public"));
+    cli_ok(
+        &s,
+        "repo create g -f files -k group -s members=h,px -s visibility=public",
+    );
+    assert_eq!(get(&s.url("/g/a/own.txt"), None), (200, "own".into()));
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", dump.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    let at = dump.join("repos/g/repo.json");
+    let mut r: Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+    r["settings"]["members"] = json!(["px", "gone", "h"]);
+    std::fs::write(&at, r.to_string()).unwrap();
+    let (cfg2, d2, mport) = elsewhere(&s, "taken");
+    let old_main = s.dir.path().join("data/storages/main/store");
+    let (ok, out) = admin_of(
+        &cfg2,
+        &[
+            "import",
+            dump.to_str().unwrap(),
+            "--blobs-from",
+            old_main.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "{out}");
+    for said in [
+        "warning: g: its member gone is not there: it is read without it\n",
+        "warning: g: its members are read hosted and mirror ones first: h, px\n",
+    ] {
+        assert!(out.contains(said), "{said}: {out}");
+    }
+    let db = rusqlite::Connection::open(d2.join("pkgpod.db")).unwrap();
+    let stored: String = db
+        .query_row("SELECT settings FROM repos WHERE name = 'g'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored["members"], json!(["px", "gone", "h"]));
+    // Served from the new data on the old ports, to the old admin: the
+    // group is read as private while it lists a member not there.
+    s.api = format!("http://127.0.0.1:{mport}");
+    s.child = serve(&cfg2, Stdio::inherit());
+    s.wait_api();
+    s.wait_listening(s.serve_port, Some("default"));
+    let pw = admin_password(&s);
+    let own = get(&s.url("/g/a/own.txt"), Some(("admin", &pw)));
+    assert_eq!(own, (200, "own".into()));
+}
+
 /// A dump's addresses are read again as it is taken in: each is a
 /// server admin's then (trusted, whoever set it), and the repositories
 /// that fetch from an internal network are named. One address this

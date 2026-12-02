@@ -282,7 +282,7 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
     if kind == crate::Kind::Group {
         v.insert(0, Field::list(
             "members",
-            "Repositories of the same format it reads, in this order: for each package, the first that has it answers alone.",
+            "Repositories of the same format it reads, in this order, hosted and mirror ones before proxies: for each package, the first that has it answers alone.",
         ));
     }
     v

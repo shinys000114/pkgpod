@@ -4,11 +4,12 @@
 
 use super::*;
 
-/// A group of registries: the first member that has the image answers
-/// alone (a proxy has it if its upstream does). Whoever may read the
-/// group reads every member through it. A proxy whose upstream cannot
-/// be asked ends the search for what a tag names, which a later member
-/// may name otherwise: the group answers its 502. What a digest names
+/// A group of registries, its hosted members asked before its proxies:
+/// the first member that has the image answers alone (a proxy has it if
+/// its upstream does). Whoever may read the group reads every member
+/// through it. A proxy whose upstream cannot be asked ends the search
+/// for what a tag names, which a later member may name otherwise: the
+/// group answers its 502. What a digest names
 /// is the same wherever it is found, so the next member is asked where
 /// a proxy failed or a member does not have it (a hosted one that has
 /// the image but not the digest too); if none has it, the group answers
@@ -25,7 +26,7 @@ pub(super) async fn group(
     target: Target,
     req: Request,
 ) -> Response {
-    // Those there, of its format and not groups, as the group reads them.
+    // Hosted members before proxies, as the group asks them.
     let members = pkgpod_engine::read_members(&g, |m| app.engine().repo(m).ok(), |r| r);
     let method = req.method().clone();
     let by_digest = match &target {

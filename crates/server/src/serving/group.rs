@@ -91,10 +91,11 @@ fn rules(format: &str) -> Option<&'static dyn GroupRules> {
     crate::registry::get().group_rules(format)
 }
 
-/// The members a caller reads through the group, in order
-/// ([`pkgpod_engine::read_members`]): every one there, of its format
-/// and not a group, the same to whoever may read the group (with a read
-/// the group grants: see [`from`]).
+/// The members a caller reads through the group, in the order it asks
+/// them ([`pkgpod_engine::read_members`]): every one there, of its
+/// format and not a group, hosted and mirror ones before proxies, the
+/// same to whoever may read the group (with a read the group grants:
+/// see [`from`]).
 fn members(app: &App, at: &At) -> Vec<Served> {
     pkgpod_engine::read_members(&at.served.repo, |m| app.served(m).ok(), |s| &s.repo)
 }
@@ -745,19 +746,19 @@ fn tagged(mut r: Response, etag: &str) -> Response {
 /// anything is said of what it is; then what each member is, as the
 /// engine checks it wherever a group is made or changed
 /// ([`pkgpod_engine::Engine::check_group`]: its format has groups, a
-/// member is there, of its format, not a group nor itself), so one
-/// `who` may read is told what it is before it is told it needs admin
-/// on it (403): as the group's readers read every member through it,
-/// `who` administers each unless anyone may read it
-/// ([`crate::serving::visibility`]): a member's admin consents to its
-/// being read through a group. Only the members the change adds are
-/// checked: one in `stored`, the group's list before the change (none
-/// at create), was checked when it was added, so keeping, moving or
-/// taking it out needs no right on it. Then the group's visibility
-/// ([`check_visibility`]). The API's create and settings change ask
-/// this, and so the CLI and the console; `admin import` asks nothing
-/// of a caller, and the engine takes the members a dump lists as the
-/// group reads them, one not there too
+/// member is there, of its format, not a group nor itself, no proxy
+/// before a hosted or mirror member), so one `who` may read is told
+/// what it is before it is told it needs admin on it (403): as the
+/// group's readers read every member through it, `who` administers
+/// each unless anyone may read it ([`crate::serving::visibility`]): a
+/// member's admin consents to its being read through a group. Only the
+/// members the change adds are checked: one in `stored`, the group's
+/// list before the change (none at create), was checked when it was
+/// added, so keeping, moving or taking it out needs no right on it.
+/// Then the group's visibility ([`check_visibility`]). The API's create
+/// and settings change ask this, and so the CLI and the console;
+/// `admin import` asks nothing of a caller, and the engine takes the
+/// members a dump lists as the group reads them
 /// ([`pkgpod_engine::Listed::Imported`]).
 pub fn check_members(
     app: &App,
@@ -1876,10 +1877,11 @@ mod tests {
         (st, loc, len, String::from_utf8(b.to_vec()).unwrap())
     }
 
-    /// A member that fails what the group asks it first answers no
-    /// reader of the group: a files proxy whose upstream answers 500 is
-    /// not relayed with its upstream's address, the group answers 502
-    /// in its own words (a HEAD too), and logs the member, once a while.
+    /// A member that fails what the group asks it answers no reader of
+    /// the group: a files proxy whose upstream answers 500, asked after
+    /// a hosted member that has not the file, is not relayed with its
+    /// upstream's address, the group answers 502 in its own words (a
+    /// HEAD too), and logs the member, once a while.
     #[tokio::test]
     async fn a_group_answers_a_failed_member_in_its_own_words() {
         use crate::serving::proxy::tests::{app, proxy_repo, reply, stub};
@@ -1895,7 +1897,7 @@ mod tests {
             "grpfirst",
             "files",
             true,
-            Some(&["grpfirst-up", "grpfirst-pub"]),
+            Some(&["grpfirst-pub", "grpfirst-up"]),
         );
         let own = "grpfirst: a member could not be asked\n";
         for m in [Method::GET, Method::HEAD, Method::GET] {
@@ -2061,7 +2063,7 @@ mod tests {
             proxy_repo(&app, p, "files", &up);
         }
         made(&app, "grpul-once-pub", "files", true, None);
-        let ms = ["grpul-once-a", "grpul-once-b", "grpul-once-pub"];
+        let ms = ["grpul-once-pub", "grpul-once-a", "grpul-once-b"];
         made(&app, "grpul-once", "files", true, Some(&ms));
         made(
             &app,
@@ -2110,9 +2112,9 @@ mod tests {
     }
 
     /// A files group's address without its slash redirects to its
-    /// listing, as a maven group's does, whatever its first member: a
-    /// proxy's listing or failure is not answered there, nor is a group
-    /// of no members not found there.
+    /// listing, as a maven group's does, whatever its members: a proxy
+    /// member's listing or failure is not answered there, nor is a
+    /// group of no members not found there.
     #[tokio::test]
     async fn a_files_group_s_address_redirects_to_its_listing() {
         use crate::serving::proxy::tests::{app, proxy_repo, reply, stub};
@@ -2125,7 +2127,7 @@ mod tests {
             "grpslash",
             "files",
             true,
-            Some(&["grpslash-up", "grpslash-pub"]),
+            Some(&["grpslash-pub", "grpslash-up"]),
         );
         made(&app, "grpslash-none", "files", true, Some(&[]));
         for (path, to) in [

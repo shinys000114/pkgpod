@@ -20,13 +20,15 @@ use crate::{Error, Kind, Result};
 #[derive(Debug, Clone, Copy)]
 pub enum Listed<'a> {
     /// The list a change makes, of the one the group had (none when it
-    /// is made). The members the change adds are checked; those it
-    /// keeps, moves or takes out are not checked again: one deleted
-    /// since does not stop a change of the group that leaves it there.
+    /// is made). The members the change adds are checked, and the order
+    /// it makes; those it keeps, moves or takes out are not checked
+    /// again: one deleted since, or a list's order taken in from a dump,
+    /// does not stop a change of the group that leaves them as they are.
     Changed(&'a [String]),
     /// A list taken in from a dump (`admin import`), as the server that
     /// wrote it stored it: every member there is checked, but one not
-    /// there is taken as reading takes it ([`read_members`]): skipped.
+    /// there and the order are taken as reading takes them
+    /// ([`read_members`]): skipped, and hosted and mirror members first.
     Imported,
 }
 
@@ -35,7 +37,11 @@ impl Engine {
     /// `listed` says what that list is:
     /// - `format` has groups ([`crate::Format::groups`]);
     /// - a member is not the group itself, is there, is of `format` and
-    ///   is not a group.
+    ///   is not a group;
+    /// - no proxy comes before a hosted or mirror member: such a list
+    ///   is refused, naming both, not reordered (a group asks its
+    ///   hosted and mirror members first, so a public registry's
+    ///   package never answers for a name they have).
     ///
     /// `deploy` and name patterns are not settings yet.
     pub fn check_group(
@@ -88,6 +94,38 @@ impl Engine {
                 )));
             }
         }
+        if matches!(listed, Listed::Imported) {
+            return Ok(());
+        }
+        // Each member's kind where the group reads it (there, of its
+        // format, not a group nor itself): the order is of those.
+        let kinds: Vec<Option<Kind>> = members
+            .iter()
+            .map(|m| {
+                let r = self.repo(m).ok()?;
+                (r.format == format && r.kind != Kind::Group && m != group).then_some(r.kind)
+            })
+            .collect();
+        // Where the list had a proxy before a hosted or mirror member
+        // (taken in from a dump), a change that keeps them so is no
+        // change of their order.
+        let at = |m: &str| before.iter().position(|b| b == m);
+        let had = |p: &str, h: &str| matches!((at(p), at(h)), (Some(i), Some(j)) if i < j);
+        for (i, p) in members.iter().enumerate() {
+            if kinds[i] != Some(Kind::Proxy) {
+                continue;
+            }
+            for (h, k) in members.iter().zip(&kinds).skip(i + 1) {
+                if let Some(k @ (Kind::Hosted | Kind::Mirror)) = k
+                    && !had(p, h)
+                {
+                    return Err(Error::Invalid(format!(
+                        "{p} is a proxy, listed before {} repository {h}: list proxies after hosted and mirror members",
+                        k.as_str()
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -107,16 +145,18 @@ pub(crate) fn listed(settings: &Value) -> Vec<String> {
 
 /// The members group `g` reads, in the order it asks them, of those it
 /// lists, each found by `look` (`None` for one not there) and `info`
-/// its repository: those there, of its format and not groups, in the
-/// list's order. A change of the list is checked
-/// ([`Engine::check_group`]); one taken in from a dump is read so, as
-/// is one whose member was deleted.
+/// its repository: those there, of its format and not groups, the
+/// hosted and mirror ones first, then the proxies, each in the list's
+/// order. A change of the list is checked ([`Engine::check_group`]);
+/// one taken in from a dump is read so, as is one whose member was
+/// deleted.
 pub fn read_members<T>(
     g: &RepoInfo,
     look: impl Fn(&str) -> Option<T>,
     info: impl Fn(&T) -> &RepoInfo,
 ) -> Vec<T> {
-    g.setting_list("members")
+    let mut v: Vec<T> = g
+        .setting_list("members")
         .iter()
         .filter(|m| **m != g.name)
         .filter_map(|m| look(m))
@@ -124,7 +164,10 @@ pub fn read_members<T>(
             let r = info(m);
             r.format == g.format && r.kind != Kind::Group
         })
-        .collect()
+        .collect();
+    // Stable: each class keeps the list's order.
+    v.sort_by_key(|m| info(m).kind == Kind::Proxy);
+    v
 }
 
 #[cfg(test)]
@@ -146,11 +189,12 @@ mod tests {
         }
     }
 
-    /// A group reads its members there, of its format and not groups, in
-    /// the list's order: a list taken in from a dump with a member not
-    /// there, one of another format and a group is read so.
+    /// A group reads its members there, of its format and not groups,
+    /// hosted and mirror ones first, then proxies, each in the list's
+    /// order: a list taken in from a dump with a proxy first, a member
+    /// not there, one of another format and a group is read so.
     #[test]
-    fn group_check_read_members_skips_the_rest() {
+    fn group_check_read_members_puts_proxies_last_and_skips_the_rest() {
         let mut g = repo("g", "files", Kind::Group);
         g.settings = json!({"members": ["p1", "h1", "gone", "npm1", "g2", "g", "m1", "p2", "h2"]});
         let there = [
@@ -168,7 +212,7 @@ mod tests {
             .into_iter()
             .map(|r| r.name)
             .collect();
-        assert_eq!(read, ["p1", "h1", "m1", "p2", "h2"]);
+        assert_eq!(read, ["h1", "m1", "h2", "p1", "p2"]);
     }
 
     #[test]

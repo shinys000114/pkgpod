@@ -174,15 +174,15 @@ pkgpod cache go-public prefetch <module>/@v/<version>.zip
 
 ## Groups
 
-A group reads its members in order. For each module, the first member
-that has it answers alone: a later member's versions of the same module
-are not added, so a hosted repository before a proxy of
-proxy.golang.org keeps your module paths from being answered by public
-ones.
+A group reads its members in order, hosted ones before proxies. For each
+module, the first member that has it answers alone: a later member's
+versions of the same module are not added, so a hosted repository before
+a proxy of proxy.golang.org keeps your module paths from being answered
+by public ones.
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | Go repositories it reads, in this order. |
+| `members` | none | Go repositories it reads, in this order, hosted ones before proxies. |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh

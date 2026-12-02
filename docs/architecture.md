@@ -562,14 +562,17 @@ through a blocking wrapper (`pkgpod_mirror::oci::Blocking`).
 
 A group (`serving/group.rs`; OCI's in
 `crates/formats/oci/src/protocol/group.rs`) reads its `members`
-(repositories of its format that are not groups) in order, skipping
-one not there (`pkgpod_engine::read_members`). The engine checks a
-list wherever a group is made or its settings change
+(repositories of its format that are not groups) hosted and mirror
+ones first, then proxies, each in the list's order, skipping one not
+there (`pkgpod_engine::read_members`). The engine checks a list
+wherever a group is made or its settings change
 (`Engine::check_group`, in `crates/core/engine/src/group.rs`): its
-format has groups, and a member the change adds is there, of its
-format, not a group nor the group itself. `admin import` takes a
-dump's list as it is read (`Listed::Imported`): a member not there is
-kept, the rest checked. Who may add which member is the API's
+format has groups; a member the change adds is there, of its format,
+not a group nor the group itself; and no proxy comes before a hosted
+or mirror member it did not come before already (refused, not
+reordered). `admin import` takes a dump's list as it is read
+(`Listed::Imported`): a member not there and the order are kept, the
+rest checked. Who may add which member is the API's
 (`group::check_members`), checked before what it is. For each
 package, the first member that has it answers alone: versions are not
 merged, so a public package of the same name further down never adds

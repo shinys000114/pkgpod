@@ -287,8 +287,8 @@ fn group_and_proxy_ask_for_no_lone_npm_scope() {
             &format!(
                 "ndown -f npm -k proxy -s upstream=http://127.0.0.1:{down}/ -s visibility=public"
             ),
-            "ng -f npm -k group -s members=nup,nh -s visibility=public",
-            "ngd -f npm -k group -s members=ndown,nh -s visibility=public",
+            "ng -f npm -k group -s members=nh,nup -s visibility=public",
+            "ngd -f npm -k group -s members=nh,ndown -s visibility=public",
         ],
     );
     let said = put_packument(&s, "/nh/@team%2flib", As::Token(&w), "@team/lib", "1.0.0");
@@ -304,9 +304,13 @@ fn group_and_proxy_ask_for_no_lone_npm_scope() {
         assert_eq!(get(&s.url(p), None), (404, NOT_FOUND.to_string()), "{p}");
     }
     assert_eq!(*log.lock().unwrap(), Vec::<String>::new(), "upstream asked");
+    // The hosted member, asked first, has it.
     let (st, body) = get(&s.url("/ng/@team/lib"), None);
     assert_eq!(st, 200, "{body}");
-    assert_eq!(*log.lock().unwrap(), ["/@team%2Flib"], "upstream asked");
+    assert_eq!(*log.lock().unwrap(), Vec::<String>::new(), "upstream asked");
+    let (st, body) = get(&s.url("/ng/@team/other"), None);
+    assert_eq!(st, 404, "{body}");
+    assert_eq!(*log.lock().unwrap(), ["/@team%2Fother"], "upstream asked");
 }
 
 /// A request to npm's own endpoints (`/-/`) with a body is answered once
@@ -455,8 +459,8 @@ fn npm_group_and_proxy_refuse_as_a_hosted_registry() {
             &format!("fp -f files -k proxy -s {up} -s visibility=private"),
             "nh -f npm -s visibility=public",
             "nhp -f npm -s visibility=private",
-            "ng -f npm -k group -s members=np,nh -s visibility=public",
-            "ngp -f npm -k group -s members=np,nh -s visibility=private",
+            "ng -f npm -k group -s members=nh,np -s visibility=public",
+            "ngp -f npm -k group -s members=nh,np -s visibility=private",
             "fg -f files -k group -s members=fp -s visibility=private",
         ],
     );
@@ -626,7 +630,7 @@ fn npm_proxy_answers_dist_tags_from_its_packument() {
     let spec = format!("np -f npm -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
     let w = repo_token(&s, "nh -f npm -s visibility=public");
-    let spec = "ng -f npm -k group -s members=np,nh -s visibility=public";
+    let spec = "ng -f npm -k group -s members=nh,np -s visibility=public";
     repo(&s, spec);
     // The hosted registry's hello, of tags of its own.
     let (st, out) = put_packument(&s, "/nh/hello", As::Token(&w), "hello", "2.0.0");
@@ -659,16 +663,18 @@ fn npm_proxy_answers_dist_tags_from_its_packument() {
     assert_eq!((st, &head, b.as_str()), (200, &hs, ""));
     let (st, hhead, _) = ask(M::HEAD, "/nh/-/package/hello/dist-tags");
     assert_eq!((st, hhead[..3].to_vec()), (200, hs[..3].to_vec()));
-    // Plain, scoped both ways, and through the group the proxy's tags: it
-    // has hello.
+    // Plain, scoped both ways, and through the group the proxy's tags
+    // of a name its hosted member, asked first, has not.
     for p in [
         "/np/-/package/hello/dist-tags",
         "/np/-/package/@team%2flib/dist-tags",
         "/np/-/package/@team/lib/dist-tags",
-        "/ng/-/package/hello/dist-tags",
+        "/ng/-/package/@team%2flib/dist-tags",
     ] {
         tags_of(p);
     }
+    let (st, _, body) = ask(M::GET, "/ng/-/package/hello/dist-tags");
+    assert!(st == 200 && body.contains("\"2.0.0\""), "{st} {body}");
     // An excluded name, a missing one (twice: its miss is kept), a lone
     // scope and npm's other endpoints: 404, as before.
     for p in [

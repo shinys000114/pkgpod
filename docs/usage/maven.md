@@ -220,16 +220,16 @@ pkgpod cache central pin <group path>/<artifact>/<version>/<artifact>-<version>.
 
 ## Groups
 
-A group reads its members in order. For each artifact, the first member
-that has it answers alone: a later member's versions of the same
-artifact are not added, so a hosted repository before a proxy of Maven
-Central keeps your coordinates from being answered by public ones.
-A directory listing names each entry once, the first member's that has
-it.
+A group reads its members in order, hosted ones before proxies. For each
+artifact, the first member that has it answers alone: a later member's
+versions of the same artifact are not added, so a hosted repository
+before a proxy of Maven Central keeps your coordinates from being
+answered by public ones. A directory listing names each entry once, the
+first member's that has it.
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | Maven repositories it reads, in this order. |
+| `members` | none | Maven repositories it reads, in this order, hosted ones before proxies. |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh

@@ -929,7 +929,9 @@ fn import_repo(
 
 /// What the import says of group `g` taken in, where it is read other
 /// than its list says: each member not there, which it reads without
-/// (one of the dump that was not taken in, or not in it).
+/// (one of the dump that was not taken in, or not in it), and the
+/// order it reads them in where that is not the list's (a proxy listed
+/// before a hosted or mirror member is asked after them).
 fn group_read(app: &App, g: &pkgpod_engine::RepoInfo) -> Vec<String> {
     let name = &g.name;
     let listed = g.setting_list("members");
@@ -937,11 +939,19 @@ fn group_read(app: &App, g: &pkgpod_engine::RepoInfo) -> Vec<String> {
         .into_iter()
         .map(|r| r.name)
         .collect();
-    listed
+    let mut out: Vec<String> = listed
         .iter()
         .filter(|m| !read.contains(m))
         .map(|m| format!("{name}: its member {m} is not there: it is read without it"))
-        .collect()
+        .collect();
+    let kept: Vec<&String> = listed.iter().filter(|m| read.contains(m)).collect();
+    if kept.iter().zip(&read).any(|(a, b)| *a != b) {
+        out.push(format!(
+            "{name}: its members are read hosted and mirror ones first: {}",
+            read.join(", ")
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1614,10 +1624,11 @@ mod tests {
         assert_eq!(counted_since(&bare), Some(today()));
     }
 
-    /// A group a dump lists is taken in as it is read: a member not there
-    /// is kept as listed, and the import says the group reads without
-    /// it; a member of another format, or a group, leaves that group
-    /// out, said, as the API refuses them (they were taken in).
+    /// A group a dump lists is taken in as it is read: a proxy listed
+    /// before a hosted member and a member not there are kept as listed,
+    /// and the import says how the group reads them; a member of
+    /// another format, or a group, leaves that group out, said, as the
+    /// API refuses them.
     #[test]
     fn group_check_import_takes_a_group_as_it_is_read() {
         let d = tempfile::tempdir().unwrap();
@@ -1655,8 +1666,12 @@ mod tests {
         let rep = import(&new, &dump, &Default::default(), &mut |_| {}).unwrap();
         let members = new.engine.repo("g").unwrap().setting_list("members");
         assert_eq!(members, ["px", "gone", "h"]);
-        let said = "g: its member gone is not there: it is read without it";
-        assert!(rep.warnings.iter().any(|w| w == said), "{:?}", rep.warnings);
+        for said in [
+            "g: its member gone is not there: it is read without it",
+            "g: its members are read hosted and mirror ones first: h, px",
+        ] {
+            assert!(rep.warnings.iter().any(|w| w == said), "{:?}", rep.warnings);
+        }
         let mut failed = rep.failed.clone();
         failed.sort();
         assert_eq!(

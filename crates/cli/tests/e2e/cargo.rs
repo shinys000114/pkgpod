@@ -361,7 +361,7 @@ fn cargo_names_that_are_not_crate_names() {
     let up = format!("upstream=http://127.0.0.1:{port}/index/");
     let spec = format!("cpx -f cargo -k proxy -s {up} -s visibility=public");
     repo(&s, &spec);
-    let spec = "cgx -f cargo -k group -s members=cpx,ch -s visibility=public";
+    let spec = "cgx -f cargo -k group -s members=ch,cpx -s visibility=public";
     repo(&s, spec);
     let c = reqwest::blocking::Client::new();
     // What the client gets: a status, or the error of no answer.

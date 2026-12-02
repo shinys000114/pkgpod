@@ -1495,10 +1495,37 @@ fn group_check_refuses_what_a_group_cannot_list() {
     assert_eq!(members(&e, "g"), ["h"]);
 }
 
+/// No proxy comes before a hosted or mirror member: such a list is
+/// refused, naming both, at create and at a change, not reordered. A
+/// proxy after them, or before another proxy, is listed as given.
+#[test]
+fn group_check_refuses_a_proxy_before_a_hosted_or_mirror_member() {
+    let (_d, e) = group_engine();
+    proxy(&e, "px2");
+    let err = group(&e, "g", &["px", "h"]).unwrap_err().to_string();
+    let want = "px is a proxy, listed before hosted repository h: \
+                list proxies after hosted and mirror members";
+    assert_eq!(err, want);
+    let err = group(&e, "g", &["h", "px", "m"]).unwrap_err().to_string();
+    assert!(err.contains("before mirror repository m"), "{err}");
+    assert!(e.repo("g").is_err());
+    group(&e, "g", &["h", "m", "px2", "px"]).unwrap();
+    for bad in [json!(["px", "h", "m"]), json!(["h", "px", "m", "px2"])] {
+        let err = e.update_settings("g", &json!({ "members": bad }));
+        assert!(err.unwrap_err().to_string().contains("is a proxy"), "{bad}");
+    }
+    assert_eq!(members(&e, "g"), ["h", "m", "px2", "px"]);
+    e.update_settings("g", &json!({"members": ["m", "h", "px", "px2"]}))
+        .unwrap();
+    assert_eq!(members(&e, "g"), ["m", "h", "px", "px2"]);
+}
+
 /// A list taken in from a dump is taken as the group reads it: a member
-/// not there is kept, the rest is refused as at create. A change that
-/// keeps it is not refused for it (another setting, the others moved or
-/// taken out, as a deleted one leaves); one that adds it again is.
+/// not there and a proxy before a hosted member are kept, the rest is
+/// refused as at create. A change that keeps them so is not refused for
+/// them (another setting, a member taken out, as a deleted one leaves,
+/// the others moved), one that puts a hosted member after the proxy
+/// that was not there is.
 #[test]
 fn group_check_takes_an_imported_list_as_it_is_read() {
     let (_d, e) = group_engine();
@@ -1511,26 +1538,35 @@ fn group_check_takes_an_imported_list_as_it_is_read() {
         ("o", "o is of format other, not toy"),
         ("g0", "g0 is a group: groups are not members"),
     ] {
-        let err = imported("gi", &["h", m]).unwrap_err();
+        let err = imported("gi", &["px", "h", m]).unwrap_err();
         assert_eq!(err.to_string(), want, "{m}");
     }
-    imported("gi", &["h", "gone", "px"]).unwrap();
-    assert_eq!(members(&e, "gi"), ["h", "gone", "px"]);
+    imported("gi", &["px", "gone", "h", "m"]).unwrap();
+    assert_eq!(members(&e, "gi"), ["px", "gone", "h", "m"]);
     let g = e.repo("gi").unwrap();
     let read: Vec<String> = pkgpod_engine::read_members(&g, |m| e.repo(m).ok(), |r| r)
         .into_iter()
         .map(|r| r.name)
         .collect();
-    assert_eq!(read, ["h", "px"]);
+    assert_eq!(read, ["h", "m", "px"]);
     e.update_settings("gi", &json!({"description": "kept"}))
         .unwrap();
-    e.update_settings("gi", &json!({"members": ["gone", "h"]}))
+    e.update_settings("gi", &json!({"members": ["px", "h", "m"]}))
         .unwrap();
-    assert_eq!(members(&e, "gi"), ["gone", "h"]);
-    e.update_settings("gi", &json!({"members": ["h"]})).unwrap();
+    assert_eq!(members(&e, "gi"), ["px", "h", "m"]);
+    e.update_settings("gi", &json!({"members": ["m", "px", "h"]}))
+        .unwrap();
+    for bad in [json!(["m", "px", "h", "h2"]), json!(["px", "h2", "m", "h"])] {
+        let err = e.update_settings("gi", &json!({ "members": bad }));
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("before hosted repository h2"), "{bad}: {err}");
+    }
+    assert_eq!(members(&e, "gi"), ["m", "px", "h"]);
     // Added again, a member not there is refused.
-    let err = e.update_settings("gi", &json!({"members": ["h", "gone"]}));
+    let err = e.update_settings("gi", &json!({"members": ["h", "m", "px", "gone"]}));
     assert_eq!(err.unwrap_err().to_string(), "no repository gone");
+    e.update_settings("gi", &json!({"members": ["h", "m", "px"]}))
+        .unwrap();
     // A group of a format without groups is refused as it is made.
     let n = new_repo("og", "other", Kind::Group, json!({"members": ["o"]}));
     let err = e.create_repo_imported(n, "import").unwrap_err().to_string();

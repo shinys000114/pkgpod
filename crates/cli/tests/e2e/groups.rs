@@ -774,7 +774,7 @@ fn group_member_names_in_the_activity_tab() {
         json!({"settings": {"members": ["hello", "acme", "gone", "fp"]}}),
     );
     assert_eq!(st, 200, "{v}");
-    cli_ok(&s, "repo set pkgs members=fp,gone,acme,hello");
+    cli_ok(&s, "repo set pkgs members=gone,acme,hello,fp");
     let saved = ConsoleUser::login(&s, "ga", "ga-password").post(
         "/c/r/pkgs/settings",
         &[
@@ -865,6 +865,54 @@ fn group_of_a_format_without_groups_is_refused_alike() {
     let (st, v) = api(Method::PATCH, "/api/v1/repos/fg", body);
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["settings"]["description"], json!("changed"), "{v}");
+}
+
+/// No proxy comes before a hosted or mirror member: a list that puts
+/// one there is refused with 400, naming both, by the API, the CLI and
+/// the console alike, at create and at a change, and is not reordered;
+/// the group keeps its members. Proxies after them, in any order of
+/// their own, are taken, and members are moved within their class.
+#[test]
+fn group_check_a_proxy_before_a_hosted_member_is_refused() {
+    let s = Server::start();
+    let dead = format!("http://127.0.0.1:{}/", dead_port());
+    cli_ok(&s, "repo create h -f files");
+    cli_ok(&s, "repo create h2 -f files");
+    for p in ["p1", "p2"] {
+        cli_ok(
+            &s,
+            &format!("repo create {p} -f files -k proxy -s upstream={dead}"),
+        );
+    }
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
+    let why = "list proxies after hosted and mirror members";
+    let want = format!("p1 is a proxy, listed before hosted repository h: {why}");
+    // At create.
+    let e = cli_fails(&s, "repo create g -f files -k group -s members=p1,h");
+    assert!(e.contains(&want), "{e}");
+    let settings = json!({"members": ["p1", "h"]});
+    let body = json!({"name": "g", "format": "files", "kind": "group", "settings": settings});
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/repos", admin, body);
+    assert_eq!((st, v["error"].as_str()), (400, Some(want.as_str())), "{v}");
+    assert!(s.cli(&["repo", "show", "g"]).is_err());
+    cli_ok(&s, "repo create g -f files -k group -s members=h,p2,p1");
+    // At a change.
+    let (st, v) = patch_g(&s, admin, json!({"members": ["h", "p2", "p1", "h2"]}));
+    let want2 = format!("p2 is a proxy, listed before hosted repository h2: {why}");
+    assert_eq!(
+        (st, v["error"].as_str()),
+        (400, Some(want2.as_str())),
+        "{v}"
+    );
+    let e = cli_fails(&s, "repo set g members=p1,h,p2");
+    assert!(e.contains(&want), "{e}");
+    let con = ConsoleUser::login(&s, "admin", &pw);
+    let saved = con.post("/c/r/g/settings", &[("members", "p1\r\nh\r\np2\r\n")]);
+    assert!(saved.body.contains(&want), "{}", saved.body);
+    assert_eq!(g_setting(&s, "members"), json!(["h", "p2", "p1"]));
+    cli_ok(&s, "repo set g members=h2,h,p1,p2");
+    assert_eq!(g_setting(&s, "members"), json!(["h2", "h", "p1", "p2"]));
 }
 
 /// A pypi and a cargo group whose last member is a proxy: a package of
@@ -967,8 +1015,8 @@ fn group_listing_says_a_member_could_not_be_read() {
     cli_ok(&s, &format!("{proxy} -s visibility=public"));
     cli_each(
         &s,
-        "repo create g -f files -k group -s members=fdown,h -s visibility=public
-         repo create gok -f files -k group -s members=flive,h -s visibility=public
+        "repo create g -f files -k group -s members=h,fdown -s visibility=public
+         repo create gok -f files -k group -s members=h,flive -s visibility=public
          repo create g0 -f files -k group -s members=fdown -s visibility=public",
     );
     let ask = |m: Method, p: &str| {
@@ -1018,7 +1066,7 @@ fn group_listing_has_an_etag_of_its_page() {
     cli_each(
         &s,
         "repo create g -f files -k group -s members=h -s visibility=public
-         repo create gdown -f files -k group -s members=fdown,h -s visibility=public
+         repo create gdown -f files -k group -s members=h,fdown -s visibility=public
          repo create mg -f maven -k group -s members=mh -s visibility=public",
     );
     let pw = admin_password(&s);
@@ -1173,13 +1221,14 @@ fn group_answers_its_own_note() {
     }
 }
 
-/// A pypi or maven group whose first member is a proxy answers its
-/// address with its own words, not with the proxy's note (the proxy's
-/// name and upstream): pypi with the group's note, the same to every
-/// caller who may read it, and maven, without the slash, with the
-/// redirect to its listing. With a hosted member first, pypi answers
-/// its note too, not the member's redirect and project list; maven
-/// the redirect, then the listing.
+/// A pypi or maven group whose first member is a proxy (its only one)
+/// answers its address with its own words, not with the proxy's note
+/// (the proxy's name and upstream): pypi with the group's note, the
+/// same to every caller who may read it, and maven, without the slash,
+/// with the redirect to its listing (which has no entries to show: a
+/// maven proxy's upstream is not listed). With a hosted member first
+/// and a proxy after it, pypi answers its note too, not the member's
+/// redirect and project list; maven the redirect, then the listing.
 #[test]
 fn group_address_shows_no_proxy_note() {
     let s = Server::start();
@@ -1193,7 +1242,7 @@ fn group_address_shows_no_proxy_note() {
         if f == "pypi" && !have("python3") {
             continue;
         }
-        // The proxy first, and the hosted member first.
+        // The proxy alone, and the hosted member first.
         let (up, publ) = (format!("{p}up"), format!("{p}pub"));
         let (g, mix) = (format!("{p}g"), format!("{p}mix"));
         cli_each(
@@ -1219,7 +1268,7 @@ fn group_address_shows_no_proxy_note() {
         cli_each(
             &s,
             &format!(
-                "repo create {g} -f {f} -k group -s members={up},{publ} -s visibility=public
+                "repo create {g} -f {f} -k group -s members={up} -s visibility=public
                  repo create {mix} -f {f} -k group -s members={publ},{up} -s visibility=public"
             ),
         );
@@ -1227,10 +1276,10 @@ fn group_address_shows_no_proxy_note() {
         for who in [Who::Anon, Who::Bearer(&token)] {
             let ask = |m: Method, path: &str| send_as(m, &s.url(path), who, "");
             if f == "pypi" {
-                for g in [&g, &mix] {
+                for (g, n) in [(&g, "1 pypi repository"), (&mix, "2 pypi repositories")] {
                     let base = s.url(&format!("/{g}/"));
                     let note = format!(
-                        "{g}: a group of 2 pypi repositories, read through: for each package the first of them that has it answers.\n\n  pip install --index-url {base}simple/ <project>\n\nPublish to a hosted repository.\n"
+                        "{g}: a group of {n}, read through: for each package the first of them that has it answers.\n\n  pip install --index-url {base}simple/ <project>\n\nPublish to a hosted repository.\n"
                     );
                     for path in [format!("/{g}"), format!("/{g}/")] {
                         let r = ask(Method::GET, &path);
@@ -1257,12 +1306,13 @@ fn group_address_shows_no_proxy_note() {
                 let want = (308, Some(format!("/{path}/")), "");
                 assert_eq!(got, want, "{m} /{path} {who:?}");
             }
-            for path in [&g, &mix] {
-                let r = ask(Method::GET, &format!("/{path}/"));
-                let got = (r.status, r.h("content-type"));
-                let want = (200, Some("text/html; charset=utf-8".to_string()));
-                assert_eq!(got, want, "/{path}/ {who:?}");
-            }
+            let r = ask(Method::GET, &format!("/{mix}/"));
+            let got = (r.status, r.h("content-type"));
+            let want = (200, Some("text/html; charset=utf-8".to_string()));
+            assert_eq!(got, want, "/{mix}/ {who:?}");
+            // A maven proxy's upstream is not listed through a group.
+            let r = ask(Method::GET, &format!("/{g}/"));
+            assert_eq!(r.status, 404, "/{g}/ {who:?}: {}", r.body);
         }
     }
 }

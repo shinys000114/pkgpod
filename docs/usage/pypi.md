@@ -214,19 +214,19 @@ pkgpod cache pypi-public prefetch simple/<project>/
 
 ## Groups
 
-A group reads its members in order. For each project, the first member
-that has it answers alone: a later member's versions of the same name
-are not added, so a hosted repository before a proxy of pypi.org keeps
-your names from being taken by public ones. The project list at
-`simple/` names each project once, and its page is the first member's
-that has it. The list is the group's own, HTML or JSON as `Accept`
-weighs them, as a hosted index's (it says `Vary: Accept`), with an
-ETag of what it sends: an `If-None-Match` that names it (pip's
+A group reads its members in order, hosted ones before proxies. For each
+project, the first member that has it answers alone: a later member's
+versions of the same name are not added, so a hosted repository before a
+proxy of pypi.org keeps your names from being taken by public ones. The
+project list at `simple/` names each project once, and its page is the
+first member's that has it. The list is the group's own, HTML or JSON as
+`Accept` weighs them, as a hosted index's (it says `Vary: Accept`), with
+an ETag of what it sends: an `If-None-Match` that names it (pip's
 revalidation) is answered 304.
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | PyPI repositories it reads, in this order. |
+| `members` | none | PyPI repositories it reads, in this order, hosted ones before proxies. |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
