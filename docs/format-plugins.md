@@ -363,7 +363,9 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   requests passes one place: a write through a group to its deploy
   member is guarded there (`pkgpod_engine::Via`, refused with
   `Error::Conflict` for a name the group has from another member),
-  which the format answers in its words as any conflict. A test holds
+  which the format answers in its words as any conflict, and a version
+  a trust rule's token makes keeps there where it came from (its CI
+  job's claims, the version's `provenance`). A test holds
   the crates of these six formats to reading the engine alone
   (`write_path_deploy_member_formats_write_only_through_the_writer`).
   Each takes the repository
