@@ -482,6 +482,54 @@ mod tests {
         assert_eq!(ask(&now, &url).await, Ok(StatusCode::OK));
     }
 
+    /// A deleted proxy's fetches stop (its id may be another's later):
+    /// a request that waits for one is answered, and the coordinator
+    /// holds nothing of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn meta_fetch_a_deleted_proxy_s_fetches_stop() {
+        use pkgpod_engine::cache::CacheKind;
+        use pkgpod_proto::fetch::{Answer, Key, Want};
+        // An upstream that takes connections and never answers.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port());
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let h = held.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                h.lock().unwrap().push(c);
+            }
+        });
+        let (_d, app) = app();
+        let r = proxy_repo(&app, "md", "npm", &at);
+        let Ok(Address::Http(url)) = Address::parse(&format!("{at}hello"), Use::Named) else {
+            panic!("{at}")
+        };
+        let want = Want::new(
+            Key::get(r.id, 0, "hello"),
+            CacheKind::Meta,
+            pkgpod_proto::fetch::From::Url(url),
+            1 << 20,
+        );
+        let c = app.clone();
+        let asked = tokio::spawn(async move { c.fetch.lookup(want).await });
+        let t = std::time::Instant::now();
+        while held.lock().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(10), "not asked");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        app.delete_repo("md", "test", false).unwrap();
+        let a = tokio::time::timeout(Duration::from_secs(5), asked)
+            .await
+            .expect("still waiting")
+            .unwrap();
+        assert!(matches!(a, Answer::Failed(_)), "{a:?}");
+        let census = || app.fetch.census();
+        while census() != super::super::Census::default() {
+            assert!(t.elapsed() < Duration::from_secs(10), "{:?}", census());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// A proxy's secret goes with what it asks its upstream's origin, and
     /// not to another port of the same host (another origin), however a
     /// URL names it; a URL that is no address to ask is refused before

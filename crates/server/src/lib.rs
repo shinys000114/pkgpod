@@ -566,6 +566,9 @@ impl App {
             }
             let r = self.engine.repo(repo)?;
             self.engine.delete_repo(repo)?;
+            // Its fetches stop, and nothing of them is left for one made
+            // again under its id.
+            self.fetch.forget_repo(r.id);
             crate::jobs::import::remove_staging(self, &r);
             if let Err(e) = self.forget_name(repo, actor) {
                 tracing::warn!("{repo} deleted, but not all kept by its name was dropped: {e}");
