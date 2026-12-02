@@ -553,8 +553,9 @@ to or outranks yours. A proxy member whose upstream fails while it
 keeps nothing for the name ends the search with a 502, rather than let
 a later member answer for it. An OCI group reads what its proxy's
 answer says (`Said`): by tag, as above; by digest, a failing proxy
-goes on to the next member, and the group answers 502 only when no
-member has it and a proxy failed. A group is read through: its readers
+and a member without it (a hosted one with the image too) go on to the
+next member, and the group answers 502 only when no member has it and
+a proxy failed. A group is read through: its readers
 read every member through it (a group is read as open as its least
 open member: `pkgpod_proto::gate::visibility`, which the server asks
 as `serving::visibility`), downloads count on the member, and writes are

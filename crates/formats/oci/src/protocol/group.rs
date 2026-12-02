@@ -9,8 +9,10 @@ use super::*;
 /// group reads every member through it. A proxy whose upstream cannot
 /// be asked ends the search for what a tag names, which a later member
 /// may name otherwise: the group answers its 502. What a digest names
-/// is the same wherever it is found, so the next member is asked; if
-/// none has it, the group answers 502 where a proxy failed, else 404.
+/// is the same wherever it is found, so the next member is asked where
+/// a proxy failed or a member does not have it (a hosted one that has
+/// the image but not the digest too); if none has it, the group answers
+/// 502 where a proxy failed, else the first 404.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn group(
     app: Arc<dyn Host>,
@@ -35,8 +37,9 @@ pub(super) async fn group(
         Target::Manifest(re) => re.starts_with("sha256:"),
         _ => false,
     };
-    // The first proxy's failure, while the others are asked.
-    let mut failed = None;
+    // The first proxy's failure, and the first hosted member's 404 for
+    // a digest, while the others are asked.
+    let (mut failed, mut missing) = (None, None);
     for m in members {
         if m.kind == Kind::Proxy {
             let (uri, headers) = (req.uri().clone(), req.headers().clone());
@@ -78,10 +81,15 @@ pub(super) async fn group(
                 name: name.clone(),
                 image: image.clone(),
             };
-            return answer(cx, target, again).await;
+            let r = answer(cx, target.clone(), again).await;
+            if by_digest && r.status() == StatusCode::NOT_FOUND {
+                missing.get_or_insert(r);
+                continue;
+            }
+            return r;
         }
     }
-    failed.unwrap_or_else(|| {
+    failed.or(missing).unwrap_or_else(|| {
         oci_err(
             StatusCode::NOT_FOUND,
             "NAME_UNKNOWN",

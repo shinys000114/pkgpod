@@ -1756,6 +1756,97 @@ fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
     assert_eq!(r.body.as_bytes(), other.as_slice());
 }
 
+/// A hosted member that has the image but not a digest asked for goes
+/// on to the next member, as a proxy whose upstream has it not: a
+/// group answers 502 where no member has the digest and a proxy failed,
+/// before the hosted member or after it (it was the hosted member's 404
+/// BLOB_UNKNOWN), its 404 where none failed, and what a later proxy's
+/// upstream has (it was a 404).
+#[test]
+fn oci_group_502_where_a_proxy_failed_and_a_hosted_member_lacks_the_digest() {
+    let s = Server::start();
+    s.mkrepo("img -f oci -s visibility=public");
+    let tok = s.mktoken("ci --repos img --write");
+    Reg::of(&s, Some(&tok)).push_image("img/app", "1", b"hello layer");
+    let (none, _) = stand_in(|_, _| ("404 Not Found", String::new(), oci_error("NAME_UNKNOWN")));
+    let other = b"acme layer".to_vec();
+    let od = digest_of(&other);
+    let (od2, other2) = (od.clone(), other.clone());
+    let (has, _) = stand_in(move |path, _| {
+        if path == format!("/v2/x/app/blobs/{od2}") {
+            return ("200 OK", String::new(), other2.clone());
+        }
+        ("404 Not Found", String::new(), oci_error("BLOB_UNKNOWN"))
+    });
+    let dead = format!("http://127.0.0.1:{}", dead_port());
+    for (name, up) in [
+        ("pnone", format!("{none}/x")),
+        ("phas", format!("{has}/x")),
+        ("pdead", dead),
+    ] {
+        s.mkrepo(&format!(
+            "{name} -f oci -k proxy -s upstream={up} -s visibility=public"
+        ));
+    }
+    for (g, members) in [
+        ("gdeadfirst", "pdead,img"),
+        ("gdeadlast", "img,pdead"),
+        ("gnone", "pnone,img"),
+        ("ghas", "img,phas"),
+    ] {
+        s.mkrepo(&format!(
+            "{g} -f oci -k group -s members={members} -s visibility=public"
+        ));
+    }
+    let unknown = format!("sha256:{}", "1".repeat(64));
+    let failed = "the proxy's upstream could not be asked";
+    for (g, what, want) in [
+        (
+            "gdeadfirst",
+            format!("blobs/{unknown}"),
+            (502, "BLOB_UNKNOWN"),
+        ),
+        (
+            "gdeadlast",
+            format!("blobs/{unknown}"),
+            (502, "BLOB_UNKNOWN"),
+        ),
+        (
+            "gdeadfirst",
+            format!("manifests/{unknown}"),
+            (502, "UNKNOWN"),
+        ),
+        (
+            "gdeadlast",
+            format!("manifests/{unknown}"),
+            (502, "UNKNOWN"),
+        ),
+        ("gnone", format!("blobs/{unknown}"), (404, "BLOB_UNKNOWN")),
+        (
+            "gnone",
+            format!("manifests/{unknown}"),
+            (404, "MANIFEST_UNKNOWN"),
+        ),
+        ("ghas", format!("blobs/{unknown}"), (404, "BLOB_UNKNOWN")),
+        ("ghas", format!("blobs/{od}"), (200, "")),
+    ] {
+        let p = format!("/v2/{g}/app/{what}");
+        let said = oci_said(&s, Method::GET, &p);
+        assert_eq!((said.0, said.1.as_str()), want, "{p}: {said:?}");
+        if want.0 == 502 {
+            assert_eq!(said.2, failed, "{p}");
+        }
+        assert_eq!(oci_said(&s, Method::HEAD, &p).0, want.0, "HEAD {p}");
+    }
+    let r = send_as(
+        Method::GET,
+        &s.url(&format!("/v2/ghas/app/blobs/{od}")),
+        Who::Anon,
+        "",
+    );
+    assert_eq!(r.body.as_bytes(), other.as_slice());
+}
+
 /// A manifest's reference is checked before a proxy sends it upstream:
 /// one that is neither a tag nor a sha256 digest (a digest of the wrong
 /// length, a tag that starts with a dot) is answered 400, as a hosted
