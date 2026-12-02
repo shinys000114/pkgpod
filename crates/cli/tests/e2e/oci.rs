@@ -824,6 +824,20 @@ fn oci_registry_protocol() {
         assert_eq!(reg.status(Method::GET, &at), 400, "{bad}");
     }
 
+    // Open uploads are bounded per repository; those finished above do
+    // not count.
+    let mut started = 0;
+    loop {
+        let st = reg.status(Method::POST, "/v2/img/many/blobs/uploads/");
+        if st != 202 {
+            assert_eq!(st, 429);
+            break;
+        }
+        started += 1;
+        assert!(started <= 64, "no bound");
+    }
+    assert_eq!(started, 64);
+
     // Another repository: neither sees nor mounts img's blobs without
     // read access to img.
     let reg2 = Reg::of(&s, Some(&tok2));
