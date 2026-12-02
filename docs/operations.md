@@ -944,10 +944,12 @@ that keeps stopping the server (it runs it out of memory, say) is not
 started forever: once three runs of it have started, the stopped one
 is marked failed ("the server stopped during it 3 times: not started
 again"). A run that stopped as it waited for a slot never started and
-does not count. An
-import is not run again: what it imports, and a registry's password,
-are not kept; start it again by hand. The repository's status and the
-console count a stopped sync as running, as good as the sync before it;
+does not count. An import is not run again: what it imports, and a
+registry's password, are not kept; start it again by hand. The
+repository's status (`ok`) and `pkgpod_mirror_sync_ok` count a stopped
+sync as running, as good as the sync before it, and the status names
+the job a sync runs again (`retry_of`); the console shows a stopped
+sync as stopped, and its Jobs filter has stopped jobs and republishes.
 `/metrics` has each repository's stopped jobs and the jobs that ran
 them again (`pkgpod_jobs_stopped`, `pkgpod_jobs_retried`).
 
