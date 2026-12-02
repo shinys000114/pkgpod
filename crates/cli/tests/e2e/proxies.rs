@@ -629,3 +629,131 @@ fn proxies_keep_nothing_their_old_upstream_sends_late() {
         assert!(asked, "{name}: the new upstream was not asked");
     }
 }
+
+/// A proxy's upstream secret: set by those who may change its upstream,
+/// for the upstream's origin or one named; read back as its origin,
+/// kind, setter and time, never its value (not in a reply, the CLI's
+/// output, the repository or the audit log); kept sealed, no file of
+/// the data holding it; a value refused is not quoted.
+#[test]
+fn secret_sealed_at_rest_and_never_echoed() {
+    let s = Server::start();
+    proxy(&s, "px", "files", "http://127.0.0.1:9/files/", "");
+    s.add_repo("h files");
+    s.add_user("boss", &[("px", "admin"), ("h", "admin")]);
+    s.add_user("dev", &[("px", "write")]);
+    let (pass, token) = ("hello-pass-1", "hello-token-1");
+    let set = ["repo", "secret", "px", "set", "basic", "--user", "acme"];
+    let out = s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), pass);
+    assert_eq!(
+        out.unwrap().trim(),
+        "px: basic secret set for http://127.0.0.1:9"
+    );
+    let at = "/api/v1/repos/px/secrets";
+    let boss = As::User("boss", "boss-password");
+    let other = json!({"kind": "bearer", "secret": token,
+                       "origin": "https://other.example.org/x/"});
+    let (st, v, _) = call(&s, Method::PUT, at, boss, other);
+    assert_eq!(st, 200, "{v}");
+    let said = (&v["origin"], &v["used"], &v["actor"]);
+    let want = (
+        &json!("https://other.example.org"),
+        &json!(false),
+        &json!("boss"),
+    );
+    assert_eq!(said, want);
+    // A writer may not set one, nor read them; a hosted repository has
+    // none.
+    let dev = As::User("dev", "dev-password");
+    let bearer = json!({"kind": "bearer", "secret": token});
+    let (st, v, _) = call(&s, Method::PUT, at, dev, bearer.clone());
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(call(&s, Method::GET, at, dev, Value::Null).0, 403);
+    let hosted = "/api/v1/repos/h/secrets";
+    let (st, v, _) = call(&s, Method::PUT, hosted, boss, bearer);
+    assert_eq!(st, 400, "{v}");
+    // What cannot be sent as it is is refused, and not quoted.
+    for bad in [
+        json!({"kind": "bearer", "secret": "hello token-2"}),
+        json!({"kind": "basic", "user": "acme", "secret": "hello\r\nX: token-3"}),
+        json!({"kind": "basic", "secret": "hello-pass-4"}),
+        json!({"kind": "digest", "secret": "hello-token-5"}),
+    ] {
+        let (st, v, _) = call(&s, Method::PUT, at, boss, bad);
+        assert_eq!(st, 400, "{v}");
+        assert!(!v.to_string().contains("hello"), "{v}");
+    }
+
+    // Listed by origin: whose upstream it is now, who set it.
+    let list = s.pkgpod("repo secret px list");
+    let rows = s.json(&["repo", "secret", "px", "list"]);
+    let seen: Vec<(&str, &str, &str, bool)> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let t = |k: &str| r[k].as_str().unwrap();
+            (t("origin"), t("kind"), t("actor"), r["used"] == true)
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("http://127.0.0.1:9", "basic", "admin", true),
+            ("https://other.example.org", "bearer", "boss", false)
+        ]
+    );
+    let audited = audited_rows(&s, "px", "upstream secret");
+    assert_eq!(
+        audited,
+        [
+            "bearer for https://other.example.org set",
+            "basic for http://127.0.0.1:9 set"
+        ]
+    );
+    let shown = format!(
+        "{list}{rows}{}{}",
+        s.pkgpod("repo show px"),
+        s.json(&["repo", "show", "px"])
+    );
+    for v in [pass, token, "acme"] {
+        assert!(!shown.contains(v), "{v} shown: {shown}");
+    }
+    // Sealed: no file of the data holds a value (the database, its
+    // log); the key is its owner's alone.
+    let data = s.dir.path().join("data");
+    for v in [pass, token] {
+        assert_eq!(files_holding(&data, v), Vec::<std::path::PathBuf>::new());
+    }
+    assert_eq!(mode_of(&data.join("secrets.key")), 0o600);
+
+    // Removed: the upstream's, then the one named.
+    assert_eq!(s.pkgpod("repo secret px rm").trim(), "px: secret removed");
+    let err = cli_fails(&s, "repo secret px rm");
+    assert!(
+        err.contains("no upstream secret for http://127.0.0.1:9"),
+        "{err}"
+    );
+    s.pkgpod("repo secret px rm --origin https://other.example.org/");
+    assert_eq!(s.json(&["repo", "secret", "px", "list"]), json!([]));
+}
+
+/// A proxy's secrets go with it: none is left, and one made again
+/// under its name has none.
+#[test]
+fn secret_gone_with_the_repository() {
+    let s = Server::start();
+    proxy(&s, "px", "npm", "http://127.0.0.1:9/", "");
+    let set = ["repo", "secret", "px", "set", "bearer", "--secret-stdin"];
+    s.cli_in(&set, "hello-token-1").unwrap();
+    let rows = s.json(&["repo", "secret", "px", "list"]);
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    s.pkgpod("repo delete px -y");
+    let db = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    let left: i64 = db
+        .query_row("SELECT count(*) FROM upstream_secrets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+    proxy(&s, "px", "npm", "http://127.0.0.1:9/", "");
+    assert_eq!(s.json(&["repo", "secret", "px", "list"]), json!([]));
+}

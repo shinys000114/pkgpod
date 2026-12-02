@@ -435,6 +435,23 @@ pub(crate) fn tree_files(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTim
     out
 }
 
+/// The files under `root` whose bytes hold `needle` (one gone before
+/// it is read holds nothing).
+pub(crate) fn files_holding(root: &Path, needle: &str) -> Vec<PathBuf> {
+    let n = needle.as_bytes();
+    tree_files(root)
+        .into_iter()
+        .map(|(p, _, _)| p)
+        .filter(|p| std::fs::read(p).is_ok_and(|b| b.windows(n.len()).any(|w| w == n)))
+        .collect()
+}
+
+/// A file's permission bits.
+pub(crate) fn mode_of(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
 /// Writes a source package of `hello` (a .dsc listing `parts`, written
 /// next to it unless already there) into `dir`; returns the .dsc.
 pub(crate) fn write_source(dir: &Path, version: &str, parts: &[(&str, &[u8])]) -> PathBuf {

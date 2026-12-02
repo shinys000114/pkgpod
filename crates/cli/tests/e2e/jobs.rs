@@ -2052,6 +2052,72 @@ fn backup_while_working_then_restore() {
     assert!(!admin_of(&cfg2, &["restore", backup.to_str().unwrap()]).0);
 }
 
+/// A proxy's upstream secrets come back with a restore: the key they
+/// are sealed with is in the backup, its owner's alone. A dump holds
+/// neither them nor the key, and its import says how to set them again.
+#[test]
+fn secret_kept_across_a_backup_and_restore() {
+    let mut s = Server::start();
+    s.pkgpod("repo create px -f files -k proxy -s upstream=http://127.0.0.1:9/files/");
+    let set = ["repo", "secret", "px", "set", "basic", "--user", "acme"];
+    let pass = "hello-pass-1";
+    s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), pass)
+        .unwrap();
+    let data = s.dir.path().join("data");
+    let backup = s.dir.path().join("backup");
+    let (ok, out) = s.admin(&["backup", backup.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    assert_eq!(mode_of(&backup.join("secrets.key")), 0o600);
+    let key = |d: &Path| std::fs::read(d.join("secrets.key")).unwrap();
+    assert_eq!(key(&backup), key(&data));
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", dump.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    assert!(!dump.join("secrets.key").exists());
+    for d in [&backup, &dump] {
+        assert_eq!(files_holding(d, pass), Vec::<PathBuf>::new());
+    }
+
+    // Restored elsewhere: the secret and the key it opens with.
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let (cfg2, d2, port) = elsewhere(&s, "restored");
+    let (ok, out) = admin_of(&cfg2, &["restore", backup.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    assert_eq!(mode_of(&d2.join("secrets.key")), 0o600);
+    assert_eq!(key(&d2), key(&data));
+    s.child = serve(&cfg2, Stdio::inherit());
+    s.wait_listening(port, None);
+    let pw = admin_password(&s);
+    let rows: Value = reqwest::blocking::Client::new()
+        .get(format!("http://127.0.0.1:{port}/api/v1/repos/px/secrets"))
+        .basic_auth("admin", Some(&pw))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let row = &rows[0];
+    let said = (&row["origin"], &row["kind"], &row["used"]);
+    let want = (&json!("http://127.0.0.1:9"), &json!("basic"), &json!(true));
+    assert_eq!(said, want, "{rows}");
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+
+    // Taken in from the dump: none, and the command that sets it again.
+    let (cfg3, d3, _) = elsewhere(&s, "imported");
+    let (ok, out) = admin_of(&cfg3, &["import", dump.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    let again = "to make again: pkgpod repo secret px set basic --user USER \
+                 --origin http://127.0.0.1:9 (its upstream secret is not in a dump)";
+    assert!(out.contains(again), "{out}");
+    let db = rusqlite::Connection::open(d3.join("pkgpod.db")).unwrap();
+    let n: i64 = db
+        .query_row("SELECT count(*) FROM upstream_secrets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(!d3.join("secrets.key").exists());
+}
+
 /// A dump of one server taken in by a new one, on new data: the same
 /// repositories, served and signed as before; a storage elsewhere taken
 /// over where it is, main's blobs taken from the old store.
