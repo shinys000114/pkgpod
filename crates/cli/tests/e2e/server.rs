@@ -3,13 +3,31 @@
 //! The server itself: its data directory, listeners, stopping, killed
 //! and restarted, uploads and refused bodies drained.
 
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use pkgpod_deb::testutil::have;
 use serde_json::json;
 
 use crate::common::*;
+
+/// Writes a configuration at `path`: its data in `data`, its management
+/// listener on `listen`, then the lines of `rest`.
+pub(crate) fn write_config(path: &Path, data: &Path, listen: &str, rest: &str) {
+    let text = format!(
+        "data_dir = \"{}\"\nlisten = \"{listen}\"\n{rest}",
+        data.display()
+    );
+    std::fs::write(path, text).unwrap();
+}
+
+/// `pkgpod serve` of the configuration `cfg`, its log to `stderr`.
+pub(crate) fn serve(cfg: &Path, stderr: Stdio) -> Child {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_pkgpod"));
+    c.args(["serve", "-c"]).arg(cfg).stdout(Stdio::null());
+    c.stderr(stderr).spawn().unwrap()
+}
 
 /// One server per data directory: a second one on the same data (on
 /// another address) refuses to start, and leaves the first one's
@@ -18,36 +36,17 @@ use crate::common::*;
 fn one_server_per_data_directory() {
     let s = Server::start();
     let up = slow_files(Duration::from_secs(60));
-    s.cli(&[
-        "repo",
-        "create",
-        "slow",
-        "-f",
-        "files",
-        "-k",
-        "mirror",
-        "-s",
-        &format!("source={up}/"),
-    ])
-    .unwrap();
-    s.cli(&["sync", "slow"]).unwrap();
+    s.add_repo(&format!("slow files mirror source={up}/"));
+    s.pkgpod("sync slow");
     let cfg = s.dir.path().join("second.toml");
-    std::fs::write(
+    let listen = format!("127.0.0.1:{}", free_port());
+    write_config(
         &cfg,
-        format!(
-            "data_dir = \"{}\"\nlisten = \"127.0.0.1:{}\"\nlog = \"warn\"\n",
-            s.dir.path().join("data").display(),
-            free_port()
-        ),
-    )
-    .unwrap();
-    let mut second = Command::new(env!("CARGO_BIN_EXE_pkgpod"))
-        .args(["serve", "-c"])
-        .arg(&cfg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        &s.dir.path().join("data"),
+        &listen,
+        "log = \"warn\"\n",
+    );
+    let mut second = serve(&cfg, Stdio::piped());
     let t = Instant::now();
     while second.try_wait().unwrap().is_none() {
         if t.elapsed() > Duration::from_secs(10) {
@@ -74,20 +73,9 @@ fn one_server_per_data_directory() {
 #[test]
 fn leftovers_of_a_killed_server_are_removed() {
     let mut s = Server::start();
-    s.cli(&["repo", "create", "k", "-f", "files"]).unwrap();
-    s.cli(&["repo", "create", "h", "-f", "files"]).unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "h.import",
-        "-f",
-        "files",
-        "-k",
-        "mirror",
-        "-s",
-        "source=http://127.0.0.1:9/",
-    ])
-    .unwrap();
+    s.add_repo("k files");
+    s.add_repo("h files");
+    s.add_repo("h.import files mirror source=http://127.0.0.1:9/");
     let main = s.dir.path().join("data/storages/main");
     let state = main.join("state");
     let left = [
@@ -115,33 +103,25 @@ fn leftovers_of_a_killed_server_are_removed() {
     assert!(left[4].exists(), "an import leaves a mirror's state alone");
     assert!(!state.join(".h.import").exists());
     std::fs::create_dir_all(state.join(".k.import")).unwrap();
-    s.cli(&["repo", "delete", "k", "-y"]).unwrap();
+    s.pkgpod("repo delete k -y");
     assert!(!state.join(".k.import").exists());
+}
+
+/// A public mirror `big` with nowhere to sync from, whose tree has
+/// big.bin: `size` bytes.
+fn big_mirror(s: &Server, size: usize) {
+    s.add_repo("big deb mirror source=http://127.0.0.1:9/ dists=x visibility=public");
+    let tree = s.dir.path().join("data/storages/main/trees/big");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("big.bin"), vec![7u8; size]).unwrap();
 }
 
 #[test]
 fn stopping_answers_the_requests_in_flight() {
     use std::io::{Read, Write};
     let mut s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "big",
-        "-k",
-        "mirror",
-        "-s",
-        "source=http://127.0.0.1:9/",
-        "-s",
-        "dists=x",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let tree = s.dir.path().join("data/storages/main/trees/big");
-    std::fs::create_dir_all(&tree).unwrap();
     let size = 64usize << 20;
-    std::fs::write(tree.join("big.bin"), vec![7u8; size]).unwrap();
-
+    big_mirror(&s, size);
     let port = s.serve_port;
     // A download in flight, and an idle connection.
     let mut dl = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -153,18 +133,13 @@ fn stopping_answers_the_requests_in_flight() {
         n += dl.read(&mut got[n..]).unwrap();
     }
     let head_end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-    assert!(
-        got.starts_with(b"HTTP/1.1 200"),
-        "{}",
-        String::from_utf8_lossy(&got[..head_end])
-    );
+    let head = String::from_utf8_lossy(&got[..head_end]);
+    assert!(got.starts_with(b"HTTP/1.1 200"), "{head}");
     let mut idle = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
 
     let t = Instant::now();
-    Command::new("kill")
-        .arg(s.child.id().to_string())
-        .status()
-        .unwrap();
+    let pid = s.child.id().to_string();
+    Command::new("kill").arg(&pid).status().unwrap();
     // New connections are refused soon.
     let mut refused = false;
     while t.elapsed() < Duration::from_secs(5) {
@@ -200,23 +175,7 @@ fn stopping_answers_the_requests_in_flight() {
 fn aborted_transfers_leave_server_and_cli_alone() {
     use std::io::{Read, Write};
     let mut s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "big",
-        "-k",
-        "mirror",
-        "-s",
-        "source=http://127.0.0.1:9/",
-        "-s",
-        "dists=x",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let tree = s.dir.path().join("data/storages/main/trees/big");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::write(tree.join("big.bin"), vec![7u8; 32 << 20]).unwrap();
+    big_mirror(&s, 32 << 20);
     // Clients that give up on a download part way: the server writes on
     // into a closed connection, and goes on serving.
     for _ in 0..8 {
@@ -235,19 +194,12 @@ fn aborted_transfers_leave_server_and_cli_alone() {
     // instead of dying of the closed connection without a word.
     let f = s.dir.path().join("refused.bin");
     std::fs::write(&f, vec![1u8; 8 << 20]).unwrap();
-    let out = s
-        .cmd()
-        .args(["upload", "nothing-here"])
-        .arg(&f)
-        .output()
-        .unwrap();
+    let out = s.cmd().args(["upload", "nothing-here"]).arg(&f).output();
+    let out = out.unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(out.status.code().is_some(), "killed: {}", out.status);
-    assert!(
-        String::from_utf8_lossy(&out.stderr).starts_with("pkgpod: "),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(err.starts_with("pkgpod: "), "{err}");
     let _ = s.child.kill();
 }
 
@@ -258,16 +210,9 @@ fn aborted_transfers_leave_server_and_cli_alone() {
 fn server_log_off_a_terminal() {
     use std::os::unix::fs::MetadataExt;
     let dir = tempfile::tempdir().unwrap();
-    let port = free_port();
     let cfg = dir.path().join("pkgpod.toml");
-    std::fs::write(
-        &cfg,
-        format!(
-            "data_dir = \"{}\"\nlisten = \"127.0.0.1:{port}\"\nlog = \"info\"\n",
-            dir.path().join("data").display()
-        ),
-    )
-    .unwrap();
+    let listen = format!("127.0.0.1:{}", free_port());
+    write_config(&cfg, &dir.path().join("data"), &listen, "log = \"info\"\n");
     // None: no JOURNAL_STREAM; Some(true): it names stdout; Some(false):
     // it names another stream.
     let run = |journal: Option<bool>| {
@@ -307,10 +252,8 @@ fn server_log_off_a_terminal() {
     assert!(!text.contains('\x1b'), "{text:?}");
     for l in text.lines() {
         let level = l.split_whitespace().next().unwrap_or("");
-        assert!(
-            ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"].contains(&level),
-            "{l}"
-        );
+        let levels = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
+        assert!(levels.contains(&level), "{l}");
     }
 }
 
@@ -320,34 +263,22 @@ fn a_listener_moved_while_retrying_keeps_serving() {
     // An address in use: the listener retries it for a while.
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = busy.local_addr().unwrap().port();
-    s.cli(&[
-        "listener",
-        "set",
-        "default",
-        &format!("127.0.0.1:{busy_port}"),
-    ])
-    .unwrap();
+    s.pkgpod(&format!("listener set default 127.0.0.1:{busy_port}"));
     std::thread::sleep(Duration::from_millis(300));
     // Not running until it listens.
-    let ls = s.cli(&["listener", "list"]).unwrap();
+    let ls = s.pkgpod("listener list");
     assert!(ls.contains("starting") && !ls.contains("running"), "{ls}");
     let v = s.json(&["listener", "list"]);
-    assert_eq!(
-        (&v[0]["running"], &v[0]["starting"]),
-        (&json!(false), &json!(true)),
-        "{v}"
-    );
+    let want = (&json!(false), &json!(true));
+    assert_eq!((&v[0]["running"], &v[0]["starting"]), want, "{v}");
     // Moved meanwhile: the new address serves, and keeps serving after
     // the old attempt gives up.
     let port = free_port();
-    s.cli(&["listener", "set", "default", &format!("127.0.0.1:{port}")])
-        .unwrap();
+    s.pkgpod(&format!("listener set default 127.0.0.1:{port}"));
     std::thread::sleep(Duration::from_secs(6));
-    assert!(
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
-        "the moved listener stopped"
-    );
-    let ls = s.cli(&["listener", "list"]).unwrap();
+    let up = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+    assert!(up, "the moved listener stopped");
+    let ls = s.pkgpod("listener list");
     assert!(ls.contains("running"), "{ls}");
     drop(busy);
 }
@@ -355,52 +286,18 @@ fn a_listener_moved_while_retrying_keeps_serving() {
 #[test]
 fn killed_and_restarted_the_data_holds() {
     let mut s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "f",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-        "-s",
-        "keep_versions=3",
-    ])
-    .unwrap();
-    s.cli(&["repo", "create", "copy", "-f", "files"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "f", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    s.add_repo("f files visibility=public keep_versions=3");
+    s.add_repo("copy files");
+    let tok = s.add_token("ci --repos f --write");
     // Something to import while the uploads go on.
-    let src = s.dir.path().join("src");
-    std::fs::create_dir_all(&src).unwrap();
+    s.add_repo("up files visibility=public");
+    let ut = s.add_token("up --repos up --write");
+    let c = reqwest::blocking::Client::new();
     for i in 0..300 {
-        std::fs::write(src.join(format!("s{i}.bin")), vec![i as u8; 20_000]).unwrap();
-    }
-    s.cli(&[
-        "repo",
-        "create",
-        "up",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let ut = s
-        .cli(&["token", "create", "up", "--repos", "up", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
-    for i in 0..300 {
-        let r = reqwest::blocking::Client::new()
+        let r = c
             .put(s.url(&format!("/up/s{i}.bin")))
-            .basic_auth("token", Some(&ut))
-            .body(vec![i as u8; 20_000])
-            .send()
-            .unwrap();
+            .basic_auth("token", Some(&ut));
+        let r = r.body(vec![i as u8; 20_000]).send().unwrap();
         assert_eq!(r.status().as_u16(), 201);
     }
     for round in 0..3 {
@@ -429,10 +326,8 @@ fn killed_and_restarted_the_data_holds() {
             let _ = s.cli(&["gc", "--grace-hours", "0"]);
         }
         std::thread::sleep(Duration::from_millis(700));
-        Command::new("kill")
-            .args(["-9", &s.child.id().to_string()])
-            .status()
-            .unwrap();
+        let pid = s.child.id().to_string();
+        Command::new("kill").args(["-9", &pid]).status().unwrap();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for w in writers {
             w.join().unwrap();
@@ -442,27 +337,125 @@ fn killed_and_restarted_the_data_holds() {
         assert!(ok, "round {round}: {out}");
     }
     // It goes on working: uploads, a collection, reads.
-    let r = reqwest::blocking::Client::new()
-        .put(s.url("/f/after.txt"))
-        .basic_auth("token", Some(&tok))
-        .body("after")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
-    s.cli(&["gc", "--grace-hours", "0"]).unwrap();
+    let r = c.put(s.url("/f/after.txt")).basic_auth("token", Some(&tok));
+    assert_eq!(r.body("after").send().unwrap().status().as_u16(), 201);
+    s.pkgpod("gc --grace-hours 0");
     s.restart();
     assert_eq!(get(&s.url("/f/after.txt"), None).1, "after");
     let (ok, out) = s.admin(&["check", "--deep"]);
     assert!(ok, "{out}");
     // The import killed midway is not left running.
     let jobs = s.json(&["jobs", "copy"]);
+    let ended = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|j| j["state"] != "running");
+    assert!(ended, "{jobs}");
+}
+
+/// `Authorization: Basic` of `user` and `pw`, as a header line.
+fn basic_field(user: &str, pw: &str) -> String {
+    use base64::Engine as _;
+    let b = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}"));
+    format!("Authorization: Basic {b}\r\n")
+}
+
+/// The header lines of a request by `who`: no one (anon), a user by its
+/// password `{who}-password`, dev with a wrong password, from another
+/// site, with a JSON body, or with a NuGet key no one has.
+fn fields_of(who: &str) -> String {
+    let dev = basic_field("dev", "dev-password");
+    match who {
+        "anon" => String::new(),
+        "wrong" => basic_field("dev", "not-the-password"),
+        "elsewhere" => format!("{dev}Origin: http://elsewhere.example\r\n"),
+        "json" => format!("{dev}Content-Type: application/json\r\n"),
+        "badkey" => "X-NuGet-ApiKey: no-such-key\r\n".to_string(),
+        user => basic_field(user, &format!("{user}-password")),
+    }
+}
+
+/// Whether an answer's `head` says its connection closes.
+fn says_close(head: &str) -> bool {
+    head.to_ascii_lowercase()
+        .contains("\r\nconnection: close\r\n")
+}
+
+/// A refused request, sent whole: (method, path, who, body, status).
+type Refused<'a> = (&'a str, &'a str, &'a str, &'a [u8], u16);
+
+/// Sends each of `rows` to `port` (see [`refused_then`]): it is refused
+/// with its status, the connection kept, and then the connection
+/// answers `next` as `answered` wants.
+#[track_caller]
+fn assert_drained(port: u16, rows: &[Refused], next: &str, answered: fn(&str, &[u8]) -> bool) {
+    for (method, path, who, body, want) in rows {
+        let case = format!("{method} {path} {who}");
+        let (head, next) = refused_then(port, method, path, &fields_of(who), body, next);
+        let head = head.unwrap_or_else(|| panic!("{case}: no answer"));
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {want} ")),
+            "{case}: {head}"
+        );
+        assert!(!says_close(&head), "{case}: {head}");
+        let ok = next.as_ref().is_some_and(|(h, b)| answered(h, b));
+        let next = next.map(|(h, _)| h);
+        assert!(ok, "{case}: the connection's next request: {next:?}");
+    }
+}
+
+/// An answer's head and body, if one came (see [`answer_on`]).
+type Answer = Option<(String, Vec<u8>)>;
+
+/// That a refused body's `answer` has the status `want` and says the
+/// connection closes, which it did (`closed`, nothing `more` sent); the
+/// answer's body.
+#[track_caller]
+fn assert_closed_after(
+    case: &str,
+    want: u16,
+    answer: Answer,
+    (closed, more): (bool, Vec<u8>),
+) -> Vec<u8> {
+    let (head, body) = answer.unwrap_or_else(|| panic!("{case}: no answer"));
     assert!(
-        jobs.as_array()
-            .unwrap()
-            .iter()
-            .all(|j| j["state"] != "running"),
-        "{jobs}"
+        head.starts_with(&format!("HTTP/1.1 {want} ")),
+        "{case}: {head}"
     );
+    assert!(says_close(&head), "{case}: {head}");
+    let more = String::from_utf8_lossy(&more);
+    assert!(
+        closed && more.is_empty(),
+        "{case}: the connection stayed open: {more:?}"
+    );
+    body
+}
+
+/// Sends `head` on a new connection to `port`, then a body as `send`
+/// writes it while the answer is read (with a read timeout of `wait`):
+/// the answer, how long it took, and whether the connection was closed
+/// after it, with what came after (see [`closed_after`]).
+fn answer_while_sending(
+    port: u16,
+    wait: Duration,
+    head: &str,
+    send: impl FnOnce(std::net::TcpStream) + Send + 'static,
+) -> (Answer, Duration, (bool, Vec<u8>)) {
+    use std::io::Write;
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(wait)).unwrap();
+    c.write_all(head.as_bytes()).unwrap();
+    // The write ends when the server closes the connection under it.
+    let w = c.try_clone().unwrap();
+    let writer = std::thread::spawn(move || send(w));
+    let t = Instant::now();
+    let answer = answer_on(&mut c);
+    let took = t.elapsed();
+    let after = closed_after(&mut c);
+    let _ = c.shutdown(std::net::Shutdown::Both);
+    writer.join().unwrap();
+    (answer, took, after)
 }
 
 /// A request refused before anything reads its body has the body read
@@ -476,118 +469,46 @@ fn killed_and_restarted_the_data_holds() {
 /// index's 405s, /v2/ where no registry answers, no repository.
 #[test]
 fn drain_refused_bodies_and_keep_the_connection() {
-    use std::io::Write;
-
-    use base64::Engine as _;
     let s = Server::start();
-    for (u, pw) in [
-        ("dev", "dev-password"),
-        ("ro", "ro-password"),
-        ("nobody", "nobody-password"),
-    ] {
-        s.cli_in(&["user", "add", u, "--password-stdin"], pw)
-            .unwrap();
-    }
-    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
-    s.cli(&["repo", "create", "gm", "-f", "gems"]).unwrap();
-    s.cli(&["repo", "create", "nu", "-f", "nuget"]).unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "fp",
-        "-f",
-        "files",
-        "-k",
-        "proxy",
-        "-s",
-        "upstream=http://127.0.0.1:9/",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&["grant", "set", "f", "user:dev", "write"]).unwrap();
-    s.cli(&["grant", "set", "f", "user:ro", "read"]).unwrap();
-    let r = reqwest::blocking::Client::new()
-        .put(s.url("/f/a.txt"))
-        .basic_auth("dev", Some("dev-password"))
-        .body("a")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
-    s.cli(&["label", "f", "first"]).unwrap();
-    let basic = |u: &str, pw: &str| {
-        let b = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{pw}"));
-        format!("Authorization: Basic {b}\r\n")
-    };
-    let dev = basic("dev", "dev-password");
-    let fields = |who: &str| match who {
-        "anon" => String::new(),
-        "dev" => dev.clone(),
-        "ro" => basic("ro", "ro-password"),
-        "nobody" => basic("nobody", "nobody-password"),
-        "wrong" => basic("dev", "not-the-password"),
-        "elsewhere" => format!("{dev}Origin: http://elsewhere.example\r\n"),
-        "badkey" => "X-NuGet-ApiKey: no-such-key\r\n".to_string(),
-        _ => unreachable!(),
-    };
-    let body = vec![b'x'; 1 << 20];
-    for (method, path, who, want) in [
-        ("PUT", "/f/b.bin", "anon", 401),
-        ("PUT", "/f/b.bin", "nobody", 404),
-        ("PUT", "/f/b.bin", "ro", 403),
-        ("PUT", "/f/@first/b.bin", "dev", 405),
-        ("PUT", "/f/@nope/b.bin", "dev", 404),
-        ("POST", "/gm/api/v1/gems", "anon", 401),
-        ("PUT", "/nu/api/v2/package", "badkey", 403),
-        ("PUT", "/fp/b.bin", "dev", 405),
-        ("DELETE", "/f/a.txt", "dev", 405),
-        ("POST", "/f/b.bin", "dev", 405),
-        ("PUT", "/f/", "dev", 400),
-        ("PUT", "/f/b.bin", "wrong", 401),
-        ("PUT", "/f/b.bin", "elsewhere", 403),
-        ("PUT", "/f/%2e%2e/b.bin", "dev", 400),
-        ("PATCH", "/", "anon", 405),
-        ("POST", "/", "anon", 405),
-        ("POST", "/v2/x", "anon", 405),
-        ("PUT", "/nowhere/b.bin", "dev", 404),
-    ] {
-        let case = format!("{method} {path} {who}");
-        let mut c = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        // Sent whole before the answer is read, as a client that
-        // uploads does; a write cut short by a reset shows below.
-        let _ = c.write_all(
-            format!(
-                "{method} {path} HTTP/1.1\r\nHost: t\r\n{}Content-Length: {}\r\n\r\n",
-                fields(who),
-                body.len()
-            )
-            .as_bytes(),
-        );
-        let _ = c.write_all(&body);
-        let (head, _) = answer_on(&mut c).unwrap_or_else(|| panic!("{case}: no answer"));
-        assert!(
-            head.starts_with(&format!("HTTP/1.1 {want} ")),
-            "{case}: {head}"
-        );
-        assert!(
-            !head
-                .to_ascii_lowercase()
-                .contains("\r\nconnection: close\r\n"),
-            "{case}: {head}"
-        );
-        let _ = c.write_all(
-            format!("GET /f/a.txt HTTP/1.1\r\nHost: t\r\n{dev}Connection: close\r\n\r\n")
-                .as_bytes(),
-        );
-        let next = answer_on(&mut c);
-        assert!(
-            next.as_ref()
-                .is_some_and(|(h, b)| h.starts_with("HTTP/1.1 200 ") && b == b"a"),
-            "{case}: the connection's next request: {:?}",
-            next.map(|(h, _)| h)
-        );
-    }
+    s.add_repo("f files");
+    s.add_repo("gm gems");
+    s.add_repo("nu nuget");
+    s.add_repo("fp files proxy upstream=http://127.0.0.1:9/ visibility=public");
+    s.add_user("dev", &[("f", "write")]);
+    s.add_user("ro", &[("f", "read")]);
+    s.add_user("nobody", &[]);
+    let r = reqwest::blocking::Client::new().put(s.url("/f/a.txt"));
+    let r = r.basic_auth("dev", Some("dev-password")).body("a").send();
+    assert_eq!(r.unwrap().status().as_u16(), 201);
+    s.pkgpod("label f first");
+    let mib = &vec![b'x'; 1 << 20][..];
+    let next = format!(
+        "GET /f/a.txt HTTP/1.1\r\nHost: t\r\n{}Connection: close\r\n\r\n",
+        fields_of("dev")
+    );
+    let rows: &[Refused] = &[
+        ("PUT", "/f/b.bin", "anon", mib, 401),
+        ("PUT", "/f/b.bin", "nobody", mib, 404),
+        ("PUT", "/f/b.bin", "ro", mib, 403),
+        ("PUT", "/f/@first/b.bin", "dev", mib, 405),
+        ("PUT", "/f/@nope/b.bin", "dev", mib, 404),
+        ("POST", "/gm/api/v1/gems", "anon", mib, 401),
+        ("PUT", "/nu/api/v2/package", "badkey", mib, 403),
+        ("PUT", "/fp/b.bin", "dev", mib, 405),
+        ("DELETE", "/f/a.txt", "dev", mib, 405),
+        ("POST", "/f/b.bin", "dev", mib, 405),
+        ("PUT", "/f/", "dev", mib, 400),
+        ("PUT", "/f/b.bin", "wrong", mib, 401),
+        ("PUT", "/f/b.bin", "elsewhere", mib, 403),
+        ("PUT", "/f/%2e%2e/b.bin", "dev", mib, 400),
+        ("PATCH", "/", "anon", mib, 405),
+        ("POST", "/", "anon", mib, 405),
+        ("POST", "/v2/x", "anon", mib, 405),
+        ("PUT", "/nowhere/b.bin", "dev", mib, 404),
+    ];
+    assert_drained(s.serve_port, rows, &next, |h, b| {
+        h.starts_with("HTTP/1.1 200 ") && b == b"a"
+    });
 }
 
 /// A refused request's body is read off up to 16 MiB, no further: past
@@ -599,7 +520,7 @@ fn drain_refused_bodies_and_keep_the_connection() {
 fn drain_no_more_than_16_mib_of_a_refused_body() {
     use std::io::Write;
     let s = Server::start();
-    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
+    s.add_repo("f files");
     let piece = vec![b'x'; 1 << 20];
     let mut chunked = Vec::new();
     for _ in 0..32 {
@@ -608,62 +529,22 @@ fn drain_no_more_than_16_mib_of_a_refused_body() {
         chunked.extend_from_slice(b"\r\n");
     }
     chunked.extend_from_slice(b"0\r\n\r\n");
+    let len_32 = format!("Content-Length: {}\r\n", 32 << 20);
+    let asked = format!("Content-Length: {}\r\nExpect: 100-continue\r\n", 1 << 20);
+    let chunks = "Transfer-Encoding: chunked\r\n".to_string();
     for (case, fields, body) in [
-        (
-            "a body of 32 MiB",
-            format!("Content-Length: {}\r\n", 32 << 20),
-            piece.repeat(32),
-        ),
-        (
-            "a body of 32 MiB in chunks",
-            "Transfer-Encoding: chunked\r\n".to_string(),
-            chunked,
-        ),
-        (
-            "a body said to be of 32 MiB, not sent",
-            format!("Content-Length: {}\r\n", 32 << 20),
-            Vec::new(),
-        ),
-        (
-            "a body of 1 MiB sent when asked for",
-            format!("Content-Length: {}\r\nExpect: 100-continue\r\n", 1 << 20),
-            Vec::new(),
-        ),
+        ("a body of 32 MiB", len_32.clone(), piece.repeat(32)),
+        ("a body of 32 MiB in chunks", chunks, chunked),
+        ("a body said to be of 32 MiB, not sent", len_32, vec![]),
+        ("a body of 1 MiB sent when asked for", asked, vec![]),
     ] {
-        let mut c = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        c.write_all(format!("PUT /f/b.bin HTTP/1.1\r\nHost: t\r\n{fields}\r\n").as_bytes())
-            .unwrap();
-        // The body as it is sent, while its answer is read: the write
-        // ends when the server closes the connection under it.
-        let mut w = c.try_clone().unwrap();
-        let writer = std::thread::spawn(move || {
+        let head = format!("PUT /f/b.bin HTTP/1.1\r\nHost: t\r\n{fields}\r\n");
+        let wait = Duration::from_secs(20);
+        let (answer, _, after) = answer_while_sending(s.serve_port, wait, &head, move |mut w| {
             let _ = w.write_all(&body);
         });
-        let answer = answer_on(&mut c);
-        let (closed, more) = closed_after(&mut c);
-        let _ = c.shutdown(std::net::Shutdown::Both);
-        writer.join().unwrap();
-        let (head, _) = answer.unwrap_or_else(|| panic!("{case}: no answer"));
-        assert!(head.starts_with("HTTP/1.1 401 "), "{case}: {head}");
-        assert!(
-            head.to_ascii_lowercase()
-                .contains("\r\nconnection: close\r\n"),
-            "{case}: {head}"
-        );
-        assert!(
-            closed && more.is_empty(),
-            "{case}: the connection stayed open: {:?}",
-            String::from_utf8_lossy(&more)
-        );
+        assert_closed_after(case, 401, answer, after);
     }
-}
-
-/// `Authorization: Basic` of `user` and `pw`, as a header line.
-fn basic_field(user: &str, pw: &str) -> String {
-    use base64::Engine as _;
-    let b = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}"));
-    format!("Authorization: Basic {b}\r\n")
 }
 
 /// The registry's own refusals on a name under /v2/ read the refused
@@ -677,84 +558,38 @@ fn basic_field(user: &str, pw: &str) -> String {
 #[test]
 fn drain_refused_registry_bodies_and_keep_the_connection() {
     let s = Server::start();
-    for (u, pw) in [
-        ("dev", "dev-password"),
-        ("ro", "ro-password"),
-        ("nobody", "nobody-password"),
-    ] {
-        s.cli_in(&["user", "add", u, "--password-stdin"], pw)
-            .unwrap();
-    }
-    s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
-    s.cli(&["grant", "set", "img", "user:dev", "write"])
-        .unwrap();
-    s.cli(&["grant", "set", "img", "user:ro", "read"]).unwrap();
-    let dev = basic_field("dev", "dev-password");
-    let fields = |who: &str| match who {
-        "anon" => String::new(),
-        "dev" => dev.clone(),
-        "ro" => basic_field("ro", "ro-password"),
-        "nobody" => basic_field("nobody", "nobody-password"),
-        _ => unreachable!(),
-    };
+    s.add_repo("img oci");
+    s.add_user("dev", &[("img", "write")]);
+    s.add_user("ro", &[("img", "read")]);
+    s.add_user("nobody", &[]);
     let up = "/v2/img/app/blobs/uploads/nosuch";
-    let digest = format!("?digest=sha256:{}", "0".repeat(64));
-    let (mib, five) = (vec![b'x'; 1 << 20], vec![b'x'; 5 << 20]);
-    for (method, path, who, body, want) in [
-        ("PATCH", up.to_string(), "anon", &mib, 401),
-        ("PUT", format!("{up}{digest}"), "anon", &mib, 401),
-        ("PATCH", up.to_string(), "nobody", &mib, 404),
-        ("PATCH", up.to_string(), "ro", &mib, 403),
-        ("PATCH", up.to_string(), "dev", &mib, 404),
-        ("PUT", format!("{up}{digest}"), "dev", &mib, 404),
-        ("PUT", up.to_string(), "dev", &mib, 400),
-        ("PUT", "/v2/img/app/manifests/1.0".into(), "anon", &mib, 401),
-        ("PUT", "/v2/img/App/manifests/1.0".into(), "dev", &mib, 400),
-        (
-            "DELETE",
-            format!("/v2/img/app/blobs/sha256:{}", "0".repeat(64)),
-            "dev",
-            &mib,
-            405,
-        ),
-        ("POST", "/v2/img/app/tags/list".into(), "dev", &mib, 405),
-        (
-            "PATCH",
-            "/v2/none/app/blobs/uploads/x".into(),
-            "anon",
-            &mib,
-            401,
-        ),
-        (
-            "PATCH",
-            "/v2/none/app/blobs/uploads/x".into(),
-            "dev",
-            &mib,
-            404,
-        ),
-        ("PUT", "/v2/img/app/manifests/1.0".into(), "dev", &five, 413),
-    ] {
-        let case = format!("{method} {path} {who}");
-        let next = format!("GET /v2/ HTTP/1.1\r\nHost: t\r\n{dev}Connection: close\r\n\r\n");
-        let (head, next) = refused_then(s.serve_port, method, &path, &fields(who), body, &next);
-        let head = head.unwrap_or_else(|| panic!("{case}: no answer"));
-        assert!(
-            head.starts_with(&format!("HTTP/1.1 {want} ")),
-            "{case}: {head}"
-        );
-        assert!(
-            !head
-                .to_ascii_lowercase()
-                .contains("\r\nconnection: close\r\n"),
-            "{case}: {head}"
-        );
-        assert!(
-            next.as_ref()
-                .is_some_and(|(h, b)| h.starts_with("HTTP/1.1 200 ") && b == b"{}"),
-            "{case}: the connection's next request: {:?}",
-            next.map(|(h, _)| h)
-        );
-    }
+    let up_digest = &format!("{up}?digest=sha256:{}", "0".repeat(64));
+    let blob = &format!("/v2/img/app/blobs/sha256:{}", "0".repeat(64));
+    let (mib, five) = (&vec![b'x'; 1 << 20][..], &vec![b'x'; 5 << 20][..]);
+    let none = "/v2/none/app/blobs/uploads/x";
+    let rows: &[Refused] = &[
+        ("PATCH", up, "anon", mib, 401),
+        ("PUT", up_digest, "anon", mib, 401),
+        ("PATCH", up, "nobody", mib, 404),
+        ("PATCH", up, "ro", mib, 403),
+        ("PATCH", up, "dev", mib, 404),
+        ("PUT", up_digest, "dev", mib, 404),
+        ("PUT", up, "dev", mib, 400),
+        ("PUT", "/v2/img/app/manifests/1.0", "anon", mib, 401),
+        ("PUT", "/v2/img/App/manifests/1.0", "dev", mib, 400),
+        ("DELETE", blob, "dev", mib, 405),
+        ("POST", "/v2/img/app/tags/list", "dev", mib, 405),
+        ("PATCH", none, "anon", mib, 401),
+        ("PATCH", none, "dev", mib, 404),
+        ("PUT", "/v2/img/app/manifests/1.0", "dev", five, 413),
+    ];
+    let next = format!(
+        "GET /v2/ HTTP/1.1\r\nHost: t\r\n{}Connection: close\r\n\r\n",
+        fields_of("dev")
+    );
+    assert_drained(s.serve_port, rows, &next, |h, b| {
+        h.starts_with("HTTP/1.1 200 ") && b == b"{}"
+    });
 }
 
 /// Refusals on the management listener read the refused body off
@@ -766,63 +601,26 @@ fn drain_refused_registry_bodies_and_keep_the_connection() {
 #[test]
 fn drain_refused_api_bodies_and_keep_the_connection() {
     let s = Server::start();
-    for (u, pw) in [
-        ("dev", "dev-password"),
-        ("ro", "ro-password"),
-        ("nobody", "nobody-password"),
-    ] {
-        s.cli_in(&["user", "add", u, "--password-stdin"], pw)
-            .unwrap();
-    }
-    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
-    s.cli(&["grant", "set", "f", "user:dev", "write"]).unwrap();
-    s.cli(&["grant", "set", "f", "user:ro", "read"]).unwrap();
+    s.add_repo("f files");
+    s.add_user("dev", &[("f", "write")]);
+    s.add_user("ro", &[("f", "read")]);
+    s.add_user("nobody", &[]);
     let api: u16 = s.api.rsplit(':').next().unwrap().parse().unwrap();
-    let dev = basic_field("dev", "dev-password");
-    let fields = |who: &str| match who {
-        "anon" => String::new(),
-        "dev" => dev.clone(),
-        "ro" => basic_field("ro", "ro-password"),
-        "nobody" => basic_field("nobody", "nobody-password"),
-        "wrong" => basic_field("dev", "not-the-password"),
-        "elsewhere" => format!("{dev}Origin: http://elsewhere.example\r\n"),
-        "json" => format!("{dev}Content-Type: application/json\r\n"),
-        _ => unreachable!(),
-    };
     let up = "/api/v1/repos/f/upload?filename=b.bin";
-    let (mib, three) = (vec![b'x'; 1 << 20], vec![b'x'; 3 << 20]);
-    for (method, path, who, body, want) in [
-        ("POST", up, "wrong", &mib, 401),
-        ("POST", up, "anon", &mib, 401),
-        ("POST", up, "nobody", &mib, 404),
-        ("POST", up, "ro", &mib, 403),
-        ("POST", up, "elsewhere", &mib, 403),
-        ("POST", "/api/v1/repos/none/upload", "dev", &mib, 404),
-        ("PUT", up, "dev", &mib, 405),
-        ("POST", "/api/v1/nowhere", "dev", &mib, 404),
-        ("POST", "/api/v1/repos", "json", &three, 413),
-    ] {
-        let case = format!("{method} {path} {who}");
-        let next = "GET /api/v1/status HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
-        let (head, next) = refused_then(api, method, path, &fields(who), body, next);
-        let head = head.unwrap_or_else(|| panic!("{case}: no answer"));
-        assert!(
-            head.starts_with(&format!("HTTP/1.1 {want} ")),
-            "{case}: {head}"
-        );
-        assert!(
-            !head
-                .to_ascii_lowercase()
-                .contains("\r\nconnection: close\r\n"),
-            "{case}: {head}"
-        );
-        assert!(
-            next.as_ref()
-                .is_some_and(|(h, _)| h.starts_with("HTTP/1.1 200 ")),
-            "{case}: the connection's next request: {:?}",
-            next.map(|(h, _)| h)
-        );
-    }
+    let (mib, three) = (&vec![b'x'; 1 << 20][..], &vec![b'x'; 3 << 20][..]);
+    let rows: &[Refused] = &[
+        ("POST", up, "wrong", mib, 401),
+        ("POST", up, "anon", mib, 401),
+        ("POST", up, "nobody", mib, 404),
+        ("POST", up, "ro", mib, 403),
+        ("POST", up, "elsewhere", mib, 403),
+        ("POST", "/api/v1/repos/none/upload", "dev", mib, 404),
+        ("PUT", up, "dev", mib, 405),
+        ("POST", "/api/v1/nowhere", "dev", mib, 404),
+        ("POST", "/api/v1/repos", "json", three, 413),
+    ];
+    let next = "GET /api/v1/status HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    assert_drained(api, rows, next, |h, _| h.starts_with("HTTP/1.1 200 "));
 }
 
 /// The registry's 429 (too many uploads under way) sheds load: what
@@ -832,51 +630,28 @@ fn drain_refused_api_bodies_and_keep_the_connection() {
 /// not after the body still coming is read for its five seconds.
 #[test]
 fn drain_skip_a_429_and_http2_refusals() {
-    use std::io::Write;
+    use std::io::{Read, Write};
     let s = Server::start();
-    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
-        .unwrap();
-    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
-    s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
-    s.cli(&["grant", "set", "img", "user:dev", "write"])
-        .unwrap();
+    s.add_repo("f files");
+    s.add_repo("img oci");
+    s.add_user("dev", &[("img", "write")]);
     let c = reqwest::blocking::Client::new();
     // Each repository holds 64 uploads under way at most.
     for _ in 0..64 {
-        let r = c
-            .post(s.url("/v2/img/app/blobs/uploads/"))
-            .basic_auth("dev", Some("dev-password"))
-            .send()
-            .unwrap();
+        let r = c.post(s.url("/v2/img/app/blobs/uploads/"));
+        let r = r.basic_auth("dev", Some("dev-password")).send().unwrap();
         assert_eq!(r.status().as_u16(), 202);
     }
     let dev = basic_field("dev", "dev-password");
     let mut t = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
     t.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    t.write_all(
-        format!(
-            "POST /v2/img/app/blobs/uploads/ HTTP/1.1\r\nHost: t\r\n{dev}Content-Length: 5\r\n\r\nhello"
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    let (head, body) = answer_on(&mut t).expect("an answer");
-    assert!(head.starts_with("HTTP/1.1 429 "), "{head}");
-    assert!(
-        String::from_utf8_lossy(&body).contains("TOOMANYREQUESTS"),
-        "{head}"
-    );
-    assert!(
-        head.to_ascii_lowercase()
-            .contains("\r\nconnection: close\r\n"),
-        "{head}"
-    );
-    let (closed, more) = closed_after(&mut t);
-    assert!(
-        closed && more.is_empty(),
-        "the connection stayed open: {:?}",
-        String::from_utf8_lossy(&more)
-    );
+    let post = "POST /v2/img/app/blobs/uploads/ HTTP/1.1\r\nHost: t\r\n";
+    t.write_all(format!("{post}{dev}Content-Length: 5\r\n\r\nhello").as_bytes())
+        .unwrap();
+    let answer = answer_on(&mut t);
+    let body = assert_closed_after("the 429", 429, answer, closed_after(&mut t));
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("TOOMANYREQUESTS"), "{body}");
     // Over HTTP/2 (prior knowledge), a PUT to no repository, its body
     // still coming: its 404 comes before a drain's five seconds.
     let frame = |kind: u8, flags: u8, stream: u32, payload: &[u8]| {
@@ -886,11 +661,7 @@ fn drain_skip_a_429_and_http2_refusals() {
         f.extend(payload);
         f
     };
-    let auth = dev
-        .trim_end()
-        .strip_prefix("Authorization: ")
-        .unwrap()
-        .to_string();
+    let auth = dev.trim_end().strip_prefix("Authorization: ").unwrap();
     // :method PUT, :scheme http, :path, :authority, authorization: each
     // a literal of a name in the static table, not indexed.
     let mut block = vec![0x02, 3];
@@ -910,7 +681,6 @@ fn drain_skip_a_429_and_http2_refusals() {
     let at = std::time::Instant::now();
     t.write_all(&hello).unwrap();
     let answer = loop {
-        use std::io::Read;
         let mut head = [0u8; 9];
         t.read_exact(&mut head).expect("a frame");
         let mut payload = vec![0u8; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
@@ -937,26 +707,18 @@ fn drain_skip_a_429_and_http2_refusals() {
 #[test]
 fn store_error_is_a_500_that_names_no_path() {
     let s = Server::start();
-    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
-        .unwrap();
-    for (name, format) in [
-        ("f", "files"),
-        ("gm", "gems"),
-        ("hc", "helm"),
-        ("py", "pypi"),
-        ("img", "oci"),
-    ] {
-        s.cli(&["repo", "create", name, "-f", format]).unwrap();
-        s.cli(&["grant", "set", name, "user:dev", "write"]).unwrap();
+    for spec in ["f files", "gm gems", "hc helm", "py pypi", "img oci"] {
+        s.add_repo(spec);
     }
+    let w = "write";
+    let grants = [("f", w), ("gm", w), ("hc", w), ("py", w), ("img", w)];
+    s.add_user("dev", &grants);
     let c = reqwest::blocking::Client::new();
-    let r = c
-        .put(s.url("/f/a.txt"))
-        .basic_auth("dev", Some("dev-password"))
-        .body("a")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
+    let send = |r: reqwest::blocking::RequestBuilder| {
+        let r = r.basic_auth("dev", Some("dev-password")).send().unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    assert_eq!(send(c.put(s.url("/f/a.txt")).body("a")).0, 201);
     let store = s.dir.path().join("data/storages/main/store");
     let data = s.dir.path().join("data").display().to_string();
     let names_none = |case: &str, st: u16, body: &str| {
@@ -969,27 +731,17 @@ fn store_error_is_a_500_that_names_no_path() {
     let tmp = store.join("tmp");
     std::fs::remove_dir_all(&tmp).unwrap();
     std::fs::write(&tmp, "").unwrap();
-    let send = |r: reqwest::blocking::RequestBuilder| {
-        let r = r.basic_auth("dev", Some("dev-password")).send().unwrap();
-        (r.status().as_u16(), r.text().unwrap())
-    };
     let hello = format!("sha256:{}", pkgpod_deb::hash::hash_bytes(b"hello").sha256);
+    let api_upload = format!("{}/api/v1/repos/f/upload?filename=b.txt", s.api);
+    let blob = s.url(&format!("/v2/img/app/blobs/uploads/?digest={hello}"));
     for (case, r) in [
-        ("tree", c.put(s.url("/f/b.txt")).body("hello")),
-        (
-            "api",
-            c.post(format!("{}/api/v1/repos/f/upload?filename=b.txt", s.api))
-                .body("hello"),
-        ),
-        ("gems", c.post(s.url("/gm/api/v1/gems")).body("hello")),
-        ("helm", c.post(s.url("/hc/api/charts")).body("hello")),
-        (
-            "registry",
-            c.post(s.url(&format!("/v2/img/app/blobs/uploads/?digest={hello}")))
-                .body("hello"),
-        ),
+        ("tree", c.put(s.url("/f/b.txt"))),
+        ("api", c.post(api_upload)),
+        ("gems", c.post(s.url("/gm/api/v1/gems"))),
+        ("helm", c.post(s.url("/hc/api/charts"))),
+        ("registry", c.post(blob)),
     ] {
-        let (st, body) = send(r);
+        let (st, body) = send(r.body("hello"));
         names_none(case, st, &body);
     }
     let file = s.dir.path().join("hello-1.0.0.tar.gz");
@@ -1000,11 +752,8 @@ fn store_error_is_a_500_that_names_no_path() {
     // cannot be made.
     std::fs::remove_file(&tmp).unwrap();
     std::fs::create_dir(&tmp).unwrap();
-    let r = c
-        .post(s.url("/v2/img/app/blobs/uploads/"))
-        .basic_auth("dev", Some("dev-password"))
-        .send()
-        .unwrap();
+    let r = c.post(s.url("/v2/img/app/blobs/uploads/"));
+    let r = r.basic_auth("dev", Some("dev-password")).send().unwrap();
     assert_eq!(r.status().as_u16(), 202);
     let loc = r.headers()["location"].to_str().unwrap().to_string();
     let hex = pkgpod_deb::hash::hash_bytes(b"hello").sha256;
@@ -1023,190 +772,139 @@ fn store_error_is_a_500_that_names_no_path() {
 #[test]
 fn drain_a_slow_refused_body_for_a_few_seconds_only() {
     use std::io::Write;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     let s = Server::start();
-    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
-    s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
+    s.add_repo("f files");
+    s.add_repo("img oci");
     let api: u16 = s.api.rsplit(':').next().unwrap().parse().unwrap();
     let wrong = basic_field("someone", "not-the-password");
+    let (serving, blob) = (s.serve_port, "PATCH /v2/img/app/blobs/uploads/nosuch");
+    let upload = "POST /api/v1/repos/f/upload?filename=b.bin";
     for (case, port, request, fields) in [
-        ("a tree PUT", s.serve_port, "PUT /f/b.bin", ""),
-        (
-            "a blob PATCH",
-            s.serve_port,
-            "PATCH /v2/img/app/blobs/uploads/nosuch",
-            "",
-        ),
-        (
-            "an API upload",
-            api,
-            "POST /api/v1/repos/f/upload?filename=b.bin",
-            wrong.as_str(),
-        ),
+        ("a tree PUT", serving, "PUT /f/b.bin", ""),
+        ("a blob PATCH", serving, blob, ""),
+        ("an API upload", api, upload, wrong.as_str()),
     ] {
-        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-        c.write_all(
-            format!(
-                "{request} HTTP/1.1\r\nHost: t\r\n{fields}Content-Length: {}\r\n\r\n",
-                1 << 20
-            )
-            .as_bytes(),
-        )
-        .unwrap();
+        let len = format!("Content-Length: {}\r\n", 1 << 20);
+        let head = format!("{request} HTTP/1.1\r\nHost: t\r\n{fields}{len}\r\n");
         // 4 KiB every 100 ms: the whole MiB would take 25 s.
-        let stop = Arc::new(AtomicBool::new(false));
-        let (mut w, stop2) = (c.try_clone().unwrap(), stop.clone());
-        let writer = std::thread::spawn(move || {
-            for _ in 0..256 {
-                if stop2.load(Ordering::Relaxed) || w.write_all(&[b'x'; 4096]).is_err() {
-                    break;
+        let (answer, took, after) =
+            answer_while_sending(port, Duration::from_secs(15), &head, |mut w| {
+                for _ in 0..256 {
+                    if w.write_all(&[b'x'; 4096]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        });
-        let t = Instant::now();
-        let answer = answer_on(&mut c);
-        let took = t.elapsed();
-        let (closed, more) = closed_after(&mut c);
-        stop.store(true, Ordering::Relaxed);
-        let _ = c.shutdown(std::net::Shutdown::Both);
-        writer.join().unwrap();
-        let (head, _) = answer.unwrap_or_else(|| panic!("{case}: no answer in {took:?}"));
-        assert!(head.starts_with("HTTP/1.1 401 "), "{case}: {head}");
-        assert!(
-            head.to_ascii_lowercase()
-                .contains("\r\nconnection: close\r\n"),
-            "{case}: answered after {took:?}: {head}"
-        );
+            });
+        let case = format!("{case}, answered after {took:?}");
+        assert_closed_after(&case, 401, answer, after);
         assert!(took < Duration::from_secs(15), "{case}: {took:?}");
-        assert!(
-            closed && more.is_empty(),
-            "{case}: the connection stayed open: {:?}",
-            String::from_utf8_lossy(&more)
-        );
     }
 }
 
 #[test]
 fn upload_forms_bound_their_fields() {
+    use reqwest::blocking::multipart::{Form, Part};
     if !have("tar") {
         return;
     }
     let s = Server::start();
-    for (name, format) in [
-        ("ans", "galaxy"),
-        ("py", "pypi"),
-        ("sw", "swift"),
-        ("f", "files"),
-    ] {
-        s.cli(&["repo", "create", name, "-f", format]).unwrap();
+    for spec in ["ans galaxy", "py pypi", "sw swift", "f files"] {
+        s.add_repo(spec);
     }
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "ans,py,sw,f", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tok = s.add_token("ci --repos ans,py,sw,f --write");
     // Collections packed by hand: MANIFEST.json at the top.
     let work = s.dir.path().join("forms");
     let collection = |ver: &str| {
         let d = work.join(ver);
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(
-            d.join("MANIFEST.json"),
-            format!(
-                r#"{{"collection_info": {{"namespace": "team", "name": "hello", "version": "{ver}"}}}}"#
-            ),
-        )
-        .unwrap();
-        let ok = Command::new("tar")
+        let info = format!(r#"{{"namespace": "team", "name": "hello", "version": "{ver}"}}"#);
+        let manifest = format!(r#"{{"collection_info": {info}}}"#);
+        std::fs::write(d.join("MANIFEST.json"), manifest).unwrap();
+        let mut tar = Command::new("tar");
+        let tar = tar
             .args(["czf", "a.tar.gz", "MANIFEST.json"])
-            .current_dir(&d)
-            .status()
-            .unwrap();
-        assert!(ok.success());
+            .current_dir(&d);
+        assert!(tar.status().unwrap().success());
         std::fs::read(d.join("a.tar.gz")).unwrap()
     };
-    use reqwest::blocking::multipart::{Form, Part};
     let c = reqwest::blocking::Client::new();
     let send = |r: reqwest::blocking::RequestBuilder, form: Form| {
-        let r = r
-            .basic_auth("token", Some(&tok))
-            .multipart(form)
-            .send()
-            .unwrap();
+        let r = r.basic_auth("token", Some(&tok)).multipart(form);
+        let r = r.send().unwrap();
         (r.status().as_u16(), r.text().unwrap())
     };
     let galaxy = |form: Form| send(c.post(s.url("/ans/api/v3/artifacts/collections/")), form);
     let one = collection("1.0.0");
-    let file = |data: &[u8]| Part::bytes(data.to_vec()).file_name("a.tar.gz");
+    let file = |data: &[u8], name: &str| Part::bytes(data.to_vec()).file_name(name.to_string());
     // A sha256 longer than any is refused; a field of another name, of
     // any size, is passed over.
-    let (st, out) = galaxy(
-        Form::new()
-            .text("sha256", "a".repeat(200))
-            .part("file", file(&one)),
-    );
+    let form = Form::new().text("sha256", "a".repeat(200));
+    let (st, out) = galaxy(form.part("file", file(&one, "a.tar.gz")));
     assert!(st == 400 && out.contains("larger than"), "{out}");
+    let sha = pkgpod_deb::hash::hash_bytes(&one).sha256;
+    let form = Form::new().part("junk", Part::bytes(vec![b'j'; 3 << 20]));
     let (st, out) = galaxy(
-        Form::new()
-            .part("junk", Part::bytes(vec![b'j'; 3 << 20]))
-            .text("sha256", pkgpod_deb::hash::hash_bytes(&one).sha256)
-            .part("file", file(&one)),
+        form.text("sha256", sha)
+            .part("file", file(&one, "a.tar.gz")),
     );
     assert_eq!(st, 202, "{out}");
     // The file in base64, as ansible-galaxy may send it.
-    let two = collection("1.0.1");
+    let two = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(collection("1.0.1"))
+    };
     let mut h = reqwest::header::HeaderMap::new();
     h.insert("content-transfer-encoding", "base64".parse().unwrap());
-    {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&two);
-        let (st, out) = galaxy(Form::new().part("file", file(b64.as_bytes()).headers(h)));
-        assert_eq!(st, 202, "{out}");
-    }
+    let part = file(two.as_bytes(), "a.tar.gz").headers(h);
+    let (st, out) = galaxy(Form::new().part("file", part));
+    assert_eq!(st, 202, "{out}");
     let found = s.json(&["repo", "packages", "ans"]);
     assert_eq!(found.as_array().unwrap().len(), 2, "{found}");
 
     // Text fields of twine's, SwiftPM's and pkgpod's own upload forms are
-    // read up to 64 KiB.
+    // read up to 64 KiB, and so are they together, each under the bound.
     let big = "x".repeat(70 << 10);
-    let (st, out) = send(
-        c.post(s.url("/py/")),
-        Form::new().text(":action", big.clone()).part(
-            "content",
-            Part::bytes(b"x".to_vec()).file_name("a-1.0.tar.gz"),
-        ),
-    );
-    assert!(st == 400 && out.contains("larger than"), "{out}");
-    let (st, out) = send(
-        c.put(s.url("/sw/team/Greeting/1.0.0")),
-        Form::new()
-            .text("metadata", format!(r#"{{"description": "{big}"}}"#))
-            .part(
-                "source-archive",
-                Part::bytes(b"x".to_vec()).file_name("a.zip"),
-            ),
-    );
-    assert!(st == 400 && out.contains("larger than"), "{out}");
-    let (st, out) = send(
-        c.post(format!("{}/api/v1/repos/f/upload", s.api)),
-        Form::new()
-            .text("path", big)
-            .part("file", Part::bytes(b"x".to_vec()).file_name("a.txt")),
-    );
-    assert!(st == 400 && out.contains("larger than"), "{out}");
-    // And so are they together, each under the bound.
     let half = "x".repeat(40 << 10);
-    let (st, out) = send(
-        c.post(format!("{}/api/v1/repos/f/upload", s.api)),
-        Form::new()
-            .text("note", half.clone())
-            .text("note", half)
-            .part("file", Part::bytes(b"x".to_vec()).file_name("a.txt")),
-    );
-    assert!(st == 400 && out.contains("together"), "{out}");
+    let api = format!("{}/api/v1/repos/f/upload", s.api);
+    for (case, r, form, says) in [
+        (
+            "twine's :action",
+            c.post(s.url("/py/")),
+            Form::new()
+                .text(":action", big.clone())
+                .part("content", file(b"x", "a-1.0.tar.gz")),
+            "larger than",
+        ),
+        (
+            "SwiftPM's metadata",
+            c.put(s.url("/sw/team/Greeting/1.0.0")),
+            Form::new()
+                .text("metadata", format!(r#"{{"description": "{big}"}}"#))
+                .part("source-archive", file(b"x", "a.zip")),
+            "larger than",
+        ),
+        (
+            "pkgpod's path",
+            c.post(&api),
+            Form::new()
+                .text("path", big.clone())
+                .part("file", file(b"x", "a.txt")),
+            "larger than",
+        ),
+        (
+            "two notes",
+            c.post(&api),
+            Form::new()
+                .text("note", half.clone())
+                .text("note", half.clone())
+                .part("file", file(b"x", "a.txt")),
+            "together",
+        ),
+    ] {
+        let (st, out) = send(r, form);
+        assert!(st == 400 && out.contains(says), "{case}: {st} {out}");
+    }
 }
 
 /// A galaxy artifact (sent as it is and in base64) and an ipk go to the
@@ -1215,31 +913,22 @@ fn upload_forms_bound_their_fields() {
 #[test]
 fn uploads_are_not_held_in_memory() {
     use std::io::Read as _;
+
+    use reqwest::blocking::multipart::{Form, Part};
     let s = Server::start();
     let pid = s.child.id();
     let peak = || -> Option<u64> {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         let kib = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
-        Some(
-            kib.trim()
-                .trim_end_matches("kB")
-                .trim()
-                .parse::<u64>()
-                .ok()?
-                << 10,
-        )
+        let kib = kib.trim().trim_end_matches("kB").trim();
+        Some(kib.parse::<u64>().ok()? << 10)
     };
     if peak().is_none() {
         return;
     }
-    for (name, format) in [("ans", "galaxy"), ("ipks", "ipk")] {
-        s.cli(&["repo", "create", name, "-f", format]).unwrap();
-    }
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "ans,ipks", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    s.add_repo("ans galaxy");
+    s.add_repo("ipks ipk");
+    let tok = s.add_token("ci --repos ans,ipks --write");
     const SIZE: u64 = 128 << 20;
     // None of them is a package: each is refused once it is read. The
     // allocator keeps what was freed, so they go from the one that
@@ -1254,7 +943,6 @@ fn uploads_are_not_held_in_memory() {
         assert!((400..500).contains(&st), "{st} {out}");
         peak().unwrap().saturating_sub(before)
     };
-    use reqwest::blocking::multipart::{Form, Part};
     // Each takes seconds on a debug server, more when tests run beside
     // it: past the default 30 s.
     let c = reqwest::blocking::Client::builder()
@@ -1262,13 +950,14 @@ fn uploads_are_not_held_in_memory() {
         .build()
         .unwrap();
     let galaxy = |part: Part| {
+        let form = Form::new().part("file", part.file_name("a.tar.gz"));
         c.post(s.url("/ans/api/v3/artifacts/collections/"))
-            .multipart(Form::new().part("file", part.file_name("a.tar.gz")))
+            .multipart(form)
     };
     let ipk = grew(&|| {
         let gzip = std::io::Cursor::new([0x1f, 0x8b]).chain(std::io::repeat(0).take(SIZE));
-        c.put(s.url("/ipks/upload?feed=main"))
-            .body(reqwest::blocking::Body::new(gzip))
+        let body = reqwest::blocking::Body::new(gzip);
+        c.put(s.url("/ipks/upload?feed=main")).body(body)
     });
     let raw = grew(&|| galaxy(Part::reader(std::io::repeat(0).take(SIZE))));
     let b64 = grew(&|| {
@@ -1277,10 +966,10 @@ fn uploads_are_not_held_in_memory() {
         galaxy(Part::reader(std::io::repeat(b'A').take(SIZE)).headers(h))
     });
     for (what, grew) in [("ipk", ipk), ("galaxy", raw), ("galaxy in base64", b64)] {
+        let mib = grew >> 20;
         assert!(
             grew < 48 << 20,
-            "{what}: the server's peak memory grew by {} MiB",
-            grew >> 20
+            "{what}: the server's peak memory grew by {mib} MiB"
         );
     }
 }
@@ -1288,40 +977,27 @@ fn uploads_are_not_held_in_memory() {
 #[test]
 fn a_management_listener_that_cannot_start_says_why() {
     let dir = tempfile::tempdir().unwrap();
-    let serve = |extra: &str, listen: &str| {
+    let serve = |listen: &str, rest: &str| {
         let cfg = dir.path().join("pkgpod.toml");
-        std::fs::write(
-            &cfg,
-            format!(
-                "data_dir = \"{}\"\nlisten = \"{listen}\"\nlog = \"warn\"\n{extra}",
-                dir.path().join("data").display()
-            ),
-        )
-        .unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_pkgpod"))
-            .args(["serve", "-c"])
-            .arg(&cfg)
-            .output()
-            .unwrap();
+        let rest = format!("log = \"warn\"\n{rest}");
+        write_config(&cfg, &dir.path().join("data"), listen, &rest);
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pkgpod"));
+        let out = c.args(["serve", "-c"]).arg(&cfg).output().unwrap();
         assert!(!out.status.success());
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
     // Half a TLS setup is refused rather than served as plain HTTP.
     let cert = dir.path().join("cert.pem");
     std::fs::write(&cert, "").unwrap();
-    let err = serve(
-        &format!("tls_cert = \"{}\"\n", cert.display()),
-        &format!("127.0.0.1:{}", free_port()),
-    );
+    let listen = format!("127.0.0.1:{}", free_port());
+    let err = serve(&listen, &format!("tls_cert = \"{}\"\n", cert.display()));
     assert!(err.contains("tls_cert and tls_key go together"), "{err}");
     // An address in use: where to change it, for this listener.
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let err = serve("", &taken.local_addr().unwrap().to_string());
-    assert!(
-        err.contains("another program has that address")
-            && err.contains("listen in the configuration file"),
-        "{err}"
-    );
+    let err = serve(&taken.local_addr().unwrap().to_string(), "");
+    let says = err.contains("another program has that address")
+        && err.contains("listen in the configuration file");
+    assert!(says, "{err}");
 }
 
 /// A test's server waits for listeners of its own: a port another
