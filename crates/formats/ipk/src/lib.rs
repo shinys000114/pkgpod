@@ -81,8 +81,9 @@ fn segment_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._+-~:".contains(&b))
 }
 
+/// A feed's name: not `key.pub`, which the served tree's key is.
 pub fn check_feed(s: &str) -> Result<()> {
-    if segment_ok(s) && !s.contains(':') {
+    if segment_ok(s) && !s.contains(':') && s != "key.pub" {
         Ok(())
     } else {
         Err(invalid(format!("{s:?} is not a feed name")))
@@ -282,6 +283,11 @@ impl Format for Ipk {
         Ok(format!("added {name} {version} ({arch}) to {feed}"))
     }
 
+    /// opkg's order, as Packages picks the newest by (dpkg's).
+    fn version_cmp(&self, a: &str, b: &str) -> std::cmp::Ordering {
+        pkgpod_deb::version::compare(a, b)
+    }
+
     fn catalog(&self, path: &str, entry: &Entry) -> Option<Item> {
         let Entry::Blob { meta, .. } = entry else {
             return None;
@@ -411,6 +417,20 @@ mod tests {
     use super::*;
 
     const CONTROL: &str = "Package: hello-ipk\nVersion: 1.0-1\nDepends: libc\nArchitecture: all\nInstalled-Size: 10\nDescription: A sample.\n More of it.\n";
+
+    /// A feed is never named as the key, which would take its place in
+    /// the served tree; versions are in opkg's order, as the newest a
+    /// badge or the status shows is Packages' newest.
+    #[test]
+    fn ipk_bug_key_name_and_version_order() {
+        assert!(check_feed("key.pub").is_err());
+        assert!(check_feed("key.pubx").is_ok() && check_feed("main").is_ok());
+        use std::cmp::Ordering::*;
+        let f = Ipk;
+        assert_eq!(f.version_cmp("1.0~rc1-1", "1.0-1"), Less);
+        assert_eq!(f.version_cmp("2.0", "1:1.0"), Less);
+        assert_eq!(f.version_cmp("1.10", "1.9"), Greater);
+    }
 
     #[test]
     fn packages_and_stanzas() {

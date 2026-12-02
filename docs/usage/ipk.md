@@ -16,6 +16,8 @@ Each version publishes:
 key.pub                        the usign public key (opkg-key add)
 ```
 
+A feed is never named `key.pub`, the key's name.
+
 Both kinds of ipk are taken: OpenWrt's (a gzip'd tar) and Yocto's (an
 ar archive, as a .deb). `Packages` is signed with the server's usign key
 (Ed25519), made on first use and kept with the data; it is not one of
