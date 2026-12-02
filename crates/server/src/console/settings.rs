@@ -569,9 +569,10 @@ pub(crate) async fn access_part(
         Vec::new()
     };
     // Trust rules: for this repository's admins too (those without a
-    // user, for repositories they admin, are theirs to change).
+    // user, for repositories they admin, are theirs to change), naming
+    // the repositories they may read.
     let trust = if can_admin {
-        let mut rows = trust_rows(&app, Some(&repo)).unwrap_or_default();
+        let mut rows = trust_rows(&app, &v.caller, Some(&repo)).unwrap_or_default();
         if !server_admin {
             let all = crate::auth::oidc::rules(&app).unwrap_or_default();
             for row in &mut rows {

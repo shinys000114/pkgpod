@@ -673,7 +673,14 @@ fn schemas() -> Value {
                             "The pkgpod user whose token is given; empty: none, a publisher token that writes (or reads) the rule's repositories only, as trust:<rule>. Rules with a user, or of another issuer than GitHub's, are server admins'; a repository's admins make rules without one for repositories they admin.",
                         ),
                     ),
-                    ("repos", strings()),
+                    (
+                        "repos",
+                        json!({"type": "array", "items": string(), "description": "The repositories its tokens are for; to a caller not a server admin, those they may read."}),
+                    ),
+                    (
+                        "hidden",
+                        json!({"type": "object", "description": "In a reply: how many repositories repos leaves out, as the caller may not read them (none to a server admin).", "properties": {"repos": integer()}}),
+                    ),
                     ("write", boolean()),
                     (
                         "minutes",
@@ -1735,7 +1742,7 @@ fn ops() -> Vec<Op> {
             .reply(201, "The token and its description.", sref("TokenCreated")),
         op("delete", "/api/v1/tokens/{id}", "token_delete", "Delete a token (not with a limited token, as for the list).")
             .empty(204, "Deleted."),
-        op("get", "/api/v1/trust", "trust_rules", "Trust rules for CI jobs' OIDC tokens: all (server admin), or those naming a repository the caller admins.")
+        op("get", "/api/v1/trust", "trust_rules", "Trust rules for CI jobs' OIDC tokens: all (server admin), or those naming a repository the caller admins, with the repositories the caller may read (the others counted in hidden.repos).")
             .reply(200, "The rules.", array(sref("TrustRule"))),
         op("post", "/api/v1/trust", "trust_put", "Add a trust rule, or replace the one of the same name: server admins any; a repository's admins one without a user, of GitHub's issuer, for repositories they admin. Not with a token a rule gave.")
             .body("TrustRule")

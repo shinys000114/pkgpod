@@ -1927,6 +1927,49 @@ fn trusted_publishing_without_a_user() {
     assert!(gone, "{rules}");
 }
 
+/// A repository's admin is shown the trust rules naming it, but of
+/// their repositories only those they may read, the others counted, as
+/// a group's members are: the API's rules, the CLI's list and the
+/// console's Access tab. A server admin is shown all of them.
+#[test]
+fn trust_rule_names() {
+    let s = Server::start();
+    for r in ["zqmine", "zqread", "zqhidden"] {
+        s.add_repo(&format!("{r} files"));
+    }
+    s.add_user("lead", &[("zqmine", "admin"), ("zqread", "read")]);
+    s.pkgpod("trust add wide --github org/app --repos zqmine,zqread,zqhidden");
+    let rules = |who: As| {
+        let (st, v, _) = call(&s, Method::GET, "/api/v1/trust", who, Value::Null);
+        assert_eq!(st, 200, "{v}");
+        let r = &v[0];
+        (
+            r["repos"].clone(),
+            r["hidden"]["repos"].clone(),
+            v.to_string(),
+        )
+    };
+    let (repos, hidden, all) = rules(As::User("lead", "lead-password"));
+    assert_eq!((repos, hidden), (json!(["zqmine", "zqread"]), json!(1)));
+    assert!(!all.contains("zqhidden"), "{all}");
+    let pw = admin_password(&s);
+    let (repos, hidden, _) = rules(As::User("admin", &pw));
+    let every = json!(["zqmine", "zqread", "zqhidden"]);
+    assert_eq!((repos, hidden), (every, json!(0)));
+    // The CLI, with lead's token.
+    let tok = token_of(&s, "lead", "lead-password");
+    let mut cli = s.cmd();
+    let out = cli.env("PKGPOD_TOKEN", &tok).args(["trust", "list"]);
+    let out = out.output().unwrap();
+    let list = String::from_utf8_lossy(&out.stdout);
+    let shown = list.contains("zqmine,zqread (+1 not shown)") && !list.contains("zqhidden");
+    assert!(out.status.success() && shown, "{list}");
+    // The console's Access tab.
+    let page = ConsoleUser::login(&s, "lead", "lead-password").page("/r/zqmine/access");
+    let shown = page.contains("zqmine, zqread and 1 other repository");
+    assert!(shown && !page.contains("zqhidden"), "{page}");
+}
+
 /// A trust rule's token without a user is a caller who logged in, as
 /// `trust:<rule>`: asked who it is, npm's whoami, a registry's version
 /// check (where docker logs in) and Conan's login say so, where an

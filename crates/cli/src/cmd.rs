@@ -1385,13 +1385,20 @@ pub fn run(
                                 Some(u) if !u.is_empty() => u.to_string(),
                                 _ => "-".to_string(),
                             },
-                            r["repos"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .map(s)
-                                .collect::<Vec<_>>()
-                                .join(","),
+                            {
+                                let list = r["repos"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .map(s)
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                // Those the caller may not read, counted.
+                                match r["hidden"]["repos"].as_u64() {
+                                    Some(n) if n > 0 => format!("{list} (+{n} not shown)"),
+                                    _ => list,
+                                }
+                            },
                             format!(
                                 "{} min{}",
                                 s(&r["minutes"]),

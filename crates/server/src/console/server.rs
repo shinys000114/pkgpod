@@ -370,6 +370,7 @@ pub struct TrustRow {
     /// The claims a line each (and the issuer, when not GitHub's).
     pub trusts: Vec<String>,
     pub user: String,
+    /// The repositories the viewer may read, the others counted.
     pub repos: String,
     pub token: String,
     pub used: String,
@@ -460,12 +461,23 @@ pub(crate) fn ci_example(app: &App, base: &str, r: Option<&pkgpod_engine::RepoIn
     s
 }
 
-/// Trust rules as the console lists them: all, or those for `repo`.
-pub(crate) fn trust_rows(app: &App, repo: Option<&str>) -> Result<Vec<TrustRow>> {
+/// Trust rules as the console lists them to `c`: all, or those for
+/// `repo`, each naming the repositories `c` may read, the others
+/// counted ([`api::rule_repos`]).
+pub(crate) fn trust_rows(app: &App, c: &Caller, repo: Option<&str>) -> Result<Vec<TrustRow>> {
     Ok(crate::auth::oidc::rules(app)?
         .into_iter()
         .filter(|r| repo.is_none_or(|x| r.repos.iter().any(|y| y == x)))
         .map(|r| TrustRow {
+            repos: {
+                let (shown, hidden) = api::rule_repos(app, c, &r);
+                let s = if hidden == 1 { "y" } else { "ies" };
+                match (shown.is_empty(), hidden) {
+                    (_, 0) => shown.join(", "),
+                    (true, n) => format!("{n} repositor{s}"),
+                    (false, n) => format!("{} and {n} other repositor{s}", shown.join(", ")),
+                }
+            },
             publisher: r.user.is_empty(),
             can_change: true,
             trusts: (r.issuer != crate::auth::oidc::GITHUB)
@@ -474,7 +486,6 @@ pub(crate) fn trust_rows(app: &App, repo: Option<&str>) -> Result<Vec<TrustRow>>
                 .chain(r.claims.iter().map(|(k, v)| format!("{k}={v}")))
                 .collect(),
             user: r.user,
-            repos: r.repos.join(", "),
             token: format!(
                 "{} min{}",
                 r.minutes,
@@ -736,7 +747,7 @@ pub(crate) async fn server_tab_page(
     let glance = server_glance(&app, &listeners, &keys, &storages);
     let publishing = tab == "publishing";
     let trust = if publishing {
-        trust_rows(&app, None)?
+        trust_rows(&app, &v.caller, None)?
     } else {
         Vec::new()
     };

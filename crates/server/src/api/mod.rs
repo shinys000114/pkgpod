@@ -2265,24 +2265,57 @@ fn may_manage_rule(
     Ok(())
 }
 
+/// Of trust rule `r`'s repositories, those caller `c` may read, in the
+/// rule's order, and how many others it names: a server admin is shown
+/// all, anyone else no repository they may not read, as a group's
+/// members are shown ([`crate::serving::group::shown_of`]).
+pub(crate) fn rule_repos(
+    app: &App,
+    c: &Caller,
+    r: &crate::auth::oidc::Rule,
+) -> (Vec<String>, usize) {
+    let shown: Vec<String> = r
+        .repos
+        .iter()
+        .filter(|x| {
+            c.is_admin()
+                || app
+                    .engine
+                    .repo(x)
+                    .is_ok_and(|i| crate::serving::role(app, c, &i).is_some())
+        })
+        .cloned()
+        .collect();
+    let hidden = r.repos.len() - shown.len();
+    (shown, hidden)
+}
+
 /// Trust rules: all for server admins; for others, those naming a
-/// repository they admin.
+/// repository they admin, each with the repositories they may read
+/// alone, the others counted in `hidden.repos` ([`rule_repos`]).
 pub(crate) async fn trust_rules(State(app): St, Who(c): Who) -> Result<Json<Value>> {
     blocking(&app, move |app| {
         let all = crate::auth::oidc::rules(app)?;
-        if c.is_admin() {
-            return Ok(Json(json!(all)));
+        if !c.is_admin() {
+            app.require_user(&c)?;
         }
-        app.require_user(&c)?;
-        let mine: Vec<_> = all
+        let shown: Vec<Value> = all
             .into_iter()
             .filter(|r| {
-                r.repos
-                    .iter()
-                    .any(|x| admins_all(app, &c, std::slice::from_ref(x)))
+                c.is_admin()
+                    || r.repos
+                        .iter()
+                        .any(|x| admins_all(app, &c, std::slice::from_ref(x)))
+            })
+            .map(|r| {
+                let (repos, hidden) = rule_repos(app, &c, &r);
+                let mut v = json!(r);
+                v["repos"] = json!(repos);
+                v["hidden"] = json!({ "repos": hidden });
+                v
             })
             .collect();
-        Ok(Json(json!(mine)))
+        Ok(Json(json!(shown)))
     })
     .await
 }

@@ -473,7 +473,9 @@ pkgpod trust add release --github org/app --workflow release.yml --repos ppa
 CI & webhooks (the repositories ticked from a list; picking a rule's
 name fills the form to change it), and a repository's Settings tab
 lists the rules for it and adds one for it alone (its admins: one
-without a user).
+without a user). To anyone but a server admin, a rule names only the
+repositories they may read and counts the others (`pkgpod trust list`,
+`GET /api/v1/trust`'s `hidden.repos`, the console).
 
 In the workflow, the job asks GitHub for its token and exchanges it.
 pkgpod's own action does all of it: it installs the `pkgpod` command
