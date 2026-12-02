@@ -94,6 +94,21 @@ fn labels_protect_refuses_moves_and_removal() {
     assert_eq!(protect(boss, true).0, 404);
 }
 
+/// A forced move onto the version a label names already changes
+/// nothing, so it is not audited; a move to another version is.
+#[test]
+fn labels_protect_same_version_move_writes_no_audit_row() {
+    let s = Server::start();
+    s.add_repo("acme files");
+    s.cli_upload_text("hello.txt", "hello", "acme");
+    s.pkgpod("label acme rel");
+    s.pkgpod("label acme rel --force");
+    assert_eq!(audited_rows(&s, "acme", "label"), ["rel -> 2"]);
+    s.cli_upload_text("hello-2.txt", "hello again", "acme");
+    s.pkgpod("label acme rel --force");
+    assert_eq!(audited_rows(&s, "acme", "label"), ["rel -> 3", "rel -> 2"]);
+}
+
 /// Cleanup takes builds out of the current version and retention drops
 /// old versions; a protected label's version keeps what it held.
 #[test]
