@@ -220,20 +220,26 @@ curl -fLO https://pkg.example.org/debian-cloud/images/cloud/trixie/latest/debian
   upstream moves elsewhere within itself (`/` to `/images/cloud/`) is
   redirected to the same place through the proxy.
 - A file not kept yet is passed to the client as it arrives and kept
-  once it is all in, so a large image starts at once; a download that
-  breaks off keeps nothing. Clients asking for it while it arrives read
-  the same download as it is written: the upstream is asked once. A
-  part (`Range`) of a file not kept yet is fetched whole first. A HEAD
-  of one has the headers its GET would: the length, type and time the
-  upstream's HEAD gives (no length where it gives none,
+  once it is all in, so a large image starts at once. Clients asking
+  for it while it arrives read the same download as it is written: the
+  upstream is asked once, and a client that leaves stops no other. The
+  download goes on when every client left (eight at a time for each
+  proxy) and is kept; one the upstream breaks off keeps nothing. A part
+  (`Range`) of a file not kept yet is served from the download once
+  its bytes are in. A HEAD of one asks the upstream's HEAD alone and
+  keeps nothing; it has the headers its GET would: the length, type
+  and time the upstream's HEAD gives (no length where it gives none,
   `application/octet-stream` where it gives no type) and
   `Cache-Control: no-cache`.
 - A kept file is asked for again, with its validators, once it is older
   than `metadata_minutes`: a file replaced upstream under the same name
   (`latest/`) is fetched again, and one the upstream dropped answers
-  404. While the upstream is not there, the kept file is served: an
+  404 (and is not asked for again until `metadata_minutes` passed).
+  While the upstream is not there, the kept file is served: an
   upstream that does not answer is waited for 5 seconds, and then not
   asked again for what is kept for a minute.
+- Another `upstream` forgets what was kept, and stops the downloads
+  from the old one: their clients are answered at once, with an error.
 - `max_mib` bounds what is kept (the least recently used unpinned files
   go first); `pkgpod cache <name>` lists, pins, evicts and prefetches.
 - As a group's last member it answers what the members before it do

@@ -412,9 +412,8 @@ than `metadata_minutes`, with its validators, and served as it was
 while the upstream is not there). Asked again for what is kept, the
 upstream is waited for 5 s, and after it did not answer in time the
 proxy serves what it keeps without asking it for a minute: the fetch
-coordinator does this for the proxies of npm, pypi, cargo, go and
-maven and a files proxy's listings, and `proxy::waited` and
-`proxy::is_quiet` for a files proxy's files and an OCI proxy's tags.
+coordinator does this for every proxy but OCI's, and `proxy::waited`
+and `proxy::is_quiet` for an OCI proxy's tags.
 A **miss** records that the upstream had nothing there. A fetch is
 held to the limit the format's rules
 give (`ProxyRules::limit`: a document 256 MiB, a file 4 GiB, cargo's
@@ -425,13 +424,13 @@ fresh, else a side fetch the coordinator runs once for all who peek at
 it, kept nowhere. Names in `exclude` are never asked for upstream. A
 files proxy renews its files as metadata (a file server replaces files
 under the same name), lists directories from the upstream's HTML
-listings, and streams a file not kept yet to the client while it is
-stored. A files proxy's file and an OCI proxy's fetch are kept
-(`proxy::keep`) only if the proxy's upstream is still the one the
-fetch began with, under a lock that forgetting the cache for a new
-upstream holds too. In the engine, a change of a proxy's upstream
-raises its `upstream_gen` in the same
-transaction, and each cache row records the fetch it came from: its
+listings, and streams a file not kept yet to the client as the
+coordinator stores it. An OCI proxy's fetch is kept (`proxy::keep`)
+only if the proxy's upstream is still the one the fetch began with,
+under a lock that forgetting the cache for a new upstream
+(`proxy::forget_all`) holds too. In the engine, a change of a proxy's
+upstream raises its `upstream_gen` in the same transaction, and each
+cache row records the fetch it came from: its
 place in order (`seq`, from `Engine::next_seq`, taken before the
 fetch is sent; after every row kept, across restarts) and the
 generation. `cache_commit` and `cache_renew` keep an answer only
@@ -445,10 +444,12 @@ is (`pkgpod_cargo::rules::config`).
 The **fetch coordinator** (`fetch/`) is what proxies ask their
 upstreams through: the proxies of npm, pypi, cargo, go and maven for
 their documents and files (a request for a file reads it to its end,
-then serves it from the store), a files proxy for its listings and
-the parts of files it asks for; a files proxy's files and OCI's still
-go their own way. Its backend in the server (`fetch/backend.rs`)
-keeps rows in the engine and asks through the Egress: one client for
+then serves it from the store), and a files proxy for its listings and
+its files, which a request streams as they arrive (a part once its
+bytes are in; a HEAD of a file not kept asks the upstream's HEAD alone,
+and keeps nothing); OCI's still go their own way. Its backend in the
+server (`fetch/backend.rs`) keeps rows in the engine and asks through
+the Egress: one client for
 each proxy and upstream generation, held to the reach of who set the
 upstream (`addr_trusted`: internal addresses for the upstream's own
 host only where a server admin set it, every other host a document or
@@ -465,18 +466,22 @@ every one taken and every one kept) and keeps what it fetched in one
 commit the backend guards: a row of a later seq is never replaced, nor
 anything kept for an upstream the proxy left. A file is written to a
 spool as it arrives and followed by every request that wants it
-(ranges too), its last chunk held back until its length and digest are
-checked and it is kept, so that a follower of a fetch that fails gets
-an error, never a clean end. Asked again for what is kept, a request
-waits 5 s for a document's whole answer or a file's headers, then gets
+(ranges too), the chunk that would end it (each, where a digest is
+expected; else the one that completes the length the upstream said)
+held back until its length and digest are checked and it is kept, so
+that a follower of a fetch that fails gets an error, never a clean
+end. Keeping a file shrinks the proxy's cache to its `max_mib`. Asked
+again for what is kept, a request waits 5 s for a document's whole
+answer or a file's headers, then gets
 what is kept, and the proxy (at that generation) is not asked for a
 minute; the flight goes on and keeps what comes. Headers are waited
 for a minute, a document's whole flight a minute, a file's next bytes
 a minute; 32 connections to one origin at a time. A flight whose
 proxy's upstream changed meanwhile keeps nothing, its followers
-reading what they asked the old upstream for whole; `abort_repo`
-aborts a proxy's flights of older generations, and none of them
-starts again.
+reading what they asked the old upstream for whole; `abort_repo`,
+which `proxy::forget_all` calls as the upstream changes, aborts a
+proxy's flights of older generations (their followers answered at
+once, with an error), and none of them starts again.
 `pkgpod cache` lists, pins, unpins, evicts and prefetches. Proxies take
 no uploads, refusing a write in their own words, which name no
 upstream, and have no versions. Every 502 of a proxy is its own, one
