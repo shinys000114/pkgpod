@@ -154,13 +154,16 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            // One `.git` off, as a clone's URL has it.
             let norm = |u: &str| {
-                u.trim()
-                    .trim_end_matches('/')
-                    .trim_end_matches(".git")
-                    .to_ascii_lowercase()
+                let u = u.trim().trim_end_matches('/');
+                u.strip_suffix(".git").unwrap_or(u).to_ascii_lowercase()
             };
             let want = norm(&want);
+            // No URL is no package's.
+            if want.is_empty() {
+                return problem(StatusCode::BAD_REQUEST, "give the repository URL: ?url=");
+            }
             let Some(v) = a.version.clone() else {
                 return problem(StatusCode::NOT_FOUND, "no identifiers");
             };
@@ -218,7 +221,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             resp
         }
         (_, [scope, name, file]) if get && file.ends_with(".zip") => {
-            let ver = file.trim_end_matches(".zip");
+            let ver = file.strip_suffix(".zip").unwrap_or(file);
             let rs = releases(&app, &a.version, scope, name).await;
             let Some((v, sha, _, meta)) = rs.iter().find(|x| x.0.to_string() == ver) else {
                 return problem(
@@ -226,8 +229,21 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                     format!("{scope}.{name} {ver} not found"),
                 );
             };
+            // Counted for the release by its path: releases of the same
+            // bytes each keep their own.
+            let path = format!(
+                "{scope}/{name}/{}.zip",
+                meta["version"].as_str().unwrap_or(ver)
+            );
             let mut resp = app
-                .serve_counted(&a.repo.name, "", a.repo.store().path(sha), *sha, file, req)
+                .serve_counted(
+                    &a.repo.name,
+                    &path,
+                    a.repo.store().path(sha),
+                    *sha,
+                    file,
+                    req,
+                )
                 .await;
             let h = resp.headers_mut();
             h.insert(
@@ -247,7 +263,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             versioned(resp)
         }
         (_, [scope, name, ver]) if get => {
-            let ver = ver.trim_end_matches(".json");
+            let ver = ver.strip_suffix(".json").unwrap_or(ver);
             let rs = releases(&app, &a.version, scope, name).await;
             let Some((v, sha, size, meta)) = rs.iter().find(|x| x.0.to_string() == ver) else {
                 return problem(
@@ -280,6 +296,19 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 .get("swift-version")
                 .and_then(Value::as_str)
                 .map(|s| format!("Package@swift-{s}.swift"));
+            // A Swift version without its own manifest is sent to the
+            // unqualified one (303), as SE-0292 asks.
+            if let Some(w) = &want
+                && !manifests.contains_key(w)
+            {
+                let mut resp = versioned(pkgpod_proto::reply::status(StatusCode::SEE_OTHER));
+                if let Ok(h) =
+                    HeaderValue::from_str(&format!("{base}{scope}/{name}/{ver}/Package.swift"))
+                {
+                    resp.headers_mut().insert(header::LOCATION, h);
+                }
+                return resp;
+            }
             let text = want
                 .and_then(|w| manifests.get(&w).cloned())
                 .or_else(|| manifests.get("Package.swift").cloned())
@@ -387,6 +416,8 @@ async fn publish(
     match res {
         Ok(Ok(_)) => {
             let mut r = versioned(pkgpod_proto::reply::status(StatusCode::CREATED));
+            // The release as kept: its version trimmed, as ingest takes it.
+            let ver = ver.trim();
             if let Ok(h) = HeaderValue::from_str(&format!("{}{scope}/{name}/{ver}", a.base)) {
                 r.headers_mut().insert(header::LOCATION, h);
             }

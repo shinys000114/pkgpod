@@ -74,28 +74,49 @@ pub fn check_version(v: &str) -> Result<()> {
 
 /// The manifests of a source archive (Package.swift and its
 /// Package@swift-<x>.swift variants, at the top or in its one top
-/// directory): name and text.
+/// directory): name and text. The package is at the top when a
+/// Package.swift is there, else in the one top directory that has one;
+/// two such directories are two packages, and refused.
 pub fn manifests(data: &[u8]) -> Result<BTreeMap<String, String>> {
     let members = zip::members(data).map_err(|e| invalid(e.to_string()))?;
-    let mut out = BTreeMap::new();
+    // By top directory ("" for the top itself).
+    let mut by: BTreeMap<&str, Vec<(&str, &zip::Member)>> = BTreeMap::new();
     for m in &members {
         let parts: Vec<&str> = m.name.split('/').collect();
-        let file = match parts.as_slice() {
-            [f] | [_, f] => *f,
+        let (top, file) = match parts.as_slice() {
+            [f] => ("", *f),
+            [d, f] => (*d, *f),
             _ => continue,
         };
         let manifest = file == "Package.swift"
             || (file.starts_with("Package@swift-") && file.ends_with(".swift"));
         if manifest {
-            let text = zip::read(data, m, MAX_MANIFEST).map_err(|e| invalid(e.to_string()))?;
-            out.insert(
-                file.to_string(),
-                String::from_utf8(text).map_err(|_| invalid(format!("{file}: not UTF-8")))?,
-            );
+            by.entry(top).or_default().push((file, m));
         }
     }
-    if !out.contains_key("Package.swift") {
-        return Err(invalid("the archive has no Package.swift"));
+    let tops: Vec<&str> = by
+        .iter()
+        .filter(|(_, fs)| fs.iter().any(|(f, _)| *f == "Package.swift"))
+        .map(|(t, _)| *t)
+        .collect();
+    let top = match tops.as_slice() {
+        [] => return Err(invalid("the archive has no Package.swift")),
+        [t] => *t,
+        _ if tops.contains(&"") => "",
+        _ => {
+            return Err(invalid(format!(
+                "the archive has a Package.swift in each of {}: one package to an archive",
+                tops.join(", ")
+            )));
+        }
+    };
+    let mut out = BTreeMap::new();
+    for (file, m) in &by[top] {
+        let text = zip::read(data, m, MAX_MANIFEST).map_err(|e| invalid(e.to_string()))?;
+        out.insert(
+            file.to_string(),
+            String::from_utf8(text).map_err(|_| invalid(format!("{file}: not UTF-8")))?,
+        );
     }
     Ok(out)
 }
@@ -249,5 +270,34 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert!(manifests(&zip::make(&[("a/b/Package.swift", b"", false)])).is_err());
         assert_eq!(time(0), "1970-01-01T00:00:00Z");
+    }
+
+    /// Two top directories each with a Package.swift are refused, not
+    /// one taken silently; a package at the top keeps its own manifests
+    /// over a nested one's, and a version's variant goes with its
+    /// directory's Package.swift.
+    #[test]
+    fn swift_bug_one_package_to_an_archive() {
+        let two = zip::make(&[
+            ("A/Package.swift", b"// A\n", false),
+            ("B/Package.swift", b"// B\n", false),
+        ]);
+        let e = manifests(&two).unwrap_err().to_string();
+        assert!(e.contains("A, B"), "{e}");
+        let top = zip::make(&[
+            ("Example/Package.swift", b"// example\n", false),
+            ("Package.swift", b"// top\n", false),
+        ]);
+        assert_eq!(manifests(&top).unwrap()["Package.swift"], "// top\n");
+        let variant = zip::make(&[
+            ("A/Package@swift-5.8.swift", b"// 5.8\n", false),
+            ("B/Package.swift", b"// B\n", false),
+            ("B/Package@swift-5.9.swift", b"// 5.9\n", false),
+        ]);
+        let m = manifests(&variant).unwrap();
+        assert_eq!(
+            m.keys().collect::<Vec<_>>(),
+            ["Package.swift", "Package@swift-5.9.swift"]
+        );
     }
 }

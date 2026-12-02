@@ -31931,6 +31931,117 @@ fn swift_release_versions_keep_their_case() {
     assert_eq!(get("/sw/team/greeting/2.0.0-beta1").0, 404);
 }
 
+/// Releases of the same bytes each count their own downloads; one
+/// suffix is a release's (.zip.zip is none's); identifiers need a URL;
+/// a Swift version without its own manifest is sent to Package.swift
+/// (303); a publish's Location is the release as kept.
+#[test]
+fn swift_bug_downloads_suffixes_identifiers_manifests_location() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&["repo", "create", "sw", "-f", "swift"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "sw", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let work = s.dir.path().join("swiftbug");
+    std::fs::create_dir_all(work.join("G")).unwrap();
+    std::fs::write(
+        work.join("G/Package.swift"),
+        "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Greeting\")\n",
+    )
+    .unwrap();
+    std::fs::write(work.join("G/Package@swift-5.8.swift"), "// 5.8\n").unwrap();
+    let zip = work.join("g.zip");
+    let ok = Command::new("zip")
+        .arg("-qr")
+        .arg(&zip)
+        .arg("G")
+        .current_dir(&work)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let publish = |path: &str| {
+        let form = reqwest::blocking::multipart::Form::new().part(
+            "source-archive",
+            reqwest::blocking::multipart::Part::bytes(std::fs::read(&zip).unwrap())
+                .file_name("g.zip"),
+        );
+        let r = c
+            .put(s.url(path))
+            .bearer_auth(&tok)
+            .multipart(form)
+            .send()
+            .unwrap();
+        let at = r
+            .headers()
+            .get("location")
+            .map(|l| l.to_str().unwrap().to_string());
+        (r.status().as_u16(), at)
+    };
+    let get = |p: &str| {
+        let r = c.get(s.url(p)).bearer_auth(&tok).send().unwrap();
+        let at = r
+            .headers()
+            .get("location")
+            .map(|l| l.to_str().unwrap().to_string());
+        (r.status().as_u16(), at, r.text().unwrap())
+    };
+    assert_eq!(publish("/sw/team/Greeting/1.0.0").0, 201);
+    let (st, at) = publish("/sw/team/Greeting/%201.1.0");
+    assert_eq!(st, 201);
+    assert!(at.unwrap().ends_with("/sw/team/Greeting/1.1.0"));
+    // The same bytes in both: each release counts its own.
+    for p in [
+        "/sw/team/greeting/1.1.0.zip",
+        "/sw/team/greeting/1.1.0.zip",
+        "/sw/team/greeting/1.0.0.zip",
+    ] {
+        assert_eq!(get(p).0, 200, "{p}");
+    }
+    let d = s.json(&["downloads", "sw"]);
+    let n = |v: &str| {
+        d["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["version"] == v)
+            .map(|p| p["n"].as_i64().unwrap())
+    };
+    assert_eq!((n("1.1.0"), n("1.0.0")), (Some(2), Some(1)), "{d}");
+    for p in [
+        "/sw/team/greeting/1.0.0.zip.zip",
+        "/sw/team/greeting/1.0.0.json.json",
+    ] {
+        assert_eq!(get(p).0, 404, "{p}");
+    }
+    assert_eq!(get("/sw/team/greeting/1.0.0.json").0, 200);
+    for p in [
+        "/sw/identifiers",
+        "/sw/identifiers?url=",
+        "/sw/identifiers?url=.git",
+    ] {
+        assert_eq!(get(p).0, 400, "{p}");
+    }
+    let (st, _, text) = get("/sw/team/greeting/1.0.0/Package.swift?swift-version=5.8");
+    assert_eq!((st, text.as_str()), (200, "// 5.8\n"));
+    let (st, at, _) = get("/sw/team/greeting/1.0.0/Package.swift?swift-version=9.9");
+    assert_eq!(st, 303);
+    assert!(
+        at.as_deref()
+            .unwrap()
+            .ends_with("/sw/team/greeting/1.0.0/Package.swift"),
+        "{at:?}"
+    );
+}
+
 #[test]
 fn a_management_listener_that_cannot_start_says_why() {
     let dir = tempfile::tempdir().unwrap();
