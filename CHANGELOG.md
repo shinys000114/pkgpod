@@ -271,8 +271,9 @@ pool name), an ipk feed's Packages, Packages.gz, Packages.sig and
 key.pub, OCI manifests by tag, the tag and referrer lists and the
 catalog; what is named by its content (`by-hash`, rpm's
 `repodata/<sha256>-*`, hosted or mirrored) is kept for a year, and a
-by-hash name of an index the current version no longer lists is not
-found. Each answer's `Cache-Control` comes from its cache class
+by-hash name of an index a hosted version replaced is served for a day
+more from the versions before the one asked, never a later one's.
+Each answer's `Cache-Control` comes from its cache class
 (stored file, content-named, index, mirror tree, proxy copy, note,
 answer, error, personal); a mirror's files are kept by its own
 format's rules only (none: revalidated), by-hash is an index's

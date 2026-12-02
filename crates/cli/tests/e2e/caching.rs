@@ -505,15 +505,16 @@ fn cache_class_of_each_answer() {
     assert_eq!(r.body, tok);
 }
 
-/// A by-hash name is served for the indexes of the version it is asked
-/// of only: once a new version replaces an index, its old by-hash name
-/// is not found, as Debian's archive answers after its retention, never
-/// a stale file; a label still names its version's own. Readers that
-/// fetch as apt does while uploads make versions get every index a
-/// Release they read lists, or a 404 only once a newer Release lists
-/// another.
+/// An index's by-hash name stays served once a new version replaces the
+/// index, as Debian's archive keeps them: from the versions before the
+/// one asked of that were current within the last day, never a later
+/// one's (through a label or a version number, that version's own and
+/// those before it). Nothing else is kept so: a file put beside the
+/// archive under a by-hash directory, a files repository's. Readers
+/// that fetch as apt does while uploads make versions get every index
+/// an InRelease they read lists, with that content.
 #[test]
-fn cache_class_by_hash_only_of_the_current_indexes() {
+fn cache_class_by_hash_kept_a_day_while_versions_change() {
     if !have("dpkg-deb") || !have("gpg") {
         return;
     }
@@ -535,63 +536,100 @@ fn cache_class_by_hash_only_of_the_current_indexes() {
     let by_hash = |at: &str, sha: &str| {
         format!("/busy/{at}dists/stable/main/binary-amd64/by-hash/SHA256/{sha}")
     };
+    // A GET of `path`: its status and, served (kept a year), the SHA-256
+    // of its body.
+    let sha_of = |path: &str| {
+        let r = reqwest::blocking::get(s.url(path)).unwrap();
+        let st = r.status().as_u16();
+        let cc = r.headers().get("cache-control").cloned();
+        let sha = pkgpod_deb::hash::hash_bytes(&r.bytes().unwrap()).sha256;
+        if st == 200 {
+            assert_eq!(cc.unwrap(), YEAR, "{path}");
+        }
+        (st, (st == 200).then_some(sha))
+    };
 
     // A client read the Release of one version; a new version comes;
-    // what it listed is gone by hash, what the new one lists is there.
+    // what either lists is there by hash, with its content.
     let rel = fetch(&s, "/busy/dists/stable/Release", None, None).body;
     let old = release_sha256(&rel, idx);
-    assert_eq!(fetch(&s, &by_hash("", &old), None, None).status, 200);
     upload("second");
     let rel2 = fetch(&s, "/busy/dists/stable/Release", None, None).body;
     let new = release_sha256(&rel2, idx);
     assert_ne!(new, old);
-    let r = fetch(&s, &by_hash("", &old), None, None);
-    assert_eq!((r.status, r.cache.as_str()), (404, ""), "an old index");
-    let r = reqwest::blocking::get(s.url(&by_hash("", &new))).unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(r.headers()["cache-control"], YEAR);
-    let got = pkgpod_deb::hash::hash_bytes(&r.bytes().unwrap()).sha256;
-    assert_eq!(got, new);
+    for sha in [&old, &new] {
+        assert_eq!(sha_of(&by_hash("", sha)), (200, Some(sha.clone())));
+    }
     let zero = "0".repeat(64);
-    assert_eq!(fetch(&s, &by_hash("", &zero), None, None).status, 404);
-    // The labelled version's own, through its label.
-    let r = reqwest::blocking::get(s.url(&by_hash("@first/", &old))).unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    let got = pkgpod_deb::hash::hash_bytes(&r.bytes().unwrap()).sha256;
-    assert_eq!(got, old);
-    assert_eq!(fetch(&s, &by_hash("@first/", &new), None, None).status, 404);
+    assert_eq!(sha_of(&by_hash("", &zero)).0, 404);
+    // A label's version: its own and those before it, not a later one's;
+    // a version number likewise.
+    let seq = |i: usize| s.json(&["versions", "busy"])[i]["seq"].as_i64().unwrap();
+    let (second, first) = (seq(0), seq(1));
+    for (at, sha, want) in [
+        ("@first/".to_string(), &old, 200),
+        ("@first/".into(), &new, 404),
+        (format!("@{first}/"), &old, 200),
+        (format!("@{first}/"), &new, 404),
+        (format!("@{second}/"), &old, 200),
+        (format!("@{second}/"), &new, 200),
+    ] {
+        assert_eq!(sha_of(&by_hash(&at, sha)).0, want, "{at} {sha}");
+    }
+    // Kept while the version that listed it was current within the last
+    // day, however old it is.
+    let age = |cond: &str| {
+        let busy = "(SELECT id FROM repos WHERE name = 'busy')";
+        sql(
+            &s,
+            &format!(
+                "UPDATE versions SET created = created - 2 * 86400 WHERE repo = {busy} AND {cond}"
+            ),
+        );
+    };
+    age(&format!("seq < {second}"));
+    assert_eq!(sha_of(&by_hash("", &old)), (200, Some(old.clone())));
+    age(&format!("seq = {second}"));
+    assert_eq!(sha_of(&by_hash("", &old)).0, 404, "replaced two days ago");
+    assert_eq!(sha_of(&by_hash("", &new)).0, 200);
 
-    // Readers fetching as apt does while uploads make versions: an index
-    // listed is served with that content, or is gone only because a
-    // newer Release lists another.
+    // A file beside the archive under a by-hash directory, and a files
+    // repository's, are not named by their content: revalidated, and not
+    // found once removed.
+    s.mkrepo("fbh -f files -s visibility=public");
+    let hex = "ab".repeat(32);
+    for (repo, path, state) in [
+        ("busy", format!("docs/by-hash/SHA256/{hex}"), "extra/"),
+        ("fbh", format!("dists/x/by-hash/SHA256/{hex}"), ""),
+    ] {
+        s.upload_text(repo, &path, "acme");
+        let at = format!("/{repo}/{path}");
+        let r = fetch(&s, &at, None, None);
+        assert_eq!((r.status, r.cache.as_str()), (200, "no-cache"), "{at}");
+        s.cli(&["rm", repo, &format!("{state}{path}"), "-y"])
+            .unwrap();
+        assert_eq!(fetch(&s, &at, None, None).status, 404, "{at}");
+    }
+
+    // Readers fetching as apt does while uploads make versions: every
+    // index listed is served, with that content.
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|sc| {
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 sc.spawn(|| {
                     let c = reqwest::blocking::Client::new();
-                    let inrelease = || {
-                        let r = c.get(s.url("/busy/dists/stable/InRelease")).send();
-                        release_sha256(&r.unwrap().text().unwrap(), idx)
-                    };
-                    let (mut served, mut gone) = (0, 0);
+                    let mut n = 0;
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let sha = inrelease();
+                        let r = c.get(s.url("/busy/dists/stable/InRelease")).send();
+                        let sha = release_sha256(&r.unwrap().text().unwrap(), idx);
                         let r = c.get(s.url(&by_hash("", &sha))).send().unwrap();
-                        match r.status().as_u16() {
-                            200 => {
-                                let b = r.bytes().unwrap();
-                                assert_eq!(pkgpod_deb::hash::hash_bytes(&b).sha256, sha);
-                                served += 1;
-                            }
-                            404 => {
-                                assert_ne!(inrelease(), sha, "{sha} gone while listed");
-                                gone += 1;
-                            }
-                            st => panic!("{sha}: {st}"),
-                        }
+                        assert_eq!(r.status().as_u16(), 200, "{sha} listed");
+                        let b = r.bytes().unwrap();
+                        assert_eq!(pkgpod_deb::hash::hash_bytes(&b).sha256, sha);
+                        n += 1;
                     }
-                    (served, gone)
+                    n
                 })
             })
             .collect();
@@ -599,8 +637,8 @@ fn cache_class_by_hash_only_of_the_current_indexes() {
             upload(&format!("load{i}"));
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let served: usize = readers.into_iter().map(|h| h.join().unwrap().0).sum();
-        assert!(served > 8, "{served} reads");
+        let reads: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(reads > 8, "{reads} reads");
     });
 }
 

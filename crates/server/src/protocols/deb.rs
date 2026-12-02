@@ -2,7 +2,8 @@
 
 //! deb's own answers in its repositories' trees: a re-signing mirror's
 //! Release files and key, signed with our key in place of the
-//! upstream's.
+//! upstream's, and the by-hash names of a hosted repository's earlier
+//! indexes.
 
 use std::sync::Arc;
 
@@ -34,6 +35,14 @@ impl crate::registry::TreeHooks for Hooks {
             }
             resigned(app, repo, rel, head, inm).await
         })
+    }
+
+    /// An index's by-hash name: apt reads InRelease, then asks by hash
+    /// for the indexes it lists, and a new version may come in between
+    /// (Debian's archive keeps the by-hash files it replaced a while for
+    /// this).
+    fn kept_from_earlier(&self, rel: &str) -> bool {
+        pkgpod_deb::TREE.content_named.is_some_and(|f| f(rel))
     }
 }
 

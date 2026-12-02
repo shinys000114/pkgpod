@@ -145,11 +145,13 @@ ask again each time (`Cache-Control: no-cache`; the answer is a short
 304 while the ETag, its SHA-256, is the same). Only an index's
 `by-hash/<algorithm>/<hash>` name under `dists/` is kept for a year (a
 pool directory named by-hash is not, nor a `path` file named as one).
-A by-hash name is served while the
-version asked lists it: once a new version replaces an index, its old
-by-hash name is not found (404), as Debian's archive answers after its
-retention, never a stale index; through a label (`@<label>/`), that
-version's own are served.
+A by-hash name stays served once a new version replaces the
+index it names, as Debian's archive keeps them: apt reads `InRelease`,
+then asks by hash for the indexes it lists, and an upload may come in
+between. It is served from the version asked (the current one, or the
+one a label or a version number names, `@<label>/`) and from the
+versions before it that were current within the last day, never from
+a later one; after that it is not found (404).
 
 ```sh
 pkgpod upload ppa hello_1.0_amd64.deb -s dists=noble

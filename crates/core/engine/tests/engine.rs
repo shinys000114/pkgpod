@@ -197,6 +197,41 @@ fn versions_labels_rollback_diff() {
     assert!(matches!(e.apply(&plan, "test"), Err(Error::Conflict(_))));
 }
 
+/// The versions current at some time since a moment: those made since,
+/// and the one current then, however old (a client may have read it
+/// just before the next came).
+#[test]
+fn versions_current_since_a_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Db::open(&dir.path().join("pkgpod.db")).unwrap());
+    let e = Engine::open(
+        db.clone(),
+        &dir.path().join("main"),
+        vec![Arc::new(Toy)],
+        Arc::new(NoSigner),
+    )
+    .unwrap();
+    hosted(&e, "r");
+    upload(&e, "r", "f/a_1", "first");
+    upload(&e, "r", "f/a_1", "second");
+    // Versions 1 and 2 made two days ago, 3 now.
+    let now = pkgpod_base::now();
+    db.write(|tx| {
+        tx.execute(
+            "UPDATE versions SET created = ?1 WHERE seq < 3",
+            [now - 2 * 86400],
+        )
+    })
+    .unwrap();
+    let seqs = |since: i64| -> Vec<i64> {
+        let v = e.versions_current_since("r", since).unwrap();
+        v.iter().map(|v| v.seq).collect()
+    };
+    assert_eq!(seqs(now - 86400), [3, 2]);
+    assert_eq!(seqs(now - 3 * 86400), [3, 2, 1]);
+    assert_eq!(seqs(now + 1), [3]);
+}
+
 #[test]
 fn catalog_follows_the_current_version() {
     let (_d, e) = engine();

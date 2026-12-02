@@ -85,6 +85,14 @@ pub(crate) trait TreeHooks: Send + Sync {
     ) -> BoxFuture<'a, Option<Response>> {
         Box::pin(async { None })
     }
+    /// Whether a file at `rel` (a path of the tree) the version asked for
+    /// does not hold is served from a version before it that was current
+    /// within the last day ([`crate::serving`]'s `BY_HASH_KEPT`): a name
+    /// a client read in that version's index a moment ago, whose content
+    /// the name says.
+    fn kept_from_earlier(&self, _rel: &str) -> bool {
+        false
+    }
 }
 
 /// What a format answers at a host's root, outside its repositories'

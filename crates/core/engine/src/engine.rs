@@ -511,6 +511,19 @@ impl Engine {
         self.versions_where(r.id, "?2 = ?2", 0)
     }
 
+    /// The versions that were current at some time since `since` (unix
+    /// seconds), newest first: those made since, and the one that was
+    /// current then, however long before it was made.
+    pub fn versions_current_since(&self, name: &str, since: i64) -> Result<Vec<Version>> {
+        let r = self.repo(name)?;
+        self.versions_where(
+            r.id,
+            "v.seq >= (SELECT coalesce(max(w.seq), 0) FROM versions w
+                       WHERE w.repo = ?1 AND w.created < ?2)",
+            since,
+        )
+    }
+
     pub fn version(&self, name: &str, seq: i64) -> Result<Version> {
         let r = self.repo(name)?;
         self.versions_where(r.id, "v.seq = ?2", seq)?

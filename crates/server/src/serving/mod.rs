@@ -1208,6 +1208,12 @@ async fn get(
     };
     let entry = match followed {
         Ok(Some(e)) => e,
+        Ok(None) if hooks.is_some_and(|h| h.kept_from_earlier(&rel_s)) => {
+            match from_earlier(app, &s.repo.name, version.seq, &rel_s).await {
+                Some(e) => e,
+                None => return status(StatusCode::NOT_FOUND),
+            }
+        }
         Ok(None) => return status(StatusCode::NOT_FOUND),
         Err(e) => return Error::from(e).into_response(),
     };
@@ -1293,6 +1299,37 @@ async fn get(
         }
         _ => status(StatusCode::NOT_FOUND),
     }
+}
+
+/// How long a version's by-hash names stay served once a newer one
+/// replaced it (seconds), as archives keep them ([`from_earlier`]).
+const BY_HASH_KEPT: i64 = 86400;
+
+/// The file at `rel` (one its format keeps from earlier versions:
+/// [`crate::registry::TreeHooks::kept_from_earlier`]) in the newest of
+/// the versions of `repo` before `seq` that were current within the
+/// last [`BY_HASH_KEPT`], at most 50 of them: a client read the index of
+/// one of them a moment ago and asks for what it lists. Only the line
+/// the version asked for came by (the current one's, or the one a label
+/// or a version number in the address names), never a later version's.
+async fn from_earlier(app: &Arc<App>, repo: &str, seq: i64, rel: &str) -> Option<Entry> {
+    let (app, repo, rel) = (app.clone(), repo.to_string(), rel.to_string());
+    tokio::task::spawn_blocking(move || {
+        let since = pkgpod_base::now() - BY_HASH_KEPT;
+        app.engine
+            .versions_current_since(&repo, since)
+            .ok()?
+            .into_iter()
+            .filter(|v| v.seq < seq)
+            .take(50)
+            .find_map(|v| match app.engine.objects().resolve(&v.served(), &rel) {
+                Ok(Some(e @ Entry::Blob { .. })) => Some(e),
+                _ => None,
+            })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Content types by file name, for the names of the served tree (blob
