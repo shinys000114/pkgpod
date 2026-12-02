@@ -504,8 +504,15 @@ fn jobs_of(s: &Server, repo: &str) -> Vec<Value> {
 #[test]
 fn jobs_d4_a_killed_server_runs_its_sync_again_up_to_three_starts() {
     let mut s = Server::start();
-    // Nothing listens there: each run fails at once.
-    let up = format!("http://127.0.0.1:{}/files/", free_port());
+    // An upstream that drops every connection: each run fails at once
+    // (a port only given up could be taken by another test's server).
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = format!("http://{}/files/", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            drop(c);
+        }
+    });
     s.add_repo(&format!("m files mirror source={up}"));
     let running = |s: &Server, retry_of: &str| {
         sql(
