@@ -1140,6 +1140,19 @@ pkgpod webhook add phone https://ntfy.sh/TOPIC --kind template \
   --template ntfy.txt --content-type 'text/plain; charset=utf-8' --events job-failed
 ```
 
+A `json` webhook's delivery of a new version, with a secret:
+
+```http
+POST /hook HTTP/1.1
+Content-Type: application/json
+X-Pkgpod-Event: version
+X-Pkgpod-Delivery: 42
+X-Pkgpod-Timestamp: 1764756000
+X-Pkgpod-Signature-256: sha256=<64 hex digits>
+
+{"event":"version","repo":"ppa","format":"deb","version":7,"summary":"added hello 1.0 (amd64) to noble/main","actor":"ci","time":1764755999}
+```
+
 Every delivery carries `X-Pkgpod-Timestamp`, the Unix seconds it was
 sent at (each attempt its own). The signature of a `json` or `template`
 webhook with a secret covers that time and the body, joined by a dot,
