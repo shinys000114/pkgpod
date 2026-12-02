@@ -73,6 +73,10 @@ At `<address>api/charts`, with a write token for changes:
 | `GET api/charts/<name>/<version>` | One version. |
 | `DELETE api/charts/<name>/<version>` | Remove a version (a new version of the repository). |
 
+What a `GET` finds is made for each request and asked for again each
+time (`Cache-Control: no-cache`), with an ETag of what is sent: an
+`If-None-Match` that names it is answered 304.
+
 ```sh
 curl -u token:<token> -F chart=@web-0.3.0.tgz https://pkg.example.org/charts/api/charts
 curl -u token:<token> --data-binary @web-0.3.0.tgz 'https://pkg.example.org/charts/api/charts?force'

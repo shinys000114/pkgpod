@@ -28135,6 +28135,63 @@ fn helm_bug_force_forms_order_audit_and_unreadable_tree() {
     }
 }
 
+/// What ChartMuseum's API reads (the charts, a chart's versions, one
+/// version) is made for each request: an ETag of what is sent, a 304 to
+/// an If-None-Match that names it, asked for again each time.
+#[test]
+fn helm_index_etag_revalidates() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "hc",
+        "-f",
+        "helm",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "hc", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let d = s.dir.path().join("helmetag");
+    std::fs::create_dir_all(d.join("web")).unwrap();
+    std::fs::write(
+        d.join("web/Chart.yaml"),
+        "apiVersion: v2\nname: web\nversion: 0.1.0\n",
+    )
+    .unwrap();
+    let ok = Command::new("tar")
+        .args(["czf", "web.tgz", "web"])
+        .current_dir(&d)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let c = reqwest::blocking::Client::new();
+    let r = c
+        .post(s.url("/hc/api/charts"))
+        .basic_auth("token", Some(&tok))
+        .header("content-type", "application/gzip")
+        .body(std::fs::read(d.join("web.tgz")).unwrap())
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    let mut wrong = Vec::new();
+    for path in [
+        "/hc/api/charts",
+        "/hc/api/charts/web",
+        "/hc/api/charts/web/0.1.0",
+    ] {
+        wrong.extend(index_etag_wrongs(&c, &s.url(path), "application/json"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn helm_charts_with_helm() {
     let images = images_here(&["alpine/helm:3.19.0", "alpine/helm:4.3.2"]);

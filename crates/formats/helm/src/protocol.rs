@@ -34,6 +34,14 @@ fn error(st: StatusCode, m: impl Into<String>) -> Response {
     reply(st, json!({"error": m.into()}))
 }
 
+/// What a read of the API finds, made for request `req`: asked for
+/// again each time, with a strong ETag of its bytes, an If-None-Match
+/// that names it answered 304.
+fn document(req: &Request, v: &Value) -> Response {
+    let head = req.method() == Method::HEAD;
+    pkgpod_proto::reply::document(req.headers(), head, "application/json", v.to_string())
+}
+
 /// Whether `rel` is the API's.
 pub fn is_api(rel: &[String]) -> bool {
     rel.len() >= 2 && rel[0] == "api" && rel[1] == "charts"
@@ -106,7 +114,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         (&Method::POST, []) => push(&app, &repo, &caller, req).await,
         (m, path) if *m == Method::GET || *m == Method::HEAD => {
             let Some(v) = current else {
-                return reply(StatusCode::OK, json!({}));
+                return document(&req, &json!({}));
             };
             let app2 = app.clone();
             let prefix = path.first().map(|s| s.to_string()).unwrap_or_default();
@@ -149,9 +157,9 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 })
                 .collect();
             match path {
-                [] => reply(StatusCode::OK, Value::Object(all)),
+                [] => document(&req, &Value::Object(all)),
                 [name] => match all.get(*name) {
-                    Some(vs) => reply(StatusCode::OK, vs.clone()),
+                    Some(vs) => document(&req, vs),
                     None => error(StatusCode::NOT_FOUND, "chart not found"),
                 },
                 [name, version] => all
@@ -160,7 +168,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                     .and_then(|vs| vs.iter().find(|d| d["version"] == *version))
                     .map_or_else(
                         || error(StatusCode::NOT_FOUND, "chart version not found"),
-                        |d| reply(StatusCode::OK, d.clone()),
+                        |d| document(&req, d),
                     ),
                 _ => error(StatusCode::NOT_FOUND, "not found"),
             }
