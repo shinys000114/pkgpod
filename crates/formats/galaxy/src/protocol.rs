@@ -361,7 +361,7 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
                             .await;
                         match stored {
                             Ok(x) => file = Some(x),
-                            Err(e) => return error(StatusCode::BAD_REQUEST, e),
+                            Err(e) => return error(e.status(), e.to_string()),
                         }
                     }
                     "sha256" => {

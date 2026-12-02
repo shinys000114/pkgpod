@@ -574,7 +574,7 @@ async fn file_op(
         .await
     {
         Ok(x) => x,
-        Err(e) => return text(StatusCode::BAD_REQUEST, e),
+        Err(e) => return text(e.status(), e.to_string()),
     };
     if file != crate::MANIFEST {
         app.staged().put(&a.repo, dir, file, sha, size);

@@ -258,7 +258,7 @@ async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Reques
     };
     let (sha256, size) = match stored {
         Ok(x) => x,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+        Err(e) => return error(e.status(), e.to_string()),
     };
     let up = Upload {
         sha256,

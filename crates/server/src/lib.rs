@@ -54,6 +54,10 @@ pub enum Error {
     Base(#[from] pkgpod_base::Error),
     #[error("database: {0}")]
     Db(#[from] rusqlite::Error),
+    /// A body not stored: the client's fault, or the store's (logged
+    /// where it failed; its words name no path).
+    #[error(transparent)]
+    Store(#[from] pkgpod_proto::StoreError),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -69,6 +73,7 @@ impl Error {
             Error::Conflict(_) | Error::Engine(E::Conflict(_)) => StatusCode::CONFLICT,
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
             Error::Unauthorized => StatusCode::UNAUTHORIZED,
+            Error::Store(e) => e.status(),
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

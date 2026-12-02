@@ -782,7 +782,7 @@ async fn got(
         .await
         .map_err(|e| match cut.load(std::sync::atomic::Ordering::Relaxed) {
             true => Failed::new(Failure::Unanswered, e.to_string()),
-            false => e.into(),
+            false => Error::from(e).into(),
         })?;
     if let Some(want) = a.expect.clone() {
         let p = r.store().path(&sha);

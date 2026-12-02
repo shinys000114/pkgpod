@@ -220,7 +220,7 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     let stored = app.store_body(a.repo.store(), field.into_body(), crate::MAX_ARCHIVE);
     let (sha256, size) = match stored.await {
         Ok(x) => x,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+        Err(e) => return error(e.status(), e.to_string()),
     };
     let up = Upload {
         sha256,

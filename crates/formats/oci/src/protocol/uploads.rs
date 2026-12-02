@@ -135,9 +135,14 @@ pub(super) async fn start_upload(cx: &Ctx, req: Request) -> Response {
                 "DIGEST_INVALID",
                 "the body does not have that digest",
             ),
+            // The store's failure is no fault of the upload's.
             Err(e) => oci_err(
-                StatusCode::BAD_REQUEST,
-                "BLOB_UPLOAD_INVALID",
+                e.status(),
+                if e.is_client() {
+                    "BLOB_UPLOAD_INVALID"
+                } else {
+                    "UNKNOWN"
+                },
                 e.to_string(),
             ),
         };
@@ -268,12 +273,19 @@ pub(super) async fn append(cx: &Ctx, id: &str, req: Request) -> Result<u64, Resp
             }
         };
         s.size += chunk.len() as u64;
-        if s.size > MAX_BLOB || s.incoming.write_all(&chunk).is_err() {
+        if s.size > MAX_BLOB {
             return Err(oci_err(
                 StatusCode::BAD_REQUEST,
                 "BLOB_UPLOAD_INVALID",
                 "cannot take the data",
             ));
+        }
+        // The store's failure, not the upload's.
+        if let Err(e) = s.incoming.write_all(&chunk) {
+            let e = cx
+                .app
+                .store_failed(&pkgpod_base::Error::io(s.incoming.path(), e));
+            return Err(oci_err(e.status(), "UNKNOWN", e.to_string()));
         }
     }
     let size = s.size;
@@ -317,7 +329,14 @@ pub(super) async fn finish_upload(cx: &Ctx, id: &str, req: Request) -> Response 
             Ok(()) => blob_created(&cx.name, &d),
             Err(r) => r,
         },
-        Some(Err(e)) => oci_err(StatusCode::BAD_REQUEST, "DIGEST_INVALID", e.to_string()),
+        Some(Err(pkgpod_base::Error::Invalid(m))) => {
+            oci_err(StatusCode::BAD_REQUEST, "DIGEST_INVALID", m)
+        }
+        // The store's failure, which names a path of its own.
+        Some(Err(e)) => {
+            let e = cx.app.store_failed(&e);
+            oci_err(e.status(), "UNKNOWN", e.to_string())
+        }
         None => oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", "failed"),
     }
 }

@@ -31530,6 +31530,91 @@ fn drain_skip_a_429_and_http2_refusals() {
     assert!(took < Duration::from_secs(5), "answered after {took:?}");
 }
 
+/// An upload the store cannot take is the server's fault: a 500 that
+/// names no path of the store (the log has it), whoever takes the body
+/// in: the tree's PUT, the API's upload, gems, helm, PyPI and the
+/// registry, whole or in parts. Here a file is where the store starts
+/// its files, then where an uploaded blob's directory goes.
+#[test]
+fn store_error_is_a_500_that_names_no_path() {
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    for (name, format) in [
+        ("f", "files"),
+        ("gm", "gems"),
+        ("hc", "helm"),
+        ("py", "pypi"),
+        ("img", "oci"),
+    ] {
+        s.cli(&["repo", "create", name, "-f", format]).unwrap();
+        s.cli(&["grant", "set", name, "user:dev", "write"]).unwrap();
+    }
+    let c = reqwest::blocking::Client::new();
+    let r = c
+        .put(s.url("/f/a.txt"))
+        .basic_auth("dev", Some("dev-password"))
+        .body("a")
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    let store = s.dir.path().join("data/storages/main/store");
+    let data = s.dir.path().join("data").display().to_string();
+    let names_none = |case: &str, st: u16, body: &str| {
+        assert_eq!(st, 500, "{case}: {body}");
+        assert!(
+            !body.contains(&data) && !body.contains("tmp"),
+            "{case}: {body}"
+        );
+    };
+    let tmp = store.join("tmp");
+    std::fs::remove_dir_all(&tmp).unwrap();
+    std::fs::write(&tmp, "").unwrap();
+    let send = |r: reqwest::blocking::RequestBuilder| {
+        let r = r.basic_auth("dev", Some("dev-password")).send().unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let hello = format!("sha256:{}", pkgpod_deb::hash::hash_bytes(b"hello").sha256);
+    for (case, r) in [
+        ("tree", c.put(s.url("/f/b.txt")).body("hello")),
+        (
+            "api",
+            c.post(format!("{}/api/v1/repos/f/upload?filename=b.txt", s.api))
+                .body("hello"),
+        ),
+        ("gems", c.post(s.url("/gm/api/v1/gems")).body("hello")),
+        ("helm", c.post(s.url("/hc/api/charts")).body("hello")),
+        (
+            "registry",
+            c.post(s.url(&format!("/v2/img/app/blobs/uploads/?digest={hello}")))
+                .body("hello"),
+        ),
+    ] {
+        let (st, body) = send(r);
+        names_none(case, st, &body);
+    }
+    let file = s.dir.path().join("hello-1.0.0.tar.gz");
+    std::fs::write(&file, "hello").unwrap();
+    let (st, body) = twine_upload(&s.url("/py/"), Some(("dev", "dev-password")), &file);
+    names_none("pypi", st, &body);
+    // The registry's upload in parts: begun, then its blob's directory
+    // cannot be made.
+    std::fs::remove_file(&tmp).unwrap();
+    std::fs::create_dir(&tmp).unwrap();
+    let r = c
+        .post(s.url("/v2/img/app/blobs/uploads/"))
+        .basic_auth("dev", Some("dev-password"))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 202);
+    let loc = r.headers()["location"].to_str().unwrap().to_string();
+    let hex = pkgpod_deb::hash::hash_bytes(b"hello").sha256;
+    std::fs::write(store.join(&hex[..2]), "").unwrap();
+    let (st, body) = send(c.put(s.url(&format!("{loc}?digest={hello}"))).body("hello"));
+    names_none("registry in parts", st, &body);
+    assert!(body.contains("UNKNOWN"), "{body}");
+}
+
 /// A refused body sent slowly is read off for a few seconds at most:
 /// then the refusal is answered, says the connection closes, and
 /// closes it. An anonymous caller at a private repository cannot hold

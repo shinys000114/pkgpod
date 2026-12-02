@@ -386,7 +386,7 @@ async fn push(app: &Arc<dyn Host>, a: &Ask, req: Request, symbols: bool) -> Resp
             size,
             filename: None,
         },
-        Err(e) => return text(StatusCode::BAD_REQUEST, e),
+        Err(e) => return text(e.status(), e.to_string()),
     };
     // Into the repository the request found, not one made again under
     // its name since.

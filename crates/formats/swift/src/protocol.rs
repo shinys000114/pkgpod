@@ -366,7 +366,7 @@ async fn publish(
                     let stored = app.store_body(a.repo.store(), f.into_body(), crate::MAX_ARCHIVE);
                     match stored.await {
                         Ok(x) => archive = Some(x),
-                        Err(e) => return problem(StatusCode::BAD_REQUEST, e),
+                        Err(e) => return problem(e.status(), e.to_string()),
                     }
                 }
                 "metadata" => match f.capped(pkgpod_proto::form::MAX_FIELD).await {

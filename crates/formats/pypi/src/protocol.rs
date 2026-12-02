@@ -378,7 +378,7 @@ pub async fn upload(app: Arc<dyn Host>, repo: RepoInfo, caller: Caller, req: Req
                             filename,
                         })
                     }
-                    Err(e) => return text(StatusCode::BAD_REQUEST, e),
+                    Err(e) => return text(e.status(), e.to_string()),
                 }
             }
             // The rest (metadata, gpg_signature) is read from the file

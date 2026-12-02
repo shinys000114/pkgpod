@@ -1973,16 +1973,19 @@ pub async fn body_to_store(
     store: pkgpod_base::store::Store,
     body: Body,
     limit: u64,
-) -> Result<(Digest, u64), Error> {
+) -> Result<(Digest, u64), StoreError> {
     stream_to_store(store, body.into_data_stream(), limit).await
 }
 
-/// Writes a stream of chunks into a repository's store.
+/// Writes a stream of chunks into a repository's store: a chunk that
+/// cannot be read, or more than `limit` bytes, is the client's fault;
+/// what the store fails at is logged here, with the path it names, and
+/// answered with none ([`StoreError`]).
 pub async fn stream_to_store<S, B, E>(
     store: pkgpod_base::store::Store,
     stream: S,
     limit: u64,
-) -> Result<(Digest, u64), Error>
+) -> Result<(Digest, u64), StoreError>
 where
     S: futures_util::Stream<Item = Result<B, E>>,
     B: AsRef<[u8]>,
@@ -1994,25 +1997,36 @@ where
         move || s.incoming()
     })
     .await
-    .map_err(|e| Error::Invalid(e.to_string()))??;
+    .map_err(|e| store_failed(e, StoreError::store(None)))?
+    .map_err(|e| store_failed(&e, StoreError::of(&e)))?;
     futures_util::pin_mut!(stream);
     let mut n = 0u64;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| Error::Invalid(pkgpod_proto::form::reading_failed(e)))?;
+        let chunk = chunk.map_err(|e| StoreError::Body(pkgpod_proto::form::reading_failed(e)))?;
         let chunk = chunk.as_ref();
         n += chunk.len() as u64;
         if n > limit {
-            return Err(Error::Invalid(format!(
-                "the upload is larger than {limit} bytes"
-            )));
+            return Err(StoreError::TooLarge(limit));
         }
-        inc.write_all(chunk)
-            .map_err(|e| Error::Invalid(e.to_string()))?;
+        inc.write_all(chunk).map_err(|e| {
+            let e = pkgpod_base::Error::io(inc.path(), e);
+            store_failed(&e, StoreError::of(&e))
+        })?;
     }
     tokio::task::spawn_blocking(move || store.commit(inc, None))
         .await
-        .map_err(|e| Error::Invalid(e.to_string()))?
-        .map_err(Error::from)
+        .map_err(|e| store_failed(e, StoreError::store(None)))?
+        .map_err(|e| store_failed(&e, StoreError::of(&e)))
+}
+
+pub use pkgpod_proto::StoreError;
+
+/// `answer`, of the store's failure `e` to take an upload: `e` is
+/// logged whole, with the path in the store it names; `answer` names
+/// none.
+pub(crate) fn store_failed(e: impl std::fmt::Display, answer: StoreError) -> StoreError {
+    tracing::error!("storing an upload: {e}");
+    answer
 }
 
 pub use pkgpod_proto::body::MAX_UPLOAD;
@@ -2082,7 +2096,7 @@ async fn put(
     let limit = app.registry.put_max(&repo.format);
     let (sha256, size) = match body_to_store(repo.store(), req.into_body(), limit).await {
         Ok(x) => x,
-        Err(e) => return e.into_response(),
+        Err(e) => return Error::from(e).into_response(),
     };
     let up = Upload {
         sha256,
@@ -2383,6 +2397,52 @@ th, td {{ text-align:left; padding:.45rem .6rem; border-bottom:1px solid var(--l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the store fails at is the server's fault, a 500 whose words
+    /// name nothing of the store (the log has the path): where it cannot
+    /// start a file, and where it cannot name one by its digest. The
+    /// client's are 400s, as they were.
+    #[tokio::test]
+    async fn store_error_is_the_servers_and_names_no_path() {
+        let d = tempfile::tempdir().unwrap();
+        let store = pkgpod_base::store::Store::new(d.path().join("store"));
+        let put = |limit: u64| {
+            let store = store.clone();
+            async move {
+                body_to_store(store, Body::from("hello"), limit)
+                    .await
+                    .map_err(|e| (e.to_string(), Error::from(e).into_response()))
+            }
+        };
+        let (got, _) = put(5).await.unwrap();
+        assert_eq!(got, Digest::of(b"hello"));
+        let (words, r) = put(4).await.unwrap_err();
+        assert_eq!(words, "the upload is larger than 4 bytes");
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let blocked = [
+            // A file where its files start.
+            d.path().join("store/tmp"),
+            // A file where the directory of hello's digest goes.
+            d.path()
+                .join("store")
+                .join(&Digest::of(b"hello").hex()[..2]),
+        ];
+        for at in blocked {
+            let _ = std::fs::remove_dir_all(d.path().join("store"));
+            std::fs::create_dir_all(d.path().join("store/tmp")).unwrap();
+            let _ = std::fs::remove_dir_all(&at);
+            std::fs::write(&at, "").unwrap();
+            let (words, r) = put(5).await.unwrap_err();
+            assert_eq!(words, "the server could not store the upload", "{at:?}");
+            assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR, "{at:?}");
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                !body.contains(&*d.path().to_string_lossy()) && !body.contains("tmp"),
+                "{at:?}: {body}"
+            );
+        }
+    }
 
     /// A refused body is read off over HTTP/1 only, and not for a 429 or
     /// a 503: over HTTP/2 the refusal ends its stream alone, so reading

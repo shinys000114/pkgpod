@@ -65,7 +65,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             .await
         {
             Ok(x) => x,
-            Err(e) => return text(StatusCode::BAD_REQUEST, e),
+            Err(e) => return text(e.status(), e.to_string()),
         };
         let up = Upload {
             sha256,

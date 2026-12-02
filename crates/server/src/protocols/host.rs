@@ -98,12 +98,19 @@ impl Host for App {
         store: pkgpod_base::store::Store,
         body: Body,
         limit: u64,
-    ) -> futures_util::future::BoxFuture<'static, Result<(pkgpod_base::Digest, u64), String>> {
-        Box::pin(async move {
-            crate::serving::body_to_store(store, axum::body::Body::new(body), limit)
-                .await
-                .map_err(|e| e.to_string())
-        })
+    ) -> futures_util::future::BoxFuture<
+        'static,
+        Result<(pkgpod_base::Digest, u64), pkgpod_proto::StoreError>,
+    > {
+        Box::pin(crate::serving::body_to_store(
+            store,
+            axum::body::Body::new(body),
+            limit,
+        ))
+    }
+
+    fn store_failed(&self, e: &pkgpod_base::Error) -> pkgpod_proto::StoreError {
+        crate::serving::store_failed(e, pkgpod_proto::StoreError::of(e))
     }
 
     fn kv(&self, format: &'static str, repo: &pkgpod_engine::RepoInfo) -> Box<dyn Kv + '_> {
