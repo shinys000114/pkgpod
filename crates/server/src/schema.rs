@@ -181,10 +181,11 @@ CREATE TABLE jobs (
 CREATE INDEX jobs_repo ON jobs(repo, id);
 CREATE INDEX jobs_active ON jobs(state) WHERE state IN ('queued', 'running');
 CREATE INDEX jobs_retry ON jobs(retry_of) WHERE retry_of IS NOT NULL;
--- What a format keeps of a repository (Host::kv): bytes by key.
+-- What a format keeps of a repository (Host::kv): bytes by key. It
+-- goes with the repository (`repo`, its engine id, never another's).
 CREATE TABLE format_state (
     format TEXT NOT NULL,
-    repo TEXT NOT NULL,
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     key TEXT NOT NULL,
     value BLOB NOT NULL,
     created INTEGER NOT NULL,

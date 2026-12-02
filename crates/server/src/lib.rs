@@ -615,12 +615,12 @@ impl App {
     }
 
     /// Drops what is kept by repository name `repo` outside the engine:
-    /// the formats' state, its grants, its place in publisher trust
-    /// rules and in groups, its downloads, badge token and jobs. Each is
-    /// tried, a failure logged; the first is returned.
+    /// its grants, its place in publisher trust rules and in groups, its
+    /// downloads, badge token and jobs. Each is tried, a failure logged;
+    /// the first is returned. (What is kept by its id, as the formats'
+    /// state, goes with its row.)
     fn forget_name(&self, repo: &str, actor: &str) -> Result<()> {
         let dropped = [
-            ("formats' state", crate::protocols::kv::forget(self, repo)),
             ("grants", self.auth.forget_repo(repo)),
             ("place in trust rules", oidc::forget_repo(self, repo)),
             ("downloads", self.stats.forget(self, repo)),
@@ -1099,7 +1099,7 @@ mod tests {
                        (SELECT count(*) FROM trust_rules WHERE repos LIKE '%\"hello\"%'),
                        (SELECT count(*) FROM badge_tokens WHERE repo = 'hello'),
                        (SELECT count(*) FROM downloads WHERE repo = 'hello'),
-                       (SELECT count(*) FROM format_state WHERE repo = 'hello'),
+                       (SELECT count(*) FROM format_state),
                        (SELECT count(*) FROM jobs WHERE repo = 'hello')",
                     [],
                     |r| {

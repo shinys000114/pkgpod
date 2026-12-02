@@ -4,19 +4,18 @@
 //! it, each repository's for as long as that repository lives.
 //!
 //! Every format's is in one table, `format_state`: a row by format,
-//! repository (its name) and key, with the value as the format gave it
+//! repository (its id) and key, with the value as the format gave it
 //! (bytes, the server reads nothing in them) and the time it was put.
 //! OCI keeps the blobs uploaded to a repository there, by their
 //! digest's hex, with an empty value. No format asks for an expiry
 //! yet: `expires` is left empty and nothing reads it.
 //!
-//! Rows are by name, but a format's handle is of one repository, the
-//! one its request found (its id, which the engine gives no other while
-//! the server runs): it reads and puts rows only while that repository
-//! is there. So a put that comes after the repository was deleted (an
-//! upload begun before) lands nowhere, though one of the same name was
-//! made meanwhile. The rows go when the repository is deleted; if that
-//! fails, they are dropped before a repository of that name is made.
+//! Rows are by the repository's id, which the engine gives no other
+//! repository, a deleted one's neither, and go with the repository (the
+//! database drops them with its row). A format's handle is of the
+//! repository its request found: a put that comes after that one was
+//! deleted (an upload begun before) lands nowhere, though one of the
+//! same name was made meanwhile.
 
 use pkgpod_proto::host::Kv;
 use rusqlite::params;
@@ -39,9 +38,8 @@ impl Kv for FormatState<'_> {
             .db
             .read(|c| {
                 c.query_row(
-                    "SELECT 1 FROM format_state WHERE repo = ?1 AND format = ?2 AND key = ?3
-                     AND EXISTS (SELECT 1 FROM repos WHERE id = ?4 AND name = ?1)",
-                    params![self.repo, self.format, key, self.id],
+                    "SELECT 1 FROM format_state WHERE repo = ?1 AND format = ?2 AND key = ?3",
+                    params![self.id, self.format, key],
                     |_| Ok(()),
                 )
             })
@@ -58,15 +56,8 @@ impl Kv for FormatState<'_> {
                 tx.execute(
                     "INSERT OR REPLACE INTO format_state (format, repo, key, value, created)
                      SELECT ?1, ?2, ?3, ?4, ?5
-                     WHERE EXISTS (SELECT 1 FROM repos WHERE id = ?6 AND name = ?2)",
-                    params![
-                        self.format,
-                        self.repo,
-                        key,
-                        value,
-                        pkgpod_base::now(),
-                        self.id
-                    ],
+                     WHERE EXISTS (SELECT 1 FROM repos WHERE id = ?2)",
+                    params![self.format, self.id, key, value, pkgpod_base::now()],
                 )
             })
             .map_err(|e| e.to_string())?;
@@ -75,23 +66,6 @@ impl Kv for FormatState<'_> {
         }
         Ok(())
     }
-}
-
-/// Drops every format's state kept under `repo`'s name, unless a
-/// repository of that name is there: when it is deleted, and again
-/// before one of that name is made (what a delete whose drop failed
-/// left is not the new one's). The server makes and deletes
-/// repositories one at a time ([`App::create_repo`]), so neither comes
-/// between the other's steps.
-pub(crate) fn forget(app: &App, repo: &str) -> crate::Result<()> {
-    app.db.write(|tx| {
-        tx.execute(
-            "DELETE FROM format_state WHERE repo = ?1
-             AND NOT EXISTS (SELECT 1 FROM repos WHERE name = ?1)",
-            [repo],
-        )
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -116,8 +90,9 @@ mod tests {
         )
     }
 
-    /// The rows kept under `repo`'s name, whatever the format.
-    fn kept_under(app: &App, repo: &str) -> i64 {
+    /// The rows kept of the repository of id `repo`, whatever the
+    /// format.
+    fn kept_of(app: &App, repo: i64) -> i64 {
         app.db
             .read(|c| {
                 c.query_row(
@@ -160,8 +135,9 @@ mod tests {
             .db
             .read(|c| {
                 let mut st = c.prepare(
-                    "SELECT format, repo, key, value, created, expires FROM format_state
-                     ORDER BY format, repo, key",
+                    "SELECT f.format, r.name, f.key, f.value, f.created, f.expires
+                     FROM format_state f JOIN repos r ON r.id = f.repo
+                     ORDER BY f.format, r.name, f.key",
                 )?;
                 st.query_map([], |r| {
                     Ok((
@@ -194,10 +170,9 @@ mod tests {
             assert!((t0..=t1).contains(created), "{created}");
             assert_eq!(*expires, None);
         }
-        // Deleted (as the API does): every format's is gone.
+        // Deleted: every format's is gone with it.
         app.engine.delete_repo("img").unwrap();
-        super::forget(&app, "img").unwrap();
-        assert_eq!(kept_under(&app, "img"), 0, "a deleted repository's is gone");
+        assert_eq!(kept_of(&app, img.id), 0, "a deleted repository's is gone");
         assert!(!oci.has(&hex));
         assert!(app.kv("oci", &other).has(&hex), "the others' stay");
         assert!(conan.has(&hex), "the others' stay");
@@ -217,7 +192,6 @@ mod tests {
         let (hex, hex2) = ("ab".repeat(32), "cd".repeat(32));
         late.put(&hex2, b"").unwrap();
         app.engine.delete_repo("img").unwrap();
-        super::forget(&app, "img").unwrap();
         assert!(late.put(&hex, b"").is_err(), "the repository is deleted");
         let new = make(&app, "img").unwrap();
         assert!(late.put(&hex, b"").is_err(), "the old one is still deleted");
@@ -227,40 +201,42 @@ mod tests {
             !now.has(&hex),
             "a put after the delete is not the new one's"
         );
-        assert_eq!(kept_under(&app, "img"), 0);
+        assert_eq!(kept_of(&app, old.id), 0);
         assert_ne!(new.id, old.id, "an id names one repository");
-        // The new one's own puts land, and a forget from the old one's
-        // delete coming late leaves them.
+        // The new one's own puts land.
         now.put(&hex2, b"").unwrap();
-        super::forget(&app, "img").unwrap();
         assert!(now.has(&hex2));
         assert!(!late.has(&hex2), "the old one holds nothing still");
     }
 
-    /// Rows a deleted repository left (its forget failed) do not count
-    /// for one made again under its name: making it drops them first.
-    /// Making a repository whose name is taken drops nothing.
+    /// A repository deleted by the engine alone (as an import that
+    /// failed deletes the one it half made) takes its state with it: one
+    /// made again under its name has none of it. Making a repository
+    /// whose name is taken drops nothing.
     #[test]
-    fn rows_a_failed_forget_left_are_not_a_new_repositorys() {
+    fn rekey_a_deleted_repositorys_state_goes_with_it() {
         let (_d, app) = app();
         let old = make(&app, "img").unwrap();
         let hex = "ab".repeat(32);
         app.kv("oci", &old).put(&hex, b"").unwrap();
-        // Deleted, its forget failed.
+        app.kv("conan", &old).put("hello", b"acme").unwrap();
+        assert_eq!(kept_of(&app, old.id), 2);
         app.engine.delete_repo("img").unwrap();
-        assert_eq!(kept_under(&app, "img"), 1);
+        assert_eq!(kept_of(&app, old.id), 0, "gone with its repository");
         let new = make(&app, "img").unwrap();
-        assert!(
-            !app.kv("oci", &new).has(&hex),
-            "the deleted one's is not its"
-        );
-        assert_eq!(
-            kept_under(&app, "img"),
-            0,
-            "dropped when img was made again"
-        );
+        assert!(!app.kv("oci", &new).has(&hex), "the deleted one's");
+        assert!(!app.kv("conan", &new).has("hello"), "the deleted one's");
         app.kv("oci", &new).put(&hex, b"").unwrap();
         assert!(make(&app, "img").is_err(), "img is there");
         assert!(app.kv("oci", &new).has(&hex), "the live one's stays");
+        // No row of a repository that is not there.
+        let orphan = app.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO format_state (format, repo, key, value, created)
+                 VALUES ('oci', ?1, 'x', x'', 0)",
+                [old.id],
+            )
+        });
+        assert!(orphan.is_err(), "a row of a deleted repository");
     }
 }

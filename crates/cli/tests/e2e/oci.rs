@@ -1208,31 +1208,28 @@ fn oci_uploads_are_their_repositorys_until_it_is_deleted() {
     assert!(body.contains("MANIFEST_BLOB_UNKNOWN"), "{body}");
 }
 
-/// What a deleted repository's format state left under its name (its
-/// forget failed, or an upload begun before the delete was recorded
-/// after it) is not the state of one made again under that name: the
-/// registry neither serves nor mounts a blob never uploaded to it,
-/// though its bytes are in the store. What is uploaded to the new one
-/// is its.
+/// A deleted repository's format state goes with it, and is not the
+/// state of one made again under its name: the registry neither serves
+/// nor mounts a blob uploaded to the deleted one, though its bytes are
+/// in the store. What is uploaded to the new one is its.
 #[test]
-fn oci_format_state_left_by_a_deleted_repository_is_not_a_new_ones() {
+fn oci_rekey_format_state_of_a_deleted_repository_is_not_a_new_ones() {
     let s = Server::start();
     s.mkrepo("img -f oci");
     s.mkrepo("other -f oci");
     let tok = s.mktoken("ci --repos img,other --write");
-    // The bytes are in the store, uploaded to other.
+    // The bytes are in the store, uploaded to img and other.
     let data: &[u8] = b"hello, a layer of acme 1.0.0";
-    let layer = Reg::of(&s, Some(&tok)).blob("other/app", data);
-    let hex = layer.trim_start_matches("sha256:").to_string();
+    let reg = Reg::of(&s, Some(&tok));
+    let layer = reg.blob("img/app", data);
+    assert_eq!(reg.blob("other/app", data), layer);
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    let kept = |q: &str| -> i64 { c.query_row(q, [], |r| r.get(0)).unwrap() };
+    let old = kept("SELECT id FROM repos WHERE name = 'img'");
+    let of_old = format!("SELECT count(*) FROM format_state WHERE repo = {old}");
+    assert_eq!(kept(&of_old), 1, "img's upload");
     s.cli(&["repo", "delete", "img", "-y"]).unwrap();
-    // The row such a delete leaves behind.
-    sql(
-        &s,
-        &format!(
-            "INSERT INTO format_state (format, repo, key, value, created)
-             VALUES ('oci', 'img', '{hex}', x'', 0)"
-        ),
-    );
+    assert_eq!(kept(&of_old), 0, "gone with img");
     s.mkrepo("img -f oci");
     let tok2 = s.mktoken("ci2 --repos img,other --write");
     let reg2 = Reg::of(&s, Some(&tok2));
@@ -1242,15 +1239,6 @@ fn oci_format_state_left_by_a_deleted_repository_is_not_a_new_ones() {
     let mount = format!("/v2/other/copy/blobs/uploads/?mount={layer}&from=img/app");
     let st = reg2.status(Method::POST, &mount);
     assert_eq!(st, 202, "no mount from img: a new upload instead");
-    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
-    let left: i64 = c
-        .query_row(
-            "SELECT count(*) FROM format_state WHERE repo = 'img'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(left, 0, "making img dropped what was left under its name");
     // Uploaded to the new img: its.
     assert_eq!(reg2.blob("img/app", data), layer);
     assert_eq!(reg2.status(Method::HEAD, &at), 200);

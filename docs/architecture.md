@@ -176,7 +176,8 @@ place; the release freezes it, and later steps are only appended.
   ones), `sessions`, `listeners`, `keys`, `settings` (server-wide, an
   admin's), `state` (the server's own markers), `audit` (with what
   each row's target is), `jobs` (with the job one runs again),
-  `format_state` (formats' own state of their repositories),
+  `format_state` (formats' own state of their repositories, by the
+  repository's id: the database drops it with the repository's row),
   `downloads`, `badge_tokens`, `webhooks`, `webhook_deliveries`,
   `host_pages`.
 

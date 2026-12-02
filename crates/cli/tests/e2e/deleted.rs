@@ -37,7 +37,7 @@ fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
          INSERT INTO downloads (repo, day, name, version, n)
            VALUES ('hello', 1, 'hello', '1.0.0', 3);
          INSERT INTO format_state (format, repo, key, value, created)
-           VALUES ('files', 'hello', 'hello', x'', 0);",
+           VALUES ('files', (SELECT id FROM repos WHERE name = 'hello'), 'hello', x'', 0);",
     );
     let kept = || -> (i64, i64, i64, i64, i64) {
         let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
@@ -46,7 +46,7 @@ fn what_a_deleted_repository_left_by_its_name_is_not_a_new_ones() {
                (SELECT count(*) FROM trust_rules WHERE repos LIKE '%\"hello\"%'),
                (SELECT count(*) FROM badge_tokens WHERE repo = 'hello'),
                (SELECT count(*) FROM downloads WHERE repo = 'hello'),
-               (SELECT count(*) FROM format_state WHERE repo = 'hello')",
+               (SELECT count(*) FROM format_state)",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
