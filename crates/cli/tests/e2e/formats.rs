@@ -17,6 +17,22 @@ pub(crate) fn repo(s: &Server, spec: &str) {
     s.cli(&args).unwrap();
 }
 
+/// [`repo`] of each of `specs`.
+#[track_caller]
+pub(crate) fn repos(s: &Server, specs: &[&str]) {
+    for spec in specs {
+        repo(s, spec);
+    }
+}
+
+/// A user `name`, whose password is `<name>-password`.
+#[track_caller]
+pub(crate) fn user(s: &Server, name: &str) {
+    let password = format!("{name}-password");
+    s.cli_in(&["user", "add", name, "--password-stdin"], &password)
+        .unwrap();
+}
+
 /// A token `name` for `repos` (comma-separated), which may write there
 /// when `write`.
 #[track_caller]

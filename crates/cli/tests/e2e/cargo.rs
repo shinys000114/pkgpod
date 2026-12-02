@@ -77,19 +77,15 @@ fn cargo_group_and_proxy_answer_their_own_config() {
         ("cgmixed", "csec,cpub", "public"),
         ("cgclosed", "cpub", "private"),
     ] {
-        repo(
-            &s,
-            &format!("{g} -f cargo -k group -s members={members} -s visibility={vis}"),
-        );
+        let spec = format!("{g} -f cargo -k group -s members={members} -s visibility={vis}");
+        repo(&s, &spec);
     }
     s.cli(&["repo", "set", "csec", "visibility=private"])
         .unwrap();
     let up = format!("upstream=http://127.0.0.1:{}/index/", dead_port());
     for (p, vis) in [("cpopen", "public"), ("cpclosed", "private")] {
-        repo(
-            &s,
-            &format!("{p} -f cargo -k proxy -s {up} -s visibility={vis}"),
-        );
+        let spec = format!("{p} -f cargo -k proxy -s {up} -s visibility={vis}");
+        repo(&s, &spec);
     }
     // One who may read others alone, and one for each repository.
     let other = token(&s, "other", "cpub,cpopen", false);
@@ -293,10 +289,8 @@ fn cargo_proxy_cache() {
     );
     assert!(ok, "{out}");
     let s = Server::start();
-    repo(
-        &s,
-        &format!("cp -f cargo -k proxy -s upstream={uindex} -s visibility=public"),
-    );
+    let spec = format!("cp -f cargo -k proxy -s upstream={uindex} -s visibility=public");
+    repo(&s, &spec);
     let pindex = s.url("/cp/index/");
     let cfg: Value = serde_json::from_str(&get(&format!("{pindex}config.json"), None).1).unwrap();
     assert_eq!(cfg["dl"], s.url("/cp/api/v1/crates"), "{cfg}");
@@ -344,10 +338,8 @@ fn cargo_proxy_cache() {
         ],
     );
     let up = format!("upstream=http://127.0.0.1:{sport}/index/");
-    repo(
-        &s,
-        &format!("bp -f cargo -k proxy -s {up} -s visibility=public"),
-    );
+    let spec = format!("bp -f cargo -k proxy -s {up} -s visibility=public");
+    repo(&s, &spec);
     let st = get(&s.url("/bp/api/v1/crates/bad_crate/1.0.0/download"), None).0;
     assert_eq!(st, 502);
     assert!(!s.json(&["cache", "bp"]).to_string().contains("download"));
@@ -368,14 +360,10 @@ fn cargo_names_that_are_not_crate_names() {
     let (port, log) =
         stub_upstream_log(port, vec![("/index/config.json".into(), cfg.into_bytes())]);
     let up = format!("upstream=http://127.0.0.1:{port}/index/");
-    repo(
-        &s,
-        &format!("cpx -f cargo -k proxy -s {up} -s visibility=public"),
-    );
-    repo(
-        &s,
-        "cgx -f cargo -k group -s members=cpx,ch -s visibility=public",
-    );
+    let spec = format!("cpx -f cargo -k proxy -s {up} -s visibility=public");
+    repo(&s, &spec);
+    let spec = "cgx -f cargo -k group -s members=cpx,ch -s visibility=public";
+    repo(&s, spec);
     let c = reqwest::blocking::Client::new();
     // What the client gets: a status, or the error of no answer.
     let got = |p: &str| {

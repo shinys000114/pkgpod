@@ -84,14 +84,10 @@ fn trio(s: &Server) -> Arc<Mutex<Vec<String>>> {
     let w = make_dist(&dists(s, "dists"), "hello", "1.0", "wheel", "", 0);
     s.cli(&["upload", "ph", w.to_str().unwrap()]).unwrap();
     let up = format!("upstream=http://127.0.0.1:{port}/simple/");
-    repo(
-        s,
-        &format!("pp -f pypi -k proxy -s {up} -s visibility=public"),
-    );
-    repo(
-        s,
-        "pg -f pypi -k group -s members=ph,pp -s visibility=public",
-    );
+    let spec = format!("pp -f pypi -k proxy -s {up} -s visibility=public");
+    repo(s, &spec);
+    let spec = "pg -f pypi -k group -s members=ph,pp -s visibility=public";
+    repo(s, spec);
     asked
 }
 
@@ -186,10 +182,8 @@ fn pypi_proxy_cache() {
     }
     let s = Server::start();
     let upstream = format!("upstream={}", up.url("/py/simple/"));
-    repo(
-        &s,
-        &format!("pp -f pypi -k proxy -s {upstream} -s visibility=public"),
-    );
+    let spec = format!("pp -f pypi -k proxy -s {upstream} -s visibility=public");
+    repo(&s, &spec);
     let index = s.url("/pp/simple/");
     let t = s.dir.path().join("t1");
     let (ok, out) = pip(&["--index-url", &index, "foo-bar-baz==1.0"], &t);
@@ -223,10 +217,8 @@ fn pypi_proxy_cache() {
         ],
     );
     let upstream = format!("upstream=http://127.0.0.1:{sport}/simple/");
-    repo(
-        &s,
-        &format!("bp -f pypi -k proxy -s {upstream} -s visibility=public"),
-    );
+    let spec = format!("bp -f pypi -k proxy -s {upstream} -s visibility=public");
+    repo(&s, &spec);
     assert_eq!(get(&s.url("/bp/files/bad/bad-1.0.tar.gz"), None).0, 502);
     let cache = s.json(&["cache", "bp"]).to_string();
     assert!(!cache.contains("bad-1.0.tar.gz"), "{cache}");
