@@ -1329,6 +1329,45 @@ async fn fetch_c17_a_ranged_miss_is_answered_from_the_growing_file() {
     w.assert_empty();
 }
 
+/// What a follower may read of a file as it comes: all there is, but
+/// what would end it before it is kept. Of a file no digest is expected
+/// of, every byte the upstream sent while it stalls; of one whose
+/// digest is expected, none until the end; the chunk that completes
+/// the length the upstream said, once the file is kept.
+#[tokio::test(start_paused = true)]
+async fn files_fetch_a_follower_reads_all_but_what_would_end_the_file() {
+    let w = world();
+    let b = body(4096);
+    let stalls = || Reply::new(200).len(4096).part(&b[..2048]).then(Part::Hang);
+    w.stub.queue([stalls(), stalls()]);
+    let f = stream(w.ask(file("a.bin")).await);
+    assert_eq!(read(f.range(0, Some(2047))).await.unwrap(), b[..2048]);
+    let mut want = file("a.tgz");
+    want.expect = Some(Expect::Sha512(vec![0; 64]));
+    let f = stream(w.ask(want).await);
+    let early = tokio::time::timeout(Duration::from_secs(1), read(f.range(0, Some(0))));
+    assert!(early.await.is_err(), "read before its digest was checked");
+    w.c.forget_repo(1);
+    w.settle().await;
+    // The last of its length: read once kept.
+    w.stub.queue([Reply::new(200)
+        .len(4096)
+        .part(&b[..2048])
+        .then(Part::Wait(Duration::from_millis(10)))
+        .part(&b[2048..])]);
+    let f = stream(w.ask(file("b.bin")).await);
+    let mut s = f.body();
+    let mut got = Vec::new();
+    while let Some(c) = s.next().await {
+        got.extend_from_slice(&c.unwrap());
+        let kept = w.fake.get(1, "b.bin").is_some();
+        assert_eq!(kept, got.len() == 4096, "{} bytes read", got.len());
+    }
+    assert_eq!(got, b);
+    w.settle().await;
+    w.assert_empty();
+}
+
 /// C18: an OCI tag and its digest's row are kept in one commit, and a
 /// digest's row is never replaced by other bytes.
 #[tokio::test(start_paused = true)]

@@ -14,10 +14,11 @@
 //! and followed by no request of the new one.
 //!
 //! A file is written to a spool as it arrives, which every request that
-//! wants it follows (the one that started it too), its last bytes held
-//! back until they are known whole, of the length and the digest the
-//! upstream said, and kept: a follower of a fetch that fails gets an
-//! error before its last byte, never a clean end. A document is
+//! wants it follows (the one that started it too), the bytes that would
+//! end it (any, where a digest is expected) held back until it is known
+//! whole, of the length and the digest the upstream said, and kept: a
+//! follower of a fetch that fails gets an error before its last byte,
+//! never a clean end. A document is
 //! answered once it is kept. Where something kept is asked for again,
 //! a request waits a few seconds for the upstream, then is answered with
 //! what is kept, while the flight goes on and keeps what comes; the

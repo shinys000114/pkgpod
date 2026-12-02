@@ -3,10 +3,10 @@
 //! A flight: the one fetch of a key, a task of the coordinator's. It
 //! asks the upstream (once a connection to its origin is free), and
 //! keeps what it answers: a file written to a spool as it arrives,
-//! hashed as it is written, its last bytes held back from its followers
-//! until it is whole, of the length and digest the upstream said, and
-//! kept; a 304 renews what was validated; a 404 is kept as a miss. A
-//! side fetch is asked the same way and kept nowhere.
+//! hashed as it is written, the bytes that would end it held back from
+//! its followers until it is whole, of the length and digest the
+//! upstream said, and kept; a 304 renews what was validated; a 404 is
+//! kept as a miss. A side fetch is asked the same way and kept nowhere.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,8 +48,9 @@ pub(super) struct Progress {
     pub(super) decided: Option<Arc<Decided>>,
     /// The bytes written to the spool.
     pub(super) written: u64,
-    /// Those followers may read: the last written held back until the
-    /// end, which says whether they are right.
+    /// Those followers may read: all written, but the chunk that would
+    /// let one end, held back until the end says whether they are
+    /// right ([`hold`]).
     pub(super) verified: u64,
     pub(super) end: Option<End>,
 }
@@ -409,6 +410,17 @@ impl Hash {
     }
 }
 
+/// Whether the chunk that brought a file to `n` bytes is held back from
+/// its followers until the file is kept: where a digest is expected
+/// (every chunk may be the last, and a follower must not end on bytes
+/// that turn out wrong), and where it is the last of the length the
+/// upstream said (a client stops reading there, and is answered only
+/// once it is kept). Else a follower reads all there is: a fetch that
+/// stalls holds none back from those reading it as it comes.
+fn hold(ask: &Ask, len: Option<u64>, n: u64) -> bool {
+    ask.expect.is_some() || len.is_some_and(|l| n >= l)
+}
+
 /// The value of header `k` of `hs`, or nothing.
 fn header_str(hs: &HeaderMap, k: header::HeaderName) -> String {
     hs.get(k)
@@ -555,8 +567,7 @@ async fn fly(inner: &Arc<Inner>, flight: &Flight, ask: &Ask) -> End {
             return End::Failed(here(pkgpod_base::Error::io(inc.path(), e)));
         }
         hash.update(&chunk);
-        // The chunk just written is held back.
-        flight.wrote(n, before);
+        flight.wrote(n, if hold(ask, len, n) { before } else { n });
     }
     drop(body);
     if let Some(l) = len
