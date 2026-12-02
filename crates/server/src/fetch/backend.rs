@@ -688,6 +688,55 @@ mod tests {
         assert_eq!(files, 700 << 10, "the cache not shrunk to 1 MiB");
     }
 
+    /// What is kept, served because the upstream failed, is logged with
+    /// why: once a while for each kind of failure, as any failure of
+    /// the proxy's is.
+    #[tokio::test]
+    async fn meta_fetch_kept_served_for_a_failure_is_logged_once_a_kind() {
+        use crate::serving::proxy::tests::{Warned, get, reply, stub};
+        use tracing_subscriber::layer::SubscriberExt;
+        let w = Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        // Tracing keeps a callsite's interest from its first use, which
+        // may be another test's on another thread: used once here, then
+        // made again, it is logged.
+        let kind = pkgpod_proto::rules::Failure::Unanswered;
+        crate::serving::proxy::log_failed("mlog-first", kind, "hello");
+        tracing::callsite::rebuild_interest_cache();
+        let (_d, app) = app();
+        let doc = br#"{"name":"hello","versions":{}}"#;
+        let up = stub(move |n, _, c| match n {
+            1 => reply(c, "200 OK", doc),
+            2 | 3 => reply(c, "503 Service Unavailable", b""),
+            _ => reply(c, "500 Internal Server Error", b""),
+        });
+        proxy_repo(&app, "mlog", "npm", &up);
+        for _ in 0..4 {
+            assert_eq!(get(&app, "/mlog/hello").await.0, 200);
+        }
+        let got: Vec<String> =
+            w.0.lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.starts_with("mlog: "))
+                .cloned()
+                .collect();
+        let line = |st: &str| {
+            let why = format!("the upstream answered {st} for {up}hello; what is kept is served");
+            format!(
+                "mlog: its upstream could not be asked: {}",
+                why.escape_debug()
+            )
+        };
+        assert_eq!(
+            got,
+            [
+                line("503 Service Unavailable"),
+                line("500 Internal Server Error")
+            ]
+        );
+    }
+
     /// The backend of `app`, as its coordinator has it.
     fn wired(app: &Arc<App>) -> Wired {
         Wired {

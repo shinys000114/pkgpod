@@ -22,7 +22,9 @@
 //! answered once it is kept. Where something kept is asked for again,
 //! a request waits a few seconds for the upstream, then is answered with
 //! what is kept, while the flight goes on and keeps what comes; the
-//! proxy's upstream is then not asked for a minute.
+//! proxy's upstream is then not asked for a minute. Where what is kept
+//! is served because the upstream failed, the proxy's log says why,
+//! once a while for each kind of failure.
 //!
 //! It stops the flights as the server stops: none starts after, and
 //! those running are aborted, so that what they fetched is not kept
@@ -912,7 +914,21 @@ impl Inner {
             }
             End::Missing => Answer::Missing,
             End::Moved(to) => Answer::Moved(to),
-            End::Failed(f) => stale.map_or(Answer::Failed(f), Answer::Stale),
+            End::Failed(f) => match stale {
+                Some(row) => {
+                    // Served all the same: the log says why, once a
+                    // while for each kind.
+                    if let Fault::Upstream(kind, why) = &f {
+                        crate::serving::proxy::log_failed(
+                            &self.backend.name(sub.flight.key.repo),
+                            *kind,
+                            &format!("{why}; what is kept is served"),
+                        );
+                    }
+                    Answer::Stale(row)
+                }
+                None => Answer::Failed(f),
+            },
             End::Changed => Answer::Failed(changed()),
             End::Newer => {
                 // A row sent later is kept: that one is answered.
