@@ -452,10 +452,11 @@ fn oci_proxy_and_group_with_docker() {
     s.mkrepo("hub -f oci -k proxy -s upstream=docker.io");
 }
 
-/// [`groups_with_a_private_member_are_kept_by_clients_only`] for a group
-/// of registries: what a tag names, the tags list and a blob there are
-/// each caller's own, varying by Authorization; a group of public
-/// members is kept by any.
+/// A group of registries with a private member, as
+/// [`effective_public_group_with_a_private_member_is_read_as_private`]
+/// has it of every format: what a tag names, the tags list and a blob
+/// there are each caller's own, varying by Authorization; a group of
+/// public members is kept by any.
 #[test]
 fn oci_groups_with_a_private_member_are_kept_by_clients_only() {
     let s = Server::start();

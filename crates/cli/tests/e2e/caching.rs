@@ -6,9 +6,16 @@
 use std::path::Path;
 
 use pkgpod_deb::testutil::{build_deb, have};
+use reqwest::Method as M;
 use serde_json::{Value, json};
 
 use crate::common::*;
+
+const YEAR: &str = "public, max-age=31536000, immutable";
+
+const MINE: &str = "private, max-age=31536000, immutable";
+
+const HOUR: &str = "public, max-age=3600";
 
 /// The sha256 a Release lists for `path`.
 fn release_sha256(release: &str, path: &str) -> String {
@@ -31,9 +38,9 @@ fn release_sha256(release: &str, path: &str) -> String {
     panic!("{path} not in Release:\n{release}")
 }
 
-/// A GET (with If-None-Match `inm`) of `path`: its status, the headers
-/// the cache_class tests look at, and whether it had a body's headers.
-fn cache_class_get(s: &Server, path: &str, auth: Option<(&str, &str)>, inm: Option<&str>) -> Seen {
+/// A GET (with If-None-Match `inm`) of `path`: its status and the
+/// headers these tests look at.
+fn fetch(s: &Server, path: &str, auth: Option<(&str, &str)>, inm: Option<&str>) -> Seen {
     let mut r = reqwest::blocking::Client::new().get(s.url(path));
     if let Some((u, p)) = auth {
         r = r.basic_auth(u, Some(p));
@@ -46,21 +53,11 @@ fn cache_class_get(s: &Server, path: &str, auth: Option<(&str, &str)>, inm: Opti
 
 /// A mirror (whose source is never asked here) with `files` written
 /// into its received tree.
-fn cache_class_mirror(s: &Server, name: &str, format: &str, files: &[(&str, &str)]) {
-    s.cli(&[
-        "repo",
-        "create",
-        name,
-        "-f",
-        format,
-        "-k",
-        "mirror",
-        "-s",
-        "source=rsync://127.0.0.1:9/m/",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+fn mirror_with(s: &Server, name: &str, format: &str, files: &[(&str, &str)]) {
+    let source = "source=rsync://127.0.0.1:9/m/";
+    s.mkrepo(&format!(
+        "{name} -f {format} -k mirror -s {source} -s visibility=public"
+    ));
     let tree = s.dir.path().join("data/storages/main/trees").join(name);
     for (path, body) in files {
         let p = tree.join(path);
@@ -69,155 +66,44 @@ fn cache_class_mirror(s: &Server, name: &str, format: &str, files: &[(&str, &str
     }
 }
 
-/// A tree's files are kept as their own format's rows say, never
-/// another format's: deb's `dists/` rule is not an apk mirror's. What a
-/// format names by its content is kept a year, hosted or mirrored
-/// (rpm's `<sha256>-*` repodata by rpm's own rule, which another name
-/// under repodata/ is not); a hosted repository's other files are
-/// revalidated, and every file of a files tree.
-#[test]
-fn cache_class_trees_keep_by_their_format() {
-    let s = Server::start();
-    const YEAR: &str = "public, max-age=31536000, immutable";
-    const HOUR: &str = "public, max-age=3600";
-    // A hosted rpm repository: repomd.xml revalidated, the repodata it
-    // lists kept.
-    s.cli(&[
-        "repo",
-        "create",
-        "rpms",
-        "-f",
-        "rpm",
-        "-s",
-        "sign=false",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let admin = ("admin", pw.trim());
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/rpm/tests/fixtures");
-    let r = reqwest::blocking::Client::new()
-        .put(s.url("/rpms/upload?group=el"))
-        .basic_auth(admin.0, Some(admin.1))
-        .body(std::fs::read(fixtures.join("hello-rpm-1.0-1.noarch.rpm")).unwrap())
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
-    let repomd = cache_class_get(&s, "/rpms/el/repodata/repomd.xml", None, None);
-    assert_eq!((repomd.status, repomd.cache.as_str()), (200, "no-cache"));
-    let primary = repomd
-        .body
-        .split("href=\"")
-        .skip(1)
-        .map(|h| h.split('"').next().unwrap())
-        .find(|h| h.ends_with("-primary.xml.gz"))
-        .unwrap()
-        .to_string();
-    let r = cache_class_get(&s, &format!("/rpms/el/{primary}"), None, None);
-    assert_eq!((r.status, r.cache.as_str()), (200, YEAR), "{primary}");
-    let pkg = cache_class_get(
-        &s,
-        "/rpms/el/Packages/hello-rpm-1.0-1.noarch.rpm",
-        None,
-        None,
-    );
-    assert_eq!((pkg.status, pkg.cache.as_str()), (200, "no-cache"));
-
-    // Mirrors, each of its own format's rows and the rows of every tree.
-    let hex = "ab".repeat(32);
-    let named = format!("el/repodata/{hex}-primary.xml.gz");
-    cache_class_mirror(
-        &s,
-        "rmir",
-        "rpm",
-        &[
-            (named.as_str(), "primary"),
-            ("el/repodata/repomd.xml", "repomd"),
-            ("el/repodata/comps-f40.xml", "comps"),
-            ("el/hello-1.0-1.noarch.rpm", "rpm"),
-            ("dists/x/InRelease", "not deb's"),
-            ("SHA256SUMS", "sums"),
-        ],
-    );
-    cache_class_mirror(
-        &s,
-        "amir",
-        "apk",
-        &[
-            ("v3.22/main/x86_64/APKINDEX.tar.gz", "index"),
-            ("v3.22/main/x86_64/hello-1.0-r0.apk", "apk"),
-            ("dists/x/InRelease", "not deb's"),
-            ("pool/main/h/hello.deb", "not deb's"),
-        ],
-    );
-    cache_class_mirror(
-        &s,
-        "dmir",
-        "deb",
-        &[
-            ("dists/x/InRelease", "release"),
-            (&format!("dists/x/main/by-hash/SHA256/{hex}"), "index"),
-            (named.as_str(), "not rpm's"),
-            ("README", "readme"),
-        ],
-    );
-    cache_class_mirror(
-        &s,
-        "fmir",
-        "files",
-        &[
-            ("images/disk.img", "disk"),
-            (&format!("dists/x/main/by-hash/SHA256/{hex}"), "a path"),
-        ],
-    );
-    for (path, want) in [
-        (format!("/rmir/{named}"), YEAR),
-        ("/rmir/el/repodata/repomd.xml".into(), "no-cache"),
-        ("/rmir/el/repodata/comps-f40.xml".into(), HOUR),
-        ("/rmir/el/hello-1.0-1.noarch.rpm".into(), HOUR),
-        ("/rmir/dists/x/InRelease".into(), HOUR),
-        ("/rmir/SHA256SUMS".into(), "no-cache"),
-        ("/amir/v3.22/main/x86_64/APKINDEX.tar.gz".into(), "no-cache"),
-        ("/amir/v3.22/main/x86_64/hello-1.0-r0.apk".into(), HOUR),
-        ("/amir/dists/x/InRelease".into(), HOUR),
-        ("/amir/pool/main/h/hello.deb".into(), HOUR),
-        ("/dmir/dists/x/InRelease".into(), "no-cache"),
-        (format!("/dmir/dists/x/main/by-hash/SHA256/{hex}"), YEAR),
-        (format!("/dmir/{named}"), HOUR),
-        ("/dmir/README".into(), HOUR),
-        ("/fmir/images/disk.img".into(), "no-cache"),
-        (
-            format!("/fmir/dists/x/main/by-hash/SHA256/{hex}"),
-            "no-cache",
-        ),
-    ] {
-        let r = cache_class_get(&s, &path, None, None);
-        assert_eq!((r.status, r.cache.as_str()), (200, want), "{path}");
-        // Its 304 says the same.
-        let n = cache_class_get(&s, &path, None, Some(&r.etag));
-        assert_eq!(
-            (n.status, n.cache.as_str(), n.etag.as_str()),
-            (304, want, r.etag.as_str()),
-            "{path}"
-        );
-    }
+/// The store loses the file of content `data`, which a version names.
+fn lose(s: &Server, data: &[u8]) {
+    let h = pkgpod_deb::hash::hash_bytes(data).sha256;
+    let at = format!("data/storages/main/store/{}/{h}", &h[..2]);
+    std::fs::remove_file(s.dir.path().join(at)).unwrap();
 }
 
-/// Each tree is kept by its own format's rules: a files mirror's
-/// `dists/` is revalidated as a stored file is, not kept by deb's rows;
-/// rpm's content-named repodata (`<sha256>-*.xml.gz`, `*.sqlite.bz2`)
-/// is kept a year, by shared caches only where the repository is
-/// public, and repomd.xml revalidated; deb's Release, InRelease and
-/// Packages are revalidated and its by-hash kept, but not a package in
-/// the pool directory of a source named by-hash.
+/// npm's hello `version` published to `repo` as `auth`: the answer.
+fn npm_publish(s: &Server, repo: &str, version: &str, auth: (&str, &str)) -> Seen {
+    let tgz = format!("hello {version}").into_bytes();
+    let doc = json!({
+        "name": "hello",
+        "versions": {version: {"name": "hello", "version": version}},
+        "dist-tags": {"latest": version},
+        "_attachments": {
+            format!("hello-{version}.tgz"): {"data": b64(&tgz), "length": tgz.len()}
+        },
+    });
+    let r = reqwest::blocking::Client::new()
+        .put(s.url(&format!("/{repo}/hello")))
+        .basic_auth(auth.0, Some(auth.1))
+        .json(&doc);
+    seen(r.send().unwrap())
+}
+
+/// A tree's files are kept as their own format's rows say, never
+/// another format's: deb's `dists/` rule is not an apk mirror's, an rpm
+/// mirror's or a files mirror's, which revalidates every file. What a
+/// format names by its content is kept a year, hosted or mirrored
+/// (deb's by-hash; rpm's `<sha256>-*` repodata, `*.xml.gz` and
+/// `*.sqlite.bz2`, by rpm's own rule, which another name under
+/// repodata/ is not), by shared caches only where the repository is
+/// public; indexes (Release, InRelease, Packages, repomd.xml, APKINDEX)
+/// are revalidated, and a hosted repository's other files, a package
+/// in a pool directory named by-hash too; a mirror's other files are
+/// kept an hour.
 #[test]
 fn tree_cache_by_each_format_s_rules() {
-    if !have("dpkg-deb") {
-        return;
-    }
-    const YEAR: &str = "public, max-age=31536000, immutable";
-    const MINE: &str = "private, max-age=31536000, immutable";
     let s = Server::start();
     let pw = admin_password(&s);
     let admin = ("admin", pw.as_str());
@@ -226,261 +112,203 @@ fn tree_cache_by_each_format_s_rules() {
     let sqlite = format!("el/repodata/{hex}-primary.sqlite.bz2");
     let by_hash = format!("dists/x/main/binary-amd64/by-hash/SHA256/{hex}");
     let pool = "pool/main/b/by-hash/by-hash_1.0_all.deb";
-    cache_class_mirror(
-        &s,
-        "fmir",
-        "files",
-        &[("dists/x/InRelease", "a file"), (&by_hash, "a file")],
-    );
-    cache_class_mirror(
-        &s,
-        "dmir",
-        "deb",
-        &[
-            ("dists/x/Release", "release"),
-            ("dists/x/InRelease", "release"),
-            ("dists/x/main/binary-amd64/Packages", "index"),
-            ("dists/x/main/binary-amd64/Packages.xz", "index"),
-            (&by_hash, "index"),
-            (pool, "package"),
-        ],
-    );
-    for name in ["rmir", "rmirp"] {
-        cache_class_mirror(
-            &s,
-            name,
-            "rpm",
-            &[
-                (&primary, "primary"),
-                (&sqlite, "primary"),
-                ("el/repodata/repomd.xml", "repomd"),
-            ],
-        );
-    }
+    let fmir = [
+        ("images/disk.img", "disk"),
+        ("dists/x/InRelease", "a file"),
+        (&by_hash, "a file"),
+    ];
+    mirror_with(&s, "fmir", "files", &fmir);
+    let dmir = [
+        ("dists/x/Release", "release"),
+        ("dists/x/InRelease", "release"),
+        ("dists/x/main/binary-amd64/Packages", "index"),
+        ("dists/x/main/binary-amd64/Packages.xz", "index"),
+        (&by_hash, "index"),
+        (pool, "package"),
+        (&primary, "not rpm's"),
+        ("README", "readme"),
+    ];
+    mirror_with(&s, "dmir", "deb", &dmir);
+    let amir = [
+        ("v3.22/main/x86_64/APKINDEX.tar.gz", "index"),
+        ("v3.22/main/x86_64/hello-1.0-r0.apk", "apk"),
+        ("dists/x/InRelease", "not deb's"),
+        ("pool/main/h/hello.deb", "not deb's"),
+    ];
+    mirror_with(&s, "amir", "apk", &amir);
+    let rpms: [(&str, &str); 7] = [
+        (primary.as_str(), "primary"),
+        (sqlite.as_str(), "primary"),
+        ("el/repodata/repomd.xml", "repomd"),
+        ("el/repodata/comps-f40.xml", "comps"),
+        ("el/hello-1.0-1.noarch.rpm", "rpm"),
+        ("dists/x/InRelease", "not deb's"),
+        ("SHA256SUMS", "sums"),
+    ];
+    mirror_with(&s, "rmir", "rpm", &rpms);
+    mirror_with(&s, "rmirp", "rpm", &rpms);
     s.cli(&["repo", "set", "rmirp", "visibility=private"])
         .unwrap();
     // Hosted rpm repositories, one public and one private.
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/rpm/tests/fixtures");
-    let mut hosted = vec![];
+    let rpm = std::fs::read(fixtures.join("hello-rpm-1.0-1.noarch.rpm")).unwrap();
     for (name, vis) in [("rpub", "public"), ("rpriv", "private")] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            "rpm",
-            "-s",
-            "sign=false",
-            "-s",
-            &format!("visibility={vis}"),
-        ])
-        .unwrap();
-        let r = reqwest::blocking::Client::new()
-            .put(s.url(&format!("/{name}/upload?group=el")))
-            .basic_auth(admin.0, Some(admin.1))
-            .body(std::fs::read(fixtures.join("hello-rpm-1.0-1.noarch.rpm")).unwrap())
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201);
-        let repomd = format!("/{name}/el/repodata/repomd.xml");
-        let body = cache_class_get(&s, &repomd, Some(admin), None).body;
-        let named = body
-            .split("href=\"")
-            .skip(1)
-            .map(|h| h.split('"').next().unwrap())
-            .find(|h| h.ends_with("-primary.xml.gz"))
-            .unwrap();
-        hosted.push((repomd, format!("/{name}/el/{named}")));
+        s.mkrepo(&format!("{name} -f rpm -s sign=false -s visibility={vis}"));
+        let at = s.url(&format!("/{name}/upload?group=el"));
+        let (st, out) = put_with(&at, admin, rpm.clone());
+        assert_eq!(st, 201, "{name}: {out}");
     }
-    // A hosted deb repository, signed, with a source named by-hash.
-    s.cli(&["key", "generate", "main", "acme <acme@example.invalid>"])
-        .unwrap();
-    s.cli(&["repo", "create", "debs", "-s", "visibility=public"])
-        .unwrap();
-    s.cli(&["op", "debs", "dist-set", "name=noble", "-y"])
-        .unwrap();
-    let debs = s.dir.path().join("debs");
-    std::fs::create_dir_all(&debs).unwrap();
-    let deb = build_deb(&debs, "by-hash", "1.0", "all", "xz", "");
-    s.cli(&["upload", "debs", deb.to_str().unwrap()]).unwrap();
-    let packages = "/debs/dists/noble/main/binary-all/Packages";
-    let filename = cache_class_get(&s, packages, None, None)
-        .body
-        .lines()
-        .find_map(|l| l.strip_prefix("Filename: "))
-        .unwrap()
-        .to_string();
-    assert_eq!(filename, pool);
-    let release = cache_class_get(&s, "/debs/dists/noble/Release", None, None).body;
-    let deb_by_hash = format!(
-        "/debs/dists/noble/main/binary-all/by-hash/SHA256/{}",
-        release_sha256(&release, "main/binary-all/Packages")
-    );
-
-    let (rpub, rpriv) = (&hosted[0], &hosted[1]);
-    for (path, private, want) in [
-        ("/fmir/dists/x/InRelease".to_string(), false, "no-cache"),
-        (format!("/fmir/{by_hash}"), false, "no-cache"),
-        ("/dmir/dists/x/Release".into(), false, "no-cache"),
-        ("/dmir/dists/x/InRelease".into(), false, "no-cache"),
-        (
-            "/dmir/dists/x/main/binary-amd64/Packages".into(),
-            false,
-            "no-cache",
-        ),
+    let named = |repo: &str| {
+        let repomd = fetch(
+            &s,
+            &format!("/{repo}/el/repodata/repomd.xml"),
+            Some(admin),
+            None,
+        );
+        let href = repomd.body.split("href=\"").skip(1);
+        let mut href = href.map(|h| h.split('"').next().unwrap());
+        let primary = href.find(|h| h.ends_with("-primary.xml.gz")).unwrap();
+        format!("/{repo}/el/{primary}")
+    };
+    let no = "no-cache";
+    let theirs = "private, no-cache";
+    // (path, private, Cache-Control)
+    let mut rows: Vec<(String, bool, &str)> = vec![
+        ("/fmir/images/disk.img".into(), false, no),
+        ("/fmir/dists/x/InRelease".into(), false, no),
+        (format!("/fmir/{by_hash}"), false, no),
+        ("/dmir/dists/x/Release".into(), false, no),
+        ("/dmir/dists/x/InRelease".into(), false, no),
+        ("/dmir/dists/x/main/binary-amd64/Packages".into(), false, no),
         (
             "/dmir/dists/x/main/binary-amd64/Packages.xz".into(),
             false,
-            "no-cache",
+            no,
         ),
         (format!("/dmir/{by_hash}"), false, YEAR),
-        (format!("/dmir/{pool}"), false, "no-cache"),
+        (format!("/dmir/{pool}"), false, no),
+        (format!("/dmir/{primary}"), false, HOUR),
+        ("/dmir/README".into(), false, HOUR),
+        ("/amir/v3.22/main/x86_64/APKINDEX.tar.gz".into(), false, no),
+        (
+            "/amir/v3.22/main/x86_64/hello-1.0-r0.apk".into(),
+            false,
+            HOUR,
+        ),
+        ("/amir/dists/x/InRelease".into(), false, HOUR),
+        ("/amir/pool/main/h/hello.deb".into(), false, HOUR),
         (format!("/rmir/{primary}"), false, YEAR),
         (format!("/rmir/{sqlite}"), false, YEAR),
-        ("/rmir/el/repodata/repomd.xml".into(), false, "no-cache"),
+        ("/rmir/el/repodata/repomd.xml".into(), false, no),
+        ("/rmir/el/repodata/comps-f40.xml".into(), false, HOUR),
+        ("/rmir/el/hello-1.0-1.noarch.rpm".into(), false, HOUR),
+        ("/rmir/dists/x/InRelease".into(), false, HOUR),
+        ("/rmir/SHA256SUMS".into(), false, no),
         (format!("/rmirp/{primary}"), true, MINE),
+        ("/rmirp/el/repodata/repomd.xml".into(), true, theirs),
+        (named("rpub"), false, YEAR),
+        ("/rpub/el/repodata/repomd.xml".into(), false, no),
         (
-            "/rmirp/el/repodata/repomd.xml".into(),
-            true,
-            "private, no-cache",
+            "/rpub/el/Packages/hello-rpm-1.0-1.noarch.rpm".into(),
+            false,
+            no,
         ),
-        (rpub.1.clone(), false, YEAR),
-        (rpub.0.clone(), false, "no-cache"),
-        (rpriv.1.clone(), true, MINE),
-        (rpriv.0.clone(), true, "private, no-cache"),
-        ("/debs/dists/noble/Release".into(), false, "no-cache"),
-        ("/debs/dists/noble/InRelease".into(), false, "no-cache"),
-        (packages.into(), false, "no-cache"),
-        (deb_by_hash, false, YEAR),
-        (format!("/debs/{pool}"), false, "no-cache"),
-    ] {
+        (named("rpriv"), true, MINE),
+        ("/rpriv/el/repodata/repomd.xml".into(), true, theirs),
+    ];
+    // A hosted deb repository, signed, with a source named by-hash.
+    if have("dpkg-deb") {
+        s.cli(&["key", "generate", "main", "acme <acme@example.invalid>"])
+            .unwrap();
+        s.mkrepo("debs -s visibility=public");
+        s.cli(&["op", "debs", "dist-set", "name=noble", "-y"])
+            .unwrap();
+        let debs = s.dir.path().join("debs");
+        std::fs::create_dir_all(&debs).unwrap();
+        let deb = build_deb(&debs, "by-hash", "1.0", "all", "xz", "");
+        s.cli(&["upload", "debs", deb.to_str().unwrap()]).unwrap();
+        let packages = "/debs/dists/noble/main/binary-all/Packages";
+        let index = fetch(&s, packages, None, None).body;
+        let filename = index.lines().find_map(|l| l.strip_prefix("Filename: "));
+        assert_eq!(filename, Some(pool));
+        let release = fetch(&s, "/debs/dists/noble/Release", None, None).body;
+        let sha = release_sha256(&release, "main/binary-all/Packages");
+        let by_hash = format!("/debs/dists/noble/main/binary-all/by-hash/SHA256/{sha}");
+        rows.extend([
+            ("/debs/dists/noble/Release".into(), false, no),
+            ("/debs/dists/noble/InRelease".into(), false, no),
+            (packages.into(), false, no),
+            (by_hash, false, YEAR),
+            (format!("/debs/{pool}"), false, no),
+        ]);
+    }
+    for (path, private, want) in &rows {
         let auth = private.then_some(admin);
-        let r = cache_class_get(&s, &path, auth, None);
-        assert_eq!((r.status, r.cache.as_str()), (200, want), "{path}");
-        assert_eq!(r.vary.contains("Authorization"), private, "{path}");
+        let r = fetch(&s, path, auth, None);
+        assert_eq!((r.status, r.cache.as_str()), (200, *want), "{path}");
+        let vary = r.vary.contains("Authorization");
+        assert_eq!(vary, *private, "{path}: {}", r.vary);
         // Its 304 says the same.
-        let n = cache_class_get(&s, &path, auth, Some(&r.etag));
+        let n = fetch(&s, path, auth, Some(&r.etag));
         assert_eq!(
             (n.status, n.cache.as_str(), n.etag.as_str()),
-            (304, want, r.etag.as_str()),
+            (304, *want, r.etag.as_str()),
             "{path}"
         );
-        if private {
-            assert_eq!(cache_class_get(&s, &path, None, None).status, 401, "{path}");
+        if *private {
+            assert_eq!(fetch(&s, path, None, None).status, 401, "{path}");
         }
     }
 }
 
-/// A conditional GET of each kind of answer, of a tree, a format's
-/// document, a proxy, a group and a badge, with credentials and
-/// without: its 304 carries the GET's Cache-Control, ETag and Vary, and
-/// nothing of a body (no Content-Type, no Content-Length).
-#[test]
-fn cache_class_304_carries_the_get_s_headers() {
-    let s = Server::start();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let admin = ("admin", pw.trim());
-    let c = reqwest::blocking::Client::new();
-    // A hosted files repository and a group of it.
-    for args in [
-        &[
-            "repo",
-            "create",
-            "fh",
-            "-f",
-            "files",
-            "-s",
-            "visibility=public",
-        ][..],
-        &["repo", "create", "fp", "-f", "files"][..],
-        &[
-            "repo",
-            "create",
-            "fg",
-            "-f",
-            "files",
-            "-k",
-            "group",
-            "-s",
-            "members=fh",
-            "-s",
-            "visibility=public",
-        ][..],
-        &[
-            "repo",
-            "create",
-            "js",
-            "-f",
-            "npm",
-            "-s",
-            "visibility=public",
-        ][..],
-        &[
-            "repo",
-            "create",
-            "crates",
-            "-f",
-            "cargo",
-            "-s",
-            "visibility=public",
-        ][..],
+/// Answers of each kind of repository, for the cache class tests: the
+/// files repositories fh (public: docs/hello.txt, docs/lost.txt) and
+/// fp (private: docs/hello.txt), fh's group fg; npm's js with hello
+/// 1.0.0 and its group jg; conan's cn; cargo's crates; a deb mirror
+/// dmir; rmir, a deb mirror re-signed by its own key; mp, a maven
+/// proxy. The answer to the npm publish, by `admin`.
+fn answers_of_each_kind(s: &Server, admin: (&str, &str)) -> Seen {
+    s.mkrepo("fh -f files -s visibility=public");
+    s.mkrepo("fp -f files");
+    s.mkrepo("fg -f files -k group -s members=fh -s visibility=public");
+    s.mkrepo("js -f npm -s visibility=public");
+    s.mkrepo("jg -f npm -k group -s members=js -s visibility=public");
+    s.mkrepo("cn -f conan -s visibility=public");
+    s.mkrepo("crates -f cargo -s visibility=public");
+    for (r, f) in [
+        ("fh", "docs/hello.txt"),
+        ("fh", "docs/lost.txt"),
+        ("fp", "docs/hello.txt"),
     ] {
-        s.cli(args).unwrap();
-    }
-    for r in ["fh", "fp"] {
-        let put = c
-            .put(s.url(&format!("/{r}/docs/hello.txt")))
-            .basic_auth(admin.0, Some(admin.1))
-            .body("hello")
-            .send()
-            .unwrap();
-        assert_eq!(put.status().as_u16(), 201, "{r}");
+        let (st, out) = put_with(&s.url(&format!("/{r}/{f}")), admin, format!("{f} of acme"));
+        assert_eq!(st, 201, "{r} {f}: {out}");
     }
     // An npm package, its packument made per request.
-    let tgz = b"hello 1.0.0".to_vec();
-    let doc = json!({
-        "name": "hello",
-        "versions": {"1.0.0": {"name": "hello", "version": "1.0.0"}},
-        "dist-tags": {"latest": "1.0.0"},
-        "_attachments": {"hello-1.0.0.tgz": {"data": b64(&tgz), "length": tgz.len()}},
-    });
-    let put = c
-        .put(s.url("/js/hello"))
-        .basic_auth(admin.0, Some(admin.1))
-        .json(&doc)
-        .send()
-        .unwrap();
-    assert_eq!(put.status().as_u16(), 201);
-    // A mirror's tree, a re-signing mirror's own key, a proxy.
-    cache_class_mirror(
-        &s,
-        "dmir",
-        "deb",
-        &[("pool/main/h/hello_1.0_all.deb", "deb")],
-    );
+    let publish = npm_publish(s, "js", "1.0.0", admin);
+    assert_eq!(publish.status, 201, "{}", publish.body);
+    let hex = "ab".repeat(32);
+    let dmir = [
+        ("dists/x/InRelease", "release"),
+        (&format!("dists/x/main/by-hash/SHA256/{hex}"), "index"),
+        ("README", "readme"),
+        ("pool/main/h/hello_1.0_all.deb", "deb"),
+    ];
+    mirror_with(s, "dmir", "deb", &dmir);
     s.cli(&["key", "generate", "ours", "acme <acme@example.invalid>"])
         .unwrap();
-    let ring = s.cli(&["key", "public", "ours"]).unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "rmir",
-        "-k",
-        "mirror",
-        "-s",
+    let keyring = format!("keyring={}", s.cli(&["key", "public", "ours"]).unwrap());
+    let mut args = vec!["repo", "create", "rmir", "-k", "mirror"];
+    for set in [
         "source=http://127.0.0.1:9/",
-        "-s",
         "dists=x",
-        "-s",
         "resign=true",
-        "-s",
         "key=ours",
-        "-s",
-        &format!("keyring={ring}"),
-        "-s",
+        &keyring,
         "visibility=public",
-    ])
-    .unwrap();
+    ] {
+        args.extend(["-s", set]);
+    }
+    s.cli(&args).unwrap();
     let port = stub_upstream_on(
         0,
         vec![
@@ -494,20 +322,24 @@ fn cache_class_304_carries_the_get_s_headers() {
             ),
         ],
     );
-    s.cli(&[
-        "repo",
-        "create",
-        "mp",
-        "-f",
-        "maven",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream=http://127.0.0.1:{port}/"),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    let upstream = format!("upstream=http://127.0.0.1:{port}/");
+    s.mkrepo(&format!(
+        "mp -f maven -k proxy -s {upstream} -s visibility=public"
+    ));
+    publish
+}
+
+/// A conditional GET of each kind of answer, of a tree, a format's
+/// document, a proxy, a group and a badge, with credentials and
+/// without: its 304 carries the GET's Cache-Control, ETag and Vary, and
+/// nothing of a body (no Content-Type, no Content-Length).
+#[test]
+fn cache_class_304_carries_the_get_s_headers() {
+    let s = Server::start();
+    let pw = admin_password(&s);
+    let admin = ("admin", pw.as_str());
+    answers_of_each_kind(&s, admin);
+    let c = reqwest::blocking::Client::new();
     let ask = |path: &str, auth: bool, inm: Option<&str>| {
         let mut r = c.get(s.url(path));
         if auth {
@@ -518,12 +350,9 @@ fn cache_class_304_carries_the_get_s_headers() {
         }
         let r = r.send().unwrap();
         let h = |k: &str| {
-            r.headers()
-                .get_all(k)
-                .iter()
-                .map(|v| v.to_str().unwrap().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+            let v = r.headers().get_all(k).iter();
+            let v: Vec<_> = v.map(|v| v.to_str().unwrap()).collect();
+            v.join(", ")
         };
         let said = (h("cache-control"), h("etag"), h("vary"));
         let body = (h("content-type"), h("content-length"));
@@ -539,10 +368,7 @@ fn cache_class_304_carries_the_get_s_headers() {
         ("/dmir/pool/main/h/hello_1.0_all.deb", "no-cache"),
         ("/rmir/key.asc", "no-cache"),
         ("/mp/org/acme/hello/maven-metadata.xml", "no-cache"),
-        (
-            "/mp/org/acme/hello/1.0.0/hello-1.0.0.jar",
-            "public, max-age=3600",
-        ),
+        ("/mp/org/acme/hello/1.0.0/hello-1.0.0.jar", HOUR),
         ("/.well-known/pkgpod/badges/fh/status.svg", "no-cache"),
     ] {
         // A public repository's badge is the same to every caller, who
@@ -575,24 +401,15 @@ fn cache_class_304_carries_the_get_s_headers() {
     }
     // The console's download of a stored file: its 304 is the file's
     // too, without the download's type or disposition.
-    let (cc, sid, _) = console_session(&s, "pk", "pk-password");
+    let console = Browser::admin(&s, "pk", "pk-password");
     let download = |inm: Option<&str>| {
-        let mut r = cc
-            .get(format!(
-                "{}/r/fh/file?path=docs%2Fhello.txt&served=1",
-                s.api
-            ))
-            .header("cookie", format!("pkgpod_session={sid}"));
+        let mut r = console.get("/r/fh/file?path=docs%2Fhello.txt&served=1");
         if let Some(e) = inm {
             r = r.header("if-none-match", e);
         }
         let r = r.send().unwrap();
-        let h = |k: &str| {
-            r.headers()
-                .get(k)
-                .map(|v| v.to_str().unwrap().to_string())
-                .unwrap_or_default()
-        };
+        let h = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+        let h = |k: &str| h(k).unwrap_or_default();
         let said = (h("cache-control"), h("etag"), h("vary"));
         let body = (h("content-type"), h("content-disposition"));
         (r.status().as_u16(), said, body)
@@ -616,150 +433,20 @@ fn cache_class_304_carries_the_get_s_headers() {
 #[test]
 fn cache_class_of_each_answer() {
     let s = Server::start();
-    const YEAR: &str = "public, max-age=31536000, immutable";
-    const HOUR: &str = "public, max-age=3600";
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let admin = ("admin", pw.trim());
-    let c = reqwest::blocking::Client::new();
-    for args in [
-        &[
-            "repo",
-            "create",
-            "fh",
-            "-f",
-            "files",
-            "-s",
-            "visibility=public",
-        ][..],
-        &[
-            "repo",
-            "create",
-            "fg",
-            "-f",
-            "files",
-            "-k",
-            "group",
-            "-s",
-            "members=fh",
-            "-s",
-            "visibility=public",
-        ][..],
-        &[
-            "repo",
-            "create",
-            "js",
-            "-f",
-            "npm",
-            "-s",
-            "visibility=public",
-        ][..],
-        &[
-            "repo",
-            "create",
-            "jg",
-            "-f",
-            "npm",
-            "-k",
-            "group",
-            "-s",
-            "members=js",
-            "-s",
-            "visibility=public",
-        ][..],
-        &[
-            "repo",
-            "create",
-            "cn",
-            "-f",
-            "conan",
-            "-s",
-            "visibility=public",
-        ][..],
-    ] {
-        s.cli(args).unwrap();
-    }
-    for f in ["docs/hello.txt", "docs/lost.txt"] {
-        let put = c
-            .put(s.url(&format!("/fh/{f}")))
-            .basic_auth(admin.0, Some(admin.1))
-            .body(format!("{f} of acme"))
-            .send()
-            .unwrap();
-        assert_eq!(put.status().as_u16(), 201, "{f}");
-    }
-    let tgz = b"hello 1.0.0".to_vec();
-    let doc = json!({
-        "name": "hello",
-        "versions": {"1.0.0": {"name": "hello", "version": "1.0.0"}},
-        "dist-tags": {"latest": "1.0.0"},
-        "_attachments": {"hello-1.0.0.tgz": {"data": b64(&tgz), "length": tgz.len()}},
-    });
-    let publish = seen(
-        c.put(s.url("/js/hello"))
-            .basic_auth(admin.0, Some(admin.1))
-            .json(&doc)
-            .send()
-            .unwrap(),
-    );
+    let pw = admin_password(&s);
+    let admin = ("admin", pw.as_str());
+    let publish = answers_of_each_kind(&s, admin);
     // An answer to a write, with credentials: the client's alone.
-    assert_eq!(
-        (publish.status, publish.cache.as_str()),
-        (201, "private, no-cache")
+    let answer = (publish.status, publish.cache.as_str());
+    assert_eq!(answer, (201, "private, no-cache"));
+    let tok = s.mktoken("ci --repos cn");
+    lose(&s, b"docs/lost.txt of acme");
+    let by_hash = format!("/dmir/dists/x/main/by-hash/SHA256/{}", "ab".repeat(32));
+    let (anon, token) = (None, Some(("token", tok.as_str())));
+    let (meta, jar) = (
+        "/mp/org/acme/hello/maven-metadata.xml",
+        "/mp/org/acme/hello/1.0.0/hello-1.0.0.jar",
     );
-    let hex = "ab".repeat(32);
-    let by_hash = format!("dists/x/main/by-hash/SHA256/{hex}");
-    cache_class_mirror(
-        &s,
-        "dmir",
-        "deb",
-        &[
-            ("dists/x/InRelease", "release"),
-            (&by_hash, "index"),
-            ("README", "readme"),
-        ],
-    );
-    let port = stub_upstream_on(
-        0,
-        vec![
-            (
-                "/org/acme/hello/maven-metadata.xml".into(),
-                b"<metadata><groupId>org.acme</groupId></metadata>".to_vec(),
-            ),
-            (
-                "/org/acme/hello/1.0.0/hello-1.0.0.jar".into(),
-                b"JAR".to_vec(),
-            ),
-        ],
-    );
-    s.cli(&[
-        "repo",
-        "create",
-        "mp",
-        "-f",
-        "maven",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream=http://127.0.0.1:{port}/"),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "cn"])
-        .unwrap()
-        .trim()
-        .to_string();
-    // The store loses a file a version names.
-    let h = pkgpod_deb::hash::hash_bytes(b"docs/lost.txt of acme").sha256;
-    std::fs::remove_file(
-        s.dir
-            .path()
-            .join(format!("data/storages/main/store/{}/{h}", &h[..2])),
-    )
-    .unwrap();
-    let anon = None;
-    let token = Some(("token", tok.as_str()));
     // (class, path, credentials, status, Cache-Control)
     for (class, path, auth, st, cc) in [
         ("Stored", "/fh/docs/hello.txt", anon, 200, "no-cache"),
@@ -771,7 +458,7 @@ fn cache_class_of_each_answer() {
             "no-cache",
         ),
         ("Stored", "/fg/docs/hello.txt", anon, 200, "no-cache"),
-        ("Content", &format!("/dmir/{by_hash}"), anon, 200, YEAR),
+        ("Content", &by_hash, anon, 200, YEAR),
         ("Index", "/fh/docs/", anon, 200, "no-cache"),
         ("Index", "/js/hello", anon, 200, "no-cache"),
         ("Index", "/jg/hello", anon, 200, "no-cache"),
@@ -780,20 +467,8 @@ fn cache_class_of_each_answer() {
         ("Index", "/", anon, 200, "private, no-cache"),
         ("Tree", "/dmir/dists/x/InRelease", anon, 200, "no-cache"),
         ("Tree", "/dmir/README", anon, 200, HOUR),
-        (
-            "Upstream meta",
-            "/mp/org/acme/hello/maven-metadata.xml",
-            anon,
-            200,
-            "no-cache",
-        ),
-        (
-            "Upstream file",
-            "/mp/org/acme/hello/1.0.0/hello-1.0.0.jar",
-            anon,
-            200,
-            HOUR,
-        ),
+        ("Upstream meta", meta, anon, 200, "no-cache"),
+        ("Upstream file", jar, anon, 200, HOUR),
         ("Note", "/js/", anon, 200, "no-cache"),
         ("Note", "/jg/", anon, 200, "no-cache"),
         ("Note", "/mp/", anon, 200, "no-cache"),
@@ -817,19 +492,16 @@ fn cache_class_of_each_answer() {
         ("Error", "/js/nope", anon, 404, "no-cache"),
         ("Error", "/fh/docs/lost.txt", anon, 500, "no-store"),
     ] {
-        let r = cache_class_get(&s, path, auth, None);
+        let r = fetch(&s, path, auth, None);
         assert_eq!((r.status, r.cache.as_str()), (st, cc), "{class} {path}");
         // Never shared with another caller.
         if cc == "no-store" && auth.is_some() {
-            assert!(
-                r.vary.contains("Authorization"),
-                "{class} {path}: {}",
-                r.vary
-            );
+            let vary = r.vary.contains("Authorization");
+            assert!(vary, "{class} {path}: {}", r.vary);
         }
     }
     // A token given back is the caller's own.
-    let r = cache_class_get(&s, "/cn/v2/users/authenticate", token, None);
+    let r = fetch(&s, "/cn/v2/users/authenticate", token, None);
     assert_eq!(r.body, tok);
 }
 
@@ -846,61 +518,48 @@ fn cache_class_by_hash_only_of_the_current_indexes() {
         return;
     }
     let s = Server::start();
-    s.cli(&[
-        "key",
-        "generate",
-        "main",
-        "pkgpod e2e <e2e@example.invalid>",
-    ])
-    .unwrap();
-    s.cli(&["repo", "create", "busy", "-s", "visibility=public"])
-        .unwrap();
+    let uid = "pkgpod e2e <e2e@example.invalid>";
+    s.cli(&["key", "generate", "main", uid]).unwrap();
+    s.mkrepo("busy -s visibility=public");
     s.cli(&["op", "busy", "dist-set", "name=stable", "-y"])
         .unwrap();
     let debs = s.dir.path().join("debs");
     std::fs::create_dir_all(&debs).unwrap();
-    let first = build_deb(&debs, "first", "1", "amd64", "xz", "");
-    s.cli(&["upload", "busy", first.to_str().unwrap()]).unwrap();
+    let upload = |name: &str| {
+        let d = build_deb(&debs, name, "1", "amd64", "xz", "");
+        s.cli(&["upload", "busy", d.to_str().unwrap()]).unwrap();
+    };
+    upload("first");
     s.cli(&["label", "busy", "first"]).unwrap();
     let idx = "main/binary-amd64/Packages.xz";
     let by_hash = |at: &str, sha: &str| {
-        s.url(&format!(
-            "/busy/{at}dists/stable/main/binary-amd64/by-hash/SHA256/{sha}"
-        ))
+        format!("/busy/{at}dists/stable/main/binary-amd64/by-hash/SHA256/{sha}")
     };
 
     // A client read the Release of one version; a new version comes;
     // what it listed is gone by hash, what the new one lists is there.
-    let (_, rel) = get(&s.url("/busy/dists/stable/Release"), None);
+    let rel = fetch(&s, "/busy/dists/stable/Release", None, None).body;
     let old = release_sha256(&rel, idx);
-    assert_eq!(get(&by_hash("", &old), None).0, 200);
-    let second = build_deb(&debs, "second", "1", "amd64", "xz", "");
-    s.cli(&["upload", "busy", second.to_str().unwrap()])
-        .unwrap();
-    let (_, rel2) = get(&s.url("/busy/dists/stable/Release"), None);
+    assert_eq!(fetch(&s, &by_hash("", &old), None, None).status, 200);
+    upload("second");
+    let rel2 = fetch(&s, "/busy/dists/stable/Release", None, None).body;
     let new = release_sha256(&rel2, idx);
     assert_ne!(new, old);
-    let r = cache_class_get(&s, &by_hash("", &old)[s.url("").len()..], None, None);
+    let r = fetch(&s, &by_hash("", &old), None, None);
     assert_eq!((r.status, r.cache.as_str()), (404, ""), "an old index");
-    let r = reqwest::blocking::get(by_hash("", &new)).unwrap();
+    let r = reqwest::blocking::get(s.url(&by_hash("", &new))).unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(
-        r.headers()["cache-control"],
-        "public, max-age=31536000, immutable"
-    );
-    assert_eq!(
-        pkgpod_deb::hash::hash_bytes(&r.bytes().unwrap()).sha256,
-        new
-    );
-    assert_eq!(get(&by_hash("", &"0".repeat(64)), None).0, 404);
+    assert_eq!(r.headers()["cache-control"], YEAR);
+    let got = pkgpod_deb::hash::hash_bytes(&r.bytes().unwrap()).sha256;
+    assert_eq!(got, new);
+    let zero = "0".repeat(64);
+    assert_eq!(fetch(&s, &by_hash("", &zero), None, None).status, 404);
     // The labelled version's own, through its label.
-    let r = reqwest::blocking::get(by_hash("@first/", &old)).unwrap();
+    let r = reqwest::blocking::get(s.url(&by_hash("@first/", &old))).unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(
-        pkgpod_deb::hash::hash_bytes(&r.bytes().unwrap()).sha256,
-        old
-    );
-    assert_eq!(get(&by_hash("@first/", &new), None).0, 404);
+    let got = pkgpod_deb::hash::hash_bytes(&r.bytes().unwrap()).sha256;
+    assert_eq!(got, old);
+    assert_eq!(fetch(&s, &by_hash("@first/", &new), None, None).status, 404);
 
     // Readers fetching as apt does while uploads make versions: an index
     // listed is served with that content, or is gone only because a
@@ -912,16 +571,13 @@ fn cache_class_by_hash_only_of_the_current_indexes() {
                 sc.spawn(|| {
                     let c = reqwest::blocking::Client::new();
                     let inrelease = || {
-                        c.get(s.url("/busy/dists/stable/InRelease"))
-                            .send()
-                            .unwrap()
-                            .text()
-                            .unwrap()
+                        let r = c.get(s.url("/busy/dists/stable/InRelease")).send();
+                        release_sha256(&r.unwrap().text().unwrap(), idx)
                     };
                     let (mut served, mut gone) = (0, 0);
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let sha = release_sha256(&inrelease(), idx);
-                        let r = c.get(by_hash("", &sha)).send().unwrap();
+                        let sha = inrelease();
+                        let r = c.get(s.url(&by_hash("", &sha))).send().unwrap();
                         match r.status().as_u16() {
                             200 => {
                                 let b = r.bytes().unwrap();
@@ -929,8 +585,7 @@ fn cache_class_by_hash_only_of_the_current_indexes() {
                                 served += 1;
                             }
                             404 => {
-                                let now = release_sha256(&inrelease(), idx);
-                                assert_ne!(now, sha, "{sha} gone while listed");
+                                assert_ne!(inrelease(), sha, "{sha} gone while listed");
                                 gone += 1;
                             }
                             st => panic!("{sha}: {st}"),
@@ -941,8 +596,7 @@ fn cache_class_by_hash_only_of_the_current_indexes() {
             })
             .collect();
         for i in 0..8 {
-            let d = build_deb(&debs, &format!("load{i}"), "1", "amd64", "xz", "");
-            s.cli(&["upload", "busy", d.to_str().unwrap()]).unwrap();
+            upload(&format!("load{i}"));
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let served: usize = readers.into_iter().map(|h| h.join().unwrap().0).sum();
@@ -950,19 +604,18 @@ fn cache_class_by_hash_only_of_the_current_indexes() {
     });
 }
 
-/// The note at a registry's address (a hosted repository's, a proxy's,
-/// a group's) is asked for again each time: it names the address it was
-/// asked at, and a setting changed since may change it.
+/// What is made for each request at a registry's address is asked for
+/// again each time: the note at a hosted repository's, a proxy's or a
+/// group's address (it names the address it was asked at, and a
+/// setting changed since may change it); cargo's config.json of a proxy
+/// and of a group, with an ETag of what is sent and a 304 to an
+/// If-None-Match that names it; the search a group merges from its
+/// members, npm's and cargo's.
 #[test]
-fn index_etag_client_notes_are_no_cache() {
+fn index_etag_notes_configs_and_group_searches_are_no_cache() {
     let s = Server::start();
-    let dead = format!("127.0.0.1:{}/", dead_port());
-    let made = |name: &str, f: &str, more: &[&str]| {
-        let mut args = vec!["repo", "create", name, "-f", f, "-s", "visibility=public"];
-        args.extend_from_slice(more);
-        s.cli(&args).unwrap();
-    };
-    for (name, f) in [
+    let dead = format!("upstream=http://127.0.0.1:{}/", dead_port());
+    let hosted = [
         ("gomods", "go"),
         ("npmr", "npm"),
         ("crates", "cargo"),
@@ -973,22 +626,26 @@ fn index_etag_client_notes_are_no_cache() {
         ("tf", "terraform"),
         ("cn", "conan"),
         ("img", "oci"),
-    ] {
-        made(name, f, &[]);
+    ];
+    for (name, f) in hosted {
+        s.mkrepo(&format!("{name} -f {f} -s visibility=public"));
     }
-    let up = format!("upstream=http://{dead}");
-    made("np", "npm", &["-k", "proxy", "-s", &up]);
-    made("ng", "npm", &["-k", "group", "-s", "members=npmr,np"]);
+    for more in [
+        format!("np -f npm -k proxy -s {dead}"),
+        "ng -f npm -k group -s members=npmr,np".into(),
+        "ngr -f npm -k group -s members=npmr".into(),
+        format!("cp -f cargo -k proxy -s {dead}"),
+        "cg -f cargo -k group -s members=crates".into(),
+    ] {
+        s.mkrepo(&format!("{more} -s visibility=public"));
+    }
     let c = reqwest::blocking::Client::new();
     let mut wrong = Vec::new();
-    for name in [
-        "gomods", "npmr", "crates", "dart", "php", "nu", "sw", "tf", "cn", "img", "np", "ng",
-    ] {
-        for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
-            let r = c
-                .request(method.clone(), s.url(&format!("/{name}/")))
-                .send()
-                .unwrap();
+    let notes = hosted.iter().map(|(name, _)| *name);
+    for name in notes.chain(["np", "ng"]) {
+        for method in [M::GET, M::HEAD] {
+            let r = c.request(method.clone(), s.url(&format!("/{name}/")));
+            let r = r.send().unwrap();
             let said = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
             let got = (
                 r.status().as_u16(),
@@ -1005,41 +662,13 @@ fn index_etag_client_notes_are_no_cache() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-/// cargo's config.json of a proxy and of a group is made for each
-/// request: an ETag of what is sent, a 304 to an If-None-Match that names
-/// it, asked for again each time; so is the search a group merges from
-/// its members (npm's and cargo's), asked for again each time.
-#[test]
-fn index_etag_cargo_configs_and_group_searches() {
-    let s = Server::start();
-    let dead = format!("upstream=http://127.0.0.1:{}/", dead_port());
-    let made = |name: &str, f: &str, more: &[&str]| {
-        let mut args = vec!["repo", "create", name, "-f", f, "-s", "visibility=public"];
-        args.extend_from_slice(more);
-        s.cli(&args).unwrap();
-    };
-    made("ch", "cargo", &[]);
-    made("cp", "cargo", &["-k", "proxy", "-s", &dead]);
-    made("cg", "cargo", &["-k", "group", "-s", "members=ch"]);
-    made("nh", "npm", &[]);
-    made("ngr", "npm", &["-k", "group", "-s", "members=nh"]);
-    let c = reqwest::blocking::Client::new();
-    let mut wrong = Vec::new();
     for path in ["/cp/index/config.json", "/cg/index/config.json"] {
         wrong.extend(index_etag_wrongs(&c, &s.url(path), "application/json"));
     }
     for path in ["/cg/api/v1/crates?q=hello", "/ngr/-/v1/search?text=hello"] {
-        let r = c.get(s.url(path)).send().unwrap();
-        let cc = r
-            .headers()
-            .get("cache-control")
-            .map(|v| v.to_str().unwrap().to_string());
-        let got = (r.status().as_u16(), cc);
-        if got != (200, Some("no-cache".to_string())) {
-            wrong.push(format!("GET {path}: {got:?}"));
+        let r = fetch(&s, path, None, None);
+        if (r.status, r.cache.as_str()) != (200, "no-cache") {
+            wrong.push(format!("GET {path}: {} {:?}", r.status, r.cache));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -1057,48 +686,29 @@ fn shared_caches_keep_only_what_anyone_may_read() {
     }
     let s = Server::start();
     for (name, public) in [("pd", false), ("pubd", true)] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-s",
-            "sign=false",
-            "-s",
-            &visibility_of(public),
-        ])
-        .unwrap();
+        s.mkrepo(&format!(
+            "{name} -s sign=false -s {}",
+            visibility_of(public)
+        ));
         s.cli(&["op", name, "dist-set", "name=noble", "-y"])
             .unwrap();
     }
-    let tok = s
-        .cli(&["token", "create", "r", "--repos", "pd,pubd"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tok = s.mktoken("r --repos pd,pubd");
     let debs = s.dir.path().join("debs");
     std::fs::create_dir_all(&debs).unwrap();
     let one = build_deb(&debs, "hello", "1.0", "all", "xz", "");
     for name in ["pd", "pubd"] {
         s.cli(&["upload", name, one.to_str().unwrap()]).unwrap();
     }
-    let c = reqwest::blocking::Client::new();
     let fetch = |path: &str, auth: bool, inm: Option<&str>| {
-        let mut r = c.get(s.url(path));
-        if auth {
-            r = r.basic_auth("token", Some(&tok));
-        }
-        if let Some(e) = inm {
-            r = r.header("if-none-match", e);
-        }
-        seen(r.send().unwrap())
+        fetch(&s, path, auth.then_some(("token", tok.as_str())), inm)
     };
     let packages = fetch("/pubd/dists/noble/main/binary-all/Packages", false, None);
     let pool = packages
         .body
         .lines()
-        .find_map(|l| l.strip_prefix("Filename: "))
-        .unwrap()
-        .to_string();
+        .find_map(|l| l.strip_prefix("Filename: "));
+    let pool = pool.unwrap().to_string();
     let release = fetch("/pubd/dists/noble/Release", false, None).body;
     let by_hash = format!(
         "dists/noble/main/binary-all/by-hash/SHA256/{}",
@@ -1106,48 +716,27 @@ fn shared_caches_keep_only_what_anyone_may_read() {
     );
     // A public repository to anyone: kept by any cache.
     let r = fetch(&format!("/pubd/{by_hash}"), false, None);
-    assert_eq!(r.status, 200);
-    assert_eq!(r.cache, "public, max-age=31536000, immutable");
-    assert_eq!(r.vary, "");
+    let got = (r.status, r.cache.as_str(), r.vary.as_str());
+    assert_eq!(got, (200, YEAR, ""));
     // To a caller with credentials, or of a private repository: by the
     // client only, and never the answer to another Authorization.
     for repo in ["pubd", "pd"] {
         let r = fetch(&format!("/{repo}/{by_hash}"), true, None);
-        assert_eq!(r.status, 200, "{repo}");
-        assert_eq!(r.cache, "private, max-age=31536000, immutable", "{repo}");
+        assert_eq!((r.status, r.cache.as_str()), (200, MINE), "{repo}");
         assert!(r.vary.contains("Authorization"), "{repo}: {}", r.vary);
         let r = fetch(&format!("/{repo}/{pool}"), true, None);
         assert_eq!(r.status, 200, "{repo}");
         assert!(r.vary.contains("Authorization"), "{repo}: {}", r.vary);
     }
     // A console download goes by a session cookie: the browser's only,
-    // even of a public repository.
-    let (cc, sid, _) = console_session(&s, "pk", "pk-password");
-    let r = seen(
-        cc.get(format!(
-            "{}/r/pubd/file?path={}&served=1",
-            s.api,
-            pool.replace('/', "%2F")
-        ))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .send()
-        .unwrap(),
-    );
-    assert_eq!(r.status, 200);
-    assert_eq!(r.cache, "private, no-cache");
-    // What is named by its content is kept there too.
-    let r = seen(
-        cc.get(format!(
-            "{}/r/pubd/file?path={}&served=1",
-            s.api,
-            by_hash.replace('/', "%2F")
-        ))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .send()
-        .unwrap(),
-    );
-    assert_eq!(r.status, 200);
-    assert_eq!(r.cache, "private, max-age=31536000, immutable");
+    // even of a public repository; what is named by its content is kept
+    // there too.
+    let console = Browser::admin(&s, "pk", "pk-password");
+    for (path, want) in [(&pool, "private, no-cache"), (&by_hash, MINE)] {
+        let at = format!("/r/pubd/file?path={}&served=1", path.replace('/', "%2F"));
+        let r = seen(console.get(&at).send().unwrap());
+        assert_eq!((r.status, r.cache.as_str()), (200, want), "{path}");
+    }
     // A pool file is asked again each time: a replace puts other content
     // at its name, and the ETag tells. The 304 says so too, so a cache
     // that kept it under an older rule learns the new one.
@@ -1161,96 +750,13 @@ fn shared_caches_keep_only_what_anyone_may_read() {
     let other = s.dir.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
     let two = build_deb(&other, "hello", "1.0", "all", "xz", "Depends: libc6\n");
-    s.cli(&[
-        "upload",
-        "pubd",
-        two.to_str().unwrap(),
-        "-s",
-        "replace=true",
-    ])
-    .unwrap();
+    let two = two.to_str().unwrap();
+    s.cli(&["upload", "pubd", two, "-s", "replace=true"])
+        .unwrap();
     let r = fetch(&format!("/pubd/{pool}"), false, Some(&old));
     assert_eq!(r.status, 200);
     assert_ne!(r.etag, old);
     assert_eq!(r.cache, "no-cache");
-}
-
-/// A public group with a member that is not public is not public: a
-/// caller without credentials is asked to log in, and one who may read
-/// it is answered from every member, the answer kept from caches in
-/// between, which would hand it to the next caller. A group of public
-/// members answers all alike.
-#[test]
-fn groups_with_a_private_member_are_kept_by_clients_only() {
-    let s = Server::start();
-    // mpriv is made private once the public group lists it.
-    for name in ["mpriv", "mpub"] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            "maven",
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    for (name, members) in [("mgrp", "mpriv,mpub"), ("mall", "mpub")] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            "maven",
-            "-k",
-            "group",
-            "-s",
-            &format!("members={members}"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    s.cli(&["repo", "set", "mpriv", "visibility=private"])
-        .unwrap();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let pw = pw.trim();
-    let c = reqwest::blocking::Client::new();
-    let dir = "com/acme/x/1.0";
-    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId>\
-               <artifactId>x</artifactId><version>1.0</version></project>";
-    for (name, jar) in [("mpriv", "PRIVATE-BUILD"), ("mpub", "PUBLIC-SQUAT")] {
-        for (file, body) in [("x-1.0.pom", pom), ("x-1.0.jar", jar)] {
-            let r = c
-                .put(s.url(&format!("/{name}/{dir}/{file}")))
-                .basic_auth("admin", Some(pw))
-                .body(body)
-                .send()
-                .unwrap();
-            assert_eq!(r.status().as_u16(), 201, "{name} {file}");
-        }
-    }
-    let fetch = |path: &str, auth: bool| {
-        let mut r = c.get(s.url(path));
-        if auth {
-            r = r.basic_auth("admin", Some(pw));
-        }
-        seen(r.send().unwrap())
-    };
-    let jar = format!("/mgrp/{dir}/x-1.0.jar");
-    assert_eq!(fetch(&jar, false).status, 401);
-    let r = fetch(&jar, true);
-    assert_eq!((r.status, r.body.as_str()), (200, "PRIVATE-BUILD"));
-    // Asked again each time (a rollback may change it), kept from shared
-    // caches and apart by Authorization.
-    assert_eq!(r.cache, "private, no-cache");
-    assert!(r.vary.contains("Authorization"), "{}", r.vary);
-    let r = fetch(&format!("/mall/{dir}/x-1.0.jar"), false);
-    assert_eq!(
-        (r.status, r.body.as_str(), r.cache.as_str(), r.vary.as_str()),
-        (200, "PUBLIC-SQUAT", "no-cache", "")
-    );
 }
 
 /// A caller's answer: (status, challenge, cache-control, vary, body).
@@ -1260,7 +766,7 @@ type Answered = (u16, Option<String>, String, String, String);
 /// `who` (a user and its password) or anonymously, with `accept`.
 fn answered(
     s: &Server,
-    m: reqwest::Method,
+    m: M,
     path: &str,
     who: Option<(&str, &str)>,
     accept: Option<&str>,
@@ -1279,22 +785,13 @@ fn answered(
     }
     let r = b.send().unwrap();
     let h = |k: &str| {
-        r.headers()
-            .get_all(k)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect::<Vec<_>>()
-            .join(", ")
+        let v = r.headers().get_all(k).iter();
+        let v: Vec<_> = v.filter_map(|v| v.to_str().ok()).collect();
+        v.join(", ")
     };
     let challenge = Some(h("www-authenticate")).filter(|c| !c.is_empty());
-    let (cache, vary) = (h("cache-control"), h("vary"));
-    (
-        r.status().as_u16(),
-        challenge,
-        cache,
-        vary,
-        r.text().unwrap(),
-    )
+    let (st, cache, vary) = (r.status().as_u16(), h("cache-control"), h("vary"));
+    (st, challenge, cache, vary, r.text().unwrap())
 }
 
 /// A group is public only when its own setting says so and every member
@@ -1308,14 +805,11 @@ fn answered(
 /// caches, apart by Authorization), and How to use asks for a token.
 #[test]
 fn effective_public_group_with_a_private_member_is_read_as_private() {
-    use reqwest::Method as M;
     let s = Server::start();
     for u in ["gr", "dev"] {
-        s.cli_in(
-            &["user", "add", u, "--password-stdin"],
-            &format!("{u}-password"),
-        )
-        .unwrap();
+        let pw = format!("{u}-password");
+        s.cli_in(&["user", "add", u, "--password-stdin"], &pw)
+            .unwrap();
     }
     // Of each format: a public member, a private one, a public group of
     // the two, which gr may read, and a private group to compare with.
@@ -1331,55 +825,24 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
     for (f, x) in formats {
         // The private one is made private once the public group lists
         // it.
-        for r in ["pub", "sec"] {
-            let name = format!("{x}{r}");
-            s.cli(&["repo", "create", &name, "-f", f, "-s", "visibility=public"])
-                .unwrap();
-        }
-        for (g, members, public) in [
-            (format!("{x}mix"), format!("members={x}sec,{x}pub"), true),
-            (format!("{x}shut"), format!("members={x}pub"), false),
-        ] {
-            s.cli(&[
-                "repo",
-                "create",
-                &g,
-                "-f",
-                f,
-                "-k",
-                "group",
-                "-s",
-                &members,
-                "-s",
-                &visibility_of(public),
-            ])
-            .unwrap();
-        }
+        s.mkrepo(&format!("{x}pub -f {f} -s visibility=public"));
+        s.mkrepo(&format!("{x}sec -f {f} -s visibility=public"));
+        let group = format!("-f {f} -k group -s members={x}sec,{x}pub");
+        s.mkrepo(&format!("{x}mix {group} -s visibility=public"));
+        let group = format!("-f {f} -k group -s members={x}pub");
+        s.mkrepo(&format!("{x}shut {group} -s visibility=private"));
         s.cli(&["repo", "set", &format!("{x}sec"), "visibility=private"])
             .unwrap();
         s.cli(&["grant", "set", &format!("{x}mix"), "user:gr", "read"])
             .unwrap();
     }
     let groups = formats.map(|(_, x)| format!("{x}mix"));
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let admin = ("admin", pw.trim());
-    let c = reqwest::blocking::Client::new();
+    let pw = admin_password(&s);
+    let admin = ("admin", pw.as_str());
     // What the private member and the public one have of one name.
     for (r, v) in [("nsec", "5.0.0"), ("npub", "1.0.0")] {
-        let tgz = format!("hello {v}").into_bytes();
-        let doc = json!({
-            "name": "hello",
-            "versions": {v: {"name": "hello", "version": v}},
-            "dist-tags": {"latest": v},
-            "_attachments": {format!("hello-{v}.tgz"): {"data": b64(&tgz), "length": tgz.len()}},
-        });
-        let r = c
-            .put(s.url(&format!("/{r}/hello")))
-            .basic_auth(admin.0, Some(admin.1))
-            .json(&doc)
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201, "{}", r.text().unwrap());
+        let p = npm_publish(&s, r, v, admin);
+        assert_eq!(p.status, 201, "{r}: {}", p.body);
     }
     let jar = "com/acme/x/1.0/x-1.0.jar";
     for (p, body) in [
@@ -1388,29 +851,10 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
         ("/fsec/a.txt".to_string(), "private a"),
         ("/fpub/a.txt".to_string(), "public a"),
     ] {
-        let r = c
-            .put(s.url(&p))
-            .basic_auth(admin.0, Some(admin.1))
-            .body(body)
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201, "{p}");
+        assert_eq!(put_with(&s.url(&p), admin, body).0, 201, "{p}");
     }
-    let tok = s
-        .cli(&["token", "create", "push", "--repos", "osec", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let reg = Reg {
-        c: reqwest::blocking::Client::new(),
-        base: s.url(""),
-        tok: Some(&tok),
-        host: None,
-    };
-    let config = reg.blob("osec/app", b"{}");
-    let layer = reg.blob("osec/app", b"private layer");
-    let image = image_manifest(&config, &[(&layer, 13)], None);
-    assert_eq!(reg.manifest("osec/app", "1", OCI_M, &image).0, 201);
+    let tok = s.mktoken("push --repos osec --write");
+    let (image, _, _) = Reg::of(&s, Some(&tok)).push_image("osec/app", "1", b"private layer");
     let gr = Some(("gr", "gr-password"));
     let dev = Some(("dev", "dev-password"));
     for (f, x) in formats {
@@ -1432,11 +876,8 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
         // Asked to log in as at a private group, with its challenge.
         let anon = answered(&s, M::GET, &path, None, Some(OCI_M));
         let theirs = answered(&s, M::GET, &private, None, Some(OCI_M));
-        assert_eq!(
-            (anon.0, anon.1.is_some()),
-            (401, true),
-            "{f} {path} anonymously: {anon:?}"
-        );
+        let got = (anon.0, anon.1.is_some());
+        assert_eq!(got, (401, true), "{f} {path} anonymously: {anon:?}");
         assert_eq!((&anon.0, &anon.1), (&theirs.0, &theirs.1), "{f} {path}");
         // Not there to one who logged in without a role on it.
         let by_dev = answered(&s, M::GET, &path, dev, Some(OCI_M));
@@ -1449,11 +890,8 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
             assert_eq!(b.0, 404, "{badge} {who:?}: {b:?}");
         }
         let b = answered(&s, M::GET, &badge, gr, None);
-        assert_eq!(
-            (b.0, b.2.as_str()),
-            (200, "private, no-cache"),
-            "{badge}: {b:?}"
-        );
+        let got = (b.0, b.2.as_str());
+        assert_eq!(got, (200, "private, no-cache"), "{badge}: {b:?}");
         // The API, as of a private repository; gr reads.
         let api = format!("/api/v1/repos/{x}mix");
         assert_eq!(answered(&s, M::GET, &api, None, None).0, 401, "{api}");
@@ -1464,24 +902,20 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
         let status = format!("{api}/status");
         let (st, _, _, _, body) = answered(&s, M::GET, &status, gr, None);
         let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            (st, &v["visibility"]),
-            (200, &json!("private")),
-            "{status}: {body}"
-        );
+        let got = (st, &v["visibility"]);
+        assert_eq!(got, (200, &json!("private")), "{status}: {body}");
     }
     // gr reads the private member through the group, first as it is
-    // listed; the answers are kept from shared caches.
+    // listed; the answers are asked for again each time (a rollback may
+    // change them) and kept from shared caches.
     for (path, want) in [
         (format!("/mmix/{jar}"), "PRIVATE-BUILD"),
         ("/fmix/a.txt".to_string(), "private a"),
     ] {
         let (st, _, cache, vary, body) = answered(&s, M::GET, &path, gr, None);
         assert_eq!((st, body.as_str()), (200, want), "{path}");
-        assert!(
-            cache.contains("private") && vary.contains("Authorization"),
-            "{path}: {cache} {vary}"
-        );
+        assert_eq!(cache, "private, no-cache", "{path}");
+        assert!(vary.contains("Authorization"), "{path}: {vary}");
     }
     let (st, _, cache, _, body) = answered(&s, M::GET, "/nmix/hello", gr, None);
     let v: Value = serde_json::from_str(&body).unwrap();
@@ -1512,50 +946,30 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
     );
 }
 
-/// A member's visibility=private is never refused: its groups are effectively
-/// private at once, and public again with it. A public group of public
-/// members is read by anyone, its answers kept by shared caches; once a
-/// member is made private, an anonymous caller is asked to log in (cargo
-/// to send its token) and a reader of the group is answered alone.
+/// A member's visibility=private is never refused: its groups are
+/// effectively private at once, and public again with it. A public
+/// group of public members is read by anyone, its answers kept by
+/// shared caches and alike to every caller; once a member is made
+/// private, an anonymous caller is asked to log in (cargo to send its
+/// token) and a reader of the group is answered alone.
 #[test]
 fn effective_public_ends_when_a_member_turns_private() {
-    use reqwest::Method as M;
     let s = Server::start();
     s.cli_in(&["user", "add", "gr", "--password-stdin"], "gr-password")
         .unwrap();
     let formats = [("maven", "m"), ("cargo", "c"), ("npm", "n")];
     for (f, x) in formats {
-        for r in ["one", "two"] {
-            let name = format!("{x}{r}");
-            s.cli(&["repo", "create", &name, "-f", f, "-s", "visibility=public"])
-                .unwrap();
-        }
-        let (g, members) = (format!("{x}g"), format!("members={x}one,{x}two"));
-        s.cli(&[
-            "repo",
-            "create",
-            &g,
-            "-f",
-            f,
-            "-k",
-            "group",
-            "-s",
-            &members,
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-        s.cli(&["grant", "set", &g, "user:gr", "read"]).unwrap();
+        s.mkrepo(&format!("{x}one -f {f} -s visibility=public"));
+        s.mkrepo(&format!("{x}two -f {f} -s visibility=public"));
+        let group = format!("-f {f} -k group -s members={x}one,{x}two");
+        s.mkrepo(&format!("{x}g {group} -s visibility=public"));
+        s.cli(&["grant", "set", &format!("{x}g"), "user:gr", "read"])
+            .unwrap();
     }
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let pw = admin_password(&s);
     let jar = "com/acme/x/1.0/x-1.0.jar";
-    let r = reqwest::blocking::Client::new()
-        .put(s.url(&format!("/mtwo/{jar}")))
-        .basic_auth("admin", Some(pw.trim()))
-        .body("hello")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
+    let (st, out) = put_with(&s.url(&format!("/mtwo/{jar}")), ("admin", &pw), "hello");
+    assert_eq!(st, 201, "{out}");
     let (jar, badge) = (
         format!("/mg/{jar}"),
         "/.well-known/pkgpod/badges/mg/status.svg",
@@ -1568,8 +982,8 @@ fn effective_public_ends_when_a_member_turns_private() {
     };
     let open = || {
         let r = answered(&s, M::GET, &jar, None, None);
-        assert_eq!((r.0, r.4.as_str()), (200, "hello"), "{r:?}");
-        assert!(!r.2.contains("private"), "shared: {r:?}");
+        let got = (r.0, r.4.as_str(), r.2.as_str(), r.3.as_str());
+        assert_eq!(got, (200, "hello", "no-cache", ""), "shared: {r:?}");
         let b = answered(&s, M::GET, badge, None, None);
         assert_eq!((b.0, b.2.as_str()), (200, "no-cache"), "{b:?}");
         assert_eq!(config(None), (200, json!(false)));
@@ -1591,10 +1005,8 @@ fn effective_public_ends_when_a_member_turns_private() {
     assert_eq!((n.0, n.1.is_some()), (401, true), "{n:?}");
     let r = answered(&s, M::GET, &jar, gr, None);
     assert_eq!((r.0, r.4.as_str()), (200, "hello"), "{r:?}");
-    assert!(
-        r.2.contains("private") && r.3.contains("Authorization"),
-        "{r:?}"
-    );
+    let mine = r.2.contains("private") && r.3.contains("Authorization");
+    assert!(mine, "{r:?}");
     for (_, x) in formats {
         s.cli(&["repo", "set", &format!("{x}one"), "visibility=public"])
             .unwrap();
@@ -1622,80 +1034,31 @@ fn group_answers_are_revalidated() {
             (format!("/{dir}/lib-1.0.jar"), b"UPSTREAM-JAR".to_vec()),
         ],
     );
-    s.cli(&[
-        "repo",
-        "create",
-        "mh",
-        "-f",
-        "maven",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "mp",
-        "-f",
-        "maven",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream=http://127.0.0.1:{port}/"),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "mg",
-        "-f",
-        "maven",
-        "-k",
-        "group",
-        "-s",
-        "members=mh,mp",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let c = reqwest::blocking::Client::new();
-    let fetch = |path: &str, inm: Option<&str>| {
-        let mut r = c.get(s.url(path));
-        if let Some(e) = inm {
-            r = r.header("if-none-match", e);
-        }
-        seen(r.send().unwrap())
-    };
+    s.mkrepo("mh -f maven -s visibility=public");
+    let upstream = format!("upstream=http://127.0.0.1:{port}/");
+    s.mkrepo(&format!(
+        "mp -f maven -k proxy -s {upstream} -s visibility=public"
+    ));
+    s.mkrepo("mg -f maven -k group -s members=mh,mp -s visibility=public");
     let jar = format!("/mg/{dir}/lib-1.0.jar");
-    let first = fetch(&jar, None);
-    assert_eq!(
-        (first.status, first.body.as_str(), first.cache.as_str()),
-        (200, "UPSTREAM-JAR", "no-cache")
-    );
-    let r = fetch(&jar, Some(&first.etag));
+    let first = fetch(&s, &jar, None, None);
+    let got = (first.status, first.body.as_str(), first.cache.as_str());
+    assert_eq!(got, (200, "UPSTREAM-JAR", "no-cache"));
+    let r = fetch(&s, &jar, None, Some(&first.etag));
     assert_eq!((r.status, r.cache.as_str()), (304, "no-cache"));
     // The proxy alone keeps it: what its upstream released stays.
-    let r = fetch(&format!("/mp/{dir}/lib-1.0.jar"), None);
-    assert_eq!((r.status, r.cache.as_str()), (200, "public, max-age=3600"));
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let r = fetch(&s, &format!("/mp/{dir}/lib-1.0.jar"), None, None);
+    assert_eq!((r.status, r.cache.as_str()), (200, HOUR));
+    let pw = admin_password(&s);
     let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.lib</groupId>\
                <artifactId>lib</artifactId><version>1.0</version></project>";
     for (file, body) in [("lib-1.0.pom", pom), ("lib-1.0.jar", "INTERNAL-JAR")] {
-        let r = c
-            .put(s.url(&format!("/mh/{dir}/{file}")))
-            .basic_auth("admin", Some(pw.trim()))
-            .body(body)
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201, "{file}");
+        let at = s.url(&format!("/mh/{dir}/{file}"));
+        assert_eq!(put_with(&at, ("admin", &pw), body).0, 201, "{file}");
     }
-    let r = fetch(&jar, Some(&first.etag));
-    assert_eq!(
-        (r.status, r.body.as_str(), r.cache.as_str()),
-        (200, "INTERNAL-JAR", "no-cache")
-    );
+    let r = fetch(&s, &jar, None, Some(&first.etag));
+    let got = (r.status, r.body.as_str(), r.cache.as_str());
+    assert_eq!(got, (200, "INTERNAL-JAR", "no-cache"));
     assert_ne!(r.etag, first.etag);
 }
 
@@ -1705,44 +1068,21 @@ fn group_answers_are_revalidated() {
 #[test]
 fn hosted_package_files_are_revalidated() {
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "cpp",
-        "-f",
-        "conan",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "cpp", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    s.mkrepo("cpp -f conan -s visibility=public");
+    let tok = s.mktoken("ci --repos cpp --write");
     let c = reqwest::blocking::Client::new();
     let rev = "/cpp/v2/conans/hello/1.0/_/_/revisions/0123abcd/files";
     for (file, body) in [
         ("conanfile.py", "from conan import ConanFile\n"),
         ("conanmanifest.txt", "1\n"),
     ] {
-        let r = c
-            .put(s.url(&format!("{rev}/{file}")))
-            .bearer_auth(&tok)
-            .body(body)
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201, "{file}");
+        let r = c.put(s.url(&format!("{rev}/{file}"))).bearer_auth(&tok);
+        assert_eq!(r.body(body).send().unwrap().status(), 201, "{file}");
     }
-    let file = s.url(&format!("{rev}/conanfile.py"));
-    let r = seen(c.get(&file).send().unwrap());
+    let file = format!("{rev}/conanfile.py");
+    let r = fetch(&s, &file, None, None);
     assert_eq!((r.status, r.cache.as_str()), (200, "no-cache"));
-    let r = c
-        .get(&file)
-        .header("if-none-match", &r.etag)
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 304);
+    assert_eq!(fetch(&s, &file, None, Some(&r.etag)).status, 304);
 }
 
 /// Conditional requests as caches in front send them (a CDN that
@@ -1751,84 +1091,48 @@ fn hosted_package_files_are_revalidated() {
 #[test]
 fn weak_validators_redirects_and_lost_files() {
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "f",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let up = s.dir.path().join("up");
-    std::fs::create_dir_all(&up).unwrap();
-    std::fs::write(up.join("t.txt"), "lost soon").unwrap();
-    s.cli(&[
-        "upload",
-        "f",
-        up.join("t.txt").to_str().unwrap(),
-        "-s",
-        "path=tools/",
-    ])
-    .unwrap();
-    let c = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let fetch = |path: &str, inm: Option<&str>| {
-        let mut r = c.get(s.url(path));
-        if let Some(e) = inm {
-            r = r.header("if-none-match", e);
-        }
-        seen(r.send().unwrap())
-    };
-    let etag = fetch("/f/tools/t.txt", None).etag;
+    s.mkrepo("f -f files -s visibility=public");
+    s.upload_text("f", "tools/t.txt", "lost soon");
+    let t = "/f/tools/t.txt";
+    let etag = fetch(&s, t, None, None).etag;
     assert!(etag.starts_with('"'), "{etag}");
     for inm in [format!("W/{etag}"), format!("\"other\", W/{etag}")] {
-        assert_eq!(fetch("/f/tools/t.txt", Some(&inm)).status, 304, "{inm}");
+        assert_eq!(fetch(&s, t, None, Some(&inm)).status, 304, "{inm}");
     }
     // A 304 says how long to keep the file as the 200 does (a cache in
     // front takes that in place of what it kept), with no body, nor
     // that body's type and length.
-    let r = c
-        .get(s.url("/f/tools/t.txt"))
-        .header("if-none-match", &etag)
-        .send()
-        .unwrap();
+    let r = reqwest::blocking::Client::new().get(s.url(t));
+    let r = r.header("if-none-match", &etag).send().unwrap();
     assert_eq!(r.status().as_u16(), 304);
     assert_eq!(r.headers()["cache-control"], "no-cache");
     for h in ["content-type", "content-length"] {
         assert!(r.headers().get(h).is_none(), "{h}: {:?}", r.headers());
     }
-    assert_eq!(fetch("/f/tools/t.txt", Some("W/\"other\"")).status, 200);
+    assert_eq!(fetch(&s, t, None, Some("W/\"other\"")).status, 200);
     let badge = "/.well-known/pkgpod/badges/f/status.svg";
-    let etag = fetch(badge, None).etag;
-    assert_eq!(fetch(badge, Some(&format!("W/{etag}"))).status, 304);
+    let etag = fetch(&s, badge, None, None).etag;
+    let weak = format!("W/{etag}");
+    assert_eq!(fetch(&s, badge, None, Some(&weak)).status, 304);
     // A path beginning with // redirects within this host.
-    let r = fetch("//f/tools", None);
-    assert_eq!(r.status, 308);
-    assert_eq!(r.location, "/f/tools/");
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let r = seen(c.get(s.url("//f/tools")).send().unwrap());
+    assert_eq!((r.status, r.location.as_str()), (308, "/f/tools/"));
     // The store lost the file: an error, logged, that no cache keeps;
     // not the 404 of a path that never was.
-    let h = pkgpod_deb::hash::hash_bytes(b"lost soon").sha256;
-    std::fs::remove_file(
-        s.dir
-            .path()
-            .join(format!("data/storages/main/store/{}/{h}", &h[..2])),
-    )
-    .unwrap();
-    let r = fetch("/f/tools/t.txt", None);
-    assert_eq!(r.status, 500);
-    assert_eq!(r.cache, "no-store");
-    let l = s
-        .cli(&[
-            "logs",
-            "--level",
-            "error",
-            "--grep",
-            "missing from the store",
-        ])
-        .unwrap();
+    lose(&s, b"lost soon");
+    let r = fetch(&s, t, None, None);
+    assert_eq!((r.status, r.cache.as_str()), (500, "no-store"));
+    let grep = [
+        "logs",
+        "--level",
+        "error",
+        "--grep",
+        "missing from the store",
+    ];
+    let l = s.cli(&grep).unwrap();
     assert!(l.contains("tools/t.txt"), "{l}");
 }
