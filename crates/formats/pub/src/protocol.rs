@@ -123,7 +123,10 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             reply(StatusCode::OK, json!({"success": {"message": m}}))
         }
         (m, ["api", "packages", name]) if *m == Method::GET || *m == Method::HEAD => {
-            let vs = versions(&app, &a, name).await;
+            let vs = match versions(&app, &a, name).await {
+                Ok(vs) => vs,
+                Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
             if vs.is_empty() {
                 return error(StatusCode::NOT_FOUND, format!("package {name} not found"));
             }
@@ -163,17 +166,19 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     }
 }
 
-/// The versions of `name`: (version, sha256, metadata).
+/// The versions of `name`: (version, sha256, metadata); none for a name
+/// that is not a package's. A tree that cannot be read is an error, not
+/// a package without versions.
 async fn versions(
     app: &Arc<dyn Host>,
     a: &Ask,
     name: &str,
-) -> Vec<(String, pkgpod_base::Digest, Value)> {
+) -> Result<Vec<(String, pkgpod_base::Digest, Value)>, String> {
     let Some(v) = a.version.clone() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if crate::check_name(name).is_err() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let (app2, name) = (app.clone(), name.to_string());
     tokio::task::spawn_blocking(move || {
@@ -182,7 +187,7 @@ async fn versions(
             .engine()
             .objects()
             .walk(&v.root, &name)
-            .unwrap_or_default()
+            .map_err(|e| e.to_string())?
         {
             if let Entry::Blob { sha256, meta, .. } = e
                 && let Some(ver) = meta.get("version").and_then(Value::as_str)
@@ -190,10 +195,10 @@ async fn versions(
                 out.insert(ver.to_string(), (sha256, meta.clone()));
             }
         }
-        out.into_iter().map(|(v, (d, m))| (v, d, m)).collect()
+        Ok(out.into_iter().map(|(v, (d, m))| (v, d, m)).collect())
     })
     .await
-    .unwrap_or_default()
+    .map_err(|e| e.to_string())?
 }
 
 async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
@@ -225,7 +230,12 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
             .upload(&r, &up, &json!({}), &actor)
-            .inspect(|o| app2.audit_in(&actor, "publish", &r, &o.summary))
+            // The same archive again changes nothing: no row.
+            .inspect(|o| {
+                if o.version.is_some() {
+                    app2.audit_in(&actor, "publish", &r, &o.summary);
+                }
+            })
     })
     .await;
     // Errors too are told at the finalizing URL, where dart pub reads

@@ -86,7 +86,8 @@ A version is published once: another archive for it is refused
 ### pkgpod upload and the API
 
 The archive is the package's directory as a `.tar.gz`, `pubspec.yaml`
-at its top; name and version come from it. At most 100 MiB.
+(at most 1 MiB) at its top; name and version come from it. At most
+100 MiB. It is read to its end: an archive cut short is refused.
 
 ```sh
 pkgpod upload dartpkgs hello_pk-1.0.0.tar.gz

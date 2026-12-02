@@ -77,46 +77,52 @@ fn yaml_json(y: &Yaml) -> Value {
     }
 }
 
-/// Reads an archive's pubspec.yaml: its name and version (semver).
+/// Reads an archive's pubspec.yaml: its name and version (semver). The
+/// archive is read to its end, so one cut short anywhere (in the
+/// pubspec, past it, or in the gzip stream) is refused, not taken in and
+/// served cut; a pubspec over its limit is refused, not read cut.
 pub fn read_archive(data: &[u8]) -> Result<(String, String, Value)> {
+    let bad = |e: std::io::Error| invalid(format!("the archive: {e}"));
     let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(data));
-    for f in ar
-        .entries()
-        .map_err(|e| invalid(format!("the archive: {e}")))?
-    {
-        let mut f = f.map_err(|e| invalid(format!("the archive: {e}")))?;
-        let p = f
-            .path()
-            .map_err(|e| invalid(format!("the archive: {e}")))?
-            .to_string_lossy()
-            .into_owned();
-        if p == "pubspec.yaml" || p == "./pubspec.yaml" {
-            let mut text = String::new();
+    let mut text = None;
+    for f in ar.entries().map_err(bad)? {
+        let mut f = f.map_err(bad)?;
+        let p = f.path().map_err(bad)?.to_string_lossy().into_owned();
+        if text.is_none() && (p == "pubspec.yaml" || p == "./pubspec.yaml") {
+            if f.size() > MAX_PUBSPEC {
+                return Err(invalid("its pubspec.yaml is over 1 MiB"));
+            }
+            let mut t = String::new();
             f.by_ref()
                 .take(MAX_PUBSPEC)
-                .read_to_string(&mut text)
+                .read_to_string(&mut t)
                 .map_err(|e| invalid(format!("its pubspec.yaml: {e}")))?;
-            // Aliases may stand for at most as much as the file may hold.
-            let docs = pkgpod_base::yaml::load(&text, MAX_PUBSPEC)
-                .map_err(|e| invalid(format!("its pubspec.yaml: {e}")))?;
-            let spec = docs.first().map(yaml_json).unwrap_or(Value::Null);
-            let name = spec
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            check_name(&name)?;
-            let version = match spec.get("version") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Number(n)) => n.to_string(),
-                _ => return Err(invalid("its pubspec.yaml has no version")),
-            };
-            semver::Version::parse(&version)
-                .map_err(|e| invalid(format!("version {version:?}: {e}")))?;
-            return Ok((name, version, spec));
+            if t.len() as u64 != f.size() {
+                return Err(invalid("its pubspec.yaml is cut short"));
+            }
+            text = Some(t);
         }
     }
-    Err(invalid("the archive has no pubspec.yaml at its top"))
+    // The rest of the gzip stream, and its trailer checked.
+    std::io::copy(&mut ar.into_inner(), &mut std::io::sink()).map_err(bad)?;
+    let text = text.ok_or_else(|| invalid("the archive has no pubspec.yaml at its top"))?;
+    // Aliases may stand for at most as much as the file may hold.
+    let docs = pkgpod_base::yaml::load(&text, MAX_PUBSPEC)
+        .map_err(|e| invalid(format!("its pubspec.yaml: {e}")))?;
+    let spec = docs.first().map(yaml_json).unwrap_or(Value::Null);
+    let name = spec
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    check_name(&name)?;
+    let version = match spec.get("version") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => return Err(invalid("its pubspec.yaml has no version")),
+    };
+    semver::Version::parse(&version).map_err(|e| invalid(format!("version {version:?}: {e}")))?;
+    Ok((name, version, spec))
 }
 
 /// A version as `api/packages/<package>` lists it.
@@ -320,6 +326,48 @@ mod tests {
         );
         assert_eq!(doc["latest"]["version"], "1.0.0", "release, not retracted");
         assert_eq!(doc["versions"][2]["version"], "2.0.0-beta");
+    }
+
+    /// An archive cut short (in its pubspec, past it, or in its gzip
+    /// stream) is refused, not taken in and served cut; so is a pubspec
+    /// over its limit, not read cut to it.
+    #[test]
+    fn pub_bug_cut_archives_and_big_pubspecs_are_refused() {
+        let gz = |tar: &[u8]| {
+            let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut z, tar).unwrap();
+            z.finish().unwrap()
+        };
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, data) in [
+            ("pubspec.yaml", &b"name: hello_pk\nversion: 1.0.0\n"[..]),
+            ("lib/hello.dart", &[b'x'; 4096][..]),
+        ] {
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, name, data).unwrap();
+        }
+        let tar = b.into_inner().unwrap();
+        let whole = gz(&tar);
+        assert!(read_archive(&whole).is_ok());
+        // The gzip stream cut: in its trailer, or before it.
+        for cut in [4, 8, 12, whole.len() / 2] {
+            assert!(read_archive(&whole[..whole.len() - cut]).is_err(), "{cut}");
+        }
+        // The tar cut past the pubspec, in the next file, gzipped whole.
+        assert!(read_archive(&gz(&tar[..2048])).is_err());
+        // The tar cut inside the pubspec.
+        let e = read_archive(&gz(&tar[..512 + 20])).unwrap_err();
+        assert_eq!(e.to_string(), "its pubspec.yaml is cut short");
+        // Over the limit, though its name and version come first.
+        let big = format!(
+            "name: big_pk\nversion: 1.0.0\ndescription: {}\n",
+            "d".repeat(1 << 20)
+        );
+        let e = read_archive(&archive(&big)).unwrap_err();
+        assert_eq!(e.to_string(), "its pubspec.yaml is over 1 MiB");
     }
 
     #[test]

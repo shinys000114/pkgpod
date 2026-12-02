@@ -29681,6 +29681,123 @@ fn cran_packages_with_r() {
     assert!(ok && out.contains("hellopk 1.0"), "{out}");
 }
 
+/// The audit rows of `action` on `target`: their details.
+fn audited_rows(s: &Server, target: &str, action: &str) -> Vec<String> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let name = format!(
+        "audit-reader-{}",
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let admin = s
+        .cli(&["token", "create", &name, "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let rows: Value = reqwest::blocking::Client::new()
+        .get(format!("{}/api/v1/audit", s.api))
+        .bearer_auth(&admin)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["target"] == target && r["action"] == action)
+        .map(|r| r["detail"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// A multipart form of one file field, as clients post an archive:
+/// (Content-Type, body).
+fn form_of(field: &str, data: &[u8]) -> (String, Vec<u8>) {
+    let b = "pkgpodformboundary";
+    let mut body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"a.tar.gz\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={b}"), body)
+}
+
+/// pub: an archive cut past its pubspec.yaml is refused, not published
+/// and served cut; the same archive again changes nothing and writes no
+/// audit row.
+#[test]
+fn pub_bug_cut_archive_refused_same_archive_not_audited() {
+    if !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&["repo", "create", "dart", "-f", "pub"]).unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "dart", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let work = s.dir.path().join("pubcut");
+    let archive = |ver: &str| {
+        let d = work.join(ver);
+        std::fs::create_dir_all(d.join("lib")).unwrap();
+        std::fs::write(
+            d.join("pubspec.yaml"),
+            format!("name: hello_pk\nversion: {ver}\n"),
+        )
+        .unwrap();
+        let text: String = (0..4000).map(|i| format!("// line {i}\n")).collect();
+        std::fs::write(d.join("lib/hello_pk.dart"), text).unwrap();
+        let out = work.join(format!("{ver}.tar.gz"));
+        let ok = Command::new("tar")
+            .arg("czf")
+            .arg(&out)
+            .args(["pubspec.yaml", "lib"])
+            .current_dir(&d)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        std::fs::read(out).unwrap()
+    };
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    // The finalizing URL's query, which says how the upload went.
+    let publish = |data: &[u8]| {
+        let (ct, body) = form_of("file", data);
+        let r = c
+            .post(s.url("/dart/api/packages/versions/upload"))
+            .bearer_auth(&tok)
+            .header("content-type", ct)
+            .body(body)
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 204);
+        let at = r.headers()["location"].to_str().unwrap().to_string();
+        at.split_once('?').unwrap().1.to_string()
+    };
+    let one = archive("1.0.0");
+    assert!(publish(&one).starts_with("message=Successfully"));
+    assert!(publish(&one).contains("already%20there"));
+    let rows = audited_rows(&s, "dart", "publish");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    // Cut in its gzip stream past the pubspec, and cut at its trailer.
+    let two = archive("1.1.0");
+    for cut in [&two[..two.len() / 2], &two[..two.len() - 4]] {
+        let q = publish(cut);
+        assert!(q.starts_with("error="), "{q}");
+    }
+    let doc: Value = c
+        .get(s.url("/dart/api/packages/hello_pk"))
+        .bearer_auth(&tok)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(doc["versions"].as_array().unwrap().len(), 1, "{doc}");
+}
+
 const DART_IMAGE: &str = "dart:stable";
 
 #[test]
