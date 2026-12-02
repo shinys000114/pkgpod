@@ -31,8 +31,7 @@ fn versioned(mut r: Response) -> Response {
 
 fn reply(st: StatusCode, v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(st, &v);
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    pkgpod_proto::cache::set(r.headers_mut(), pkgpod_proto::cache::Class::Answer, st);
     versioned(r)
 }
 

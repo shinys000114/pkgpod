@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use http::{HeaderValue, StatusCode, header};
+use http::StatusCode;
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
 use pkgpod_proto::Need;
@@ -31,8 +31,11 @@ pub const ROUTE: Route = Route::new(Need::READ)
 
 fn reply(v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(StatusCode::OK, &v);
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    pkgpod_proto::cache::set(
+        r.headers_mut(),
+        pkgpod_proto::cache::Class::Index,
+        StatusCode::OK,
+    );
     r
 }
 

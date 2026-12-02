@@ -136,8 +136,11 @@ impl Refuse for Refusals {
 
 fn reply(v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(StatusCode::OK, &v);
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    pkgpod_proto::cache::set(
+        r.headers_mut(),
+        pkgpod_proto::cache::Class::Index,
+        StatusCode::OK,
+    );
     r
 }
 

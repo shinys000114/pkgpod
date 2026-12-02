@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use futures_util::StreamExt;
-use http::{HeaderValue, Method, StatusCode, header};
+use http::{Method, StatusCode};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Upload, Version};
 use pkgpod_proto::body::{self, Body, Request, Response};
@@ -29,8 +29,7 @@ use serde_json::{Value, json};
 
 fn reply(st: StatusCode, v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(st, &v);
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    pkgpod_proto::cache::set(r.headers_mut(), pkgpod_proto::cache::Class::Answer, st);
     r
 }
 
@@ -438,6 +437,7 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::header;
 
     #[test]
     fn base64_in_pieces() {

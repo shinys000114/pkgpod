@@ -330,7 +330,7 @@ pub async fn index_page(
     };
     let h = resp.headers_mut();
     // A new upload shows at once; the ETag makes revalidating cheap.
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    pkgpod_proto::cache::set(h, pkgpod_proto::cache::Class::Index, StatusCode::OK);
     h.insert(header::VARY, HeaderValue::from_static("Accept"));
     if let Ok(v) = HeaderValue::from_str(&etag) {
         h.insert(header::ETAG, v);

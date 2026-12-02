@@ -32,6 +32,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Ve
 use axum::response::{IntoResponse, Response};
 use pkgpod_engine::Kind;
 use pkgpod_proto::Visibility;
+use pkgpod_proto::cache::{self, Class};
 use pkgpod_proto::rules::{GroupAsk, GroupRules, Own};
 use serde_json::Value;
 
@@ -244,7 +245,8 @@ fn revalidated(mut r: Response) -> Response {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("max-age") && !v.contains("immutable"));
     if kept {
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        let st = r.status();
+        cache::set(r.headers_mut(), Class::Stored, st);
     }
     r
 }
@@ -273,8 +275,7 @@ fn note(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
 /// search's is (a publish to a member changes it).
 fn search_answer(body: Value) -> Response {
     let mut r = axum::Json(body).into_response();
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    cache::set(r.headers_mut(), Class::Index, StatusCode::OK);
     r
 }
 
@@ -733,7 +734,7 @@ fn tag_of(body: &[u8], h: &HeaderMap) -> (String, bool) {
 /// `r`, a document a group builds or its 304, revalidated by `etag`.
 fn tagged(mut r: Response, etag: &str) -> Response {
     let hd = r.headers_mut();
-    hd.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    cache::set(hd, Class::Index, StatusCode::OK);
     if let Ok(v) = HeaderValue::from_str(etag) {
         hd.insert(header::ETAG, v);
     }

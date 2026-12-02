@@ -391,7 +391,6 @@ pub async fn index(
     let mut r = (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
             (header::CONTENT_SECURITY_POLICY, crate::serving::LISTING_CSP),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
@@ -404,6 +403,12 @@ pub async fn index(
         .into_response();
     r.headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    // Made per request, of what the repositories are now.
+    pkgpod_proto::cache::set(
+        r.headers_mut(),
+        pkgpod_proto::cache::Class::Index,
+        StatusCode::OK,
+    );
     // The list is of what the caller may read: another caller asking
     // for the same URL gets another one, so a cache in between keeps
     // it for no one else, whoever asked.

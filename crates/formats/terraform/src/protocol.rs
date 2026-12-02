@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use http::{HeaderValue, StatusCode, header};
+use http::{HeaderValue, StatusCode};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
 use pkgpod_proto::Need;
@@ -44,8 +44,7 @@ pub trait Host: pkgpod_proto::host::Host {
 
 fn reply(st: StatusCode, v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(st, &v);
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    pkgpod_proto::cache::set(r.headers_mut(), pkgpod_proto::cache::Class::Answer, st);
     r
 }
 

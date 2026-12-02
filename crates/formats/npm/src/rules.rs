@@ -101,7 +101,7 @@ fn tags_reply(t: &Value) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    pkgpod_proto::cache::set(h, pkgpod_proto::cache::Class::Index, http::StatusCode::OK);
     r
 }
 

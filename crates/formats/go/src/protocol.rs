@@ -50,7 +50,7 @@ fn text(req: &Request, ctype: &'static str, body: String) -> Response {
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    pkgpod_proto::cache::set(h, pkgpod_proto::cache::Class::Index, StatusCode::OK);
     r
 }
 

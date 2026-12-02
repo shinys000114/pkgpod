@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use crate::{VersionMeta, index_file, version_path};
-use http::{HeaderValue, Method, StatusCode, header};
+use http::{Method, StatusCode};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{Kind, RepoInfo, Version};
 use pkgpod_proto::body::{self, Request, Response};
@@ -23,8 +23,7 @@ use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
 
 fn reply(st: StatusCode, v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(st, &v);
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    pkgpod_proto::cache::set(r.headers_mut(), pkgpod_proto::cache::Class::Answer, st);
     r
 }
 
@@ -237,36 +236,10 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
     }
 }
 
-/// A generated text with an ETag of its content, revalidated: a 304 to
-/// an If-None-Match that names it, with the ETag and Cache-Control the
-/// text has (a cache takes a 304's in place of what it kept).
+/// A generated text with an ETag of its content, revalidated: an
+/// index document ([`pkgpod_proto::reply::document`]).
 fn text(req: &Request, ctype: &'static str, body: String) -> Response {
-    let etag = format!("\"{}\"", pkgpod_base::Digest::of(body.as_bytes()).hex());
-    let fresh = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|x| x.to_str().ok())
-        .is_some_and(|x| pkgpod_proto::cache::inm_matches(x, &etag));
-    let mut resp = if fresh {
-        pkgpod_proto::reply::status(StatusCode::NOT_MODIFIED)
-    } else {
-        let len = body.len();
-        let mut r = Response::new(if req.method() == Method::HEAD {
-            body::empty()
-        } else {
-            body::full(body)
-        });
-        let h = r.headers_mut();
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
-        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        r
-    };
-    let h = resp.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Ok(e) = HeaderValue::from_str(&etag) {
-        h.insert(header::ETAG, e);
-    }
-    resp
+    pkgpod_proto::reply::document(req.headers(), req.method() == Method::HEAD, ctype, body)
 }
 
 async fn publish(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
@@ -406,6 +379,7 @@ async fn search(app: &Arc<dyn Host>, a: &Ask, query: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::header;
 
     /// A search's page is cut as crates.io cuts it: `per_page` hits (10
     /// if not given, 1 to 100) from `page` (1 if not given, not a number

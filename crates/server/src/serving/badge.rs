@@ -181,14 +181,7 @@ pub fn serve(
     // Asked again every time, answered 304 while it says the same: a CDN
     // in front would otherwise keep (and stretch) a lifetime, and a badge
     // show a state hours old.
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(if public {
-            "no-cache"
-        } else {
-            "private, no-cache"
-        }),
-    );
+    pkgpod_proto::cache::set(h, pkgpod_proto::cache::Class::Index, StatusCode::OK);
     let etag = format!(
         "\"{}\"",
         &pkgpod_base::Digest::of(svg_bytes.as_bytes()).hex()[..32]
@@ -197,6 +190,9 @@ pub fn serve(
         h.insert(header::ETAG, v);
     }
     crate::serving::sandbox(h);
+    if !public {
+        crate::serving::private(&mut resp);
+    }
     if if_none_match.is_some_and(|v| crate::serving::inm_matches(v, &etag)) {
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
         *resp.body_mut() = Body::empty();

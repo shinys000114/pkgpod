@@ -47,6 +47,7 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
 use pkgpod_proto::Visibility;
+use pkgpod_proto::cache::{self, Class};
 use pkgpod_proto::route::Label;
 
 use crate::auth::{Caller, Role};
@@ -1531,8 +1532,7 @@ async fn serve_tagged(
         // an answer to keep.
         tracing::error!("{rel}: {} is missing from the store", file.display());
         let mut r = status(StatusCode::INTERNAL_SERVER_ERROR);
-        r.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        cache::lost(r.headers_mut());
         return r;
     }
     let h = r.headers_mut();
@@ -2103,7 +2103,6 @@ pub(crate) fn listing(
     let mut r = (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
             // The page has no script; a note's HTML cannot add one.
             (header::CONTENT_SECURITY_POLICY, LISTING_CSP),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -2115,8 +2114,9 @@ pub(crate) fn listing(
         },
     )
         .into_response();
-    r.headers_mut()
-        .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    cache::set(h, Class::Index, StatusCode::OK);
     r
 }
 

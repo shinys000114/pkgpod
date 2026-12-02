@@ -994,9 +994,19 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let name = at.rel.last().cloned().unwrap_or_default();
     let mut resp = crate::serving::serve_blob(&file, &sha, &name, None, false, req).await;
     kept_type(&mut resp, &row);
-    if a.kind == CacheKind::Meta {
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    // Not over a lost file's no-store, nor another error's.
+    if a.kind == CacheKind::Meta
+        && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED)
+    {
+        let st = resp.status();
+        pkgpod_proto::cache::set(
+            resp.headers_mut(),
+            pkgpod_proto::cache::Class::Upstream {
+                meta: true,
+                file: "",
+            },
+            st,
+        );
     }
     if a.count {
         app.stats.named(counts, &resp, &r.name, &a.name, &a.version);
@@ -1739,7 +1749,15 @@ fn streamed_headers(hs: &mut axum::http::HeaderMap, length: Option<u64>, ct: &st
     {
         hs.insert(header::LAST_MODIFIED, v);
     }
-    hs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    // Not yet what is kept: revalidated, as metadata is.
+    pkgpod_proto::cache::set(
+        hs,
+        pkgpod_proto::cache::Class::Upstream {
+            meta: true,
+            file: "",
+        },
+        StatusCode::OK,
+    );
     crate::serving::sandbox(hs);
 }
 
