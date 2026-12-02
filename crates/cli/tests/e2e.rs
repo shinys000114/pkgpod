@@ -30333,6 +30333,55 @@ fn composer_one_version_however_spelt() {
     assert_eq!(beta[0]["version"], "1.0.0-beta1", "{p2}");
 }
 
+/// composer's packages.json and a package's p2 documents are made for
+/// each request: an ETag of what is sent, a 304 to an If-None-Match that
+/// names it, asked for again each time.
+#[test]
+fn composer_index_etag_revalidates() {
+    if !have("zip") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "php",
+        "-f",
+        "composer",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "php", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let work = s.dir.path().join("phpetag");
+    let d = work.join("hello");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("composer.json"), r#"{"name": "acme/hello"}"#).unwrap();
+    let ok = Command::new("zip")
+        .args(["-qr", "hello.zip", "hello"])
+        .current_dir(&work)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let c = reqwest::blocking::Client::new();
+    let r = c
+        .put(s.url("/php/upload?version=1.0.0"))
+        .basic_auth("token", Some(&tok))
+        .body(std::fs::read(work.join("hello.zip")).unwrap())
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    let mut wrong = Vec::new();
+    for path in ["/php/packages.json", "/php/p2/acme/hello.json"] {
+        wrong.extend(index_etag_wrongs(&c, &s.url(path), "application/json"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The files of `s`'s stores (blobs, and uploads being written), with
 /// their sizes: what a refused upload leaves as it was.
 fn store_files(s: &Server) -> Vec<(PathBuf, u64)> {

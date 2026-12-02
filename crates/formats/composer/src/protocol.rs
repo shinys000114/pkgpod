@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use http::StatusCode;
+use http::{Method, StatusCode};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
 use pkgpod_proto::Need;
@@ -29,14 +29,12 @@ pub const ROUTE: Route = Route::new(Need::READ)
     .label(Label::Leading)
     .words(Words::Server);
 
-fn reply(v: Value) -> Response {
-    let mut r = pkgpod_proto::reply::json(StatusCode::OK, &v);
-    pkgpod_proto::cache::set(
-        r.headers_mut(),
-        pkgpod_proto::cache::Class::Index,
-        StatusCode::OK,
-    );
-    r
+/// A document made for request `req` (packages.json, a package's
+/// versions): asked for again each time, with a strong ETag of its
+/// bytes, an If-None-Match that names it answered 304.
+fn reply(req: &Request, v: Value) -> Response {
+    let head = req.method() == Method::HEAD;
+    pkgpod_proto::reply::document(req.headers(), head, "application/json", v.to_string())
 }
 
 fn not_found() -> Response {
@@ -99,11 +97,12 @@ pub async fn read(
                 })
                 .collect();
             names.dedup();
-            reply(json!({
+            let doc = json!({
                 "packages": [],
                 "metadata-url": format!("{base}p2/%package%.json"),
                 "available-packages": names,
-            }))
+            });
+            reply(&req, doc)
         }
         ["p2", vendor, file] => {
             let (pkg, dev) = match file.strip_suffix("~dev.json") {
@@ -141,7 +140,7 @@ pub async fn read(
                 }
             }
             let list: Vec<Value> = by.into_values().rev().collect();
-            reply(json!({"packages": {name: list}}))
+            reply(&req, json!({"packages": {name: list}}))
         }
         ["files", vendor, pkg, file] => {
             let path = format!("{vendor}/{pkg}/{file}");

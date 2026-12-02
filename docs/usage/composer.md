@@ -4,7 +4,10 @@ A Composer repository serves PHP packages to composer: `packages.json`
 (with `metadata-url` and the package names), `p2/<vendor>/<package>.json`
 with every version, and the zips at
 `files/<vendor>/<package>/<version>.zip`. Packages are uploaded as
-zips, as `git archive` makes them from a tag.
+zips, as `git archive` makes them from a tag. `packages.json` and the
+`p2/` documents are made for each request and asked for again each time
+(`Cache-Control: no-cache`), with an ETag of what is sent: an
+`If-None-Match` that names it is answered 304.
 
 Repositories, versions, labels, tokens and rights are the same for every
 format: see [the common part](README.md). On this page the repository
