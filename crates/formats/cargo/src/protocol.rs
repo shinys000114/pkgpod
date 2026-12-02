@@ -19,7 +19,8 @@ use pkgpod_proto::body::{self, Request, Response};
 use pkgpod_proto::route::{Label, Route, unlabelled};
 use serde_json::{Value, json};
 
-use pkgpod_proto::{Caller, Need, Refusal, Refuse, Refused, Role};
+use pkgpod_proto::host::Writer;
+use pkgpod_proto::{Need, Refusal, Refuse, Refused, Role};
 
 fn reply(st: StatusCode, v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(st, &v);
@@ -102,8 +103,9 @@ pub struct Ask {
     pub rel: Vec<String>,
     /// The registry's URL as the request reached it, ending in `/`.
     pub base: String,
-    pub caller: Caller,
     pub role: Option<Role>,
+    /// What the request writes through.
+    pub writer: Writer,
 }
 
 pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
@@ -214,17 +216,14 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             if (method == Method::DELETE && *op == "yank")
                 || (method == Method::PUT && *op == "unyank") =>
         {
-            let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
+            let w = a.writer.clone();
             let (name, vers, yank) = (name.to_string(), vers.to_string(), *op == "yank");
+            // A version yanked (or unyanked) before changes nothing: no row.
             let res = tokio::task::spawn_blocking(move || {
-                app2.engine()
-                    .change(&r, &actor, |_, e| crate::Cargo::yank(e, &name, &vers, yank))
-                    // A version yanked (or unyanked) before changes nothing: no row.
-                    .inspect(|o| {
-                        if o.version.is_some() {
-                            app2.audit_in(&actor, "yank", &r, &o.summary);
-                        }
-                    })
+                w.change(
+                    "yank",
+                    Box::new(|_, e| crate::Cargo::yank(e, &name, &vers, yank)),
+                )
             })
             .await;
             match res {
@@ -257,27 +256,26 @@ async fn publish(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
             );
         }
     };
-    let (app2, r, actor) = (app.clone(), a.repo.clone(), a.caller.name().to_string());
+    let (app2, w) = (app.clone(), a.writer.clone());
     let res = tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
         let p = crate::parse_publish(&body, pkgpod_base::now())
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let (sha, size) = r.store().put_bytes(&body[p.krate.clone()]).map_err(|e| {
-            let e = app2.store_failed(&e);
-            (e.status(), e.to_string())
-        })?;
+        let (sha, size) = w
+            .repo()
+            .store()
+            .put_bytes(&body[p.krate.clone()])
+            .map_err(|e| {
+                let e = app2.store_failed(&e);
+                (e.status(), e.to_string())
+            })?;
         drop(body);
         // Into the repository the request found, not one made again
         // under its name since.
-        match app2
-            .engine()
-            .change(&r, &actor, |_, e| crate::Cargo::add(e, &p, sha, size))
-        {
-            Ok(o) => {
-                if o.version.is_some() {
-                    app2.audit_in(&actor, "publish", &r, &o.summary);
-                }
-                Ok(o.summary)
-            }
+        match w.change(
+            "publish",
+            Box::new(|_, e| crate::Cargo::add(e, &p, sha, size)),
+        ) {
+            Ok(o) => Ok(o.summary),
             Err(pkgpod_engine::Error::Conflict(m)) => Err((StatusCode::CONFLICT, m)),
             Err(pkgpod_engine::Error::Deleted(m)) => Err((StatusCode::NOT_FOUND, m)),
             Err(e) => Err(match app2.failed(&e) {

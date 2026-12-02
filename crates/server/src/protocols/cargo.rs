@@ -73,11 +73,11 @@ impl Serving {
             );
         }
         let ask = crate::protocols::cargo::Ask {
+            writer: crate::protocols::writer(&app, &served.repo, &caller),
             repo: served.repo,
             version,
             rel,
             base: base_url,
-            caller: crate::protocols::who(&app, &caller),
             role: role.map(Into::into),
         };
         crate::protocols::cargo::handle(app, ask, req.map(pkgpod_proto::body::boxed))
