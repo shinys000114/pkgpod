@@ -1239,6 +1239,8 @@ mod tests {
         ] {
             refused(t, MIRROR);
         }
+        let e = refused("https://exa mple.org/", MIRROR);
+        assert_eq!(e.why(), SPACES);
     }
 
     #[test]
@@ -1399,6 +1401,7 @@ mod tests {
             "http://h.example.org/x#f",
             "http://h.example.org?q",
             "http://h.example.org/x?",
+            "https://deb.example.org/debian?a@b",
         ] {
             assert_eq!(refused(t, MIRROR).why(), NO_QUERY, "{t:?}");
         }
@@ -1473,6 +1476,8 @@ mod tests {
         assert_eq!(ok(t, PROXY).to_string(), t);
         assert_eq!(ok(t, Use::Named).to_string(), t);
         assert_eq!(ok(t, MIRROR).to_string(), t);
+        let deb = "https://deb.example.org/a@b/";
+        assert_eq!(ok(deb, MIRROR_DEB).to_string(), deb);
         refused(t, Use::Served);
         assert_eq!(
             ok("https://h.example.org/a@b/", Use::Served).to_string(),
