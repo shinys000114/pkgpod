@@ -67,7 +67,7 @@ At `<address>api/charts`, with a write token for changes:
 
 | Request | What |
 | --- | --- |
-| `POST api/charts` | Upload a chart: the body, or a form's `chart` field; `?force` replaces a version (`?force=false` or `?force=0` does not). |
+| `POST api/charts` | Upload a chart: the body, or a form's `chart` field; `?force` (or `?force=true`, `1`, `yes`, `on`) replaces a version, other values do not. |
 | `GET api/charts` | Every chart and its versions, newest first. |
 | `GET api/charts/<name>` | A chart's versions, newest first. |
 | `GET api/charts/<name>/<version>` | One version. |

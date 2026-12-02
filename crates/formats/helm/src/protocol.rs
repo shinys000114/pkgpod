@@ -196,11 +196,16 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
 }
 
 async fn push(app: &Arc<dyn Host>, repo: &RepoInfo, caller: &Caller, req: Request) -> Response {
-    // ?force (as cm-push sends it), not ?force=false or ?force=0.
+    // ?force (as cm-push sends it, bare or empty) or a true value, as
+    // the upload's replace takes it; not ?force=false, ?force=0, ...
     let force = pkgpod_proto::query::params(req.uri().query().unwrap_or(""))
         .get("force")
         .and_then(Value::as_str)
-        .is_some_and(|v| !matches!(v, "false" | "0"));
+        .is_some_and(|v| {
+            ["", "true", "1", "yes", "on"]
+                .iter()
+                .any(|t| v.eq_ignore_ascii_case(t))
+        });
     // The media type, whatever its case, parameters aside.
     let multipart = req
         .headers()

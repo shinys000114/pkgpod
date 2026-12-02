@@ -26664,12 +26664,27 @@ fn helm_bug_force_forms_order_audit_and_unreadable_tree() {
     assert_eq!(push("", raw, one.clone()).0, 201);
     assert_eq!(push("", raw, one).0, 201);
     assert_eq!(audited_rows(&s, "hc", "upload").len(), 1);
-    for q in ["?force=false", "?force=0", ""] {
+    for q in [
+        "?force=false",
+        "?force=0",
+        "?force=no",
+        "?force=False",
+        "?force=off",
+        "?forced",
+        "",
+    ] {
         let (st, out) = push(q, raw, chart("0.2.0", "two"));
         assert_eq!(st, 409, "{q}: {out}");
     }
-    let (st, out) = push("?force", raw, chart("0.2.0", "two"));
-    assert_eq!(st, 201, "{out}");
+    for (q, values) in [
+        ("?force", "two"),
+        ("?force=", "three"),
+        ("?force=TRUE", "four"),
+        ("?%66orce=1", "five"),
+    ] {
+        let (st, out) = push(q, raw, chart("0.2.0", values));
+        assert_eq!(st, 201, "{q}: {out}");
+    }
     let (ct, body) = form_of("chart", &chart("0.10.0", "one"));
     let (st, out) = push(
         "",
@@ -26695,6 +26710,15 @@ fn helm_bug_force_forms_order_audit_and_unreadable_tree() {
         .map(|d| d["version"].as_str().unwrap())
         .collect();
     assert_eq!(versions, ["0.10.0", "0.2.0"]);
+    // Past a chart's file: not there; a name that cannot be a path is
+    // refused before it.
+    for (path, want) in [
+        ("/hc/api/charts/web%2Fweb-0.2.0.tgz%2Fx", 404),
+        ("/hc/api/charts/web/9.9.9", 404),
+        ("/hc/api/charts/..%2Fx", 400),
+    ] {
+        assert_eq!(get(&s, path).0, want, "{path}");
+    }
     // Its tree objects gone, and none kept in memory.
     sql(&s, "DELETE FROM objects");
     s.restart();
