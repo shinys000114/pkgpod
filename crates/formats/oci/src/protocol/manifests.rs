@@ -248,7 +248,11 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
         });
         match out {
             Ok(o) => {
-                app.audit_in(&actor, "push", &r, &o.summary);
+                // The same manifest at the same tag again changes
+                // nothing: no row.
+                if o.version.is_some() {
+                    app.audit_in(&actor, "push", &r, &o.summary);
+                }
                 Ok(())
             }
             Err(pkgpod_engine::Error::NotFound(m)) if m.starts_with("MANIFEST_UNKNOWN") => {
@@ -329,7 +333,9 @@ pub(super) async fn delete_manifest(cx: &Ctx, re: &str) -> Response {
                 Ok(format!("untag {image}:{re2}"))
             }
         });
-        if let Ok(o) = &out {
+        if let Ok(o) = &out
+            && o.version.is_some()
+        {
             app.audit_in(&actor, "delete", &r, &o.summary);
         }
         out
