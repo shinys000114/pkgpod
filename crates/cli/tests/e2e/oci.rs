@@ -1499,6 +1499,53 @@ fn oci_import_of_chosen_images() {
     assert!(import(&["--platform", "linux/s390x"], true).is_err());
 }
 
+/// An import from a registry with a path asks for its images under it
+/// at the registry's root (it asked at `<path>/v2/`, which no registry
+/// answers) and names them here without it. A digest is a sha256 one
+/// (one of another algorithm was fetched unchecked and kept as a tag
+/// named for it) and a tag a tag: else the import is refused before a
+/// job starts.
+#[test]
+fn oci_import_ref_under_a_registry_s_path_and_sha256_digests_only() {
+    let s = Server::start();
+    s.mkrepo("team -f oci -s visibility=public");
+    s.mkrepo("dst -f oci -s visibility=public");
+    let tok = s.mktoken("ci --repos team --write");
+    let (_, d, layer) = Reg::of(&s, Some(&tok)).push_image("team/app", "1.0", b"hello layer");
+    let source = s.url("/team");
+    let import = |image: &str, more: &[&str]| {
+        let mut a = vec!["import", "dst", source.as_str(), "--image", image];
+        a.extend_from_slice(more);
+        s.cli(&a)
+    };
+    let out = import("app:1.0", &["--wait"]).unwrap();
+    assert!(out.contains("imported 1 image(s)"), "{out}");
+    assert!(out.contains("/v2/team/app/manifests/1.0"), "{out}");
+    let get = |p: &str| send_as(Method::GET, &s.url(p), Who::Anon, "");
+    let r = get("/v2/dst/app/manifests/1.0");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.h("docker-content-digest"), Some(d.clone()));
+    assert_eq!(
+        get(&format!("/v2/dst/app/blobs/{layer}")).body,
+        "hello layer"
+    );
+    // By its digest, under a path here: the manifest, and no tag.
+    let by_digest = format!("app@{d}");
+    let out = import(&by_digest, &["--path", "kept", "--wait"]).unwrap();
+    assert!(out.contains("imported 1 image(s)"), "{out}");
+    assert_eq!(get(&format!("/v2/dst/kept/app/manifests/{d}")).status, 200);
+    let tags: Value = serde_json::from_str(&get("/v2/dst/kept/app/tags/list").body).unwrap();
+    assert_eq!(tags["tags"], json!([]), "{tags}");
+    // Another algorithm's digest, a tag that is not one: refused.
+    let sha512 = format!("app@sha512:{}", "a".repeat(128));
+    for image in [sha512.as_str(), "app:.hidden", "app@1.0"] {
+        let e = import(image, &[]).unwrap_err();
+        assert!(e.contains("name@sha256"), "{image}: {e}");
+    }
+    let jobs = s.json(&["jobs", "dst"]);
+    assert_eq!(jobs.as_array().map(Vec::len), Some(2), "{jobs}");
+}
+
 /// A registry for imports whose layers come slowly: image `slow`'s
 /// layer is a GiB it sends 1 KiB at a time, `big`'s one its length says
 /// is over 16 GiB, sent the same way. When it began to send a layer,

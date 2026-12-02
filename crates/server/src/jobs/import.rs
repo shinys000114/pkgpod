@@ -36,7 +36,8 @@ pub struct ImportReq {
     #[serde(default)]
     pub excludes: Vec<String>,
     /// oci: the images, `name[:tag]` or `name@sha256:...`, of the
-    /// registry `source` (`https://host`, `docker.io`).
+    /// registry `source` (`https://host`, `docker.io`), under its path
+    /// there (`https://host/team`: `team/<name>`).
     #[serde(default)]
     pub images: Vec<String>,
     /// oci: only these platforms of multi-platform images
@@ -119,8 +120,7 @@ pub fn start(
             return Err(Error::Invalid("name the images to import".into()));
         }
         for i in &req.images {
-            pkgpod_mirror::oci::parse_ref(&reg.to_string(), i)
-                .map_err(|e| Error::Invalid(e.to_string()))?;
+            pkgpod_mirror::oci::parse_ref(&reg, i).map_err(|e| Error::Invalid(e.to_string()))?;
         }
         return crate::jobs::start(
             app,
@@ -855,16 +855,16 @@ fn run_oci(
         Ok(digest)
     };
     for spec in &req.images {
-        let ir = parse_ref(&source, spec).map_err(|e| e.to_string())?;
+        let ir = parse_ref(src, spec).map_err(|e| e.to_string())?;
         let image = if prefix.is_empty() {
-            ir.name.clone()
+            ir.image.clone()
         } else {
-            format!("{prefix}/{}", ir.name)
+            format!("{prefix}/{}", ir.image)
         };
         pkgpod_oci::check_name(&image).map_err(|e| e.to_string())?;
         log(&format!(
-            "{spec}: {}/v2/{}/manifests/{}",
-            ir.base, ir.name, ir.reference
+            "{spec}: {}v2/{}/manifests/{}",
+            ir.root, ir.name, ir.reference
         ));
         let (body, mt, _) = reg
             .manifest(&ir, &ir.reference, cancel)

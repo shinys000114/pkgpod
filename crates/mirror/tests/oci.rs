@@ -22,6 +22,15 @@ fn registry(creds: Option<Creds>) -> Blocking {
     Blocking::new(Registry::new(client, creds)).unwrap()
 }
 
+/// The registry at `base`, as an import's source.
+fn source(base: &str) -> pkgpod_base::addr::RegistryAddr {
+    use pkgpod_base::addr::{Address, Use};
+    match Address::parse(base, Use::Import { format: "oci" }) {
+        Ok(Address::Registry(r)) => r,
+        a => panic!("{base}: {a:?}"),
+    }
+}
+
 /// A job not cancelled.
 static GOES_ON: AtomicBool = AtomicBool::new(false);
 
@@ -141,7 +150,7 @@ fn bearer_tokens_like_docker_hub() {
     ];
     let (base, seen) = fake(files, None);
     let reg = registry(None);
-    let r = parse_ref(&base, "team/app:1.0").unwrap();
+    let r = parse_ref(&source(&base), "team/app:1.0").unwrap();
     let (body, got_mt, digest) = reg.manifest(&r, &r.reference, &GOES_ON).unwrap();
     assert_eq!(body, m.as_bytes());
     assert_eq!(got_mt, mt);
@@ -182,7 +191,7 @@ fn token_with_credentials() {
     )];
     // "user:pw" in Basic.
     let (base, _) = fake(files, Some("dXNlcjpwdw=="));
-    let r = parse_ref(&base, "x").unwrap();
+    let r = parse_ref(&source(&base), "x").unwrap();
     assert!(registry(None).manifest(&r, "latest", &GOES_ON).is_err());
     let reg = registry(Some(Creds::Basic {
         user: "user".into(),

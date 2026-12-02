@@ -121,8 +121,12 @@ pkgpod import img https://registry.example.org --image team/app@sha256:<digest> 
 echo <password> | pkgpod import img https://registry.example.org --image team/app:1.0 --username ci --wait
 ```
 
-The source is a registry (`https://host`, or `docker.io`); `--image`
-takes `name[:tag]` or `name@sha256:...` (several, comma-separated);
+The source is a registry (`https://host`, or `docker.io`), whose path
+is put before the image names there and not here
+(`https://registry.example.org/team` and `--image app:1.0`: `team/app`
+there, `app` here; on Docker Hub a single name is under `library/`
+there and here); `--image` takes `name[:tag]` or `name@sha256:...`
+(several, comma-separated; a digest of another algorithm is refused);
 `--path` is put before the image names here (`mirrored/team/app`);
 `--username` asks for the password on standard input (not kept). In
 the console: Upload & change, Import. A manifest is read up to 4 MiB

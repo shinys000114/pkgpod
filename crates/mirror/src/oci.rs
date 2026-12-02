@@ -39,54 +39,66 @@ pub const MAX_TOKEN_REPLY: u64 = 64 << 10;
 /// Of an error answer, what is read for its codes.
 const MAX_ERROR: u64 = 64 << 10;
 
-/// An image reference split: registry base URL, name, tag or digest.
+/// An image reference split: the registry's root, the image's name
+/// there and here, and its tag or digest.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageRef {
-    pub base: String,
+    pub root: HttpAddr,
+    /// The name at the registry.
     pub name: String,
+    /// The name an import gives it: as at the registry (on Docker Hub a
+    /// single name under `library/`), without the registry's path.
+    pub image: String,
+    /// A tag, or a `sha256:` digest.
     pub reference: String,
 }
 
-/// Reads `name[:tag|@digest]` against a registry `source`
-/// (`https://host`, `http://host:port`, or `docker.io`, which is Docker
-/// Hub, where single names are under `library/`).
-pub fn parse_ref(source: &str, image: &str) -> Result<ImageRef, Error> {
-    let source = source.trim().trim_end_matches('/');
-    let hub = matches!(
-        source,
-        "docker.io" | "index.docker.io" | "registry-1.docker.io"
-    ) || source.ends_with("://docker.io")
-        || source.ends_with("://registry-1.docker.io");
-    let base = if hub {
-        "https://registry-1.docker.io".to_string()
-    } else if source.starts_with("http://") || source.starts_with("https://") {
-        source.to_string()
-    } else {
-        format!("https://{source}")
+/// Reads `name[:tag|@sha256:<hex>]` (`latest` without either) against
+/// registry `reg`, whose path is put before the name there (and on
+/// Docker Hub a single name is under `library/`). A digest of another
+/// algorithm, or a tag that is not one, is refused.
+pub fn parse_ref(reg: &RegistryAddr, image: &str) -> Result<ImageRef, Error> {
+    let (name, reference, ok) = match image.split_once('@') {
+        Some((n, d)) => (n, d, is_sha256(d)),
+        None => match image.rsplit_once(':') {
+            Some((n, t)) if !t.contains('/') => (n, t, is_tag(t)),
+            _ => (image, "latest", true),
+        },
     };
-    let (name, reference) = if let Some((n, d)) = image.split_once('@') {
-        (n.to_string(), d.to_string())
-    } else {
-        match image.rsplit_once(':') {
-            Some((n, t)) if !t.contains('/') => (n.to_string(), t.to_string()),
-            _ => (image.to_string(), "latest".to_string()),
-        }
-    };
-    let name = if hub && !name.contains('/') {
-        format!("library/{name}")
-    } else {
-        name
-    };
-    if name.is_empty() || reference.is_empty() {
+    if name.is_empty() || !ok {
         return Err(Error::Config(format!(
-            "{image:?}: name[:tag] or name@sha256:..."
+            "{image:?}: name[:tag] or name@sha256:<hex>"
         )));
     }
+    let there = upstream_name(reg, name);
     Ok(ImageRef {
-        base,
-        name,
-        reference,
+        root: reg.root().clone(),
+        image: match reg.prefix().is_empty() {
+            true => there.clone(),
+            false => name.to_string(),
+        },
+        name: there,
+        reference: reference.to_string(),
     })
+}
+
+/// Whether `s` is a `sha256:` digest: 64 lowercase hex digits.
+fn is_sha256(s: &str) -> bool {
+    s.strip_prefix("sha256:").is_some_and(|h| {
+        h.len() == 64
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Whether `s` is a tag: `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`.
+fn is_tag(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && (b[0].is_ascii_alphanumeric() || b[0] == b'_')
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
 }
 
 /// The name a proxy's image `image` has at its upstream registry `reg`:
@@ -553,12 +565,19 @@ impl Registry {
     }
 
     /// A manifest: (body, media type, `sha256:<hex>`). A digest
-    /// reference is checked against the body.
+    /// reference is checked against the body; one that is neither a tag
+    /// nor a sha256 digest (an index's child of another algorithm) is
+    /// not asked for.
     pub async fn manifest(
         &self,
         r: &ImageRef,
         reference: &str,
     ) -> Asked<(Vec<u8>, String, String)> {
+        if !is_tag(reference) && !is_sha256(reference) {
+            return Asked::Failed(Fault::Unusable(format!(
+                "{reference:?} is neither a tag nor a sha256 digest"
+            )));
+        }
         let url = match image_url(r, &format!("manifests/{reference}")) {
             Ok(u) => u,
             Err(lack) => return lack.into(),
@@ -584,7 +603,7 @@ impl Registry {
             "sha256:{}",
             pkgpod_base::digest::hex(&sha2::Sha256::digest(&body))
         );
-        if reference.starts_with("sha256:") && reference != digest {
+        if is_sha256(reference) && reference != digest {
             return Asked::Failed(Fault::Digest(format!("{url}: the body is {digest}")));
         }
         Asked::Found((body, mt, digest))
@@ -639,14 +658,9 @@ impl Registry {
 /// The address of `what` (`manifests/<ref>`, `blobs/<digest>`) of image
 /// `r`.
 fn image_url(r: &ImageRef, what: &str) -> Result<HttpAddr, Lack> {
-    let url = format!("{}/v2/{}/{what}", r.base.trim_end_matches('/'), r.name);
-    match Address::parse(&url, Use::Named) {
-        Ok(Address::Http(a)) => Ok(a),
-        Ok(_) => Err(Lack::Failed(Fault::Refused(format!(
-            "{url}: not an http(s) address"
-        )))),
-        Err(e) => Err(Lack::Failed(Fault::Refused(e.to_string()))),
-    }
+    r.root
+        .join(&format!("v2/{}/{what}", r.name))
+        .map_err(|e| Lack::Failed(Fault::Refused(e.to_string())))
 }
 
 /// `resp`'s body (of what `what` names), at most `max` bytes: one its
@@ -757,23 +771,118 @@ mod tests {
         })
     }
 
+    /// An import's source `t`, a registry.
+    fn source(t: &str) -> RegistryAddr {
+        match Address::parse(t, Use::Import { format: "oci" }) {
+            Ok(Address::Registry(r)) => r,
+            a => panic!("{t}: {a:?}"),
+        }
+    }
+
+    /// An import's image is asked for at the registry's root, under its
+    /// path (it was put before `/v2/`), and named here as there without
+    /// it; on Docker Hub a single name is under `library/`. A digest is
+    /// a sha256 one and a tag a tag (a sha512 digest was taken, and kept
+    /// as a tag).
     #[test]
-    fn refs() {
-        let r = parse_ref("docker.io", "alpine").unwrap();
-        assert_eq!(r.base, "https://registry-1.docker.io");
-        assert_eq!(r.name, "library/alpine");
-        assert_eq!(r.reference, "latest");
-        let r = parse_ref("http://127.0.0.1:5000/", "team/app:1.0").unwrap();
-        assert_eq!(
-            (r.base.as_str(), r.name.as_str(), r.reference.as_str()),
-            ("http://127.0.0.1:5000", "team/app", "1.0")
-        );
+    fn oci_import_ref_at_the_registry_s_root_under_its_path() {
         let d = format!("sha256:{}", "a".repeat(64));
-        let r = parse_ref("ghcr.io", &format!("o/x@{d}")).unwrap();
-        assert_eq!(
-            (r.base.as_str(), r.reference.as_str()),
-            ("https://ghcr.io", d.as_str())
-        );
+        for (src, image, (url, here, reference)) in [
+            (
+                "docker.io",
+                "alpine",
+                (
+                    "https://registry-1.docker.io/v2/library/alpine/manifests/latest",
+                    "library/alpine",
+                    "latest",
+                ),
+            ),
+            (
+                "docker.io/library",
+                "alpine:3.20",
+                (
+                    "https://registry-1.docker.io/v2/library/alpine/manifests/3.20",
+                    "alpine",
+                    "3.20",
+                ),
+            ),
+            (
+                "http://127.0.0.1:5000/",
+                "team/app:1.0",
+                (
+                    "http://127.0.0.1:5000/v2/team/app/manifests/1.0",
+                    "team/app",
+                    "1.0",
+                ),
+            ),
+            (
+                "https://registry.example.org/team",
+                "app:1.0",
+                (
+                    "https://registry.example.org/v2/team/app/manifests/1.0",
+                    "app",
+                    "1.0",
+                ),
+            ),
+            (
+                "ghcr.io/acme/x",
+                &format!("hello@{d}"),
+                (
+                    &format!("https://ghcr.io/v2/acme/x/hello/manifests/{d}")[..],
+                    "hello",
+                    &d[..],
+                ),
+            ),
+        ] {
+            let r = parse_ref(&source(src), image).unwrap();
+            let at = image_url(&r, &format!("manifests/{}", r.reference)).unwrap();
+            assert_eq!(
+                (
+                    at.to_string().as_str(),
+                    r.image.as_str(),
+                    r.reference.as_str()
+                ),
+                (url, here, reference),
+                "{src} {image}"
+            );
+        }
+        let reg = source("https://registry.example.org");
+        for image in [
+            &format!("app@sha512:{}", "a".repeat(128)),
+            &format!("app@sha256:{}", "a".repeat(63)),
+            &format!("app@sha256:{}", "A".repeat(64)),
+            "app@1.0",
+            "app:.hidden",
+            "app:",
+            "",
+            ":1.0",
+            &format!("@{d}"),
+        ] {
+            assert!(parse_ref(&reg, image).is_err(), "{image}");
+        }
+    }
+
+    /// A manifest of a reference that is neither a tag nor a sha256
+    /// digest (an index's child of another algorithm) is not asked for.
+    #[tokio::test]
+    async fn oci_import_ref_a_digest_of_another_algorithm_is_not_asked() {
+        let seen = Seen::default();
+        let s2 = seen.clone();
+        let up = stand_in(move |path, _| {
+            s2.lock().unwrap().push(path.to_string());
+            reply("200 OK", b"{}", Some(2))
+        });
+        let r = parse_ref(&source(&up), "app:1.0").unwrap();
+        let reg = registry(None);
+        for re in [&format!("sha512:{}", "a".repeat(128)), "sha256:aa", ""] {
+            let got = reg.manifest(&r, re).await;
+            assert!(
+                matches!(got, Asked::Failed(Fault::Unusable(_))),
+                "{re}: {got:?}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(matches!(reg.manifest(&r, "1.0").await, Asked::Found(_)));
     }
 
     /// A proxy's image is under its upstream's name components; on
@@ -920,7 +1029,7 @@ mod tests {
 
     /// The image `name`/app's manifest `1` at registry `up`, asked for.
     async fn ask(reg: &Registry, up: &str, name: &str) -> Asked<(Vec<u8>, String, String)> {
-        let r = parse_ref(up, &format!("{name}/app:1")).unwrap();
+        let r = parse_ref(&source(up), &format!("{name}/app:1")).unwrap();
         reg.manifest(&r, "1").await
     }
 
@@ -1012,7 +1121,7 @@ mod tests {
         let reg = registry(None);
         let d = format!("sha256:{}", "0".repeat(64));
         for (name, want) in [("fit", Some(100)), ("big", None), ("said", None)] {
-            let r = parse_ref(&up, &format!("{name}/app")).unwrap();
+            let r = parse_ref(&source(&up), &format!("{name}/app")).unwrap();
             let mut w = Vec::new();
             let got = reg.blob(&r, &d, 100, &mut w).await.unwrap();
             match want {
@@ -1165,7 +1274,7 @@ mod tests {
             }
         });
         let reg = Blocking::new(registry(None)).unwrap();
-        let r = parse_ref(&base, "app").unwrap();
+        let r = parse_ref(&source(&base), "app").unwrap();
         for _ in 0..2 {
             let e = reg.manifest(&r, "1.0", &AtomicBool::new(false));
             let e = e.unwrap_err().to_string();
@@ -1206,7 +1315,7 @@ mod tests {
             let _ = cut.send(at.elapsed());
         });
         let reg = Blocking::new(registry(None)).unwrap();
-        let r = parse_ref(&base, "app").unwrap();
+        let r = parse_ref(&source(&base), "app").unwrap();
         let d = format!("sha256:{}", "0".repeat(64));
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
@@ -1234,7 +1343,7 @@ mod tests {
         let reg = registry(None);
         let d = format!("sha256:{}", "0".repeat(64));
         for name in ["found", "gone", "found"] {
-            let r = parse_ref(&base, name).unwrap();
+            let r = parse_ref(&source(&base), name).unwrap();
             let got = reg.blob(&r, &d, u64::MAX, &mut Vec::new()).await.unwrap();
             let want = if name == "found" { 4 } else { 0 };
             match got {
@@ -1321,7 +1430,7 @@ mod tests {
         for (realm_host, sent) in [("127.0.0.1", true), ("localhost", false)] {
             let (base, seen) = tokened("500 Internal Server Error", "UNKNOWN", realm_host);
             let reg = registry(basic());
-            let r = parse_ref(&base, "found").unwrap();
+            let r = parse_ref(&source(&base), "found").unwrap();
             let got = reg.blob(&r, &d, u64::MAX, &mut Vec::new()).await.unwrap();
             assert_eq!(got, Asked::Found(4), "{realm_host}");
             let seen = seen.lock().unwrap().clone();
@@ -1345,7 +1454,7 @@ mod tests {
     async fn oci_fetch_a_bearer_secret_goes_to_the_registry() {
         let (base, seen) = tokened("500 Internal Server Error", "UNKNOWN", "127.0.0.1");
         let reg = registry(Some(Creds::Bearer("made-up-word".into())));
-        let r = parse_ref(&base, "found").unwrap();
+        let r = parse_ref(&source(&base), "found").unwrap();
         let d = format!("sha256:{}", "0".repeat(64));
         let got = reg.blob(&r, &d, u64::MAX, &mut Vec::new()).await.unwrap();
         assert_eq!(got, Asked::Found(4));
@@ -1377,7 +1486,7 @@ mod tests {
         for creds in [Some(Creds::Bearer("made-up-word".into())), basic()] {
             seen.lock().unwrap().clear();
             let reg = registry(creds.clone());
-            let r = parse_ref(&up, "found").unwrap();
+            let r = parse_ref(&source(&up), "found").unwrap();
             let got = reg.blob(&r, &d, u64::MAX, &mut Vec::new()).await.unwrap();
             assert_eq!(got, Asked::Found(4), "{creds:?}");
             let seen = seen.lock().unwrap().clone();
@@ -1389,7 +1498,7 @@ mod tests {
         }
         // The registry itself was sent its Bearer secret.
         let reg = registry(Some(Creds::Bearer("made-up-word".into())));
-        let r = parse_ref(&up, "found").unwrap();
+        let r = parse_ref(&source(&up), "found").unwrap();
         seen.lock().unwrap().clear();
         reg.blob(&r, &d, u64::MAX, &mut Vec::new()).await.unwrap();
         let first = seen.lock().unwrap()[0].clone();
@@ -1406,7 +1515,7 @@ mod tests {
         let d = format!("sha256:{}", "0".repeat(64));
         let (base, _) = tokened("401 Unauthorized", "UNAUTHORIZED", "127.0.0.1");
         let reg = registry(None);
-        let r = parse_ref(&base, "other").unwrap();
+        let r = parse_ref(&source(&base), "other").unwrap();
         let got = reg.blob(&r, &d, u64::MAX, &mut Vec::new()).await.unwrap();
         assert!(matches!(got, Asked::Missing(_)), "{got:?}");
         let with = registry(basic());
@@ -1416,7 +1525,7 @@ mod tests {
             "{got:?}"
         );
         let (base, _) = tokened("503 Service Unavailable", "UNAVAILABLE", "127.0.0.1");
-        let r = parse_ref(&base, "other").unwrap();
+        let r = parse_ref(&source(&base), "other").unwrap();
         let got = reg.blob(&r, &d, u64::MAX, &mut Vec::new()).await.unwrap();
         assert!(
             matches!(got, Asked::Failed(Fault::Answered(503, _))),
@@ -1432,7 +1541,7 @@ mod tests {
                 Ok(())
             }
         }
-        let r = parse_ref(&base, "found").unwrap();
+        let r = parse_ref(&source(&base), "found").unwrap();
         let e = reg.blob(&r, &d, u64::MAX, &mut Full).await.unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
     }
