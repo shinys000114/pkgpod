@@ -1730,3 +1730,86 @@ async fn fetch_a_listing_answered_elsewhere_is_moved() {
     assert!(w.fake.log().is_empty());
     w.assert_empty();
 }
+
+/// A file's flight waits a minute for its headers, and a minute for
+/// each part of its body, with no cap on the whole: a slow file that
+/// keeps coming is kept, one that stops is not, its follower given an
+/// error.
+#[tokio::test(start_paused = true)]
+async fn fetch_a_files_flight_waits_a_minute_for_headers_and_each_part() {
+    let w = world();
+    let b = body(5 * 1024);
+    let mut slow = Reply::new(200).len(b.len() as u64);
+    for (i, c) in b.chunks(1024).enumerate() {
+        if i > 0 {
+            slow = slow.then(Part::Wait(IDLE - Duration::from_secs(10)));
+        }
+        slow = slow.part(c);
+    }
+    w.stub.queue([
+        Reply::ok(b"x").after(HEADERS + Duration::from_secs(10)),
+        Reply::new(200)
+            .len(2048)
+            .part(&b[..1024])
+            .then(Part::Wait(IDLE + Duration::from_secs(10)))
+            .part(&b[1024..2048]),
+        slow,
+    ]);
+    let t = Instant::now();
+    let f = failed(w.ask(file("late.bin")).await);
+    assert!(
+        matches!(f, Fault::Upstream(Failure::Unanswered, _)),
+        "{f:?}"
+    );
+    assert_eq!(t.elapsed(), HEADERS);
+    let t = Instant::now();
+    assert!(all(stream(w.ask(file("idle.bin")).await)).await.is_err());
+    assert_eq!(t.elapsed(), IDLE);
+    let t = Instant::now();
+    assert_eq!(all(stream(w.ask(file("slow.bin")).await)).await.unwrap(), b);
+    assert!(t.elapsed() > 3 * IDLE);
+    w.settle().await;
+    assert!(w.fake.get(1, "late.bin").is_none());
+    assert!(w.fake.get(1, "idle.bin").is_none());
+    assert!(w.fake.get(1, "slow.bin").is_some());
+    w.assert_empty();
+}
+
+/// Flights hold across threads: many requests on a runtime of several,
+/// for a document and a file at once, some leaving, ask each once, and
+/// nothing is held after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetch_flights_hold_across_threads() {
+    let w = Arc::new(world());
+    let tgz = body(400_000);
+    // By path: which is asked first is the threads'.
+    let t = tgz.clone();
+    w.stub.script(move |req| {
+        let r = match req.url.ends_with("hello.tgz") {
+            true => Reply::parts(&t, 40_000, Duration::from_millis(2)),
+            false => Reply::ok(b"{}"),
+        };
+        r.after(Duration::from_millis(100))
+    });
+    let asks: Vec<_> = (0..40)
+        .map(|i| {
+            let (w, tgz) = (w.clone(), tgz.clone());
+            tokio::spawn(async move {
+                if i % 2 == 0 {
+                    assert_eq!(w.bytes(&fresh_row(w.ask(meta("hello")).await)), b"{}");
+                } else if i % 4 == 1 {
+                    drop(w.ask(file("hello.tgz")).await);
+                } else {
+                    assert_eq!(w.body_of(w.ask(file("hello.tgz")).await).await, tgz);
+                }
+            })
+        })
+        .collect();
+    for a in asks {
+        a.await.unwrap();
+    }
+    assert_eq!(w.stub.gets(), 2);
+    w.settle().await;
+    assert_eq!(w.bytes(&w.fake.get(1, "hello.tgz").unwrap().row), tgz);
+    w.assert_empty();
+}

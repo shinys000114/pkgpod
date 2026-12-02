@@ -133,8 +133,15 @@ impl Flight {
         self.late.store(true, Ordering::SeqCst);
     }
 
+    /// Its task is `h`: aborted at once where it was stopped before
+    /// (an upstream change between its start and now found no task).
     pub(super) fn set_abort(&self, h: AbortHandle) {
         *self.abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+        if self.ended()
+            && let Some(h) = self.abort_handle()
+        {
+            h.abort();
+        }
     }
 
     pub(super) fn abort_handle(&self) -> Option<AbortHandle> {
@@ -683,8 +690,15 @@ impl Side {
         });
     }
 
+    /// Its task is `h`: aborted at once where it was stopped before,
+    /// as a flight's ([`Flight::set_abort`]).
     pub(super) fn set_abort(&self, h: AbortHandle) {
         *self.abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+        if self.tx.borrow().is_some()
+            && let Some(h) = self.abort_handle()
+        {
+            h.abort();
+        }
     }
 
     pub(super) fn abort_handle(&self) -> Option<AbortHandle> {
@@ -799,6 +813,32 @@ mod tests {
         ] {
             assert_eq!(origin_of(url), origin, "{url}");
         }
+    }
+
+    /// A flight or side fetch stopped before its task was known (an
+    /// upstream change between its start and then) aborts the task as
+    /// it is known; one not stopped keeps it to abort later.
+    #[tokio::test]
+    async fn fetch_a_flight_stopped_before_its_task_is_known_aborts_it() {
+        let pending = || tokio::spawn(std::future::pending::<()>());
+        let f = Flight::new(Key::get(1, 0, "hello"), 1, true);
+        f.end(End::Failed(super::super::changed()));
+        let t = pending();
+        f.set_abort(t.abort_handle());
+        assert!(t.await.unwrap_err().is_cancelled());
+        let x = Side::new(Key::get(1, 0, "hello.sha1"));
+        x.end(Err(super::super::changed()));
+        let t = pending();
+        x.set_abort(t.abort_handle());
+        assert!(t.await.unwrap_err().is_cancelled());
+        // Running on: kept.
+        let f = Flight::new(Key::get(1, 0, "acme"), 2, true);
+        let t = pending();
+        f.set_abort(t.abort_handle());
+        let h = f.abort_handle().expect("kept");
+        assert!(!t.is_finished());
+        h.abort();
+        assert!(t.await.unwrap_err().is_cancelled());
     }
 
     #[test]
