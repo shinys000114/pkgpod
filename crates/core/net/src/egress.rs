@@ -250,6 +250,11 @@ impl Egress {
     /// resolved here and checked like an HTTP fetch's, then written as
     /// the address (the daemon protocol does not carry the name). rsync
     /// connects by itself, never through the `egress_proxy`.
+    ///
+    /// A name that resolves to several addresses within the reach (an
+    /// IPv6 and an IPv4 one, say) gets the first that takes a
+    /// connection, tried in order as rsync tries them; when none does,
+    /// the first, whose failure rsync then reports.
     pub async fn rsync_target(
         &self,
         addr: &RsyncAddr,
@@ -268,7 +273,7 @@ impl Egress {
                     .lookup(name)
                     .await
                     .map_err(|_| Refused::Unresolved(name.clone()))?;
-                p.resolved(name, ips)?[0]
+                answering(&p.resolved(name, ips)?, addr.port(), RSYNC_CONNECT).await
             }
             (_, None) => return Err(Refused::Unresolved(host.to_string())),
         };
@@ -291,6 +296,25 @@ impl Egress {
         }
         Ok(RsyncTarget { url })
     }
+}
+
+/// How long a connection to one of a name's addresses is waited for
+/// before the next is tried: rsync's `--contimeout` as pkgpod runs it.
+const RSYNC_CONNECT: Duration = Duration::from_secs(30);
+
+/// The first of `ips` (one or more) that takes a connection on `port`
+/// within `wait`, tried in order; the first when none does. A single
+/// address is not tried: rsync connects to it and says how that went.
+async fn answering(ips: &[IpAddr], port: u16, wait: Duration) -> IpAddr {
+    if ips.len() > 1 {
+        for ip in ips {
+            let dial = tokio::net::TcpStream::connect(SocketAddr::new(*ip, port));
+            if let Ok(Ok(_)) = tokio::time::timeout(wait, dial).await {
+                return *ip;
+            }
+        }
+    }
+    ips[0]
 }
 
 /// What rsync is run against: an address, not a name.
@@ -750,7 +774,7 @@ mod tests {
             .unwrap();
         assert_eq!(t.url(), "rsync://1.2.3.4:873/debian/pool/");
         let t = eg
-            .rsync_target(&rsync("mirror@rsync.example::debian"), Reach::Internal)
+            .rsync_target(&rsync("mirror@local.example::debian"), Reach::Internal)
             .await
             .unwrap();
         assert_eq!(t.url(), "rsync://mirror@127.0.0.1:873/debian/");
@@ -782,6 +806,35 @@ mod tests {
                 .unwrap_err();
             assert_eq!(e, why, "{src}");
         }
+    }
+
+    /// A name with several addresses within the reach gets the first
+    /// that takes a connection, in order (one of a dual-stack host whose
+    /// first address is not reached here); the first when none does.
+    /// Only loopback addresses are dialled.
+    #[tokio::test]
+    async fn import_addr_rsync_target_tries_each_address_in_order() {
+        let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = up.local_addr().unwrap().port();
+        let fake = Arc::new(Fake::default());
+        fake.set("dual.example", &["127.0.0.2", "127.0.0.1"]);
+        fake.set("none.example", &["127.0.0.2", "127.0.0.3"]);
+        fake.set("first.example", &["127.0.0.1", "127.0.0.2"]);
+        let eg = egress(&fake, &[], None);
+        for (name, at) in [
+            ("dual.example", "127.0.0.1"),
+            ("none.example", "127.0.0.2"),
+            ("first.example", "127.0.0.1"),
+        ] {
+            let src = rsync(&format!("rsync://{name}:{port}/m/"));
+            let t = eg.rsync_target(&src, Reach::Internal).await.unwrap();
+            assert_eq!(t.url(), format!("rsync://{at}:{port}/m/"), "{name}");
+        }
+        // Those outside the reach are not tried.
+        let t = eg
+            .rsync_target(&rsync("rsync://dual.example/m/"), Reach::Public)
+            .await;
+        assert_eq!(t, Err(Refused::Internal("dual.example".into())));
     }
 
     /// The rsync command has nothing of the server's environment but
