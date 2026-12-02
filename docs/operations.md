@@ -108,6 +108,7 @@ What is in the database, and the commands that change it:
 | Download statistics kept | `pkgpod settings --downloads-days <n>` | Server |
 | Syncs at once per storage | `pkgpod settings --syncs-per-storage <n>` | Server, Storages |
 | Jobs and logs kept | `pkgpod settings --jobs-days <n>` | Server, Garbage collection |
+| What fetches from elsewhere may reach, the proxy they go through | `pkgpod settings --upstream-allow <list> --egress-proxy <url>` (see [Fetches from elsewhere](#fetches-from-elsewhere)) | - |
 | Users, teams, rights | `pkgpod user`, `pkgpod team`, `pkgpod grant` | Users & teams; a repository's members |
 | Tokens | `pkgpod token list\|create\|delete` | Account & tokens |
 | Repositories | `pkgpod repo create\|set\|show\|delete` | Repositories |
@@ -309,6 +310,38 @@ own. With Cloudflare:
 - What it serves from its cache does not reach pkgpod and is not
   counted as a download.
 
+## Fetches from elsewhere
+
+Proxies, mirrors and imports fetch from addresses people set. Two
+server settings say where those fetches may go, and how:
+
+- `upstream_allow`: host names (`mirror.lan`, or `*.corp.example` for
+  every name under it), networks (`10.20.0.0/16`) and addresses
+  (`10.20.0.5`) every fetch may reach, whoever set the address. A
+  listed name may resolve to internal addresses (the loopback, private
+  networks), and a listed network is reached, a reserved range too. A
+  cloud metadata service (`169.254.169.254`, ...) is reached only when
+  its own address is listed, never through a network around it.
+- `egress_proxy`: an http(s) proxy every HTTP fetch goes through
+  (`http://proxy.lan:3128`). `HTTP_PROXY`, `HTTPS_PROXY` and
+  `ALL_PROXY` in the server's environment are never used: through a
+  proxy the server does not see the addresses a name resolves to. With
+  `egress_proxy` set that is so for every fetch, and what a fetch may
+  reach is checked by its host name alone (a host written as an
+  address is still checked by its address), which is weaker: set it
+  only where fetches must go through a proxy. rsync does not use it.
+
+```sh
+pkgpod settings --upstream-allow 'mirror.lan, *.corp.example, 10.20.0.0/16'
+pkgpod settings --egress-proxy http://proxy.lan:3128
+pkgpod settings --upstream-allow '' --egress-proxy ''   # neither
+```
+
+Both are kept in their normal form, and the fetches that start after a
+change go by it. The proxies, mirrors and imports are moving to these
+rules; until one has, it fetches as before, the environment's proxy
+included.
+
 ## Storages
 
 A storage is a directory on a disk. Each repository is on one, chosen
@@ -472,7 +505,9 @@ systemctl start pkgpod
 
 It sets the storages, takes the keys in (each loaded with its
 passphrase, its fingerprint checked), then the server's rows in one
-transaction, then each repository, whole or not at all. The storage
+transaction (`upstream_allow` and `egress_proxy` read again: a value
+this pkgpod refuses is left out, with a warning), then each
+repository, whole or not at all. The storage
 `main` is the new data directory's; the others keep the dump's paths
 (`--storage NAME=PATH` puts one elsewhere; one that was inside the old
 data directory must be given its place), so a mirror's received tree

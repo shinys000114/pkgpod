@@ -399,7 +399,7 @@ end-to-end tests with its real client. See
 | Mirrors' packages, deb re-signing, promotion | `mirror_pkgs.rs`, `resign.rs`, `promote.rs` in `crates/server/src/jobs/` |
 | Proxies, groups, host pages, statistics, status, badges | `crates/server/src/serving/` (`proxy.rs`, `group.rs`, `hosts.rs`, `stats.rs`, `status.rs`, `badge.rs`); OCI's proxies and groups: `crates/formats/oci/src/protocol/`; the fetch coordinator: `crates/server/src/fetch/` (`mod.rs`, `flight.rs`, `follow.rs`; its invariants' tests `table.rs`), its port `crates/core/proto/src/fetch.rs` |
 | Clients' protocols | `src/protocol.rs` of the format's crate (`crates/formats/npm/src/protocol.rs`, ...; OCI's `src/protocol/`); what they are held to and given: `crates/core/proto/src/`; the server's side: `crates/server/src/protocols/` (`npm.rs`, `pypi.rs`, `oci/`, ...) |
-| Listeners and TLS, the recent log, metrics, webhooks, the CLI handed out, Markdown notes | `crates/server/src/ops/` (`listeners.rs`, `logs.rs`, `metrics.rs`, `webhooks.rs`, `cli_dl.rs`, `notes.rs`) |
+| Listeners and TLS, the recent log, metrics, webhooks, the CLI handed out, Markdown notes, the Egress of `upstream_allow` and `egress_proxy` | `crates/server/src/ops/` (`listeners.rs`, `logs.rs`, `metrics.rs`, `webhooks.rs`, `cli_dl.rs`, `notes.rs`, `egress.rs`) |
 | Repositories, versions, labels | `crates/core/engine/src/engine.rs` |
 | State trees | `crates/core/engine/src/tree.rs` |
 | Retention, GC, the consistency check | `crates/core/engine/src/gc.rs`, `check.rs` |

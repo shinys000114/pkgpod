@@ -27,8 +27,11 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   `usign_key.rs`), jobs (`jobs/`: `mod.rs`, `import.rs`, `cron.rs`,
   `schedules.rs`), cleanup rules, backup and restore
   (`jobs/cleanup.rs`, `backup.rs`), download counts, status and badges
-  (`serving/stats.rs`, `status.rs`, `badge.rs`), metrics, webhooks and
-  the CLI it hands out (`ops/`).
+  (`serving/stats.rs`, `status.rs`, `badge.rs`), metrics, webhooks,
+  the CLI it hands out, and the one `Egress` fetches from elsewhere are
+  to go out by, made from the server settings `upstream_allow` and
+  `egress_proxy` as the data is opened and again when one is set
+  (`ops/`; `App::egress`, which nothing fetches through yet).
 - **`pkgpod-engine`**: repositories of any format, their versions as
   state trees, labels, rollback, promotion, retention, the catalog,
   the proxy cache table, garbage collection and the consistency check.
