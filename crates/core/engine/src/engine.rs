@@ -36,6 +36,11 @@ pub struct Version {
     pub actor: String,
     pub summary: String,
     pub labels: Vec<String>,
+    /// Where a deploy came from, as the CI's token that made it said it
+    /// (its repository, workflow, ref, commit, run); none for a version
+    /// no such token made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Value>,
 }
 
 impl Version {
@@ -661,7 +666,8 @@ impl Engine {
         let v = self.db.read(|c| {
             let mut st = c.prepare(&format!(
                 "SELECT v.id, v.seq, v.root, v.view, p.seq, v.created, v.actor, v.summary,
-                        (SELECT group_concat(name, ' ') FROM labels l WHERE l.version = v.id)
+                        (SELECT group_concat(name, ' ') FROM labels l WHERE l.version = v.id),
+                        v.provenance
                  FROM versions v LEFT JOIN versions p ON p.id = v.parent
                  WHERE v.repo = ?1 AND {cond} ORDER BY v.seq DESC"
             ))?;
@@ -675,6 +681,7 @@ impl Engine {
                         .map(String::from)
                         .collect();
                     labels.sort();
+                    let provenance: Option<String> = r.get(9)?;
                     Ok(Version {
                         id: r.get(0)?,
                         seq: r.get(1)?,
@@ -685,6 +692,7 @@ impl Engine {
                         actor: r.get(6)?,
                         summary: r.get(7)?,
                         labels,
+                        provenance: provenance.and_then(|p| serde_json::from_str(&p).ok()),
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -781,7 +789,7 @@ impl Engine {
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
-        let v = self.commit_locked(r, base, root, summary, actor, force, None)?;
+        let v = self.commit_locked(r, base, root, summary, actor, force, None, None)?;
         drop(g);
         if v.is_some() {
             self.bump();
@@ -793,7 +801,8 @@ impl Engine {
     /// [`Engine::commit`] with the repository's lock held; `via`, a
     /// write through a group to its deploy member, guarded
     /// ([`group::Via`]): read with the lock held, checked in the
-    /// transaction that writes the version.
+    /// transaction that writes the version. `provenance` is written
+    /// with the version ([`Version::provenance`]).
     #[allow(clippy::too_many_arguments)]
     fn commit_locked(
         &self,
@@ -804,6 +813,7 @@ impl Engine {
         actor: &str,
         force: bool,
         via: Option<&group::Via>,
+        provenance: Option<&Value>,
     ) -> Result<Option<Version>> {
         // Re-read under the lock.
         let r = &{
@@ -865,6 +875,7 @@ impl Engine {
         }
         let changes = self.objects.diff(&prev_root, &root)?;
         let guard = via.map(|v| self.guard_of(v, r)).transpose()?;
+        let provenance = provenance.map(Value::to_string);
         let id = self.db.write(|tx| {
             // With the writer held, so no delete comes between (one by
             // another process included): the repository is still the
@@ -880,8 +891,9 @@ impl Engine {
                 return Err(deleted(&r.name));
             }
             tx.execute(
-                "INSERT INTO versions (repo, seq, root, view, parent, created, actor, summary)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO versions (repo, seq, root, view, parent, created, actor, summary,
+                                       provenance)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     r.id,
                     seq,
@@ -890,7 +902,8 @@ impl Engine {
                     cur.as_ref().map(|v| v.id),
                     created,
                     actor,
-                    summary
+                    summary,
+                    provenance
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -1045,18 +1058,21 @@ impl Engine {
         actor: &str,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
     ) -> Result<Outcome> {
-        self.change_via(r, actor, None, f)
+        self.change_via(r, actor, None, None, f)
     }
 
     /// [`Engine::change`], of a write made through a group to its
     /// deploy member `r` where `via` says so: guarded as it is committed
     /// ([`group::Via`]), refused ([`Error::Conflict`]) where it takes a
-    /// name the group has from another member.
+    /// name the group has from another member. The version it makes
+    /// keeps `provenance`, where a deploy came from
+    /// ([`Version::provenance`]).
     pub fn change_via(
         &self,
         r: &RepoInfo,
         actor: &str,
         via: Option<&group::Via>,
+        provenance: Option<&Value>,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
     ) -> Result<Outcome> {
         if !r.kind.versioned() {
@@ -1074,7 +1090,7 @@ impl Engine {
         // version, the changes queued before this one made.
         let r = &self.still(r)?;
         let p = self.preview_of(r, actor, f)?;
-        let v = self.commit_locked(r, p.base, p.root, &p.summary, actor, false, via)?;
+        let v = self.commit_locked(r, p.base, p.root, &p.summary, actor, false, via, provenance)?;
         drop(g);
         if v.is_some() {
             self.bump();

@@ -255,6 +255,51 @@ fn versions_labels_rollback_diff() {
     assert!(matches!(e.apply(&plan, "test"), Err(Error::Conflict(_))));
 }
 
+/// A change made with a deploy's provenance keeps it on its version,
+/// as given, through every way a version is read; one made without it
+/// (an upload, a plan applied) has none, and one that changes nothing
+/// makes no version to keep it.
+#[test]
+fn provenance_is_kept_with_the_version_it_came_with() {
+    let (_d, e) = engine();
+    hosted(&e, "main");
+    let ci = json!({"repository": "acme/hello", "ref": "refs/tags/v1.0.0", "run_id": "42"});
+    let put = |path: &str, content: &str, p: Option<&Value>| {
+        let r = e.repo("main").unwrap();
+        let (sha256, size) = r.store().put_bytes(content.as_bytes()).unwrap();
+        e.change_via(&r, "ci", None, p, |_, ed| {
+            ed.put(path, Entry::blob(sha256, size, Value::Null))?;
+            Ok(format!("added {path}"))
+        })
+        .unwrap()
+        .version
+    };
+    let made = put("a/hello_1.0", "hello 1.0", Some(&ci)).unwrap();
+    assert_eq!(made.provenance.as_ref(), Some(&ci));
+    assert_eq!(
+        e.version("main", made.seq).unwrap().provenance,
+        Some(ci.clone())
+    );
+    assert_eq!(e.resolve("main", "2").unwrap().provenance, Some(ci.clone()));
+    let r = e.repo("main").unwrap();
+    assert_eq!(e.current(&r).unwrap().unwrap().provenance, Some(ci.clone()));
+    // The same again: no version.
+    assert!(put("a/hello_1.0", "hello 1.0", Some(&ci)).is_none());
+    assert_eq!(upload(&e, "main", "a/acme_1.0", "acme"), Some(3));
+    let plan = e.plan_rollback("main", 2, "test").unwrap();
+    e.apply(&plan, "test").unwrap();
+    let kept: Vec<_> = e
+        .versions("main")
+        .unwrap()
+        .into_iter()
+        .map(|v| (v.seq, v.provenance))
+        .collect();
+    assert_eq!(kept, [(4, None), (3, None), (2, Some(ci)), (1, None)]);
+    // Said only where there is one.
+    let shown = serde_json::to_value(e.version("main", 3).unwrap()).unwrap();
+    assert!(shown.get("provenance").is_none(), "{shown}");
+}
+
 /// The versions current at some time since a moment: those made since,
 /// and the one current then, however old (a client may have read it
 /// just before the next came).
@@ -2196,7 +2241,7 @@ fn deploy_guard_takes_no_name_the_group_has_from_another_member() {
     let put = |path: &str, via: Option<&pkgpod_engine::Via>| {
         let d = e.repo("d").unwrap();
         let (sha256, size) = d.store().put_bytes(path.as_bytes()).unwrap();
-        e.change_via(&d, "test", via, |_, ed| {
+        e.change_via(&d, "test", via, None, |_, ed| {
             ed.put(path, Entry::blob(sha256, size, Value::Null))?;
             Ok(format!("added {path}"))
         })
