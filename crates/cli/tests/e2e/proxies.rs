@@ -1,13 +1,118 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Proxies: refusals, upstreams hidden, documents marked used, and
-//! upstreams that hang or answer late.
+//! upstreams that hang or answer late. A proxy's write refusals are
+//! rights::write_to_a_proxy_or_group_asks_to_log_in_then_says_it_is_read_only.
 
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::common::*;
+
+/// Makes proxy `name` of `format` for `upstream`, public, with `more`
+/// (other settings, each after `-s`).
+fn proxy(s: &Server, name: &str, format: &str, upstream: &str, more: &str) {
+    let line = format!("repo create {name} -f {format} -k proxy -s upstream={upstream}");
+    cli_ok(s, &format!("{line} -s visibility=public {more}"));
+}
+
+/// A stand-in upstream: it answers each path with its content type
+/// (none if empty) and body as they are now (and 404), noting the path
+/// first. While `held` is set, a request is answered only once it is
+/// cleared (connected, not answered: an upstream slow to answer, or
+/// that hangs); each waits `delay` milliseconds besides. With ETags, a
+/// body's SHA-256 is its ETag, and an If-None-Match of it is answered
+/// 304.
+struct Upstream {
+    port: u16,
+    files: Arc<Mutex<Vec<Served>>>,
+    log: Arc<Mutex<Vec<String>>>,
+    held: Arc<AtomicBool>,
+    delay: Arc<AtomicU64>,
+}
+
+/// A path an [`Upstream`] answers, its content type and body.
+type Served = (String, &'static str, Vec<u8>);
+
+fn upstream(files: &[(&str, &'static str, &[u8])], etags: bool) -> Upstream {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let files = files
+        .iter()
+        .map(|(p, ct, b)| (p.to_string(), *ct, b.to_vec()));
+    let up = Upstream {
+        port: l.local_addr().unwrap().port(),
+        files: Arc::new(Mutex::new(files.collect())),
+        log: Default::default(),
+        held: Default::default(),
+        delay: Default::default(),
+    };
+    let (files, log) = (up.files.clone(), up.log.clone());
+    let (held, delay) = (up.held.clone(), up.delay.clone());
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let (files, log) = (files.clone(), log.clone());
+            let (held, delay) = (held.clone(), delay.clone());
+            std::thread::spawn(move || {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).is_err() {
+                    return;
+                }
+                let mut inm = String::new();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("if-none-match")
+                    {
+                        inm = v.trim().to_string();
+                    }
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(path.clone());
+                let t = Instant::now();
+                while held.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(300) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(delay.load(Ordering::Relaxed)));
+                let found = files.lock().unwrap().iter().find(|f| f.0 == path).cloned();
+                let tag = |b: &[u8]| format!("\"{}\"", pkgpod_deb::hash::hash_bytes(b).sha256);
+                let (head, body) = match found {
+                    None => ("404 Not Found".to_string(), Vec::new()),
+                    Some((_, _, b)) if etags && inm == tag(&b) => {
+                        (format!("304 Not Modified\r\nETag: {inm}"), Vec::new())
+                    }
+                    Some((_, ct, b)) => {
+                        let mut head = "200 OK".to_string();
+                        if etags {
+                            head.push_str(&format!("\r\nETag: {}", tag(&b)));
+                        }
+                        if !ct.is_empty() {
+                            head.push_str(&format!("\r\nContent-Type: {ct}"));
+                        }
+                        (head, b)
+                    }
+                };
+                let _ = c.write_all(
+                    format!(
+                        "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = c.write_all(&body);
+            });
+        }
+    });
+    up
+}
 
 /// A proxy's 502 is one text, the same to every caller, which names no
 /// upstream, whatever failed (its upstream not there, a document it
@@ -19,46 +124,22 @@ use crate::common::*;
 /// server log's.
 #[test]
 fn proxy_502s_and_note_upstream_hidden() {
-    use reqwest::Method;
     let s = Server::start();
-    let port = dead_port();
-    let dead = format!("http://127.0.0.1:{port}");
+    let dead = format!("http://127.0.0.1:{}", dead_port());
     let live = stub_upstream_on(0, vec![("/npm/bad".into(), b"not json".to_vec())]);
-    let live = format!("http://127.0.0.1:{live}");
-    for (name, format, up) in [
-        ("np", "npm", format!("{dead}/npm/")),
-        ("nbad", "npm", format!("{live}/npm/")),
-        ("pp", "pypi", format!("{dead}/simple/")),
-        ("mp", "maven", format!("{dead}/maven2")),
-        ("fp", "files", format!("{dead}/files/")),
-        ("op", "oci", dead.clone()),
-    ] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            format,
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream={up}"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
-    let c = reqwest::blocking::Client::new();
-    let ask = |m: Method, p: &str| {
-        let r = c.request(m, s.url(p)).send().unwrap();
-        let st = r.status().as_u16();
-        let len = r
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
-        (st, len, r.text().unwrap())
-    };
+    proxy(&s, "np", "npm", &format!("{dead}/npm/"), "");
+    proxy(
+        &s,
+        "nbad",
+        "npm",
+        &format!("http://127.0.0.1:{live}/npm/"),
+        "",
+    );
+    proxy(&s, "pp", "pypi", &format!("{dead}/simple/"), "");
+    proxy(&s, "mp", "maven", &format!("{dead}/maven2"), "");
+    proxy(&s, "fp", "files", &format!("{dead}/files/"), "");
+    proxy(&s, "op", "oci", &dead, "");
+    let ask = |m: Method, p: &str| send_as(m, &s.url(p), Who::Anon, "");
     for p in [
         "/np/hello",
         "/nbad/bad",
@@ -69,37 +150,32 @@ fn proxy_502s_and_note_upstream_hidden() {
     ] {
         let repo = p.split('/').nth(1).unwrap();
         let want = format!("{repo}: its upstream could not be asked\n");
-        let (st, _, body) = ask(Method::GET, p);
-        assert_eq!((st, body.as_str()), (502, want.as_str()), "GET {p}");
-        let (st, len, body) = ask(Method::HEAD, p);
-        assert_eq!(
-            (st, len, body.as_str()),
-            (502, Some(want.len().to_string()), ""),
-            "HEAD {p}"
-        );
+        let r = ask(Method::GET, p);
+        assert_eq!((r.status, r.body.as_str()), (502, want.as_str()), "GET {p}");
+        let r = ask(Method::HEAD, p);
+        let got = (r.status, r.h("content-length"), r.body.as_str());
+        assert_eq!(got, (502, Some(want.len().to_string()), ""), "HEAD {p}");
     }
-    let blob = format!("/v2/op/hello/blobs/sha256:{}", "0".repeat(64));
-    let (st, _, body) = ask(Method::GET, &blob);
-    assert_eq!(st, 502, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["errors"][0]["code"], "BLOB_UNKNOWN", "{body}");
-    assert_eq!(
-        v["errors"][0]["message"], "the proxy's upstream could not be asked",
-        "{body}"
+    let r = ask(
+        Method::GET,
+        &format!("/v2/op/hello/blobs/sha256:{}", "0".repeat(64)),
     );
+    assert_eq!(r.status, 502, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    let e = &v["errors"][0];
+    let said = (&e["code"], &e["message"]);
+    let want = (
+        &json!("BLOB_UNKNOWN"),
+        &json!("the proxy's upstream could not be asked"),
+    );
+    assert_eq!(said, want, "{v}");
     for repo in ["np", "pp", "mp"] {
-        let (st, _, body) = ask(Method::GET, &format!("/{repo}/"));
-        assert_eq!(
-            (st, body),
-            (
-                200,
-                format!(
-                    "{repo}: a proxy: what is not here yet is fetched from its upstream when \
-                     first asked for, then kept.\n\nIts cache is listed in pkgpod's console.\n"
-                )
-            ),
-            "{repo}"
+        let r = ask(Method::GET, &format!("/{repo}/"));
+        let note = format!(
+            "{repo}: a proxy: what is not here yet is fetched from its upstream when \
+             first asked for, then kept.\n\nIts cache is listed in pkgpod's console.\n"
         );
+        assert_eq!((r.status, r.body), (200, note), "{repo}");
     }
 }
 
@@ -117,110 +193,67 @@ fn upstream_hidden_from_callers_below_write() {
     let (up_port, src_port) = (dead_port(), dead_port());
     let up = format!("http://127.0.0.1:{up_port}/npm/");
     let src = format!("http://127.0.0.1:{src_port}/files/");
-    s.cli(&[
-        "repo",
-        "create",
-        "np",
-        "-f",
-        "npm",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream={up}"),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "fm",
-        "-f",
-        "files",
-        "-k",
-        "mirror",
-        "-s",
-        &format!("source={src}"),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    for u in ["rd", "wr"] {
-        s.cli_in(
-            &["user", "add", u, "--password-stdin"],
-            &format!("{u}-password"),
-        )
-        .unwrap();
-    }
-    for r in ["np", "fm"] {
-        s.cli(&["grant", "set", r, "user:rd", "read"]).unwrap();
-        s.cli(&["grant", "set", r, "user:wr", "write"]).unwrap();
-    }
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let pw = pw.trim().to_string();
+    proxy(&s, "np", "npm", &up, "");
+    let mirror = format!("repo create fm -f files -k mirror -s source={src}");
+    cli_ok(&s, &format!("{mirror} -s visibility=public"));
+    add_users(&s, &["rd", "wr"]);
+    cli_each(
+        &s,
+        "grant set np user:rd read
+         grant set np user:wr write
+         grant set fm user:rd read
+         grant set fm user:wr write",
+    );
+    let pw = admin_password(&s);
     // The addresses as any page has them, escaped or not.
     let (up_at, src_at) = (
         format!("127.0.0.1:{up_port}"),
         format!("127.0.0.1:{src_port}"),
     );
-    let c = reqwest::blocking::Client::new();
-    let who: [(&str, Option<(&str, &str)>); 4] = [
-        ("anonymous", None),
-        ("rd", Some(("rd", "rd-password"))),
-        ("wr", Some(("wr", "wr-password"))),
-        ("admin", Some(("admin", pw.as_str()))),
-    ];
-    for (name, auth) in who {
+    for (name, who) in [
+        ("anonymous", Who::Anon),
+        ("rd", Who::User("rd")),
+        ("wr", Who::User("wr")),
+        ("admin", Who::Pw("admin", &pw)),
+    ] {
         let sees = matches!(name, "wr" | "admin");
         let ask = |url: String| {
-            let mut r = c.get(url);
-            if let Some((u, p)) = auth {
-                r = r.basic_auth(u, Some(p));
-            }
-            let r = r.send().unwrap();
-            let st = r.status().as_u16();
-            let body = r.text().unwrap();
-            assert_eq!(st, 200, "{name}: {body}");
-            body
+            let r = send_as(Method::GET, &url, who, "");
+            assert_eq!(r.status, 200, "{name}: {}", r.body);
+            r.body
         };
         let index = ask(s.url("/"));
-        assert_eq!(
-            index.contains(&format!("proxy of {up}")),
-            sees,
-            "{name}: {index}"
-        );
+        let named = index.contains(&format!("proxy of {up}"));
+        assert_eq!(named, sees, "{name}: {index}");
         assert_eq!(index.contains(&up_at), sees, "{name}: {index}");
         assert!(!index.contains(&src_at), "{name}: {index}");
-        let np: Value = serde_json::from_str(&ask(format!("{}/api/v1/repos/np", s.api))).unwrap();
-        let fm: Value = serde_json::from_str(&ask(format!("{}/api/v1/repos/fm", s.api))).unwrap();
+        let repo = |r: &str| -> Value {
+            serde_json::from_str(&ask(format!("{}/api/v1/repos/{r}", s.api))).unwrap()
+        };
+        let (np, fm) = (repo("np"), repo("fm"));
+        let (up, src) = (json!(up), json!(src));
+        assert_eq!(
+            np["settings"].get("upstream"),
+            sees.then_some(&up),
+            "{name}: {np}"
+        );
+        assert_eq!(np["hidden"], json!({"upstream": !sees}), "{name}: {np}");
+        assert_eq!(
+            fm["settings"].get("source"),
+            sees.then_some(&src),
+            "{name}: {fm}"
+        );
+        assert_eq!(fm["hidden"], json!({"source": !sees}), "{name}: {fm}");
         let all = ask(format!("{}/api/v1/repos", s.api));
-        if sees {
-            assert_eq!(np["settings"]["upstream"], json!(up), "{name}: {np}");
-            assert_eq!(np["hidden"], json!({"upstream": false}), "{name}: {np}");
-            assert_eq!(fm["settings"]["source"], json!(src), "{name}: {fm}");
-            assert_eq!(fm["hidden"], json!({"source": false}), "{name}: {fm}");
-        } else {
-            assert_eq!(np["settings"].get("upstream"), None, "{name}: {np}");
-            assert_eq!(np["hidden"], json!({"upstream": true}), "{name}: {np}");
-            assert_eq!(fm["settings"].get("source"), None, "{name}: {fm}");
-            assert_eq!(fm["hidden"], json!({"source": true}), "{name}: {fm}");
-        }
         assert_eq!(all.contains(&up_at), sees, "{name}: {all}");
         assert_eq!(all.contains(&src_at), sees, "{name}: {all}");
         // The console, as each user (anonymous callers have none).
-        let Some((user, password)) = auth else {
-            continue;
+        let password = match who {
+            Who::User(u) => format!("{u}-password"),
+            Who::Pw(_, p) => p.to_string(),
+            _ => continue,
         };
-        let (cc, sid, _) = console_login(&s, user, password);
-        let page = |p: &str| {
-            let r = cc
-                .get(format!("{}{p}", s.api))
-                .header("cookie", format!("pkgpod_session={sid}"))
-                .send()
-                .unwrap();
-            assert_eq!(r.status().as_u16(), 200, "{name} {p}");
-            r.text().unwrap()
-        };
+        let con = ConsoleUser::login(&s, name, &password);
         for (p, at) in [
             ("/r/np", &up_at),
             ("/r/np/use", &up_at),
@@ -229,17 +262,15 @@ fn upstream_hidden_from_callers_below_write() {
             ("/r/fm/actions", &src_at),
             ("/r/fm/settings", &src_at),
         ] {
-            let body = page(p);
+            let body = con.page(p);
             assert_eq!(body.contains(at.as_str()), sees, "{name} {p}: {body}");
         }
         if !sees {
-            let usage = page("/r/fm/use");
+            let usage = con.page("/r/fm/use");
             assert!(!usage.contains(&src_at), "{name}: {usage}");
-            let usage = page("/r/np/use");
-            assert!(
-                usage.contains("A proxy: what is not here yet is fetched from its upstream"),
-                "{name}: {usage}"
-            );
+            let usage = con.page("/r/np/use");
+            let note = "A proxy: what is not here yet is fetched from its upstream";
+            assert!(usage.contains(note), "{name}: {usage}");
         }
     }
 }
@@ -272,25 +303,14 @@ fn proxy_documents_read_are_marked_used() {
             ),
         ],
     );
-    for (name, format, upstream) in [
-        ("np", "npm", format!("http://127.0.0.1:{port}/")),
-        ("pp", "pypi", format!("http://127.0.0.1:{port}/simple/")),
-    ] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            format,
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream={upstream}"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
+    proxy(&s, "np", "npm", &format!("http://127.0.0.1:{port}/"), "");
+    proxy(
+        &s,
+        "pp",
+        "pypi",
+        &format!("http://127.0.0.1:{port}/simple/"),
+        "",
+    );
     // A row's (fetched, used), as the cache lists it (the marks of use
     // are written then).
     let row = |repo: &str, path: &str| {
@@ -304,8 +324,8 @@ fn proxy_documents_read_are_marked_used() {
             .unwrap_or_else(|| panic!("{repo} {path}: {v}"))
     };
     let ok = |p: &str| {
-        let r = reqwest::blocking::get(s.url(p)).unwrap();
-        assert_eq!(r.status().as_u16(), 200, "{p}");
+        let st = send_as(Method::GET, &s.url(p), Who::Anon, "").status;
+        assert_eq!(st, 200, "{p}");
     };
     for (repo, fetch, read, path) in [
         ("np", "/np/hello", "/np/hello", "hello"),
@@ -337,9 +357,10 @@ fn proxy_documents_read_are_marked_used() {
             now = row(repo, path);
         }
         assert_eq!(now.0, fetched, "{read}: {path} fetched again");
+        let marked = now.1 > used;
         assert!(
-            now.1 > used,
-            "{read}: {path} not marked used: used {} as before the read",
+            marked,
+            "{read}: {path} not marked used: used {} as before",
             now.1
         );
     }
@@ -354,36 +375,22 @@ fn proxy_documents_read_are_marked_used() {
 #[test]
 fn proxy_and_group_304s_carry_no_content_type() {
     let s = Server::start();
-    let (port, _, _) = stub_upstream_held(vec![
-        (
-            "/he/ll/hello".into(),
-            "text/plain",
-            b"{\"name\":\"hello\",\"vers\":\"1.0.0\"}\n".to_vec(),
-        ),
-        ("/a.txt".into(), "text/x-hello", b"hello\n".to_vec()),
-    ]);
-    let up = format!("upstream=http://127.0.0.1:{port}/");
-    for (name, format, kind, setting) in [
-        ("cp", "cargo", "proxy", up.as_str()),
-        ("fp", "files", "proxy", up.as_str()),
-        ("cg", "cargo", "group", "members=cp"),
-        ("fg", "files", "group", "members=fp"),
-    ] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            format,
-            "-k",
-            kind,
-            "-s",
-            setting,
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
+    let index = b"{\"name\":\"hello\",\"vers\":\"1.0.0\"}\n";
+    let up = upstream(
+        &[
+            ("/he/ll/hello", "text/plain", index),
+            ("/a.txt", "text/x-hello", b"hello\n"),
+        ],
+        false,
+    );
+    let at = format!("http://127.0.0.1:{}/", up.port);
+    proxy(&s, "cp", "cargo", &at, "");
+    proxy(&s, "fp", "files", &at, "");
+    cli_each(
+        &s,
+        "repo create cg -f cargo -k group -s members=cp -s visibility=public
+         repo create fg -f files -k group -s members=fp -s visibility=public",
+    );
     let c = reqwest::blocking::Client::new();
     for (path, ct) in [
         ("/cp/index/he/ll/hello", "text/plain"),
@@ -395,12 +402,12 @@ fn proxy_and_group_304s_carry_no_content_type() {
         // as it arrives, has none, and is kept once read whole).
         let mut etag = None;
         for _ in 0..2 {
-            let r = c.get(s.url(path)).send().unwrap();
-            assert_eq!(r.status().as_u16(), 200, "{path}");
-            let got = r.headers().get("content-type").map(|v| v.to_str().unwrap());
-            assert_eq!(got, Some(ct), "{path}: the 200's type");
-            etag = r.headers().get("etag").cloned();
-            assert!(!r.bytes().unwrap().is_empty(), "{path}: no body");
+            let r = send_as(Method::GET, &s.url(path), Who::Anon, "");
+            assert_eq!(r.status, 200, "{path}");
+            let got = r.h("content-type");
+            assert_eq!(got.as_deref(), Some(ct), "{path}: the 200's type");
+            assert!(!r.body.is_empty(), "{path}: no body");
+            etag = r.headers.get("etag").cloned();
             if etag.is_some() {
                 break;
             }
@@ -415,107 +422,21 @@ fn proxy_and_group_304s_carry_no_content_type() {
             let r = b.header("if-none-match", etag.clone()).send().unwrap();
             assert_eq!(r.status().as_u16(), 304, "{path} head {head}");
             let h = r.headers();
-            assert_eq!(
-                h.get("content-type"),
-                None,
-                "{path} head {head}: a 304 with a type"
-            );
-            assert_eq!(
-                (
-                    h.get("etag"),
-                    h.get("cache-control").map(|v| v.to_str().unwrap())
-                ),
-                (Some(&etag), Some("no-cache")),
-                "{path} head {head}"
-            );
+            let typed = h.get("content-type");
+            assert_eq!(typed, None, "{path} head {head}: a 304 with a type");
+            let cache = h.get("cache-control").map(|v| v.to_str().unwrap());
+            let got = (h.get("etag"), cache);
+            assert_eq!(got, (Some(&etag), Some("no-cache")), "{path} head {head}");
         }
     }
 }
 
 /// While the upstream does not answer, a proxy serves the metadata it
-/// keeps after a short wait, and for a while then without asking.
+/// keeps (a pypi project page), a file server's kept file and what an
+/// image proxy keeps of a tag after a short wait, and for a while then
+/// without asking.
 #[test]
-fn proxy_serves_kept_metadata_soon_while_its_upstream_hangs() {
-    use std::io::{BufRead, Write};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let hang = Arc::new(AtomicBool::new(false));
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    let doc = pypi_doc("slow-pkg", "slow_pkg-1.0.tar.gz");
-    let h = hang.clone();
-    std::thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            let (h, doc) = (h.clone(), doc.clone());
-            std::thread::spawn(move || {
-                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
-                loop {
-                    let mut line = String::new();
-                    if r.read_line(&mut line).is_err() || line.trim().is_empty() {
-                        break;
-                    }
-                }
-                if h.load(Ordering::Relaxed) {
-                    // Connected, never answered.
-                    std::thread::sleep(Duration::from_secs(300));
-                    return;
-                }
-                let _ = c.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        doc.len()
-                    )
-                    .as_bytes(),
-                );
-                let _ = c.write_all(&doc);
-            });
-        }
-    });
-    let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "sp",
-        "-f",
-        "pypi",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream=http://127.0.0.1:{port}/simple/"),
-        "-s",
-        "metadata_minutes=0",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let c = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .unwrap();
-    let get = || {
-        let t = Instant::now();
-        let r = c.get(s.url("/sp/simple/slow-pkg/")).send().unwrap();
-        let st = r.status().as_u16();
-        let body = r.text().unwrap();
-        assert!(body.contains("slow_pkg-1.0.tar.gz"), "{body}");
-        (st, t.elapsed())
-    };
-    assert_eq!(get().0, 200);
-    hang.store(true, Ordering::Relaxed);
-    let (st, took) = get();
-    assert_eq!(st, 200);
-    assert!(took < Duration::from_secs(20), "{took:?}");
-    let (st, took) = get();
-    assert_eq!(st, 200);
-    assert!(took < Duration::from_secs(3), "asked again: {took:?}");
-}
-
-/// [`proxy_serves_kept_metadata_soon_while_its_upstream_hangs`] for a
-/// file server's kept file and for what an image proxy keeps of a tag:
-/// neither waits for the upstream long.
-#[test]
-fn proxies_serve_kept_files_and_tags_soon_while_their_upstream_hangs() {
-    use std::sync::atomic::Ordering;
+fn proxies_serve_kept_metadata_files_and_tags_soon_while_their_upstream_hangs() {
     let manifest = json!({
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -524,136 +445,60 @@ fn proxies_serve_kept_files_and_tags_soon_while_their_upstream_hangs() {
         "layers": [],
     })
     .to_string();
-    let (port, log, held) = stub_upstream_held(vec![
-        ("/f.txt".into(), "text/plain", b"hello".to_vec()),
-        (
-            "/v2/x/app/manifests/1.0".into(),
-            "application/vnd.oci.image.manifest.v1+json",
-            manifest.clone().into_bytes(),
-        ),
-    ]);
+    let page = pypi_doc("slow-pkg", "slow_pkg-1.0.tar.gz");
+    let up = upstream(
+        &[
+            ("/simple/slow-pkg/", "", &page),
+            ("/f.txt", "text/plain", b"hello"),
+            ("/v2/x/app/manifests/1.0", OCI_M, manifest.as_bytes()),
+        ],
+        false,
+    );
     let s = Server::start();
-    for (name, format, upstream) in [
-        ("fprox", "files", format!("http://127.0.0.1:{port}/")),
-        ("oprox", "oci", format!("http://127.0.0.1:{port}/x")),
-    ] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            format,
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream={upstream}"),
-            "-s",
-            "metadata_minutes=0",
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
+    let at = format!("http://127.0.0.1:{}", up.port);
+    let fresh = "-s metadata_minutes=0";
+    proxy(&s, "sp", "pypi", &format!("{at}/simple/"), fresh);
+    proxy(&s, "fprox", "files", &format!("{at}/"), fresh);
+    proxy(&s, "oprox", "oci", &format!("{at}/x"), fresh);
     let c = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
         .unwrap();
+    // (path, what its answer is: pypi's page is the proxy's own, which
+    // lists the file)
     for (path, want) in [
+        ("/sp/simple/slow-pkg/", "slow_pkg-1.0.tar.gz"),
         ("/fprox/f.txt", "hello"),
         ("/v2/oprox/app/manifests/1.0", manifest.as_str()),
     ] {
-        held.store(false, Ordering::Relaxed);
+        up.held.store(false, Ordering::Relaxed);
         let get = || {
             let t = Instant::now();
             let r = c.get(s.url(path)).send().unwrap();
             let st = r.status().as_u16();
-            assert_eq!(r.text().unwrap(), want, "{path}");
+            let body = r.text().unwrap();
+            let is = if path.starts_with("/sp/") {
+                body.contains(want)
+            } else {
+                body == want
+            };
+            assert!(is, "{path}: {body}");
             (st, t.elapsed())
         };
         assert_eq!(get().0, 200, "{path}");
-        held.store(true, Ordering::Relaxed);
+        up.held.store(true, Ordering::Relaxed);
         let (st, took) = get();
         assert_eq!(st, 200, "{path}");
         assert!(took < Duration::from_secs(20), "{path}: {took:?}");
-        let asked = log.lock().unwrap().len();
+        let asked = up.log.lock().unwrap().len();
         let (st, took) = get();
         assert_eq!(st, 200, "{path}");
-        assert!(took < Duration::from_secs(3), "{path}: {took:?}");
-        assert_eq!(log.lock().unwrap().len(), asked, "{path}: asked again");
+        assert!(
+            took < Duration::from_secs(3),
+            "{path}: asked again: {took:?}"
+        );
+        assert_eq!(up.log.lock().unwrap().len(), asked, "{path}: asked again");
     }
-}
-
-/// A stand-in upstream that answers each path with its content type and
-/// body as they are now (and 404), with the body's SHA-256 as its ETag
-/// (304 when asked with it), each after the delay set (milliseconds).
-#[allow(clippy::type_complexity)]
-fn stub_upstream_slow(
-    files: Vec<(String, &'static str, Vec<u8>)>,
-) -> (
-    u16,
-    std::sync::Arc<std::sync::Mutex<Vec<(String, &'static str, Vec<u8>)>>>,
-    std::sync::Arc<std::sync::atomic::AtomicU64>,
-) {
-    use std::io::{BufRead, Write};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    let files = Arc::new(Mutex::new(files));
-    let delay = Arc::new(AtomicU64::new(0));
-    let (files2, delay2) = (files.clone(), delay.clone());
-    std::thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            let (files, delay) = (files2.clone(), delay2.clone());
-            std::thread::spawn(move || {
-                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
-                let mut line = String::new();
-                if r.read_line(&mut line).is_err() {
-                    return;
-                }
-                let mut inm = String::new();
-                loop {
-                    let mut h = String::new();
-                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = h.split_once(':')
-                        && k.eq_ignore_ascii_case("if-none-match")
-                    {
-                        inm = v.trim().to_string();
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(delay.load(Ordering::Relaxed)));
-                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                let found = files
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(p, _, _)| *p == path)
-                    .map(|(_, ct, b)| (*ct, b.clone()));
-                let (head, body) = match found {
-                    Some((ct, b)) => {
-                        let tag = format!("\"{}\"", pkgpod_deb::hash::hash_bytes(&b).sha256);
-                        if inm == tag {
-                            (format!("304 Not Modified\r\nETag: {tag}"), Vec::new())
-                        } else {
-                            (format!("200 OK\r\nETag: {tag}\r\nContent-Type: {ct}"), b)
-                        }
-                    }
-                    None => ("404 Not Found".to_string(), Vec::new()),
-                };
-                let _ = c.write_all(
-                    format!(
-                        "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
-                let _ = c.write_all(&body);
-            });
-        }
-    });
-    (port, files, delay)
 }
 
 /// An upstream slower to answer than a proxy waits for what it keeps:
@@ -662,7 +507,6 @@ fn stub_upstream_slow(
 /// what an image proxy keeps of a tag.
 #[test]
 fn proxies_keep_what_a_slow_upstream_sends_late() {
-    use std::sync::atomic::Ordering;
     let manifest = |config: char| {
         json!({
             "schemaVersion": 2,
@@ -674,51 +518,32 @@ fn proxies_keep_what_a_slow_upstream_sends_late() {
         .to_string()
     };
     let (tag, list) = ("/v2/x/app/manifests/1.0", "/example.com/m/@v/list");
-    let (port, files, delay) = stub_upstream_slow(vec![
-        (list.into(), "text/plain", b"v1.0.0\n".to_vec()),
-        ("/f.txt".into(), "text/plain", b"OLD".to_vec()),
-        (tag.into(), OCI_M, manifest('0').into_bytes()),
-    ]);
+    let up = upstream(
+        &[
+            (list, "text/plain", b"v1.0.0\n"),
+            ("/f.txt", "text/plain", b"OLD"),
+            (tag, OCI_M, manifest('0').as_bytes()),
+        ],
+        true,
+    );
     let s = Server::start();
-    for (name, format, upstream) in [
-        ("gprox", "go", format!("http://127.0.0.1:{port}/")),
-        ("fprox", "files", format!("http://127.0.0.1:{port}/")),
-        ("oprox", "oci", format!("http://127.0.0.1:{port}/x")),
-    ] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            format,
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream={upstream}"),
-            "-s",
-            "metadata_minutes=0",
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-    }
+    let at = format!("http://127.0.0.1:{}", up.port);
+    let fresh = "-s metadata_minutes=0";
+    proxy(&s, "gprox", "go", &format!("{at}/"), fresh);
+    proxy(&s, "fprox", "files", &format!("{at}/"), fresh);
+    proxy(&s, "oprox", "oci", &format!("{at}/x"), fresh);
     let c = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
         .unwrap();
-    for (path, up, old, new) in [
+    for (path, at, old, new) in [
         (
             "/gprox/example.com/m/@v/list",
             list,
             "v1.0.0\n".to_string(),
             "v1.0.0\nv1.1.0\n".to_string(),
         ),
-        (
-            "/fprox/f.txt",
-            "/f.txt",
-            "OLD".to_string(),
-            "NEW".to_string(),
-        ),
+        ("/fprox/f.txt", "/f.txt", "OLD".into(), "NEW".into()),
         (
             "/v2/oprox/app/manifests/1.0",
             tag,
@@ -726,17 +551,17 @@ fn proxies_keep_what_a_slow_upstream_sends_late() {
             manifest('1'),
         ),
     ] {
-        delay.store(0, Ordering::Relaxed);
+        up.delay.store(0, Ordering::Relaxed);
         let get = || {
             let t = Instant::now();
             let body = c.get(s.url(path)).send().unwrap().text().unwrap();
             (body, t.elapsed())
         };
         assert_eq!(get().0, old, "{path}");
-        for f in files.lock().unwrap().iter_mut().filter(|f| f.0 == up) {
+        for f in up.files.lock().unwrap().iter_mut().filter(|f| f.0 == at) {
             f.2 = new.clone().into_bytes();
         }
-        delay.store(8000, Ordering::Relaxed);
+        up.delay.store(8000, Ordering::Relaxed);
         let (body, took) = get();
         assert_eq!(body, old, "{path}: before the upstream answered");
         assert!(took < Duration::from_secs(8), "{path}: {took:?}");
@@ -748,10 +573,8 @@ fn proxies_keep_what_a_slow_upstream_sends_late() {
             }
             assert_eq!(body, old, "{path}");
             assert!(took < Duration::from_secs(8), "{path}: {took:?}");
-            assert!(
-                t.elapsed() < Duration::from_secs(30),
-                "{path}: what the upstream sent late was not kept"
-            );
+            let late = t.elapsed() < Duration::from_secs(30);
+            assert!(late, "{path}: what the upstream sent late was not kept");
             std::thread::sleep(Duration::from_millis(500));
         }
     }
@@ -762,12 +585,14 @@ fn proxies_keep_what_a_slow_upstream_sends_late() {
 /// the new upstream.
 #[test]
 fn proxies_keep_nothing_their_old_upstream_sends_late() {
-    use std::sync::atomic::Ordering;
     let zip = "/example.com/m/@v/v1.0.0.zip";
-    let (old, old_log, held) = stub_upstream_held(vec![
-        (zip.into(), "application/zip", b"OLD".to_vec()),
-        ("/f.txt".into(), "text/plain", b"OLD".to_vec()),
-    ]);
+    let old = upstream(
+        &[
+            (zip, "application/zip", b"OLD"),
+            ("/f.txt", "text/plain", b"OLD"),
+        ],
+        false,
+    );
     let (new, new_log) = stub_upstream_log(
         0,
         vec![
@@ -777,101 +602,30 @@ fn proxies_keep_nothing_their_old_upstream_sends_late() {
     );
     let s = Server::start();
     for (name, format, path) in [("gp", "go", zip), ("fp", "files", "/f.txt")] {
-        s.cli(&[
-            "repo",
-            "create",
+        proxy(
+            &s,
             name,
-            "-f",
             format,
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream=http://127.0.0.1:{old}/"),
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
-        held.store(true, Ordering::Relaxed);
+            &format!("http://127.0.0.1:{}/", old.port),
+            "",
+        );
+        old.held.store(true, Ordering::Relaxed);
         let url = s.url(&format!("/{name}{path}"));
-        let first =
-            std::thread::spawn(move || reqwest::blocking::get(url).unwrap().text().unwrap());
+        let first = std::thread::spawn(move || get(&url, None).1);
         let t = Instant::now();
-        while !old_log.lock().unwrap().iter().any(|p| p == path) {
+        while !old.log.lock().unwrap().iter().any(|p| p == path) {
             assert!(t.elapsed() < Duration::from_secs(20), "{name}: not asked");
             std::thread::sleep(Duration::from_millis(20));
         }
-        s.cli(&[
-            "repo",
-            "set",
-            name,
-            &format!("upstream=http://127.0.0.1:{new}/"),
-        ])
-        .unwrap();
-        held.store(false, Ordering::Relaxed);
+        cli_ok(
+            &s,
+            &format!("repo set {name} upstream=http://127.0.0.1:{new}/"),
+        );
+        old.held.store(false, Ordering::Relaxed);
         assert_eq!(first.join().unwrap(), "OLD", "{name}");
         let (st, body) = get(&s.url(&format!("/{name}{path}")), None);
         assert_eq!((st, body.as_str()), (200, "NEW"), "{name}");
-        assert!(
-            new_log.lock().unwrap().iter().any(|p| p == path),
-            "{name}: the new upstream was not asked"
-        );
+        let asked = new_log.lock().unwrap().iter().any(|p| p == path);
+        assert!(asked, "{name}: the new upstream was not asked");
     }
-}
-
-/// A stand-in upstream that answers each path with its content type and
-/// body (and 404), noting the path first; while `held` is set, a
-/// request is answered only once it is cleared (connected, not
-/// answered: an upstream slow to answer, or that hangs).
-fn stub_upstream_held(
-    files: Vec<(String, &'static str, Vec<u8>)>,
-) -> (
-    u16,
-    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    use std::io::{BufRead, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let held = Arc::new(AtomicBool::new(false));
-    let (log2, held2, files) = (log.clone(), held.clone(), Arc::new(files));
-    std::thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            let (log, held, files) = (log2.clone(), held2.clone(), files.clone());
-            std::thread::spawn(move || {
-                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
-                let mut line = String::new();
-                if r.read_line(&mut line).is_err() {
-                    return;
-                }
-                loop {
-                    let mut h = String::new();
-                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
-                        break;
-                    }
-                }
-                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                log.lock().unwrap().push(path.clone());
-                let t = Instant::now();
-                while held.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(300) {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                let (st, ct, body) = match files.iter().find(|(p, _, _)| *p == path) {
-                    Some((_, ct, b)) => ("200 OK", *ct, b.clone()),
-                    None => ("404 Not Found", "text/plain", Vec::new()),
-                };
-                let _ = c.write_all(
-                    format!(
-                        "HTTP/1.1 {st}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
-                let _ = c.write_all(&body);
-            });
-        }
-    });
-    (port, log, held)
 }
