@@ -429,7 +429,8 @@ impl Engine {
             // Before the kinds: a format without groups says so, as a
             // change of such a group's settings does.
             let (s, _) = self.read_settings(&n.format, n.kind, &n.settings)?;
-            self.check_group(&n.name, &n.format, listed, &group::listed(&s))?;
+            let deploy = group::deploy_setting(&s);
+            self.check_group(&n.name, &n.format, listed, &group::listed(&s), deploy)?;
         }
         let group = (n.kind == Kind::Group && f.groups()) || (n.kind == Kind::Proxy && f.proxy());
         if !f.kinds().contains(&n.kind) && !group {
@@ -567,14 +568,17 @@ impl Engine {
         let fields = self.fields(&r.format, r.kind)?;
         mirror_only(&fields, r.kind, patch)?;
         let merged = settings::merge(&r.settings, patch);
-        let (s, addrs) = settings::read(&fields, &merged)?;
+        let (mut s, addrs) = settings::read(&fields, &merged)?;
         if r.kind == Kind::Group {
+            // A member taken out takes the group's writes no more.
+            group::drop_deploy_gone(&r.settings, &mut s);
             let before = r.setting_list("members");
             self.check_group(
                 &r.name,
                 &r.format,
                 Listed::Changed(&before),
                 &group::listed(&s),
+                group::deploy_setting(&s),
             )?;
         }
         if !matches!(r.kind, Kind::Group | Kind::Proxy) {

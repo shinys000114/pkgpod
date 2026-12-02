@@ -325,15 +325,20 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
             "members",
             "Repositories of the same format it reads, in this order, hosted and mirror ones before proxies: for each package, the first that has it answers alone.",
         ));
-        v.insert(1, Field::patterns(
+        v.insert(1, Field::text(
+            "deploy",
+            "",
+            "Its first member, a hosted one, that publishes through the group go to (npm, pypi, cargo, maven, files and go groups): one address to install from and publish to. Whoever sets it needs write on it; a publish through the group then needs write on it too, and takes no name the group has from another member unless it reserves or releases it. Empty: the group is read only.",
+        ));
+        v.insert(2, Field::patterns(
             "reserve",
             "Names that never come from a proxy member (a * at the end matches the rest), published here yet or not: your own scope (@example/*, com.example:*).",
         ));
-        v.insert(2, Field::patterns(
+        v.insert(3, Field::patterns(
             "block",
             "Names no member answers (a * at the end matches the rest), and listings and searches leave out.",
         ));
-        v.insert(3, Field::names(
+        v.insert(4, Field::names(
             "release",
             "Exact names that come from a proxy member again where no hosted or mirror member has them, though the group holds or reserves them.",
         ));

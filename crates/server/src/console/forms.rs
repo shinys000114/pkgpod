@@ -43,6 +43,7 @@ pub(crate) fn label_of(name: &str) -> String {
         "metadata_minutes" => "Metadata kept (minutes)",
         "include" => "Only asked upstream",
         "exclude" => "Never asked upstream",
+        "deploy" => "Publishes go to",
         "reserve" => "Never from a proxy",
         "block" => "Blocked",
         "release" => "From a proxy again",

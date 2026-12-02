@@ -286,6 +286,14 @@ pub trait Format: Send + Sync {
     fn groups(&self) -> bool {
         false
     }
+    /// Whether a group of this format may have a deploy member (its
+    /// `deploy`): its first member, hosted, that the writes made
+    /// through the group go to. Only a format whose every write of a
+    /// request passes that request's writer may: what is written
+    /// through the group then passes one place.
+    fn deploys(&self) -> bool {
+        false
+    }
     /// The canonical key of package `name`, as its catalog rows name it
     /// ([`Item::name`]): one for each package its clients take as the
     /// same (a pypi project's PEP 503 name), the same a group's rules

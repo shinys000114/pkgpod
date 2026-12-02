@@ -1853,3 +1853,62 @@ fn choose_a_files_group_blocks_and_reserves_paths() {
     cli_ok(&s, "repo set g release=own/x.txt");
     assert_eq!(anon_get(&s, "/g/own/x.txt"), (200, "theirs\n".into()));
 }
+
+// ---- deploy members: writes through a group (decisions 7 to 10)
+
+/// A group's deploy member (its `deploy`) is its first member, hosted;
+/// groups of a format whose writes it cannot guard (OCI) have none.
+/// Whoever sets it needs write on it, not only admin on the group: a
+/// member they may not read is not there. A member taken out of the
+/// group, by a change of its list or deleted, takes its writes no more.
+#[test]
+fn deploy_member_is_the_first_hosted_one_and_its_setter_may_write_it() {
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create d -f files
+         repo create h -f files
+         repo create hidden -f files
+         repo create img -f oci
+         repo create og -f oci -k group -s members=img",
+    );
+    g_with_admin_u(&s, "d,h");
+    let e = cli_fails(&s, "repo set g deploy=h");
+    let first = "deploy: h is not the group's first member: list it first";
+    assert!(e.contains(first), "{e}");
+    let e = cli_fails(&s, "repo set og deploy=img");
+    let oci = "deploy: oci groups have no deploy member, and take no writes (those of ";
+    assert!(e.contains(oci), "{e}");
+    // u administers g: reading d is not enough, nor is a member u may
+    // not read there.
+    cli_ok(&s, "grant set d user:u read");
+    let (st, v) = patch_g(&s, U, json!({"deploy": "d"}));
+    let why = "setting deploy to d needs write on it: what is published through g goes there";
+    assert_eq!((st, v["error"].as_str()), (403, Some(why)), "{v}");
+    let (st, v) = patch_g(&s, U, json!({"deploy": "hidden"}));
+    assert_eq!(
+        (st, v["error"].as_str()),
+        (404, Some("no repository hidden"))
+    );
+    cli_ok(&s, "grant set d user:u write");
+    let (st, v) = patch_g(&s, U, json!({"deploy": "d", "description": "kept"}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(g_setting(&s, "deploy"), "d");
+    // Kept as it is, it is not checked again.
+    let (st, v) = patch_g(&s, U, json!({"deploy": "d", "description": "again"}));
+    assert_eq!(st, 200, "{v}");
+    // Moved down, refused; taken out, it goes with it.
+    let e = cli_fails(&s, "repo set g members=h,d");
+    assert!(
+        e.contains("deploy: d is not the group's first member"),
+        "{e}"
+    );
+    cli_ok(&s, "repo set g members=h");
+    assert_eq!(g_setting(&s, "deploy"), "");
+    cli_ok(&s, "repo set g members=d,h deploy=d");
+    cli_ok(&s, "repo delete d -y");
+    assert_eq!(
+        (g_setting(&s, "members"), g_setting(&s, "deploy")),
+        (json!(["h"]), json!(""))
+    );
+}

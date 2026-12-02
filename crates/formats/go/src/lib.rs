@@ -322,6 +322,11 @@ impl Format for Go {
         true
     }
 
+    /// Its every write of a request passes the request's writer.
+    fn deploys(&self) -> bool {
+        true
+    }
+
     /// A module's path escaped as its proxy paths are ([`escape`]):
     /// `example.com/Acme` and `example.com/acme` are two modules.
     fn name_key(&self, name: &str) -> Option<String> {

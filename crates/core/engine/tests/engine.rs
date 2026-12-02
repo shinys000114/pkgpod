@@ -63,6 +63,9 @@ impl Format for Toy {
     fn groups(&self) -> bool {
         true
     }
+    fn deploys(&self) -> bool {
+        true
+    }
     fn upload_fields(&self, _: &pkgpod_engine::Objects, _: &Digest) -> Vec<Field> {
         vec![Field::text("path", "", "Where the file goes.")]
     }
@@ -2056,4 +2059,87 @@ fn choose_name_patterns_are_checked_where_they_are_set() {
         err.to_string().starts_with("unknown setting \"reserve\""),
         "{err}"
     );
+}
+
+/// Toy group `name` listing `members`, its deploy member `deploy`.
+fn group_deploying(
+    e: &Engine,
+    name: &str,
+    members: &[&str],
+    deploy: &str,
+) -> pkgpod_engine::Result<()> {
+    let s = json!({ "members": members, "deploy": deploy });
+    e.create_repo(new_repo(name, "toy", Kind::Group, s), "test")
+        .map(|_| ())
+}
+
+/// The name of group `g`'s deploy member, as it reads it.
+fn deploy_of(e: &Engine, g: &str) -> Option<String> {
+    e.deploy_of(&e.repo(g).unwrap()).map(|r| r.name)
+}
+
+/// A group's deploy member is its first member and hosted, at create
+/// and at a change; a member taken out, by a change of the list or
+/// deleted, takes the group's writes no more, the setting emptied with
+/// the change; a change that keeps it but not first is refused. A group
+/// taken in from a dump is not refused for one that is not so: it has
+/// none.
+#[test]
+fn deploy_member_is_the_group_s_first_and_hosted() {
+    let (_d, e) = group_engine();
+    group_deploying(&e, "g", &["h", "h2", "px"], "h").unwrap();
+    assert_eq!(deploy_of(&e, "g").as_deref(), Some("h"));
+    for (ms, d, want) in [
+        (
+            &["h", "h2"][..],
+            "h2",
+            "deploy: h2 is not the group's first member: list it first, so that what is published through the group is what the group answers",
+        ),
+        (
+            &["m", "h"][..],
+            "m",
+            "deploy: m is a toy mirror repository: publishes through the group go to a hosted toy one",
+        ),
+        (
+            &["h"][..],
+            "nosuch",
+            "deploy: nosuch is not the group's first member: list it first, so that what is published through the group is what the group answers",
+        ),
+    ] {
+        let err = group_deploying(&e, "gx", ms, d).unwrap_err().to_string();
+        assert_eq!(err, want, "{ms:?} {d}");
+        assert!(e.repo("gx").is_err());
+    }
+    let err = e
+        .update_settings("g", &json!({"members": ["h2", "h", "px"]}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("deploy: h is not the group's first member"),
+        "{err}"
+    );
+    // Taken out: no deploy member, and none set.
+    e.update_settings("g", &json!({"members": ["h2", "px"]}))
+        .unwrap();
+    assert_eq!(deploy_of(&e, "g"), None);
+    assert_eq!(e.repo("g").unwrap().settings["deploy"], "");
+    e.update_settings("g", &json!({"deploy": "h2"})).unwrap();
+    assert_eq!(deploy_of(&e, "g").as_deref(), Some("h2"));
+    // Deleted: the same.
+    e.delete_repo("h2").unwrap();
+    let g = e.repo("g").unwrap();
+    assert_eq!(
+        (g.setting_list("members"), g.settings["deploy"].as_str()),
+        (vec!["px".to_string()], Some(""))
+    );
+    // Taken in from a dump as it is, and read as none.
+    let n = new_repo(
+        "gi",
+        "toy",
+        Kind::Group,
+        json!({"members": ["px", "h"], "deploy": "h"}),
+    );
+    e.create_repo_imported(n, "import").unwrap();
+    assert_eq!(deploy_of(&e, "gi"), None);
+    assert_eq!(e.repo("gi").unwrap().settings["deploy"], "h");
 }

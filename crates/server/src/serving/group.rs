@@ -930,8 +930,12 @@ fn tagged(mut r: Response, etag: &str) -> Response {
 /// members the change adds are checked: one in `stored`, the group's
 /// list before the change (none at create), was checked when it was
 /// added, so keeping, moving or taking it out needs no right on it.
-/// Then the group's visibility ([`check_visibility`]). The API's create
-/// and settings change ask this, and so the CLI and the console;
+/// Then the group's visibility ([`check_visibility`]). A deploy member
+/// the change sets (`deploy`, another than the stored one) needs write
+/// on it: as its admin consents to its being read through the group, a
+/// writer consents to what is written through the group landing in it
+/// (a member `who` may not read is not there, as above). The API's
+/// create and settings change ask this, and so the CLI and the console;
 /// `admin import` asks nothing of a caller, and the engine takes the
 /// members a dump lists as the group reads them
 /// ([`pkgpod_engine::Listed::Imported`]).
@@ -966,10 +970,36 @@ pub fn check_members(
         .iter()
         .map(|m| app.repo_for(who, m, Role::Read))
         .collect::<crate::Result<_>>()?;
+    // The deploy member as stored, and the one the change sets; a value
+    // that is no text is the engine's to refuse.
+    let was = app
+        .engine
+        .repo(group)
+        .ok()
+        .filter(|g| g.kind == Kind::Group)
+        .map(|g| pkgpod_engine::group::deploy_setting(&g.settings).to_string())
+        .unwrap_or_default();
+    let mut deploy = match settings.get("deploy") {
+        Some(Value::String(d)) => d.clone(),
+        _ => was.clone(),
+    };
+    // A member taken out takes the group's writes no more, as the
+    // engine makes it.
+    if deploy == was && list.as_ref().is_some_and(|l| !l.contains(&deploy.as_str())) {
+        deploy.clear();
+    }
+    if !deploy.is_empty() && deploy != was {
+        let d = app.repo_for(who, &deploy, Role::Read)?;
+        if crate::serving::role(app, who, &d).is_none_or(|r| r < Role::Write) {
+            return Err(crate::Error::Forbidden(format!(
+                "setting deploy to {deploy} needs write on it: what is published through {group} goes there"
+            )));
+        }
+    }
     if let Some(l) = &list {
         let l: Vec<String> = l.iter().map(|m| m.to_string()).collect();
         let listed = pkgpod_engine::Listed::Changed(stored);
-        app.engine.check_group(group, format, listed, &l)?;
+        app.engine.check_group(group, format, listed, &l, &deploy)?;
     }
     for r in &read {
         let m = &r.name;

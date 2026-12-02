@@ -325,6 +325,11 @@ impl Format for Maven {
         true
     }
 
+    /// Its every write of a request passes the request's writer.
+    fn deploys(&self) -> bool {
+        true
+    }
+
     /// An artifact's `groupId:artifactId`, as its catalog rows name it.
     fn name_key(&self, name: &str) -> Option<String> {
         Some(name.to_string())

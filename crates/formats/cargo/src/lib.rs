@@ -447,6 +447,11 @@ impl Format for Cargo {
         true
     }
 
+    /// Its every write of a request passes the request's writer.
+    fn deploys(&self) -> bool {
+        true
+    }
+
     /// A crate's name lower-case, `-` as `_` ([`name_key`]), as cargo
     /// looks a crate up.
     fn name_key(&self, name: &str) -> Option<String> {

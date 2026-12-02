@@ -16,6 +16,11 @@
 //! the list, the API, `admin import` or a delete. What the group holds,
 //! its hosted members' names and those, keeps a name from its proxies
 //! ([`Engine::held`]).
+//!
+//! A group may have a deploy member (its `deploy`): its first member,
+//! hosted, that the writes made through the group go to
+//! ([`Engine::deploy_of`]). A member that leaves the group stops being
+//! its deploy member.
 
 use rusqlite::{Transaction, params};
 use serde_json::Value;
@@ -103,6 +108,10 @@ pub(crate) fn leave_all(
         }
         let kept: Vec<String> = members.into_iter().filter(|m| m != member).collect();
         o.insert("members".into(), Value::from(kept));
+        // It no longer takes the group's writes.
+        if o.get("deploy").and_then(Value::as_str) == Some(member) {
+            o.insert("deploy".into(), Value::from(""));
+        }
         tx.execute(
             "UPDATE repos SET settings = ?1 WHERE id = ?2",
             params![s.to_string(), id],
@@ -137,7 +146,13 @@ impl Engine {
     /// - no proxy comes before a hosted or mirror member: such a list
     ///   is refused, naming both, not reordered (a group asks its
     ///   hosted and mirror members first, so a public registry's
-    ///   package never answers for a name they have).
+    ///   package never answers for a name they have);
+    /// - its deploy member (`deploy`, none if empty) is of a format
+    ///   whose groups take one ([`crate::Format::deploys`]), its first
+    ///   member, there and hosted: what is published through the group
+    ///   is then what the group answers. A list taken in from a dump is
+    ///   not refused for it: one that is not so is read as none
+    ///   ([`Engine::deploy_of`]).
     ///
     /// Its name patterns (`reserve`, `block`, `release`) are checked as
     /// its settings are read ([`crate::settings::Pattern`]).
@@ -147,6 +162,7 @@ impl Engine {
         format: &str,
         listed: Listed,
         members: &[String],
+        deploy: &str,
     ) -> Result<()> {
         if !self.format(format)?.groups() {
             let have: Vec<&str> = self
@@ -223,7 +239,78 @@ impl Engine {
                 }
             }
         }
+        self.check_deploy(format, members, deploy)
+    }
+
+    /// Checks `deploy`, the deploy member a group of `format` listing
+    /// `members` is to have (none if empty), as [`Engine::check_group`]
+    /// says.
+    fn check_deploy(&self, format: &str, members: &[String], deploy: &str) -> Result<()> {
+        if deploy.is_empty() {
+            return Ok(());
+        }
+        if !self.format(format)?.deploys() {
+            let have: Vec<&str> = self
+                .format_order
+                .iter()
+                .copied()
+                .filter(|id| self.format(id).is_ok_and(|f| f.groups() && f.deploys()))
+                .collect();
+            return Err(Error::Invalid(format!(
+                "deploy: {format} groups have no deploy member, and take no writes (those of {} do)",
+                have.join(", ")
+            )));
+        }
+        if members.first().map(String::as_str) != Some(deploy) {
+            return Err(Error::Invalid(format!(
+                "deploy: {deploy} is not the group's first member: list it first, so that what is published through the group is what the group answers"
+            )));
+        }
+        let r = self.repo(deploy)?;
+        if r.kind != Kind::Hosted || r.format != format {
+            return Err(Error::Invalid(format!(
+                "deploy: {deploy} is a {} {} repository: publishes through the group go to a hosted {format} one",
+                r.format,
+                r.kind.as_str()
+            )));
+        }
         Ok(())
+    }
+
+    /// The deploy member of group `g` (its `deploy`), that the writes
+    /// made through it go to: the repository it names, if it is the
+    /// first member the group lists, there, hosted, of its format and
+    /// that format's groups take one ([`crate::Format::deploys`]). A
+    /// group taken in from a dump with one that is not so has none.
+    /// Blocks.
+    pub fn deploy_of(&self, g: &RepoInfo) -> Option<RepoInfo> {
+        let d = deploy_setting(&g.settings);
+        if g.kind != Kind::Group
+            || d.is_empty()
+            || g.setting_list("members").first().map(String::as_str) != Some(d)
+            || !self.format(&g.format).is_ok_and(|f| f.deploys())
+        {
+            return None;
+        }
+        self.repo(d)
+            .ok()
+            .filter(|r| r.kind == Kind::Hosted && r.format == g.format)
+    }
+}
+
+/// The deploy member group settings `settings` name, as stored (empty:
+/// none).
+pub fn deploy_setting(settings: &Value) -> &str {
+    settings.get("deploy").and_then(Value::as_str).unwrap_or("")
+}
+
+/// A change of group settings, from `was` (as stored) to `now`, that
+/// takes out its deploy member and sets no other: the group's writes no
+/// longer go to it, as a member deleted leaves no deploy behind.
+pub(crate) fn drop_deploy_gone(was: &Value, now: &mut Value) {
+    let d = deploy_setting(now).to_string();
+    if !d.is_empty() && deploy_setting(was) == d && !listed(now).contains(&d) {
+        now["deploy"] = Value::from("");
     }
 }
 

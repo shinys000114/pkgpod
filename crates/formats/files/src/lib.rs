@@ -196,6 +196,11 @@ impl Format for Files {
         true
     }
 
+    /// Its every write of a request passes the request's writer.
+    fn deploys(&self) -> bool {
+        true
+    }
+
     fn proxy(&self) -> bool {
         true
     }

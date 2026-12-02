@@ -202,7 +202,7 @@ fn schemas() -> Value {
                     ("storage", string()),
                     (
                         "settings",
-                        json!({"type": "object", "description": "Settings with defaults filled in; a group's members only those the caller may see (it is the group's admin, or may read the member), in order; a proxy's upstream and a mirror's source only for a caller who may write it.", "properties": {"visibility": visibility("Its own visibility, as set.")}}),
+                        json!({"type": "object", "description": "Settings with defaults filled in; a group's members only those the caller may see (it is the group's admin, or may read the member), in order, and its deploy member (deploy) to every reader; a proxy's upstream and a mirror's source only for a caller who may write it.", "properties": {"visibility": visibility("Its own visibility, as set.")}}),
                     ),
                     ("created", integer()),
                     (
@@ -1755,7 +1755,7 @@ fn ops() -> Vec<Op> {
             .reply(201, "The new repository.", sref("Repo")),
         op("get", "/api/v1/repos/{repo}", "repo_get", "A repository.")
             .reply(200, "The repository.", sref("Repo")),
-        op("patch", "/api/v1/repos/{repo}", "repo_patch", "Change settings {settings?, trust_address?, release?} (repository admin; its addresses, urls, server admins only; at a group, a member's admin may take that member out by sending members alone: those of the group's it may read by itself, in order, less that member; a token limited to some repositories must name the group too); republishes. A proxy given another upstream forgets what it cached (evicted). A mirror's source or a proxy's upstream is trusted as who changes it is (address_trusted): a server admin's may be on an internal network; anyone else's is refused (403) if its host is, or resolves only to, an address other than a public one or one upstream_allow lists. One sent back as it is keeps its trust. trust_address: true (server admins) trusts it as it is. A member a group's change takes out leaves the names it held with the group, unless release: true (the group's admins).")
+        op("patch", "/api/v1/repos/{repo}", "repo_patch", "Change settings {settings?, trust_address?, release?} (repository admin; its addresses, urls, server admins only; at a group, a member's admin may take that member out by sending members alone: those of the group's it may read by itself, in order, less that member; a token limited to some repositories must name the group too); republishes. A proxy given another upstream forgets what it cached (evicted). A mirror's source or a proxy's upstream is trusted as who changes it is (address_trusted): a server admin's may be on an internal network; anyone else's is refused (403) if its host is, or resolves only to, an address other than a public one or one upstream_allow lists. One sent back as it is keeps its trust. trust_address: true (server admins) trusts it as it is. A member a group's change takes out leaves the names it held with the group, unless release: true (the group's admins), and is its deploy member no more; setting a group's deploy member (deploy, its first member, hosted) needs write on it.")
             .body("RepoPatch")
             .reply(200, "The repository as changed; to a member's admin who took it out of a group it may not read, the group's name, format and kind alone.", json!({"anyOf": [
                 sref("Repo"),

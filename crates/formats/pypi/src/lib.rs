@@ -231,6 +231,11 @@ impl Format for Pypi {
         true
     }
 
+    /// Its every write of a request passes the request's writer.
+    fn deploys(&self) -> bool {
+        true
+    }
+
     /// A project's PEP 503 name: `Hello_World` and `hello.world` are
     /// one project to pip.
     fn name_key(&self, name: &str) -> Option<String> {

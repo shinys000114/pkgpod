@@ -511,6 +511,11 @@ impl Format for Npm {
         true
     }
 
+    /// Its every write of a request passes the request's writer.
+    fn deploys(&self) -> bool {
+        true
+    }
+
     /// A package's name as it is: a scope keeps it apart, and npm takes
     /// no other spelling of a name for it.
     fn name_key(&self, name: &str) -> Option<String> {
