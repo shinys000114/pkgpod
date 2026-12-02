@@ -636,7 +636,10 @@ repository deleted and made again under the same name (or one moved
 to that name) has new ids: a server admin, or a repository admin for
 their rule, saves the rule again without them (`pkgpod trust add` with
 the same name, or the console's form with those lines taken out of its
-claims), and the next run pins it again. Any
+claims), and the next run pins it again. A `trust add` of the same
+name replaces all of the rule's claims, so any one that leaves the ids
+out unpins it too; the console's form keeps them unless they are taken
+out. Any
 other OIDC issuer (GitLab, a Gitea or Forgejo runner) works with
 `--issuer <https URL>` and `--claim name=pattern` for its claims.
 A rule without `--user` gives a **publisher token** instead: it writes

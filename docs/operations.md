@@ -319,9 +319,8 @@ pkgpod settings --trusted-proxies 127.0.0.1   # Caddy on the same machine
 lists, the client is the last address of `X-Forwarded-For` that it does
 not list (the first ones are the client's to write), so list every
 proxy between the clients and pkgpod: with a CDN in front of Caddy, its
-networks too, unless Caddy itself takes the client's address from the
-CDN (its `trusted_proxies`). A peer it does not list is the client
-itself, whatever it sends.
+networks too. A peer it does not list is the client itself, whatever
+it sends.
 
 nginx:
 
