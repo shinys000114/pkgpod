@@ -441,9 +441,10 @@ in its own crate (`src/rules.rs`), registered in its row with
   `metadata_minutes`; the package name for `exclude`; the version for
   pins), `limit` the most fetched for it where its kind's (256 MiB a
   document, 4 GiB a file) is not it (cargo's upstream `config.json`,
-  a maven SNAPSHOT's file), `prepare` where a file is upstream and
-  what it must hash to, `make` an answer made from a kept document
-  (npm's packument, pypi's project page), `own` the proxy's own
+  a maven SNAPSHOT's file; a document's above 256 MiB is fetched as a
+  file is, with no cap on the whole), `prepare` where a file is
+  upstream and what it must hash to, `make` an answer made from a kept
+  document (npm's packument, pypi's project page), `own` the proxy's own
   documents (cargo's `config.json`, made as a cargo group's is),
   `name_doc` and `proxy_name` what a group asks it for a package. Add
   the id to `proxy::LISTED` too, the order a refusal of another

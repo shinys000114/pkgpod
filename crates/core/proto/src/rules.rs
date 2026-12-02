@@ -228,7 +228,9 @@ pub trait ProxyRules: Send + Sync {
     /// The most the proxy fetches for `a`: past it the fetch fails, and
     /// nothing is kept. As its kind says ([`limit_of`]), unless the
     /// format knows `a` to be smaller (cargo's `config.json`) or a file
-    /// asked for again (a maven SNAPSHOT's).
+    /// asked for again (a maven SNAPSHOT's). A document's above
+    /// [`MAX_META`] is fetched as a file is: a minute for each part,
+    /// with no cap on the whole.
     fn limit(&self, a: &Asked) -> u64 {
         limit_of(a.kind)
     }
