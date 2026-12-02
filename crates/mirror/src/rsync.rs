@@ -14,6 +14,7 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use pkgpod_base::addr::RsyncAddr;
 use pkgpod_net::RsyncTarget;
 use serde::Serialize;
 
@@ -51,6 +52,12 @@ pub struct RsyncMirror {
     pub excludes: Vec<String>,
     /// Writes `project/trace/<host>` after an `apt` sync.
     pub trace_host: Option<String>,
+    /// The source the log and the report name, in place of the address
+    /// rsync is run against and the directory it writes (None: those).
+    /// What rsync says of that address is said of the source's host:
+    /// an import's log and summary are shown to every reader of its
+    /// repository, who is not to learn what the host resolved to here.
+    pub shown: Option<RsyncAddr>,
 }
 
 impl RsyncMirror {
@@ -69,12 +76,30 @@ impl RsyncMirror {
             bwlimit: None,
             excludes: vec![],
             trace_host: None,
+            shown: None,
         }
     }
 
     /// The daemon's address rsync is run against.
     pub fn source(&self) -> &str {
         self.source.url()
+    }
+
+    /// A line rsync wrote, as the log and the report give it: with
+    /// [`RsyncMirror::shown`] a name, the address it resolved to is
+    /// written as that name.
+    fn said(&self, line: String) -> String {
+        let Some(name) = self
+            .shown
+            .as_ref()
+            .map(|s| s.host())
+            .filter(|h| h.ip().is_none())
+        else {
+            return line;
+        };
+        let (ip, name) = (self.source.address(), name.to_string());
+        line.replace(&format!("[{ip}]"), &name)
+            .replace(&ip.to_string(), &name)
     }
 
     /// Checks the trace host. The source is a daemon's by its type: no
@@ -200,11 +225,10 @@ pub fn sync(m: &RsyncMirror, ctx: &Ctx) -> Result<RsyncReport, Error> {
         }
     };
     for (stage, extra, delete) in passes {
-        (ctx.log)(&format!(
-            "rsync {stage}: {} -> {}",
-            m.source(),
-            ctx.dest.display()
-        ));
+        (ctx.log)(&match &m.shown {
+            Some(s) => format!("rsync {stage}: {s}"),
+            None => format!("rsync {stage}: {} -> {}", m.source(), ctx.dest.display()),
+        });
         let pass = run_pass(m, ctx, stage, &extra, delete)?;
         let code = pass.exit_code;
         report.passes.push(pass);
@@ -399,6 +423,7 @@ fn run_pass(
             let (stats, errors) = (&stats, &errors);
             s.spawn(move || {
                 for line in BufReader::new(r).lines().map_while(Result::ok) {
+                    let line = m.said(line);
                     if line.starts_with("Number of ")
                         || line.starts_with("Total transferred file size")
                     {

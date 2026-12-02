@@ -277,12 +277,13 @@ impl Egress {
             }
             (_, None) => return Err(Refused::Unresolved(host.to_string())),
         };
+        let ip = ip.to_canonical();
         let mut url = String::from("rsync://");
         if let Some(u) = addr.user() {
             url.push_str(u);
             url.push('@');
         }
-        match ip.to_canonical() {
+        match ip {
             IpAddr::V4(a) => url.push_str(&format!("{a}:{}/", addr.port())),
             IpAddr::V6(a) => url.push_str(&format!("[{a}]:{}/", addr.port())),
         }
@@ -294,7 +295,7 @@ impl Egress {
             url.push_str(s);
             url.push('/');
         }
-        Ok(RsyncTarget { url })
+        Ok(RsyncTarget { url, address: ip })
     }
 }
 
@@ -321,6 +322,7 @@ async fn answering(ips: &[IpAddr], port: u16, wait: Duration) -> IpAddr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RsyncTarget {
     url: String,
+    address: IpAddr,
 }
 
 impl RsyncTarget {
@@ -328,6 +330,12 @@ impl RsyncTarget {
     /// source.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The address in [`RsyncTarget::url`]: what the source's host
+    /// resolved to here (an IPv4 address as such, never mapped).
+    pub fn address(&self) -> IpAddr {
+        self.address
     }
 
     /// The rsync program at `program` with its environment cleared but
@@ -783,6 +791,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(t.url(), "rsync://[::1]:8873/m/a/b/");
+        assert_eq!(t.address(), IpAddr::from(std::net::Ipv6Addr::LOCALHOST));
         let t = eg
             .rsync_target(&rsync("rsync://192.0.2.7/"), Reach::Public)
             .await
@@ -829,6 +838,7 @@ mod tests {
             let src = rsync(&format!("rsync://{name}:{port}/m/"));
             let t = eg.rsync_target(&src, Reach::Internal).await.unwrap();
             assert_eq!(t.url(), format!("rsync://{at}:{port}/m/"), "{name}");
+            assert_eq!(t.address().to_string(), at, "{name}");
         }
         // Those outside the reach are not tried.
         let t = eg
@@ -843,6 +853,7 @@ mod tests {
     fn net_rsync_command_environment_cleared() {
         let t = RsyncTarget {
             url: "rsync://1.2.3.4:873/m/".into(),
+            address: [1, 2, 3, 4].into(),
         };
         let out = t.command(Path::new("/usr/bin/env")).output().unwrap();
         assert!(out.status.success());

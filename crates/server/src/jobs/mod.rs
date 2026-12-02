@@ -26,7 +26,8 @@ use pkgpod_base::db::Db;
 use pkgpod_base::now;
 use pkgpod_engine::{Kind, RepoInfo};
 use pkgpod_mirror::fetch::Http;
-use pkgpod_net::{Client, Egress, Options, Reach, RsyncTarget, Scope};
+use pkgpod_mirror::rsync::{Mode, RsyncMirror};
+use pkgpod_net::{Client, Egress, Options, Reach, Scope};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -85,7 +86,8 @@ pub const HIDDEN: &str = "its summary and log are shown to those who may sync th
 /// with the address it could not reach): it is shown whole only to who
 /// sees the source ([`crate::serving::sees_upstream`]). An import's
 /// source is its own, given to be shown to every reader of the
-/// repository ([`import::start`] takes none with a password).
+/// repository ([`import::start`] takes none with a password); its log
+/// names that source, never the address its host resolved to here.
 pub(crate) fn whole_to(app: &App, c: &Caller, r: &RepoInfo, kind: &str) -> bool {
     kind != "sync" || crate::serving::sees_upstream(app, c, r)
 }
@@ -836,11 +838,20 @@ fn int_of(r: &RepoInfo, k: &str, d: i64) -> i64 {
 pub(crate) struct Fetching {
     egress: Arc<Egress>,
     reach: Reach,
+    /// Whether the job's log may name the address the source's host
+    /// resolved to: a sync's, shown only to who sees its source, does;
+    /// an import's, shown to every reader ([`whole_to`]), does not.
+    shows_address: bool,
 }
 
 impl Fetching {
+    /// An import's, at the reach of who started it.
     pub(crate) fn new(egress: Arc<Egress>, reach: Reach) -> Fetching {
-        Fetching { egress, reach }
+        Fetching {
+            egress,
+            reach,
+            shows_address: false,
+        }
     }
 
     /// A mirror's: internal addresses only from the host of a source a
@@ -873,7 +884,11 @@ impl Fetching {
         } else {
             Reach::Public
         };
-        Ok(Fetching::new(app.egress(), reach))
+        Ok(Fetching {
+            egress: app.egress(),
+            reach,
+            shows_address: true,
+        })
     }
 
     /// The check before anything is fetched from `host`: refused when it
@@ -902,17 +917,27 @@ impl Fetching {
         Http::with_client(self.client(src)?).map_err(|e| e.to_string())
     }
 
-    /// What rsync is run against for `src`: its host resolved and
-    /// checked here, written as the address.
+    /// The rsync run of `src` in `mode`: its host resolved and checked
+    /// here, rsync run against the address. A sync's log names that
+    /// address; an import's names the source alone, and the address
+    /// goes to the server's log.
     fn rsync(
         &self,
         src: &RsyncAddr,
+        mode: Mode,
         log: &(dyn Fn(&str) + Sync),
-    ) -> std::result::Result<RsyncTarget, String> {
+    ) -> std::result::Result<RsyncMirror, String> {
         let t = block_on(self.egress.rsync_target(src, self.reach))?
             .map_err(|e| format!("the source: {e}"))?;
-        log(&format!("rsync from {src} at {}", t.url()));
-        Ok(t)
+        let mut m = RsyncMirror::to(&t, mode);
+        if self.shows_address {
+            log(&format!("rsync from {src} at {}", t.url()));
+        } else {
+            log(&format!("rsync from {src}"));
+            tracing::info!("an import's rsync from {src} at {}", t.url());
+            m.shown = Some(src.clone());
+        }
+        Ok(m)
     }
 }
 
@@ -979,8 +1004,7 @@ pub(crate) fn fetch_tree(
     let src = match source {
         Address::Http(a) => a,
         Address::Rsync(a) => {
-            let t = out.rsync(a, log)?;
-            let mut m = pkgpod_mirror::rsync::RsyncMirror::to(&t, pkgpod_mirror::rsync::Mode::Tree);
+            let mut m = out.rsync(a, Mode::Tree, log)?;
             m.delete = o.delete;
             m.max_delete = o.max_delete;
             m.bwlimit = o.bwlimit;
@@ -1075,15 +1099,14 @@ fn sync(
         Address::Local(_) => None,
         Address::Registry(_) => return Err("the source: not a mirror's".into()),
         Address::Rsync(a) => {
-            let t = out.rsync(a, log)?;
             // Packages first, then the indexes that name them.
             let mode = match r.format.as_str() {
-                "rpm" => pkgpod_mirror::rsync::Mode::Rpm,
-                "arch" => pkgpod_mirror::rsync::Mode::Arch,
-                "apk" => pkgpod_mirror::rsync::Mode::Apk,
-                _ => pkgpod_mirror::rsync::Mode::Apt,
+                "rpm" => Mode::Rpm,
+                "arch" => Mode::Arch,
+                "apk" => Mode::Apk,
+                _ => Mode::Apt,
             };
-            let mut m = pkgpod_mirror::rsync::RsyncMirror::to(&t, mode);
+            let mut m = out.rsync(a, mode, log)?;
             m.delete = r.setting_bool("prune");
             m.max_delete = int_of(r, "max_delete", 10_000).max(0) as usize;
             m.bwlimit = bwlimit;

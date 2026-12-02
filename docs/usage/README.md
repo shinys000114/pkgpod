@@ -770,7 +770,9 @@ source there; the directory is read where it is and left as it was.
 An http(s) source, or an OCI import's registry, takes no user or
 password in its address (it is shown in the job's log and the
 version's summary, to every reader): one that holds them is refused
-before any job is made. An import fetches as who started it: a server
+before any job is made. The log names the source as it was given,
+never the address its host resolved to on the server (which goes to
+the server's own log). An import fetches as who started it: a server
 admin's may reach an internal network, anyone else's reaches public
 addresses and what the server's `upstream_allow` lists, and fails
 before anything is fetched when its source is elsewhere (see

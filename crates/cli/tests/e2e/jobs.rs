@@ -632,6 +632,58 @@ fn import_addr_reach_is_the_callers() {
     assert_eq!(get(&s.url("/f/hello.txt"), None).1, "hello");
 }
 
+/// An rsync import's log and summary, which every reader of the
+/// repository is shown, name its source as given: never the address its
+/// host resolved to on the server (rsync's own errors included), nor
+/// the directory the server stages it in.
+#[test]
+fn import_log_no_ip_names_the_rsync_source_alone() {
+    if !have("rsync") {
+        return;
+    }
+    let s = Server::start();
+    s.add_repo("f files visibility=public");
+    s.add_user("r", &[("f", "read")]);
+    let up = tempfile::tempdir().unwrap();
+    std::fs::write(up.path().join("hello.txt"), "hello").unwrap();
+    let d = RsyncDaemon::start(up.path());
+    let port = d.url.trim_end_matches("/up/").rsplit(':').next().unwrap();
+    let reader = |src: &str| {
+        let j = &s.json(&["jobs", "f"])[0];
+        let at = format!("{}/api/v1/jobs/{}", s.api, j["id"]);
+        let (st, log) = get(&format!("{at}/log"), Some(("r", "r-password")));
+        assert_eq!(st, 200, "{log}");
+        let (st, job) = get(&at, Some(("r", "r-password")));
+        assert_eq!(st, 200, "{job}");
+        let job: Value = serde_json::from_str(&job).unwrap();
+        let summary = job["summary"].as_str().unwrap().to_string();
+        let text = format!("{log}\n{summary}");
+        let data = s.dir.path().to_str().unwrap();
+        for bad in ["127.0.0.1", "::1", data] {
+            assert!(!text.contains(bad), "{bad}: {text}");
+        }
+        assert!(log.contains(&format!("rsync from {src}\n")), "{log}");
+        (job["state"].as_str().unwrap().to_string(), summary, log)
+    };
+
+    let src = format!("rsync://localhost:{port}/up/");
+    s.pkgpod(&format!("import f {src} --wait"));
+    let (state, summary, _) = reader(&src);
+    assert_eq!(state, "ok", "{summary}");
+    assert_eq!(get(&s.url("/f/hello.txt"), None).1, "hello");
+
+    // rsync's own error names the host it could not reach as given.
+    let src = format!("rsync://localhost:{}/up/", free_port());
+    assert!(s.try_pkgpod(&format!("import f {src} --wait")).is_err());
+    let (state, summary, log) = reader(&src);
+    assert_eq!(state, "failed", "{summary}");
+    let why = "failed to connect to localhost (localhost)";
+    assert!(
+        summary.contains(why) && log.contains(why),
+        "{summary}\n{log}"
+    );
+}
+
 /// A public files repository `b` with builds b1 to b4 of app.bin under
 /// builds/, each linked as current.bin in it when `current`.
 fn builds(s: &Server, current: bool) {
