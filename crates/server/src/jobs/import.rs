@@ -829,7 +829,12 @@ fn run_oci(
             }
             let d = format!("sha256:{}", b.hex());
             let mut inc = store.incoming().map_err(|e| e.to_string())?;
-            let n = reg.blob(ir, &d, &mut inc).map_err(|e| e.to_string())?;
+            // As large as a push may be, read until the job is
+            // cancelled.
+            let max = pkgpod_oci::protocol::MAX_BLOB;
+            let n = reg
+                .blob(ir, &d, max, cancel, &mut inc)
+                .map_err(|e| e.to_string())?;
             store
                 .commit(inc, Some(b))
                 .map_err(|e| format!("{d}: {e}"))?;
@@ -862,7 +867,7 @@ fn run_oci(
             ir.base, ir.name, ir.reference
         ));
         let (body, mt, _) = reg
-            .manifest(&ir, &ir.reference)
+            .manifest(&ir, &ir.reference, cancel)
             .map_err(|e| e.to_string())?;
         let top = pkgpod_oci::parse_manifest(&body, Some(&mt)).map_err(|e| e.to_string())?;
         let tagged = if top.is_index() {
@@ -885,7 +890,7 @@ fn run_oci(
             let mut kids = Vec::new();
             for d in &descs {
                 let cd = d["digest"].as_str().unwrap_or("");
-                let (cb, cmt, _) = reg.manifest(&ir, cd).map_err(|e| e.to_string())?;
+                let (cb, cmt, _) = reg.manifest(&ir, cd, cancel).map_err(|e| e.to_string())?;
                 kids.push(take(&ir, &image, &cb, &cmt, &mut manifests)?);
             }
             if req.platforms.is_empty() {

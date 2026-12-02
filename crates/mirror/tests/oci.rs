@@ -5,6 +5,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use pkgpod_mirror::oci::{Blocking, Creds, Registry, parse_ref};
@@ -20,6 +21,9 @@ fn registry(creds: Option<Creds>) -> Blocking {
         .unwrap();
     Blocking::new(Registry::new(client, creds)).unwrap()
 }
+
+/// A job not cancelled.
+static GOES_ON: AtomicBool = AtomicBool::new(false);
 
 fn sha(b: &[u8]) -> String {
     format!(
@@ -138,12 +142,16 @@ fn bearer_tokens_like_docker_hub() {
     let (base, seen) = fake(files, None);
     let reg = registry(None);
     let r = parse_ref(&base, "team/app:1.0").unwrap();
-    let (body, got_mt, digest) = reg.manifest(&r, &r.reference).unwrap();
+    let (body, got_mt, digest) = reg.manifest(&r, &r.reference, &GOES_ON).unwrap();
     assert_eq!(body, m.as_bytes());
     assert_eq!(got_mt, mt);
     assert_eq!(digest, sha(m.as_bytes()));
     let mut out = Vec::new();
-    assert_eq!(reg.blob(&r, &sha(&layer), &mut out).unwrap(), 11);
+    assert_eq!(
+        reg.blob(&r, &sha(&layer), u64::MAX, &GOES_ON, &mut out)
+            .unwrap(),
+        11
+    );
     assert_eq!(out, layer);
     let seen = seen.lock().unwrap().clone();
     // One challenge, one token, then the token reused.
@@ -159,7 +167,7 @@ fn bearer_tokens_like_docker_hub() {
     );
     // A digest that is not the body's is refused.
     let wrong = format!("sha256:{}", "0".repeat(64));
-    assert!(reg.manifest(&r, &wrong).is_err());
+    assert!(reg.manifest(&r, &wrong, &GOES_ON).is_err());
 }
 
 #[test]
@@ -175,10 +183,10 @@ fn token_with_credentials() {
     // "user:pw" in Basic.
     let (base, _) = fake(files, Some("dXNlcjpwdw=="));
     let r = parse_ref(&base, "x").unwrap();
-    assert!(registry(None).manifest(&r, "latest").is_err());
+    assert!(registry(None).manifest(&r, "latest", &GOES_ON).is_err());
     let reg = registry(Some(Creds::Basic {
         user: "user".into(),
         password: "pw".into(),
     }));
-    assert_eq!(reg.manifest(&r, "latest").unwrap().0, m);
+    assert_eq!(reg.manifest(&r, "latest", &GOES_ON).unwrap().0, m);
 }

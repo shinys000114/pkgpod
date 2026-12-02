@@ -1499,6 +1499,141 @@ fn oci_import_of_chosen_images() {
     assert!(import(&["--platform", "linux/s390x"], true).is_err());
 }
 
+/// A registry for imports whose layers come slowly: image `slow`'s
+/// layer is a GiB it sends 1 KiB at a time, `big`'s one its length says
+/// is over 16 GiB, sent the same way. When it began to send a layer,
+/// and how long it sent it before its writes failed (the connection
+/// closed).
+#[allow(clippy::type_complexity)]
+fn dribbling_registry() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Duration>)>>,
+) {
+    use std::io::{BufRead, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new((None, None)));
+    let s2 = seen.clone();
+    let cfg = digest_of(b"{}");
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let (seen, cfg) = (s2.clone(), cfg.clone());
+            std::thread::spawn(move || {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                let mut h = String::new();
+                while r.read_line(&mut h).is_ok_and(|n| n > 2) {
+                    h.clear();
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let name = path.trim_start_matches("/v2/").split('/').next();
+                let layer = digest_of(format!("{} layer", name.unwrap_or("")).as_bytes());
+                let send = |c: &mut std::net::TcpStream, head: &str, body: &[u8]| {
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = c.write_all(body);
+                };
+                if path.contains("/manifests/") {
+                    let m = image_manifest(&cfg, &[(&layer, 1 << 30)], None);
+                    let head = format!("200 OK\r\nContent-Type: {OCI_M}");
+                    return send(&mut c, &head, m.as_bytes());
+                }
+                if path.ends_with(&cfg) {
+                    return send(&mut c, "200 OK", b"{}");
+                }
+                if !path.ends_with(&layer) {
+                    return send(&mut c, "404 Not Found", b"");
+                }
+                let len: u64 = if name == Some("big") {
+                    17 << 30
+                } else {
+                    1 << 30
+                };
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                let at = std::time::Instant::now();
+                seen.lock().unwrap().0 = Some(at);
+                while c.write_all(&[7u8; 1024]).is_ok() && at.elapsed().as_secs() < 60 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                seen.lock().unwrap().1 = Some(at.elapsed());
+            });
+        }
+    });
+    (base, seen)
+}
+
+/// An import is cancelled while it reads a blob (it was looked at only
+/// between blobs, so a slow layer was read to its end), and it closes
+/// the connection; a blob larger than a push may be (16 GiB) is not
+/// read (it was taken whatever its size), and the import fails.
+#[test]
+fn oci_import_cancel_while_a_blob_is_read_and_a_blob_past_16_gib() {
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    s.mkrepo("dst -f oci");
+    let (up, seen) = dribbling_registry();
+    let state = |id: &str| -> (String, String) {
+        let j = s.json(&["job", id]);
+        let f = |k: &str| j[k].as_str().unwrap_or("").to_string();
+        (f("state"), f("summary"))
+    };
+    let ended = |id: &str| -> (String, String) {
+        let t = Instant::now();
+        loop {
+            let st = state(id);
+            if !matches!(st.0.as_str(), "queued" | "running") {
+                return st;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "job {id}: {st:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let start = |image: &str| -> String {
+        let out = s.cli(&["import", "dst", &up, "--image", image]).unwrap();
+        out.split_whitespace().nth(1).unwrap().to_string()
+    };
+    let id = start("slow:1.0");
+    let t = Instant::now();
+    while seen.lock().unwrap().0.is_none() {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the layer is not asked"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    s.cli(&["job", &id, "--cancel"]).unwrap();
+    let cancelled = Instant::now();
+    assert_eq!(ended(&id).0, "cancelled");
+    assert!(cancelled.elapsed() < Duration::from_secs(5));
+    let t = Instant::now();
+    while seen.lock().unwrap().1.is_none() {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the layer is still read"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Nothing of it is kept.
+    let r = send_as(
+        Method::GET,
+        &s.url("/v2/dst/slow/manifests/1.0"),
+        Who::Anon,
+        "",
+    );
+    assert_ne!(r.status, 200);
+    // A layer its length says is past 16 GiB is not read.
+    *seen.lock().unwrap() = (None, None);
+    let id = start("big:1.0");
+    let (st, summary) = ended(&id);
+    assert_eq!(st, "failed", "{summary}");
+    assert!(summary.contains("larger than"), "{summary}");
+}
+
 #[test]
 fn oci_at_a_host_root() {
     let s = Server::start();

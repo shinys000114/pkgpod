@@ -125,7 +125,10 @@ The source is a registry (`https://host`, or `docker.io`); `--image`
 takes `name[:tag]` or `name@sha256:...` (several, comma-separated);
 `--path` is put before the image names here (`mirrored/team/app`);
 `--username` asks for the password on standard input (not kept). In
-the console: Upload & change, Import.
+the console: Upload & change, Import. A manifest is read up to 4 MiB
+and a blob up to 16 GiB, as a push takes them: an image with a larger
+one fails. A cancelled import stops at once, in the middle of a layer
+too.
 
 ## Proxies
 

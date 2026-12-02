@@ -14,6 +14,8 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use pkgpod_base::addr::{Address, Host, HttpAddr, RegistryAddr, Use};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, WWW_AUTHENTICATE};
@@ -671,8 +673,9 @@ async fn read_up_to(mut resp: Response, max: u64, what: &str) -> Result<Vec<u8>,
 }
 
 /// A registry's client for a caller outside tokio (an import's job):
-/// each call waits for the async one, on a runtime of its own. Made,
-/// used and dropped outside any runtime.
+/// each call waits for the async one, on a runtime of its own, and
+/// gives it up as soon as its job is cancelled. Made, used and dropped
+/// outside any runtime.
 pub struct Blocking {
     reg: Registry,
     rt: tokio::runtime::Runtime,
@@ -686,19 +689,44 @@ impl Blocking {
         Ok(Blocking { reg, rt })
     }
 
+    /// Waits for `f`, or gives it up once `cancel` is set (looked at
+    /// every 100 ms, while it waits for the registry as while it reads):
+    /// [`Error::Interrupted`].
+    fn until<T>(&self, cancel: &AtomicBool, f: impl Future<Output = T>) -> Result<T, Error> {
+        self.rt.block_on(async {
+            tokio::pin!(f);
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    out = &mut f => return Ok(out),
+                    _ = tick.tick() => if cancel.load(Ordering::Relaxed) {
+                        return Err(Error::Interrupted);
+                    },
+                }
+            }
+        })
+    }
+
     /// [`Registry::manifest`], or why not.
     pub fn manifest(
         &self,
         r: &ImageRef,
         reference: &str,
+        cancel: &AtomicBool,
     ) -> Result<(Vec<u8>, String, String), Error> {
-        self.rt.block_on(self.reg.manifest(r, reference)).found()
+        self.until(cancel, self.reg.manifest(r, reference))?.found()
     }
 
-    /// [`Registry::blob`], of any size, or why not.
-    pub fn blob(&self, r: &ImageRef, digest: &str, w: &mut impl Write) -> Result<u64, Error> {
-        self.rt
-            .block_on(self.reg.blob(r, digest, u64::MAX, w))?
+    /// [`Registry::blob`] of at most `max` bytes, or why not.
+    pub fn blob(
+        &self,
+        r: &ImageRef,
+        digest: &str,
+        max: u64,
+        cancel: &AtomicBool,
+        w: &mut impl Write,
+    ) -> Result<u64, Error> {
+        self.until(cancel, self.reg.blob(r, digest, max, w))??
             .found()
     }
 }
@@ -1139,12 +1167,63 @@ mod tests {
         let reg = Blocking::new(registry(None)).unwrap();
         let r = parse_ref(&base, "app").unwrap();
         for _ in 0..2 {
-            let e = reg.manifest(&r, "1.0").unwrap_err().to_string();
+            let e = reg.manifest(&r, "1.0", &AtomicBool::new(false));
+            let e = e.unwrap_err().to_string();
             assert!(
                 e.ends_with("401 Unauthorized: the registry needs credentials"),
                 "{e}"
             );
         }
+    }
+
+    /// An import's blob is given up as soon as its job is cancelled, as
+    /// it is read (it was read to its end): what was read so far is
+    /// written, and the connection is closed with the client.
+    #[test]
+    fn oci_import_cancel_while_a_blob_is_read() {
+        use std::io::BufRead;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let (cut, closed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Some(Ok(mut c)) = l.incoming().next() else {
+                return;
+            };
+            let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+            let mut h = String::new();
+            while r.read_line(&mut h).is_ok_and(|n| n > 2) {
+                h.clear();
+            }
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                1u64 << 30
+            );
+            let at = std::time::Instant::now();
+            while c.write_all(&[7u8; 1024]).is_ok() && at.elapsed().as_secs() < 30 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = cut.send(at.elapsed());
+        });
+        let reg = Blocking::new(registry(None)).unwrap();
+        let r = parse_ref(&base, "app").unwrap();
+        let d = format!("sha256:{}", "0".repeat(64));
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            c2.store(true, Ordering::Relaxed);
+        });
+        let (at, mut w) = (std::time::Instant::now(), Vec::new());
+        let got = reg.blob(&r, &d, u64::MAX, &cancel, &mut w);
+        assert!(matches!(got, Err(Error::Interrupted)), "{got:?}");
+        assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+        assert!(!w.is_empty());
+        // Its connection goes with the client's runtime, as the job
+        // ends.
+        drop(reg);
+        let sent = closed.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(sent < Duration::from_secs(20), "{sent:?}");
     }
 
     /// A Bearer token is kept by its realm and scope: a name's requests
