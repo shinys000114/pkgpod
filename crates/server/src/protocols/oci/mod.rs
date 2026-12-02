@@ -632,7 +632,7 @@ mod tests {
         let a = oci_proxy(&app, "oa", "http://127.0.0.1:9/x");
         let b = oci_proxy(&app, "ob", "http://127.0.0.1:9/x");
         let of = |id| {
-            let (g, up) = app.oci_upstreams.of(&app, id).unwrap();
+            let (g, up, _) = app.oci_upstreams.of(&app, id).unwrap();
             (g, Arc::as_ptr(&up) as *const ())
         };
         let first = of(a.id);
@@ -667,5 +667,33 @@ mod tests {
         assert_eq!(logged_in.0, 1);
         assert_ne!(logged_in.1, moved.1);
         assert_eq!(of(a.id), logged_in);
+    }
+
+    /// An OCI proxy's fallbacks are registries asked as its upstream is,
+    /// in their order, named by their address: made again as they
+    /// change, and the generation of its upstream is not changed by them.
+    #[test]
+    fn fallback_an_oci_proxy_s_registries_follow_its_settings() {
+        use crate::serving::proxy::tests::app;
+        let (_d, app) = app();
+        let a = oci_proxy(&app, "oa", "http://127.0.0.1:9/x");
+        let (_, up, none) = app.oci_upstreams.of(&app, a.id).unwrap();
+        assert!(none.is_empty());
+        app.engine
+            .update_settings(
+                "oa",
+                &serde_json::json!({"fallbacks": ["http://127.0.0.1:8/y", "127.0.0.1:7"]}),
+            )
+            .unwrap();
+        let (g, again, fallbacks) = app.oci_upstreams.of(&app, a.id).unwrap();
+        assert_eq!(g, 0);
+        assert!(!Arc::ptr_eq(&up, &again), "not made again");
+        let names: Vec<&str> = fallbacks.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["http://127.0.0.1:8/y", "https://127.0.0.1:7"]);
+        assert!(
+            fallbacks
+                .iter()
+                .all(|f| matches!(f.from, pkgpod_proto::fetch::From::Via(_)))
+        );
     }
 }

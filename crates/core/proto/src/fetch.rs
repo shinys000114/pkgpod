@@ -116,6 +116,18 @@ impl Derived {
     }
 }
 
+/// Where a file may come from where the upstream failed: one of a
+/// proxy's `fallbacks` ([`Want::fallbacks`]).
+#[derive(Debug, Clone)]
+pub struct Fallback {
+    /// Its address, as set: what the log names it by, and what rests a
+    /// while once it failed.
+    pub name: String,
+    /// How it is asked (as [`From::Via`] an upstream that knows where
+    /// the file is there; asked with the path in the proxy's cache).
+    pub from: From,
+}
+
 /// What a proxy asks for.
 #[derive(Debug, Clone)]
 pub struct Want {
@@ -138,6 +150,12 @@ pub struct Want {
     pub accept: Option<&'static str>,
     /// What it must hash to, as the upstream's metadata says.
     pub expect: Option<Expect>,
+    /// Where a file whose digest is expected may come from where the
+    /// upstream fails (not reached, not in time, cut off, a 5xx, a 429,
+    /// not of its digest; never where it has nothing there), in order,
+    /// those that failed lately last. A document, or a file whose digest
+    /// is not known, comes from the upstream alone.
+    pub fallbacks: Vec<Fallback>,
     /// Its largest size, in bytes: past it, nothing is kept.
     pub limit: u64,
     /// The rows kept with it.
@@ -165,6 +183,7 @@ impl Want {
             from,
             accept: None,
             expect: None,
+            fallbacks: Vec::new(),
             limit,
             also: Vec::new(),
             moves: false,
@@ -481,6 +500,7 @@ mod tests {
         assert_eq!(w.ttl, 0);
         assert!(w.have.is_none() && w.accept.is_none() && w.expect.is_none());
         assert!(w.also.is_empty() && w.name.is_empty() && w.version.is_empty());
+        assert!(w.fallbacks.is_empty());
         assert!(!w.moves);
         assert_eq!(w.limit, 1 << 20);
         assert_eq!(format!("{:?}", w.from), "Url(\"http://127.0.0.1:9/hello\")");

@@ -307,9 +307,9 @@ fn shown_settings(app: &App, c: &Caller, r: &RepoInfo, s: &mut Value) -> Hidden 
     if !crate::serving::sees_upstream(app, c, r) {
         for key in [Kind::Proxy, Kind::Mirror]
             .into_iter()
-            .filter_map(crate::serving::address_setting)
+            .flat_map(crate::serving::fetched_settings)
         {
-            h.address |= s.remove(key).is_some();
+            h.address |= s.remove(*key).is_some();
         }
     }
     h
@@ -1071,7 +1071,7 @@ pub(crate) async fn repo_patch(
         let _held = app.hold_names();
         // Before anything the change is computed from is read.
         let _settings = app.hold_settings(&repo);
-        patch_held(app, &c, &repo, req, reached.as_deref())
+        patch_held(app, &c, &repo, req, &reached)
     })
     .await
 }
@@ -1080,15 +1080,15 @@ pub(crate) async fn repo_patch(
 /// and `repo`'s settings held by the caller ([`App::hold_names`], then
 /// [`App::hold_settings`]), from before it read anything the change is
 /// computed from: what is stored is read again here, and the change
-/// written, with no other change of them in between. An address it
-/// fetches from that `c`, not a server admin, changes is to be the one
+/// written, with no other change of them in between. The addresses it
+/// fetches from that `c`, not a server admin, changes are to be the ones
 /// checked before (`reached`, [`trust::reach_of_patch`]).
 pub(crate) fn patch_held(
     app: &App,
     c: &Caller,
     repo: &str,
     req: PatchReq,
-    reached: Option<&str>,
+    reached: &[String],
 ) -> Result<Json<Value>> {
     // A member's admin may take it out of a group whose admin it is
     // not (group::leaving); any other change by one who is not the
@@ -1151,11 +1151,12 @@ pub(crate) fn patch_held(
     // would be kept: what is checked is what is used.
     let merged = pkgpod_engine::settings::merge(&r0.settings, &req.settings);
     let (next, addrs) = app.engine.read_settings(&r0.format, r0.kind, &merged)?;
-    // An address it fetches from sent back as it is (the console sends
-    // every field) keeps its trust and is not checked again; one
-    // changed is trusted as who changed it is.
-    if let Some(key) = address.filter(|k| next.get(*k) != r0.settings.get(*k)) {
-        trust::checked_change(c, key, addrs.get(key), reached)?;
+    // The addresses it fetches from sent back as they are (the console
+    // sends every field) keep their trust and are not checked again;
+    // where one changed, all are trusted as who changed it is.
+    let fetched = crate::serving::fetched_settings(r0.kind);
+    if fetched.iter().any(|k| next.get(*k) != r0.settings.get(*k)) {
+        trust::checked_change(c, &trust::fetched_from(r0.kind, &addrs), reached)?;
     }
     if r0.kind == Kind::Group {
         // Checked where the change adds members (the console sends

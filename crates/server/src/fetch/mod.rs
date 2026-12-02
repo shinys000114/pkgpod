@@ -26,6 +26,12 @@
 //! is served because the upstream failed, the proxy's log says why,
 //! once a while for each kind of failure.
 //!
+//! A file whose digest is expected comes from the proxy's fallbacks
+//! where the upstream fails (not reached, not in time, cut off, a 5xx,
+//! a 429, not of its digest; never where it has nothing there), in
+//! turn: a source that failed so is asked after the others for five
+//! minutes, for each proxy, generation of its upstream and source.
+//!
 //! It stops the flights as the server stops: none starts after, and
 //! those running are aborted, so that what they fetched is not kept
 //! half done.
@@ -79,6 +85,9 @@ const PER_ORIGIN: usize = 32;
 /// (another left so is aborted).
 const DETACHED_PER_REPO: usize = 8;
 const DETACHED_ALL: usize = 64;
+/// How long a source a file failed to come from (the upstream or a
+/// fallback, [`flight::falls_back`]) is asked after the others.
+const REST: Duration = Duration::from_secs(300);
 
 /// What a guarded commit did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +248,9 @@ struct Shared {
     /// Until when proxies (at a generation) are not asked for what they
     /// keep.
     quiet: HashMap<(i64, i64), Instant>,
+    /// Until when sources (by proxy, generation and fallback; the
+    /// upstream none) are asked for files after the others.
+    rest: HashMap<(i64, i64, Option<String>), Instant>,
     /// What proxies' URLs are asked through, by proxy and generation.
     clients: HashMap<(i64, i64), Arc<dyn Upstream>>,
     /// Connections by upstream origin: those someone asks or waits to
@@ -605,13 +617,15 @@ impl Coordinator {
     }
 
     /// The bytes the upstream answers a GET of `key` with (where it
-    /// answers 2xx; `None` where it has nothing there, 404 or 410), at
-    /// most `limit` of them: asked once for all who ask meanwhile, kept
-    /// nowhere (maven's `.sha1` beside a file, cargo's `config.json`).
+    /// answers 2xx; `None` where it has nothing there, 404 or 410), asked
+    /// in `accept`, at most `limit` of them: asked once for all who ask
+    /// meanwhile, kept nowhere (maven's `.sha1` beside a file, what says
+    /// where a fallback's files are).
     pub async fn side(
         &self,
         key: Key,
         from: fetch::From,
+        accept: Option<&'static str>,
         limit: u64,
     ) -> Result<Option<Bytes>, Fault> {
         let inner = &self.inner;
@@ -632,7 +646,7 @@ impl Coordinator {
         let mut rx = side.subscribe();
         if start {
             let landing = flight::SideLanding::new(inner.clone(), side.clone());
-            let task = flight::run_side(inner.clone(), side.clone(), from, limit, landing);
+            let task = flight::run_side(inner.clone(), side.clone(), from, accept, limit, landing);
             if let Some(h) = self.spawn(task) {
                 side.set_abort(h);
             }
@@ -645,9 +659,12 @@ impl Coordinator {
     }
 
     /// What proxy `repo`'s URLs at `generation` of its upstream are
-    /// asked through, as its flights ask them.
-    #[cfg(test)]
-    async fn upstream(&self, repo: i64, generation: i64) -> Result<Arc<dyn Upstream>, Fault> {
+    /// asked through, as its flights ask them (a fallback's too).
+    pub(crate) async fn upstream(
+        &self,
+        repo: i64,
+        generation: i64,
+    ) -> Result<Arc<dyn Upstream>, Fault> {
         self.inner.client(repo, generation).await
     }
 
@@ -697,10 +714,12 @@ impl Coordinator {
         let now = Instant::now();
         s.quiet.retain(|_, until| now < *until);
         assert_eq!(s.detached.values().sum::<usize>(), s.detached_all);
+        s.rest.retain(|_, until| now < *until);
         Census {
             flights: s.flights.len(),
             sides: s.sides.len(),
             quiet: s.quiet.len(),
+            rest: s.rest.len(),
             origins: s.origins.len(),
             detached: s.detached_all,
             clients: s.clients.len(),
@@ -715,6 +734,7 @@ pub(crate) struct Census {
     pub(crate) flights: usize,
     pub(crate) sides: usize,
     pub(crate) quiet: usize,
+    pub(crate) rest: usize,
     pub(crate) origins: usize,
     pub(crate) detached: usize,
     pub(crate) clients: usize,
@@ -749,6 +769,7 @@ fn stop_where(s: &mut Shared, which: impl Fn(i64, i64) -> bool) -> Vec<AbortHand
         stops.extend(x.abort_handle());
     }
     s.quiet.retain(|(r, g), _| !which(*r, *g));
+    s.rest.retain(|(r, g, _), _| !which(*r, *g));
     s.clients.retain(|(r, g), _| !which(*r, *g));
     stops
 }
@@ -815,6 +836,56 @@ impl Inner {
     /// The upstream a slow flight asked answered after all: asked again.
     fn end_quiet(&self, repo: i64, generation: i64) {
         self.shared().quiet.remove(&(repo, generation));
+    }
+
+    /// Which of sources `names` (the upstream: none) of `key`'s proxy
+    /// and generation rest: a file failed to come from them lately.
+    fn resting<'a>(&self, key: &Key, names: impl Iterator<Item = Option<&'a str>>) -> Vec<bool> {
+        let mut s = self.shared();
+        let now = Instant::now();
+        s.rest.retain(|_, until| now < *until);
+        names
+            .map(|n| {
+                let at = (key.repo, key.generation, n.map(String::from));
+                s.rest.contains_key(&at)
+            })
+            .collect()
+    }
+
+    /// A file failed to come from source `name` of `key`'s proxy (the
+    /// upstream: none), as `why` says: it is asked after the others for
+    /// [`REST`], which the log says as it starts.
+    fn rest(&self, key: &Key, name: Option<&str>, why: &Fault) {
+        let at = (key.repo, key.generation, name.map(String::from));
+        if self
+            .shared()
+            .rest
+            .insert(at, Instant::now() + REST)
+            .is_some()
+        {
+            return;
+        }
+        let source = match name {
+            None => "its upstream".to_string(),
+            Some(n) => format!("fallback {n}"),
+        };
+        let why = match why {
+            Fault::Upstream(_, w) => w.clone(),
+            Fault::Here(f) => f.to_string(),
+        };
+        tracing::warn!(
+            "{}: a file could not come from {source}, which is asked after the others for {} minutes: {}",
+            self.backend.name(key.repo),
+            REST.as_secs() / 60,
+            why.escape_debug()
+        );
+    }
+
+    /// A file came from source `name` of `key`'s proxy: it rests no
+    /// more.
+    fn unrest(&self, key: &Key, name: Option<&str>) {
+        let at = (key.repo, key.generation, name.map(String::from));
+        self.shared().rest.remove(&at);
     }
 
     /// What proxy `repo` at `generation` asks its URLs through.
@@ -890,7 +961,7 @@ impl Inner {
                 let Some(spool) = d.spool.clone() else {
                     return Answer::Failed(stopping());
                 };
-                let read = follow::Reader::new(sub, spool);
+                let read = follow::Reader::new(sub, spool, p.attempt);
                 return Answer::Stream(Follower::new(
                     d.len,
                     d.content_type.clone(),

@@ -5,8 +5,9 @@
 //! its upstream's unless another is named). Set by those who may change
 //! the upstream, the repository's admins. A value is written, never
 //! read back: a read shows the origin, the kind, who set it and when,
-//! and whether the upstream is at that origin now (a changed upstream
-//! leaves the secret unused). Sealed at rest ([`crate::auth::seal`]).
+//! and whether the upstream or a fallback is at that origin now (a
+//! changed upstream leaves the secret unused); a fallback's origin is
+//! sent the secret for it. Sealed at rest ([`crate::auth::seal`]).
 
 use std::sync::Arc;
 
@@ -61,13 +62,34 @@ fn named_or_upstream(r: &RepoInfo, named: Option<&str>) -> Result<Origin> {
     }
 }
 
-fn row_json(row: &SecretRow, now_at: Option<&Origin>) -> Value {
+/// The origins of `r`'s fallbacks now.
+fn fallback_origins(r: &RepoInfo) -> Vec<Origin> {
+    match r.kind {
+        Kind::Proxy => r
+            .setting_list("fallbacks")
+            .iter()
+            .filter_map(|f| origin_of(r, f).ok())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The origins a secret of `r` is sent to now: its upstream's and its
+/// fallbacks'.
+fn used_at(r: &RepoInfo) -> Vec<Origin> {
+    upstream_origin(r)
+        .into_iter()
+        .chain(fallback_origins(r))
+        .collect()
+}
+
+fn row_json(row: &SecretRow, used: &[Origin]) -> Value {
     json!({
         "origin": row.origin,
         "kind": row.kind,
         "actor": row.actor,
         "updated": row.updated,
-        "used": now_at.is_some_and(|o| o.to_string() == row.origin),
+        "used": used.iter().any(|o| o.to_string() == row.origin),
     })
 }
 
@@ -78,10 +100,10 @@ pub(crate) async fn secrets(
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
         let r = app.repo_for(&c, &repo, Role::Admin)?;
-        let now_at = upstream_origin(&r);
+        let used = used_at(&r);
         let rows = app.engine.upstream_secrets(r.id)?;
         Ok(Json(Value::Array(
-            rows.iter().map(|x| row_json(x, now_at.as_ref())).collect(),
+            rows.iter().map(|x| row_json(x, &used)).collect(),
         )))
     })
     .await
@@ -127,7 +149,7 @@ pub(crate) async fn secret_set(
             &repo,
             &format!("{kind} for {origin} set"),
         );
-        Ok(Json(row_json(&row, upstream_origin(&r).as_ref())))
+        Ok(Json(row_json(&row, &used_at(&r))))
     })
     .await
 }

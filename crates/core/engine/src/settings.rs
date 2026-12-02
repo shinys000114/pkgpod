@@ -250,6 +250,14 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
                 "The registry it fetches from (its base URL, as clients would use it).",
             ),
         );
+        v.insert(
+            1,
+            Field::addresses(
+                "fallbacks",
+                Use::ProxyUpstream { format: "" },
+                "Registries a file whose digest is known comes from, in order, where the upstream fails (not reached, not in time, a 5xx or 429, a wrong digest; not where it has no such file). Its documents come from the upstream alone.",
+            ),
+        );
         v.push(
             Field::int(
                 "metadata_minutes",

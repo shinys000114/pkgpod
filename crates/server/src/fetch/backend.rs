@@ -5,14 +5,15 @@
 //! through the Egress.
 //!
 //! A proxy's URLs are asked through an Egress client held to the reach
-//! of who set its upstream (`addr_trusted`): internal addresses for the
-//! upstream's own host only where a server admin set it; every other
-//! host, one its documents or redirects name, at public reach (and what
-//! `upstream_allow` lists). One is kept for each proxy and generation of
-//! its upstream, made again when the server's egress settings or the
-//! trust change, and asks nothing once the upstream changed. The
-//! proxy's upstream secret goes to its upstream's own origin only: not
-//! to another host a document names, and a redirect to another origin
+//! of who set its upstream and fallbacks (`addr_trusted`): internal
+//! addresses for their own hosts only where a server admin set them;
+//! every other host, one its documents or redirects name, at public
+//! reach (and what `upstream_allow` lists). One is kept for each proxy
+//! and generation of its upstream, made again when the server's egress
+//! settings or the trust change, and asks nothing once the upstream
+//! changed. The proxy's upstream secret for an origin goes to that
+//! origin only where it is its upstream's or a fallback's: not to
+//! another host a document names, and a redirect to another origin
 //! drops it.
 
 use std::collections::HashMap;
@@ -59,20 +60,48 @@ pub(crate) struct Now {
     /// Its upstream (an OCI proxy's registry's root): none where it is
     /// not an address a proxy asks.
     pub(crate) upstream: Option<HttpAddr>,
-    /// A server admin set it last: its host may be internal.
+    /// Its fallbacks (an OCI proxy's registries' roots), in order.
+    pub(crate) fallbacks: Vec<HttpAddr>,
+    /// A server admin set them last: their hosts may be internal.
     pub(crate) trusted: bool,
 }
 
 impl Now {
-    /// What its upstream's host is fetched at: its own reach, and every
-    /// other host's public.
-    fn scope(&self, upstream: &HttpAddr) -> Scope {
+    /// What a fetch of `addr` is held to: the host of its upstream, or of
+    /// the fallback whose host it is, at the reach of who set them, and
+    /// every other host at public reach.
+    fn scope(&self, upstream: &HttpAddr, addr: &HttpAddr) -> Scope {
         let reach = if self.trusted {
             Reach::Internal
         } else {
             Reach::Public
         };
-        Scope::of(upstream.host(), reach)
+        let own = self
+            .fallbacks
+            .iter()
+            .find(|f| f.host() == addr.host() && upstream.host() != addr.host())
+            .unwrap_or(upstream);
+        Scope::of(own.host(), reach)
+    }
+
+    /// Whether `addr`'s origin is its upstream's or a fallback's: where
+    /// its secret for that origin goes.
+    fn owns(&self, addr: &HttpAddr) -> bool {
+        let o = addr.origin();
+        self.upstream
+            .iter()
+            .chain(&self.fallbacks)
+            .any(|a| a.origin() == o)
+    }
+}
+
+/// An address setting's text, parsed for a proxy of `format`: an
+/// address to ask (an OCI proxy's registry's root), or none.
+fn asked_at(text: &str, format: &str) -> Option<HttpAddr> {
+    match Address::parse(text, Use::ProxyUpstream { format }) {
+        Ok(Address::Http(a)) => Some(a),
+        Ok(Address::Registry(r)) => Some(r.root().clone()),
+        _ => None,
     }
 }
 
@@ -91,16 +120,18 @@ pub(crate) fn upstream_now(app: &App, repo: i64) -> crate::Result<Option<Now>> {
         return Ok(None);
     };
     let settings: serde_json::Value = serde_json::from_str(&settings).unwrap_or_default();
-    let text = settings["upstream"].as_str().unwrap_or("");
-    let upstream = match Address::parse(text, Use::ProxyUpstream { format: &format }) {
-        Ok(Address::Http(a)) => Some(a),
-        Ok(Address::Registry(r)) => Some(r.root().clone()),
-        _ => None,
-    };
+    let upstream = asked_at(settings["upstream"].as_str().unwrap_or(""), &format);
+    let fallbacks = settings["fallbacks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| asked_at(v.as_str()?, &format))
+        .collect();
     Ok(Some(Now {
         name,
         generation,
         upstream,
+        fallbacks,
         trusted,
     }))
 }
@@ -253,7 +284,7 @@ impl Backend for Wired {
             app: self.app.clone(),
             repo,
             generation,
-            made: Arc::new(Mutex::new(None)),
+            made: Arc::new(Mutex::new(Vec::new())),
         }))
     }
 
@@ -272,7 +303,9 @@ struct ProxyUpstream {
     app: Weak<App>,
     repo: i64,
     generation: i64,
-    made: Arc<Mutex<Option<Made>>>,
+    /// The clients made, one for each scope (its upstream's host's, a
+    /// fallback's).
+    made: Arc<Mutex<Vec<Made>>>,
 }
 
 /// A client made, and of what.
@@ -284,17 +317,15 @@ struct Made {
 }
 
 /// The client of `scope` from `egress` (of generation `g`): the one made
-/// before, where it is of both.
+/// before, where it is of both. Those of another egress go.
 fn client_of(
-    made: &Mutex<Option<Made>>,
+    made: &Mutex<Vec<Made>>,
     (g, egress): (u64, Arc<Egress>),
     scope: Scope,
 ) -> Result<Client, UpError> {
     let mut m = made.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(x) = &*m
-        && x.egress == g
-        && x.scope == scope
-    {
+    m.retain(|x| x.egress == g);
+    if let Some(x) = m.iter().find(|x| x.scope == scope) {
         return Ok(x.client.clone());
     }
     let opts = Options::new(format!("pkgpod/{}", pkgpod_base::version()))
@@ -303,7 +334,7 @@ fn client_of(
     let client = egress
         .client(scope.clone(), &opts)
         .map_err(|e| UpError::Refused(format!("an HTTP client: {e}")))?;
-    *m = Some(Made {
+    m.push(Made {
         egress: g,
         scope,
         client: client.clone(),
@@ -354,18 +385,17 @@ impl Upstream for ProxyUpstream {
             let app = app
                 .upgrade()
                 .ok_or_else(|| UpError::Refused("the server is stopping".into()))?;
-            // The proxy as it is now, and its secret for its upstream's
-            // origin, read off the request's thread.
-            let read = app.clone();
+            // The proxy as it is now, and its secret for the origin asked
+            // where that is its upstream's or a fallback's, read off the
+            // request's thread.
+            let (read, at) = (app.clone(), addr.clone());
             let now = tokio::task::spawn_blocking(move || {
                 let Some(now) = upstream_now(&read, repo)? else {
                     return Ok(None);
                 };
-                let secret = match &now.upstream {
-                    Some(u) if now.generation == generation => {
-                        read.upstream_secret(repo, &u.origin())?
-                    }
-                    _ => None,
+                let secret = match now.generation == generation && now.owns(&at) {
+                    true => read.upstream_secret(repo, &at.origin())?,
+                    false => None,
                 };
                 Ok::<_, crate::Error>(Some((now, secret)))
             })
@@ -384,12 +414,12 @@ impl Upstream for ProxyUpstream {
                     "its upstream is not an address to ask".into(),
                 ));
             };
-            let client = client_of(&made, app.egress_now(), now.scope(upstream))?;
+            let client = client_of(&made, app.egress_now(), now.scope(upstream, &addr))?;
             let mut rb = client
                 .request(req.verb.method(), &addr)
                 .map_err(|e| UpError::Refused(e.to_string()))?
                 .headers(req.headers);
-            if let Some(s) = secret.filter(|_| addr.origin() == upstream.origin()) {
+            if let Some(s) = secret {
                 rb = rb.header(header::AUTHORIZATION, authorization(&s)?);
             }
             let resp = rb.send().await.map_err(up_error)?;

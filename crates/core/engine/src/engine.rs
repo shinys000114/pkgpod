@@ -219,8 +219,11 @@ impl Engine {
             // A group holds nothing: only which repositories it reads; a
             // proxy, where it fetches from (the public registry unless
             // told) and how long it keeps it.
+            let read = Use::ProxyUpstream { format: fmt.id() };
+            if let Some(u) = f.iter_mut().find(|x| x.name == "fallbacks") {
+                u.addr = Some(read);
+            }
             if let Some(u) = f.iter_mut().find(|x| x.name == "upstream") {
-                let read = Use::ProxyUpstream { format: fmt.id() };
                 u.addr = Some(read);
                 // In its normal form, as a value given is kept: the
                 // same upstream written either way is one.

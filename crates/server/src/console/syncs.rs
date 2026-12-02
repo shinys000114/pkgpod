@@ -270,7 +270,7 @@ pub(crate) fn allow_missing(app: &App, c: &Caller, job: &crate::jobs::Job) -> Re
         trust_address: false,
     };
     // No address changed: none was checked.
-    let _ = api::patch_held(app, c, &job.repo, req, None)?;
+    let _ = api::patch_held(app, c, &job.repo, req, &[])?;
     Ok(missing.len())
 }
 

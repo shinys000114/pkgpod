@@ -54,7 +54,10 @@ impl Host for App {
         })
     }
 
-    fn upstream(&self, repo: i64) -> Result<(i64, Arc<dyn fetch::Upstream>), fetch::Fault> {
+    fn upstream(
+        &self,
+        repo: i64,
+    ) -> Result<(i64, Arc<dyn fetch::Upstream>, Vec<fetch::Fallback>), fetch::Fault> {
         self.oci_upstreams.of(self, repo)
     }
 

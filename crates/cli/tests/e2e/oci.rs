@@ -2033,3 +2033,85 @@ fn oci_fetch_a_secret_goes_to_the_registry_s_own_realm_only() {
         assert_eq!(oci_said(&s, Method::GET, &p).0, want, "{name}");
     }
 }
+
+/// An OCI proxy's fallbacks are registries: a blob, or a manifest by
+/// digest, comes from one where the upstream fails (a 503), under the
+/// fallback's own name for the image, and is kept; a tag's manifest
+/// from the upstream alone, and nothing the upstream has not (a 404)
+/// is asked of a fallback. A fallback's secret goes to its own origin.
+#[test]
+fn fallback_an_oci_blob_comes_from_a_fallback_registry() {
+    let s = Server::start();
+    let layer = b"hello layer".to_vec();
+    let d = digest_of(&layer);
+    let m = image_manifest(&d, &[(&d, layer.len())], None);
+    // Another manifest, asked for by its digest alone.
+    let other = image_manifest(&d, &[], None);
+    let dm = digest_of(other.as_bytes());
+    let zero = format!("sha256:{}", "0".repeat(64));
+    let (tag, bz) = (m.clone(), zero.clone());
+    let (up, up_asked) = stand_in(move |path, _| {
+        if path == "/v2/x/app/manifests/1" {
+            let ct = format!("Content-Type: {OCI_M}\r\n");
+            return ("200 OK", ct, tag.clone().into_bytes());
+        }
+        if path.ends_with(&bz) {
+            return ("404 Not Found", String::new(), oci_error("BLOB_UNKNOWN"));
+        }
+        ("503 Service Unavailable", String::new(), Vec::new())
+    });
+    let (fm, l2, dl) = (other.clone(), layer.clone(), d.clone());
+    let dm2 = dm.clone();
+    let (fb, fb_asked) = stand_in(move |path, _| {
+        if path == format!("/v2/y/app/blobs/{dl}") {
+            return ("200 OK", String::new(), l2.clone());
+        }
+        if path == format!("/v2/y/app/manifests/{dm2}") {
+            let ct = format!("Content-Type: {OCI_M}\r\n");
+            return ("200 OK", ct, fm.clone().into_bytes());
+        }
+        (
+            "404 Not Found",
+            String::new(),
+            oci_error("MANIFEST_UNKNOWN"),
+        )
+    });
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream={up}/x -s fallbacks={fb}/y -s visibility=public"
+    ));
+    let set = [
+        "repo",
+        "secret",
+        "op",
+        "set",
+        "bearer",
+        "--origin",
+        &fb,
+        "--secret-stdin",
+    ];
+    s.cli_in(&set, "hello").unwrap();
+    let get = |p: &str| send_as(Method::GET, &s.url(p), Who::Anon, "");
+    // Not there upstream: not there, no fallback asked.
+    assert_eq!(get(&format!("/v2/op/app/blobs/{zero}")).status, 404);
+    assert!(fb_asked.lock().unwrap().is_empty());
+    let r = get("/v2/op/app/manifests/1");
+    assert_eq!((r.status, r.body.as_str()), (200, m.as_str()));
+    let r = get(&format!("/v2/op/app/blobs/{d}"));
+    assert_eq!((r.status, r.body.as_bytes()), (200, &layer[..]));
+    let r = get(&format!("/v2/op/app/manifests/{dm}"));
+    assert_eq!((r.status, r.body.as_str()), (200, other.as_str()));
+    let theirs = fb_asked.lock().unwrap().clone();
+    assert_eq!(
+        theirs,
+        [
+            (format!("/v2/y/app/blobs/{d}"), "Bearer hello".to_string()),
+            (format!("/v2/y/app/manifests/{dm}"), "Bearer hello".into())
+        ]
+    );
+    let mine = up_asked.lock().unwrap().clone();
+    assert!(mine.iter().all(|(_, auth)| auth.is_empty()), "{mine:?}");
+    // Kept: asked of no one again.
+    let r = get(&format!("/v2/op/app/blobs/{d}"));
+    assert_eq!(r.status, 200);
+    assert_eq!(fb_asked.lock().unwrap().len(), 2);
+}

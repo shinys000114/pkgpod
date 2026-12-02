@@ -540,7 +540,7 @@ fn readdress(app: &App, server: &Value, repos: &[(String, Value)]) -> Result<Rea
         let Ok(fields) = app.engine.fields(format, kind) else {
             continue;
         };
-        let fetched = crate::serving::address_setting(kind);
+        let fetched = crate::serving::fetched_settings(kind);
         for f in &fields {
             let Some(u) = f.addr else {
                 continue;
@@ -552,7 +552,7 @@ fn readdress(app: &App, server: &Value, repos: &[(String, Value)]) -> Result<Rea
             };
             for t in texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
                 match Address::parse(t, u) {
-                    Ok(a) if fetched == Some(f.name) => {
+                    Ok(a) if fetched.contains(&f.name) => {
                         out.fetched.push((name.clone(), f.name, a));
                     }
                     Ok(_) => {}

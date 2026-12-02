@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Who may set where a repository fetches from (a mirror's `source`, a
-//! proxy's `upstream`), checked as it is set.
+//! proxy's `upstream` and `fallbacks`), checked as it is set.
 //!
 //! An address a server admin sets is trusted: its host may be on an
 //! internal network (the loopback, private networks). One anyone else
 //! sets is not: it may reach public addresses and what the server's
 //! `upstream_allow` lists, and is refused when it is set if its host is,
 //! or resolves only to, other addresses. The trust follows who changed
-//! the address last ([`pkgpod_engine::Trust`]); a server admin trusts
-//! one as it is with `trust_address`.
+//! the addresses last ([`pkgpod_engine::Trust`]), one for all a
+//! repository fetches from: a change of any by anyone else checks every
+//! one it then has. A server admin trusts them as they are with
+//! `trust_address`.
 
 use std::sync::Arc;
 
 use pkgpod_base::addr::{Address, Host};
+use pkgpod_engine::Kind;
+use pkgpod_engine::settings::Addresses;
 use pkgpod_net::{Checked, Egress, Reach};
 use serde_json::Value;
 
@@ -51,83 +55,104 @@ pub(crate) async fn check_reach(egress: &Egress, key: &str, addr: &Address) -> R
     }
 }
 
-/// The address fetched from that `c` changes repository `repo`'s to by
-/// `patch`, in its normal form, checked by [`check_reach`]; None when
-/// `c` is a server admin, or the patch changes none (an address sent
-/// back as it is, the console's way, keeps its trust and is not checked
-/// again). Called before anything is held, as a name may take long to
-/// resolve: the change made after, held, is refused unless its address
-/// is this one ([`checked_change`]). A patch this cannot read is left
-/// to the change to refuse.
+/// The addresses a repository of kind `kind` fetches from, as its
+/// settings' `addrs` hold them: each with its setting, in order.
+pub(crate) fn fetched_from(kind: Kind, addrs: &Addresses) -> Vec<(&'static str, Address)> {
+    crate::serving::fetched_settings(kind)
+        .iter()
+        .flat_map(|k| addrs.all(k).map(move |a| (*k, a.clone())))
+        .collect()
+}
+
+/// The addresses repository `repo` fetches from once `c` changed them by
+/// `patch`, in their normal forms, each checked by [`check_reach`]; none
+/// when `c` is a server admin, or the patch changes none (an address
+/// sent back as it is, the console's way, keeps its trust and is not
+/// checked again). Every one is checked where any changes: the trust,
+/// one for all, is then `c`'s. Called before anything is held, as a
+/// name may take long to resolve: the change made after, held, is
+/// refused unless its addresses are these ([`checked_change`]). A patch
+/// this cannot read is left to the change to refuse.
 pub(crate) async fn reach_of_patch(
     app: &Arc<App>,
     c: &Caller,
     repo: &str,
     patch: &Value,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     if c.is_admin() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let (c, repo, patch) = (c.clone(), repo.to_string(), patch.clone());
-    let set = super::blocking(app, move |app| Ok(changed_address(app, &c, &repo, &patch))).await?;
-    let Some((key, addr)) = set else {
-        return Ok(None);
-    };
-    check_reach(&app.egress(), key, &addr).await?;
-    Ok(Some(addr.to_string()))
+    let set = super::blocking(app, move |app| {
+        Ok(changed_addresses(app, &c, &repo, &patch))
+    })
+    .await?;
+    let egress = app.egress();
+    let mut reached = Vec::new();
+    for (key, addr) in set.unwrap_or_default() {
+        check_reach(&egress, key, &addr).await?;
+        reached.push(addr.to_string());
+    }
+    Ok(reached)
 }
 
-/// The address setting of `repo` that `patch` by `c`, its admin,
-/// changes, and the address it changes it to. A look before the change
-/// only: nothing is done on the right seen here, which the change
-/// checks again with the names held ([`App::repo_for`]).
-fn changed_address(
+/// The addresses `repo` fetches from once `patch` by `c`, its admin,
+/// changed any of them, with their settings; none where it changes
+/// none. A look before the change only: nothing is done on the right
+/// seen here, which the change checks again with the names held
+/// ([`App::repo_for`]).
+fn changed_addresses(
     app: &App,
     c: &Caller,
     repo: &str,
     patch: &Value,
-) -> Option<(&'static str, Address)> {
+) -> Option<Vec<(&'static str, Address)>> {
     let r0 = app.engine.repo(repo).ok()?;
     if crate::serving::role(app, c, &r0) < Some(Role::Admin) {
         return None;
     }
-    let key = crate::serving::address_setting(r0.kind)?;
-    patch.get(key)?;
+    let keys = crate::serving::fetched_settings(r0.kind);
+    if !keys.iter().any(|k| patch.get(*k).is_some()) {
+        return None;
+    }
     let merged = pkgpod_engine::settings::merge(&r0.settings, patch);
     let (s, addrs) = app
         .engine
         .read_settings(&r0.format, r0.kind, &merged)
         .ok()?;
-    if s.get(key) == r0.settings.get(key) {
+    if keys.iter().all(|k| s.get(*k) == r0.settings.get(*k)) {
         return None;
     }
-    Some((key, addrs.get(key)?.clone()))
+    Some(fetched_from(r0.kind, &addrs))
 }
 
-/// The check, where a change is written, of an address `c` changes
-/// setting `key` to (`to`, None for none): a directory on the server
-/// is a server admin's; an address with a host, set by anyone else, is
-/// the one [`reach_of_patch`] checked (`reached`), or the change is
-/// refused (the stored address changed meanwhile, or the caller did
-/// not check it).
-pub(crate) fn checked_change(
-    c: &Caller,
-    key: &str,
-    to: Option<&Address>,
-    reached: Option<&str>,
-) -> Result<()> {
-    let Some(to) = to.filter(|_| !c.is_admin()) else {
+/// The check, where a change is written, of the addresses `c` changes
+/// those a repository fetches from to (`to`, each with its setting): a
+/// directory on the server is a server admin's; addresses with a host,
+/// set by anyone else, are the ones [`reach_of_patch`] checked
+/// (`reached`), or the change is refused (the stored addresses changed
+/// meanwhile, or the caller did not check them).
+pub(crate) fn checked_change(c: &Caller, to: &[(&str, Address)], reached: &[String]) -> Result<()> {
+    if c.is_admin() {
         return Ok(());
-    };
-    match to {
-        Address::Local(_) => Err(Error::Forbidden(
-            "a source on the server's own disk is for server admins".into(),
-        )),
-        a if reached != Some(a.to_string().as_str()) => Err(Error::Conflict(format!(
-            "setting {key}: the address changed meanwhile; send the change again"
-        ))),
-        _ => Ok(()),
     }
+    if to.iter().any(|(_, a)| matches!(a, Address::Local(_))) {
+        return Err(Error::Forbidden(
+            "a source on the server's own disk is for server admins".into(),
+        ));
+    }
+    let normal: Vec<String> = to.iter().map(|(_, a)| a.to_string()).collect();
+    if normal != reached {
+        let keys: Vec<&str> = to.iter().map(|(k, _)| *k).collect();
+        let keys = match keys.first() {
+            Some(k) if keys.iter().all(|x| x == k) => k.to_string(),
+            _ => "the addresses it fetches from".to_string(),
+        };
+        return Err(Error::Conflict(format!(
+            "setting {keys}: the address changed meanwhile; send the change again"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -236,22 +261,60 @@ mod tests {
         let deb = Use::MirrorSource { format: "deb" };
         let local = Address::parse("/srv/x", deb).unwrap();
         let http = Address::parse("https://pkg.example.org/x", deb).unwrap();
-        let normal = Some("https://pkg.example.org/x/");
-        for (c, to, reached, ok) in [
-            (&admin, Some(&local), None, true),
-            (&admin, Some(&http), None, true),
-            (&dev, None, None, true),
-            (&dev, Some(&http), normal, true),
-            (&dev, Some(&http), None, false),
-            (&dev, Some(&http), Some("https://pkg.example.org/y/"), false),
-            (&dev, Some(&local), Some("/srv/x/"), false),
+        let normal = || vec!["https://pkg.example.org/x/".to_string()];
+        let to = |a: Option<&Address>| -> Vec<(&str, Address)> {
+            a.into_iter().map(|a| ("source", a.clone())).collect()
+        };
+        for (c, at, reached, ok) in [
+            (&admin, Some(&local), vec![], true),
+            (&admin, Some(&http), vec![], true),
+            (&dev, None, vec![], true),
+            (&dev, Some(&http), normal(), true),
+            (&dev, Some(&http), vec![], false),
+            (
+                &dev,
+                Some(&http),
+                vec!["https://pkg.example.org/y/".into()],
+                false,
+            ),
+            (&dev, Some(&local), vec!["/srv/x/".into()], false),
         ] {
-            let got = checked_change(c, "source", to, reached);
-            assert_eq!(got.is_ok(), ok, "{to:?} {reached:?}: {got:?}");
+            let got = checked_change(c, &to(at), &reached);
+            assert_eq!(got.is_ok(), ok, "{at:?} {reached:?}: {got:?}");
         }
-        let e = checked_change(&dev, "source", Some(&local), None).unwrap_err();
+        let e = checked_change(&dev, &to(Some(&local)), &[]).unwrap_err();
         assert!(matches!(e, Error::Forbidden(_)), "{e}");
-        let e = checked_change(&dev, "source", Some(&http), None).unwrap_err();
+        let e = checked_change(&dev, &to(Some(&http)), &[]).unwrap_err();
         assert!(matches!(e, Error::Conflict(_)), "{e}");
+        assert!(e.to_string().contains("setting source: "), "{e}");
+    }
+
+    /// A proxy's upstream and fallbacks are checked as one: every one it
+    /// fetches from after a change, in order, and the change is the one
+    /// checked only where all are the same.
+    #[test]
+    fn fallback_addresses_are_checked_with_the_upstream() {
+        let dev = Caller {
+            user: Some(crate::auth::User {
+                id: 1,
+                name: "dev".into(),
+                admin: false,
+                disabled: false,
+                created: 0,
+            }),
+            scope: None,
+        };
+        let npm = Use::ProxyUpstream { format: "npm" };
+        let up = Address::parse("https://pkg.example.org/npm/", npm).unwrap();
+        let fb = Address::parse("https://acme.example.org/npm/", npm).unwrap();
+        let to = vec![("upstream", up.clone()), ("fallbacks", fb.clone())];
+        let both = vec![up.to_string(), fb.to_string()];
+        checked_change(&dev, &to, &both).unwrap();
+        let e = checked_change(&dev, &to, &both[..1]).unwrap_err();
+        assert!(matches!(e, Error::Conflict(_)), "{e}");
+        assert!(
+            e.to_string().contains("the addresses it fetches from"),
+            "{e}"
+        );
     }
 }

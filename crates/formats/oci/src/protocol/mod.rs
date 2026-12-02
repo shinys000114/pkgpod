@@ -169,6 +169,10 @@ pub fn parse_target(segs: &[String]) -> Option<(Vec<String>, Target)> {
     None
 }
 
+/// A proxy's upstream as [`Host::upstream`] gives it: the generation of
+/// it, what asks it, and its fallbacks.
+pub type Sources = (i64, Arc<dyn fetch::Upstream>, Vec<fetch::Fallback>);
+
 /// Which repository a registry's name is on a host, and the image in it
 /// (the rest of the name).
 pub trait Names: Send + Sync {
@@ -205,10 +209,11 @@ pub trait Host: pkgpod_proto::host::Host {
         fetch: Fetch,
         got: fn(&Option<Fetched>) -> bool,
     ) -> futures_util::future::BoxFuture<'static, Option<Option<Fetched>>>;
-    /// Proxy `repo`'s upstream as it is now: the generation of it, and
-    /// what asks it (its registry, as the proxy is logged in there).
-    /// Blocks.
-    fn upstream(&self, repo: i64) -> Result<(i64, Arc<dyn fetch::Upstream>), fetch::Fault>;
+    /// Proxy `repo`'s upstream as it is now: the generation of it, what
+    /// asks it (its registry, as the proxy is logged in there), and its
+    /// fallbacks' registries, in order, which a blob or a manifest by
+    /// digest may come from where it fails. Blocks.
+    fn upstream(&self, repo: i64) -> Result<Sources, fetch::Fault>;
     /// What proxy `repo` keeps at `path` from its upstream now (nothing
     /// kept for an earlier upstream). Blocks.
     fn cached(&self, repo: i64, path: &str) -> Result<Option<CacheRow>, pkgpod_proto::Failed>;

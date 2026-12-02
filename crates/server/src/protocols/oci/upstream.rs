@@ -4,9 +4,11 @@
 //! registry client of pkgpod-mirror on a client of the Egress (at the
 //! reach of who set the address), logged in with the proxy's upstream
 //! secret. One is made for each proxy and generation of its upstream,
-//! and again when its secret or the server's egress settings change: its
-//! Bearer tokens, kept by realm and scope, never go to another upstream,
-//! nor to another proxy made later under the name.
+//! and again when its secret, its fallbacks or the server's egress
+//! settings change: its Bearer tokens, kept by realm and scope, never go
+//! to another upstream, nor to another proxy made later under the name.
+//! Each of its fallbacks' registries is asked the same way, logged in
+//! with the proxy's secret for that registry's origin.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,7 +21,7 @@ use pkgpod_base::addr::{Address, HttpAddr, RegistryAddr, Use};
 use pkgpod_mirror::oci::{self as client, Creds, Lack, Registry};
 use pkgpod_net::{Options, Scope};
 use pkgpod_proto::Failed;
-use pkgpod_proto::fetch::{Fault, UpError, UpRequest, UpResponse, Upstream, Verb};
+use pkgpod_proto::fetch::{Fallback, Fault, From, UpError, UpRequest, UpResponse, Upstream, Verb};
 use pkgpod_proto::rules::Failure;
 use reqwest::Method;
 use rusqlite::OptionalExtension;
@@ -41,6 +43,7 @@ pub(crate) struct Upstreams {
 struct Held {
     made: Made,
     up: Arc<RegistryUpstream>,
+    fallbacks: Vec<Fallback>,
     used: Instant,
 }
 
@@ -54,6 +57,8 @@ struct Made {
     addr: RegistryAddr,
     trusted: bool,
     secret: Option<Secret>,
+    /// Its fallbacks' registries, and the secrets for their origins.
+    fallbacks: Vec<(RegistryAddr, Option<Secret>)>,
 }
 
 /// The server's own failure, logged.
@@ -63,11 +68,11 @@ fn here(what: &str, e: impl std::fmt::Display) -> Fault {
 }
 
 impl Upstreams {
-    /// Proxy `repo`'s upstream as it is now: the generation of it, and
-    /// what asks it. Its address, whether a server admin set it and its
-    /// generation are read together, so that what is fetched from one
-    /// address is never kept as another's. Blocks.
-    pub(crate) fn of(&self, app: &App, repo: i64) -> Result<(i64, Arc<dyn Upstream>), Fault> {
+    /// Proxy `repo`'s upstream as it is now: the generation of it, what
+    /// asks it, and its fallbacks. Its address, whether a server admin
+    /// set it and its generation are read together, so that what is
+    /// fetched from one address is never kept as another's. Blocks.
+    pub(crate) fn of(&self, app: &App, repo: i64) -> Result<pkgpod_oci::protocol::Sources, Fault> {
         let now: Option<(String, bool, i64)> = app
             .db
             .read(|c| {
@@ -96,9 +101,21 @@ impl Upstreams {
                 ));
             }
         };
-        let secret = app
-            .upstream_secret(repo, &addr.origin())
-            .map_err(|e| here("opening a proxy's upstream secret", e))?;
+        let secret_of = |a: &RegistryAddr| {
+            app.upstream_secret(repo, &a.origin())
+                .map_err(|e| here("opening a proxy's upstream secret", e))
+        };
+        let secret = secret_of(&addr)?;
+        let mut fallbacks = Vec::new();
+        for f in v["fallbacks"].as_array().into_iter().flatten() {
+            let text = f.as_str().unwrap_or("");
+            if let Ok(Address::Registry(a)) =
+                Address::parse(text, Use::ProxyUpstream { format: "oci" })
+            {
+                let s = secret_of(&a)?;
+                fallbacks.push((a, s));
+            }
+        }
         let (egress, out) = app.egress_now();
         let made = Made {
             generation,
@@ -106,6 +123,7 @@ impl Upstreams {
             addr,
             trusted,
             secret,
+            fallbacks,
         };
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let at = Instant::now();
@@ -114,35 +132,47 @@ impl Upstreams {
             && h.made == made
         {
             h.used = at;
-            return Ok((generation, h.up.clone()));
+            return Ok((generation, h.up.clone(), h.fallbacks.clone()));
         }
-        let scope = match made.trusted {
-            true => Scope::Trusted(made.addr.root().host().clone()),
-            false => Scope::Public,
+        // Each registry's host at the reach of who set the addresses.
+        let asker = |addr: &RegistryAddr, secret: &Option<Secret>| {
+            let scope = match made.trusted {
+                true => Scope::Trusted(addr.root().host().clone()),
+                false => Scope::Public,
+            };
+            let opts = Options::new(format!("pkgpod/{}", pkgpod_base::version()))
+                .connect_timeout(Duration::from_secs(30))
+                .read_timeout(Duration::from_secs(60));
+            let http = out
+                .client(scope, &opts)
+                .map_err(|e| here("making an HTTP client", e))?;
+            let creds = secret.clone().map(|s| match s {
+                Secret::Basic { user, password } => Creds::Basic { user, password },
+                Secret::Bearer { token } => Creds::Bearer(token),
+            });
+            Ok::<_, Fault>(Arc::new(RegistryUpstream(Arc::new(Asker {
+                reg: Registry::new(http, creds),
+                addr: addr.clone(),
+            }))))
         };
-        let opts = Options::new(format!("pkgpod/{}", pkgpod_base::version()))
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(60));
-        let http = out
-            .client(scope, &opts)
-            .map_err(|e| here("making an HTTP client", e))?;
-        let creds = made.secret.clone().map(|s| match s {
-            Secret::Basic { user, password } => Creds::Basic { user, password },
-            Secret::Bearer { token } => Creds::Bearer(token),
-        });
-        let up = Arc::new(RegistryUpstream(Arc::new(Asker {
-            reg: Registry::new(http, creds),
-            addr: made.addr.clone(),
-        })));
+        let up = asker(&made.addr, &made.secret)?;
+        let mut fallbacks = Vec::new();
+        for (a, s) in &made.fallbacks {
+            fallbacks.push(Fallback {
+                name: a.to_string(),
+                from: From::Via(asker(a, s)?),
+            });
+        }
         held.insert(
             repo,
             Held {
                 made,
                 up: up.clone(),
+                fallbacks: fallbacks.clone(),
                 used: at,
             },
         );
-        Ok((generation, up))
+        Ok((generation, up, fallbacks))
     }
 }
 

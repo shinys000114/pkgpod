@@ -1044,3 +1044,256 @@ fn meta_fetch_a_files_proxy_s_own_requests_go_as_its_flights_do() {
         assert_eq!(auth, "Bearer hello", "{path}");
     }
 }
+
+/// An npm packument of `name` 1.0.0, its tarball at `url`, whose
+/// integrity is that of `tgz`.
+fn packument_of(name: &str, url: &str, tgz: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let integrity = format!("sha512-{}", b64(&sha2::Sha512::digest(tgz)));
+    let dist = json!({"tarball": url, "integrity": integrity});
+    let v = json!({"name": name, "version": "1.0.0", "dist": dist});
+    json!({"name": name, "versions": {"1.0.0": v}, "dist-tags": {"latest": "1.0.0"}})
+        .to_string()
+        .into_bytes()
+}
+
+/// The paths of a proxy's cache.
+fn cached(s: &Server, repo: &str) -> Vec<String> {
+    let rows = s.json(&["cache", repo])["rows"].clone();
+    let mut kept: Vec<String> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap().to_string())
+        .collect();
+    kept.sort();
+    kept
+}
+
+/// A tarball whose integrity the packument gives comes from a fallback,
+/// in their order, where the host the packument names fails (a 503): at
+/// its path under the fallback's address, and kept. The fallbacks are
+/// asked for no document, and for no tarball the upstream has not (a
+/// 404); a fallback whose bytes are not of their digest is not kept
+/// from (a 502).
+#[test]
+fn fallback_a_tarball_comes_from_one_where_the_upstream_fails() {
+    let s = Server::start();
+    let tgz = b"hello tarball".to_vec();
+    let (cdn, cdn_noted) = noting(|_, path| match path {
+        "/acme-1.0.0.tgz" => None,
+        _ => Some(("503 Service Unavailable".into(), vec![])),
+    });
+    let t = tgz.clone();
+    let (up, _) = noting(move |_, path| {
+        let name = path.trim_start_matches('/');
+        let url = format!("http://127.0.0.1:{cdn}/{name}-1.0.0.tgz");
+        Some(("200 OK".into(), packument_of(name, &url, &t)))
+    });
+    let (fb0, fb0_noted) = noting(|_, _| Some(("500 Internal Server Error".into(), vec![])));
+    let t = tgz.clone();
+    let (fb1, fb1_noted) = noting(move |_, path| match path {
+        "/hello/-/hello-1.0.0.tgz" => Some(("200 OK".into(), t.clone())),
+        "/bad/-/bad-1.0.0.tgz" => Some(("200 OK".into(), b"not hello".to_vec())),
+        _ => None,
+    });
+    let fallbacks = format!("-s fallbacks=http://127.0.0.1:{fb0}/,http://127.0.0.1:{fb1}/");
+    proxy(
+        &s,
+        "np",
+        "npm",
+        &format!("http://127.0.0.1:{up}/"),
+        &fallbacks,
+    );
+    let shown = s.json(&["repo", "show", "np"])["settings"]["fallbacks"].clone();
+    let both = [
+        format!("http://127.0.0.1:{fb0}/"),
+        format!("http://127.0.0.1:{fb1}/"),
+    ];
+    assert_eq!(shown, json!(both));
+    let ask = |p: &str| get(&s.url(p), None);
+    // Not there upstream: not there, the fallbacks not asked.
+    assert_eq!(ask("/np/acme/-/acme-1.0.0.tgz").0, 404);
+    assert!(paths(&fb0_noted).is_empty() && paths(&fb1_noted).is_empty());
+    let r = ask("/np/hello/-/hello-1.0.0.tgz");
+    assert_eq!((r.0, r.1.as_bytes()), (200, &tgz[..]));
+    assert_eq!(paths(&fb0_noted), ["/hello/-/hello-1.0.0.tgz"]);
+    assert_eq!(paths(&fb1_noted), ["/hello/-/hello-1.0.0.tgz"]);
+    assert_eq!(paths(&cdn_noted), ["/acme-1.0.0.tgz", "/hello-1.0.0.tgz"]);
+    // Kept: asked of no one again.
+    assert_eq!(ask("/np/hello/-/hello-1.0.0.tgz").0, 200);
+    assert_eq!(paths(&fb1_noted).len(), 1);
+    let failed = "np: its upstream could not be asked\n".to_string();
+    assert_eq!(ask("/np/bad/-/bad-1.0.0.tgz"), (502, failed));
+    assert_eq!(
+        cached(&s, "np"),
+        [
+            "acme",
+            "acme/-/acme-1.0.0.tgz",
+            "bad",
+            "hello",
+            "hello/-/hello-1.0.0.tgz"
+        ]
+    );
+}
+
+/// A pypi proxy's fallback is an index: a file the upstream's page names
+/// at a host that fails is where the fallback's page for the project
+/// says (read in PEP 691 JSON, served to no one), checked against the
+/// sha256 the upstream's page gave. The project's page is the
+/// upstream's.
+#[test]
+fn fallback_a_pypi_file_is_where_the_fallback_s_page_says() {
+    let s = Server::start();
+    let file = b"hello sdist".to_vec();
+    let sha = pkgpod_deb::hash::hash_bytes(&file).sha256;
+    let (cdn, _) = noting(|_, _| Some(("503 Service Unavailable".into(), vec![])));
+    let page = |url: String, sha: &str| {
+        json!({
+            "meta": {"api-version": "1.0"}, "name": "hello",
+            "files": [{"filename": "hello-1.0.0.tar.gz", "url": url,
+                       "hashes": {"sha256": sha}}],
+        })
+        .to_string()
+        .into_bytes()
+    };
+    let up_page = page(
+        format!("http://127.0.0.1:{cdn}/packages/hello-1.0.0.tar.gz"),
+        &sha,
+    );
+    let (up, _) = noting(move |_, path| {
+        (path == "/simple/hello/").then(|| ("200 OK".to_string(), up_page.clone()))
+    });
+    let fb_page = page("../../files/hello-1.0.0.tar.gz".into(), &"0".repeat(64));
+    let f = file.clone();
+    let (fb, fb_noted) = noting(move |_, path| match path {
+        "/simple/hello/" => Some(("200 OK".into(), fb_page.clone())),
+        "/files/hello-1.0.0.tar.gz" => Some(("200 OK".into(), f.clone())),
+        _ => None,
+    });
+    let more = format!("-s fallbacks=http://127.0.0.1:{fb}/simple/");
+    proxy(
+        &s,
+        "pp",
+        "pypi",
+        &format!("http://127.0.0.1:{up}/simple/"),
+        &more,
+    );
+    let r = get(&s.url("/pp/files/hello/hello-1.0.0.tar.gz"), None);
+    assert_eq!((r.0, r.1.as_bytes()), (200, &file[..]));
+    assert_eq!(
+        paths(&fb_noted),
+        ["/simple/hello/", "/files/hello-1.0.0.tar.gz"]
+    );
+    // The page served is the upstream's (its file through the proxy).
+    let r = send_as(Method::GET, &s.url("/pp/simple/hello/"), Who::Anon, "");
+    assert!(r.body.contains(&sha), "{}", r.body);
+}
+
+/// A cargo proxy's fallback is a sparse index: a .crate whose host
+/// fails is where the fallback's config.json says (its dl), checked
+/// against the cksum the upstream's index gave.
+#[test]
+fn fallback_a_crate_is_where_the_fallback_s_config_says() {
+    let s = Server::start();
+    let krate = b"hello crate".to_vec();
+    let sum = pkgpod_deb::hash::hash_bytes(&krate).sha256;
+    let (cdn, _) = noting(|_, _| Some(("503 Service Unavailable".into(), vec![])));
+    let line = json!({"name": "hello", "vers": "1.0.0", "deps": [], "cksum": sum,
+                      "features": {}, "yanked": false})
+    .to_string();
+    let (up, _) = noting(move |_, path| match path {
+        "/config.json" => {
+            let dl = format!("http://127.0.0.1:{cdn}/crates");
+            Some((
+                "200 OK".into(),
+                json!({ "dl": dl }).to_string().into_bytes(),
+            ))
+        }
+        "/he/ll/hello" => Some(("200 OK".into(), line.clone().into_bytes())),
+        _ => None,
+    });
+    let k = krate.clone();
+    let (fb, fb_noted) = noting(move |port, path| match path {
+        "/index/config.json" => {
+            let dl = format!("http://127.0.0.1:{port}/dl/{{crate}}/{{version}}");
+            Some((
+                "200 OK".into(),
+                json!({ "dl": dl }).to_string().into_bytes(),
+            ))
+        }
+        "/dl/hello/1.0.0" => Some(("200 OK".into(), k.clone())),
+        _ => None,
+    });
+    let more = format!("-s fallbacks=http://127.0.0.1:{fb}/index/");
+    proxy(&s, "cp", "cargo", &format!("http://127.0.0.1:{up}/"), &more);
+    let r = get(&s.url("/cp/api/v1/crates/hello/1.0.0/download"), None);
+    assert_eq!((r.0, r.1.as_bytes()), (200, &krate[..]));
+    assert_eq!(paths(&fb_noted), ["/index/config.json", "/dl/hello/1.0.0"]);
+}
+
+/// Fallbacks are set as the upstream is: parsed for the format's
+/// proxies and kept in their normal form, refused where the format's
+/// files' digests are not known (go, files); one not a server admin
+/// changes is checked with the upstream at public reach (and what
+/// upstream_allow lists), and the trust is then theirs; a caller below
+/// write is shown neither.
+#[test]
+fn fallback_settings_are_set_as_the_upstream_is() {
+    let s = Server::start_without_allow();
+    for (format, up) in [
+        ("go", "http://127.0.0.1:9/"),
+        ("files", "http://127.0.0.1:9/"),
+    ] {
+        let line = format!(
+            "repo create x{format} -f {format} -k proxy -s upstream={up} -s fallbacks=http://127.0.0.1:8/"
+        );
+        let e = s.try_pkgpod(&line).unwrap_err();
+        assert!(e.contains("setting fallbacks: "), "{format}: {e}");
+    }
+    s.add_repo("np npm proxy upstream=http://127.0.0.1:9/ fallbacks=HTTP://127.0.0.1:8");
+    let shown = s.json(&["repo", "show", "np"]);
+    assert_eq!(
+        shown["settings"]["fallbacks"],
+        json!(["http://127.0.0.1:8/"])
+    );
+    assert_eq!(shown["address_trusted"], true, "{shown}");
+    s.add_user("dev", &[("np", "admin")]);
+    s.add_user("ro", &[("np", "read")]);
+    let dev = As::User("dev", "dev-password");
+    let patch = |body: Value| {
+        let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/np", dev, body);
+        (st, v)
+    };
+    // Sent back as they are: kept, trusted.
+    let same = json!({"settings": {"fallbacks": ["http://127.0.0.1:8"], "description": "x"}});
+    let (st, v) = patch(same);
+    assert_eq!((st, &v["address_trusted"]), (200, &json!(true)), "{v}");
+    // Another fallback: every address is then the developer's, the
+    // upstream's internal one too: refused, nothing changed.
+    let (st, v) = patch(json!({"settings": {"fallbacks": ["http://127.0.0.1:7/"]}}));
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("server admins"),
+        "{v}"
+    );
+    s.pkgpod("settings --upstream-allow 127.0.0.2");
+    let to = json!({"settings": {"upstream": "http://127.0.0.2:9/", "fallbacks": ["http://127.0.0.1:7/"]}});
+    let (st, v) = patch(to);
+    assert_eq!(st, 403, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.starts_with("setting fallbacks: "), "{e}");
+    let to = json!({"settings": {"upstream": "http://127.0.0.2:9/", "fallbacks": ["http://127.0.0.2:7/"]}});
+    let (st, v) = patch(to);
+    assert_eq!((st, &v["address_trusted"]), (200, &json!(false)), "{v}");
+    assert_eq!(v["settings"]["fallbacks"], json!(["http://127.0.0.2:7/"]));
+    // A reader is told neither address.
+    let ro = As::User("ro", "ro-password");
+    let (st, v, _) = call(&s, Method::GET, "/api/v1/repos/np", ro, Value::Null);
+    assert_eq!(st, 200, "{v}");
+    let set = &v["settings"];
+    assert!(
+        set.get("upstream").is_none() && set.get("fallbacks").is_none(),
+        "{v}"
+    );
+}

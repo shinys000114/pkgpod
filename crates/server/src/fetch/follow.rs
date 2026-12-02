@@ -3,7 +3,8 @@
 //! A flight's followers: its spool read as it is written, up to what
 //! is held back, the rest once the flight ended with it whole (kept, or
 //! not for a newer row or another upstream); an error where it ended
-//! otherwise ([`Broken`], which says why), never a clean end.
+//! otherwise, or where the source it followed failed and the flight
+//! asks a fallback ([`Broken`], which says why), never a clean end.
 
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -21,15 +22,21 @@ use super::{Broken, Sub};
 /// Bytes read at once.
 const READ: u64 = 256 << 10;
 
-/// A request's following of a file's flight, and its spool.
+/// A request's following of a file's flight, and its spool: that of
+/// the flight's attempt `attempt` (see [`super::flight::Progress`]).
 pub(super) struct Reader {
     sub: Sub,
     spool: Arc<std::fs::File>,
+    attempt: u32,
 }
 
 impl Reader {
-    pub(super) fn new(sub: Sub, spool: Arc<std::fs::File>) -> Reader {
-        Reader { sub, spool }
+    pub(super) fn new(sub: Sub, spool: Arc<std::fs::File>, attempt: u32) -> Reader {
+        Reader {
+            sub,
+            spool,
+            attempt,
+        }
     }
 }
 
@@ -85,6 +92,8 @@ async fn next(mut at: At) -> Option<(std::io::Result<Bytes>, At)> {
         let may = {
             let p = at.rx.borrow_and_update();
             match &p.end {
+                // Its source failed, and another is asked.
+                _ if p.attempt != at.reader.attempt => May::Broken(p.lost.clone()),
                 None => May::Some(p.verified),
                 Some(End::Kept(_) | End::Newer | End::Changed) => May::All(p.written),
                 Some(End::Failed(f)) => May::Broken(Some(f.clone())),

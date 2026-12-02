@@ -6,7 +6,10 @@
 //! hashed as it is written, the bytes that would end it held back from
 //! its followers until it is whole, of the length and digest the
 //! upstream said, and kept; a 304 renews what was validated; a 404 is
-//! kept as a miss. A side fetch is asked the same way and kept nowhere.
+//! kept as a miss. A file whose digest is expected comes from the
+//! proxy's fallbacks in turn where the upstream fails so ([`falls_back`]):
+//! each is an attempt, whose followers are cut off as the next starts.
+//! A side fetch is asked the same way and kept nowhere.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +27,18 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::AbortHandle;
 
 use super::{HEADERS, IDLE, Inner, Kept, WHOLE, renews, stopping};
+
+/// Whether a source's failure `f` has a file asked of the next source,
+/// a fallback: no answer (not reached, not in time, cut off), an error
+/// of the server's (5xx) or one of too many requests (429), or bytes
+/// not of their digest. Never that it has nothing there, nor a refusal.
+pub(super) fn falls_back(f: &Fault) -> bool {
+    match f {
+        Fault::Upstream(Failure::Unanswered | Failure::Digest, _) => true,
+        Fault::Upstream(Failure::Answered(st), _) => *st >= 500 || *st == 429,
+        _ => false,
+    }
+}
 
 /// One fetch of a key, as its followers see it.
 pub(super) struct Flight {
@@ -44,6 +59,12 @@ pub(super) struct Flight {
 /// How far a flight is.
 #[derive(Clone, Default)]
 pub(super) struct Progress {
+    /// Which source's answer it is: one more each time a source failed
+    /// and the next is asked ([`Flight::retry`]). A follower of an
+    /// earlier one is cut off.
+    pub(super) attempt: u32,
+    /// Why the last attempt before this one failed.
+    pub(super) lost: Option<Fault>,
     /// What the upstream said of what it sends (a 2xx).
     pub(super) decided: Option<Arc<Decided>>,
     /// The bytes written to the spool.
@@ -151,6 +172,19 @@ impl Flight {
         self.abort.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    /// Its attempt failed (`why`), and the next source is asked: those
+    /// who follow that attempt are cut off (what they read may not be
+    /// what the next one sends), and the next is followed afresh.
+    pub(super) fn retry(&self, why: Fault) {
+        self.tx.send_modify(|p| {
+            p.attempt += 1;
+            p.decided = None;
+            p.written = 0;
+            p.verified = 0;
+            p.lost = Some(why);
+        });
+    }
+
     fn decide(&self, d: Decided) {
         self.tx.send_modify(|p| p.decided = Some(Arc::new(d)));
     }
@@ -199,6 +233,7 @@ pub(super) struct Ask {
     kind: CacheKind,
     accept: Option<&'static str>,
     expect: Option<Expect>,
+    fallbacks: Vec<fetch::Fallback>,
     limit: u64,
     also: Vec<Derived>,
     moves: bool,
@@ -219,6 +254,7 @@ impl Ask {
             kind: want.kind,
             accept: want.accept,
             expect: want.expect.clone(),
+            fallbacks: want.fallbacks.clone(),
             limit: want.limit,
             also: want.also.clone(),
             moves: want.moves,
@@ -234,22 +270,7 @@ impl Ask {
 /// (a slow upstream that answered is asked again: its quiet ends).
 pub(super) async fn run(inner: Arc<Inner>, flight: Arc<Flight>, ask: Ask, landing: Landing) {
     let _landing = landing;
-    let end = if flight.file {
-        fly(&inner, &flight, &ask).await
-    } else {
-        tokio::time::timeout(WHOLE, fly(&inner, &flight, &ask))
-            .await
-            .unwrap_or_else(|_| {
-                End::Failed(Fault::Upstream(
-                    Failure::Unanswered,
-                    format!(
-                        "{}: no whole answer in {} s",
-                        ask.url(&flight.key),
-                        WHOLE.as_secs()
-                    ),
-                ))
-            })
-    };
+    let end = fly(&inner, &flight, &ask).await;
     let answered = end.answered();
     if flight.end(end) && answered && flight.late() {
         inner.end_quiet(flight.key.repo, flight.key.generation);
@@ -257,13 +278,110 @@ pub(super) async fn run(inner: Arc<Inner>, flight: Arc<Flight>, ask: Ask, landin
 }
 
 impl Ask {
-    /// Where it is asked, for the log.
-    fn url(&self, key: &Key) -> String {
-        match &self.from {
-            fetch::From::Url(u) => u.to_string(),
-            fetch::From::Via(_) => key.path.clone(),
-        }
+    /// Whether what it asks for may come from a fallback: a file whose
+    /// digest is expected, of a proxy that has some.
+    fn falls_back(&self) -> bool {
+        self.kind == CacheKind::File && self.expect.is_some() && !self.fallbacks.is_empty()
     }
+}
+
+/// Where `from` is asked for `key`, for the log.
+fn url_of(from: &fetch::From, key: &Key) -> String {
+    match from {
+        fetch::From::Url(u) => u.to_string(),
+        fetch::From::Via(_) => key.path.clone(),
+    }
+}
+
+/// A source a flight asks: the upstream (no name), or a fallback.
+type Source<'a> = (Option<&'a str>, &'a fetch::From);
+
+/// The words of source `name`'s failure `why`, as its flight tells it.
+fn of_source(name: Option<&str>, why: &str) -> String {
+    match name {
+        None => why.to_string(),
+        Some(n) => format!("fallback {n}: {why}"),
+    }
+}
+
+/// Asks the upstream, and keeps what it answers: how the flight ends.
+/// Where what is asked may come from a fallback ([`Ask::falls_back`]),
+/// the proxy's fallbacks follow the upstream, those that failed lately
+/// after the others: the next is asked where one fails as
+/// [`falls_back`] says (a fallback, however it fails; it is not kept
+/// as a miss), until one answers.
+async fn fly(inner: &Arc<Inner>, flight: &Flight, ask: &Ask) -> End {
+    let key = &flight.key;
+    let mut sources: Vec<Source<'_>> = vec![(None, &ask.from)];
+    if ask.falls_back() {
+        sources.extend(
+            ask.fallbacks
+                .iter()
+                .map(|f| (Some(f.name.as_str()), &f.from)),
+        );
+        let resting = inner.resting(key, sources.iter().map(|s| s.0));
+        let mut order: Vec<usize> = (0..sources.len()).collect();
+        order.sort_by_key(|i| resting[*i]);
+        sources = order.into_iter().map(|i| sources[i]).collect();
+    }
+    let several = sources.len() > 1;
+    let mut failed: Vec<(Option<&str>, Failure, String)> = Vec::new();
+    for (i, &(name, from)) in sources.iter().enumerate() {
+        let end = attempt(inner, flight, ask, name, from).await;
+        let (kind, why) = match end {
+            End::Failed(Fault::Upstream(kind, why)) if several => (kind, why),
+            end => {
+                if several && end.answered() {
+                    inner.unrest(key, name);
+                }
+                return end;
+            }
+        };
+        let f = Fault::Upstream(kind, why.clone());
+        let next = falls_back(&f);
+        if next {
+            inner.rest(key, name, &f);
+        }
+        failed.push((name, kind, why));
+        if !(next || name.is_some()) || i + 1 == sources.len() {
+            break;
+        }
+        flight.retry(f);
+    }
+    // The upstream's kind of failure, where it was asked.
+    let kind = failed
+        .iter()
+        .find(|f| f.0.is_none())
+        .unwrap_or(&failed[0])
+        .1;
+    let words: Vec<String> = failed.iter().map(|f| of_source(f.0, &f.2)).collect();
+    End::Failed(Fault::Upstream(kind, words.join("; ")))
+}
+
+/// One source's answer (`name`'s, `from`): a document's, all of it in
+/// [`WHOLE`] at most.
+async fn attempt(
+    inner: &Arc<Inner>,
+    flight: &Flight,
+    ask: &Ask,
+    name: Option<&str>,
+    from: &fetch::From,
+) -> End {
+    if flight.file {
+        return ask_of(inner, flight, ask, name, from).await;
+    }
+    tokio::time::timeout(WHOLE, ask_of(inner, flight, ask, name, from))
+        .await
+        .unwrap_or_else(|_| {
+            End::Failed(Fault::Upstream(
+                Failure::Unanswered,
+                format!(
+                    "{}: no whole answer in {} s",
+                    url_of(from, &flight.key),
+                    WHOLE.as_secs()
+                ),
+            ))
+        })
 }
 
 /// The connections to one upstream origin, as a flight holds them: a
@@ -313,17 +431,23 @@ impl Drop for Origin {
     }
 }
 
-/// Asks the upstream for `key` from `from`: its answer's headers, in
-/// [`HEADERS`] at most, the wait for a connection counted; the
-/// connection, held while its body is read; and where it was asked.
+/// Asks source `name` (the upstream: none) for `key` from `from`: its
+/// answer's headers, in [`HEADERS`] at most, the wait for a connection
+/// counted; the connection, held while its body is read; and where it
+/// was asked.
 async fn send(
     inner: &Arc<Inner>,
     key: &Key,
+    name: Option<&str>,
     from: &fetch::From,
     headers: HeaderMap,
 ) -> Result<(Origin, UpResponse, String), Fault> {
+    let via = match name {
+        None => format!("via {}", key.repo),
+        Some(n) => format!("via {} {n}", key.repo),
+    };
     let (up, url, origin) = match from {
-        fetch::From::Via(u) => (u.clone(), key.path.clone(), format!("via {}", key.repo)),
+        fetch::From::Via(u) => (u.clone(), key.path.clone(), via),
         fetch::From::Url(u) => (
             inner.client(key.repo, key.generation).await?,
             u.to_string(),
@@ -429,8 +553,16 @@ fn header_str(hs: &HeaderMap, k: header::HeaderName) -> String {
         .to_string()
 }
 
-/// Asks the upstream, and keeps what it answers: how the flight ends.
-async fn fly(inner: &Arc<Inner>, flight: &Flight, ask: &Ask) -> End {
+/// Asks source `name` (the upstream: none) from `from`, and keeps what
+/// it answers: how the attempt ends. A fallback that has nothing there
+/// fails, and is kept as no miss.
+async fn ask_of(
+    inner: &Arc<Inner>,
+    flight: &Flight,
+    ask: &Ask,
+    name: Option<&str>,
+    from: &fetch::From,
+) -> End {
     let key = &flight.key;
     let mut headers = HeaderMap::new();
     if let Some(a) = ask.accept {
@@ -448,7 +580,7 @@ async fn fly(inner: &Arc<Inner>, flight: &Flight, ask: &Ask) -> End {
             }
         }
     }
-    let (_conn, resp, url) = match send(inner, key, &ask.from, headers).await {
+    let (_conn, resp, url) = match send(inner, key, name, from, headers).await {
         Ok(x) => x,
         Err(f) => return End::Failed(f),
     };
@@ -463,6 +595,12 @@ async fn fly(inner: &Arc<Inner>, flight: &Flight, ask: &Ask) -> End {
         return renew(inner, flight, row, at).await;
     }
     if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
+        if name.is_some() {
+            return End::Failed(Fault::Upstream(
+                Failure::Answered(st.as_u16()),
+                format!("{url}: not there"),
+            ));
+        }
         if key.verb == Verb::Head {
             return End::Missing;
         }
@@ -740,11 +878,12 @@ pub(super) async fn run_side(
     inner: Arc<Inner>,
     side: Arc<Side>,
     from: fetch::From,
+    accept: Option<&'static str>,
     limit: u64,
     landing: SideLanding,
 ) {
     let _landing = landing;
-    let r = tokio::time::timeout(WHOLE, side_fly(&inner, &side.key, &from, limit))
+    let r = tokio::time::timeout(WHOLE, side_fly(&inner, &side.key, &from, accept, limit))
         .await
         .unwrap_or_else(|_| {
             Err(Fault::Upstream(
@@ -759,12 +898,22 @@ pub(super) async fn run_side(
     side.end(r);
 }
 
-async fn side_fly(inner: &Arc<Inner>, key: &Key, from: &fetch::From, limit: u64) -> SideAnswer {
+async fn side_fly(
+    inner: &Arc<Inner>,
+    key: &Key,
+    from: &fetch::From,
+    accept: Option<&'static str>,
+    limit: u64,
+) -> SideAnswer {
     let get = Key {
         verb: Verb::Get,
         ..key.clone()
     };
-    let (_conn, resp, url) = send(inner, &get, from, HeaderMap::new()).await?;
+    let mut headers = HeaderMap::new();
+    if let Some(a) = accept {
+        headers.insert(header::ACCEPT, HeaderValue::from_static(a));
+    }
+    let (_conn, resp, url) = send(inner, &get, None, from, headers).await?;
     let st = resp.status;
     if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
         return Ok(None);

@@ -204,7 +204,9 @@ fn streamed(f: fetch::Follower, d: &Digest, head: bool, h: &http::HeaderMap) -> 
 /// server's coordinator ([`Host::lookup`]): one fetch of each at a
 /// time, which requests follow and which goes on when they leave; a
 /// blob is streamed to its requests as it arrives, and a HEAD of one
-/// not kept asks the upstream only for its HEAD. What its upstream has
+/// not kept asks the upstream only for its HEAD. A blob or a manifest
+/// by digest comes from the proxy's fallbacks where its upstream fails
+/// (a tag's manifest from its upstream alone). What its upstream has
 /// not is not here (404); where it could not be asked, the proxy's own
 /// 502 ([`UPSTREAM_FAILED`]), unless a tag's manifest is kept; where
 /// what it sent could not be kept, the server's failure (500 or 507).
@@ -280,12 +282,12 @@ pub(super) async fn proxy(
     // Its upstream as it is now, and what it keeps of it.
     let (app2, id, path2) = (app.clone(), r.id, path.clone());
     let now = blocking(move || -> Result<_, fetch::Fault> {
-        let (generation, up) = app2.upstream(id)?;
+        let (generation, up, fallbacks) = app2.upstream(id)?;
         let have = app2.cached(id, &path2).map_err(fetch::Fault::Here)?;
-        Ok((generation, up, have))
+        Ok((generation, up, fallbacks, have))
     })
     .await;
-    let (generation, up, have) = match now {
+    let (generation, up, fallbacks, have) = match now {
         Some(Ok(x)) => x,
         Some(Err(fetch::Fault::Upstream(kind, why))) => {
             return failed(kind, &format!("{path}: {why}"));
@@ -322,6 +324,7 @@ pub(super) async fn proxy(
                 }];
             } else {
                 want.expect = Some(Expect::Sha256(re.clone()));
+                want.fallbacks = fallbacks;
             }
             // That a tag is not there is kept: so it is while the
             // upstream does not answer, or cannot be asked (docker asks
@@ -389,6 +392,7 @@ pub(super) async fn proxy(
         }
         (Target::Blob(d), Some(digest)) => {
             want.expect = Some(Expect::Sha256(d.clone()));
+            want.fallbacks = fallbacks;
             match app.lookup(want).await {
                 fetch::Answer::Fresh(_) | fetch::Answer::Stale(_) => {
                     let mut again = Request::new(body::empty());

@@ -21,6 +21,7 @@
 //! ([`drain_refused`]).
 
 pub mod badge;
+pub(crate) mod fallback;
 pub mod group;
 pub mod hosts;
 pub mod proxy;
@@ -462,8 +463,19 @@ pub(crate) fn address_setting(kind: Kind) -> Option<&'static str> {
     }
 }
 
+/// The settings that say where a repository of kind `kind` fetches
+/// from: a proxy's `upstream` and `fallbacks`, a mirror's `source` (none
+/// for others).
+pub(crate) fn fetched_settings(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Proxy => &["upstream", "fallbacks"],
+        Kind::Mirror => &["source"],
+        _ => &[],
+    }
+}
+
 /// Whether caller `c` may see where `r` fetches from (its
-/// [`address_setting`]): those who may write it may, who manage a
+/// [`fetched_settings`]): those who may write it may, who manage a
 /// proxy's cache and sync a mirror. Anyone else, a reader of a public
 /// one too, is not told the address, which may be a host of an inside
 /// network. Every place that shows it to a caller asks this: the host

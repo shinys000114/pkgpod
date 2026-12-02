@@ -1727,24 +1727,24 @@ async fn fetch_side_is_asked_once_and_kept_nowhere() {
     ]);
     let key = |p: &str| Key::get(1, 0, p);
     let (a, b) = tokio::join!(
-        w.c.side(key("hello.jar.sha1"), at("hello.jar.sha1"), 4096),
-        w.c.side(key("hello.jar.sha1"), at("hello.jar.sha1"), 4096)
+        w.c.side(key("hello.jar.sha1"), at("hello.jar.sha1"), None, 4096),
+        w.c.side(key("hello.jar.sha1"), at("hello.jar.sha1"), None, 4096)
     );
     assert_eq!(a.unwrap().unwrap(), sha1.as_bytes());
     assert_eq!(b.unwrap().unwrap(), sha1.as_bytes());
     assert_eq!(w.stub.gets(), 1);
     let none =
-        w.c.side(key("acme.jar.sha1"), at("acme.jar.sha1"), 4096)
+        w.c.side(key("acme.jar.sha1"), at("acme.jar.sha1"), None, 4096)
             .await;
     assert_eq!(none.unwrap(), None);
     for p in ["big", "bigger"] {
-        let f = w.c.side(key(p), at(p), 4096).await.unwrap_err();
+        let f = w.c.side(key(p), at(p), None, 4096).await.unwrap_err();
         assert!(matches!(f, Fault::Upstream(Failure::Unusable, _)), "{f:?}");
     }
     assert!(w.fake.log().is_empty());
     w.c.abort_repo(1, 1);
     let old =
-        w.c.side(key("hello.jar.sha1"), at("hello.jar.sha1"), 4096)
+        w.c.side(key("hello.jar.sha1"), at("hello.jar.sha1"), None, 4096)
             .await;
     assert_eq!(old.unwrap_err(), changed());
     w.assert_empty();
@@ -1867,4 +1867,271 @@ async fn fetch_flights_hold_across_threads() {
     w.settle().await;
     assert_eq!(w.bytes(&w.fake.get(1, "hello.tgz").unwrap().row), tgz);
     w.assert_empty();
+}
+
+/// A file of proxy 1 of `bytes`, its sha256 expected, which may come
+/// from `fallbacks` (each a stub, named `fb<i>`).
+fn checked(path: &str, bytes: &[u8], fallbacks: &[&Arc<Stub>]) -> Want {
+    let mut w = file(path);
+    w.expect = Some(Expect::Sha256(Digest::of(bytes).hex()));
+    w.fallbacks = fallbacks
+        .iter()
+        .enumerate()
+        .map(|(i, s)| fetch::Fallback {
+            name: format!("fb{i}"),
+            from: fetch::From::Via((*s).clone()),
+        })
+        .collect();
+    w
+}
+
+/// A file whose digest is expected comes from a fallback where the
+/// upstream fails so (a 503, a 429, no answer, a reset), and is kept;
+/// never where it has nothing there (a 404, kept as a miss), nor where
+/// it refuses (a 403). The fallback is asked with the path in the
+/// proxy's cache.
+#[tokio::test(start_paused = true)]
+async fn fallback_a_file_comes_from_one_where_the_upstream_fails() {
+    let w = world();
+    let fb = Arc::new(Stub::default());
+    let tgz = body(100_000);
+    let fails = [
+        Reply::new(503),
+        Reply::new(429),
+        Reply::fail(UpError::Unreachable("connection refused".into())),
+        Reply::fail(UpError::Timeout),
+        Reply::new(200)
+            .len(tgz.len() as u64)
+            .part(&tgz[..10])
+            .then(Part::Fail(UpError::Cut("reset after 10 bytes".into()))),
+    ];
+    for (i, fail) in fails.into_iter().enumerate() {
+        let path = format!("hello-1.0.{i}.tgz");
+        // Each on a proxy of its own: the upstream of one that failed
+        // is asked after its fallbacks a while.
+        let mut want = checked(&path, &tgz, &[&fb]);
+        want.key.repo = i as i64 + 1;
+        w.stub.queue([fail]);
+        fb.queue([Reply::ok(&tgz)]);
+        assert_eq!(w.body_of(w.ask(want).await).await, tgz, "{path}");
+        w.settle().await;
+        let kept = w.fake.get(i as i64 + 1, &path).expect("kept");
+        assert_eq!(kept.row.sha256, Some(Digest::of(&tgz)));
+    }
+    let asked: Vec<String> = fb.asked().into_iter().map(|r| r.url).collect();
+    assert_eq!(asked.len(), 5);
+    assert_eq!(asked[0], "hello-1.0.0.tgz");
+    // A 404: not there, and kept so; a 403: refused. Neither is asked
+    // of the fallback (of proxies whose upstream did not fail).
+    w.stub.queue([Reply::new(404), Reply::new(403)]);
+    let mut want = checked("acme.tgz", &tgz, &[&fb]);
+    want.key.repo = 7;
+    let a = w.ask(want).await;
+    assert!(matches!(a, Answer::Missing), "{a:?}");
+    let miss = w.fake.get(7, "acme.tgz").expect("a miss kept");
+    assert_eq!(miss.row.kind, CacheKind::Miss);
+    let mut want = checked("acme.tgz", &tgz, &[&fb]);
+    want.key.repo = 8;
+    let f = failed(w.ask(want).await);
+    assert!(
+        matches!(f, Fault::Upstream(Failure::Answered(403), _)),
+        "{f:?}"
+    );
+    assert_eq!(fb.asked().len(), 5);
+}
+
+/// A document, and a file whose digest is not known, come from the
+/// upstream alone: its failure is theirs.
+#[tokio::test(start_paused = true)]
+async fn fallback_a_document_or_an_unchecked_file_comes_from_the_upstream_alone() {
+    let w = world();
+    let fb = Arc::new(Stub::default());
+    fb.script(|_| Reply::ok(b"hello"));
+    let mut doc = meta("hello");
+    doc.fallbacks = checked("x", b"", &[&fb]).fallbacks;
+    let mut bare = file("hello.tgz");
+    bare.fallbacks = doc.fallbacks.clone();
+    w.stub.queue([Reply::new(503), Reply::new(503)]);
+    let f = failed(w.ask(doc).await);
+    assert!(
+        matches!(f, Fault::Upstream(Failure::Answered(503), _)),
+        "{f:?}"
+    );
+    assert!(all(stream_or_fail(w.ask(bare).await)).await.is_err());
+    assert!(fb.asked().is_empty());
+    w.settle().await;
+    assert_eq!(w.c.census().rest, 0);
+}
+
+/// The follower of an answer, or one that fails at once as an answer
+/// that failed does.
+fn stream_or_fail(a: Answer) -> Follower {
+    match a {
+        Answer::Stream(f) => f,
+        Answer::Failed(f) => {
+            struct Fails(Fault);
+            impl pkgpod_proto::fetch::Follow for Fails {
+                fn read(
+                    self: Box<Self>,
+                    _: u64,
+                    _: Option<u64>,
+                ) -> futures_util::stream::BoxStream<'static, std::io::Result<Bytes>>
+                {
+                    let e = std::io::Error::other(Broken(self.0));
+                    futures_util::stream::once(async move { Err(e) }).boxed()
+                }
+            }
+            Follower::new(
+                None,
+                String::new(),
+                String::new(),
+                String::new(),
+                Box::new(Fails(f)),
+            )
+        }
+        a => panic!("{a:?}"),
+    }
+}
+
+/// Bytes not of their digest: those who followed the upstream's are cut
+/// off before their last byte, and the flight goes on to the fallback,
+/// whose right bytes are kept, and followed by who asks after.
+#[tokio::test(start_paused = true)]
+async fn fallback_a_wrong_digest_cuts_its_followers_and_moves_on() {
+    let w = world();
+    let fb = Arc::new(Stub::default());
+    let right = body(150_000);
+    let mut wrong = right.clone();
+    wrong[149_999] ^= 1;
+    w.stub
+        .queue([Reply::parts(&wrong, 50_000, Duration::from_millis(10))]);
+    fb.queue([Reply::parts(&right, 50_000, Duration::from_secs(1))]);
+    let want = checked("v2/acme/blobs/x", &right, &[&fb]);
+    let first = stream(w.ask(want.clone()).await);
+    let e = all(first).await.expect_err("a clean end");
+    let why = Broken::of(&e).expect("why");
+    assert!(
+        matches!(why, Fault::Upstream(Failure::Digest, _)),
+        "{why:?}"
+    );
+    // The fallback's attempt, followed afresh.
+    assert_eq!(w.body_of(w.ask(want.clone()).await).await, right);
+    w.settle().await;
+    assert_eq!(
+        w.fake.get(1, "v2/acme/blobs/x").unwrap().row.sha256,
+        Some(Digest::of(&right))
+    );
+    assert_eq!((w.stub.gets(), fb.gets()), (1, 1));
+    w.assert_empty_but_rest();
+}
+
+/// A fallback that has nothing there, or fails, is passed for the next;
+/// where none has the file, the request fails with every one's words,
+/// the upstream's kind of failure, and nothing is kept (no miss).
+#[tokio::test(start_paused = true)]
+async fn fallback_one_that_fails_is_passed_and_none_keeps_a_miss() {
+    let w = world();
+    let (fb0, fb1) = (Arc::new(Stub::default()), Arc::new(Stub::default()));
+    let tgz = body(1000);
+    w.stub.queue([Reply::new(502), Reply::new(502)]);
+    fb0.queue([Reply::new(404), Reply::new(404)]);
+    fb1.queue([Reply::new(500), Reply::ok(&tgz)]);
+    let f = failed(w.ask(checked("hello.tgz", &tgz, &[&fb0, &fb1])).await);
+    let Fault::Upstream(kind, why) = f else {
+        panic!("{f:?}")
+    };
+    assert_eq!(kind, Failure::Answered(502));
+    assert!(
+        why.contains("502") && why.contains("fallback fb0: hello.tgz: not there"),
+        "{why}"
+    );
+    assert!(why.contains("fallback fb1: "), "{why}");
+    assert!(w.fake.get(1, "hello.tgz").is_none());
+    assert_eq!(w.c.census().rest, 2);
+    // Again: fb0, which had nothing there, does not rest, so is asked
+    // first; then the upstream and fb1, which rest, in their order.
+    assert_eq!(
+        w.body_of(w.ask(checked("hello.tgz", &tgz, &[&fb0, &fb1])).await)
+            .await,
+        tgz
+    );
+    assert_eq!((w.stub.gets(), fb0.gets(), fb1.gets()), (2, 2, 2));
+    w.settle().await;
+    assert!(w.fake.get(1, "hello.tgz").is_some());
+    // fb1 answered: it rests no more; the upstream still does.
+    assert_eq!(w.c.census().rest, 1);
+}
+
+/// A source a file failed to come from rests five minutes, for its
+/// proxy and generation: its fallbacks are asked first meanwhile, the
+/// upstream again once it is over, or once the proxy's upstream
+/// changed. One that answers rests no more.
+#[tokio::test(start_paused = true)]
+async fn fallback_a_failing_source_rests_five_minutes() {
+    let w = world();
+    let fb = Arc::new(Stub::default());
+    let tgz = body(1000);
+    fb.script({
+        let t = tgz.clone();
+        move |_| Reply::ok(&t)
+    });
+    w.stub.script({
+        let t = tgz.clone();
+        move |_| Reply::ok(&t)
+    });
+    w.stub.queue([Reply::new(503)]);
+    let ask = |n: u32| w.ask(checked(&format!("hello-{n}.tgz"), &tgz, &[&fb]));
+    assert_eq!(w.body_of(ask(0).await).await, tgz);
+    assert_eq!(w.c.census().rest, 1);
+    // Resting: the fallback first, the upstream not asked.
+    assert_eq!(w.body_of(ask(1).await).await, tgz);
+    assert_eq!((w.stub.gets(), fb.gets()), (1, 2));
+    tokio::time::advance(REST - Duration::from_secs(1)).await;
+    assert_eq!(w.body_of(ask(2).await).await, tgz);
+    assert_eq!((w.stub.gets(), fb.gets()), (1, 3));
+    // Over: the upstream first again.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(w.body_of(ask(3).await).await, tgz);
+    assert_eq!((w.stub.gets(), fb.gets()), (2, 3));
+    assert_eq!(w.c.census().rest, 0);
+    // Resting again; then the proxy's upstream changed: its new
+    // generation's upstream is asked first, and the old rests go.
+    w.stub.queue([Reply::new(503)]);
+    assert_eq!(w.body_of(ask(4).await).await, tgz);
+    assert_eq!((w.stub.gets(), fb.gets()), (3, 4));
+    let g = w.fake.bump(1);
+    w.c.abort_repo(1, g);
+    assert_eq!(w.c.census().rest, 0);
+    let mut want = checked("hello-5.tgz", &tgz, &[&fb]);
+    want.key.generation = g;
+    assert_eq!(w.body_of(w.ask(want).await).await, tgz);
+    assert_eq!((w.stub.gets(), fb.gets()), (4, 4));
+    // Where every one rests, the upstream is still asked first.
+    w.stub.queue([Reply::new(503)]);
+    fb.queue([Reply::new(503)]);
+    let mut want = checked("hello-6.tgz", &tgz, &[&fb]);
+    want.key.generation = g;
+    assert!(matches!(w.ask(want).await, Answer::Failed(_)));
+    let mut want = checked("hello-7.tgz", &tgz, &[&fb]);
+    want.key.generation = g;
+    assert_eq!(w.body_of(w.ask(want).await).await, tgz);
+    assert_eq!((w.stub.gets(), fb.gets()), (6, 5));
+    w.c.forget_repo(1);
+    assert_eq!(w.c.census().rest, 0);
+}
+
+impl World {
+    /// As [`World::assert_empty`], what rests left as it is.
+    fn assert_empty_but_rest(&self) {
+        let n = self.c.census();
+        assert_eq!(
+            Census {
+                clients: n.clients,
+                rest: n.rest,
+                ..Census::default()
+            },
+            n
+        );
+        assert_eq!(self.fake.spools(), 0);
+    }
 }

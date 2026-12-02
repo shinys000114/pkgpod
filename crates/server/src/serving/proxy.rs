@@ -21,7 +21,9 @@
 //! want it follow) and the Egress: the upstream's host is reached at the
 //! reach of who set it, every other host a document or a redirect names
 //! at public reach, and the proxy's upstream secret goes to its
-//! upstream's own origin alone (see [`crate::fetch`]).
+//! upstream's own origin alone (see [`crate::fetch`]). A file whose
+//! digest the upstream's metadata gives comes from the proxy's
+//! `fallbacks` where the upstream fails (see [`super::fallback`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -165,7 +167,7 @@ impl ProxyCx for Cx<'_> {
             }
             let from = fetch::From::Url(from_of(self.up, &a).ok()?);
             let key = Key::get(self.r.id, self.up.generation, a.path);
-            let bytes = self.app.fetch.side(key, from, max).await.ok()??;
+            let bytes = self.app.fetch.side(key, from, None, max).await.ok()??;
             String::from_utf8(bytes.to_vec()).ok()
         })
     }
@@ -182,6 +184,8 @@ async fn read_bytes(r: &RepoInfo, row: &CacheRow) -> Option<Vec<u8>> {
 struct Upstream {
     /// Its upstream's address, in its normal form (ending in `/`).
     base: String,
+    /// Its fallbacks' addresses, in order.
+    fallbacks: Vec<HttpAddr>,
     /// Its upstream's generation, read with it: what is fetched is kept
     /// for it alone.
     generation: i64,
@@ -219,6 +223,7 @@ impl Upstream {
         };
         Ok(Upstream {
             base: base.to_string(),
+            fallbacks: now.fallbacks,
             generation: now.generation,
             ttl: n("metadata_minutes", 30) * 60,
             exclude: r.setting_list("exclude"),
@@ -660,7 +665,8 @@ async fn get(
     a: &Asked,
 ) -> std::result::Result<Got, Failed> {
     let key = Key::get(r.id, up.generation, a.path.clone());
-    let want = want_of(r, up, a, key, kept_row(app, r, &a.path).await?)?;
+    let mut want = want_of(r, up, a, key, kept_row(app, r, &a.path).await?)?;
+    want.fallbacks = super::fallback::of(app, r, up.generation, &up.fallbacks, a);
     match app.fetch.lookup(want).await {
         Answer::Fresh(row) | Answer::Stale(row) => Ok(Got::Row(Box::new(row))),
         Answer::Stream(f) => Ok(Got::Row(Box::new(whole(a, f).await?))),
@@ -2055,6 +2061,7 @@ pub(crate) mod tests {
         let (_d, app) = app();
         let up = Upstream {
             base: "http://127.0.0.1:9/".into(),
+            fallbacks: Vec::new(),
             generation: 0,
             ttl: 60,
             exclude: Vec::new(),
@@ -2159,6 +2166,7 @@ pub(crate) mod tests {
         assert!(classify("go", &v(&["@v", "list"])).is_none());
         let up = Upstream {
             base: String::new(),
+            fallbacks: Vec::new(),
             generation: 0,
             ttl: 0,
             exclude: v(&["example.com/internal/*", "corp.example/x"]),

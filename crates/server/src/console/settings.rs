@@ -331,7 +331,7 @@ pub(crate) fn field_groups(
     let general = |n: &str| {
         matches!(
             n,
-            "description" | "urls" | "visibility" | "upstream" | "members" | "source"
+            "description" | "urls" | "visibility" | "upstream" | "fallbacks" | "members" | "source"
         )
     };
     let keeping = |n: &str| n.starts_with("keep_") || n.starts_with("cleanup_");
@@ -410,10 +410,12 @@ pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<St
     }
     // Where a proxy or a mirror fetches from, only to who sees it (its
     // admins, who save the form, do): for the others no such field.
-    let hidden = crate::serving::address_setting(r.kind)
-        .filter(|_| !crate::serving::sees_upstream(&app, &v.caller, &r));
+    let hidden = match crate::serving::sees_upstream(&app, &v.caller, &r) {
+        true => &[][..],
+        false => crate::serving::fetched_settings(r.kind),
+    };
     let mut all = app.engine.fields(&r.format, r.kind).unwrap_or_default();
-    all.retain(|f| Some(f.name) != hidden);
+    all.retain(|f| !hidden.contains(&f.name));
     let fields = form_fields(&all, &settings, "settings", &settings_hints(&app));
     let title = app
         .engine
