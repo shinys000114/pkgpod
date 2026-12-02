@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 from conan import ConanFile
 from conan.tools.files import copy
 class H(ConanFile):
