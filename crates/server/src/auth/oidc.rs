@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use pkgpod_base::addr::{Address, Use};
+use pkgpod_base::addr::{Address, Host, HttpAddr, Use};
 use pkgpod_net::{Client, Egress, Options, Scope};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -385,13 +385,29 @@ fn client(egress: &Egress) -> std::result::Result<Client, String> {
         .map_err(|e| format!("an HTTP client: {e}"))
 }
 
-/// A JSON document of at most [`MAX_DOC`] bytes, at `url`.
-async fn fetch_json(client: &Client, url: &str) -> std::result::Result<Value, String> {
-    let addr = match Address::parse(url, Use::Named) {
+/// `url`, which an issuer's address or document names: https, or http
+/// on the loopback, as an issuer; a query is its own.
+fn named(url: &str) -> std::result::Result<HttpAddr, String> {
+    let a = match Address::parse(url, Use::Named) {
         Ok(Address::Http(a)) => a,
         Ok(_) => return Err(format!("{url}: not an http(s) URL")),
         Err(e) => return Err(e.to_string()),
     };
+    let loopback = match a.host() {
+        Host::Dns(n) => n == "localhost",
+        h => h.ip().is_some_and(|ip| ip.is_loopback()),
+    };
+    if !(a.secure() || loopback) {
+        return Err(format!(
+            "{url}: an https address (http only on the loopback)"
+        ));
+    }
+    Ok(a)
+}
+
+/// A JSON document of at most [`MAX_DOC`] bytes, at `url`.
+async fn fetch_json(client: &Client, url: &str) -> std::result::Result<Value, String> {
+    let addr = named(url)?;
     let mut r = client
         .get(&addr)
         .map_err(|e| e.to_string())?
@@ -424,9 +440,9 @@ async fn fetch_keys(egress: &Egress, issuer: &str) -> std::result::Result<Vec<Jw
     let uri = doc["jwks_uri"]
         .as_str()
         .ok_or("no jwks_uri in its discovery document")?;
-    // https, or http on the loopback, as an issuer.
-    check_issuer(uri).map_err(|e| format!("jwks_uri: {e}"))?;
-    let set = fetch_json(&client, uri).await?;
+    let set = fetch_json(&client, uri)
+        .await
+        .map_err(|e| format!("jwks_uri: {e}"))?;
     Ok(serde_json::from_value(set["keys"].clone()).unwrap_or_default())
 }
 
@@ -1070,6 +1086,62 @@ mod tests {
         let e = v.verify(&egress, &t, &[url]).await.unwrap_err().to_string();
         let why = "169.254.169.254: an internal address is for server admins (or upstream_allow)";
         assert!(e.ends_with(why), "{e}");
+    }
+
+    /// The key set's address the issuer's document names is read as
+    /// such: its query is kept; http is taken on the loopback only.
+    #[tokio::test]
+    async fn egress_oidc_jwks_uri_is_a_named_address() {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let iss = testutil::Issuer::new(&url);
+        let keys_at = std::sync::Arc::new(std::sync::Mutex::new(format!("{url}/keys?v=1")));
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (doc_url, jwks, a2) = (url.clone(), iss.jwks().to_string(), asked.clone());
+        let k2 = keys_at.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let mut r = BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                a2.lock().unwrap().push(path.clone());
+                let body = if path.contains("openid-configuration") {
+                    let at = k2.lock().unwrap().clone();
+                    json!({"issuer": doc_url, "jwks_uri": at}).to_string()
+                } else {
+                    jwks.clone()
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let egress = Egress::new(pkgpod_net::Allow::default(), None);
+        let t = iss.token(json!({"aud": "pkgpod"}));
+        let v = Verifier::default();
+        v.verify(&egress, &t, std::slice::from_ref(&url))
+            .await
+            .unwrap();
+        assert!(asked.lock().unwrap().contains(&"/keys?v=1".to_string()));
+        // http elsewhere than the loopback: not asked.
+        *keys_at.lock().unwrap() = "http://keys.example.org/keys".into();
+        let v = Verifier::default();
+        let e = v.verify(&egress, &t, &[url]).await.unwrap_err().to_string();
+        assert!(
+            e.contains("jwks_uri: http://keys.example.org/keys: an https address"),
+            "{e}"
+        );
     }
 
     /// Keys kept fresh are used while their issuer is asked (for a key
