@@ -11,7 +11,7 @@ use axum::http::Method;
 use axum::response::Response;
 use futures_util::future::BoxFuture;
 use pkgpod_engine::tree::Tree;
-use pkgpod_engine::{Format, Kind, RepoInfo};
+use pkgpod_engine::{Engine, Format, Kind, RepoInfo};
 use pkgpod_proto::refuse::{Refuse, Server};
 use pkgpod_proto::route::Route;
 use pkgpod_proto::rules::{GroupRules, ProxyRules};
@@ -95,6 +95,11 @@ pub(crate) trait TreeHooks: Send + Sync {
     }
 }
 
+/// What a pin (or an unpin) of paths in a proxy's cache reaches there,
+/// where its format keeps apart what a path names (an OCI tag's
+/// manifest by its digest, its layers): the paths, and that. It blocks.
+pub(crate) type PinClosure = fn(&Engine, &RepoInfo, &[String]) -> Vec<String>;
+
 /// What a format answers at a host's root, outside its repositories'
 /// addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +139,9 @@ pub struct Row {
     /// What it says of its groups' requests, if its groups are the
     /// group serving's (else that serving asks no member for it).
     pub(crate) group_rules: Option<&'static dyn GroupRules>,
+    /// What a pin in its proxies' caches reaches, if more than the
+    /// paths named.
+    pub(crate) pin_closure: Option<PinClosure>,
     /// Its words for the rights gate's refusals (and its proxies' and
     /// groups' 404s): the server's, but where it has its own.
     pub(crate) refusals: &'static dyn Refuse,
@@ -151,6 +159,7 @@ impl Row {
             tree_hooks: None,
             proxy_rules: None,
             group_rules: None,
+            pin_closure: None,
             refusals: &Server,
         }
     }
@@ -187,6 +196,13 @@ impl Row {
     fn group_rules(self, rules: &'static dyn GroupRules) -> Row {
         Row {
             group_rules: Some(rules),
+            ..self
+        }
+    }
+
+    fn pin_closure(self, f: PinClosure) -> Row {
+        Row {
+            pin_closure: Some(f),
             ..self
         }
     }
@@ -230,6 +246,7 @@ impl Registry {
                     .group_rules(&pkgpod_files::rules::Rules),
                 Row::of(pkgpod_oci::Oci)
                     .protocol(&p::oci::Serving)
+                    .pin_closure(p::oci::pin_closure)
                     .unlisted()
                     .host(HostClaim::V2),
                 Row::of(pkgpod_pypi::Pypi)
@@ -371,6 +388,12 @@ impl Registry {
     /// itself.
     pub(crate) fn group_rules(&self, id: &str) -> Option<&'static dyn GroupRules> {
         self.row(id).and_then(|r| r.group_rules)
+    }
+
+    /// What a pin in `id`'s proxies' caches reaches, where it is more
+    /// than the paths named.
+    pub(crate) fn pin_closure(&self, id: &str) -> Option<PinClosure> {
+        self.row(id).and_then(|r| r.pin_closure)
     }
 
     /// `id`'s words for the rights gate's refusals (a format not
@@ -698,6 +721,22 @@ mod tests {
             assert_eq!(r.group_rules(id).is_some(), row.group_rules.is_some());
         }
         assert!(r.proxy_rules("nope").is_none() && r.group_rules("nope").is_none());
+    }
+
+    /// A pin in a proxy's cache reaches more than the paths named only
+    /// where the format keeps that apart: oci's, whose tag's manifest
+    /// and layers are rows of their own (the others' go by the row's
+    /// name and version, which the engine's pin reads).
+    #[test]
+    fn pin_closure_is_oci_s_alone() {
+        let r = get();
+        assert_eq!(ids(|r| r.pin_closure.is_some()), set(&["oci"]));
+        for row in r.rows() {
+            let id = row.format.id();
+            assert!(row.pin_closure.is_none() || row.format.proxy(), "{id}");
+            assert_eq!(r.pin_closure(id).is_some(), row.pin_closure.is_some());
+        }
+        assert!(r.pin_closure("nope").is_none());
     }
 
     #[test]

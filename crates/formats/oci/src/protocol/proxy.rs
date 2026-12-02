@@ -12,31 +12,44 @@ pub(super) fn used(app: &Arc<dyn Host>, r: &RepoInfo, path: &str) {
     });
 }
 
-/// A cached manifest's pins go to what it names: an index's platform
-/// manifests, a manifest's config and layers (these are shared, so
-/// they carry no tag of their own).
-pub fn pin_closure(app: &dyn Host, repo: &str, paths: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = paths.to_vec();
-    let mut todo: Vec<String> = paths.to_vec();
-    let Ok(r) = app.engine().repo(repo) else {
-        return out;
-    };
+/// What a pin (or an unpin) of `paths` in proxy `r`'s cache reaches
+/// there: each path, and what a manifest kept at one names that is
+/// kept apart: a manifest asked for by a tag, itself by its digest; an
+/// index, its platform manifests; a manifest, its config and layers
+/// (these are shared, so they carry no tag of their own). Each once.
+/// The server's cache API asks it of every OCI proxy's pin; it blocks,
+/// reading the manifests kept.
+pub fn pin_closure(engine: &pkgpod_engine::Engine, r: &RepoInfo, paths: &[String]) -> Vec<String> {
+    reach(paths, |p| {
+        let sha = engine.cache_row(r.id, p).ok()??.sha256?;
+        let body = std::fs::read(r.store().path(&sha)).ok()?;
+        Some((sha, body))
+    })
+}
+
+/// What `paths` reach ([`pin_closure`]), as `kept` reads the manifest
+/// kept at a path: its digest and its bytes.
+fn reach(paths: &[String], kept: impl Fn(&str) -> Option<(Digest, Vec<u8>)>) -> Vec<String> {
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    for p in paths {
+        if seen.insert(p.clone()) {
+            out.push(p.clone());
+        }
+    }
+    let mut todo = out.clone();
     while let Some(p) = todo.pop() {
-        let Some((image, _)) = p.split_once("/manifests/") else {
+        // A manifest's path, read from the right as a request's is: an
+        // image's name may have a `manifests` component.
+        let segs: Vec<String> = p.split('/').map(String::from).collect();
+        let Some((image, Target::Manifest(_))) = parse_target(&segs) else {
             continue;
         };
-        let image = image.to_string();
-        let Ok(Some(row)) = app.engine().cache_get(repo, &p) else {
+        let image = image.join("/");
+        let Some((sha, body)) = kept(&p) else {
             continue;
         };
-        let Some(sha) = row.sha256 else { continue };
-        let Ok(body) = std::fs::read(r.store().path(&sha)) else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-            continue;
-        };
-        let mut found: Vec<(String, bool)> = Vec::new();
+        let mut found = vec![(format!("{image}/manifests/sha256:{}", sha.hex()), false)];
+        let v = serde_json::from_slice::<Value>(&body).unwrap_or_default();
         if let Some(d) = v["config"]["digest"].as_str() {
             found.push((format!("{image}/blobs/{d}"), false));
         }
@@ -51,7 +64,7 @@ pub fn pin_closure(app: &dyn Host, repo: &str, paths: &[String]) -> Vec<String> 
             }
         }
         for (q, again) in found {
-            if !out.contains(&q) {
+            if seen.insert(q.clone()) {
                 out.push(q.clone());
                 if again {
                     todo.push(q);
@@ -420,5 +433,134 @@ pub(super) async fn proxy(
             }
         }
         _ => unreachable!("only a manifest or a blob comes here"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A digest of `c` repeated.
+    fn d(c: char) -> String {
+        format!("sha256:{}", c.to_string().repeat(64))
+    }
+
+    /// A manifest of config `cfg` and `layers`.
+    fn manifest(cfg: &str, layers: &[&str]) -> Vec<u8> {
+        let layers: Vec<Value> = layers.iter().map(|l| json!({"digest": l})).collect();
+        let m = json!({"schemaVersion": 2, "config": {"digest": cfg}, "layers": layers});
+        m.to_string().into_bytes()
+    }
+
+    /// An index of `children`.
+    fn index(children: &[&str]) -> Vec<u8> {
+        let kids: Vec<Value> = children.iter().map(|c| json!({"digest": c})).collect();
+        json!({"schemaVersion": 2, "manifests": kids})
+            .to_string()
+            .into_bytes()
+    }
+
+    /// What `paths` reach where `kept` holds manifests (at a path, its
+    /// digest and bytes); a path it is asked for that is not a
+    /// manifest's fails the test.
+    fn reached(kept: &[(String, String, Vec<u8>)], paths: &[&str]) -> Vec<String> {
+        let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+        reach(&paths, |p| {
+            assert!(p.contains("/manifests/"), "{p} is read as a manifest");
+            let (_, sha, body) = kept.iter().find(|(at, ..)| at == p)?;
+            Some((parse_digest(sha).unwrap(), body.clone()))
+        })
+    }
+
+    /// A tag reaches its manifest by its digest, and the manifest's
+    /// config and layers; its manifest by digest reaches the same.
+    #[test]
+    fn pin_a_tag_reaches_its_manifest_by_digest_config_and_layers() {
+        let m = manifest(&d('c'), &[&d('1'), &d('2')]);
+        let by_digest = format!("team/app/manifests/{}", d('a'));
+        let kept = [
+            ("team/app/manifests/1.0.0".into(), d('a'), m.clone()),
+            (by_digest.clone(), d('a'), m),
+        ];
+        let all = vec![
+            "team/app/manifests/1.0.0".to_string(),
+            by_digest.clone(),
+            format!("team/app/blobs/{}", d('c')),
+            format!("team/app/blobs/{}", d('1')),
+            format!("team/app/blobs/{}", d('2')),
+        ];
+        assert_eq!(reached(&kept, &["team/app/manifests/1.0.0"]), all);
+        assert_eq!(reached(&kept, &[&by_digest]), all[1..].to_vec());
+    }
+
+    /// An index reaches its platform manifests and what each names;
+    /// one not kept, itself alone. What two name is there once.
+    #[test]
+    fn pin_an_index_reaches_its_platform_manifests_and_theirs() {
+        let amd = format!("app/manifests/{}", d('b'));
+        let arm = format!("app/manifests/{}", d('e'));
+        let kept = [
+            (
+                "app/manifests/multi".into(),
+                d('f'),
+                index(&[&d('b'), &d('d'), &d('e')]),
+            ),
+            (amd.clone(), d('b'), manifest(&d('c'), &[&d('1')])),
+            (arm.clone(), d('e'), manifest(&d('c'), &[&d('2')])),
+        ];
+        assert_eq!(
+            reached(&kept, &["app/manifests/multi"]),
+            vec![
+                "app/manifests/multi".to_string(),
+                format!("app/manifests/{}", d('f')),
+                amd,
+                format!("app/manifests/{}", d('d')),
+                arm,
+                format!("app/blobs/{}", d('c')),
+                format!("app/blobs/{}", d('2')),
+                format!("app/blobs/{}", d('1')),
+            ]
+        );
+    }
+
+    /// An image's name split from the right, as a request's is: one
+    /// with a `manifests` component reaches its own blobs, and its blob
+    /// is read as no manifest.
+    #[test]
+    fn pin_an_image_name_with_a_manifests_component() {
+        let tag = "a/manifests/b/manifests/1";
+        let kept = [(tag.into(), d('a'), manifest(&d('c'), &[&d('1')]))];
+        assert_eq!(
+            reached(&kept, &[tag]),
+            vec![
+                tag.to_string(),
+                format!("a/manifests/b/manifests/{}", d('a')),
+                format!("a/manifests/b/blobs/{}", d('c')),
+                format!("a/manifests/b/blobs/{}", d('1')),
+            ]
+        );
+        let blob = format!("a/manifests/b/blobs/{}", d('c'));
+        assert_eq!(reached(&kept, &[&blob]), vec![blob.clone()]);
+    }
+
+    /// A blob, a tag not kept and what is not a registry path reach
+    /// themselves alone, each once; a manifest that is not JSON, its
+    /// digest.
+    #[test]
+    fn pin_what_names_nothing_reaches_itself_alone() {
+        let kept = [("app/manifests/odd".into(), d('a'), b"not json".to_vec())];
+        let blob = format!("app/blobs/{}", d('c'));
+        let asked = [blob.as_str(), "app/manifests/gone", "readme", blob.as_str()];
+        assert_eq!(
+            reached(&kept, &asked),
+            vec![blob.clone(), "app/manifests/gone".into(), "readme".into()]
+        );
+        assert_eq!(
+            reached(&kept, &["app/manifests/odd"]),
+            vec![
+                "app/manifests/odd".to_string(),
+                format!("app/manifests/{}", d('a'))
+            ]
+        );
     }
 }

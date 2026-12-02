@@ -724,6 +724,110 @@ fn oci_cache_a_proxied_manifest_has_an_etag() {
     }
 }
 
+/// A pin of an OCI proxy's tag reaches what the tag names, which the
+/// cache keeps in rows of their own: its manifest by its digest (which
+/// another tag of the same manifest, asked for later, names now), the
+/// manifest's config and layers; an index's platform manifests, and
+/// theirs. An unpin lets them go; an evict of a tag removes it alone.
+#[test]
+fn oci_pin_a_proxy_tag_reaches_what_it_names() {
+    let up = Server::start();
+    up.mkrepo("img -f oci -s visibility=public");
+    let ut = up.mktoken("w --repos img --write");
+    let upreg = Reg::of(&up, Some(&ut));
+    let (m1, d1, l1) = upreg.push_image("img/app", "1.0.0", b"hello layer");
+    assert_eq!(
+        upreg.manifest("img/app", "latest", OCI_M, &m1),
+        (201, d1.clone())
+    );
+    let (m2, d2, l2) = upreg.push_image("img/app", "amd64", b"acme amd64 layer");
+    let (m3, d3, l3) = upreg.push_image("img/app", "arm64", b"acme arm64 layer");
+    let ix = image_index(&[
+        (&d2, m2.len(), Some("amd64")),
+        (&d3, m3.len(), Some("arm64")),
+    ]);
+    let (st, dix) = upreg.manifest("img/app", "multi", OCI_INDEX, &ix);
+    assert_eq!(st, 201, "{dix}");
+    let cfg = digest_of(b"{}");
+    let s = Server::start();
+    let upstream = format!("upstream=http://127.0.0.1:{}/img", up.serve_port);
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s {upstream} -s visibility=public"
+    ));
+    let anon = Reg::of(&s, None);
+    for p in [
+        "app/manifests/1.0.0".to_string(),
+        "app/manifests/latest".to_string(),
+        "app/manifests/multi".to_string(),
+        format!("app/manifests/{d2}"),
+        format!("app/manifests/{d3}"),
+        format!("app/blobs/{cfg}"),
+        format!("app/blobs/{l1}"),
+        format!("app/blobs/{l2}"),
+        format!("app/blobs/{l3}"),
+    ] {
+        let r = reg_ask(&anon, Method::GET, &format!("/v2/op/{p}"), None);
+        assert_eq!(r.status, 200, "{p}: {}", r.body);
+    }
+    // The image's manifest by its digest is named by the later tag.
+    let cache = s.json(&["cache", "op"]);
+    let by_digest = format!("app/manifests/{d1}");
+    let rows = cache["rows"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["path"] == by_digest.as_str());
+    assert_eq!(row.unwrap()["version"], "latest", "{cache}");
+    // The cache's paths, and those of them pinned.
+    let paths = |pinned: bool| -> Vec<String> {
+        let cache = s.json(&["cache", "op"]);
+        let mut v: Vec<String> = cache["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| !pinned || r["pinned"] == true)
+            .map(|r| r["path"].as_str().unwrap().to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    let sorted = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    assert_eq!(paths(true), Vec::<String>::new());
+    s.cli(&["cache", "op", "pin", "app/manifests/1.0.0"])
+        .unwrap();
+    let image = [
+        format!("app/manifests/{d1}"),
+        format!("app/blobs/{cfg}"),
+        format!("app/blobs/{l1}"),
+    ];
+    assert_eq!(paths(true), sorted(&image));
+    s.cli(&["cache", "op", "unpin", "app/manifests/1.0.0"])
+        .unwrap();
+    assert_eq!(paths(true), Vec::<String>::new());
+    s.cli(&["cache", "op", "pin", "app/manifests/multi"])
+        .unwrap();
+    let index = [
+        format!("app/manifests/{dix}"),
+        format!("app/manifests/{d2}"),
+        format!("app/manifests/{d3}"),
+        format!("app/blobs/{cfg}"),
+        format!("app/blobs/{l2}"),
+        format!("app/blobs/{l3}"),
+    ];
+    assert_eq!(paths(true), sorted(&index));
+    let all = paths(false);
+    assert!(all.contains(&"app/manifests/multi".to_string()), "{all:?}");
+    s.cli(&["cache", "op", "evict", "app/manifests/multi"])
+        .unwrap();
+    let left: Vec<String> = all
+        .into_iter()
+        .filter(|p| p != "app/manifests/multi")
+        .collect();
+    assert_eq!(paths(false), left);
+    assert_eq!(paths(true), sorted(&index));
+}
+
 /// The server's own failures are told in words that name nothing of
 /// the server: a manifest's push and delete the database does not record
 /// answer 500 UNKNOWN "internal error".

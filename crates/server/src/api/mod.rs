@@ -848,25 +848,13 @@ pub(crate) async fn cache_change(
                 // Checked again with the names held through the change:
                 // the cache changed is the proxy's checked.
                 let _held = app.hold_names();
-                let oci = proxy_for(app, &c2, &repo, Role::Write)?.format == "oci";
-                // An image's tag or manifest: what it names too.
-                let paths = if oci && a != "evict" {
-                    let tagged: Vec<String> = paths
-                        .iter()
-                        .flat_map(|p| {
-                            let mut v = vec![p.clone()];
-                            if let Ok(Some(row)) = app.engine.cache_get(&repo, p)
-                                && let Some(sha) = row.sha256
-                                && let Some((image, _)) = p.split_once("/manifests/")
-                            {
-                                v.push(format!("{image}/manifests/sha256:{}", sha.hex()));
-                            }
-                            v
-                        })
-                        .collect();
-                    crate::protocols::oci::pin_closure(app, &repo, &tagged)
-                } else {
-                    paths
+                let r = proxy_for(app, &c2, &repo, Role::Write)?;
+                // A pin reaches what its paths name, where the format
+                // keeps that apart (an image's tag: its manifest, its
+                // layers); an evict, the paths alone.
+                let paths = match app.registry.pin_closure(&r.format) {
+                    Some(reach) if a != "evict" => reach(&app.engine, &r, &paths),
+                    _ => paths,
                 };
                 let n = match a.as_str() {
                     "pin" => app.engine.cache_pin(&repo, &paths, true)?,

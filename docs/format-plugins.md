@@ -251,7 +251,8 @@ implement `publish` for that, and return `Ok(None)`.
    address that is an API (below), `.hooks(..)` for answers of its own
    in its trees, `.host(..)` for what it answers at a host's root,
    `.proxy_rules(..)` and `.group_rules(..)` for its proxies' and
-   groups' rules (below). The
+   groups' rules (below), `.pin_closure(..)` for what a pin in its
+   proxies' caches reaches beyond the paths named (below). The
    registry's tests name the formats that have each; add yours there.
    `pkgpod_server::formats()` gives the engine the registry's formats:
    from then on it accepts `-f <id>`, the API lists it at
@@ -449,6 +450,16 @@ in its own crate (`src/rules.rs`), registered in its row with
   format's proxy names formats in (a test holds it to `proxy()`), and
   give `proxy_upstream()`. OCI does its groups and proxies in its format
   crate, `crates/formats/oci/src/protocol/group.rs` and `proxy.rs`.
+- Pins: `pkgpod cache <proxy> pin` (and `unpin`) pins the files kept
+  at the paths named, and the files of the same package and version
+  (the `name` and `version` of the row at a path, as `classify` gave
+  them); a document is not pinned.
+  A format whose cache keeps what a path names in rows of their own
+  gives a `pin_closure` (`fn(&Engine, &RepoInfo, &[String]) ->
+  Vec<String>`, which may block), and the cache API pins what it
+  returns: OCI's (`protocol/proxy.rs`) takes a tag to its manifest by
+  digest, an index to its platform manifests, a manifest to its config
+  and layers. An evict removes the paths named alone.
 - The console's `blurb` for `(<id>, Kind::Proxy)`, if the generic one
   does not fit.
 
