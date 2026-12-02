@@ -164,6 +164,16 @@ impl Egress {
         }
     }
 
+    /// The server's `upstream_allow`.
+    pub fn allow(&self) -> &Allow {
+        &self.allow
+    }
+
+    /// The server's `egress_proxy`, if one is set.
+    pub fn proxy(&self) -> Option<&Proxy> {
+        self.proxy.as_ref()
+    }
+
     fn policy(&self, scope: Scope, proxied: bool) -> Policy {
         Policy {
             allow: self.allow.clone(),
@@ -709,6 +719,10 @@ mod tests {
     fn net_egress_proxy_is_an_origin() {
         let p = Proxy::parse("HTTP://Proxy.LAN:3128").unwrap();
         assert_eq!(p.to_string(), "http://proxy.lan:3128/");
+        let allow = Allow::parse(["mirror.lan"]).unwrap();
+        let e = Egress::new(allow.clone(), Some(p.clone()));
+        assert_eq!((e.allow(), e.proxy()), (&allow, Some(&p)));
+        assert_eq!(Egress::new(Allow::default(), None).proxy(), None);
         for bad in [
             "http://proxy.lan:3128/x/",
             "http://proxy.lan:3128/?a=b",

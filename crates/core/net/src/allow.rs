@@ -77,6 +77,22 @@ impl Allow {
         self.names.is_empty() && self.suffixes.is_empty() && self.nets.is_empty()
     }
 
+    /// The items in their normal form: the names, the `*.` rules, then
+    /// the networks (a single address without its prefix). Read again,
+    /// they are the same list.
+    pub fn items(&self) -> Vec<String> {
+        let names = self.names.iter().cloned();
+        let suffixes = self.suffixes.iter().map(|s| format!("*{s}"));
+        let nets = self.nets.iter().map(|(ip, len)| {
+            if u32::from(*len) == width(*ip) {
+                ip.to_string()
+            } else {
+                format!("{ip}/{len}")
+            }
+        });
+        names.chain(suffixes).chain(nets).collect()
+    }
+
     /// Whether `name` is listed, by itself or under a `*.` rule.
     pub(crate) fn names(&self, name: &str) -> bool {
         let n = bare(name);
@@ -106,24 +122,7 @@ impl Allow {
 impl fmt::Display for Allow {
     /// The items in their normal form, separated by `, `.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut sep = "";
-        for n in &self.names {
-            write!(f, "{sep}{n}")?;
-            sep = ", ";
-        }
-        for s in &self.suffixes {
-            write!(f, "{sep}*{s}")?;
-            sep = ", ";
-        }
-        for (ip, len) in &self.nets {
-            if u32::from(*len) == width(*ip) {
-                write!(f, "{sep}{ip}")?;
-            } else {
-                write!(f, "{sep}{ip}/{len}")?;
-            }
-            sep = ", ";
-        }
-        Ok(())
+        f.write_str(&self.items().join(", "))
     }
 }
 
@@ -211,6 +210,11 @@ mod tests {
         );
         assert!(Allow::parse(["0.0.0.0/0"]).unwrap().covers(ip("8.8.8.8")));
         assert!(Allow::parse(Vec::<&str>::new()).unwrap().is_empty());
+        // The items read again are the same list.
+        let items = a.items();
+        assert_eq!(items.len(), 6);
+        assert_eq!(Allow::parse(items.iter().map(String::as_str)).unwrap(), a);
+        assert!(Allow::default().items().is_empty());
     }
 
     /// An address is held against the networks of its own family only,
