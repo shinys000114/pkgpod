@@ -157,11 +157,14 @@ fn state_of(s: &Server) -> Vec<String> {
     out
 }
 
-/// That the server's state is `before` still, else what `what` changed:
-/// the lines one state has and the other has not.
+/// That the server's state is `before` still, line for line; else what
+/// `what` changed: the lines one state has and the other has not.
 #[track_caller]
 fn assert_unchanged(s: &Server, before: &[String], what: &str) {
     let after = state_of(s);
+    if before == after {
+        return;
+    }
     let gone = before
         .iter()
         .filter(|l| !after.contains(l))
@@ -171,7 +174,7 @@ fn assert_unchanged(s: &Server, before: &[String], what: &str) {
         .filter(|l| !before.contains(l))
         .map(|l| format!("+ {l}"));
     let diff = gone.chain(new).collect::<Vec<_>>().join("\n");
-    assert!(diff.is_empty(), "{what} changed:\n{diff}");
+    panic!("{what} changed:\n{diff}");
 }
 
 /// Waits until no job runs (a sync or an import a change started).
