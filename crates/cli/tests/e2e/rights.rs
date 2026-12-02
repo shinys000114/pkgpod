@@ -864,6 +864,147 @@ fn cli_uploads_with_trust_tokens() {
     }
 }
 
+/// The claims of a GitHub Actions job of org/app's release workflow:
+/// those a deploy it makes keeps, and one it does not (`actor`).
+fn release_claims() -> Value {
+    json!({
+        "repository": "org/app",
+        "workflow": "Release",
+        "workflow_ref": "org/app/.github/workflows/release.yml@refs/tags/v1.0.0",
+        "ref": "refs/tags/v1.0.0",
+        "sha": "0123456789abcdef0123456789abcdef01234567",
+        "run_id": "4242",
+        "actor": "acme",
+    })
+}
+
+/// A deploy made with a token a trust rule gave keeps where it came
+/// from, its CI job's repository, workflow, ref, commit and run: on the
+/// version an upload with the CLI makes (as action.yml runs it, with a
+/// user's token) and on the one a PUT makes (a publisher token). Who
+/// logged in reads it, in the API and the console's Versions tab; an
+/// anonymous reader of the public repository reads the versions without
+/// it; a version the admin made has none.
+#[test]
+fn provenance_of_deploys_by_trust_tokens() {
+    let s = Server::start();
+    cli_ok(&s, "repo create out -f files -s visibility=public");
+    add_users(&s, &["ci", "dev"]);
+    cli_each(
+        &s,
+        "grant set out user:ci write
+         grant set out user:dev read",
+    );
+    let (issuer, iss) = fake_issuer(release_claims());
+    let add = format!("trust add {{}} --issuer {issuer} --claim repository=org/app");
+    let add = |rule: &str, more: &str| {
+        let line = add.replace("{}", rule);
+        cli_ok(&s, &format!("{line} --audience pkgpod --repos out {more}"));
+    };
+    add("user", "--user ci");
+    add("pub", "");
+    // A user's token, as action.yml logs in and uploads.
+    let cfg = s.dir.path().join("cfg-ci");
+    let run = |args: &[&str]| ci_cli(&s, &cfg, Some(&issuer), args);
+    let (code, out) = run(&["login", "--oidc", "--rule", "user", "--audience", "pkgpod"]);
+    assert_eq!(code, Some(0), "{out}");
+    let f = s.dir.path().join("app.tar.gz");
+    std::fs::write(&f, "app 1.0.0").unwrap();
+    let (code, out) = run(&["upload", "out", f.to_str().unwrap(), "-s", "path=v1.0.0/"]);
+    assert_eq!(code, Some(0), "{out}");
+    // A publisher token's PUT, of a run whose id is a number.
+    let mut claims = release_claims();
+    claims["aud"] = json!("pkgpod");
+    claims["jti"] = json!("provenance-pub");
+    claims["run_id"] = json!(4243);
+    let r = reqwest::blocking::Client::new()
+        .post(format!("{}/api/v1/oidc/token", s.api))
+        .json(&json!({"token": iss.token(claims), "rule": "pub"}))
+        .send()
+        .unwrap();
+    let v: Value = r.json().unwrap();
+    let tok = v["token"].as_str().unwrap_or_else(|| panic!("{v}"));
+    let url = s.url("/out/v1.0.0/SHA256SUMS");
+    let put = send_as(Method::PUT, &url, Who::Basic(tok), "sums");
+    assert_eq!(put.status, 201, "{}", put.body);
+    // The admin's own.
+    upload_text(&s, "out", "notes/hello.txt", "hello");
+
+    let mut want = release_claims();
+    want.as_object_mut().unwrap().remove("actor");
+    let mut pubs = want.clone();
+    pubs["run_id"] = json!("4243");
+    let list = |who: Option<As>| {
+        let path = "/api/v1/repos/out/versions";
+        let (st, v) = match who {
+            Some(w) => {
+                let (st, v, _) = call(&s, Method::GET, path, w, Value::Null);
+                (st, v)
+            }
+            None => {
+                let r = send_as(Method::GET, &format!("{}{path}", s.api), Who::Anon, "");
+                (r.status, serde_json::from_str(&r.body).unwrap())
+            }
+        };
+        assert_eq!(st, 200, "{v}");
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| {
+                (
+                    x["actor"].as_str().unwrap().to_string(),
+                    x.get("provenance").cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let shown = vec![
+        ("admin".to_string(), None),
+        ("trust:pub".to_string(), Some(pubs.clone())),
+        ("ci".to_string(), Some(want.clone())),
+        ("admin".to_string(), None),
+    ];
+    let pw = admin_password(&s);
+    assert_eq!(list(Some(As::User("admin", &pw))), shown);
+    assert_eq!(list(Some(As::User("dev", "dev-password"))), shown);
+    let anon = list(None);
+    assert_eq!(anon.len(), 4, "{anon:?}");
+    assert!(anon.iter().all(|(_, p)| p.is_none()), "{anon:?}");
+    // One version, by its number.
+    let one = |who: Who| {
+        let url = format!("{}/api/v1/repos/out/versions/2", s.api);
+        let r = send_as(Method::GET, &url, who, "");
+        assert_eq!(r.status, 200, "{}", r.body);
+        serde_json::from_str::<Value>(&r.body).unwrap()
+    };
+    let second = one(Who::User("dev"));
+    assert_eq!(second["provenance"], want);
+    assert!(one(Who::Anon).get("provenance").is_none());
+    // As the API's description says it.
+    let doc = send_as(
+        Method::GET,
+        &format!("{}/api/v1/openapi.json", s.api),
+        Who::Anon,
+        "",
+    );
+    let doc: Value = serde_json::from_str(&doc.body).unwrap();
+    let schema = json!({"$ref": "#/components/schemas/Version"});
+    assert_eq!(validate(&doc, &schema, &second, ""), Ok(()));
+    let mut bad = second.clone();
+    bad["provenance"]["run_id"] = json!(4242);
+    assert!(validate(&doc, &schema, &bad, "").is_err(), "{bad}");
+    // The console's Versions tab, to a reader.
+    let con = ConsoleUser::login(&s, "dev", "dev-password");
+    let tab = con.page("/r/out/versions");
+    for line in [
+        "repository org/app · workflow Release · workflow_ref org/app/.github/workflows/release.yml@refs/tags/v1.0.0 · ref refs/tags/v1.0.0 · sha 0123456789abcdef0123456789abcdef01234567 · run_id 4242",
+        "run_id 4243",
+    ] {
+        assert!(tab.contains(line), "{line}: {tab}");
+    }
+    assert!(!tab.contains("acme"), "{tab}");
+}
+
 /// A repository's admin, a limited token and a caller without rights
 /// keep to their own: no addresses of their choosing, no token that
 /// outlives the one making it, no other tokens, no writes from another
