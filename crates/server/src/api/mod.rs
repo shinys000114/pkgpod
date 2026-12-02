@@ -637,7 +637,7 @@ pub(crate) async fn repo_create(
                 let (_, addrs) =
                     app.engine
                         .read_settings(&req.format, Kind::Proxy, &req.settings)?;
-                crate::serving::proxy::check_settings(&req.format, addrs.get("upstream"))?;
+                crate::serving::proxy::check_addresses(&req.format, &addrs)?;
             }
             Ok(NewRepo {
                 name: req.name,
@@ -1170,7 +1170,7 @@ pub(crate) fn patch_held(
         )?;
     }
     if r0.kind == Kind::Proxy {
-        crate::serving::proxy::check_settings(&r0.format, addrs.get("upstream"))?;
+        crate::serving::proxy::check_addresses(&r0.format, &addrs)?;
     }
     let trust = match (req.trust_address, c.is_admin()) {
         (true, _) => Trust::Set(true),

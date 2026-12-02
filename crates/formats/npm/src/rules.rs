@@ -12,7 +12,7 @@ use pkgpod_base::percent::{percent_decode, percent_encode};
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::body::{self, Response};
 use pkgpod_proto::rules::{
-    Asked, BoxFuture, Doc, Expect, GroupAsk, GroupRules, Made, ProxyCx, ProxyRules,
+    Asked, BoxFuture, Doc, Expect, FallbackCx, GroupAsk, GroupRules, Made, ProxyCx, ProxyRules,
 };
 use serde_json::{Value, json};
 
@@ -229,6 +229,23 @@ impl ProxyRules for Rules {
 
     fn not_found(&self) -> Option<Response> {
         Some(crate::protocol::not_found())
+    }
+
+    /// Fallbacks taken: a tarball's integrity is known before it is
+    /// fetched.
+    fn check_settings(
+        &self,
+        _upstream: Option<&pkgpod_base::addr::Address>,
+        _fallbacks: &[&pkgpod_base::addr::Address],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A tarball is where every npm registry has it: `<name>/-/<file>`
+    /// under the fallback's address.
+    fn locate<'a>(&'a self, cx: &'a dyn FallbackCx, a: &'a Asked) -> BoxFuture<'a, Option<String>> {
+        let at = (a.kind == CacheKind::File).then(|| format!("{}{}", cx.base(), a.path));
+        Box::pin(async move { at })
     }
 }
 
@@ -751,5 +768,80 @@ mod tests {
                 &json!(4)
             )
         );
+    }
+
+    /// A fallback at `base` whose every document is `doc` (none: none),
+    /// noting what it was asked, in what.
+    struct Fb {
+        base: &'static str,
+        doc: Option<Vec<u8>>,
+        asked: std::sync::Mutex<Vec<(String, Option<&'static str>)>>,
+    }
+
+    impl pkgpod_proto::rules::FallbackCx for Fb {
+        fn base(&self) -> &str {
+            self.base
+        }
+
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+            accept: Option<&'static str>,
+            _limit: u64,
+        ) -> BoxFuture<'a, Option<Vec<u8>>> {
+            self.asked.lock().unwrap().push((url.to_string(), accept));
+            let doc = self.doc.clone();
+            Box::pin(async move { doc })
+        }
+    }
+
+    fn fb(base: &'static str, doc: Option<&[u8]>) -> Fb {
+        Fb {
+            base,
+            doc: doc.map(<[u8]>::to_vec),
+            asked: Default::default(),
+        }
+    }
+
+    /// Where `a` is at `cx`, as the rules find it.
+    fn located(cx: &Fb, a: &Asked) -> Option<String> {
+        let mut f = Rules.locate(cx, a);
+        let mut w = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(f.as_mut(), &mut w) {
+            std::task::Poll::Ready(at) => at,
+            std::task::Poll::Pending => panic!("not ready"),
+        }
+    }
+
+    /// A tarball whose integrity the packument gave is at its path under
+    /// a fallback (scoped too), as at every npm registry, its packument
+    /// not read there; a packument comes from no fallback. Fallbacks are
+    /// taken.
+    #[test]
+    fn fallback_a_tarball_is_at_its_path_there() {
+        let at = fb("http://127.0.0.1:9/npm/", None);
+        for (rel, there) in [
+            (
+                &["hello", "-", "hello-1.0.0.tgz"][..],
+                "hello/-/hello-1.0.0.tgz",
+            ),
+            (
+                &["@team", "lib", "-", "lib-1.0.0.tgz"],
+                "@team%2Flib/-/lib-1.0.0.tgz",
+            ),
+        ] {
+            let mut a = classify(&v(rel)).unwrap();
+            a.expect = Some(Expect::Sha512(vec![0; 64]));
+            let want = format!("http://127.0.0.1:9/npm/{there}");
+            assert_eq!(located(&at, &a).as_deref(), Some(want.as_str()));
+        }
+        assert_eq!(located(&at, &classify(&v(&["hello"])).unwrap()), None);
+        assert!(at.asked.lock().unwrap().is_empty());
+        let up = pkgpod_base::addr::Address::parse(
+            "http://127.0.0.1:9/npm/",
+            pkgpod_base::addr::Use::ProxyUpstream { format: "npm" },
+        )
+        .unwrap();
+        assert_eq!(Rules.check_settings(Some(&up), &[&up]), Ok(()));
     }
 }

@@ -91,6 +91,33 @@ pub trait ProxyCx: Send + Sync {
     }
 }
 
+/// What a format's rules may ask of one of a proxy's fallbacks as they
+/// find a file there ([`ProxyRules::locate`]).
+pub trait FallbackCx: Send + Sync {
+    /// The fallback's base URL, ending in `/`: an address as the
+    /// proxy's upstream is.
+    fn base(&self) -> &str;
+    /// The bytes at `url` there (asked in `accept`, at most `limit` of
+    /// them), kept nowhere and served to no one: what says where its
+    /// files are. `None` where it has none or they could not be had.
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+        accept: Option<&'static str>,
+        limit: u64,
+    ) -> BoxFuture<'a, Option<Vec<u8>>>;
+}
+
+/// The refusal of a proxy's `fallbacks` where its format's files cannot
+/// come from one: what one sends is taken only where its digest is
+/// known before it is fetched.
+pub fn no_fallbacks(fallbacks: &[&Address]) -> Result<(), String> {
+    match fallbacks {
+        [] => Ok(()),
+        _ => Err("setting fallbacks: this format's proxies take none: a file's digest is not known before it is fetched, so one from elsewhere could not be checked".into()),
+    }
+}
+
 /// The document a proxy keeps for a request, as [`ProxyRules::make`]
 /// is given it with the request's parts it needs.
 pub struct Doc<'a> {
@@ -241,11 +268,29 @@ pub trait ProxyRules: Send + Sync {
     fn not_found(&self) -> Option<Response> {
         None
     }
-    /// Whether a proxy's upstream, as it is set (parsed for the
-    /// format's proxies already; `None`: none), is one the format's
-    /// proxies take: else the words of the refusal.
-    fn check_settings(&self, _upstream: Option<&Address>) -> Result<(), String> {
-        Ok(())
+    /// Whether a proxy's upstream and fallbacks, as they are set
+    /// (parsed for the format's proxies already; `None`: no upstream),
+    /// are ones the format's proxies take: else the words of the
+    /// refusal. Fallbacks are refused unless the format says where its
+    /// files are at one ([`ProxyRules::locate`]).
+    fn check_settings(
+        &self,
+        _upstream: Option<&Address>,
+        fallbacks: &[&Address],
+    ) -> Result<(), String> {
+        no_fallbacks(fallbacks)
+    }
+    /// Where file `a`, whose digest the upstream's metadata gave
+    /// (`a.expect`), is at fallback `cx` (a URL; `None`: not there), as
+    /// the format lays its files out or as the fallback's own documents
+    /// say. The file is asked there only where the upstream failed, and
+    /// taken only of that digest.
+    fn locate<'a>(
+        &'a self,
+        _cx: &'a dyn FallbackCx,
+        _a: &'a Asked,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
     }
     /// Whether the upstream is a file server, whose directories are
     /// listings and whose files may be replaced under the same name: a

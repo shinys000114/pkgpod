@@ -13,7 +13,8 @@ use pkgpod_base::percent::{percent_decode, percent_encode};
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::body::Response;
 use pkgpod_proto::rules::{
-    Asked, BoxFuture, Doc, Expect, GroupAsk, GroupRules, Made, ProxyCx, ProxyRules,
+    Asked, BoxFuture, Doc, Expect, FallbackCx, GroupAsk, GroupRules, MAX_META, Made, ProxyCx,
+    ProxyRules,
 };
 use serde_json::{Value, json};
 
@@ -329,6 +330,32 @@ impl ProxyRules for Rules {
     /// would be the upstream index's `simple//`).
     fn name_doc(&self, name: &str) -> Option<String> {
         (!name.is_empty()).then(|| format!("simple/{}/", percent_encode(name)))
+    }
+
+    /// Fallbacks taken: a file's sha256 is known before it is fetched.
+    fn check_settings(
+        &self,
+        _upstream: Option<&pkgpod_base::addr::Address>,
+        _fallbacks: &[&pkgpod_base::addr::Address],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A fallback is an index as the upstream is: a file is where its
+    /// project's page there (PEP 691 JSON) says the file of its name is.
+    /// What it must hash to is still what the upstream's page said.
+    fn locate<'a>(&'a self, cx: &'a dyn FallbackCx, a: &'a Asked) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            if a.kind != CacheKind::File || a.expect.is_none() {
+                return None;
+            }
+            let doc_url = format!("{}{}/", cx.base(), percent_encode(&a.name));
+            let b = cx.get(&doc_url, Some(crate::JSON_TYPE), MAX_META).await?;
+            let v: Value = serde_json::from_slice(&b).ok()?;
+            let mut there = a.clone();
+            file(&mut there, &v, &doc_url).then_some(())?;
+            there.url
+        })
     }
 }
 
@@ -1059,5 +1086,84 @@ mod tests {
             tags.push(etag);
         }
         assert_ne!(tags[0], tags[2], "HTML and JSON are two bodies");
+    }
+
+    /// A fallback at `base` whose every document is `doc` (none: none),
+    /// noting what it was asked, in what.
+    struct Fb {
+        base: &'static str,
+        doc: Option<Vec<u8>>,
+        asked: std::sync::Mutex<Vec<(String, Option<&'static str>)>>,
+    }
+
+    impl pkgpod_proto::rules::FallbackCx for Fb {
+        fn base(&self) -> &str {
+            self.base
+        }
+
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+            accept: Option<&'static str>,
+            _limit: u64,
+        ) -> BoxFuture<'a, Option<Vec<u8>>> {
+            self.asked.lock().unwrap().push((url.to_string(), accept));
+            let doc = self.doc.clone();
+            Box::pin(async move { doc })
+        }
+    }
+
+    fn fb(base: &'static str, doc: Option<&[u8]>) -> Fb {
+        Fb {
+            base,
+            doc: doc.map(<[u8]>::to_vec),
+            asked: Default::default(),
+        }
+    }
+
+    /// Where `a` is at `cx`, as the rules find it.
+    fn located(cx: &Fb, a: &Asked) -> Option<String> {
+        let mut f = Rules.locate(cx, a);
+        let mut w = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(f.as_mut(), &mut w) {
+            std::task::Poll::Ready(at) => at,
+            std::task::Poll::Pending => panic!("not ready"),
+        }
+    }
+
+    /// A fallback is an index: a file is where its project's page there
+    /// (asked in PEP 691 JSON) says the file of its name is, resolved
+    /// against that page; none where the page has no such file, or is
+    /// not there. Fallbacks are taken.
+    #[test]
+    fn fallback_a_file_is_where_the_fallback_s_page_says() {
+        let page = br#"{"files":[{"filename":"hello-1.0.0.tar.gz","url":"../../files/hello/hello-1.0.0.tar.gz#sha256=00","hashes":{"sha256":"00"}}]}"#;
+        let at = fb("http://127.0.0.1:9/pypi/simple/", Some(page));
+        let mut a = classify(&v(&["files", "hello", "hello-1.0.0.tar.gz"])).unwrap();
+        a.expect = Some(Expect::Sha256("ab".repeat(32)));
+        assert_eq!(
+            located(&at, &a).as_deref(),
+            Some("http://127.0.0.1:9/pypi/files/hello/hello-1.0.0.tar.gz")
+        );
+        assert_eq!(
+            *at.asked.lock().unwrap(),
+            [(
+                "http://127.0.0.1:9/pypi/simple/hello/".to_string(),
+                Some(crate::JSON_TYPE)
+            )]
+        );
+        let other = classify(&v(&["files", "hello", "hello-2.0.0.tar.gz"])).unwrap();
+        let other = Asked {
+            expect: a.expect.clone(),
+            ..other
+        };
+        assert_eq!(located(&at, &other), None);
+        assert_eq!(located(&fb("http://127.0.0.1:9/", None), &a), None);
+        let up = pkgpod_base::addr::Address::parse(
+            "http://127.0.0.1:9/pypi/simple/",
+            pkgpod_base::addr::Use::ProxyUpstream { format: "pypi" },
+        )
+        .unwrap();
+        assert_eq!(Rules.check_settings(Some(&up), &[&up]), Ok(()));
     }
 }

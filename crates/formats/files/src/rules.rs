@@ -51,13 +51,19 @@ impl ProxyRules for Rules {
         None
     }
 
-    /// No public default: the file server is the user's choice.
-    fn check_settings(&self, upstream: Option<&Address>) -> Result<(), String> {
+    /// No public default: the file server is the user's choice. No
+    /// fallback: a file server's files have no digest to check one's
+    /// by.
+    fn check_settings(
+        &self,
+        upstream: Option<&Address>,
+        fallbacks: &[&Address],
+    ) -> Result<(), String> {
         match upstream {
             None => {
                 Err("a files proxy needs upstream: the file server's base URL (https://…/)".into())
             }
-            Some(_) => Ok(()),
+            Some(_) => pkgpod_proto::rules::no_fallbacks(fallbacks),
         }
     }
 
@@ -145,14 +151,17 @@ mod tests {
     }
 
     /// A files proxy needs its upstream (none: blank, as it is set),
-    /// refused in these words.
+    /// refused in these words; and takes no fallback, whose files it
+    /// could not check.
     #[test]
     fn a_proxy_needs_its_upstream() {
         let words = "a files proxy needs upstream: the file server's base URL (https://…/)";
-        assert_eq!(Rules.check_settings(None), Err(words.to_string()));
+        assert_eq!(Rules.check_settings(None, &[]), Err(words.to_string()));
         let files = pkgpod_base::addr::Use::ProxyUpstream { format: "files" };
         let up = Address::parse("http://127.0.0.1:9/", files).unwrap();
-        assert_eq!(Rules.check_settings(Some(&up)), Ok(()));
+        assert_eq!(Rules.check_settings(Some(&up), &[]), Ok(()));
+        let e = Rules.check_settings(Some(&up), &[&up]).unwrap_err();
+        assert!(e.starts_with("setting fallbacks: this format's"), "{e}");
     }
 
     /// What a files group asks: a label (a first segment starting with

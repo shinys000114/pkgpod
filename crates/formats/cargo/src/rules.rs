@@ -12,7 +12,7 @@ use pkgpod_base::percent::{percent_decode, percent_encode};
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::body::Response;
 use pkgpod_proto::rules::{
-    Asked, BoxFuture, Expect, GroupAsk, GroupRules, Own, ProxyCx, ProxyRules, limit_of,
+    Asked, BoxFuture, Expect, FallbackCx, GroupAsk, GroupRules, Own, ProxyCx, ProxyRules, limit_of,
 };
 use serde_json::{Value, json};
 
@@ -243,6 +243,37 @@ impl ProxyRules for Rules {
     /// A name that is not a crate name has no index file to ask for.
     fn name_doc(&self, name: &str) -> Option<String> {
         crate::index_file(name).map(|f| format!("index/{}", encoded(&f)))
+    }
+
+    /// Fallbacks taken: a .crate's cksum is known before it is fetched.
+    fn check_settings(
+        &self,
+        _upstream: Option<&pkgpod_base::addr::Address>,
+        _fallbacks: &[&pkgpod_base::addr::Address],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A fallback is a sparse index as the upstream is: a .crate is
+    /// where its config.json says (its dl), filled as the upstream's is
+    /// with the cksum the upstream's index gave.
+    fn locate<'a>(&'a self, cx: &'a dyn FallbackCx, a: &'a Asked) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let Some(Expect::Sha256(cksum)) = &a.expect else {
+                return None;
+            };
+            if a.kind != CacheKind::File {
+                return None;
+            }
+            let cfg = cx
+                .get(&format!("{}config.json", cx.base()), None, MAX_CONFIG)
+                .await?;
+            let v: Value = serde_json::from_slice(&cfg).ok()?;
+            let dl = v["dl"].as_str()?;
+            let file = crate::index_file(&a.name)?;
+            let url = dl_url(dl, &file, &a.name, &a.version, cksum);
+            (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
+        })
     }
 }
 
@@ -940,5 +971,87 @@ mod tests {
             Rules.search_answer(hits, "page=9"),
             json!({"crates": [], "meta": {"total": 4}})
         );
+    }
+
+    /// A fallback at `base` whose every document is `doc` (none: none),
+    /// noting what it was asked, in what.
+    struct Fb {
+        base: &'static str,
+        doc: Option<Vec<u8>>,
+        asked: std::sync::Mutex<Vec<(String, Option<&'static str>)>>,
+    }
+
+    impl pkgpod_proto::rules::FallbackCx for Fb {
+        fn base(&self) -> &str {
+            self.base
+        }
+
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+            accept: Option<&'static str>,
+            _limit: u64,
+        ) -> BoxFuture<'a, Option<Vec<u8>>> {
+            self.asked.lock().unwrap().push((url.to_string(), accept));
+            let doc = self.doc.clone();
+            Box::pin(async move { doc })
+        }
+    }
+
+    fn fb(base: &'static str, doc: Option<&[u8]>) -> Fb {
+        Fb {
+            base,
+            doc: doc.map(<[u8]>::to_vec),
+            asked: Default::default(),
+        }
+    }
+
+    /// Where `a` is at `cx`, as the rules find it.
+    fn located(cx: &Fb, a: &Asked) -> Option<String> {
+        let mut f = Rules.locate(cx, a);
+        let mut w = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(f.as_mut(), &mut w) {
+            std::task::Poll::Ready(at) => at,
+            std::task::Poll::Pending => panic!("not ready"),
+        }
+    }
+
+    /// A fallback is a sparse index: a .crate is where its config.json
+    /// says (its dl, filled as the upstream's is, with the cksum the
+    /// upstream's index gave); none without that config.json or a dl, or
+    /// for a file whose cksum is not known. Fallbacks are taken.
+    #[test]
+    fn fallback_a_crate_is_where_its_config_json_says() {
+        let dl = ["api", "v1", "crates", "hello", "1.0.0", "download"];
+        let mut a = Rules.classify(&v(&dl)).unwrap();
+        let sum = "ab".repeat(32);
+        a.expect = Some(Expect::Sha256(sum.clone()));
+        let marked = br#"{"dl":"http://127.0.0.1:9/c/{prefix}/{crate}-{version}.crate?s={sha256-checksum}"}"#;
+        let at = fb("http://127.0.0.1:9/index/", Some(marked));
+        let want = format!("http://127.0.0.1:9/c/he/ll/hello-1.0.0.crate?s={sum}");
+        assert_eq!(located(&at, &a), Some(want));
+        assert_eq!(
+            *at.asked.lock().unwrap(),
+            [("http://127.0.0.1:9/index/config.json".to_string(), None)]
+        );
+        let plain = fb(
+            "http://127.0.0.1:9/index/",
+            Some(br#"{"dl":"http://127.0.0.1:9/api/v1/crates"}"#),
+        );
+        assert_eq!(
+            located(&plain, &a).as_deref(),
+            Some("http://127.0.0.1:9/api/v1/crates/hello/1.0.0/download")
+        );
+        for doc in [None, Some(&b"{}"[..]), Some(&b"not json"[..])] {
+            assert_eq!(located(&fb("http://127.0.0.1:9/", doc), &a), None);
+        }
+        a.expect = None;
+        assert_eq!(located(&at, &a), None);
+        let up = pkgpod_base::addr::Address::parse(
+            "http://127.0.0.1:9/index/",
+            pkgpod_base::addr::Use::ProxyUpstream { format: "cargo" },
+        )
+        .unwrap();
+        assert_eq!(Rules.check_settings(Some(&up), &[&up]), Ok(()));
     }
 }

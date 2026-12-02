@@ -651,7 +651,7 @@ mod tests {
         use crate::serving::proxy;
         assert_eq!(set(proxy::LISTED), proxies);
         assert_eq!(proxy::LISTED.len(), proxies.len());
-        let refused = proxy::check_settings("deb", None).unwrap_err();
+        let refused = proxy::check_settings("deb", None, &[]).unwrap_err();
         assert_eq!(
             refused.to_string(),
             "deb repositories have no proxies (yet): go, maven, npm, pypi, cargo, oci, files"

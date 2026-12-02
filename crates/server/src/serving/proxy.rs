@@ -233,10 +233,24 @@ impl Upstream {
     }
 }
 
+/// Checks a proxy of `format` whose settings are being set, `addrs` the
+/// addresses among them, parsed for the format's proxies
+/// ([`check_settings`]).
+pub fn check_addresses(format: &str, addrs: &pkgpod_engine::settings::Addresses) -> Result<()> {
+    let fallbacks: Vec<&Address> = addrs.all("fallbacks").collect();
+    check_settings(format, addrs.get("upstream"), &fallbacks)
+}
+
 /// Checks a proxy of `format` whose settings are being set: its format
 /// has proxies, and takes `upstream` (parsed with the settings, for the
-/// format's proxies; `None`: none).
-pub fn check_settings(format: &str, upstream: Option<&Address>) -> Result<()> {
+/// format's proxies; `None`: none) and `fallbacks`, which only a format
+/// whose files' digests are known takes (an OCI registry's are its
+/// blobs' and manifests' names).
+pub fn check_settings(
+    format: &str,
+    upstream: Option<&Address>,
+    fallbacks: &[&Address],
+) -> Result<()> {
     if !crate::registry::get().proxy(format) {
         return Err(Error::Invalid(format!(
             "{format} repositories have no proxies (yet): {}",
@@ -244,9 +258,11 @@ pub fn check_settings(format: &str, upstream: Option<&Address>) -> Result<()> {
         )));
     }
     // What the format refuses itself (a files proxy without upstream:
-    // no public default).
+    // no public default; fallbacks, where it cannot check their files).
     if let Some(rules) = rules(format) {
-        rules.check_settings(upstream).map_err(Error::Invalid)?;
+        rules
+            .check_settings(upstream, fallbacks)
+            .map_err(Error::Invalid)?;
     }
     Ok(())
 }
@@ -2070,7 +2086,7 @@ pub(crate) mod tests {
                 assert_eq!(w.moves, files && kind == CacheKind::Meta, "{format}");
             }
         }
-        let refused = check_settings("files", None).unwrap_err();
+        let refused = check_settings("files", None, &[]).unwrap_err();
         assert_eq!(
             refused.to_string(),
             "a files proxy needs upstream: the file server's base URL (https://…/)"
@@ -2079,10 +2095,10 @@ pub(crate) mod tests {
             let u = pkgpod_base::addr::Use::ProxyUpstream { format };
             Address::parse("http://127.0.0.1:9/", u).unwrap()
         };
-        assert!(check_settings("files", Some(&up("files"))).is_ok());
+        assert!(check_settings("files", Some(&up("files")), &[]).is_ok());
         for f in ["npm", "pypi", "cargo", "go", "maven"] {
-            assert!(check_settings(f, None).is_ok(), "{f}");
-            assert!(check_settings(f, Some(&up(f))).is_ok(), "{f}");
+            assert!(check_settings(f, None, &[]).is_ok(), "{f}");
+            assert!(check_settings(f, Some(&up(f)), &[]).is_ok(), "{f}");
         }
     }
 

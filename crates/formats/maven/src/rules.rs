@@ -10,8 +10,8 @@
 use pkgpod_base::percent::percent_encode;
 use pkgpod_engine::cache::CacheKind;
 use pkgpod_proto::rules::{
-    Asked, BoxFuture, Expect, GroupAsk, GroupRules, MAX_FILE, MAX_PEEK, ProxyCx, ProxyRules,
-    limit_of,
+    Asked, BoxFuture, Expect, FallbackCx, GroupAsk, GroupRules, MAX_FILE, MAX_PEEK, ProxyCx,
+    ProxyRules, limit_of,
 };
 
 /// Maven's rules, for its proxies and its groups.
@@ -165,6 +165,23 @@ impl ProxyRules for Rules {
     /// whether the upstream has it.
     fn name_doc(&self, name: &str) -> Option<String> {
         Some(format!("{}/maven-metadata.xml", encoded(name)))
+    }
+
+    /// Fallbacks taken: a release's file comes from one where the
+    /// `.sha1` beside it upstream said what it hashes to.
+    fn check_settings(
+        &self,
+        _upstream: Option<&pkgpod_base::addr::Address>,
+        _fallbacks: &[&pkgpod_base::addr::Address],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A file is where every Maven repository has it: at its path under
+    /// the fallback's address.
+    fn locate<'a>(&'a self, cx: &'a dyn FallbackCx, a: &'a Asked) -> BoxFuture<'a, Option<String>> {
+        let at = (a.kind == CacheKind::File).then(|| format!("{}{}", cx.base(), a.path));
+        Box::pin(async move { at })
     }
 
     /// The proxy (and its exclude list) names an artifact by
@@ -851,5 +868,74 @@ mod tests {
         for (t, want) in rows {
             assert_eq!(sha1_of(t), *want, "{t:?}");
         }
+    }
+
+    /// A fallback at `base` whose every document is `doc` (none: none),
+    /// noting what it was asked, in what.
+    struct Fb {
+        base: &'static str,
+        doc: Option<Vec<u8>>,
+        asked: std::sync::Mutex<Vec<(String, Option<&'static str>)>>,
+    }
+
+    impl pkgpod_proto::rules::FallbackCx for Fb {
+        fn base(&self) -> &str {
+            self.base
+        }
+
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+            accept: Option<&'static str>,
+            _limit: u64,
+        ) -> BoxFuture<'a, Option<Vec<u8>>> {
+            self.asked.lock().unwrap().push((url.to_string(), accept));
+            let doc = self.doc.clone();
+            Box::pin(async move { doc })
+        }
+    }
+
+    fn fb(base: &'static str, doc: Option<&[u8]>) -> Fb {
+        Fb {
+            base,
+            doc: doc.map(<[u8]>::to_vec),
+            asked: Default::default(),
+        }
+    }
+
+    /// Where `a` is at `cx`, as the rules find it.
+    fn located(cx: &Fb, a: &Asked) -> Option<String> {
+        let mut f = Rules.locate(cx, a);
+        let mut w = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(f.as_mut(), &mut w) {
+            std::task::Poll::Ready(at) => at,
+            std::task::Poll::Pending => panic!("not ready"),
+        }
+    }
+
+    /// A release's file whose `.sha1` the upstream gave is at its path
+    /// under a fallback, as at every Maven repository; metadata comes
+    /// from no fallback. Fallbacks are taken.
+    #[test]
+    fn fallback_a_file_is_at_its_path_there() {
+        let at = fb("http://127.0.0.1:9/maven2/", None);
+        let mut a = Rules
+            .classify(&rel("org/acme/up/1.0.0/up-1.0.0.jar"))
+            .unwrap();
+        a.expect = Some(Expect::Sha1("00".repeat(20)));
+        assert_eq!(
+            located(&at, &a).as_deref(),
+            Some("http://127.0.0.1:9/maven2/org/acme/up/1.0.0/up-1.0.0.jar")
+        );
+        let meta = Rules
+            .classify(&rel("org/acme/up/maven-metadata.xml"))
+            .unwrap();
+        assert_eq!(located(&at, &meta), None);
+        let up = pkgpod_base::addr::Address::parse(
+            "http://127.0.0.1:9/maven2/",
+            pkgpod_base::addr::Use::ProxyUpstream { format: "maven" },
+        )
+        .unwrap();
+        assert_eq!(Rules.check_settings(Some(&up), &[&up]), Ok(()));
     }
 }
