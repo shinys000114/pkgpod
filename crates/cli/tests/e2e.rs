@@ -11487,6 +11487,121 @@ fn oci_unknown_name_is_answered_as_a_private_repository() {
     }
 }
 
+/// A path no repository holds is answered with the 404 a private
+/// repository's gives one without a role, its headers alike: to a
+/// caller with credentials (Authorization, or NuGet's key alone) it
+/// varies on them, as that one does, at every method; else the two
+/// told apart which private repository is there. An anonymous caller is
+/// asked to log in at a private repository (rule 1), not at a path of
+/// none, which no one's credentials change.
+#[test]
+fn no_repository_headers() {
+    use reqwest::Method;
+    let s = Server::start();
+    s.cli_in(&["user", "add", "dev", "--password-stdin"], "dev-password")
+        .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "fpriv",
+        "-f",
+        "files",
+        "-s",
+        "public=false",
+    ])
+    .unwrap();
+    s.cli(&[
+        "repo",
+        "create",
+        "feed",
+        "-f",
+        "nuget",
+        "-s",
+        "public=false",
+    ])
+    .unwrap();
+    s.cli(&["repo", "create", "open", "-f", "nuget", "-s", "public=true"])
+        .unwrap();
+    // A key that may read another feed only: no role on `feed`.
+    let key = s
+        .cli(&["token", "create", "other", "--repos", "open"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    // (status, the headers but Date, the body)
+    type Seen = (u16, Vec<(String, String)>, String);
+    let ask = |m: &Method, p: &str, who: &str| -> Seen {
+        let mut b = c.request(m.clone(), s.url(p));
+        if *m == Method::PUT || *m == Method::POST {
+            b = b.body("hello");
+        }
+        b = match who {
+            "dev" => b.basic_auth("dev", Some("dev-password")),
+            "key" => b.header("X-NuGet-ApiKey", &key),
+            _ => b,
+        };
+        let r = b.send().unwrap();
+        let st = r.status().as_u16();
+        let mut hd: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| k.as_str() != "date")
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        hd.sort();
+        (st, hd, r.text().unwrap())
+    };
+    let methods = [
+        Method::GET,
+        Method::HEAD,
+        Method::PUT,
+        Method::POST,
+        Method::DELETE,
+    ];
+    for m in &methods {
+        let private = ask(m, "/fpriv/a.txt", "dev");
+        let none = ask(m, "/fnone/a.txt", "dev");
+        assert_eq!(private.0, 404, "{m}: {private:?}");
+        assert_eq!(none, private, "{m}");
+        assert!(
+            none.1.contains(&("vary".into(), "Authorization".into())),
+            "{m}: {none:?}"
+        );
+    }
+    // NuGet's key alone, at a feed it has no role on: the feed's words
+    // are its own, the headers those of a path of none.
+    let varies = |(st, hd, _): Seen| -> (u16, Vec<(String, String)>) {
+        let hd = hd
+            .into_iter()
+            .filter(|(k, _)| k == "vary" || k == "cache-control")
+            .collect();
+        (st, hd)
+    };
+    for m in &methods {
+        let private = varies(ask(m, "/feed/index.json", "key"));
+        let none = varies(ask(m, "/nofeed/index.json", "key"));
+        assert_eq!(private.0, 404, "{m}: {private:?}");
+        assert_eq!(none, private, "{m}");
+        assert_eq!(
+            none.1,
+            [
+                ("vary".to_string(), "Authorization".to_string()),
+                ("vary".to_string(), "X-NuGet-ApiKey".to_string()),
+            ],
+            "{m}"
+        );
+    }
+    // No credentials: a path of none is the same 404 to everyone.
+    for m in &methods {
+        let (st, hd, _) = ask(m, "/fnone/a.txt", "");
+        assert_eq!(st, 404, "{m}");
+        assert!(!hd.iter().any(|(k, _)| k == "vary"), "{m}: {hd:?}");
+        let (st, _, _) = ask(m, "/fpriv/a.txt", "");
+        assert_eq!(st, 401, "{m}");
+    }
+}
+
 /// A proxy's 502 is one text, the same to every caller, which names no
 /// upstream, whatever failed (its upstream not there, a document it
 /// sent that could not be read): `<proxy>: its upstream could not be

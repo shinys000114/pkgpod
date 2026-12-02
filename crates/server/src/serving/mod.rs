@@ -508,6 +508,9 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     // Checking a password is slow on purpose: off the async threads.
     let authorized = req.headers().contains_key(header::AUTHORIZATION);
+    // A NuGet API key is a caller's credential as Authorization is: the
+    // answer is the key holder's, and another key's may be another.
+    let keyed = req.headers().contains_key(API_KEY);
     let caller = if authorized {
         let (app2, h) = (app.clone(), req.headers().clone());
         match tokio::task::spawn_blocking(move || basic_caller(&app2, &h, "serving")).await {
@@ -598,7 +601,11 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         return drained(req, not_allowed("GET, HEAD, PUT")).await;
     }
     match table.route(&host, &path) {
-        Hit::None => drained(req, status(StatusCode::NOT_FOUND)).await,
+        Hit::None => {
+            let mut r = status(StatusCode::NOT_FOUND);
+            vary_on_caller(&mut r, authorized, keyed, true);
+            drained(req, r).await
+        }
         Hit::Index(list) => {
             if method != Method::GET && method != Method::HEAD {
                 // Read only, as a group or a proxy is: it says so.
@@ -635,7 +642,11 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             .await;
             let (served, role, shared) = match found {
                 Ok(Some(found)) => found,
-                Ok(None) => return drained(req, status(StatusCode::NOT_FOUND)).await,
+                Ok(None) => {
+                    let mut r = status(StatusCode::NOT_FOUND);
+                    vary_on_caller(&mut r, authorized, keyed, true);
+                    return drained(req, r).await;
+                }
                 Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
             };
             let at = At {
@@ -650,18 +661,8 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 host,
                 raw_path,
             };
-            // A NuGet API key is a caller's credential as Authorization
-            // is: the answer is the key holder's, and another key's may
-            // be another.
-            let keyed = req.headers().contains_key(API_KEY);
             let mut r = serve_repo(app, at, req).await;
-            if authorized || keyed || !shared {
-                private(&mut r);
-            }
-            if keyed {
-                r.headers_mut()
-                    .append(header::VARY, HeaderValue::from_static(API_KEY));
-            }
+            vary_on_caller(&mut r, authorized, keyed, shared);
             r
         }
     }
@@ -671,6 +672,22 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
 /// Authorization (dotnet nuget push's key; a client may send it with
 /// every request), which a feed reads as its caller's.
 const API_KEY: &str = "X-NuGet-ApiKey";
+
+/// Keeps answer `r` out of shared caches ([`private`]) where it is not
+/// the same to every caller: its request carried credentials
+/// (`authorized`, `keyed`: a NuGet key, which it varies on too), or
+/// what it answers for is not `shared`. A path no repository holds is
+/// answered so too: a caller with credentials gets the 404 a private
+/// repository's gives one without a role, its headers alike.
+fn vary_on_caller(r: &mut Response, authorized: bool, keyed: bool, shared: bool) {
+    if authorized || keyed || !shared {
+        private(r);
+    }
+    if keyed {
+        r.headers_mut()
+            .append(header::VARY, HeaderValue::from_static(API_KEY));
+    }
+}
 
 /// Repository `repo`'s effective visibility, the floor of every
 /// caller's role on it ([`pkgpod_proto::gate::visibility`]): its
