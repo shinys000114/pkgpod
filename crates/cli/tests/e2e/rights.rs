@@ -1578,10 +1578,11 @@ fn tokens_days(t: &Value) -> f64 {
 }
 
 /// A login token (`pkgpod login`) writes at most and lasts 90 days, or
-/// with --admin acts as a server admin, as long. The API's `login`
-/// field is taken with a password (or a session) alone, never from a
-/// token, for 1 to 90 days. `token create` makes one as long as asked,
-/// or one that never expires.
+/// with --admin is of role admin, as long: a server admin's acts as a
+/// server admin, another user's as their user's admin where they are
+/// one. The API's `login` field is taken with a password (or a session)
+/// alone, never from a token, for 1 to 90 days. `token create` makes
+/// one as long as asked, or one that never expires.
 #[test]
 fn tokens_login_tokens_last_90_days() {
     let s = Server::start();

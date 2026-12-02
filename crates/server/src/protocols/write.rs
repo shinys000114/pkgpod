@@ -134,14 +134,12 @@ mod tests {
             let mut files = Vec::new();
             walk(&formats.join(format).join("src"), &mut files);
             assert!(!files.is_empty(), "{format}");
-            // As one line without spaces: a call split over lines too.
-            let s: String = files
+            let text: String = files
                 .iter()
-                .map(|f| std::fs::read_to_string(f).unwrap())
-                .collect::<String>()
-                .chars()
-                .filter(|c| !c.is_whitespace())
+                .map(|f| std::fs::read_to_string(f).unwrap() + "\n")
                 .collect();
+            // As one line without spaces: a call split over lines too.
+            let s: String = text.chars().filter(|c| !c.is_whitespace()).collect();
             for (i, _) in s.match_indices("engine()") {
                 let next = &s[i + "engine()".len()..];
                 assert!(
@@ -152,7 +150,13 @@ mod tests {
                 reads += 1;
             }
             assert!(!s.contains("audit_in("), "{format} records a row itself");
-            assert_eq!(s.contains("Writer"), writes, "{format}");
+            // The type by its name, not a part of another's (in the text
+            // with its spaces: without them words run together).
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            let names_writer = text.match_indices("Writer").any(|(i, w)| {
+                !text[..i].ends_with(ident) && !text[i + w.len()..].starts_with(ident)
+            });
+            assert_eq!(names_writer, writes, "{format}");
             writers += usize::from(writes);
         }
         assert!(reads > 5, "{reads} reads of the engine");
