@@ -1184,9 +1184,9 @@ async fn tree(app: Arc<App>, at: At, req: Request) -> Response {
         if !pypi_upload(&at.served.repo, &at.rel) {
             return drained(req, status(StatusCode::METHOD_NOT_ALLOWED)).await;
         }
-        let who = crate::protocols::who(&app, &at.caller);
+        let w = crate::protocols::writer(&app, &at.served.repo, &at.caller);
         let req = req.map(pkgpod_proto::body::boxed);
-        return crate::protocols::pypi::upload(app, at.served.repo, who, req)
+        return crate::protocols::pypi::upload(app, w, req)
             .await
             .map(axum::body::Body::new);
     }

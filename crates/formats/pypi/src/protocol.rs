@@ -13,9 +13,8 @@ use std::sync::Arc;
 use http::{HeaderValue, StatusCode, header};
 use pkgpod_engine::tree::{Entry, Tree};
 use pkgpod_engine::{RepoInfo, Upload};
-use pkgpod_proto::Caller;
 use pkgpod_proto::body::{self, Request, Response};
-use pkgpod_proto::host::Host;
+use pkgpod_proto::host::{Host, Writer};
 use pkgpod_proto::reply::{self, text};
 use serde_json::json;
 
@@ -343,8 +342,9 @@ pub async fn index_page(
 
 /// twine's upload: a form with `:action=file_upload` and the file as
 /// `content`; the metadata fields are not trusted (the file's own are
-/// read), `sha256_digest` is checked when sent.
-pub async fn upload(app: Arc<dyn Host>, repo: RepoInfo, caller: Caller, req: Request) -> Response {
+/// read), `sha256_digest` is checked when sent. It is taken in through
+/// `w`, the request's writer.
+pub async fn upload(app: Arc<dyn Host>, w: Writer, req: Request) -> Response {
     let form = pkgpod_proto::form::Form::of(req, pkgpod_proto::body::MAX_UPLOAD);
     let mut m = match form {
         Ok(m) => m,
@@ -369,7 +369,7 @@ pub async fn upload(app: Arc<dyn Host>, repo: RepoInfo, caller: Caller, req: Req
             "content" => {
                 let filename = field.file_name().map(String::from);
                 let stored = app.store_body(
-                    repo.store(),
+                    w.repo().store(),
                     field.into_body(),
                     pkgpod_proto::body::MAX_UPLOAD,
                 );
@@ -411,19 +411,8 @@ pub async fn upload(app: Arc<dyn Host>, repo: RepoInfo, caller: Caller, req: Req
         );
     }
     // Into the repository the request found, not one made again under
-    // its name since.
-    let (app2, r, actor) = (app.clone(), repo.clone(), caller.name().to_string());
-    let res = tokio::task::spawn_blocking(move || {
-        app2.engine()
-            .upload(&r, &up, &json!({}), &actor)
-            // The same file again changes nothing: no row.
-            .inspect(|o| {
-                if o.version.is_some() {
-                    app2.audit_in(&actor, "upload", &r, &o.summary);
-                }
-            })
-    })
-    .await;
+    // its name since. The same file again changes nothing: no row.
+    let res = tokio::task::spawn_blocking(move || w.upload("upload", &up, &json!({}))).await;
     match res {
         Ok(Ok(out)) => text(StatusCode::OK, out.summary),
         // twine --skip-existing looks for "already exists".
