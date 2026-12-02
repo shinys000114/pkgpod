@@ -1651,3 +1651,41 @@ fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
     );
     assert_eq!(r.body.as_bytes(), other.as_slice());
 }
+
+/// A manifest's reference is checked before a proxy sends it upstream:
+/// one that is neither a tag nor a sha256 digest (a digest of the wrong
+/// length, a tag that starts with a dot) is answered 400, as a hosted
+/// repository answers it, through a group too, and the upstream is not
+/// asked (it was, and its answer relayed).
+#[test]
+fn oci_upstream_a_reference_is_checked_before_it_is_sent() {
+    let s = Server::start();
+    let (up, asked) = stand_in(|_, _| ("404 Not Found", String::new(), oci_error("NAME_UNKNOWN")));
+    s.mkrepo(&format!(
+        "op -f oci -k proxy -s upstream={up}/x -s visibility=public"
+    ));
+    s.mkrepo("og -f oci -k group -s members=op -s visibility=public");
+    let short = format!("sha256:{}", "a".repeat(60));
+    let long = "t".repeat(129);
+    for repo in ["op", "og"] {
+        for (re, code) in [
+            (short.as_str(), "DIGEST_INVALID"),
+            ("sha512:abc", "TAG_INVALID"),
+            (".hidden", "TAG_INVALID"),
+            ("-x", "TAG_INVALID"),
+            (long.as_str(), "TAG_INVALID"),
+        ] {
+            let p = format!("/v2/{repo}/app/manifests/{re}");
+            let said = oci_said(&s, Method::GET, &p);
+            assert_eq!((said.0, said.1.as_str()), (400, code), "{p}");
+        }
+    }
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "{:?}",
+        asked.lock().unwrap()
+    );
+    // A tag is sent.
+    assert_eq!(oci_said(&s, Method::GET, "/v2/op/app/manifests/1.0").0, 404);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}

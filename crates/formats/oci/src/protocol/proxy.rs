@@ -182,6 +182,12 @@ pub(super) async fn proxy(
 ) -> (Said, Response) {
     use pkgpod_engine::cache::{CacheKind, CacheRow};
     let head = *method == Method::HEAD;
+    // A reference that is neither a tag nor a digest is not sent on.
+    if let Target::Manifest(re) = target
+        && let Err(e) = check_ref(re)
+    {
+        return (Said::Answer, e);
+    }
     let excluded = r
         .setting_list("exclude")
         .iter()
