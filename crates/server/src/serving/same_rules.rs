@@ -119,8 +119,11 @@ fn expand(pattern: &str) -> Vec<String> {
 /// The string literals of a source file that may be paths, with each
 /// `{…}` of a format string as a word.
 fn literals(src: &str) -> Vec<String> {
+    // A quote as a character ('"') opens no string: taken for one, it
+    // would pair each later quote of the file with the wrong one.
+    let src = src.replace("'\"'", "''");
     let mut out = Vec::new();
-    let mut rest = src;
+    let mut rest = src.as_str();
     while let Some(i) = rest.find('"') {
         rest = &rest[i + 1..];
         let mut s = String::new();
