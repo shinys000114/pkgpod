@@ -15,6 +15,7 @@ use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_engine::{Kind, RepoInfo};
+use pkgpod_proto::Visibility;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -241,6 +242,9 @@ struct Row {
     description: String,
     format: String,
     kind: String,
+    /// As it is read (a group's least open member's): one that is not
+    /// public is tagged.
+    visibility: Visibility,
     state: String,
     good: Option<bool>,
     uses: Vec<(String, String)>,
@@ -343,6 +347,7 @@ fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Ve
                 .map(|f| f.title().to_string())
                 .unwrap_or_else(|_| r.format.clone()),
             kind: r.kind.as_str().to_string(),
+            visibility: vis,
             state,
             good,
             uses,
@@ -449,7 +454,7 @@ fn html(host: &str, raw_path: &str, rows: &[Row], page: Option<&Page>) -> String
             .collect();
         list.push_str(&format!(
             "<article class=\"repo\"><div class=\"top\">{name} \
-             <span class=\"tag\">{format}{kind}</span> <span class=\"state{good}\">{state}</span></div>\
+             <span class=\"tag\">{format}{kind}</span>{vis} <span class=\"state{good}\">{state}</span></div>\
              {desc}{uses}</article>\n",
             name = if r.href.is_empty() {
                 format!("<span class=\"name\">{}</span>", esc(&r.name))
@@ -461,6 +466,11 @@ fn html(host: &str, raw_path: &str, rows: &[Row], page: Option<&Page>) -> String
                 String::new()
             } else {
                 format!(" {}", esc(&r.kind))
+            },
+            vis = if r.visibility.is_public() {
+                String::new()
+            } else {
+                format!(" <span class=\"tag\">{}</span>", r.visibility)
             },
             good = match r.good {
                 Some(true) => " ok",
@@ -682,6 +692,74 @@ mod tests {
             login.starts_with("echo <token> | cargo login --registry cargo-hosted-priv\n"),
             "{login}"
         );
+    }
+
+    /// A host page tags a repository that is not public with how it is
+    /// read, a group as its least open member, and lists an internal one
+    /// to a user, with the line on logging in, not to an anonymous
+    /// caller.
+    #[test]
+    fn visibility_surface_host_index_tags_what_is_not_public() {
+        let (_d, app) = app();
+        for (name, vis) in [
+            ("hello", "public"),
+            ("acme", "internal"),
+            ("tools", "private"),
+        ] {
+            repo(
+                &app,
+                name,
+                "files",
+                Kind::Hosted,
+                json!({"visibility": vis}),
+            );
+        }
+        let g = json!({"members": ["hello", "acme"], "visibility": "public"});
+        repo(&app, "pkgs", "files", Kind::Group, g);
+        let list: Vec<(String, String)> = ["hello", "acme", "tools", "pkgs"]
+            .iter()
+            .map(|n| (n.to_string(), n.to_string()))
+            .collect();
+        let anon = rows(&app, &Caller::anonymous(), "pkg.example.org", &list);
+        let names: Vec<&str> = anon.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["hello"]);
+        let dev = app.auth.create_user("dev", "dev-password", false).unwrap();
+        app.auth
+            .grant("tools", "user:dev", crate::auth::Role::Read)
+            .unwrap();
+        let dev = Caller {
+            user: Some(dev),
+            scope: None,
+        };
+        let all = rows(&app, &dev, "pkg.example.org", &list);
+        let page = html("pkg.example.org", "/", &all, None);
+        for (name, tag) in [
+            ("hello", None),
+            ("acme", Some("internal")),
+            ("tools", Some("private")),
+            ("pkgs", Some("internal")),
+        ] {
+            let at = page
+                .find(&format!(">{name}<"))
+                .unwrap_or_else(|| panic!("{name}"));
+            let top = &page[at..at + page[at..].find("</div>").unwrap()];
+            let tags: Vec<&str> = top
+                .split("<span class=\"tag\">")
+                .skip(1)
+                .map(|t| &t[..t.find('<').unwrap()])
+                .collect();
+            let kind = if name == "pkgs" {
+                "Files group"
+            } else {
+                "Files"
+            };
+            let want: Vec<&str> = [Some(kind), tag].into_iter().flatten().collect();
+            assert_eq!(tags, want, "{name}: {top}");
+            let login = uses(&all, name)
+                .iter()
+                .any(|(l, _)| l == "Log in (internal)");
+            assert_eq!(login, tag == Some("internal"), "{name}");
+        }
     }
 
     /// A HEAD of a host's page says the length of the GET's, its notes
