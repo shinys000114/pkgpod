@@ -541,6 +541,86 @@ mod tests {
         }
     }
 
+    /// A range of a blob not kept yet is answered from its fetch, once
+    /// its bytes are in (206, as of a blob kept), not with the whole
+    /// blob; one the request cannot have is the whole blob.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oci_fetch_a_range_of_a_blob_not_kept_is_answered_from_its_fetch() {
+        use crate::serving::proxy::tests::app;
+        use futures_util::StreamExt;
+        let (_d, app) = app();
+        let layer: Vec<u8> = (0..200u8).collect();
+        let d = digest(&layer);
+        let (up, asked) = blob_registry(layer.clone(), None);
+        let r = oci_proxy(&app, "orange", &up);
+        let get = |range: &str| {
+            let (app, r) = (app.clone(), r.clone());
+            let range = range.to_string();
+            let path = format!("/v2/{}/app/blobs/{d}", r.name);
+            async move {
+                let segs: Vec<String> = path[4..].split('/').map(String::from).collect();
+                let req = http::Request::get(path)
+                    .header(http::header::RANGE, range)
+                    .body(pkgpod_proto::body::empty())
+                    .unwrap();
+                let caller = crate::protocols::who(&app, &crate::auth::Caller::anonymous());
+                let names = app.routes().unwrap();
+                let resp = handle(app.clone(), caller, "localhost", names, &segs, req)
+                    .await
+                    .unwrap();
+                let st = resp.status().as_u16();
+                let cr = resp
+                    .headers()
+                    .get(http::header::CONTENT_RANGE)
+                    .map(|v| v.to_str().unwrap().to_string());
+                let mut b = axum::body::Body::new(resp.into_body()).into_data_stream();
+                let mut got = Vec::new();
+                while let Some(c) = b.next().await {
+                    got.extend_from_slice(&c.unwrap());
+                }
+                (st, cr, got)
+            }
+        };
+        let (st, cr, got) = get("bytes=100-149").await;
+        assert_eq!((st, cr.as_deref()), (206, Some("bytes 100-149/200")));
+        assert_eq!(got, &layer[100..150]);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        // Kept now: as a blob kept is served.
+        let (st, cr, got) = get("bytes=-10").await;
+        assert_eq!((st, cr.as_deref()), (206, Some("bytes 190-199/200")));
+        assert_eq!(got, &layer[190..]);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        let p = format!("app/blobs/{d}");
+        assert_eq!(kept(&app, &r, &p).await, Some(d.clone()));
+        // Not kept, a range past its end: the whole blob.
+        oci_proxy(&app, "orange2", &up);
+        assert_eq!(one_past(&app, "orange2", &d).await, layer);
+    }
+
+    /// The body proxy `name` answers a GET of blob `d` of image app
+    /// with a range past its end (200 bytes).
+    async fn one_past(app: &Arc<crate::App>, name: &str, d: &str) -> Vec<u8> {
+        use futures_util::StreamExt;
+        let path = format!("/v2/{name}/app/blobs/{d}");
+        let segs: Vec<String> = path[4..].split('/').map(String::from).collect();
+        let req = http::Request::get(path)
+            .header(http::header::RANGE, "bytes=500-")
+            .body(pkgpod_proto::body::empty())
+            .unwrap();
+        let caller = crate::protocols::who(app, &crate::auth::Caller::anonymous());
+        let names = app.routes().unwrap();
+        let resp = handle(app.clone(), caller, "localhost", names, &segs, req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut b = axum::body::Body::new(resp.into_body()).into_data_stream();
+        let mut got = Vec::new();
+        while let Some(c) = b.next().await {
+            got.extend_from_slice(&c.unwrap());
+        }
+        got
+    }
+
     /// A proxy's upstream client, its tokens with it, is one for the
     /// proxy and its upstream as it is: asked again, the same; for
     /// another proxy, or once the upstream changed (its generation) or

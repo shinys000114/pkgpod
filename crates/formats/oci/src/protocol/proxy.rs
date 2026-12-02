@@ -129,19 +129,72 @@ async fn gather(f: fetch::Follower, max: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Blob `d` as it arrives from the proxy's upstream (`f`), kept as it
-/// is sent: its length, if the upstream said it, its ETag as the blob
-/// kept is served with (a client that has it asks again with it), and
-/// its bytes (a HEAD's none). A fetch that fails ends the body before
-/// its end.
-fn streamed(f: fetch::Follower, d: &Digest, head: bool) -> Response {
-    let mut resp = reply(StatusCode::OK);
-    set(&mut resp, "ETag", &format!("\"{}\"", d.hex()));
-    if let Some(n) = f.len {
-        set(&mut resp, "Content-Length", &n.to_string());
+/// The one range of a blob of `len` bytes that request headers `h` ask
+/// for (`bytes=a-b`, `bytes=a-`, `bytes=-n`), inclusive; none where they
+/// ask for none, for several, for one past its end, or with If-Range
+/// (the whole blob is answered then).
+fn one_range(h: &http::HeaderMap, len: u64) -> Option<(u64, u64)> {
+    if len == 0 || h.contains_key(header::IF_RANGE) {
+        return None;
     }
-    if !head {
-        *resp.body_mut() = body::from_stream(f.body());
+    let v = h.get(header::RANGE)?.to_str().ok()?.trim();
+    let v = v.strip_prefix("bytes=")?;
+    if v.contains(',') {
+        return None;
+    }
+    let (a, b) = v.split_once('-')?;
+    let (a, b) = (a.trim(), b.trim());
+    let (start, end) = if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        (len.saturating_sub(n), len - 1)
+    } else {
+        let start: u64 = a.parse().ok()?;
+        let end = match b {
+            "" => len - 1,
+            _ => b.parse::<u64>().ok()?.min(len - 1),
+        };
+        (start, end)
+    };
+    (start <= end).then_some((start, end))
+}
+
+/// Blob `d` as it arrives from the proxy's upstream (`f`), kept as it
+/// is sent, as request headers `h` ask for it: whole, or the one range
+/// they name once its bytes are in; its length, if the upstream said
+/// it, its ETag as the blob kept is served with (a client that has it
+/// asks again with it), and its bytes (a HEAD's none). A fetch that
+/// fails ends the body before its end.
+fn streamed(f: fetch::Follower, d: &Digest, head: bool, h: &http::HeaderMap) -> Response {
+    let range = f.len.and_then(|n| one_range(h, n).map(|r| (r, n)));
+    let st = match range {
+        Some(_) => StatusCode::PARTIAL_CONTENT,
+        None => StatusCode::OK,
+    };
+    let mut resp = reply(st);
+    set(&mut resp, "ETag", &format!("\"{}\"", d.hex()));
+    set(&mut resp, "Accept-Ranges", "bytes");
+    let body = match range {
+        Some(((start, end), n)) => {
+            set(
+                &mut resp,
+                "Content-Range",
+                &format!("bytes {start}-{end}/{n}"),
+            );
+            set(&mut resp, "Content-Length", &(end - start + 1).to_string());
+            (!head).then(|| f.range(start, Some(end)))
+        }
+        None => {
+            if let Some(n) = f.len {
+                set(&mut resp, "Content-Length", &n.to_string());
+            }
+            (!head).then(|| f.body())
+        }
+    };
+    if let Some(b) = body {
+        *resp.body_mut() = body::from_stream(b);
     }
     blob_reply(resp, d)
 }
@@ -346,7 +399,7 @@ pub(super) async fn proxy(
                     let resp = app.serve_blob(r.store().path(&digest), digest, again).await;
                     (Said::Answer, blob_reply(resp, &digest))
                 }
-                fetch::Answer::Stream(f) => (Said::Answer, streamed(f, &digest, head)),
+                fetch::Answer::Stream(f) => (Said::Answer, streamed(f, &digest, head, &headers)),
                 fetch::Answer::Missing => {
                     let e = oci_err(
                         StatusCode::NOT_FOUND,
