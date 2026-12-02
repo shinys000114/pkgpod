@@ -224,14 +224,18 @@ password=<token>
     s
 }
 
-/// A registry's address seen from a browser: how its clients use it.
+/// A registry's address seen from a browser: how its clients use it,
+/// revalidated ([`Class::Note`]): a change to the repository changes
+/// it.
 pub(crate) fn client_note(st: StatusCode, text: String) -> Response {
-    (
+    let mut r = (
         st,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
         text,
     )
-        .into_response()
+        .into_response();
+    cache::set(r.headers_mut(), Class::Note, st);
+    r
 }
 
 /// A path of a files tree with its links followed (a link names another

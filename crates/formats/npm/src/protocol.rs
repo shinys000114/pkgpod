@@ -194,7 +194,14 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
         return match (&rel[1..], &method) {
             ([p], _) if p == "ping" => reply(StatusCode::OK, json!({})),
             ([w], _) if w == "whoami" => {
-                reply(StatusCode::OK, json!({"username": a.caller.name()}))
+                // The caller's own: kept by no cache.
+                let mut r = reply(StatusCode::OK, json!({"username": a.caller.name()}));
+                pkgpod_proto::cache::set(
+                    r.headers_mut(),
+                    pkgpod_proto::cache::Class::Personal,
+                    StatusCode::OK,
+                );
+                r
             }
             ([l, label, rest @ ..], m)
                 if l == "label" && (*m == Method::GET || *m == Method::HEAD) =>

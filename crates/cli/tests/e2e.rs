@@ -7082,6 +7082,234 @@ fn cache_class_304_carries_the_get_s_headers() {
     }
 }
 
+/// Each cache class at a route of each kind of repository that gives
+/// it: a tree (a files repository, a deb mirror), a format's protocol
+/// (npm, conan), a proxy and a group. Stored files and what is made per
+/// request are revalidated; what is named by its content kept a year;
+/// a mirror's files and a proxy's as their format's rows say; notes,
+/// answers and errors revalidated; what is about the caller (npm's
+/// whoami, conan's token given back) kept by no cache, nor a file the
+/// store lost.
+#[test]
+fn cache_class_of_each_answer() {
+    let s = Server::start();
+    const YEAR: &str = "public, max-age=31536000, immutable";
+    const HOUR: &str = "public, max-age=3600";
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let admin = ("admin", pw.trim());
+    let c = reqwest::blocking::Client::new();
+    for args in [
+        &[
+            "repo",
+            "create",
+            "fh",
+            "-f",
+            "files",
+            "-s",
+            "visibility=public",
+        ][..],
+        &[
+            "repo",
+            "create",
+            "fg",
+            "-f",
+            "files",
+            "-k",
+            "group",
+            "-s",
+            "members=fh",
+            "-s",
+            "visibility=public",
+        ][..],
+        &[
+            "repo",
+            "create",
+            "js",
+            "-f",
+            "npm",
+            "-s",
+            "visibility=public",
+        ][..],
+        &[
+            "repo",
+            "create",
+            "jg",
+            "-f",
+            "npm",
+            "-k",
+            "group",
+            "-s",
+            "members=js",
+            "-s",
+            "visibility=public",
+        ][..],
+        &[
+            "repo",
+            "create",
+            "cn",
+            "-f",
+            "conan",
+            "-s",
+            "visibility=public",
+        ][..],
+    ] {
+        s.cli(args).unwrap();
+    }
+    for f in ["docs/hello.txt", "docs/lost.txt"] {
+        let put = c
+            .put(s.url(&format!("/fh/{f}")))
+            .basic_auth(admin.0, Some(admin.1))
+            .body(format!("{f} of acme"))
+            .send()
+            .unwrap();
+        assert_eq!(put.status().as_u16(), 201, "{f}");
+    }
+    let tgz = b"hello 1.0.0".to_vec();
+    let doc = json!({
+        "name": "hello",
+        "versions": {"1.0.0": {"name": "hello", "version": "1.0.0"}},
+        "dist-tags": {"latest": "1.0.0"},
+        "_attachments": {"hello-1.0.0.tgz": {"data": b64(&tgz), "length": tgz.len()}},
+    });
+    let publish = seen(
+        c.put(s.url("/js/hello"))
+            .basic_auth(admin.0, Some(admin.1))
+            .json(&doc)
+            .send()
+            .unwrap(),
+    );
+    // An answer to a write, with credentials: the client's alone.
+    assert_eq!(
+        (publish.status, publish.cache.as_str()),
+        (201, "private, no-cache")
+    );
+    let hex = "ab".repeat(32);
+    let by_hash = format!("dists/x/main/by-hash/SHA256/{hex}");
+    cache_class_mirror(
+        &s,
+        "dmir",
+        "deb",
+        &[
+            ("dists/x/InRelease", "release"),
+            (&by_hash, "index"),
+            ("README", "readme"),
+        ],
+    );
+    let port = stub_upstream_on(
+        0,
+        vec![
+            (
+                "/org/acme/hello/maven-metadata.xml".into(),
+                b"<metadata><groupId>org.acme</groupId></metadata>".to_vec(),
+            ),
+            (
+                "/org/acme/hello/1.0.0/hello-1.0.0.jar".into(),
+                b"JAR".to_vec(),
+            ),
+        ],
+    );
+    s.cli(&[
+        "repo",
+        "create",
+        "mp",
+        "-f",
+        "maven",
+        "-k",
+        "proxy",
+        "-s",
+        &format!("upstream=http://127.0.0.1:{port}/"),
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "cn"])
+        .unwrap()
+        .trim()
+        .to_string();
+    // The store loses a file a version names.
+    let h = pkgpod_deb::hash::hash_bytes(b"docs/lost.txt of acme").sha256;
+    std::fs::remove_file(
+        s.dir
+            .path()
+            .join(format!("data/storages/main/store/{}/{h}", &h[..2])),
+    )
+    .unwrap();
+    let anon = None;
+    let token = Some(("token", tok.as_str()));
+    // (class, path, credentials, status, Cache-Control)
+    for (class, path, auth, st, cc) in [
+        ("Stored", "/fh/docs/hello.txt", anon, 200, "no-cache"),
+        (
+            "Stored",
+            "/js/hello/-/hello-1.0.0.tgz",
+            anon,
+            200,
+            "no-cache",
+        ),
+        ("Stored", "/fg/docs/hello.txt", anon, 200, "no-cache"),
+        ("Content", &format!("/dmir/{by_hash}"), anon, 200, YEAR),
+        ("Index", "/fh/docs/", anon, 200, "no-cache"),
+        ("Index", "/js/hello", anon, 200, "no-cache"),
+        ("Index", "/jg/hello", anon, 200, "no-cache"),
+        ("Index", "/fg/docs/", anon, 200, "no-cache"),
+        // The host's index lists what the caller may read: its own.
+        ("Index", "/", anon, 200, "private, no-cache"),
+        ("Tree", "/dmir/dists/x/InRelease", anon, 200, "no-cache"),
+        ("Tree", "/dmir/README", anon, 200, HOUR),
+        (
+            "Upstream meta",
+            "/mp/org/acme/hello/maven-metadata.xml",
+            anon,
+            200,
+            "no-cache",
+        ),
+        (
+            "Upstream file",
+            "/mp/org/acme/hello/1.0.0/hello-1.0.0.jar",
+            anon,
+            200,
+            HOUR,
+        ),
+        ("Note", "/js/", anon, 200, "no-cache"),
+        ("Note", "/jg/", anon, 200, "no-cache"),
+        ("Note", "/mp/", anon, 200, "no-cache"),
+        ("Answer", "/js/-/ping", anon, 200, "no-cache"),
+        ("Personal", "/js/-/whoami", Some(admin), 200, "no-store"),
+        ("Personal", "/jg/-/whoami", Some(admin), 200, "no-store"),
+        (
+            "Personal",
+            "/cn/v2/users/authenticate",
+            token,
+            200,
+            "no-store",
+        ),
+        (
+            "Personal",
+            "/cn/v2/users/check_credentials",
+            token,
+            200,
+            "no-store",
+        ),
+        ("Error", "/js/nope", anon, 404, "no-cache"),
+        ("Error", "/fh/docs/lost.txt", anon, 500, "no-store"),
+    ] {
+        let r = cache_class_get(&s, path, auth, None);
+        assert_eq!((r.status, r.cache.as_str()), (st, cc), "{class} {path}");
+        // Never shared with another caller.
+        if cc == "no-store" && auth.is_some() {
+            assert!(
+                r.vary.contains("Authorization"),
+                "{class} {path}: {}",
+                r.vary
+            );
+        }
+    }
+    // A token given back is the caller's own.
+    let r = cache_class_get(&s, "/cn/v2/users/authenticate", token, None);
+    assert_eq!(r.body, tok);
+}
+
 /// A by-hash name is served for the indexes of the version it is asked
 /// of only: once a new version replaces an index, its old by-hash name
 /// is not found, as Debian's archive answers after its retention, never

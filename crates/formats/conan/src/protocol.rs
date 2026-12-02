@@ -134,6 +134,14 @@ impl Refuse for Refusals {
     }
 }
 
+/// An answer about the caller (its token given back, its name): kept by
+/// no cache.
+fn personal(mut r: Response) -> Response {
+    let st = r.status();
+    pkgpod_proto::cache::set(r.headers_mut(), pkgpod_proto::cache::Class::Personal, st);
+    r
+}
+
 fn reply(v: Value) -> Response {
     let mut r = pkgpod_proto::reply::json(StatusCode::OK, &v);
     pkgpod_proto::cache::set(
@@ -267,21 +275,21 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             return resp;
         }
         (&Method::GET, ["v2", "users", "authenticate"]) => {
-            return match (a.caller.anonymous(), &a.token) {
+            return personal(match (a.caller.anonymous(), &a.token) {
                 (false, Some(t)) => text(StatusCode::OK, t.clone()),
                 (false, None) => text(
                     StatusCode::UNAUTHORIZED,
                     "log in with a pkgpod token as the password",
                 ),
                 (true, _) => text(StatusCode::UNAUTHORIZED, "wrong user or token"),
-            };
+            });
         }
         (&Method::GET, ["v2", "users", "check_credentials"]) => {
-            return if a.caller.anonymous() {
+            return personal(if a.caller.anonymous() {
                 text(StatusCode::UNAUTHORIZED, "not logged in")
             } else {
                 text(StatusCode::OK, a.caller.name().to_string())
-            };
+            });
         }
         _ => {}
     }
