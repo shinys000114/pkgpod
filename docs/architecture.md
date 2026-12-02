@@ -415,8 +415,7 @@ than `metadata_minutes`, with its validators, and served as it was
 while the upstream is not there). Asked again for what is kept, the
 upstream is waited for 5 s, and after it did not answer in time the
 proxy serves what it keeps without asking it for a minute: the fetch
-coordinator does this for every proxy but OCI's, and `proxy::waited`
-and `proxy::is_quiet` for an OCI proxy's tags.
+coordinator does this for every proxy.
 A **miss** records that the upstream had nothing there. A fetch is
 held to the limit the format's rules
 give (`ProxyRules::limit`: a document 256 MiB, a file 4 GiB, cargo's
@@ -428,10 +427,7 @@ it, kept nowhere. Names in `exclude` are never asked for upstream. A
 files proxy renews its files as metadata (a file server replaces files
 under the same name), lists directories from the upstream's HTML
 listings, and streams a file not kept yet to the client as the
-coordinator stores it. An OCI proxy's fetch is kept (`proxy::keep`)
-only if the proxy's upstream is still the one the fetch began with,
-under a lock that forgetting the cache for a new upstream
-(`proxy::forget_all`) holds too. In the engine, a change of a proxy's
+coordinator stores it. In the engine, a change of a proxy's
 upstream raises its `upstream_gen` in the same transaction, and each
 cache row records the fetch it came from: its
 place in order (`seq`, from `Engine::next_seq`, taken before the
@@ -447,12 +443,13 @@ is (`pkgpod_cargo::rules::config`).
 The **fetch coordinator** (`fetch/`) is what proxies ask their
 upstreams through: the proxies of npm, pypi, cargo, go and maven for
 their documents and files (a request for a file reads it to its end,
-then serves it from the store), and a files proxy for its listings and
+then serves it from the store), a files proxy for its listings and
 its files, which a request streams as they arrive (a part once its
 bytes are in; a HEAD of a file not kept asks the upstream's HEAD alone,
-and keeps nothing); OCI's still go their own way. Its backend in the
-server (`fetch/backend.rs`) keeps rows in the engine and asks through
-the Egress: one client for
+and keeps nothing), and an OCI proxy for its manifests and blobs,
+through its registry's own port (`From::Via`, below). Its backend in
+the server (`fetch/backend.rs`) keeps rows in the engine and files in
+the proxy's store, and asks a URL through the Egress: one client for
 each proxy and upstream generation, held to the reach of who set the
 upstream (`addr_trusted`: internal addresses for the upstream's own
 host only where a server admin set it, every other host a document or
@@ -505,21 +502,33 @@ it (`serving::sees_upstream`): the host index, the API's repository
 (`hidden`), the console's pages and a mirror's syncs ([Jobs](#jobs))
 ask it.
 
-An OCI proxy asks its upstream through the registry's `Upstream` port
-(`pkgpod_oci::protocol`), which the server fills with pkgpod-mirror's
-client, one for each proxy (by id) and upstream, so a Bearer token
-never goes to another upstream; a client keeps its tokens by realm and
-scope. What the port gives is one of three (`Got`): found; missing
-(`pkgpod_mirror::oci::missing`: 404 or 410, a client error whose code
-says unknown, and to a proxy that holds no credentials a 401 or 403
-that says DENIED or UNAUTHORIZED), a 404, kept as a miss for a tag
-and served while the upstream cannot be asked; or failed, logged and
-answered 502 unless a tag's manifest is kept. What the proxy could not
-store is the server's failure (500, or 507 on a full disk), and a
-manifest reference that is neither a tag nor a digest is answered 400
-before anything is sent. The port is asked for a blob of at most
-`MAX_BLOB` (16 GiB, as an upload), and the client reads a manifest up
-to 4 MiB and a token reply up to 64 KiB.
+An OCI proxy fetches through the coordinator (`Host::lookup` of its
+registry's port): a manifest by tag is a document, kept with the
+manifest at its digest in one commit; a manifest by digest and a blob
+are files, checked against their digest as they arrive; a blob not
+kept is streamed to its requests, and a HEAD of one is asked upstream
+as a HEAD and kept nowhere. Its upstream is the coordinator's
+`From::Via` port (`protocols/oci/upstream.rs`): pkgpod-mirror's async
+registry client on an Egress client at the reach of who set the
+address, logged in with the proxy's upstream secret, one for each
+proxy as its upstream generation, secret and the Egress's settings
+are, so a Bearer token (kept by realm and scope) never goes to another
+upstream. A Basic secret goes to a token realm only of the registry's
+own registrable domain (`pkgpod_mirror::oci::realm_takes_credentials`,
+by the public suffix list compiled in, crate `psl`), never from https
+to http. The port says what the registry said as the coordinator reads
+it: missing (`pkgpod_mirror::oci::missing`: 404 or 410, a client error
+whose code says unknown, and to a proxy that holds no secret a 401 or
+403 that says DENIED or UNAUTHORIZED; a HEAD's error is read from a
+GET, as a HEAD has no body) is a 404, kept as a miss, and a tag's miss
+is still a 404 while the upstream cannot be asked; another error is
+its status, a failure, logged and answered 502 unless a tag's manifest
+is kept. What the proxy could not store is the server's failure (500,
+or 507 on a full disk), and a manifest reference that is neither a tag
+nor a digest is answered 400 before anything is sent. A blob is
+fetched up to `MAX_BLOB` (16 GiB, as an upload), a manifest up to 4
+MiB, a token reply up to 64 KiB. An import asks the same client
+through a blocking wrapper (`pkgpod_mirror::oci::Blocking`).
 
 ## Group repositories
 

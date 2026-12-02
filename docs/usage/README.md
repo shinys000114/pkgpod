@@ -239,7 +239,9 @@ kept, unused). It is sealed in the database with the server's key,
 `<data_dir>/secrets.key`, and goes with its repository. A proxy sends
 it with what it asks its upstream's origin, and to no other: not with
 a tarball its packument names at another host, nor past a redirect to
-another origin. OCI proxies do not send it yet.
+another origin. An OCI proxy logs in to its registry with it, a Basic
+secret also to a token realm of the registry's own domain
+([OCI](oci.md#proxies)).
 
 ```sh
 pkgpod repo secret npm-private set basic --user ci       # asks for the password

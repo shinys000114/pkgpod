@@ -169,6 +169,30 @@ upstream. A manifest is read up to 4 MiB, a blob (a layer) up to
 import's too) from a reply of up to 64 KiB: what is larger is read no
 further, and is a failure (502).
 
+Requests for the same manifest or blob share one fetch, which goes on
+when they leave. A layer not kept yet is sent to the client as it
+arrives, while it is kept; a HEAD of one asks the upstream for its
+HEAD alone, and keeps nothing.
+
+A proxy of a private registry logs in with its upstream secret, for
+the registry's origin (see [Repositories](README.md#repositories)):
+
+```sh
+pkgpod repo secret ghcr set basic --user ci       # asks for the password or token
+```
+
+A Bearer secret is sent to the registry. A Basic one is sent to the
+registry where it asks for Basic, and to the token realm its 401 names
+only where that realm is of the registry's own registrable domain, by
+the public suffix list (Docker Hub's `auth.docker.io` for
+`registry-1.docker.io`, ghcr.io's own), and never from an https
+registry to an http realm. A realm elsewhere (nvcr.io's
+`authn.nvidia.com`) is asked for an anonymous token: public images
+pull, private ones do not. A proxy's tokens are kept for its upstream
+and secret as they are: a new upstream or a new secret starts with
+none. To a proxy that holds a secret, a 401 or 403 is a refusal of its
+credentials (502), not that the image is not there.
+
 ## Groups
 
 A group reads its members in order: for each image, the first member
