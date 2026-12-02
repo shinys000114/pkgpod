@@ -773,7 +773,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     // And the failed logins (a burst cut by the stop among them).
     failed.abort();
     let app2 = app.clone();
-    let _ = tokio::task::spawn_blocking(move || app2.auth.flush_failed()).await;
+    let _ = tokio::task::spawn_blocking(move || app2.auth.end_failed()).await;
     drop(lock);
     match drained {
         Ok(r) => r.unwrap_or_else(|e| Err(e.to_string())),

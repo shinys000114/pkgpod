@@ -245,7 +245,11 @@ pub struct Auth {
 }
 
 /// Failed logins by (user, who, where), each counted in an audit row.
-type Failed = HashMap<(String, &'static str, &'static str), Failures>;
+type Failed = HashMap<FailedKey, Failures>;
+
+/// Whose failed logins a row counts, and where: the user (empty for
+/// unknown users and tokens, which `who` names), who, where.
+type FailedKey = (String, &'static str, &'static str);
 
 /// Failed logins of a user (or of unknown users, or of tokens) at one
 /// place.
@@ -278,6 +282,18 @@ fn failed_detail(who: &str, surface: &str, n: u64) -> String {
     } else {
         format!("{surface}, {n} {times}, {who}")
     }
+}
+
+/// Logs an audit row the database did not take (`e`): `actor` did
+/// `action` to `target`, with `detail`.
+fn not_in_log(actor: &str, action: &str, target: &str, detail: &str, e: &dyn std::fmt::Display) {
+    // An empty target (the server's) or detail leaves no gap.
+    let sp = |s: &str| if s.is_empty() { "" } else { " " };
+    tracing::warn!(
+        "not in the audit log: {actor} {action}{}{target}: {detail}{}({e})",
+        sp(target),
+        sp(detail)
+    );
 }
 
 /// Writes the failed-login counts held back every
@@ -557,7 +573,9 @@ impl Auth {
     /// Counts a failed login in its audit row. A count held back is
     /// written with the next failure, of anyone, [`FAILED_WRITE_SECS`]
     /// later, or by [`Auth::flush_failed`]: a burst that stops is still
-    /// counted whole.
+    /// counted whole. A row or a count the database does not take is in
+    /// the server's log instead, as [`Auth::audit`]'s rows are, when it
+    /// is let go: none is dropped unsaid.
     fn count_failed(&self, target: String, who: &'static str, surface: &'static str, now: i64) {
         let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
         let key = (target, who, surface);
@@ -575,69 +593,99 @@ impl Auth {
             return;
         }
         if failed.len() >= 1024 {
-            self.write_held(&mut failed, now, true);
-            failed.clear();
+            self.let_all_go(&mut failed, now);
         }
         log_tokens(who, surface, 1);
+        let detail = failed_detail(who, surface, 1);
         let id = self.db.write(|tx| {
             tx.execute(
                 "INSERT INTO audit (time, actor, action, target, detail) VALUES (?1, 'anonymous', 'login failed', ?2, ?3)",
-                params![now, key.0, failed_detail(who, surface, 1)],
+                params![now, key.0, detail],
             )?;
             Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
         });
-        if let Ok(id) = id {
-            failed.insert(
-                key,
-                Failures {
-                    id,
-                    first: now,
-                    n: 1,
-                    shown: 1,
-                    written: now,
-                },
-            );
+        match id {
+            Ok(id) => {
+                failed.insert(
+                    key,
+                    Failures {
+                        id,
+                        first: now,
+                        n: 1,
+                        shown: 1,
+                        written: now,
+                    },
+                );
+            }
+            // No row to count in: the next failure tries again.
+            Err(e) => not_in_log("anonymous", "login failed", &key.0, &detail, &e),
         }
     }
 
     /// Writes the failed-login counts held back, so none waits for a
-    /// later failure; the server does every [`FAILED_WRITE_SECS`] and
-    /// when it stops.
+    /// later failure; the server does every [`FAILED_WRITE_SECS`]. A
+    /// write that fails is tried again the next time.
     pub fn flush_failed(&self) {
         let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
         self.write_held(&mut failed, now(), true);
     }
 
+    /// Writes the failed-login counts held back a last time and lets
+    /// them go, as the server stops: one the database does not take is
+    /// logged.
+    pub fn end_failed(&self) {
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        self.let_all_go(&mut failed, now());
+    }
+
     /// Writes the counts of the first ten failures of a row, those last
-    /// written [`FAILED_WRITE_SECS`] ago or more, or `all`; rows past
-    /// their [`FAILED_ROW_SECS`] are written and let go.
+    /// written [`FAILED_WRITE_SECS`] ago or more, or `all` (a write that
+    /// fails is tried again later); rows past their [`FAILED_ROW_SECS`]
+    /// are written a last time and let go ([`Auth::let_go`]).
     fn write_held(&self, failed: &mut Failed, now: i64, all: bool) {
-        failed.retain(|&(_, who, surface), f| {
+        failed.retain(|key, f| {
             let done = f.first <= now - FAILED_ROW_SECS;
-            if all || done || f.n <= 10 || f.written <= now - FAILED_WRITE_SECS {
-                self.write_failed(who, surface, f, now);
+            if done {
+                self.let_go(key, f, now);
+            } else if all || f.n <= 10 || f.written <= now - FAILED_WRITE_SECS {
+                let _ = self.write_failed(key, f, now);
             }
             !done
         });
     }
 
-    /// Writes the count of `f` to its audit row, when the row says less.
-    fn write_failed(&self, who: &str, surface: &str, f: &mut Failures, now: i64) {
-        if f.shown == f.n {
-            return;
+    /// Lets every row of `failed` go, each written a last time.
+    fn let_all_go(&self, failed: &mut Failed, now: i64) {
+        for (key, mut f) in failed.drain() {
+            self.let_go(&key, &mut f, now);
         }
+    }
+
+    /// Writes the count of `f` a last time, as its row is let go: one the
+    /// database does not take is in the server's log instead.
+    fn let_go(&self, key: &FailedKey, f: &mut Failures, now: i64) {
+        if let Err(e) = self.write_failed(key, f, now) {
+            let detail = failed_detail(key.1, key.2, f.n);
+            not_in_log("anonymous", "login failed", &key.0, &detail, &e);
+        }
+    }
+
+    /// Writes the count of `f` to its audit row, when the row says less.
+    fn write_failed(&self, key: &FailedKey, f: &mut Failures, now: i64) -> rusqlite::Result<()> {
+        if f.shown == f.n {
+            return Ok(());
+        }
+        let (_, who, surface) = *key;
         log_tokens(who, surface, f.n);
         let detail = failed_detail(who, surface, f.n);
-        let w = self.db.write(|tx| {
+        self.db.write(|tx| {
             tx.execute(
                 "UPDATE audit SET detail = ?1 WHERE id = ?2",
                 params![detail, f.id],
             )
-        });
-        // A write that failed is tried again.
-        if w.is_ok() {
-            (f.shown, f.written) = (f.n, now);
-        }
+        })?;
+        (f.shown, f.written) = (f.n, now);
+        Ok(())
     }
 
     /// A token given as a password, with the user name its client sent.
@@ -1068,13 +1116,7 @@ impl Auth {
             )
         });
         if let Err(e) = wrote {
-            // An empty target (the server's) or detail leaves no gap.
-            let sp = |s: &str| if s.is_empty() { "" } else { " " };
-            tracing::warn!(
-                "not in the audit log: {actor} {action}{}{target}: {detail}{}({e})",
-                sp(target),
-                sp(detail)
-            );
+            not_in_log(actor, action, target, detail, &e);
         }
     }
 
@@ -1440,6 +1482,132 @@ mod tests {
         assert_eq!(rows(), ["api, 19 times, tokens"]);
         assert!(a.token_at("pkgpod_not-a-token", "serving").is_none());
         assert_eq!(rows(), ["serving, 1 time, tokens", "api, 19 times, tokens"]);
+    }
+
+    /// A failed-login row or count the database does not take is kept
+    /// to be written again, or in the server's log once it is let go,
+    /// worded as [`Auth::audit`]'s: a first failure's row, the count of a
+    /// row past its hour, those of the rows let go when they are 1024,
+    /// those left when the server stops. None is dropped unsaid.
+    #[test]
+    fn login_rows_kept() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let (_d, a) = auth();
+        // The database refuses `what` (INSERT, UPDATE) on the audit log.
+        let refuse = |what: &str, on: bool| {
+            let sql = if on {
+                format!(
+                    "CREATE TRIGGER no_{what} BEFORE {what} ON audit
+                     BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
+                )
+            } else {
+                format!("DROP TRIGGER no_{what}")
+            };
+            a.db.write(|tx| tx.execute_batch(&sql)).unwrap();
+        };
+        let rows = || -> Vec<String> {
+            a.audit_log(10)
+                .unwrap()
+                .iter()
+                .map(|r| format!("{} {}", r["target"], r["detail"]))
+                .collect()
+        };
+        let w = crate::serving::proxy::tests::Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        let logged = || {
+            let mut l = std::mem::take(&mut *w.0.lock().unwrap());
+            l.sort();
+            l
+        };
+        let full = "(database or disk is full)";
+        let t = now();
+        let later = t + FAILED_ROW_SECS + 1;
+        // A first failure's row: logged, the next failure tries again.
+        refuse("INSERT", true);
+        // Tracing keeps a callsite's interest from its first use: used
+        // once, then its interest made again here, it is logged.
+        a.count_failed("dev".into(), "", "api", t);
+        tracing::callsite::rebuild_interest_cache();
+        logged();
+        a.count_failed("dev".into(), "", "api", t);
+        a.count_failed(String::new(), "unknown users", "api", t);
+        assert_eq!(
+            logged(),
+            [
+                format!("not in the audit log: anonymous login failed dev: api, 1 time {full}"),
+                format!(
+                    "not in the audit log: anonymous login failed: api, 1 time, unknown users {full}"
+                ),
+            ]
+        );
+        assert!(rows().is_empty());
+        assert!(a.failed.lock().unwrap().is_empty());
+        refuse("INSERT", false);
+        // A count not written is kept and written again; let go past its
+        // hour, it is logged.
+        a.count_failed("dev".into(), "", "api", t);
+        refuse("UPDATE", true);
+        a.count_failed("dev".into(), "", "api", t);
+        a.flush_failed();
+        assert_eq!(logged(), Vec::<String>::new(), "kept, not let go");
+        assert_eq!(rows(), [r#""dev" "api, 1 time""#]);
+        refuse("UPDATE", false);
+        a.flush_failed();
+        assert_eq!(rows(), [r#""dev" "api, 2 times""#]);
+        refuse("UPDATE", true);
+        a.count_failed("dev".into(), "", "api", t);
+        a.count_failed("ops".into(), "", "api", later);
+        assert_eq!(
+            logged(),
+            [format!(
+                "not in the audit log: anonymous login failed dev: api, 3 times {full}"
+            )]
+        );
+        assert_eq!(
+            rows(),
+            [r#""ops" "api, 1 time""#, r#""dev" "api, 2 times""#]
+        );
+        // At 1024 rows every one is let go: those not written are logged.
+        a.count_failed("ops".into(), "", "api", later);
+        {
+            let mut failed = a.failed.lock().unwrap();
+            for i in failed.len()..1024 {
+                let f = Failures {
+                    id: 0,
+                    first: later,
+                    n: 1,
+                    shown: 1,
+                    written: later,
+                };
+                failed.insert((format!("u{i}"), "", "api"), f);
+            }
+        }
+        a.count_failed("qa".into(), "", "api", later);
+        assert_eq!(
+            logged(),
+            [format!(
+                "not in the audit log: anonymous login failed ops: api, 2 times {full}"
+            )]
+        );
+        assert_eq!(a.failed.lock().unwrap().len(), 1);
+        // So are those left when the server stops.
+        a.count_failed("qa".into(), "", "api", later);
+        a.end_failed();
+        assert_eq!(
+            logged(),
+            [format!(
+                "not in the audit log: anonymous login failed qa: api, 2 times {full}"
+            )]
+        );
+        assert!(a.failed.lock().unwrap().is_empty());
+        assert_eq!(
+            rows(),
+            [
+                r#""qa" "api, 1 time""#,
+                r#""ops" "api, 1 time""#,
+                r#""dev" "api, 2 times""#
+            ]
+        );
     }
 
     /// An audit row the database does not take (busy, disk full) is in

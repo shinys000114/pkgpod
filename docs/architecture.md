@@ -491,7 +491,13 @@ console, the API, the CLI and every client.
   headers alike: to a request with credentials (Authorization, a
   NuGet key) it says `Vary` on them as a private repository's does.
 
-Changes are written to the `audit` table.
+Changes are written to the `audit` table. Failed logins are counted
+in one row per user (unknown users share one, tokens another) and
+place for an hour, the count written now and then. A row or a count
+the database does not take (busy, disk full) is in the server's log
+instead, `not in the audit log: ...`: a failed login's count once its
+row is let go (its hour over, 1024 rows held, the server stopping),
+retried until then.
 
 ## Garbage collection and check
 
