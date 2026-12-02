@@ -61,13 +61,33 @@ pub(crate) struct Server {
     pub(crate) serve_port: u16,
 }
 
+/// What a test server's `upstream_allow` holds: every upstream of a
+/// test is on the loopback, which only a server admin's address reaches
+/// otherwise.
+pub(crate) const TEST_ALLOW: &str = "127.0.0.1, ::1";
+
 impl Server {
+    /// A server whose `upstream_allow` is [`TEST_ALLOW`].
     pub(crate) fn start() -> Server {
         Server::start_serving_on(free_port())
     }
 
     /// [`Server::start`] with the serving listener on `sport`.
     pub(crate) fn start_serving_on(sport: u16) -> Server {
+        let s = Server::start_new(sport);
+        s.cli(&["settings", "--upstream-allow", TEST_ALLOW])
+            .unwrap();
+        s
+    }
+
+    /// A server as a new one is: nothing in `upstream_allow`, so what a
+    /// fetch reaches is decided by who set the address alone.
+    pub(crate) fn start_without_allow() -> Server {
+        Server::start_new(free_port())
+    }
+
+    /// A new server, logged in to, its serving listener on `sport`.
+    fn start_new(sport: u16) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let mport = free_port();
         let cfg = dir.path().join("pkgpod.toml");

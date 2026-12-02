@@ -12,6 +12,78 @@ use serde_json::{Value, json};
 
 use crate::common::*;
 
+/// What fetches from elsewhere may reach (`upstream_allow`) and the
+/// proxy they go through (`egress_proxy`) are server settings. A new
+/// server has neither, a test server the loopback allowed. A server
+/// admin sets them, shown in their normal form as they are fetched by;
+/// a call with a value refused changes nothing and names no password;
+/// others may not set them; they are kept over a restart; "" clears
+/// them.
+#[test]
+fn egress_settings_are_server_admins_and_kept() {
+    let egress = |s: &Server| {
+        let v = s.json(&["settings"]);
+        (v["upstream_allow"].clone(), v["egress_proxy"].clone())
+    };
+    let new = Server::start_without_allow();
+    assert_eq!(egress(&new), (json!([]), Value::Null));
+    drop(new);
+    let mut s = Server::start();
+    assert_eq!(egress(&s), (json!(["127.0.0.1", "::1"]), Value::Null));
+
+    let set = [
+        "settings",
+        "--upstream-allow",
+        "10.20.0.0/16, Mirror.LAN., *.corp.example",
+        "--egress-proxy",
+        "HTTP://Proxy.LAN:3128",
+    ];
+    let out = s.cli(&set).unwrap();
+    let shown = out.contains("upstream_allow = mirror.lan, *.corp.example, 10.20.0.0/16\n")
+        && out.contains("egress_proxy = http://proxy.lan:3128/\n");
+    assert!(shown, "{out}");
+    let want = (
+        json!(["mirror.lan", "*.corp.example", "10.20.0.0/16"]),
+        json!("http://proxy.lan:3128/"),
+    );
+    assert_eq!(egress(&s), want);
+    let rows = audited_rows(&s, "", "settings");
+    let audited = rows.contains(&"upstream_allow=mirror.lan, *.corp.example, 10.20.0.0/16".into())
+        && rows.contains(&"egress_proxy=http://proxy.lan:3128/".into());
+    assert!(audited, "{rows:?}");
+
+    for (flag, bad) in [
+        ("--upstream-allow", "10.0.0.1/8"),
+        ("--upstream-allow", "http://mirror.lan/"),
+        ("--egress-proxy", "socks5://proxy.lan:1080"),
+        ("--egress-proxy", "http://proxy.lan:3128/path/"),
+        ("--egress-proxy", "http://user:secret@proxy.lan:3128"),
+    ] {
+        let e = s
+            .cli(&["settings", "--jobs-days", "5", flag, bad])
+            .unwrap_err();
+        let named = e.contains(&flag[2..].replace('-', "_"));
+        assert!(named && !e.contains("secret"), "{bad}: {e}");
+    }
+    assert_eq!(egress(&s), want);
+    assert_ne!(s.json(&["settings"])["jobs_days"], 5);
+
+    add_users(&s, &["ann"]);
+    let ann = As::User("ann", "ann-password");
+    let body = json!({"upstream_allow": ["0.0.0.0/0"], "egress_proxy": ""});
+    let (st, v, _) = call(&s, Method::PATCH, "/api/v1/settings", ann, body);
+    assert_eq!(st, 403, "{v}");
+
+    s.restart();
+    assert_eq!(egress(&s), want);
+    let out = s
+        .cli(&["settings", "--upstream-allow", "", "--egress-proxy", ""])
+        .unwrap();
+    let cleared = out.contains("upstream_allow = \n") && out.contains("egress_proxy = \n");
+    assert!(cleared, "{out}");
+    assert_eq!(egress(&s), (json!([]), Value::Null));
+}
+
 /// What would break something is refused, or done whole: a signing key
 /// replaced or deleted while repositories use it, settings changed in
 /// part, a listener on an address in use. A change taken back, or one
@@ -540,6 +612,11 @@ fn openapi_describes_what_the_api_sends() {
     let days = json!({"downloads_days": 400});
     let st = a.ok("patch", "/api/v1/settings", Some(days), 200);
     assert_eq!(st["downloads_days"], 400, "{st}");
+    let proxy = json!({"egress_proxy": "http://proxy.lan:3128"});
+    let st = a.ok("patch", "/api/v1/settings", Some(proxy), 200);
+    assert_eq!(st["egress_proxy"], "http://proxy.lan:3128/", "{st}");
+    let none = json!({"egress_proxy": ""});
+    a.ok("patch", "/api/v1/settings", Some(none), 200);
     if have("dpkg-deb") {
         assert!(len(&packages) > 0 && len(&found) > 0, "{packages} {found}");
     }
