@@ -1566,6 +1566,18 @@ impl Server {
         }
     }
 
+    /// Writes `content` to `file` in the test's directory and uploads it
+    /// with `pkgpod upload <repo> <file> <flags>`, `to` being the
+    /// repository and its flags: the output.
+    #[track_caller]
+    pub(crate) fn upload_text(&self, file: &str, content: &str, to: &str) -> String {
+        let path = self.dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        let (repo, flags) = to.split_once(' ').unwrap_or((to, ""));
+        self.pkgpod(&format!("upload {repo} {} {flags}", path.display()))
+    }
+
     /// `pkgpod token create <spec>`: the token made.
     #[track_caller]
     pub(crate) fn add_token(&self, spec: &str) -> String {
@@ -1573,4 +1585,66 @@ impl Server {
             .trim()
             .to_string()
     }
+}
+
+/// A console session (see [`console_login`]): its requests carry the
+/// session's cookie, and its changes the CSRF token too.
+pub(crate) struct Console<'a> {
+    pub(crate) s: &'a Server,
+    pub(crate) c: reqwest::blocking::Client,
+    pub(crate) sid: String,
+    pub(crate) csrf: String,
+}
+
+impl<'a> Console<'a> {
+    /// A session of `user`, added as a server admin with the password
+    /// `{user}-password`.
+    pub(crate) fn admin(s: &'a Server, user: &str) -> Console<'a> {
+        let (c, sid, csrf) = console_session(s, user, &format!("{user}-password"));
+        Console { s, c, sid, csrf }
+    }
+
+    /// A session of `user`, there already, logged in with `password`.
+    pub(crate) fn login(s: &'a Server, user: &str, password: &str) -> Console<'a> {
+        let (c, sid, csrf) = console_login(s, user, password);
+        Console { s, c, sid, csrf }
+    }
+
+    /// A GET of the console's `path`.
+    pub(crate) fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+        let r = self.c.get(format!("{}{path}", self.s.api));
+        r.header("cookie", format!("pkgpod_session={}", self.sid))
+    }
+
+    /// A POST to the console's `path`, with the CSRF token.
+    pub(crate) fn post(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+        let r = self.c.post(format!("{}{path}", self.s.api));
+        let r = r.header("cookie", format!("pkgpod_session={}", self.sid));
+        r.header("x-csrf-token", &self.csrf)
+    }
+
+    /// The page at `path`.
+    pub(crate) fn text(&self, path: &str) -> String {
+        self.get(path).send().unwrap().text().unwrap()
+    }
+
+    /// The answer to `form` posted to `path`.
+    pub(crate) fn send(&self, path: &str, form: &[(&str, &str)]) -> String {
+        self.post(path).form(form).send().unwrap().text().unwrap()
+    }
+}
+
+/// A PUT of `body` to `url`, as `auth` (user, password) if given: its
+/// status and answer.
+pub(crate) fn put_as(
+    url: &str,
+    auth: Option<(&str, &str)>,
+    body: impl Into<reqwest::blocking::Body>,
+) -> (u16, String) {
+    let mut r = reqwest::blocking::Client::new().put(url).body(body);
+    if let Some((u, p)) = auth {
+        r = r.basic_auth(u, Some(p));
+    }
+    let r = r.send().unwrap();
+    (r.status().as_u16(), r.text().unwrap_or_default())
 }
