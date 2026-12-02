@@ -694,6 +694,46 @@ fn jobs_d9_key_default_republishes_what_signs_with_the_default() {
     assert_eq!(s.json(&["versions", "own"]).as_array().unwrap().len(), own);
 }
 
+/// The server's RSA key (apk) and usign key (ipk) made anew, the old
+/// files moved aside as the docs say: as it starts, the server publishes
+/// every apk and ipk repository again, signed with the new keys, whose
+/// public files are served beside them.
+#[test]
+fn jobs_d9_new_rsa_and_usign_keys_republish_apk_and_ipk() {
+    let mut s = Server::start();
+    s.add_repo("alp apk visibility=public");
+    s.add_repo("ipks ipk visibility=public");
+    let apk = pkgpod_apk::testutil::make_apk("hello", "1.0-r0", "x86_64", ("usr/bin/hello", b"hi"));
+    let apk_file = s.dir.path().join("hello-1.0-r0.apk");
+    std::fs::write(&apk_file, apk).unwrap();
+    s.pkgpod(&format!("upload alp {}", apk_file.display()));
+    let control = "Package: hello\nVersion: 1.0.0-1\nArchitecture: all\nDescription: hello\n";
+    let ipk = pkgpod_ipk::make_ipk(control, &[("./usr/share/hello/msg", b"hello")]);
+    let ipk_file = s.dir.path().join("hello_1.0.0-1_all.ipk");
+    std::fs::write(&ipk_file, ipk).unwrap();
+    s.pkgpod(&format!("upload ipks {} -s feed=main", ipk_file.display()));
+    let usign = |s: &Server| get(&s.url("/ipks/key.pub"), None).1;
+    let (rsa_before, usign_before) = (rsa_key(&s.url("/alp/")), usign(&s));
+    // Known to the server as what they were last signed with.
+    s.restart();
+    republished(&s, "alp", 1);
+    republished(&s, "ipks", 1);
+    let rsa = s.dir.path().join("data/rsa");
+    for f in ["server.rsa", "server.usign"] {
+        std::fs::rename(rsa.join(f), rsa.join(format!("{f}.old"))).unwrap();
+    }
+    s.restart();
+    for r in ["alp", "ipks"] {
+        let jobs = republished(&s, r, 2);
+        assert_eq!(jobs[0]["state"], "ok", "{jobs:?}");
+        assert!(jobs[0]["summary"].as_str().unwrap().starts_with("version "));
+    }
+    let rsa_after = rsa_key(&s.url("/alp/"));
+    assert_ne!(rsa_after.0, rsa_before.0);
+    assert_ne!(rsa_after.1, rsa_before.1);
+    assert_ne!(usign(&s), usign_before);
+}
+
 /// Sets whether `repo`'s address counts as a server admin's (what a
 /// patch by one or by a repository admin leaves).
 fn trusted(s: &Server, repo: &str, yes: bool) {
