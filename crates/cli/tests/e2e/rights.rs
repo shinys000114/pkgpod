@@ -919,8 +919,7 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
     assert_eq!(from(Method::GET, evil, None), 200);
 
     // Tokens: a limited one neither lists nor deletes its user's others;
-    // none makes a token that outlives it, nor one named as trust rules
-    // name theirs.
+    // none makes a token that outlives it.
     let mk = |who: As, body: Value| {
         let (st, v, _) = call(&s, Method::POST, "/api/v1/tokens", who, body);
         assert_eq!(st, 201, "{v}");
@@ -948,16 +947,6 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
         let v = mk(short_tok, body);
         let within = v["info"]["expires"].as_i64().is_some_and(|e| e <= until);
         assert!(within, "{v}");
-    }
-    for name in ["trust:mine x", "Trust:mine"] {
-        let (code, v, _) = call(
-            &s,
-            Method::POST,
-            "/api/v1/tokens",
-            bob,
-            json!({"name": name}),
-        );
-        assert_eq!(code, 400, "{name}: {v}");
     }
     // A password that reads as a token is refused.
     let e = s
@@ -1192,6 +1181,51 @@ fn schema_tokens_are_rows_of_their_kind_and_role() {
             row("ci", "trust", Some(rule), "write"),
         ]
     );
+}
+
+/// A trust rule's tokens are those of its row, whatever their names: an
+/// edit of the rule (which keeps its id) and its removal take them, and
+/// a user's own token named as a rule's tokens are shown stays.
+#[test]
+fn tokens_editing_a_trust_rule_drops_its_tokens_alone() {
+    let s = Server::start();
+    cli_ok(&s, "repo create out -f files");
+    add_users(&s, &["ci"]);
+    cli_ok(&s, "grant set out user:ci write");
+    let (issuer, iss) = trust_rule(&s, "rel", "--user ci --repos out");
+    let ci = As::User("ci", "ci-password");
+    let body = json!({"name": "trust:rel mine", "role": "write"});
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/tokens", ci, body);
+    assert_eq!(st, 201, "{v}");
+    let own = v["token"].as_str().unwrap().to_string();
+    let given = |jti: &str| {
+        let (st, v) = exchange(&s, &iss.token(ci_claims(jti)));
+        assert_eq!(st, 200, "{v}");
+        v["token"].as_str().unwrap().to_string()
+    };
+    let t = given("one");
+    assert!(tokens_work(&s, &t) && tokens_work(&s, &own));
+    // Edited: the same id, its tokens gone.
+    let id = |s: &Server| -> i64 {
+        let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        c.query_row("SELECT id FROM trust_rules WHERE name = 'rel'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let before = id(&s);
+    let add = format!("trust add rel --issuer {issuer} --claim repository=org/app");
+    cli_ok(&s, &format!("{add} --user ci --repos out --minutes 5"));
+    assert_eq!(id(&s), before);
+    assert!(!tokens_work(&s, &t));
+    assert!(tokens_work(&s, &own));
+    // Removed: the same.
+    let t = given("two");
+    assert!(tokens_work(&s, &t));
+    cli_ok(&s, "trust remove rel");
+    assert!(!tokens_work(&s, &t));
+    assert!(tokens_work(&s, &own));
 }
 
 /// `pkgpod login -u <user>` with the password `<user>-password` and

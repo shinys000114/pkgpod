@@ -769,20 +769,25 @@ impl Auth {
     pub fn token(&self, token: &str) -> Option<Caller> {
         let h = sha(token);
         let t = now();
-        type Row = (User, String, String, Option<i64>, i64, Option<i64>);
+        type Row = (User, String, String, Option<i64>, i64, Option<i64>, bool);
         let found: Option<Row> = self
             .db
             .read(|c| {
                 c.query_row(
-                    "SELECT u.id, u.name, u.admin, u.disabled, u.created, t.repos, t.role, t.expires, t.id, t.used
+                    "SELECT u.id, u.name, u.admin, u.disabled, u.created, t.repos, t.role, t.expires, t.id, t.used,
+                            t.kind = 'trust'
                      FROM tokens t JOIN users u ON u.id = t.user WHERE t.hash = ?1",
                     [&h],
-                    |r| Ok((row_user(r)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+                    |r| {
+                        let t = (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?);
+                        Ok((row_user(r)?, t.0, t.1, t.2, t.3, t.4, r.get(10)?))
+                    },
                 )
                 .optional()
             })
             .ok()?;
-        let Some((user, repos, role, expires, id, used)) = found else {
+        // `exchanged`: a trust rule gave it, for a CI's OIDC token.
+        let Some((user, repos, role, expires, id, used, exchanged)) = found else {
             return self.publisher_token(&h, t);
         };
         if user.disabled || expires.is_some_and(|e| e <= t) {
@@ -804,16 +809,6 @@ impl Auth {
                 tx.execute("UPDATE tokens SET used = ?1 WHERE id = ?2", params![t, id])
             });
         }
-        let exchanged = self
-            .db
-            .read(|c| {
-                c.query_row(
-                    "SELECT name LIKE 'trust:%' FROM tokens WHERE id = ?1",
-                    [id],
-                    |r| r.get::<_, bool>(0),
-                )
-            })
-            .unwrap_or(false);
         Some(Caller {
             user: Some(user),
             scope: Some(Scope {

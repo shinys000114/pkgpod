@@ -2241,17 +2241,6 @@ pub(crate) async fn token_create(
     Json(req): Json<TokenReq>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let u = app.require_user(&c)?.clone();
-    // In any case: such tokens are told apart by a LIKE, which ignores it.
-    if req
-        .name
-        .trim()
-        .get(..6)
-        .is_some_and(|p| p.eq_ignore_ascii_case("trust:"))
-    {
-        return Err(Error::Invalid(
-            "names beginning with trust: are those of the tokens trust rules give".into(),
-        ));
-    }
     // A token cannot do more than the one that made it, nor last longer.
     if let Some(s) = &c.scope {
         if s.exchanged {

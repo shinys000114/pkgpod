@@ -256,11 +256,14 @@ pub fn put_rule(app: &App, mut r: Rule) -> Result<Rule> {
     };
     let now = pkgpod_base::now();
     app.db.write(|tx| {
-        tx.execute(
+        // An edit keeps the rule's id: its tokens are not deleted with
+        // it, as they are when it is removed.
+        let id: i64 = tx.query_row(
             "INSERT INTO trust_rules (name, issuer, audience, claims, user, repos, write, minutes, created)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(name) DO UPDATE SET issuer = ?2, audience = ?3, claims = ?4, user = ?5,
-               repos = ?6, write = ?7, minutes = ?8",
+               repos = ?6, write = ?7, minutes = ?8
+             RETURNING id",
             params![
                 r.name,
                 r.issuer,
@@ -272,16 +275,12 @@ pub fn put_rule(app: &App, mut r: Rule) -> Result<Rule> {
                 r.minutes,
                 now
             ],
-        )
-    })?;
-    // Tokens it gave under what it said before go: a rule saved again
-    // gives new ones under what it says now.
-    app.db.write(|tx| {
-        tx.execute(
-            "DELETE FROM publish_tokens WHERE rule = (SELECT id FROM trust_rules WHERE name = ?1)",
-            [&r.name],
+            |row| row.get(0),
         )?;
-        drop_user_tokens(tx, &r.name)
+        // Tokens it gave under what it said before go with the change:
+        // a rule saved again gives new ones under what it says now.
+        tx.execute("DELETE FROM publish_tokens WHERE rule = ?1", [id])?;
+        tx.execute("DELETE FROM tokens WHERE rule = ?1", [id])
     })?;
     rules(app)?
         .into_iter()
@@ -312,34 +311,22 @@ pub fn forget_repo(app: &App, repo: &str) -> Result<()> {
     Ok(())
 }
 
+/// Removes a rule; the tokens it gave go with it (the tables' cascade).
 pub fn remove_rule(app: &App, name: &str) -> Result<()> {
-    let n = app.db.write(|tx| {
-        let n = tx.execute("DELETE FROM trust_rules WHERE name = ?1", [name])?;
-        if n > 0 {
-            drop_user_tokens(tx, name)?;
-        }
-        Ok::<_, rusqlite::Error>(n)
-    })?;
+    let n = app
+        .db
+        .write(|tx| tx.execute("DELETE FROM trust_rules WHERE name = ?1", [name]))?;
     if n == 0 {
         return Err(Error::NotFound(format!("no trust rule {name:?}")));
     }
     Ok(())
 }
 
-/// The name of the tokens of a user that `rule` gives, before the CI's
-/// claims (no other token may begin with `trust:`).
+/// The name the tokens of a user that `rule` gives are shown by, before
+/// the CI's claims: a label only (the rule they go with is their row's
+/// `rule`).
 fn token_name(rule: &str) -> String {
     format!("trust:{rule}")
-}
-
-/// Deletes the tokens of a user that `rule` gave (a publisher token is
-/// checked against its rule when used; these are not).
-fn drop_user_tokens(tx: &rusqlite::Transaction, rule: &str) -> rusqlite::Result<usize> {
-    let name = token_name(rule);
-    tx.execute(
-        "DELETE FROM tokens WHERE name = ?1 OR substr(name, 1, length(?2)) = ?2",
-        params![name, format!("{name} ")],
-    )
 }
 
 // ---- tokens ----
@@ -744,8 +731,7 @@ pub async fn exchange(app: &Arc<App>, jwt: &str, rule: Option<&str>) -> Result<V
 fn give(app: &App, r: &Rule, who: &str) -> Result<(String, Option<i64>)> {
     let now = pkgpod_base::now();
     let expires = now + r.minutes * 60;
-    // The claims cut to fit, never the rule's name its tokens are
-    // found by.
+    // The claims cut to fit, never the rule's name it is shown by.
     let mut name = format!("{} ", token_name(&r.name));
     let mut end = who.len().min(200usize.saturating_sub(name.len()));
     while !who.is_char_boundary(end) {
@@ -755,7 +741,7 @@ fn give(app: &App, r: &Rule, who: &str) -> Result<(String, Option<i64>)> {
     let token = app.db.write(|tx| {
         // Old exchanged tokens go: one is made for every CI run.
         tx.execute(
-            "DELETE FROM tokens WHERE name LIKE 'trust:%' AND expires IS NOT NULL AND expires < ?1",
+            "DELETE FROM tokens WHERE kind = 'trust' AND expires < ?1",
             [now - 86400],
         )?;
         // The rule read again where its token is made: one changed or
