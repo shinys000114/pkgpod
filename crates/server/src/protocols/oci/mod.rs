@@ -514,8 +514,8 @@ mod tests {
 
     /// A proxy's upstream client, its tokens with it, is one for the
     /// proxy and its upstream as it is: asked again, the same; for
-    /// another proxy, or once the upstream changed (its generation),
-    /// another (A20).
+    /// another proxy, or once the upstream changed (its generation) or
+    /// its secret was set, another (A20).
     #[test]
     fn oci_fetch_tokens_are_kept_per_proxy_and_generation() {
         use crate::serving::proxy::tests::app;
@@ -539,6 +539,24 @@ mod tests {
         let moved = of(a.id);
         assert_eq!(moved.0, 1);
         assert_ne!(moved.1, first.1);
-        assert_eq!(of(a.id), moved);
+        let origin = pkgpod_base::addr::Address::parse(
+            "http://127.0.0.1:8/x",
+            pkgpod_base::addr::Use::ProxyUpstream { format: "oci" },
+        )
+        .unwrap()
+        .origin()
+        .unwrap();
+        let secret = crate::auth::seal::Secret::new(
+            pkgpod_engine::secrets::SecretKind::Basic,
+            Some("hello"),
+            "acme",
+        )
+        .unwrap();
+        app.set_upstream_secret(a.id, &origin, &secret, "test")
+            .unwrap();
+        let logged_in = of(a.id);
+        assert_eq!(logged_in.0, 1);
+        assert_ne!(logged_in.1, moved.1);
+        assert_eq!(of(a.id), logged_in);
     }
 }

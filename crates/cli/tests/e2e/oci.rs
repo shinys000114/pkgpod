@@ -1958,3 +1958,78 @@ fn oci_fetch_a_head_of_a_blob_not_kept_asks_its_upstream_for_the_head() {
         .count();
     assert_eq!(gets, 1);
 }
+
+/// An OCI proxy's upstream secret (Basic) logs it in: sent to its
+/// registry's token realm where that is of the registry's own
+/// registrable domain (here its address), never to a realm elsewhere
+/// (here `localhost`, another host of the same server), which is asked
+/// for an anonymous token; never to the registry itself, which asked
+/// for a token. A refusal of a proxy that holds a secret is a failure
+/// (502), where without one it says the image is not there (404).
+#[test]
+fn oci_fetch_a_secret_goes_to_the_registry_s_own_realm_only() {
+    let s = Server::start();
+    let m = image_manifest(&digest_of(b"{}"), &[], None);
+    // Its token realm at `realm_host` (of its own port).
+    let registry = |realm_host: &'static str| {
+        let m = m.clone();
+        stand_in_heard(move |base, _, path, auth| {
+            if path.starts_with("/token") {
+                let tok = r#"{"token":"made-up-word"}"#;
+                return ("200 OK", String::new(), tok.as_bytes().to_vec());
+            }
+            if auth != "Bearer made-up-word" {
+                let port = base.rsplit(':').next().unwrap();
+                let challenge = format!(
+                    "WWW-Authenticate: Bearer realm=\"http://{realm_host}:{port}/token\",scope=\"repository:x/app:pull\"\r\n"
+                );
+                return ("401 Unauthorized", challenge, oci_error("UNAUTHORIZED"));
+            }
+            let ct = format!("Content-Type: {OCI_M}\r\n");
+            ("200 OK", ct, m.clone().into_bytes())
+        })
+    };
+    let hello = "Basic aGVsbG86YWNtZQ==";
+    for (name, realm_host, sent) in [("own", "127.0.0.1", true), ("away", "localhost", false)] {
+        let (up, heard) = registry(realm_host);
+        s.mkrepo(&format!(
+            "{name} -f oci -k proxy -s upstream={up}/x -s visibility=public"
+        ));
+        let set = ["repo", "secret", name, "set", "basic", "--user", "hello"];
+        s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), "acme")
+            .unwrap();
+        let p = format!("/v2/{name}/app/manifests/1");
+        assert_eq!(oci_said(&s, Method::GET, &p).0, 200, "{name}");
+        let heard = heard.lock().unwrap().clone();
+        let token: Vec<&String> = heard
+            .iter()
+            .filter(|(_, path, _)| path.starts_with("/token"))
+            .map(|(_, _, auth)| auth)
+            .collect();
+        assert_eq!(token.len(), 1, "{name}: {heard:?}");
+        let want = if sent { hello } else { "" };
+        assert_eq!(token[0], want, "{name}: {heard:?}");
+        assert!(
+            heard
+                .iter()
+                .filter(|(_, path, _)| path.starts_with("/v2/"))
+                .all(|(_, _, auth)| auth != hello),
+            "{name}: {heard:?}"
+        );
+    }
+    // Refused whatever it is asked: with a secret a failure, without one
+    // not there.
+    let (up, _) = stand_in(|_, _| ("401 Unauthorized", String::new(), oci_error("UNAUTHORIZED")));
+    for (name, secret, want) in [("osecret", true, 502), ("oanon", false, 404)] {
+        s.mkrepo(&format!(
+            "{name} -f oci -k proxy -s upstream={up}/x -s visibility=public"
+        ));
+        if secret {
+            let set = ["repo", "secret", name, "set", "basic", "--user", "hello"];
+            s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), "acme")
+                .unwrap();
+        }
+        let p = format!("/v2/{name}/app/manifests/1");
+        assert_eq!(oci_said(&s, Method::GET, &p).0, want, "{name}");
+    }
+}

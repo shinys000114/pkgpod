@@ -2,10 +2,11 @@
 
 //! An OCI proxy's upstream, as the fetch coordinator asks it: the
 //! registry client of pkgpod-mirror on a client of the Egress (at the
-//! reach of who set the address). One is made for each proxy and
-//! generation of its upstream, and again when the server's egress
-//! settings change: its Bearer tokens, kept by realm and scope, never go
-//! to another upstream, nor to another proxy made later under the name.
+//! reach of who set the address), logged in with the proxy's upstream
+//! secret. One is made for each proxy and generation of its upstream,
+//! and again when its secret or the server's egress settings change: its
+//! Bearer tokens, kept by realm and scope, never go to another upstream,
+//! nor to another proxy made later under the name.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use pkgpod_base::addr::{Address, HttpAddr, RegistryAddr, Use};
-use pkgpod_mirror::oci::{self as client, Lack, Registry};
+use pkgpod_mirror::oci::{self as client, Creds, Lack, Registry};
 use pkgpod_net::{Options, Scope};
 use pkgpod_proto::Failed;
 use pkgpod_proto::fetch::{Fault, UpError, UpRequest, UpResponse, Upstream, Verb};
@@ -25,6 +26,7 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 
 use crate::App;
+use crate::auth::seal::Secret;
 
 /// A proxy's client not asked for this long goes, its tokens with it
 /// (registries' tokens last minutes).
@@ -51,6 +53,7 @@ struct Made {
     egress: u64,
     addr: RegistryAddr,
     trusted: bool,
+    secret: Option<Secret>,
 }
 
 /// The server's own failure, logged.
@@ -93,12 +96,16 @@ impl Upstreams {
                 ));
             }
         };
+        let secret = app
+            .upstream_secret(repo, &addr.origin())
+            .map_err(|e| here("opening a proxy's upstream secret", e))?;
         let (egress, out) = app.egress_now();
         let made = Made {
             generation,
             egress,
             addr,
             trusted,
+            secret,
         };
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let at = Instant::now();
@@ -119,8 +126,12 @@ impl Upstreams {
         let http = out
             .client(scope, &opts)
             .map_err(|e| here("making an HTTP client", e))?;
+        let creds = made.secret.clone().map(|s| match s {
+            Secret::Basic { user, password } => Creds::Basic { user, password },
+            Secret::Bearer { token } => Creds::Bearer(token),
+        });
         let up = Arc::new(RegistryUpstream(Arc::new(Asker {
-            reg: Registry::new(http, None),
+            reg: Registry::new(http, creds),
             addr: made.addr.clone(),
         })));
         held.insert(
