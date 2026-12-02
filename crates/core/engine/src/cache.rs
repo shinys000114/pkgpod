@@ -6,7 +6,10 @@
 //! (documents that change upstream) is fetched again when it is older
 //! than the repository's time for it, and kept while the upstream is
 //! not there. A miss records that the upstream had nothing there, for
-//! the same time. Garbage collection keeps every blob a row names.
+//! the same time; it never replaces a pinned file or document (of the
+//! same upstream), which stays while the upstream has it no more. A
+//! miss is never pinned. Garbage collection keeps every blob a row
+//! names.
 //!
 //! Each row records the fetch it came from: its place in order
 //! ([`Engine::next_seq`], taken before it is sent) and the repository's
@@ -126,9 +129,10 @@ pub enum Commit {
     /// Nothing written: the repository's upstream changed since the
     /// fetch was sent, or the repository is gone.
     Stale,
-    /// Nothing written: a row from a later fetch is there, or other
-    /// bytes at a path that names its content; for a renewal, also a
-    /// row other than the one the upstream found unchanged.
+    /// Nothing written: a row from a later fetch is there, a pinned
+    /// file or document where a miss would go, or other bytes at a path
+    /// that names its content; for a renewal, also a row other than the
+    /// one the upstream found unchanged.
     Newer,
 }
 
@@ -163,10 +167,12 @@ fn live(tx: &Transaction, repo: i64, upstream_gen: i64) -> rusqlite::Result<bool
     Ok(now == Some(upstream_gen))
 }
 
-/// Writes `r` as fetch `seq`'s under `upstream_gen` (a pin stays), over
-/// a row from an earlier fetch or an earlier upstream only; `derived`
-/// (a row the fetch's answer names by its content, as an OCI manifest's
-/// digest) also never over other bytes. How many rows were written.
+/// Writes `r` as fetch `seq`'s under `upstream_gen` (a pin stays, but
+/// for a miss), over a row from an earlier fetch or an earlier upstream
+/// only, a miss never over a pinned row of the same upstream
+/// ([`KEEP_PINNED`]); `derived` (a row the fetch's answer names by its
+/// content, as an OCI manifest's digest) also never over other bytes.
+/// How many rows were written.
 fn upsert(
     tx: &Transaction,
     repo: i64,
@@ -187,9 +193,10 @@ fn upsert(
          ON CONFLICT(repo, path) DO UPDATE SET kind = excluded.kind, sha256 = excluded.sha256,
            size = excluded.size, content_type = excluded.content_type, etag = excluded.etag,
            last_modified = excluded.last_modified, fetched = excluded.fetched,
-           used = excluded.used, name = excluded.name, version = excluded.version,
-           seq = excluded.seq, gen = excluded.gen
-         WHERE cache.gen < excluded.gen OR (cache.seq < excluded.seq {same})"
+           used = excluded.used, {UNPIN_MISS}, name = excluded.name,
+           version = excluded.version, seq = excluded.seq, gen = excluded.gen
+         WHERE (cache.gen < excluded.gen OR (cache.seq < excluded.seq {same}))
+           AND {KEEP_PINNED}"
     ))?
     .execute(params![
         repo,
@@ -208,6 +215,16 @@ fn upsert(
         upstream_gen
     ])
 }
+
+/// Where an upsert's row (`excluded`) would replace `cache`: not a miss
+/// over a pinned file or document of the same upstream, which the
+/// upstream dropped and which is kept all the same.
+const KEEP_PINNED: &str = "NOT (excluded.kind = 'miss' AND cache.pinned = 1
+           AND cache.kind != 'miss' AND cache.gen = excluded.gen)";
+
+/// An upsert's pin: the row's stays, but a miss is never pinned (one of
+/// a new upstream over a pinned row of the one before).
+const UNPIN_MISS: &str = "pinned = (cache.pinned AND excluded.kind != 'miss')";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<CacheRow> {
     Ok(CacheRow {
@@ -294,22 +311,27 @@ impl Engine {
         }
     }
 
-    /// Records what was fetched (a pin stays), as the latest fetch under
-    /// the repository's upstream now, whatever is there.
+    /// Records what was fetched (a pin stays, but for a miss), as the
+    /// latest fetch under the repository's upstream now, whatever is
+    /// there, but for a miss over a pinned row ([`KEEP_PINNED`]).
     pub fn cache_put(&self, repo: &str, r: &CacheRow) -> Result<()> {
         let id = self.repo_id(repo)?;
         let seq = self.next_seq();
         self.db().write(|tx| {
             tx.execute(
-                "INSERT INTO cache (repo, path, kind, sha256, size, content_type, etag, last_modified,
-                   fetched, used, pinned, name, version, seq, gen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13,
-                   (SELECT upstream_gen FROM repos WHERE id = ?1))
-                 ON CONFLICT(repo, path) DO UPDATE SET kind = excluded.kind, sha256 = excluded.sha256,
-                   size = excluded.size, content_type = excluded.content_type, etag = excluded.etag,
-                   last_modified = excluded.last_modified, fetched = excluded.fetched,
-                   used = excluded.used, name = excluded.name, version = excluded.version,
-                   seq = excluded.seq, gen = excluded.gen",
+                &format!(
+                    "INSERT INTO cache (repo, path, kind, sha256, size, content_type, etag,
+                       last_modified, fetched, used, pinned, name, version, seq, gen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13,
+                       (SELECT upstream_gen FROM repos WHERE id = ?1))
+                     ON CONFLICT(repo, path) DO UPDATE SET kind = excluded.kind,
+                       sha256 = excluded.sha256, size = excluded.size,
+                       content_type = excluded.content_type, etag = excluded.etag,
+                       last_modified = excluded.last_modified, fetched = excluded.fetched,
+                       used = excluded.used, {UNPIN_MISS}, name = excluded.name,
+                       version = excluded.version, seq = excluded.seq, gen = excluded.gen
+                     WHERE {KEEP_PINNED}"
+                ),
                 params![
                     id,
                     r.path,
@@ -335,9 +357,10 @@ impl Engine {
     /// transaction the rows `also` its answer names by their content (an
     /// OCI tag's manifest at its digest). All or nothing: nothing when the
     /// upstream changed since ([`Commit::Stale`]), or when a later fetch's
-    /// row is at `row`'s path or other bytes at one of `also`'s
-    /// ([`Commit::Newer`]). A row of `also` a later fetch already kept,
-    /// with the same bytes, stays as it is. A pin stays.
+    /// row is at `row`'s path, a pinned file or document where `row` is a
+    /// miss, or other bytes at one of `also`'s ([`Commit::Newer`]). A row
+    /// of `also` a later fetch already kept, with the same bytes, stays as
+    /// it is. A pin stays, but for a miss.
     pub fn cache_commit(
         &self,
         repo: i64,
@@ -549,18 +572,18 @@ impl Engine {
         })?)
     }
 
-    /// Pins the files and metadata at `paths` alone, or unpins the rows
-    /// there (a pinned tag the upstream no longer has is a miss), for a
-    /// format that names every row a pin reaches itself (an OCI tag: the
-    /// tag, which records the pin, its manifest and layers); returns how
-    /// many there were.
+    /// Pins or unpins the files and metadata at `paths` alone (a pinned
+    /// tag the upstream no longer has stays a tag), for a format that
+    /// names every row a pin reaches itself (an OCI tag: the tag, which
+    /// records the pin, its manifest and layers); returns how many there
+    /// were.
     pub fn cache_pin_exact(&self, repo: &str, paths: &[String], pinned: bool) -> Result<usize> {
         let id = self.repo_id(repo)?;
         Ok(self.db().write(|tx| {
             let mut n = 0;
             let mut st = tx.prepare_cached(
                 "UPDATE cache SET pinned = ?3
-                 WHERE repo = ?1 AND path = ?2 AND (?3 = 0 OR kind IN ('file', 'meta'))",
+                 WHERE repo = ?1 AND path = ?2 AND kind IN ('file', 'meta')",
             )?;
             for p in paths {
                 n += st.execute(params![id, p, pinned as i64])?;

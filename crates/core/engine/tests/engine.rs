@@ -1433,8 +1433,8 @@ fn schema_rows_named_by_content_commit_with_their_answer() {
 
 /// An exact pin changes the rows named alone, a file or metadata (an
 /// OCI tag, which records the pin), never a miss nor another row of the
-/// same name and version, as a pin does (a Go module's files); an
-/// exact unpin, a pinned row that became a miss too.
+/// same name and version, as a pin does (a Go module's files); a pinned
+/// tag the upstream no longer has stays a tag, which an unpin clears.
 #[test]
 fn cache_an_exact_pin_changes_the_rows_named_alone() {
     let (_d, e) = engine();
@@ -1463,18 +1463,60 @@ fn cache_an_exact_pin_changes_the_rows_named_alone() {
     // A pin reaches the files of the same name and version.
     e.cache_pin("px", &paths(&["new"]), true).unwrap();
     assert_eq!(pinned(&e), paths(&["new", "old"]));
-    // A pinned tag the upstream no longer has (a miss now) is unpinned.
+    // A pinned tag the upstream no longer has stays, and is unpinned.
     e.cache_pin_exact("px", &paths(&["tag"]), true).unwrap();
     let r = e.repo("px").unwrap();
     let gone = answer("tag", CacheKind::Miss, "", 200);
     let s = e.next_seq();
     assert_eq!(
         e.cache_commit(r.id, 0, s, &gone, &[]).unwrap(),
-        Commit::Kept
+        Commit::Newer
     );
+    assert_eq!(kept(&e, "px", "tag"), (sha("hello"), 100));
     assert_eq!(pinned(&e), paths(&["new", "old", "tag"]));
     assert_eq!(e.cache_pin_exact("px", &paths(&["tag"]), false).unwrap(), 1);
     assert_eq!(pinned(&e), paths(&["new", "old"]));
+}
+
+/// D16: a miss never replaces a pinned file or document of the same
+/// upstream (the fetch's commit nor a put), which stays as it was; one
+/// not pinned, or no longer, it does. A miss is never pinned: one of a
+/// new upstream over a pinned row of the one before is not.
+#[test]
+fn d16_a_miss_never_replaces_a_pinned_row() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    let commit = |row: &CacheRow| e.cache_commit(r.id, 0, e.next_seq(), row, &[]).unwrap();
+    let row = |path: &str| e.cache_get("px", path).unwrap().unwrap();
+    let file = answer("hello.iso", CacheKind::File, "hello", 100);
+    let tag = answer("tag", CacheKind::Meta, "acme", 100);
+    assert_eq!(commit(&file), Commit::Kept);
+    assert_eq!(commit(&tag), Commit::Kept);
+    e.cache_pin("px", &["hello.iso".into()], true).unwrap();
+    e.cache_pin_exact("px", &["tag".into()], true).unwrap();
+    for (path, body) in [("hello.iso", "hello"), ("tag", "acme")] {
+        let gone = answer(path, CacheKind::Miss, "", 200);
+        assert_eq!(commit(&gone), Commit::Newer, "{path}");
+        e.cache_put("px", &gone).unwrap();
+        let kept = row(path);
+        assert!(kept.pinned && kept.kind != CacheKind::Miss, "{kept:?}");
+        assert_eq!((kept.sha256, kept.fetched), (sha(body), 100), "{path}");
+    }
+    // Unpinned: the miss replaces it.
+    e.cache_pin("px", &["hello.iso".into()], false).unwrap();
+    let gone = answer("hello.iso", CacheKind::Miss, "", 300);
+    assert_eq!(commit(&gone), Commit::Kept);
+    assert_eq!(row("hello.iso").kind, CacheKind::Miss);
+    // Another upstream: what the one before kept is no pin of its miss.
+    e.update_settings("px", &json!({"upstream": "https://other.example.org/"}))
+        .unwrap();
+    let gone = answer("tag", CacheKind::Miss, "", 400);
+    assert_eq!(
+        e.cache_commit(r.id, 1, e.next_seq(), &gone, &[]).unwrap(),
+        Commit::Kept
+    );
+    let kept = row("tag");
+    assert_eq!((kept.kind, kept.pinned), (CacheKind::Miss, false));
 }
 
 /// Until the fetch coordinator keeps rows, a put is the latest fetch,

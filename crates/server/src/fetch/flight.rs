@@ -6,9 +6,11 @@
 //! hashed as it is written, the bytes that would end it held back from
 //! its followers until it is whole, of the length and digest the
 //! upstream said, and kept; a 304 renews what was validated; a 404 is
-//! kept as a miss. A file whose digest is expected comes from the
-//! proxy's fallbacks in turn where the upstream fails so ([`falls_back`]):
-//! each is an attempt, whose followers are cut off as the next starts.
+//! kept as a miss, but where what is kept is pinned, which it renews
+//! instead (a pinned file stays while the upstream has it no more). A
+//! file whose digest is expected comes from the proxy's fallbacks in
+//! turn where the upstream fails so ([`falls_back`]): each is an
+//! attempt, whose followers are cut off as the next starts.
 //! A side fetch is asked the same way, read into memory (a few MiB at
 //! most, [`super::SIDE_MAX`]) and kept nowhere.
 
@@ -245,7 +247,7 @@ pub(super) struct Ask {
     name: String,
     version: String,
     /// What is kept, to be asked for again: its validators sent, and
-    /// renewed by a 304.
+    /// renewed by a 304, or by a 404 where it is pinned.
     stale: Option<CacheRow>,
     /// What is kept is pinned: what replaces it is.
     pinned: bool,
@@ -606,6 +608,12 @@ async fn ask_of(
                 Failure::Answered(st.as_u16()),
                 format!("{url}: not there"),
             ));
+        }
+        // What is kept is pinned: it stays, served, fresh again as a
+        // miss would be (where a pin came meanwhile, the engine keeps
+        // the miss from replacing it).
+        if let Some(row) = ask.stale.as_ref().filter(|r| r.pinned) {
+            return renew(inner, flight, row, at).await;
         }
         if key.verb == Verb::Head {
             return End::Missing;

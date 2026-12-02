@@ -207,7 +207,9 @@ too.
 
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless
-pinned). At every proxy, requests for the same path at
+pinned). What is pinned stays served where the upstream no longer has
+it (a files proxy's file, an OCI proxy's tag). At every proxy,
+requests for the same path at
 once share one fetch of it, which goes on when they leave; another
 `upstream` forgets what the proxy kept and stops its fetches from the
 old one, their clients answered at once (a 502, or a download cut

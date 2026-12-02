@@ -491,9 +491,12 @@ impl Backend for Fake {
             Kept::Changed
         } else {
             let mut kept = self.rows.lock().unwrap();
+            // A miss never replaces a pinned file or document.
+            let miss = rows[0].kind == CacheKind::Miss;
+            let pinned = |h: &Held| h.row.pinned && h.row.kind != CacheKind::Miss;
             if kept
                 .get(&(repo, rows[0].path.clone()))
-                .is_some_and(|h| h.generation == generation && h.seq >= seq)
+                .is_some_and(|h| h.generation == generation && (h.seq >= seq || miss && pinned(h)))
             {
                 Kept::Newer
             } else {
@@ -504,7 +507,7 @@ impl Backend for Fake {
                         continue;
                     }
                     let mut row = r.clone();
-                    row.pinned = had.is_some_and(|h| h.row.pinned);
+                    row.pinned = had.is_some_and(|h| h.row.pinned) && r.kind != CacheKind::Miss;
                     kept.insert(
                         at,
                         Held {
@@ -1262,6 +1265,75 @@ async fn fetch_c15_a_miss_is_ordered_as_any_answer() {
     assert_eq!(w.fake.get(1, "acme").unwrap().row.kind, CacheKind::Miss);
     assert!(matches!(w.ask(meta("acme")).await, Answer::Missing));
     assert_eq!(w.stub.gets(), 3);
+}
+
+/// D16: a pinned file or document the upstream no longer has (a 404,
+/// a 410) stays: answered, and renewed as a miss would be kept (not
+/// asked for again until its time is over), never replaced by a miss;
+/// a HEAD of it too. One not pinned becomes a miss, and a pin that came
+/// while the 404 was on its way keeps the miss from replacing the row.
+#[tokio::test(start_paused = true)]
+async fn fetch_d16_a_pinned_row_stays_where_the_upstream_has_nothing() {
+    let w = Arc::new(world());
+    let pin = |path: &str| {
+        let mut rows = w.fake.rows.lock().unwrap();
+        rows.get_mut(&(1, path.to_string())).unwrap().row.pinned = true;
+    };
+    // A file server's file, asked for again after a minute.
+    let renewable = |path: &str| {
+        let mut want = file(path);
+        want.renewable = true;
+        want.ttl = 60;
+        want
+    };
+    let old = w.now() - 3600;
+    w.fake.put(1, "img.iso", CacheKind::File, b"image", old, 1);
+    pin("img.iso");
+    w.stub.queue([Reply::new(404)]);
+    assert_eq!(
+        w.bytes(&fresh_row(w.ask(renewable("img.iso")).await)),
+        b"image"
+    );
+    let kept = w.fake.get(1, "img.iso").unwrap().row;
+    assert_eq!((kept.kind, kept.pinned), (CacheKind::File, true));
+    assert!(kept.fetched > old, "{kept:?}");
+    let again = w.ask(renewable("img.iso")).await;
+    assert_eq!(w.bytes(&fresh_row(again)), b"image");
+    assert_eq!(w.stub.gets(), 1);
+    // A pinned document (an image's tag) the upstream says is gone.
+    w.fake.put(1, "tag", CacheKind::Meta, b"manifest", old, 2);
+    pin("tag");
+    w.stub.queue([Reply::new(410)]);
+    assert_eq!(w.bytes(&fresh_row(w.ask(meta("tag")).await)), b"manifest");
+    assert_eq!(w.fake.get(1, "tag").unwrap().row.kind, CacheKind::Meta);
+    // A HEAD of a pinned file.
+    w.fake.put(1, "head.iso", CacheKind::File, b"head", old, 3);
+    pin("head.iso");
+    w.stub.queue([Reply::new(404)]);
+    let mut head = renewable("head.iso");
+    head.key = Key::head(1, 0, "head.iso");
+    assert_eq!(w.bytes(&fresh_row(w.ask(head).await)), b"head");
+    // Not pinned: a miss.
+    w.fake.put(1, "old.iso", CacheKind::File, b"old", old, 4);
+    w.stub.queue([Reply::new(404)]);
+    assert!(matches!(w.ask(renewable("old.iso")).await, Answer::Missing));
+    assert_eq!(w.fake.get(1, "old.iso").unwrap().row.kind, CacheKind::Miss);
+    // Pinned while the 404 is on its way: the miss is not kept, and
+    // the pinned file is answered.
+    w.fake.put(1, "new.iso", CacheKind::File, b"new", old, 5);
+    w.stub.queue([Reply::new(404)]);
+    let gate = w.fake.hold("new.iso");
+    let w2 = w.clone();
+    let a = tokio::spawn(async move { w2.ask(renewable("new.iso")).await });
+    gate.reached().await;
+    pin("new.iso");
+    gate.open();
+    assert_eq!(w.bytes(&fresh_row(a.await.unwrap())), b"new");
+    assert_eq!(w.fake.log().last().unwrap().2, Kept::Newer);
+    let kept = w.fake.get(1, "new.iso").unwrap().row;
+    assert_eq!((kept.kind, kept.pinned), (CacheKind::File, true));
+    w.settle().await;
+    w.assert_empty();
 }
 
 /// C16: a transient error keeps nothing: a 503 or a reset answers what

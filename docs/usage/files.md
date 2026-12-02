@@ -241,7 +241,8 @@ curl -fLO https://pkg.example.org/debian-cloud/images/cloud/trixie/latest/debian
 - A kept file is asked for again, with its validators, once it is older
   than `metadata_minutes`: a file replaced upstream under the same name
   (`latest/`) is fetched again, and one the upstream dropped answers
-  404 (and is not asked for again until `metadata_minutes` passed).
+  404 (and is not asked for again until `metadata_minutes` passed),
+  unless it is pinned: a pinned file stays, and is served as before.
   While the upstream is not there, the kept file is served: an
   upstream that does not answer is waited for 5 seconds, and then not
   asked again for what is kept for a minute.

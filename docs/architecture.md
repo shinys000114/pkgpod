@@ -439,7 +439,11 @@ while the upstream is not there). Asked again for what is kept, the
 upstream is waited for 5 s, and after it did not answer in time the
 proxy serves what it keeps without asking it for a minute: the fetch
 coordinator does this for every proxy.
-A **miss** records that the upstream had nothing there. A fetch is
+A **miss** records that the upstream had nothing there; it never
+replaces a pinned file or document of the same upstream generation
+(`cache_commit` and `cache_put` refuse it), which a 404 renews instead,
+as a 304 does, so a pinned file stays served after the upstream drops
+it. A miss is never pinned. A fetch is
 held to the limit the format's rules
 give (`ProxyRules::limit`: a document 256 MiB, a file 4 GiB, cargo's
 upstream `config.json` 64 KiB, a maven checksum 4 KiB); past it the

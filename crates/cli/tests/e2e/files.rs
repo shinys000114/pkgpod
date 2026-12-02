@@ -538,6 +538,53 @@ fn files_proxy() {
     assert!(d.to_string().contains("img/disk.qcow2"), "{d}");
 }
 
+/// D16: a pinned file of a files proxy stays served when the upstream
+/// drops it (asked for again, the upstream's 404 renews it, as a miss
+/// would be kept), a HEAD of it too, and the cache lists it as a pinned
+/// file; one not pinned (or no longer) answers 404, a miss.
+#[test]
+fn files_d16_a_pinned_proxy_file_stays_when_the_upstream_drops_it() {
+    let s = Server::start();
+    s.mkrepo("src -f files -s visibility=public");
+    upload_text(&s, "src", "img/a.iso", "image a");
+    upload_text(&s, "src", "img/b.iso", "image b");
+    s.mkrepo(&format!(
+        "p -f files -k proxy -s upstream={} -s visibility=public -s metadata_minutes=0",
+        s.url("/src/")
+    ));
+    for f in ["a", "b"] {
+        let (st, body) = get(&s.url(&format!("/p/img/{f}.iso")), None);
+        assert_eq!((st, body), (200, format!("image {f}")));
+    }
+    s.cli(&["cache", "p", "pin", "img/a.iso"]).unwrap();
+    s.cli(&["rm", "src", "img/a.iso", "img/b.iso", "-y"])
+        .unwrap();
+    // Asked for again at once (metadata_minutes=0): the upstream has
+    // neither.
+    for _ in 0..2 {
+        let a = get(&s.url("/p/img/a.iso"), None);
+        assert_eq!(a, (200, "image a".to_string()));
+    }
+    assert_eq!(get(&s.url("/p/img/b.iso"), None).0, 404);
+    let c = reqwest::blocking::Client::new();
+    let r = c.head(s.url("/p/img/a.iso")).send().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.headers()["content-length"], "7");
+    let row = |path: &str| {
+        let v = s.json(&["cache", "p"]);
+        let rows = v["rows"].as_array().unwrap();
+        let r = rows.iter().find(|r| r["path"] == path);
+        let r = r.unwrap_or_else(|| panic!("{path}: {v}"));
+        (r["kind"].clone(), r["pinned"].clone())
+    };
+    assert_eq!(row("img/a.iso"), (json!("file"), json!(true)));
+    assert_eq!(row("img/b.iso"), (json!("miss"), json!(false)));
+    // No longer pinned: it goes as the other did.
+    s.cli(&["cache", "p", "unpin", "img/a.iso"]).unwrap();
+    assert_eq!(get(&s.url("/p/img/a.iso"), None).0, 404);
+    assert_eq!(row("img/a.iso"), (json!("miss"), json!(false)));
+}
+
 /// A files proxy's HEAD of a file it has not kept (asked of the
 /// upstream by HEAD, nothing fetched) has the headers its GET then has,
 /// streamed through: the length, the type (bytes where the upstream
