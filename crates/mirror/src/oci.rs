@@ -4,7 +4,7 @@
 //! manifests and blobs over the distribution spec's `/v2/` API, with
 //! the authentication registries ask for: a Bearer token from the realm
 //! a 401 names (Docker Hub, GitLab, ...; anonymous or with credentials),
-//! or Basic. What it asks
+//! kept by that realm and the token's scope, or Basic. What it asks
 //! comes to one of three ([`Asked`]): found, not there ([`missing`]), or
 //! failed ([`Fault`]).
 
@@ -193,11 +193,21 @@ fn error_codes(resp: Response) -> Vec<String> {
         .collect()
 }
 
+/// A registry's client: its credentials, and the Bearer tokens its
+/// registry handed out.
 pub struct Registry {
     client: Client,
     creds: Option<(String, String)>,
-    /// Bearer tokens by name (a token's scope is a repository).
-    tokens: Mutex<HashMap<String, String>>,
+    tokens: Mutex<Tokens>,
+}
+
+/// Bearer tokens by the realm that gave them and their scope, and the
+/// realm and scope each name's challenge named (its requests carry that
+/// token before they are challenged again).
+#[derive(Default)]
+struct Tokens {
+    by_scope: HashMap<(String, String), String>,
+    of_name: HashMap<String, (String, String)>,
 }
 
 impl Registry {
@@ -211,20 +221,16 @@ impl Registry {
         Ok(Registry {
             client,
             creds,
-            tokens: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(Tokens::default()),
         })
     }
 
     fn authorize(&self, r: RequestBuilder, name: &str) -> RequestBuilder {
-        if let Some(t) = self
-            .tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-        {
-            return r.bearer_auth(t);
+        let t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        match t.of_name.get(name).and_then(|k| t.by_scope.get(k)) {
+            Some(tok) => r.bearer_auth(tok),
+            None => r,
         }
-        r
     }
 
     /// Registry error answer `resp` to `what`: that it has nothing there
@@ -257,7 +263,8 @@ impl Registry {
         let unusable = |e: String| Lack::Failed(Fault::Unusable(format!("token: {e}")));
         let realm = p
             .get("realm")
-            .ok_or_else(|| unusable("a Bearer challenge without a realm".into()))?;
+            .ok_or_else(|| unusable("a Bearer challenge without a realm".into()))?
+            .clone();
         let scope = p
             .get("scope")
             .cloned()
@@ -266,8 +273,8 @@ impl Registry {
         if let Some(s) = p.get("service") {
             q.push(("service", s.clone()));
         }
-        q.push(("scope", scope));
-        let mut req = by(self.client.get(realm).query(&q), until);
+        q.push(("scope", scope.clone()));
+        let mut req = by(self.client.get(&realm).query(&q), until);
         if let Some((u, pw)) = &self.creds {
             req = req.basic_auth(u, Some(pw));
         }
@@ -282,10 +289,10 @@ impl Registry {
             .as_str()
             .or_else(|| v["access_token"].as_str())
             .ok_or_else(|| unusable("the reply has no token".into()))?;
-        self.tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), tok.to_string());
+        let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (realm, scope);
+        t.by_scope.insert(key.clone(), tok.to_string());
+        t.of_name.insert(name.to_string(), key);
         Ok(true)
     }
 
@@ -633,6 +640,47 @@ mod tests {
             }
         });
         (base, seen)
+    }
+
+    /// A Bearer token is kept by its realm and scope: a name's requests
+    /// carry its own, asked for once, never another name's.
+    #[test]
+    fn oci_upstream_tokens_by_realm_and_scope() {
+        let (base, seen) = tokened("500 Internal Server Error", "UNKNOWN");
+        let reg = Registry::new(None).unwrap();
+        let d = format!("sha256:{}", "0".repeat(64));
+        for name in ["found", "gone", "found"] {
+            let r = parse_ref(&base, name).unwrap();
+            let got = reg.ask_blob(&r, &d, &mut Vec::new()).unwrap();
+            let want = if name == "found" { 4 } else { 0 };
+            match got {
+                Asked::Found(n) => assert_eq!((name, n), ("found", want)),
+                Asked::Missing(_) => assert_eq!(name, "gone"),
+                Asked::Failed(f) => panic!("{name}: {f}"),
+            }
+        }
+        let seen = seen.lock().unwrap().clone();
+        let tokens: Vec<&String> = seen.iter().filter(|s| s.starts_with("/token")).collect();
+        assert_eq!(tokens.len(), 2, "{seen:?}");
+        assert!(
+            tokens[0].contains("scope=repository%3Afound%3Apull"),
+            "{seen:?}"
+        );
+        assert!(
+            tokens[1].contains("scope=repository%3Agone%3Apull"),
+            "{seen:?}"
+        );
+        for s in &seen {
+            if s.contains("/v2/gone/") {
+                assert!(!s.contains("tok-found"), "{seen:?}");
+            }
+            if s.contains("/v2/found/") {
+                assert!(!s.contains("tok-gone"), "{seen:?}");
+            }
+        }
+        // Found the second time with the token kept: no challenge.
+        let last = &seen[seen.len() - 1];
+        assert!(last.ends_with("[Bearer tok-found]"), "{seen:?}");
     }
 
     /// Blobs answered as the registry says: a refusal of the anonymous
