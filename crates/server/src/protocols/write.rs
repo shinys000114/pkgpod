@@ -6,7 +6,8 @@
 //! uploads of Maven, files and Go) and the API's uploads. A write made
 //! through a group to its deploy member is guarded there
 //! ([`pkgpod_engine::Via`]), and says so in its version's summary, which
-//! its audit row and webhooks carry.
+//! its audit row and webhooks carry. A version made with a token a trust
+//! rule gave keeps where it came from (its CI job's claims).
 
 use std::sync::Arc;
 
@@ -42,8 +43,16 @@ impl Writes for RequestWrites {
 
     fn change(&self, action: &str, f: Edits<'_>) -> pkgpod_engine::Result<Outcome> {
         let actor = self.caller.name();
+        let provenance = self
+            .caller
+            .scope
+            .as_ref()
+            .and_then(|s| s.provenance.as_deref());
         let out = match &self.via {
-            None => self.app.engine.change(&self.repo, actor, f)?,
+            None => self
+                .app
+                .engine
+                .change_via(&self.repo, actor, None, provenance, f)?,
             Some(g) => {
                 let said = format!(" (via {})", g.name);
                 let f: Edits<'_> = Box::new(move |cx, e| f(cx, e).map(|s| s + &said));
@@ -54,7 +63,7 @@ impl Writes for RequestWrites {
                     lets: &lets,
                 };
                 app.engine
-                    .change_via(&self.repo, actor, Some(&via), None, f)?
+                    .change_via(&self.repo, actor, Some(&via), provenance, f)?
             }
         };
         #[cfg(test)]
@@ -226,5 +235,67 @@ mod tests {
         ));
         let upload = ("acme".to_string(), "upload".to_string(), out.summary);
         assert_eq!(rows(), [upload, one]);
+    }
+
+    /// A version written with a token a trust rule gave keeps where it
+    /// came from, its CI job's claims, written to the repository itself
+    /// or through a group to its deploy member; one written by a caller
+    /// without them keeps none.
+    #[test]
+    fn provenance_of_a_trust_token_is_kept_with_its_versions() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let new = |name: &str, kind: Kind, settings: serde_json::Value| NewRepo {
+            name: name.into(),
+            format: "files".into(),
+            kind,
+            storage: None,
+            settings,
+        };
+        let r = app
+            .create_repo(new("hello", Kind::Hosted, json!({})), "test")
+            .unwrap();
+        let settings = json!({"members": ["hello"], "deploy": "hello"});
+        let g = app
+            .create_repo(new("all", Kind::Group, settings), "test")
+            .unwrap();
+        let ci = json!({"repository": "acme/hello", "ref": "refs/tags/v1.0.0", "run_id": "7"});
+        let publisher = crate::auth::Caller {
+            user: None,
+            scope: Some(crate::auth::Scope {
+                repos: vec!["hello".into()],
+                role: crate::auth::Role::Write,
+                exchanged: true,
+                publisher: Some("trust:ci".into()),
+                provenance: Some(Arc::new(ci.clone())),
+                ..Default::default()
+            }),
+        };
+        let mut plain = publisher.clone();
+        plain.scope.as_mut().unwrap().provenance = None;
+        let put = |caller: &crate::auth::Caller, via: Option<&RepoInfo>, path: &str| {
+            let (sha, size) = r.store().put_bytes(path.as_bytes()).unwrap();
+            let w = writer(&app, &r, caller, via);
+            let edit: Edits<'_> = Box::new(move |_, e| {
+                e.put(path, Entry::blob(sha, size, json!({})))?;
+                Ok(format!("add {path}"))
+            });
+            let v = w.change("change", edit).unwrap().version.unwrap();
+            assert_eq!(v.actor, "trust:ci");
+            v.provenance
+        };
+        assert_eq!(put(&publisher, None, "hello-1.0.0.txt"), Some(ci.clone()));
+        assert_eq!(
+            put(&publisher, Some(&g), "acme-1.0.0.txt"),
+            Some(ci.clone())
+        );
+        assert_eq!(put(&plain, None, "hello-1.0.1.txt"), None);
+        let kept: Vec<_> = app
+            .engine
+            .versions("hello")
+            .unwrap()
+            .into_iter()
+            .map(|v| v.provenance.is_some())
+            .collect();
+        assert_eq!(kept, [false, true, true, false]);
     }
 }

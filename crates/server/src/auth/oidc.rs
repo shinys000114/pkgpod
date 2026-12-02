@@ -51,6 +51,19 @@ const KEYS_KEPT: Duration = Duration::from_secs(600);
 const KEYS_ASKED_AGAIN: Duration = Duration::from_secs(60);
 /// The most an issuer's discovery document or key set may take.
 const MAX_DOC: usize = 1 << 20;
+/// The claims of a CI job's token that a version it deploys keeps, as
+/// where it came from ([`provenance`]): GitHub's names, which other
+/// CIs share in part.
+const PROVENANCE: [&str; 6] = [
+    "repository",
+    "workflow",
+    "workflow_ref",
+    "ref",
+    "sha",
+    "run_id",
+];
+/// The most of a claim a version keeps, in bytes.
+const MAX_PROVENANCE: usize = 512;
 
 /// A trust rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +134,25 @@ fn claim_text(v: &Value) -> Option<String> {
         Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }
+}
+
+/// Where a deploy made with the token given for a CI job's `claims`
+/// comes from: those of [`PROVENANCE`] they have, as text (each cut to
+/// [`MAX_PROVENANCE`] bytes); None when they have none.
+fn provenance(claims: &Value) -> Option<Value> {
+    let m: serde_json::Map<String, Value> = PROVENANCE
+        .iter()
+        .filter_map(|k| {
+            let mut v = claims.get(*k).and_then(claim_text)?;
+            let mut end = v.len().min(MAX_PROVENANCE);
+            while !v.is_char_boundary(end) {
+                end -= 1;
+            }
+            v.truncate(end);
+            Some((k.to_string(), Value::String(v)))
+        })
+        .collect();
+    (!m.is_empty()).then_some(Value::Object(m))
 }
 
 impl Rule {
@@ -752,6 +784,10 @@ pub async fn exchange(app: &Arc<App>, jwt: &str, rule: Option<&str>) -> Result<V
     let (r2, who2, c2) = (r.clone(), who.clone(), claims.clone());
     let (token, info, pinned) =
         crate::api::blocking(app, move |app| give(app, &r2, &who2, &c2)).await?;
+    // Before the token is handed out: what it deploys keeps it.
+    if let (Some(p), Some(until)) = (provenance(&claims), info) {
+        app.auth.remember_provenance(&token, p, until);
+    }
     let actor = if r.user.is_empty() {
         format!("trust:{}", r.name)
     } else {
@@ -964,6 +1000,30 @@ mod tests {
         assert!(glob("a*b*c", "aXXbYYc") && !glob("a*b*c", "aXXcYYb"));
         assert!(glob("exact", "exact") && !glob("exact", "exactly"));
         assert!(glob("*", "") && !glob("ab*ba", "aba"));
+    }
+
+    /// A deploy keeps the claims that say where it came from, as text,
+    /// each cut to its bound; none other, and nothing of a token that
+    /// says none of them.
+    #[test]
+    fn provenance_of_a_ci_job_s_claims() {
+        let long = format!("refs/heads/{}", "é".repeat(400));
+        let claims = json!({
+            "iss": GITHUB, "aud": "pkgpod", "sub": "repo:acme/hello:ref:refs/heads/main",
+            "repository": "acme/hello", "repository_id": "1", "workflow": "Release",
+            "workflow_ref": "acme/hello/.github/workflows/release.yml@refs/tags/v1.0.0",
+            "ref": long, "sha": "0123456789abcdef0123456789abcdef01234567",
+            "run_id": 42, "actor": "acme",
+        });
+        let p = provenance(&claims).unwrap();
+        let keys: Vec<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, PROVENANCE);
+        assert_eq!(p["run_id"], "42");
+        assert_eq!(p["workflow"], "Release");
+        let cut = p["ref"].as_str().unwrap();
+        assert!(cut.len() <= MAX_PROVENANCE && cut.len() > MAX_PROVENANCE - 2);
+        assert!(long.starts_with(cut));
+        assert_eq!(provenance(&json!({"aud": "pkgpod", "sub": "x"})), None);
     }
 
     #[test]

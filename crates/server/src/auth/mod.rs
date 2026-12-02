@@ -153,6 +153,10 @@ pub struct Scope {
     /// When the token stops working, if it does: a token it makes
     /// stops then too.
     pub expires: Option<i64>,
+    /// Where what it deploys comes from, for a token a trust rule gave:
+    /// its CI job's claims ([`Auth::remember_provenance`]), which the
+    /// versions it makes keep.
+    pub provenance: Option<Arc<serde_json::Value>>,
 }
 
 /// Who makes a request.
@@ -353,7 +357,15 @@ pub struct Auth {
     counts: lockout::Counts,
     /// The proxies `trusted_proxies` lists, once read.
     trusted: RwLock<Option<Arc<lockout::Nets>>>,
+    /// Where the tokens trust rules gave come from, by their hash, with
+    /// when they expire ([`Auth::remember_provenance`]). In memory only:
+    /// a token used after a restart deploys with none.
+    provenance: Mutex<HashMap<Vec<u8>, Provenance>>,
 }
+
+/// Where a token a trust rule gave deploys from (its CI job's claims),
+/// and when it expires.
+type Provenance = (i64, Arc<serde_json::Value>);
 
 /// What a password check found.
 enum Checked {
@@ -480,6 +492,7 @@ impl Auth {
             failed: Mutex::new(HashMap::new()),
             counts: lockout::Counts::default(),
             trusted: RwLock::new(None),
+            provenance: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1082,6 +1095,7 @@ impl Auth {
                 exchanged,
                 publisher: None,
                 expires,
+                provenance: exchanged.then(|| self.provenance_of(&h)).flatten(),
             }),
         })
     }
@@ -1111,8 +1125,26 @@ impl Auth {
                 exchanged: true,
                 publisher: Some(format!("trust:{rule}")),
                 expires: Some(expires),
+                provenance: self.provenance_of(hash),
             }),
         })
+    }
+
+    /// Remembers where `token`, which a trust rule gave until `expires`,
+    /// deploys from: its CI job's claims (`provenance`), which the
+    /// versions it makes keep. What has expired is forgotten.
+    pub fn remember_provenance(&self, token: &str, provenance: serde_json::Value, expires: i64) {
+        let t = now();
+        let mut m = self.provenance.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, (until, _)| *until > t);
+        m.insert(sha(token), (expires, Arc::new(provenance)));
+    }
+
+    /// Where the token of hash `h` deploys from, if a trust rule gave it
+    /// ([`Auth::remember_provenance`]).
+    fn provenance_of(&self, h: &[u8]) -> Option<Arc<serde_json::Value>> {
+        let m = self.provenance.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(h).map(|(_, p)| p.clone())
     }
 
     // ---- tokens ----
