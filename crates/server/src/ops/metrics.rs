@@ -171,7 +171,7 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
         "Files served whole to a GET (indexes too).",
     );
     for r in &repos {
-        let (served, _) = totals.get(&r.name).copied().unwrap_or_default();
+        let (served, _) = totals.get(&r.id).copied().unwrap_or_default();
         o.line("pkgpod_served_files_total", &[("repo", &r.name)], served);
     }
     o.help(
@@ -180,7 +180,7 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
         "Package downloads counted (written to the statistics).",
     );
     for r in &repos {
-        let (_, d) = totals.get(&r.name).copied().unwrap_or_default();
+        let (_, d) = totals.get(&r.id).copied().unwrap_or_default();
         o.line("pkgpod_downloads_total", &[("repo", &r.name)], d);
     }
     Ok(o.0)

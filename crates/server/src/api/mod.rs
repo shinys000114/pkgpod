@@ -1469,9 +1469,10 @@ pub(crate) async fn cleanup(
     Query(q): Query<ApplyQ>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
+        // Before the names are held: a flush holds them.
+        let _ = app.stats.flush(app);
         let _held = app.hold_names();
         let r = app.repo_for(&c, &repo, Role::Write)?;
-        let _ = app.stats.flush(app);
         let p = crate::jobs::cleanup::propose(app, &r, c.name())?;
         let extra = p.json();
         let mut v = app.plan_reply(&c, p.plan, q.yes())?;

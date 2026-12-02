@@ -234,14 +234,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 meta["version"].as_str().unwrap_or(ver)
             );
             let mut resp = app
-                .serve_counted(
-                    &a.repo.name,
-                    &path,
-                    a.repo.store().path(sha),
-                    *sha,
-                    file,
-                    req,
-                )
+                .serve_counted(&a.repo, &path, a.repo.store().path(sha), *sha, file, req)
                 .await;
             let h = resp.headers_mut();
             h.insert(

@@ -55,7 +55,7 @@ pub trait Host: Send + Sync {
     /// counts it.
     fn serve_counted<'a>(
         &'a self,
-        repo: &'a str,
+        repo: &'a pkgpod_engine::RepoInfo,
         path: &'a str,
         file: PathBuf,
         sha: Digest,

@@ -1194,8 +1194,7 @@ async fn get(
         let counts = crate::serving::stats::counts(req.method(), req.headers());
         let r = serve_mirror(s.repo.tree_dir(), &rel, raw_path, &s.repo.format, req).await;
         if !raw_path.ends_with('/') {
-            app.stats
-                .mirrored(counts, &r, &s.repo.name, &s.repo.format, &rel.join("/"));
+            app.stats.mirrored(counts, &r, &s.repo, &rel.join("/"));
         }
         return r;
     }
@@ -1302,7 +1301,7 @@ async fn get(
             let class = tree_class(&s.repo.format, &rel_s, true);
             let r = serve_tagged(&file, &etag, &rel_s, mtime, class, req).await;
             app.stats
-                .file(counts, &r, &s.repo.name, &rel_s, Some(&sha256));
+                .file(app, counts, &r, &s.repo, &rel_s, Some(&sha256));
             r
         }
         _ => status(StatusCode::NOT_FOUND),
@@ -1494,7 +1493,7 @@ pub(crate) fn upstream_class(format: &str, name: &str, meta: bool) -> Class {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_counted(
     app: &App,
-    repo: &str,
+    repo: &pkgpod_engine::RepoInfo,
     path: &str,
     file: &std::path::Path,
     sha: &Digest,
@@ -1505,7 +1504,7 @@ pub(crate) async fn serve_counted(
     let counts = crate::serving::stats::counts(req.method(), req.headers());
     let etag = format!("\"{}\"", sha.hex());
     let r = serve_tagged(file, &etag, rel, mtime, Class::Stored, req).await;
-    app.stats.file(counts, &r, repo, path, Some(sha));
+    app.stats.file(app, counts, &r, repo, path, Some(sha));
     r
 }
 

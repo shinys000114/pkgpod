@@ -211,7 +211,7 @@ pub trait Host: pkgpod_proto::host::Host {
     ) -> futures_util::future::BoxFuture<'static, Response>;
     /// A whole download of `name` `version` from `repo` was answered
     /// with `status` (counted if it was served).
-    fn downloaded(&self, status: StatusCode, repo: &str, name: &str, version: &str);
+    fn downloaded(&self, status: StatusCode, repo: &RepoInfo, name: &str, version: &str);
     /// What the registry keeps in memory.
     fn state(&self) -> &State;
     /// A repository by its name.

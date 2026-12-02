@@ -383,7 +383,7 @@ async fn read(
             let Ok(Some(Entry::Blob { sha256, .. })) = entry else {
                 return not_found();
             };
-            app.serve_counted(&r.name, "", r.store().path(&sha256), sha256, file, req)
+            app.serve_counted(r, "", r.store().path(&sha256), sha256, file, req)
                 .await
         }
         _ => not_found(),

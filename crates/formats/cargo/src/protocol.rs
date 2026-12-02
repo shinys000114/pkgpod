@@ -164,7 +164,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             };
             let file = format!("{name}-{vers}.crate");
             app.serve_counted(
-                &a.repo.name,
+                &a.repo,
                 "",
                 a.repo.store().path(&sha256),
                 sha256,

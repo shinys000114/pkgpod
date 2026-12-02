@@ -127,8 +127,7 @@ pub(super) async fn get_manifest(
             Some(re.to_string())
         };
         if let Some(tag) = tag {
-            cx.app
-                .downloaded(resp.status(), &cx.r.name, &cx.image, &tag);
+            cx.app.downloaded(resp.status(), &cx.r, &cx.image, &tag);
         }
     }
     resp

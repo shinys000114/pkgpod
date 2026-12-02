@@ -297,15 +297,8 @@ pub async fn read(
             match found {
                 Some(Entry::Blob { sha256, .. }) if !rel.iter().any(|x| x.starts_with('_')) => {
                     let name = rel.last().cloned().unwrap_or_default();
-                    app.serve_counted(
-                        &repo.name,
-                        "",
-                        repo.store().path(&sha256),
-                        sha256,
-                        &name,
-                        req,
-                    )
-                    .await
+                    app.serve_counted(repo, "", repo.store().path(&sha256), sha256, &name, req)
+                        .await
                 }
                 _ => not_found(),
             }

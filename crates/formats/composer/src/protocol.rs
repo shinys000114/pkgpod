@@ -146,15 +146,8 @@ pub async fn read(
             let path = format!("{vendor}/{pkg}/{file}");
             match app.engine().objects().resolve(&v.root, &path) {
                 Ok(Some(Entry::Blob { sha256, .. })) => {
-                    app.serve_counted(
-                        &repo.name,
-                        &path,
-                        repo.store().path(&sha256),
-                        sha256,
-                        file,
-                        req,
-                    )
-                    .await
+                    app.serve_counted(repo, &path, repo.store().path(&sha256), sha256, file, req)
+                        .await
                 }
                 _ => not_found(),
             }

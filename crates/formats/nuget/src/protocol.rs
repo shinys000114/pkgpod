@@ -108,7 +108,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             let stem = format!("{}.{}", id.to_ascii_lowercase(), ver.to_ascii_lowercase());
             if *file == format!("{stem}.nupkg") {
                 app.serve_counted(
-                    &a.repo.name,
+                    &a.repo,
                     "",
                     a.repo.store().path(&k.sha256),
                     k.sha256,
@@ -119,7 +119,7 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
             } else if *file == format!("{stem}.nuspec") {
                 match k.nuspec() {
                     Some(d) => {
-                        app.serve_counted(&a.repo.name, "", a.repo.store().path(&d), d, file, req)
+                        app.serve_counted(&a.repo, "", a.repo.store().path(&d), d, file, req)
                             .await
                     }
                     None => not_found(),

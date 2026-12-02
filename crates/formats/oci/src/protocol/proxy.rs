@@ -427,7 +427,7 @@ pub(super) async fn proxy(
             };
             // A client that has it already (a 304) did not pull it.
             if by_tag && !head && resp.status() == StatusCode::OK {
-                app.downloaded(resp.status(), &r.name, image, re);
+                app.downloaded(resp.status(), r, image, re);
             }
             used(app, r, &path);
             used(app, r, &format!("{image}/manifests/sha256:{}", sha.hex()));

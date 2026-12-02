@@ -1024,7 +1024,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let mut resp = crate::serving::serve_kept(&file, &sha, &name, None, class, req).await;
     kept_type(&mut resp, &row);
     if a.count {
-        app.stats.named(counts, &resp, &r.name, &a.name, &a.version);
+        app.stats.named(counts, &resp, &r, &a.name, &a.version);
     }
     used(&app, &r.name, &a.path);
     resp
@@ -1288,7 +1288,7 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         lead,
     )
     .await;
-    app.stats.named(counts, &resp, &r.name, &a.name, "");
+    app.stats.named(counts, &resp, &r, &a.name, "");
     resp
 }
 
@@ -1415,7 +1415,7 @@ async fn follow(
     let mut out = Response::new(Body::from_stream(body));
     // The lead's headers, as it streams the same file.
     streamed_headers(out.headers_mut(), length, &content_type, &last_modified);
-    app.stats.named(counts, &out, &r.name, &a.name, "");
+    app.stats.named(counts, &out, r, &a.name, "");
     out
 }
 
@@ -1584,7 +1584,7 @@ async fn files_kept(
     let class = crate::serving::upstream_class(&r.format, &name, a.kind == CacheKind::Meta);
     let mut resp = crate::serving::serve_kept(&file, &sha, &name, None, class, req).await;
     kept_type(&mut resp, &row);
-    app.stats.named(counts, &resp, &r.name, &a.name, "");
+    app.stats.named(counts, &resp, r, &a.name, "");
     used(app, &r.name, &a.path);
     resp
 }

@@ -118,14 +118,7 @@ pub async fn read(
             };
             let name = format!("{ver}.{ext}");
             let mut r = app
-                .serve_counted(
-                    &repo.name,
-                    &path,
-                    repo.store().path(&sha256),
-                    sha256,
-                    &name,
-                    req,
-                )
+                .serve_counted(repo, &path, repo.store().path(&sha256), sha256, &name, req)
                 .await;
             if ext == "mod" {
                 r.headers_mut().insert(

@@ -539,15 +539,8 @@ async fn file_op(
         .flatten();
         return match found {
             Some(sha) => {
-                app.serve_counted(
-                    &a.repo.name,
-                    &path,
-                    a.repo.store().path(&sha),
-                    sha,
-                    file,
-                    req,
-                )
-                .await
+                app.serve_counted(&a.repo, &path, a.repo.store().path(&sha), sha, file, req)
+                    .await
             }
             None => text(StatusCode::NOT_FOUND, format!("{path} not found")),
         };

@@ -151,15 +151,8 @@ pub async fn handle(app: Arc<dyn Host>, a: Ask, req: Request) -> Response {
                 .resolve(&v.root, &format!("{name}/{file}"))
             {
                 Ok(Some(Entry::Blob { sha256, .. })) => {
-                    app.serve_counted(
-                        &a.repo.name,
-                        "",
-                        a.repo.store().path(&sha256),
-                        sha256,
-                        file,
-                        req,
-                    )
-                    .await
+                    app.serve_counted(&a.repo, "", a.repo.store().path(&sha256), sha256, file, req)
+                        .await
                 }
                 _ => error(StatusCode::NOT_FOUND, "not found"),
             }

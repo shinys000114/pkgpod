@@ -65,7 +65,7 @@ impl Host for App {
         })
     }
 
-    fn downloaded(&self, status: StatusCode, repo: &str, name: &str, version: &str) {
+    fn downloaded(&self, status: StatusCode, repo: &RepoInfo, name: &str, version: &str) {
         self.stats.named_status(
             crate::serving::stats::Counts::Whole,
             status,

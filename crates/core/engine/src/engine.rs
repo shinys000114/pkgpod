@@ -1185,19 +1185,19 @@ impl Engine {
         })?)
     }
 
-    /// The package (name, version) the current version's catalog lists
-    /// at `path`, or for a file with `sha` (served under another path).
+    /// The package (name, version) the current version's catalog of
+    /// repository `repo` (its id) lists at `path`, or for a file with
+    /// `sha` (served under another path).
     pub fn catalog_item(
         &self,
-        repo: &str,
+        repo: i64,
         path: &str,
         sha: Option<&Digest>,
     ) -> Result<Option<(String, String)>> {
         Ok(self.db.read(|c| {
             let by_path = c
                 .query_row(
-                    "SELECT c.name, c.version FROM catalog c JOIN repos r ON r.id = c.repo
-                     WHERE r.name = ?1 AND c.path = ?2",
+                    "SELECT name, version FROM catalog WHERE repo = ?1 AND path = ?2",
                     params![repo, path],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -1206,8 +1206,8 @@ impl Engine {
                 (Some(x), _) => Ok(Some(x)),
                 (None, Some(sha)) => c
                     .query_row(
-                        "SELECT c.name, c.version FROM catalog c JOIN repos r ON r.id = c.repo
-                         WHERE r.name = ?1 AND c.sha256 = ?2 LIMIT 1",
+                        "SELECT name, version FROM catalog WHERE repo = ?1 AND sha256 = ?2
+                         LIMIT 1",
                         params![repo, sha],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
