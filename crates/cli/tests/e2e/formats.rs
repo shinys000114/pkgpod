@@ -4,7 +4,10 @@
 //! uploads, archives, a TLS listener, a client's output), and the checks
 //! that are one table over formats.
 
-use std::process::Output;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use reqwest::blocking::Body;
 
 use crate::common::*;
 
@@ -56,4 +59,70 @@ pub(crate) fn outcome(o: Output) -> (bool, String) {
     let out = String::from_utf8_lossy(&o.stdout);
     let err = String::from_utf8_lossy(&o.stderr);
     (o.status.success(), format!("{out}{err}"))
+}
+
+/// `PUT path` at the serving listener with `body`, the token as Basic
+/// credentials (user "token"): the status and the text.
+pub(crate) fn put_as(s: &Server, path: &str, tok: &str, body: impl Into<Body>) -> (u16, String) {
+    let r = reqwest::blocking::Client::new().put(s.url(path));
+    let r = r.basic_auth("token", Some(tok)).body(body).send().unwrap();
+    (r.status().as_u16(), r.text().unwrap())
+}
+
+/// `GET path` at the serving listener, the token as Basic credentials:
+/// the status and the text.
+pub(crate) fn get_as(s: &Server, path: &str, tok: &str) -> (u16, String) {
+    get(&s.url(path), Some(("token", tok)))
+}
+
+/// `url` (http) with the token as its credentials (user "token").
+pub(crate) fn with_token(url: &str, tok: &str) -> String {
+    url.replacen("http://", &format!("http://token:{tok}@"), 1)
+}
+
+/// The signing key "main", made by the server.
+#[track_caller]
+pub(crate) fn main_key(s: &Server) {
+    let who = "pkgpod e2e <e2e@example.invalid>";
+    s.cli(&["key", "generate", "main", who]).unwrap();
+}
+
+/// A listener "tls" of `s` on a port of its own, with a certificate for
+/// `name` (an IP address or a DNS name) that openssl makes, `dir`/ca.pem
+/// (its key `dir`/key.pem): the port.
+#[track_caller]
+pub(crate) fn tls_listener(s: &mut Server, dir: &Path, name: &str) -> u16 {
+    let (cert, key) = (dir.join("ca.pem"), dir.join("key.pem"));
+    let kind = if name.parse::<std::net::IpAddr>().is_ok() {
+        "IP"
+    } else {
+        "DNS"
+    };
+    let mut c = Command::new("openssl");
+    c.args([
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+    ])
+    .args(["-subj", &format!("/CN={name}")])
+    .args(["-addext", &format!("subjectAltName={kind}:{name}")])
+    .arg("-keyout")
+    .arg(&key)
+    .arg("-out")
+    .arg(&cert);
+    let (ok, out) = outcome(c.output().unwrap());
+    assert!(ok, "{out}");
+    let port = free_port();
+    let at = format!("127.0.0.1:{port}");
+    let (cert, key) = (cert.to_str().unwrap(), key.to_str().unwrap());
+    s.cli(&["listener", "set", "tls", &at, "--cert", cert, "--key", key])
+        .unwrap();
+    s.wait_listening(port, Some("tls"));
+    port
+}
+
+/// A console page as a new admin, "viewer", sees it.
+pub(crate) fn console_page(s: &Server, path: &str) -> String {
+    let (c, sid, _) = console_session(s, "viewer", "viewer-password");
+    let r = c.get(format!("{}{path}", s.api));
+    let r = r.header("cookie", format!("pkgpod_session={sid}"));
+    r.send().unwrap().text().unwrap()
 }

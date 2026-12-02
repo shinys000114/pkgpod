@@ -2,12 +2,83 @@
 
 //! Go module proxies, with go.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pkgpod_deb::testutil::have;
 
 use crate::common::*;
+use crate::formats::{get_as, outcome, put_as, repo, repo_token, repos, tls_listener, token};
+
+/// Runs go with its own home, module cache and build cache in `home`,
+/// GOPROXY set to `proxy`, credentials from `home/netrc` (go sends them
+/// over https only) and `home/ca.pem` trusted.
+fn go(home: &Path, cwd: &Path, proxy: &str, args: &[&str]) -> (bool, String) {
+    let mut c = Command::new("go");
+    c.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("GOPATH", home.join("gopath"))
+        .env("GOCACHE", home.join("gocache"))
+        .env("GOPROXY", proxy)
+        .env("GOSUMDB", "off")
+        // A writable module cache: the test's directory goes with it.
+        .env("GOFLAGS", "-mod=mod -modcacherw")
+        .env("GOTOOLCHAIN", "local")
+        .env("NETRC", home.join("netrc"))
+        .env("SSL_CERT_FILE", home.join("ca.pem"));
+    outcome(c.args(args).current_dir(cwd).output().unwrap())
+}
+
+/// A home for go, `dir`/`name`, and an app module in it.
+fn go_env(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let home = dir.join(name);
+    let app = home.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("go.mod"), "module app\n\ngo 1.21\n").unwrap();
+    (home, app)
+}
+
+/// What go lists of `module`'s versions through `proxy` (one line), or
+/// what it said when it failed.
+fn listed(home: &Path, app: &Path, proxy: &str, module: &str) -> String {
+    let (ok, out) = go(home, app, proxy, &["list", "-m", "-versions", module]);
+    if ok {
+        out.trim().to_string()
+    } else {
+        format!("failed: {out}")
+    }
+}
+
+/// A module zip as `git archive` makes it, of a module with one package.
+pub(crate) fn go_module_zip(dir: &Path, module: &str, version: &str, body: &str) -> Vec<u8> {
+    let d = dir.join(format!("{}-{version}", module.replace('/', "_")));
+    std::fs::create_dir_all(&d).unwrap();
+    let pkg = module.rsplit('/').next().unwrap().to_lowercase();
+    std::fs::write(d.join("go.mod"), format!("module {module}\n\ngo 1.21\n")).unwrap();
+    let code = format!("package {pkg}\n\nfunc Hello() string {{ return {body:?} }}\n");
+    std::fs::write(d.join(format!("{pkg}.go")), code).unwrap();
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+        let (ok, out) = outcome(c.args(args).current_dir(&d).output().unwrap());
+        assert!(ok, "{out}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", version]);
+    let out = d.join("module.zip");
+    let prefix = format!("--prefix={module}@{version}/");
+    git(&[
+        "archive",
+        "--format=zip",
+        &prefix,
+        "-o",
+        out.to_str().unwrap(),
+        "HEAD",
+    ]);
+    std::fs::read(out).unwrap()
+}
 
 /// A group of Go module proxies with go.
 #[test]
@@ -16,93 +87,47 @@ fn group_of_go_proxies() {
         return;
     }
     let s = Server::start();
-    for r in ["g1", "g2"] {
-        s.cli(&["repo", "create", r, "-f", "go"]).unwrap();
-    }
-    s.cli(&[
-        "repo",
-        "create",
-        "gg",
-        "-f",
-        "go",
-        "-k",
-        "group",
-        "-s",
-        "members=g1,g2",
-    ])
-    .unwrap();
-    let w = s
-        .cli(&["token", "create", "w", "--repos", "g1,g2", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    repos(
+        &s,
+        &["g1 -f go", "g2 -f go", "gg -f go -k group -s members=g1,g2"],
+    );
+    let w = token(&s, "w", "g1,g2", true);
     let src = s.dir.path().join("src");
-    std::fs::create_dir_all(&src).unwrap();
-    let c = reqwest::blocking::Client::new();
     for (r, m, v) in [
         ("g1", "example.com/greet", "v1.0.0"),
         ("g2", "example.com/greet", "v1.1.0"),
         ("g2", "example.com/other", "v0.3.0"),
     ] {
         let zip = go_module_zip(&src.join(r), m, v, &format!("{m} {v}"));
-        let r = c
-            .put(s.url(&format!("/{r}/upload")))
-            .basic_auth("token", Some(&w))
-            .body(zip)
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201, "{}", r.text().unwrap());
+        let (st, out) = put_as(&s, &format!("/{r}/upload"), &w, zip);
+        assert_eq!(st, 201, "{out}");
     }
-    let gt = s
-        .cli(&["token", "create", "r", "--repos", "gg"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let get = |p: &str| {
-        let r = c
-            .get(s.url(&format!("/gg/{p}")))
-            .basic_auth("token", Some(&gt))
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
-    };
+    let gt = token(&s, "r", "gg", false);
+    let get = |p: &str| get_as(&s, p, &gt);
     // A module from the first member that has it, alone: its list, and
-    // not a later member's version even when asked for by name.
-    assert_eq!(get("example.com/greet/@v/list"), (200, "v1.0.0\n".into()));
-    assert_eq!(get("example.com/greet/@v/v1.1.0.info").0, 404);
-    assert_eq!(get("example.com/other/@v/list"), (200, "v0.3.0\n".into()));
+    // not a later member's version even when asked for by name; a
+    // member's address is not the group's.
     assert_eq!(
-        c.get(s.url("/g1/example.com/greet/@v/list"))
-            .basic_auth("token", Some(&gt))
-            .send()
-            .unwrap()
-            .status(),
-        404
+        get("/gg/example.com/greet/@v/list"),
+        (200, "v1.0.0\n".into())
     );
+    assert_eq!(get("/gg/example.com/greet/@v/v1.1.0.info").0, 404);
+    assert_eq!(
+        get("/gg/example.com/other/@v/list"),
+        (200, "v0.3.0\n".into())
+    );
+    assert_eq!(get("/g1/example.com/greet/@v/list").0, 404);
     // go itself, through the group (public: go sends credentials only
     // over https).
     for r in ["g1", "g2", "gg"] {
         s.cli(&["repo", "set", r, "visibility=public"]).unwrap();
     }
-    let home = s.dir.path().join("gohome");
-    std::fs::create_dir_all(&home).unwrap();
-    let app = s.dir.path().join("goapp");
-    std::fs::create_dir_all(&app).unwrap();
-    std::fs::write(app.join("go.mod"), "module app\n\ngo 1.21\n").unwrap();
+    let (home, app) = go_env(s.dir.path(), "gohome");
     let reg = s.url("/gg/");
-    let (ok, out) = go(
-        &home,
-        &app,
-        &reg,
-        &["list", "-m", "-versions", "example.com/greet"],
-    );
-    assert!(ok && out.trim() == "example.com/greet v1.0.0", "{out}");
-    let (ok, out) = go(
-        &home,
-        &app,
-        &reg,
-        &["mod", "download", "-json", "example.com/other@v0.3.0"],
-    );
+    let greet = listed(&home, &app, &reg, "example.com/greet");
+    assert_eq!(greet, "example.com/greet v1.0.0");
+    let download = ["mod", "download", "-json", "example.com/other@v0.3.0"];
+    let (ok, out) = go(&home, &app, &reg, &download);
     assert!(ok, "{out}");
 }
 
@@ -115,33 +140,14 @@ fn go_proxy_cache() {
         return;
     }
     let mut up = Server::start();
-    up.cli(&[
-        "repo",
-        "create",
-        "mods",
-        "-f",
-        "go",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let ut = up
-        .cli(&["token", "create", "w", "--repos", "mods", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let ut = repo_token(&up, "mods -f go -s visibility=public");
     let src = up.dir.path().join("src");
-    let c = reqwest::blocking::Client::new();
     let upload = |s: &Server, repo: &str, tok: &str, m: &str, v: &str, body: &str| {
         let zip = go_module_zip(&src.join(repo), m, v, body);
-        let r = c
-            .put(s.url(&format!("/{repo}/upload")))
-            .basic_auth("token", Some(tok))
-            .body(zip)
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201, "{}", r.text().unwrap());
+        let (st, out) = put_as(s, &format!("/{repo}/upload"), tok, zip);
+        assert_eq!(st, 201, "{out}");
     };
+    let upstream_has = |m: &str, v: &str, body: &str| upload(&up, "mods", &ut, m, v, body);
     // Big even zipped: hex from a xorshift, 1.2 MB (about 0.6 zipped).
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
     let big: String = (0..(1200 << 10) / 16)
@@ -152,97 +158,33 @@ fn go_proxy_cache() {
             format!("{x:016x}")
         })
         .collect();
-    upload(
-        &up,
-        "mods",
-        &ut,
-        "example.com/greet",
-        "v1.0.0",
-        "greet v1.0.0",
-    );
-    upload(
-        &up,
-        "mods",
-        &ut,
-        "example.com/big",
-        "v1.0.0",
-        &format!("big one {big}"),
-    );
-    upload(
-        &up,
-        "mods",
-        &ut,
-        "example.com/big2",
-        "v1.0.0",
-        &format!("big two {big}"),
-    );
+    upstream_has("example.com/greet", "v1.0.0", "greet v1.0.0");
+    upstream_has("example.com/big", "v1.0.0", &format!("big one {big}"));
+    upstream_has("example.com/big2", "v1.0.0", &format!("big two {big}"));
     let s = Server::start();
     let upstream = format!("http://127.0.0.1:{}/mods/", up.serve_port);
-    s.cli(&[
-        "repo",
-        "create",
-        "gp",
-        "-f",
-        "go",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream={upstream}"),
-        "-s",
-        "visibility=public",
-        "-s",
-        "exclude=example.com/internal/*",
-    ])
-    .unwrap();
-    let e = s
-        .cli(&[
-            "repo",
-            "create",
-            "np",
-            "-f",
-            "deb",
-            "-k",
-            "proxy",
-            "-s",
-            "upstream=http://x/",
-        ])
-        .unwrap_err();
+    let spec = format!(
+        "gp -f go -k proxy -s upstream={upstream} -s visibility=public -s exclude=example.com/internal/*"
+    );
+    repo(&s, &spec);
+    let np: Vec<&str> = "repo create np -f deb -k proxy -s upstream=http://x/"
+        .split(' ')
+        .collect();
+    let e = s.cli(&np).unwrap_err();
     assert!(e.contains("have no proxies"), "{e}");
-    let goenv = |name: &str| {
-        let home = s.dir.path().join(name);
-        let app = home.join("app");
-        std::fs::create_dir_all(&app).unwrap();
-        std::fs::write(app.join("go.mod"), "module app\n\ngo 1.21\n").unwrap();
-        (home, app)
-    };
     let reg = s.url("/gp/");
     // Cold: fetched from the upstream, and counted.
-    let (home, app) = goenv("h1");
-    let (ok, out) = go(
-        &home,
-        &app,
-        &reg,
-        &["mod", "download", "-json", "example.com/greet@v1.0.0"],
-    );
+    let (home, app) = go_env(s.dir.path(), "h1");
+    let at = |args: &[&str]| go(&home, &app, &reg, args);
+    let list = || listed(&home, &app, &reg, "example.com/greet");
+    let (ok, out) = at(&["mod", "download", "-json", "example.com/greet@v1.0.0"]);
     assert!(ok, "{out}");
-    let (ok, out) = go(
-        &home,
-        &app,
-        &reg,
-        &["list", "-m", "-versions", "example.com/greet"],
-    );
-    assert!(ok && out.trim() == "example.com/greet v1.0.0", "{out}");
-    assert_eq!(
-        s.json(&["downloads", "gp"])["packages"][0]["name"],
-        "example.com/greet"
-    );
+    assert_eq!(list(), "example.com/greet v1.0.0");
+    let d = s.json(&["downloads", "gp"]);
+    assert_eq!(d["packages"][0]["name"], "example.com/greet", "{d}");
     let cache = s.json(&["cache", "gp"]);
-    let paths: Vec<&str> = cache["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["path"].as_str().unwrap())
-        .collect();
+    let rows = cache["rows"].as_array().unwrap();
+    let paths: Vec<&str> = rows.iter().map(|r| r["path"].as_str().unwrap()).collect();
     for p in [
         "example.com/greet/@v/v1.0.0.zip",
         "example.com/greet/@v/v1.0.0.mod",
@@ -251,77 +193,32 @@ fn go_proxy_cache() {
         assert!(paths.contains(&p), "{p}: {cache}");
     }
     // A new version upstream: seen once the list is older than its time.
-    upload(
-        &up,
-        "mods",
-        &ut,
-        "example.com/greet",
-        "v1.1.0",
-        "greet v1.1.0",
-    );
-    let (ok, out) = go(
-        &home,
-        &app,
-        &reg,
-        &["list", "-m", "-versions", "example.com/greet"],
-    );
-    assert!(
-        ok && out.trim() == "example.com/greet v1.0.0",
-        "still the cached list: {out}"
-    );
+    upstream_has("example.com/greet", "v1.1.0", "greet v1.1.0");
+    assert_eq!(list(), "example.com/greet v1.0.0", "still the cached list");
     s.cli(&["repo", "set", "gp", "metadata_minutes=0"]).unwrap();
-    let (ok, out) = go(
-        &home,
-        &app,
-        &reg,
-        &["list", "-m", "-versions", "example.com/greet"],
-    );
-    assert!(
-        ok && out.trim() == "example.com/greet v1.0.0 v1.1.0",
-        "{out}"
-    );
+    assert_eq!(list(), "example.com/greet v1.0.0 v1.1.0");
     // An excluded name is not asked for upstream.
-    let r = c
-        .get(s.url("/gp/example.com/internal/tool/@v/list"))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 404);
-    assert!(
-        !s.json(&["cache", "gp", "list", "example.com/internal"])
-            .to_string()
-            .contains("internal")
-    );
+    let st = get(&s.url("/gp/example.com/internal/tool/@v/list"), None).0;
+    assert_eq!(st, 404);
+    let kept = s.json(&["cache", "gp", "list", "example.com/internal"]);
+    assert!(!kept.to_string().contains("internal"), "{kept}");
     // Pinned, and the size limit: the least recently used unpinned go.
-    let (ok, out) = go(
-        &home,
-        &app,
-        &reg,
-        &["mod", "download", "example.com/big@v1.0.0"],
-    );
+    let (ok, out) = at(&["mod", "download", "example.com/big@v1.0.0"]);
     assert!(ok, "{out}");
+    let zips = [
+        "example.com/big/@v/v1.0.0.zip",
+        "example.com/greet/@v/v1.0.0.zip",
+    ];
     let out = s
-        .cli(&[
-            "cache",
-            "gp",
-            "pin",
-            "example.com/big/@v/v1.0.0.zip",
-            "example.com/greet/@v/v1.0.0.zip",
-        ])
+        .cli(&[&["cache", "gp", "pin"][..], &zips].concat())
         .unwrap();
-    assert!(
-        out.contains("6 changed"),
-        "the zips with their .info and .mod: {out}"
-    );
+    let with = "the zips with their .info and .mod";
+    assert!(out.contains("6 changed"), "{with}: {out}");
     // go reads the latest version's go.mod for retractions: kept too.
-    s.cli(&["cache", "gp", "pin", "example.com/greet/@v/v1.1.0.info"])
-        .unwrap();
+    let info = "example.com/greet/@v/v1.1.0.info";
+    s.cli(&["cache", "gp", "pin", info]).unwrap();
     s.cli(&["repo", "set", "gp", "max_mib=1"]).unwrap();
-    let (ok, out) = go(
-        &home,
-        &app,
-        &reg,
-        &["mod", "download", "example.com/big2@v1.0.0"],
-    );
+    let (ok, out) = at(&["mod", "download", "example.com/big2@v1.0.0"]);
     assert!(ok, "{out}");
     let cache = s.json(&["cache", "gp"]).to_string();
     assert!(cache.contains("example.com/big/@v/v1.0.0.zip"), "{cache}");
@@ -330,206 +227,68 @@ fn go_proxy_cache() {
     // Garbage collection keeps what the cache names; with the upstream
     // gone, what is cached still installs (metadata as it was).
     s.cli(&["gc", "--grace-hours", "0"]).unwrap();
-    Command::new("kill")
-        .arg(up.child.id().to_string())
-        .status()
-        .unwrap();
+    let pid = up.child.id().to_string();
+    Command::new("kill").arg(pid).status().unwrap();
     let _ = up.child.wait();
-    let (home2, app2) = goenv("h2");
-    let (ok, out) = go(
-        &home2,
-        &app2,
-        &reg,
-        &["mod", "download", "-json", "example.com/greet@v1.0.0"],
-    );
-    assert!(ok, "{out}");
-    let (ok, out) = go(
-        &home2,
-        &app2,
-        &reg,
+    let (home2, app2) = go_env(s.dir.path(), "h2");
+    for args in [
+        &["mod", "download", "-json", "example.com/greet@v1.0.0"][..],
         &["mod", "download", "example.com/big@v1.0.0"],
-    );
-    assert!(ok, "{out}");
-    let (ok, out) = go(
-        &home2,
-        &app2,
-        &reg,
-        &["list", "-m", "-versions", "example.com/greet"],
-    );
-    assert!(
-        ok && out.trim() == "example.com/greet v1.0.0 v1.1.0",
-        "{out}"
-    );
+    ] {
+        let (ok, out) = go(&home2, &app2, &reg, args);
+        assert!(ok, "{args:?}: {out}");
+    }
+    let greet = listed(&home2, &app2, &reg, "example.com/greet");
+    assert_eq!(greet, "example.com/greet v1.0.0 v1.1.0");
     // Evicted: gone until the upstream is back.
-    let out = s
-        .cli(&["cache", "gp", "evict", "example.com/greet/@v/v1.0.0.zip"])
-        .unwrap();
+    let evict = ["cache", "gp", "evict", "example.com/greet/@v/v1.0.0.zip"];
+    let out = s.cli(&evict).unwrap();
     assert!(out.contains("1 changed"), "{out}");
-    let r = c
-        .get(s.url("/gp/example.com/greet/@v/v1.0.0.zip"))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 502);
+    let zip = s.url("/gp/example.com/greet/@v/v1.0.0.zip");
+    assert_eq!(get(&zip, None).0, 502);
     up.restart();
-    let r = c
-        .get(s.url("/gp/example.com/greet/@v/v1.0.0.zip"))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    let out = s
-        .cli(&["cache", "gp", "prefetch", "example.com/greet/@v/v1.1.0.zip"])
-        .unwrap();
+    assert_eq!(get(&zip, None).0, 200);
+    let prefetch = ["cache", "gp", "prefetch", "example.com/greet/@v/v1.1.0.zip"];
+    let out = s.cli(&prefetch).unwrap();
     assert!(out.contains("cached"), "{out}");
     // In a group after a hosted repository: its own module wins; the
     // others come through the proxy.
-    s.cli(&[
-        "repo",
-        "create",
-        "own",
-        "-f",
-        "go",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let ot = s
-        .cli(&["token", "create", "o", "--repos", "own", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let ot = repo_token(&s, "own -f go -s visibility=public");
     upload(&s, "own", &ot, "example.com/greet", "v1.9.0", "ours");
-    s.cli(&[
-        "repo",
-        "create",
-        "all",
-        "-f",
-        "go",
-        "-k",
-        "group",
-        "-s",
-        "members=own,gp",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let (home3, app3) = goenv("h3");
+    let spec = "all -f go -k group -s members=own,gp -s visibility=public";
+    repo(&s, spec);
+    let (home3, app3) = go_env(s.dir.path(), "h3");
     let greg = s.url("/all/");
-    let (ok, out) = go(
-        &home3,
-        &app3,
-        &greg,
-        &["list", "-m", "-versions", "example.com/greet"],
-    );
-    assert!(ok && out.trim() == "example.com/greet v1.9.0", "{out}");
-    let (ok, out) = go(
-        &home3,
-        &app3,
-        &greg,
-        &["mod", "download", "example.com/big2@v1.0.0"],
-    );
+    let greet = listed(&home3, &app3, &greg, "example.com/greet");
+    assert_eq!(greet, "example.com/greet v1.9.0");
+    let download = ["mod", "download", "example.com/big2@v1.0.0"];
+    let (ok, out) = go(&home3, &app3, &greg, &download);
     assert!(ok, "{out}");
     // Writes are refused: an anonymous caller is asked to log in first.
-    let r = c.put(s.url("/gp/upload")).body("x").send().unwrap();
-    assert_eq!(r.status().as_u16(), 401);
+    let r = reqwest::blocking::Client::new().put(s.url("/gp/upload"));
+    assert_eq!(r.body("x").send().unwrap().status().as_u16(), 401);
     // The console's pages of a proxy.
     let (cc, sid, csrf) = console_session(&s, "pc", "pc-password");
+    let cookie = format!("pkgpod_session={sid}");
     let page = |p: &str| {
-        let r = cc
-            .get(format!("{}{p}", s.api))
-            .header("cookie", format!("pkgpod_session={sid}"))
-            .send()
-            .unwrap();
+        let r = cc.get(format!("{}{p}", s.api)).header("cookie", &cookie);
+        let r = r.send().unwrap();
         (r.status().as_u16(), r.text().unwrap())
     };
     let (st, body) = page("/r/gp");
-    assert!(
-        st == 200 && body.contains("Cached") && body.contains(&upstream),
-        "{body}"
-    );
+    let shown = body.contains("Cached") && body.contains(&upstream);
+    assert!(st == 200 && shown, "{body}");
     let (st, body) = page("/r/gp/cache");
-    assert!(
-        st == 200 && body.contains("example.com/big/@v/v1.0.0.zip") && body.contains("pinned"),
-        "{body}"
-    );
+    let shown = body.contains("example.com/big/@v/v1.0.0.zip") && body.contains("pinned");
+    assert!(st == 200 && shown, "{body}");
     for p in ["/r/gp/use", "/r/gp/settings"] {
         assert_eq!(page(p).0, 200, "{p}");
     }
-    let r = cc
-        .post(format!("{}/c/r/gp/cache/unpin", s.api))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .header("x-csrf-token", &csrf)
-        .form(&[("path", "example.com/big/@v/v1.0.0.zip")])
-        .send()
-        .unwrap()
-        .text()
-        .unwrap();
-    assert!(r.contains("unpin: 3 changed"), "{r}");
-}
-
-/// Runs go with its own home, module cache and build cache in `home`,
-/// GOPROXY set to `proxy`, credentials from `home/netrc` (go sends them
-/// over https only) and `home/ca.pem` trusted.
-fn go(home: &Path, cwd: &Path, proxy: &str, args: &[&str]) -> (bool, String) {
-    let o = Command::new("go")
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", home)
-        .env("GOPATH", home.join("gopath"))
-        .env("GOCACHE", home.join("gocache"))
-        .env("GOPROXY", proxy)
-        .env("GOSUMDB", "off")
-        // A writable module cache: the test's directory goes with it.
-        .env("GOFLAGS", "-mod=mod -modcacherw")
-        .env("GOTOOLCHAIN", "local")
-        .env("NETRC", home.join("netrc"))
-        .env("SSL_CERT_FILE", home.join("ca.pem"))
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .unwrap();
-    (
-        o.status.success(),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)
-        ),
-    )
-}
-
-/// A module zip as `git archive` makes it, of a module with one package.
-fn go_module_zip(dir: &Path, module: &str, version: &str, body: &str) -> Vec<u8> {
-    let d = dir.join(format!("{}-{version}", module.replace('/', "_")));
-    std::fs::create_dir_all(&d).unwrap();
-    let pkg = module.rsplit('/').next().unwrap().to_lowercase();
-    std::fs::write(d.join("go.mod"), format!("module {module}\n\ngo 1.21\n")).unwrap();
-    std::fs::write(
-        d.join(format!("{pkg}.go")),
-        format!("package {pkg}\n\nfunc Hello() string {{ return {body:?} }}\n"),
-    )
-    .unwrap();
-    let git = |args: &[&str]| {
-        let o = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-            .args(args)
-            .current_dir(&d)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    };
-    git(&["init", "-q"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-qm", version]);
-    let out = d.join("module.zip");
-    git(&[
-        "archive",
-        "--format=zip",
-        &format!("--prefix={module}@{version}/"),
-        "-o",
-        out.to_str().unwrap(),
-        "HEAD",
-    ]);
-    std::fs::read(out).unwrap()
+    let r = cc.post(format!("{}/c/r/gp/cache/unpin", s.api));
+    let r = r.header("cookie", &cookie).header("x-csrf-token", &csrf);
+    let r = r.form(&[("path", "example.com/big/@v/v1.0.0.zip")]);
+    let said = r.send().unwrap().text().unwrap();
+    assert!(said.contains("unpin: 3 changed"), "{said}");
 }
 
 #[test]
@@ -542,84 +301,29 @@ fn go_modules_through_the_proxy() {
     // certificate of its own for 127.0.0.1.
     let home = s.dir.path().join("gohome");
     std::fs::create_dir_all(&home).unwrap();
-    let (cert, key) = (home.join("ca.pem"), home.join("key.pem"));
-    let o = Command::new("openssl")
-        .args([
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        ])
-        .args([
-            "-subj",
-            "/CN=127.0.0.1",
-            "-addext",
-            "subjectAltName=IP:127.0.0.1",
-        ])
-        .arg("-keyout")
-        .arg(&key)
-        .arg("-out")
-        .arg(&cert)
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let tls_port = free_port();
-    s.cli(&[
-        "listener",
-        "set",
-        "tls",
-        &format!("127.0.0.1:{tls_port}"),
-        "--cert",
-        cert.to_str().unwrap(),
-        "--key",
-        key.to_str().unwrap(),
-    ])
-    .unwrap();
-    s.wait_listening(tls_port, Some("tls"));
-    s.cli(&["repo", "create", "gomods", "-f", "go"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "gomods", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
+    let tls = tls_listener(&mut s, &home, "127.0.0.1");
+    let tok = repo_token(&s, "gomods -f go");
     let src = s.dir.path().join("gosrc");
-    let c = reqwest::blocking::Client::new();
-    let upload = |zip: Vec<u8>| {
-        let r = c
-            .put(s.url("/gomods/upload"))
-            .basic_auth("token", Some(&tok))
-            .body(zip)
-            .send()
-            .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
+    let upload = |m: &str, v: &str, body: &str| {
+        put_as(&s, "/gomods/upload", &tok, go_module_zip(&src, m, v, body))
     };
     for (m, v) in [
         ("example.com/greet", "v1.0.0"),
         ("example.com/Team/tool", "v0.1.0"),
     ] {
-        let (st, out) = upload(go_module_zip(&src, m, v, &format!("{m} {v}")));
+        let (st, out) = upload(m, v, &format!("{m} {v}"));
         assert_eq!(st, 201, "{out}");
     }
     s.cli(&["label", "gomods", "first"]).unwrap();
-    let (st, out) = upload(go_module_zip(
-        &src,
-        "example.com/greet",
-        "v1.1.0",
-        "greet v1.1.0",
-    ));
+    let (st, out) = upload("example.com/greet", "v1.1.0", "greet v1.1.0");
     assert_eq!(st, 201, "{out}");
     // A version is published once.
-    let (st, out) = upload(go_module_zip(
-        &src,
-        "example.com/greet",
-        "v1.0.0",
-        "changed",
-    ));
+    let (st, out) = upload("example.com/greet", "v1.0.0", "changed");
     assert_eq!(st, 409, "{out}");
-    std::fs::write(
-        home.join("netrc"),
-        // go matches the machine against host:port.
-        format!("machine 127.0.0.1:{tls_port} login token password {tok}\n"),
-    )
-    .unwrap();
-    let reg = format!("https://127.0.0.1:{tls_port}/gomods/");
+    // go matches the machine against host:port.
+    let netrc = format!("machine 127.0.0.1:{tls} login token password {tok}\n");
+    std::fs::write(home.join("netrc"), netrc).unwrap();
+    let reg = format!("https://127.0.0.1:{tls}/gomods/");
     let app = src.join("app");
     std::fs::create_dir_all(&app).unwrap();
     std::fs::write(
@@ -633,20 +337,10 @@ fn go_modules_through_the_proxy() {
     )
     .unwrap();
     let (ok, out) = go(&home, &app, &reg, &["run", "."]);
-    assert!(
-        ok && out.contains("example.com/greet v1.0.0 | example.com/Team/tool v0.1.0"),
-        "{out}"
-    );
-    let (ok, out) = go(
-        &home,
-        &app,
-        &reg,
-        &["list", "-m", "-versions", "example.com/greet"],
-    );
-    assert!(
-        ok && out.contains("example.com/greet v1.0.0 v1.1.0"),
-        "{out}"
-    );
+    let both = "example.com/greet v1.0.0 | example.com/Team/tool v0.1.0";
+    assert!(ok && out.contains(both), "{out}");
+    let greet = listed(&home, &app, &reg, "example.com/greet");
+    assert_eq!(greet, "example.com/greet v1.0.0 v1.1.0");
     let (ok, out) = go(
         &home,
         &app,
@@ -658,34 +352,20 @@ fn go_modules_through_the_proxy() {
     let other = src.join("otherproxy/example.org/other/@v");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("list"), "v0.3.0\n").unwrap();
-    std::fs::write(
-        other.join("v0.3.0.info"),
-        r#"{"Version":"v0.3.0","Time":"2026-01-01T00:00:00Z"}"#,
-    )
-    .unwrap();
+    let info = r#"{"Version":"v0.3.0","Time":"2026-01-01T00:00:00Z"}"#;
+    std::fs::write(other.join("v0.3.0.info"), info).unwrap();
     std::fs::write(other.join("v0.3.0.mod"), "module example.org/other\n").unwrap();
-    let (ok, out) = go(
-        &home,
-        &app,
-        &format!("{reg},file://{}", src.join("otherproxy").display()),
-        &["list", "-m", "-versions", "example.org/other"],
-    );
-    assert!(ok && out.trim() == "example.org/other v0.3.0", "{out}");
+    let both = format!("{reg},file://{}", src.join("otherproxy").display());
+    let other = listed(&home, &app, &both, "example.org/other");
+    assert_eq!(other, "example.org/other v0.3.0");
     // A label is a proxy of its own.
-    let (ok, out) = go(
-        &home,
-        &app,
-        &format!("{reg}@first/"),
-        &["list", "-m", "-versions", "example.com/greet"],
-    );
-    assert!(ok && out.trim() == "example.com/greet v1.0.0", "{out}");
+    let first = format!("{reg}@first/");
+    let greet = listed(&home, &app, &first, "example.com/greet");
+    assert_eq!(greet, "example.com/greet v1.0.0");
     // A private proxy asks who is there, for every file.
     for f in ["list", "v1.0.0.info", "v1.0.0.mod", "v1.0.0.zip"] {
-        let r = c
-            .get(s.url(&format!("/gomods/example.com/greet/@v/{f}")))
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 401, "{f}");
+        let url = s.url(&format!("/gomods/example.com/greet/@v/{f}"));
+        assert_eq!(get(&url, None).0, 401, "{f}");
     }
 
     // Cleanup keeping the newest: v1.0.0's zip and go.mod go; go lists
@@ -696,13 +376,8 @@ fn go_modules_through_the_proxy() {
     assert_eq!(p["removals"][0]["version"], "v1.0.0", "{p}");
     assert_eq!(p["removals"].as_array().unwrap().len(), 1, "{p}");
     assert_eq!(p["total_changes"], 2, "the zip and its go.mod: {p}");
-    let (ok, out) = go(
-        &home,
-        &app,
-        &reg,
-        &["list", "-m", "-versions", "example.com/greet"],
-    );
-    assert!(ok && out.trim() == "example.com/greet v1.1.0", "{out}");
+    let greet = listed(&home, &app, &reg, "example.com/greet");
+    assert_eq!(greet, "example.com/greet v1.1.0");
 }
 
 /// go's version list, a version's `.info` and `@latest` are made for each
@@ -714,43 +389,21 @@ fn go_index_etag_revalidates() {
         return;
     }
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "gomods",
-        "-f",
-        "go",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "gomods", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let c = reqwest::blocking::Client::new();
+    let tok = repo_token(&s, "gomods -f go -s visibility=public");
     let src = s.dir.path().join("gosrc");
     for v in ["v1.0.0", "v1.1.0"] {
-        let r = c
-            .put(s.url("/gomods/upload"))
-            .basic_auth("token", Some(&tok))
-            .body(go_module_zip(&src, "example.com/hello", v, v))
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201);
+        let zip = go_module_zip(&src, "example.com/hello", v, v);
+        assert_eq!(put_as(&s, "/gomods/upload", &tok, zip).0, 201);
     }
+    let c = reqwest::blocking::Client::new();
     let mut wrong = Vec::new();
     for (path, ct) in [
         ("example.com/hello/@v/list", "text/plain; charset=utf-8"),
         ("example.com/hello/@v/v1.0.0.info", "application/json"),
         ("example.com/hello/@latest", "application/json"),
     ] {
-        wrong.extend(index_etag_wrongs(
-            &c,
-            &s.url(&format!("/gomods/{path}")),
-            ct,
-        ));
+        let url = s.url(&format!("/gomods/{path}"));
+        wrong.extend(index_etag_wrongs(&c, &url, ct));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
