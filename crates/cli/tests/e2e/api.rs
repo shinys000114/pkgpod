@@ -1669,3 +1669,195 @@ fn addr_setting_kept_in_normal_form() {
         .unwrap_err();
     assert!(e.contains("needs upstream"), "{e}");
 }
+
+/// Whether `repo`'s address is trusted, as the database keeps it.
+fn addr_trusted_in_db(s: &Server, repo: &str) -> bool {
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    c.query_row(
+        "SELECT addr_trusted FROM repos WHERE name = ?1",
+        [repo],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// The address a repository fetches from is trusted as who set it last
+/// is (A24, A24b): a server admin's, made or changed, may be on an
+/// internal network; a repository admin's may reach public addresses
+/// and what `upstream_allow` lists, and one out of that reach, written
+/// in any way or a name resolving to one, is refused as it is set,
+/// changing nothing. One sent back as it is keeps its trust, whoever
+/// sends it. A server admin trusts one as it is with `--trust-address`
+/// (`trust_address`), which no one else may send, and the audit says
+/// so. A reader is not told.
+#[test]
+fn addr_trust_follows_who_set_the_address() {
+    let s = Server::start_without_allow();
+    s.add_repo("px files proxy upstream=http://127.0.0.1:9/");
+    s.add_repo("fm files mirror source=rsync://127.0.0.1/files/");
+    s.add_repo("plain files");
+    s.add_user("dev", &[("px", "admin"), ("fm", "admin")]);
+    s.add_user("ro", &[("px", "read")]);
+    let trusted = |repo: &str| {
+        let v = s.json(&["repo", "show", repo]);
+        let t = v["address_trusted"].as_bool().expect("address_trusted");
+        assert_eq!(t, addr_trusted_in_db(&s, repo), "{repo}: as kept");
+        t
+    };
+    let upstream = || s.json(&["repo", "show", "px"])["settings"]["upstream"].clone();
+    let dev = As::User("dev", "dev-password");
+    let patch = |repo: &str, body: Value| {
+        let (st, v, _) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/repos/{repo}"),
+            dev,
+            body,
+        );
+        (st, v)
+    };
+    // Made by a server admin.
+    assert!(trusted("px") && trusted("fm"));
+    assert!(
+        s.json(&["repo", "show", "plain"])
+            .get("address_trusted")
+            .is_none()
+    );
+
+    // Sent back by its admin as it is, written another way, with
+    // another setting: kept.
+    let same = json!({"settings": {"upstream": "HTTP://127.0.0.1:9", "description": "x"}});
+    let (st, v) = patch("px", same);
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["address_trusted"], true, "{v}");
+    // Changed to what it may not reach: refused, nothing changed.
+    for to in [
+        "http://127.0.0.1:10/",
+        "http://2130706433:10/",
+        "http://[::ffff:127.0.0.1]:10/",
+        "http://localhost:9/",
+        "http://10.0.0.5/",
+        "http://169.254.169.254/",
+    ] {
+        let (st, v) = patch("px", json!({"settings": {"upstream": to}}));
+        assert_eq!(st, 403, "{to}: {v}");
+        let e = v["error"].as_str().unwrap();
+        assert!(
+            e.starts_with("setting upstream: ") && e.contains("server admins"),
+            "{e}"
+        );
+    }
+    assert_eq!(upstream(), "http://127.0.0.1:9/");
+    assert!(trusted("px"));
+    let (st, v) = patch("fm", json!({"settings": {"source": "127.0.0.1::other"}}));
+    assert_eq!(st, 403, "{v}");
+    // Nor may it trust one.
+    let (st, v) = patch("px", json!({"trust_address": true}));
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("server admins"),
+        "{v}"
+    );
+
+    // What upstream_allow lists it may set; then its address is not
+    // trusted, a server admin saving the repository or the same
+    // address after (A24b).
+    s.pkgpod("settings --upstream-allow 127.0.0.2");
+    let (st, v) = patch(
+        "px",
+        json!({"settings": {"upstream": "http://127.0.0.2:9/"}}),
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["address_trusted"], false, "{v}");
+    s.pkgpod("repo set px description=y upstream=http://127.0.0.2:9");
+    assert!(!trusted("px"));
+    // Back to the address a server admin had set: refused.
+    let (st, v) = patch(
+        "px",
+        json!({"settings": {"upstream": "http://127.0.0.1:9/"}}),
+    );
+    assert_eq!(st, 403, "{v}");
+    let (st, v) = patch("fm", json!({"settings": {"source": "127.0.0.2::files"}}));
+    assert_eq!(st, 200, "{v}");
+    assert!(!trusted("fm"));
+
+    // A server admin trusts it as it is; its admin's other changes keep
+    // that; a server admin's change of it is trusted, its admin's not.
+    let out = s.pkgpod("repo set px --trust-address");
+    assert!(out.contains("trusted"), "{out}");
+    assert_eq!(upstream(), "http://127.0.0.2:9/");
+    assert!(trusted("px"));
+    let rows = audited_rows(&s, "px", "repo settings");
+    assert!(
+        rows.iter().any(|d| d.ends_with("; address trusted")),
+        "{rows:?}"
+    );
+    let (st, v) = patch("px", json!({"settings": {"description": "z"}}));
+    assert_eq!((st, &v["address_trusted"]), (200, &json!(true)), "{v}");
+    s.pkgpod("repo set px upstream=http://127.0.0.1:9/");
+    assert!(trusted("px"));
+    let (st, v) = patch(
+        "px",
+        json!({"settings": {"upstream": "http://127.0.0.2:9/"}}),
+    );
+    assert_eq!((st, &v["address_trusted"]), (200, &json!(false)), "{v}");
+    let rows = audited_rows(&s, "px", "repo settings");
+    assert!(
+        rows.iter()
+            .any(|d| d.ends_with("; address no longer trusted")),
+        "{rows:?}"
+    );
+
+    // Only where there is an address to trust.
+    let e = s.try_pkgpod("repo set plain --trust-address").unwrap_err();
+    assert!(e.contains("fetches from no address"), "{e}");
+    // A reader is told neither the address nor whether it is trusted.
+    let (st, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos/px",
+        As::User("ro", "ro-password"),
+        Value::Null,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert!(
+        v.get("address_trusted").is_none() && v["settings"].get("upstream").is_none(),
+        "{v}"
+    );
+}
+
+/// A source on the server's own disk is a server admin's (A24c): a deb
+/// mirror's, which its admin may send back as it is (the console sends
+/// every field) but not change to another; an rpm mirror takes none.
+#[test]
+fn addr_trust_local_source_by_server_admins_only() {
+    let s = Server::start_without_allow();
+    let dir = s.dir.path().join("tree");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = format!("source=file://{}", dir.display());
+    s.add_repo(&format!("dm deb mirror {src} dists=focal"));
+    s.add_user("dev", &[("dm", "admin")]);
+    let shown = s.json(&["repo", "show", "dm"]);
+    assert_eq!(shown["address_trusted"], true, "{shown}");
+    let kept = shown["settings"]["source"].clone();
+    let dev = As::User("dev", "dev-password");
+    let patch = |settings: Value| {
+        let body = json!({ "settings": settings });
+        call(&s, Method::PATCH, "/api/v1/repos/dm", dev, body)
+    };
+    let (st, v, _) = patch(json!({"source": kept, "dists": "focal,jammy"}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["address_trusted"], true, "{v}");
+    let (st, v, _) = patch(json!({"source": "/etc/"}));
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("server admins"),
+        "{v}"
+    );
+    assert_eq!(s.json(&["repo", "show", "dm"])["settings"]["source"], kept);
+    let e = s
+        .try_pkgpod(&format!("repo create rm -f rpm -k mirror -s {src}"))
+        .unwrap_err();
+    assert!(e.contains("setting source"), "{e}");
+}

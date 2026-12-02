@@ -51,6 +51,11 @@ pub enum RepoCmd {
         /// A setting, as create takes it.
         #[arg(long = "set", short = 's', value_name = "KEY=VALUE")]
         set: Vec<String>,
+        /// Trust the address it fetches from (a mirror's source, a
+        /// proxy's upstream) as it is, whoever set it, so it may be on an
+        /// internal network (server admin).
+        #[arg(long)]
+        trust_address: bool,
     },
     /// Delete a repository.
     Delete {
@@ -2226,19 +2231,28 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
             name,
             mut settings,
             set,
+            trust_address,
         } => {
             settings.extend(set);
-            if settings.is_empty() {
+            if settings.is_empty() && !trust_address {
                 return Err(CliError::usage(format!(
                     "nothing to change: give settings as KEY=VALUE (see pkgpod repo show {name})"
                 )));
             }
+            let mut body = json!({"settings": kv(&settings)?});
+            if trust_address {
+                body["trust_address"] = json!(true);
+            }
             let v = c.send(
                 Method::PATCH,
                 &format!("/api/v1/repos/{}", enc(&name)),
-                &json!({"settings": kv(&settings)?}),
+                &body,
             )?;
-            x.print(&v, |_| println!("settings of {name} changed"));
+            x.print(&v, |_| match (settings.is_empty(), trust_address) {
+                (true, _) => println!("the address of {name} is trusted"),
+                (false, true) => println!("settings of {name} changed; its address is trusted"),
+                (false, false) => println!("settings of {name} changed"),
+            });
         }
         RepoCmd::Delete {
             name,
