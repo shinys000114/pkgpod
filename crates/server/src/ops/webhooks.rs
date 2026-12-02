@@ -27,9 +27,11 @@
 //! per hook, tried at once and again after 1, 5, 30 minutes and 2 hours
 //! when it fails; deliveries are kept 30 days.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
+use pkgpod_base::addr::{Address, HttpAddr, Use};
+use pkgpod_net::{Client, Options, Scope};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -140,13 +142,9 @@ pub fn put_hook(app: &App, mut h: Hook) -> Result<Hook> {
             "a webhook's name: letters, digits, '-', '_', '.'".into(),
         ));
     }
-    h.url = h.url.trim().to_string();
-    if !(h.url.starts_with("https://") || h.url.starts_with("http://")) {
-        return Err(Error::Invalid(format!(
-            "{:?}: a webhook's URL is http(s)://",
-            h.url
-        )));
-    }
+    h.url = webhook_url(&h.url)
+        .map_err(|e| Error::Invalid(format!("a webhook's URL: {e}")))?
+        .to_string();
     if !KINDS.contains(&h.kind.as_str()) {
         return Err(Error::Invalid(format!(
             "kind {:?}: {}",
@@ -491,15 +489,33 @@ fn fan_out(app: &App, events: &[(String, Option<String>, Value)]) -> Result<usiz
     Ok(n)
 }
 
-fn client() -> &'static reqwest::Client {
-    static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .user_agent(concat!("pkgpod-webhook/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("an HTTP client")
-    })
+/// A webhook's URL, read as one: http(s), a query allowed, no user or
+/// password.
+fn webhook_url(text: &str) -> std::result::Result<HttpAddr, String> {
+    match Address::parse(text.trim(), Use::Webhook) {
+        Ok(Address::Http(a)) => Ok(a),
+        Ok(_) => Err("a URL is http(s)://host/path".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The client deliveries go out by: the server's Egress, at the reach
+/// of a server admin's address (webhooks are theirs to set), held to
+/// what that reaches still (no cloud metadata service, say).
+fn client(app: &App) -> std::result::Result<Client, String> {
+    let opts = Options::new(format!("pkgpod-webhook/{}", pkgpod_base::version()))
+        .timeout(Duration::from_secs(15));
+    app.egress()
+        .client(Scope::Admin, &opts)
+        .map_err(|e| format!("an HTTP client: {e}"))
+}
+
+/// Why a request got no answer: what the Egress refused, in its words.
+fn unanswered(e: &reqwest::Error) -> String {
+    match pkgpod_net::refused(e) {
+        Some(r) => r.to_string(),
+        None => e.to_string(),
+    }
 }
 
 /// A line of text for chat hooks.
@@ -531,8 +547,10 @@ fn text(p: &Value) -> String {
     }
 }
 
-/// Sends one delivery; Ok(status) when the receiver took it.
+/// Sends one delivery through `client`; Ok(status) when the receiver
+/// took it.
 async fn send(
+    client: &Client,
     url: &str,
     kind: &str,
     secret: &str,
@@ -540,18 +558,20 @@ async fn send(
     event: &str,
     p: &Value,
 ) -> std::result::Result<u16, (Option<u16>, String)> {
+    let post = webhook_url(url)
+        .and_then(|a| client.post(&a).map_err(|e| e.to_string()))
+        .map_err(|e| (None, e))?;
     let (body, mut req) = match kind {
         "github" => {
             let b =
                 json!({"event_type": format!("pkgpod-{event}"), "client_payload": p}).to_string();
-            let r = client()
-                .post(url)
+            let r = post
                 .bearer_auth(secret)
                 .header("accept", "application/vnd.github+json");
             (b, r)
         }
-        "slack" => (json!({"text": text(p)}).to_string(), client().post(url)),
-        _ => (p.to_string(), client().post(url)),
+        "slack" => (json!({"text": text(p)}).to_string(), post),
+        _ => (p.to_string(), post),
     };
     req = req
         .header("content-type", "application/json")
@@ -576,7 +596,7 @@ async fn send(
             }
             Err((Some(st), format!("answered {st}: {}", t.trim())))
         }
-        Err(e) => Err((None, e.to_string())),
+        Err(e) => Err((None, unanswered(&e))),
     }
 }
 
@@ -607,9 +627,17 @@ async fn deliver(app: &Arc<App>) -> Result<usize> {
         })
         .await?;
     let n = due.len();
+    if n == 0 {
+        return Ok(0);
+    }
+    // Made for these: the Egress may have been made again since.
+    let client = client(app);
     for (id, url, kind, secret, event, payload, attempts) in due {
         let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-        let got = send(&url, &kind, &secret, id, &event, &p).await;
+        let got = match &client {
+            Ok(c) => send(c, &url, &kind, &secret, id, &event, &p).await,
+            Err(e) => Err((None, e.clone())),
+        };
         let now = pkgpod_base::now();
         let tries = attempts + 1;
         let (state, status, error, next): (&str, Option<i64>, String, Option<i64>) = match got {
@@ -693,6 +721,30 @@ mod tests {
             )),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
+    }
+
+    /// A webhook's URL is kept in its normal form, its query too; one
+    /// with a user or password is refused without being echoed.
+    #[test]
+    fn egress_webhook_urls_are_read_as_addresses() {
+        let url = webhook_url(" HTTPS://Hooks.Example.org:443/x?a=1 ").unwrap();
+        assert_eq!(url.to_string(), "https://hooks.example.org/x?a=1");
+        let e = webhook_url("https://u:secret@hooks.example.org/").unwrap_err();
+        assert!(!e.contains("secret"), "{e}");
+        assert!(webhook_url("ftp://hooks.example.org/").is_err());
+    }
+
+    /// Deliveries go out through the Egress: though a server admin set
+    /// the URL, a cloud metadata service is not posted to.
+    #[tokio::test]
+    async fn egress_webhooks_never_reach_a_metadata_service() {
+        let egress = pkgpod_net::Egress::new(pkgpod_net::Allow::default(), None);
+        let opts = Options::new("pkgpod-test").timeout(Duration::from_secs(5));
+        let c = egress.client(Scope::Admin, &opts).unwrap();
+        let url = "http://169.254.169.254/latest/";
+        let e = send(&c, url, "json", "", 1, "ping", &json!({})).await;
+        let why = "169.254.169.254: an internal address is for server admins (or upstream_allow)";
+        assert_eq!(e, Err((None, why.to_string())));
     }
 
     #[test]
