@@ -250,6 +250,31 @@ impl Engine {
         })?)
     }
 
+    /// What repository `repo` keeps at `path` from its upstream now: a
+    /// row fetched from an earlier one (of an older upstream generation)
+    /// is none.
+    pub fn cache_row(&self, repo: i64, path: &str) -> Result<Option<CacheRow>> {
+        Ok(self.db().read(|c| {
+            c.query_row(
+                &format!(
+                    "SELECT {COLS} FROM cache WHERE repo = ?1 AND path = ?2
+                     AND gen = (SELECT upstream_gen FROM repos WHERE id = ?1)"
+                ),
+                params![repo, path],
+                row,
+            )
+            .optional()
+        })?)
+    }
+
+    /// The latest place in order of any row kept: fetches sent after are
+    /// placed after it.
+    pub fn cache_last_seq(&self) -> Result<i64> {
+        Ok(self
+            .db()
+            .read(|c| c.query_row("SELECT ifnull(max(seq), 0) FROM cache", [], |r| r.get(0)))?)
+    }
+
     /// A place in order for a fetch about to be sent: after every one
     /// given before, in this process and (by the rows kept) before it,
     /// even when the clock went back. Microseconds since the epoch while

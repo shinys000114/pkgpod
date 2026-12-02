@@ -1110,6 +1110,32 @@ fn schema_c4_the_later_sent_answer_wins_whatever_lands_first() {
     assert_eq!(e.cache_commit(r.id, 0, b, &rb, &[]).unwrap(), Commit::Newer);
 }
 
+/// A proxy's row by its id is of its upstream now: one an earlier
+/// upstream's fetch kept is none once the upstream changed, and the
+/// latest place in order of the rows kept is known.
+#[test]
+fn schema_rows_of_the_upstream_now() {
+    let (_d, e) = engine();
+    let r = proxy(&e, "px");
+    assert_eq!(e.cache_last_seq().unwrap(), 0);
+    let s = e.next_seq();
+    let row = answer("one", CacheKind::Meta, "acme 1.0.0", 100);
+    assert_eq!(e.cache_commit(r.id, 0, s, &row, &[]).unwrap(), Commit::Kept);
+    let at = |path: &str, repo: i64| {
+        let r = e.cache_row(repo, path).unwrap();
+        r.map(|r| (r.path, r.sha256, r.fetched))
+    };
+    assert_eq!(at("one", r.id), Some(("one".into(), row.sha256, 100)));
+    assert_eq!(at("two", r.id), None);
+    assert_eq!(at("one", r.id + 1), None);
+    assert_eq!(e.cache_last_seq().unwrap(), s);
+    e.update_settings("px", &json!({"upstream": "https://other.example.org/"}))
+        .unwrap();
+    assert_eq!(e.upstream_gen(r.id).unwrap(), 1);
+    assert_eq!(at("one", r.id), None);
+    assert!(e.cache_get("px", "one").unwrap().is_some());
+}
+
 /// C5: C4 with both answers fetched in one wall-clock second: the
 /// order is the fetches', not their times.
 #[test]
