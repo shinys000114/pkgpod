@@ -257,19 +257,10 @@ impl Ask {
     /// Where it is asked, for the log.
     fn url(&self, key: &Key) -> String {
         match &self.from {
-            fetch::From::Url(u) => u.clone(),
+            fetch::From::Url(u) => u.to_string(),
             fetch::From::Via(_) => key.path.clone(),
         }
     }
-}
-
-/// An upstream's origin: what its URL names before its path.
-fn origin_of(url: &str) -> &str {
-    let at = url.find("://").map_or(0, |i| i + 3);
-    let end = url[at..]
-        .find(['/', '?', '#'])
-        .map_or(url.len(), |i| at + i);
-    &url[..end]
 }
 
 /// The connections to one upstream origin, as a flight holds them: a
@@ -332,8 +323,8 @@ async fn send(
         fetch::From::Via(u) => (u.clone(), key.path.clone(), format!("via {}", key.repo)),
         fetch::From::Url(u) => (
             inner.client(key.repo, key.generation).await?,
-            u.clone(),
-            origin_of(u).to_string(),
+            u.to_string(),
+            u.origin().to_string(),
         ),
     };
     let mut conn = inner.origin(&origin);
@@ -801,19 +792,6 @@ async fn side_fly(inner: &Arc<Inner>, key: &Key, from: &fetch::From, limit: u64)
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fetch_origins_are_what_urls_name_before_their_paths() {
-        for (url, origin) in [
-            ("https://acme.test/hello/1.0.0.tgz", "https://acme.test"),
-            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
-            ("http://127.0.0.1:8080?x=/y", "http://127.0.0.1:8080"),
-            ("https://acme.test#a/b", "https://acme.test"),
-            ("hello/1.0.0", "hello"),
-        ] {
-            assert_eq!(origin_of(url), origin, "{url}");
-        }
-    }
 
     /// A flight or side fetch stopped before its task was known (an
     /// upstream change between its start and then) aborts the task as

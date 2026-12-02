@@ -18,6 +18,7 @@ use bytes::Bytes;
 use futures_util::stream::BoxStream;
 use http::{HeaderMap, StatusCode};
 use pkgpod_base::Digest;
+use pkgpod_base::addr::HttpAddr;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
 
 use crate::host::Failed;
@@ -80,9 +81,10 @@ impl Verb {
 /// Where a fetch asks.
 #[derive(Clone)]
 pub enum From {
-    /// This address (an absolute http or https URL: under the proxy's
-    /// upstream, or one its metadata names), asked as any is.
-    Url(String),
+    /// This address (under the proxy's upstream, or one its metadata
+    /// names, parsed as such: `Use::Named`), asked as any is, held to
+    /// the proxy's reach.
+    Url(HttpAddr),
     /// Through this upstream, which asks in its own way.
     Via(Arc<dyn Upstream>),
 }
@@ -90,7 +92,7 @@ pub enum From {
 impl std::fmt::Debug for From {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            From::Url(u) => f.debug_tuple("Url").field(u).finish(),
+            From::Url(u) => f.debug_tuple("Url").field(&u.to_string()).finish(),
             From::Via(_) => f.write_str("Via(..)"),
         }
     }
@@ -291,8 +293,8 @@ pub trait Upstream: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct UpRequest {
     pub verb: Verb,
-    /// Of a [`From::Url`], its address, an absolute http or https URL;
-    /// of a [`From::Via`], the path in the proxy's cache
+    /// Of a [`From::Url`], its address in its normal form; of a
+    /// [`From::Via`], the path in the proxy's cache
     /// ([`Key::path`]), which that upstream knows where to ask for.
     pub url: String,
     /// Accept, and the validators of what is kept (If-None-Match,
@@ -451,10 +453,17 @@ mod tests {
     /// A want says nothing it was not told.
     #[test]
     fn fetch_want_defaults() {
+        let at = pkgpod_base::addr::Address::parse(
+            "http://127.0.0.1:9/hello",
+            pkgpod_base::addr::Use::Named,
+        );
+        let Ok(pkgpod_base::addr::Address::Http(at)) = at else {
+            panic!("{at:?}")
+        };
         let w = Want::new(
             Key::get(1, 0, "hello"),
             CacheKind::Meta,
-            From::Url("http://127.0.0.1:9/hello".into()),
+            From::Url(at),
             1 << 20,
         );
         assert!(!w.renewable);

@@ -590,8 +590,16 @@ fn world() -> World {
     }
 }
 
+/// `text`, a URL a proxy asks.
+fn url(text: &str) -> fetch::From {
+    match pkgpod_base::addr::Address::parse(text, pkgpod_base::addr::Use::Named) {
+        Ok(pkgpod_base::addr::Address::Http(a)) => fetch::From::Url(a),
+        a => panic!("{text}: {a:?}"),
+    }
+}
+
 fn at(path: &str) -> fetch::From {
-    fetch::From::Url(format!("http://127.0.0.1:9/{path}"))
+    url(&format!("http://127.0.0.1:9/{path}"))
 }
 
 /// A document of proxy 1, fresh for half an hour.
@@ -954,7 +962,7 @@ async fn fetch_c07_an_old_upstream_never_answers_or_lands() {
         Reply::ok(b"acme"),
     ]);
     let mut a = file("hello.tgz");
-    a.from = fetch::From::Url("http://127.0.0.1:9/hello.tgz".into());
+    a.from = url("http://127.0.0.1:9/hello.tgz");
     let mut s = stream(w.ask(a.clone()).await).body();
     let cut = tokio::spawn(async move {
         while let Some(c) = s.next().await {
@@ -974,7 +982,7 @@ async fn fetch_c07_an_old_upstream_never_answers_or_lands() {
     // One of the new asks the new host.
     let mut b = file("hello.tgz");
     b.key.generation = 1;
-    b.from = fetch::From::Url("http://127.0.0.1:10/hello.tgz".into());
+    b.from = url("http://127.0.0.1:10/hello.tgz");
     assert_eq!(w.body_of(w.ask(b).await).await, b"acme");
     let urls: Vec<String> = w.stub.asked().into_iter().map(|r| r.url).collect();
     assert_eq!(
@@ -1566,7 +1574,7 @@ async fn fetch_c26_detached_flights_are_capped() {
     let of = |repo: i64, path: &str| {
         let mut want = file(path);
         want.key.repo = repo;
-        want.from = fetch::From::Url(format!("http://127.0.0.1:{}/{path}", 9000 + repo));
+        want.from = url(&format!("http://127.0.0.1:{}/{path}", 9000 + repo));
         want
     };
     for repo in 1..=8 {
@@ -1631,7 +1639,7 @@ async fn fetch_c28_every_hop_passes_the_egress() {
     w.c.abort_repo(1, 1);
     let mut m = meta("c");
     m.key.generation = 1;
-    m.from = fetch::From::Url("http://10.0.0.1/c".into());
+    m.from = url("http://10.0.0.1/c");
     let f = failed(w.ask(m).await);
     assert!(matches!(f, Fault::Upstream(Failure::Nowhere, _)), "{f:?}");
     assert!(w.fake.get(1, "c").is_none());

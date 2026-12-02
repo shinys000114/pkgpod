@@ -1022,10 +1022,17 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
+        let at = pkgpod_base::addr::Address::parse(
+            "http://127.0.0.1:9/hello",
+            pkgpod_base::addr::Use::Named,
+        );
+        let Ok(pkgpod_base::addr::Address::Http(at)) = at else {
+            panic!("{at:?}")
+        };
         let w = Want::new(
             Key::get(1, 0, "hello"),
             CacheKind::Meta,
-            fetch::From::Url("http://127.0.0.1:9/hello".into()),
+            fetch::From::Url(at),
             1 << 20,
         );
         match rt.block_on(app.fetch.lookup(w)) {
