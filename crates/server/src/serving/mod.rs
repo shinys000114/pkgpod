@@ -2185,7 +2185,7 @@ async fn put(
         )
             .into_response(),
         Ok(Err(e)) => Error::from(e).into_response(),
-        Err(e) => Error::Invalid(e.to_string()).into_response(),
+        Err(e) => Error::from(e).into_response(),
     }
 }
 

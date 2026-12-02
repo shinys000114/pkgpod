@@ -90,8 +90,7 @@ impl FromRequestParts<Arc<App>> for Who {
             let h = p.headers.clone();
             let c =
                 tokio::task::spawn_blocking(move || crate::serving::basic_caller(&app, &h, "api"))
-                    .await
-                    .map_err(|e| Error::Invalid(e.to_string()))??;
+                    .await??;
             return Ok(Who(c));
         }
         if let Some(sid) = cookie(&p.headers, SESSION_COOKIE)
@@ -117,9 +116,7 @@ pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce(&App) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let app = app.clone();
-    tokio::task::spawn_blocking(move || f(&app))
-        .await
-        .map_err(|e| Error::Invalid(format!("task failed: {e}")))?
+    tokio::task::spawn_blocking(move || f(&app)).await?
 }
 
 impl App {

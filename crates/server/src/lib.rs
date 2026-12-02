@@ -59,6 +59,11 @@ pub enum Error {
     /// where it failed; its words name no path).
     #[error(transparent)]
     Store(#[from] pkgpod_proto::StoreError),
+    /// A blocking task that panicked (or was cancelled): the server's
+    /// failure, logged whole where it is answered, and answered in
+    /// fixed words, never in the panic's.
+    #[error("a task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -1199,6 +1204,23 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!((st, body), (want.0, json!({"error": want.1})), "{said}");
         }
+    }
+
+    /// A blocking task that panicked is the server's failure: a 500 in
+    /// fixed words, never a 400 in the panic's (which may name a path).
+    #[tokio::test]
+    async fn errors_a_panicked_task_is_a_500_in_fixed_words() {
+        let e = tokio::task::spawn_blocking(|| {
+            panic!("reading /srv/pkgpod/storages/main/store/tmp/x");
+        })
+        .await
+        .unwrap_err();
+        let r = Error::from(e).into_response();
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "internal error");
+        assert!(!body.to_string().contains("/srv"), "{body}");
     }
 
     /// What the cache keeps was read with no change made meanwhile. A

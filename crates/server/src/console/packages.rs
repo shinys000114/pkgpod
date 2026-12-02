@@ -433,7 +433,7 @@ pub(crate) async fn packages_part(
     let (app2, name, q, at) = (app.clone(), repo.clone(), mq.q.clone(), mq.at.clone());
     let found = tokio::task::spawn_blocking(move || app2.engine.search(&q, Some(&name), 1_000_000))
         .await
-        .map_err(|e| Error::Invalid(e.to_string()))
+        .map_err(Error::from)
         .and_then(|x| x.map_err(Error::from));
     let found = match found {
         Ok(f) => f,
