@@ -187,9 +187,15 @@ impl ProxyRules for Rules {
     /// The proxy (and its exclude list) names an artifact by
     /// groupId:artifactId; a directory with no group is none.
     fn proxy_name(&self, name: &str) -> Option<String> {
-        let (group, artifact) = name.rsplit_once('/')?;
-        Some(format!("{}:{artifact}", group.replace('/', ".")))
+        coordinates(name)
     }
+}
+
+/// The `groupId:artifactId` of an artifact's directory (`com/acme/x`);
+/// none for a directory with no group.
+fn coordinates(dir: &str) -> Option<String> {
+    let (group, artifact) = dir.rsplit_once('/')?;
+    Some(format!("{}:{artifact}", group.replace('/', ".")))
 }
 
 /// The state-tree directory of a Maven path's artifact
@@ -227,6 +233,12 @@ impl GroupRules for Rules {
         } else {
             maven_key(rel).map_or(GroupAsk::First, GroupAsk::Name)
         }
+    }
+
+    /// An artifact is named `groupId:artifactId`, as its catalog rows
+    /// and its proxy name it; a directory with no group as it is.
+    fn canon(&self, exact: &str) -> String {
+        coordinates(exact).unwrap_or_else(|| exact.to_string())
     }
 
     /// An artifact is a directory with its metadata (com/acme/tools may

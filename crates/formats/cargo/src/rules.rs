@@ -338,6 +338,12 @@ impl GroupRules for Rules {
         }
     }
 
+    /// A crate's directory is its lower-case name: `-` as `_` besides,
+    /// as cargo looks a crate up ([`crate::name_key`]).
+    fn canon(&self, exact: &str) -> String {
+        crate::name_key(exact)
+    }
+
     fn note(&self, group: &str, base: &str) -> Option<String> {
         Some(format!(
             "  # .cargo/config.toml\n  [registries.{}]\n  index = \"sparse+{base}index/\"\n",

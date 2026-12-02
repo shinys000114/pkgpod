@@ -286,6 +286,17 @@ pub trait Format: Send + Sync {
     fn groups(&self) -> bool {
         false
     }
+    /// The canonical key of package `name`, as its catalog rows name it
+    /// ([`Item::name`]): one for each package its clients take as the
+    /// same (a pypi project's PEP 503 name), the same a group's rules
+    /// give a request for it and its proxy's name of it. A hosted
+    /// repository keeps the key of every package it has held (its
+    /// `names` rows), and a group the keys of a member that left it.
+    /// `None`: the format keeps none (one without groups, files).
+    fn name_key(&self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
     /// Whether cleanup rules may remove this format's package versions:
     /// only where the version order is the clients' and removing one
     /// leaves nothing of it behind.

@@ -231,6 +231,12 @@ impl Format for Pypi {
         true
     }
 
+    /// A project's PEP 503 name: `Hello_World` and `hello.world` are
+    /// one project to pip.
+    fn name_key(&self, name: &str) -> Option<String> {
+        Some(normalize(name))
+    }
+
     fn proxy(&self) -> bool {
         true
     }

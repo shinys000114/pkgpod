@@ -109,6 +109,12 @@ impl GroupRules for Rules {
         }
     }
 
+    /// A module's path as its proxy paths escape it: an upper-case
+    /// letter a client sent as it is is escaped.
+    fn canon(&self, exact: &str) -> String {
+        crate::escape(exact)
+    }
+
     fn note(&self, _group: &str, base: &str) -> Option<String> {
         Some(format!(
             "  GOPROXY={base}\n  GONOSUMDB=<your module prefix>\n"

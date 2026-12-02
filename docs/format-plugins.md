@@ -123,6 +123,7 @@ default. Types are in `pkgpod_engine` (`Cx`, `Upload`, `PublishCx`,
 | `proxy()` | `false` | Proxy repositories of this format are served. |
 | `proxy_upstream()` | `""` | The public registry a proxy fetches from unless told otherwise. |
 | `groups()` | `false` | Group repositories of this format are served. |
+| `name_key(name)` | `None` | The canonical key of a package by its catalog name: one for each package the clients take as the same (pypi's PEP 503 name, cargo's name lower-case with `-` as `_`, go's escaped module path, maven's `groupId:artifactId`, npm's name with its scope). A hosted repository records the key of every package it has held; `None` records none (files, a format without groups). The group's rules give a request for the package the same key (`GroupRules::canon`). |
 | `cleanup()` | `false` | Cleanup rules may remove package versions: only when `version_cmp` is the clients' order and removing a version leaves nothing of it behind. |
 | `prerelease(v)` | `false` | A pre-release version, for the cleanup rule on them (`version::semver_pre` for semantic versions). |
 | `cleanup_place(path, extra)` | `""` | Where clients pick a package's versions from (deb: dist, component and architecture); cleanup keeps each place's newest. |
@@ -443,8 +444,12 @@ in its own crate (`src/rules.rs`), registered in its row with
   go do; `packages`, `member_query`, `hits`, `hit_name` and
   `search_answer` the format's listing and search; `name_file` the file
   that says a member has a package where its directory does not
-  (maven's metadata). `groups()` alone puts the format in the list a
-  refusal of another format's group names.
+  (maven's metadata). `canon` turns a package's directory into the
+  format's canonical key, the one `Format::name_key` gives its catalog
+  name and a proxy's `classify` name of it (`key` gives both for a
+  request); the server's tests hold the three to one key for each
+  format. `groups()` alone puts the format in the list a refusal of
+  another format's group names.
 - Proxies: `pkgpod_proto::rules::ProxyRules`. `classify` says what a
   path is (a file kept for good, or metadata asked for again after
   `metadata_minutes`; the package name for `exclude`; the version for

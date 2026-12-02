@@ -322,6 +322,12 @@ impl Format for Go {
         true
     }
 
+    /// A module's path escaped as its proxy paths are ([`escape`]):
+    /// `example.com/Acme` and `example.com/acme` are two modules.
+    fn name_key(&self, name: &str) -> Option<String> {
+        Some(escape(name))
+    }
+
     fn proxy(&self) -> bool {
         true
     }

@@ -370,6 +370,11 @@ impl GroupRules for Rules {
         }
     }
 
+    /// A project's directory is its PEP 503 name already.
+    fn canon(&self, exact: &str) -> String {
+        crate::normalize(exact)
+    }
+
     /// Whatever member is first: a hosted member answers the address
     /// with a redirect to its own project list, which the group's is
     /// not.

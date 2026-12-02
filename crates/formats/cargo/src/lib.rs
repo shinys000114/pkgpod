@@ -96,10 +96,12 @@ pub fn same_version(a: &str, b: &str) -> bool {
     }
 }
 
-/// A name that differs only by `-` and `_` (cargo treats them alike when
-/// looking a crate up), lowercase.
-pub fn folded(name: &str) -> String {
-    name.to_ascii_lowercase().replace('_', "-")
+/// A crate's canonical key, as crates.io makes it: its name lower-case,
+/// `-` as `_` (cargo takes `Hello-World` and `hello_world` for one
+/// crate). What a hosted registry records it has held, and a group
+/// matches its names by.
+pub fn name_key(name: &str) -> String {
+    name.to_ascii_lowercase().replace('-', "_")
 }
 
 /// `2025-11-12T19:30:12Z`, as `pubtime` is written.
@@ -407,7 +409,7 @@ impl Cargo {
     pub fn add(e: &mut Edit, p: &Publish, sha256: Digest, size: u64) -> Result<String> {
         let lower = p.name.to_ascii_lowercase();
         for (other, _) in e.list("")? {
-            if other != lower && folded(&other) == folded(&lower) {
+            if other != lower && name_key(&other) == name_key(&lower) {
                 return Err(Error::Conflict(format!(
                     "crate {other} is already here; {} differs only by - and _",
                     p.name
@@ -443,6 +445,12 @@ impl Cargo {
 impl Format for Cargo {
     fn groups(&self) -> bool {
         true
+    }
+
+    /// A crate's name lower-case, `-` as `_` ([`name_key`]), as cargo
+    /// looks a crate up.
+    fn name_key(&self, name: &str) -> Option<String> {
+        Some(name_key(name))
     }
 
     fn proxy(&self) -> bool {
@@ -614,7 +622,7 @@ mod tests {
         assert_eq!(index_file("Cargo").as_deref(), Some("ca/rg/cargo"));
         assert!(same_version("1.0.7", "1.0.7+extra"));
         assert!(!same_version("1.0.7", "1.0.8"));
-        assert_eq!(folded("Foo_Bar"), "foo-bar");
+        assert_eq!(name_key("Foo-Bar_baz"), "foo_bar_baz");
         assert_eq!(pubtime(1_763_976_612), "2025-11-24T09:30:12Z");
     }
 

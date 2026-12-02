@@ -397,6 +397,11 @@ impl Format for Oci {
         true
     }
 
+    /// An image's name (its path in the repository).
+    fn name_key(&self, name: &str) -> Option<String> {
+        Some(name.to_string())
+    }
+
     fn proxy(&self) -> bool {
         true
     }

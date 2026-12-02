@@ -341,11 +341,45 @@ pub enum GroupAsk {
     Nothing,
 }
 
+/// A package as a group names it ([`GroupRules::key`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    /// The state-tree directory a hosted member keeps it in, as
+    /// [`GroupAsk::Name`] names it: what a member is asked whether it
+    /// has (a cargo crate's lower-case name, maven's `com/acme/x`).
+    pub exact: String,
+    /// The format's canonical key of it, the one
+    /// `pkgpod_engine::Format::name_key` gives its catalog name and a
+    /// proxy's [`Asked::name`] of it: what the names a repository has
+    /// held are kept by (a pypi project's PEP 503 name, maven's
+    /// `com.acme:x`).
+    pub canon: String,
+}
+
 /// A format's rules for its groups.
 pub trait GroupRules: Send + Sync {
     /// What a request is (its path in the repository; `dir_url`: its
     /// URL ends in `/`).
     fn ask(&self, rel: &[String], dir_url: bool) -> GroupAsk;
+    /// The canonical key ([`Key::canon`]) of the package at state-tree
+    /// directory `exact`, a [`GroupAsk::Name`]'s: as it is, unless the
+    /// format folds names its clients take as the same, or names a
+    /// package otherwise than by its directory.
+    fn canon(&self, exact: &str) -> String {
+        exact.to_string()
+    }
+    /// The package a request at `rel` names ([`GroupRules::ask`]'s
+    /// [`GroupAsk::Name`]) and its canonical key; `None` where it names
+    /// none.
+    fn key(&self, rel: &[String], dir_url: bool) -> Option<Key> {
+        match self.ask(rel, dir_url) {
+            GroupAsk::Name(exact) => Some(Key {
+                canon: self.canon(&exact),
+                exact,
+            }),
+            _ => None,
+        }
+    }
     /// The lines of a group's note that tell a client how to read
     /// through group `group` at its address `base`.
     fn note(&self, _group: &str, _base: &str) -> Option<String> {

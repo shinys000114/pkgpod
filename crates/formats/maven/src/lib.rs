@@ -325,6 +325,11 @@ impl Format for Maven {
         true
     }
 
+    /// An artifact's `groupId:artifactId`, as its catalog rows name it.
+    fn name_key(&self, name: &str) -> Option<String> {
+        Some(name.to_string())
+    }
+
     fn proxy(&self) -> bool {
         true
     }

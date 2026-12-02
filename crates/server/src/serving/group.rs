@@ -2260,4 +2260,230 @@ mod tests {
             }
         }
     }
+
+    /// A package of a format as a hosted member holds it and clients ask
+    /// for it: the state-tree path of one of its versions and that
+    /// entry's meta (what its catalog row is read from), and requests
+    /// for it in a group.
+    struct Held {
+        path: String,
+        meta: Value,
+        rels: Vec<Vec<String>>,
+    }
+
+    /// The canonical key of `h`, a package of `format`, checked to be the
+    /// same wherever it is read: the format's `name_key` of its catalog
+    /// name, the group's key of each request for it (whose `exact` is
+    /// the directory the hosted member keeps it in, and whose `canon` is
+    /// that key), and the format's key of the name a proxy asks its
+    /// upstream for (some request is a proxy's). A key is its own key.
+    fn names_key(format: &str, h: &Held) -> String {
+        let reg = crate::registry::get();
+        let f = reg
+            .formats()
+            .into_iter()
+            .find(|f| f.id() == format)
+            .unwrap();
+        let g = rules(format).unwrap();
+        let p = reg.proxy_rules(format).unwrap();
+        let entry = pkgpod_engine::Entry::blob(pkgpod_base::Digest::of(b"x"), 1, h.meta.clone());
+        let item = f.catalog(&h.path, &entry).expect(&h.path);
+        let want = f.name_key(&item.name).expect(&item.name);
+        let mut proxied = 0;
+        for rel in &h.rels {
+            let k = g.key(rel, false).unwrap_or_else(|| panic!("{rel:?}"));
+            assert_eq!(k.canon, want, "{format} {rel:?} of {}", item.name);
+            let dir = format!("{}/", k.exact);
+            assert!(
+                h.path.starts_with(&dir),
+                "{format} {rel:?}: {dir} {}",
+                h.path
+            );
+            if let Some(a) = p.classify(rel) {
+                let at = f.name_key(&a.name);
+                assert_eq!(at.as_ref(), Some(&want), "{format} {rel:?}: {}", a.name);
+                proxied += 1;
+            }
+        }
+        assert!(proxied > 0, "{format} {}: no proxy request", item.name);
+        assert_eq!(f.name_key(&want).as_ref(), Some(&want), "{format}");
+        want
+    }
+
+    /// Path `p`'s segments.
+    fn segs(p: &str) -> Vec<String> {
+        p.split('/').map(str::to_string).collect()
+    }
+
+    /// Whether the keys of the packages `same` are one, and every other's
+    /// in `apart` another.
+    fn names_apart(format: &str, same: &[Held], apart: &[Held]) {
+        let one: Vec<String> = same.iter().map(|h| names_key(format, h)).collect();
+        assert!(one.windows(2).all(|w| w[0] == w[1]), "{format}: {one:?}");
+        for h in apart {
+            let k = names_key(format, h);
+            assert_ne!(k, one[0], "{format}: {k}");
+        }
+    }
+
+    /// npm: a package's name as it is, its scope with it: its packument,
+    /// a tarball and its dist-tags name it alike, a scope keeps it apart.
+    #[test]
+    fn names_npm_key_is_the_package_name_with_its_scope() {
+        let held = |name: &str| {
+            let file = format!("{}-1.0.0.tgz", name.rsplit('/').next().unwrap());
+            let mut tags = segs("-/package");
+            tags.extend(segs(name));
+            tags.push("dist-tags".into());
+            Held {
+                path: pkgpod_npm::version_path(name, "1.0.0"),
+                meta: json!({"manifest": {}, "shasum": "", "integrity": ""}),
+                rels: vec![segs(name), segs(&format!("{name}/-/{file}")), tags],
+            }
+        };
+        assert_eq!(names_key("npm", &held("@acme/hello")), "@acme/hello");
+        names_apart(
+            "npm",
+            &[held("hello")],
+            &[held("@acme/hello"), held("@hello/hello"), held("hello-js")],
+        );
+    }
+
+    /// pypi: a project's PEP 503 name, whatever spelling it was
+    /// published with and a client asks for (its page, a file).
+    #[test]
+    fn names_pypi_key_is_the_pep_503_name() {
+        let held = |name: &str, asked: &str| Held {
+            path: format!("{}/hello-1.0.tar.gz", pkgpod_pypi::normalize(name)),
+            meta: json!({"name": name, "version": "1.0"}),
+            rels: vec![
+                vec!["simple".into(), asked.into()],
+                vec!["files".into(), asked.into(), "hello-1.0.tar.gz".into()],
+            ],
+        };
+        assert_eq!(
+            names_key("pypi", &held("Hello_World", "hello-world")),
+            "hello-world"
+        );
+        names_apart(
+            "pypi",
+            &[
+                held("Hello_World", "hello-world"),
+                held("hello.world", "Hello_World"),
+                held("HELLO-world", "hello__world"),
+                held("hello-_-World", "HELLO.WORLD"),
+            ],
+            &[
+                held("helloworld", "helloworld"),
+                held("hello-world2", "hello-world2"),
+            ],
+        );
+    }
+
+    /// cargo: a crate's name lower-case with `-` as `_`, as cargo looks
+    /// a crate up: its index file and a download name it alike.
+    #[test]
+    fn names_cargo_key_folds_case_and_dashes() {
+        let held = |name: &str| {
+            let index = pkgpod_cargo::index_file(name).unwrap();
+            Held {
+                path: pkgpod_cargo::version_path(name, "1.0.0"),
+                meta: json!({"entry": {"name": name, "vers": "1.0.0"}}),
+                rels: vec![
+                    segs(&format!("index/{index}")),
+                    segs(&format!("api/v1/crates/{name}/1.0.0/download")),
+                ],
+            }
+        };
+        assert_eq!(names_key("cargo", &held("Hello-World")), "hello_world");
+        names_apart(
+            "cargo",
+            &[
+                held("Hello-World"),
+                held("hello_world"),
+                held("HELLO_world"),
+            ],
+            &[held("helloworld"), held("hello-world2")],
+        );
+    }
+
+    /// go: a module's path escaped as its proxy paths are: its version
+    /// list, `@latest` and a version's files name it alike; a module
+    /// whose path differs by case is another.
+    #[test]
+    fn names_go_key_is_the_escaped_module_path() {
+        let held = |module: &str| {
+            let at = pkgpod_go::escape(module);
+            Held {
+                path: format!("{}.zip", pkgpod_go::version_base(module, "v1.0.0")),
+                meta: json!({"module": module, "version": "v1.0.0"}),
+                rels: vec![
+                    segs(&format!("{at}/@v/list")),
+                    segs(&format!("{at}/@latest")),
+                    segs(&format!("{at}/@v/v1.0.0.zip")),
+                    segs(&format!("{at}/@v/v1.0.0.mod")),
+                ],
+            }
+        };
+        assert_eq!(
+            names_key("go", &held("example.com/Acme/hello")),
+            "example.com/!acme/hello"
+        );
+        names_apart(
+            "go",
+            &[held("example.com/acme/hello")],
+            &[
+                held("example.com/Acme/hello"),
+                held("example.com/acme/hello/v2"),
+                held("example.com/acme"),
+            ],
+        );
+    }
+
+    /// maven: an artifact's `groupId:artifactId`: its metadata, a
+    /// SNAPSHOT's, its files and their checksums name it alike.
+    #[test]
+    fn names_maven_key_is_group_and_artifact() {
+        let held = |group: &str, artifact: &str| {
+            let dir = format!("{}/{artifact}", group.replace('.', "/"));
+            Held {
+                path: format!("{dir}/1.0.0/{artifact}-1.0.0.pom"),
+                meta: json!({"group": group, "artifact": artifact, "version": "1.0.0"}),
+                rels: vec![
+                    segs(&format!("{dir}/maven-metadata.xml")),
+                    segs(&format!("{dir}/maven-metadata.xml.sha1")),
+                    segs(&format!("{dir}/1.1.0-SNAPSHOT/maven-metadata.xml")),
+                    segs(&format!("{dir}/1.0.0/{artifact}-1.0.0.jar")),
+                    segs(&format!("{dir}/1.0.0/{artifact}-1.0.0.pom.sha1")),
+                ],
+            }
+        };
+        assert_eq!(
+            names_key("maven", &held("com.acme", "hello")),
+            "com.acme:hello"
+        );
+        names_apart(
+            "maven",
+            &[held("com.acme.tools", "hello")],
+            &[
+                held("com.acme", "hello"),
+                held("com.acme.tools.hello", "hello"),
+            ],
+        );
+    }
+
+    /// The formats a group asks by package name keep names; files, whose
+    /// groups ask by path, keeps none, nor does a format without groups.
+    #[test]
+    fn names_formats_with_names_are_those_whose_groups_ask_by_them() {
+        let reg = crate::registry::get();
+        for f in reg.formats() {
+            let keeps = f.name_key("hello").is_some();
+            let named = matches!(f.id(), "npm" | "pypi" | "cargo" | "go" | "maven" | "oci");
+            assert_eq!(keeps, named, "{}", f.id());
+            if keeps {
+                assert!(f.groups(), "{}", f.id());
+            }
+        }
+    }
 }
