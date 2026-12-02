@@ -350,7 +350,11 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   export` does not carry it: keep there only what may be lost.
 - The repository's bare address, opened in a browser, answers a short
   text saying how clients use it (`serving::client_note`, in the
-  server's module).
+  server's module; asked for again each time).
+- An index made for each request (a version list, a package's
+  document) is answered through `pkgpod_proto::reply::document`:
+  `no-cache`, a strong ETag of its bytes, and a 304 to an
+  `If-None-Match` that names it.
 - A format whose address is an API rather than a tree to browse has
   `.unlisted()` in its row: a host's page (`serving::hosts`) lists its
   repositories with their How to use, but their names link nowhere,
