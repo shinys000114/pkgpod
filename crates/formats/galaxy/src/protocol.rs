@@ -415,7 +415,12 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         app2.engine()
             .upload(&r, &up, &json!({}), &actor)
-            .inspect(|o| app2.audit_in(&actor, "publish", &r, &o.summary))
+            // The same artifact again changes nothing: no row.
+            .inspect(|o| {
+                if o.version.is_some() {
+                    app2.audit_in(&actor, "publish", &r, &o.summary);
+                }
+            })
     })
     .await;
     match res {
