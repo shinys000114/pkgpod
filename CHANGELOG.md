@@ -139,8 +139,10 @@ Formats:
 
 Everywhere: versions of every hosted repository with labels
 (`@label` addresses; `-/label/<label>/` for npm), diffs, rollback and
-promotion as previewed plans; repositories reached by their own host
-names and paths; users, teams, roles per repository and scoped tokens;
+promotion as previewed plans, which say which links (files links, OCI
+and npm tags) they leave pointing at nothing; repositories reached by
+their own host names and paths; users, teams, roles per repository and
+scoped tokens;
 each repository's `visibility`: `public` (anyone reads it), `internal`
 (every user who logs in, a token only within its scope) or `private`
 (the default: those granted read), a group's the least open of its
@@ -504,7 +506,8 @@ Operations:
   refused and not kept. The cache is managed by hand (`pkgpod cache
   <repo> list|pin|unpin|evict|prefetch`, the console's Cache tab), with
   a size limit (`max_mib`) that evicts the least recently used unpinned
-  files, and is forgotten when the upstream changes (what a fetch from
+  files; a pinned file or tag stays served when the upstream drops it.
+  The cache is forgotten when the upstream changes (what a fetch from
   the old one brings in after that is not kept). In a group after
   hosted repositories, a proxy answers for what they do not have.
   A proxy of a private registry logs in with an upstream secret
