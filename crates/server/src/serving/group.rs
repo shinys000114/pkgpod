@@ -347,20 +347,31 @@ fn revalidated(mut r: Response) -> Response {
 }
 
 /// The group's own note at its address `base`: what it is, how many
-/// members it lists, and how a client reads through it. The same to
-/// every caller who may read the group, it names no member (a member's
-/// note named it, a hosted member's told npm users to publish where a
-/// group refuses writes, a proxy's showed its upstream). Its go line
-/// names nothing after the group: go would ask the public proxy, then
-/// the source, for any module the group does not have. pypi's too,
-/// whatever member is first: a hosted member answers its address with
-/// a redirect to its own project list, which the group's is not.
-fn note(g: &pkgpod_engine::RepoInfo, base: &str) -> Option<String> {
+/// members it lists, and how a client reads through it; with deploy
+/// member `deploy`, how a client publishes through it, to that member,
+/// and the token that does. The same to every caller who may read the
+/// group, it names no member but the deploy member, which every reader
+/// may know (a member's note named it, a hosted member's told npm users
+/// to publish where a group refuses writes, a proxy's showed its
+/// upstream). Its go line names nothing after the group: go would ask
+/// the public proxy, then the source, for any module the group does not
+/// have. pypi's too, whatever member is first: a hosted member answers
+/// its address with a redirect to its own project list, which the
+/// group's is not.
+fn note(g: &pkgpod_engine::RepoInfo, base: &str, deploy: Option<&str>) -> Option<String> {
     let n = g.setting_list("members").len();
-    let lines = rules(&g.format)?.note(&g.name, base)?;
+    let own = rules(&g.format)?;
+    let lines = own.note(&g.name, base)?;
     let what = if n == 1 { "repository" } else { "repositories" };
+    let publish = match deploy.and_then(|d| Some((d, own.publish(&g.name, base)?))) {
+        Some((d, p)) => format!(
+            "Publishing here goes to {d}, its first member, with a token that may write {d} and names both:\n\n{p}  {}\n",
+            deploy_token_line(&g.name, d)
+        ),
+        None => "Publish to a hosted repository.\n".to_string(),
+    };
     Some(format!(
-        "{}: a group of {n} {} {what}, read through: for each package the first of them that has it answers.\n\n{lines}\nPublish to a hosted repository.\n",
+        "{}: a group of {n} {} {what}, read through: for each package the first of them that has it answers.\n\n{lines}\n{publish}",
         g.name, g.format
     ))
 }
@@ -652,9 +663,17 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         x.ask(&at.rel, at.raw_path.ends_with('/')).into()
     });
     let (app2, at2) = (app.clone(), at.clone());
-    let ms = tokio::task::spawn_blocking(move || members(&app2, &at2))
-        .await
-        .unwrap_or_default();
+    // Its deploy member is named in its note, only there.
+    let noted = a == Ask::Note;
+    let (ms, deploy) = tokio::task::spawn_blocking(move || {
+        let ms = members(&app2, &at2);
+        let deploy = noted
+            .then(|| app2.engine.deploy_of(&at2.served.repo).map(|d| d.name))
+            .flatten();
+        (ms, deploy)
+    })
+    .await
+    .unwrap_or_default();
     let again = Again::of(&req);
     let head = method == Method::HEAD;
     match a {
@@ -667,7 +686,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         }
         Ask::Note => {
             let base = crate::serving::client_base(at.route.as_ref(), &at.host, &at.base, &req);
-            match note(&g, &base) {
+            match note(&g, &base, deploy.as_deref()) {
                 Some(t) => crate::serving::client_note(StatusCode::OK, t),
                 None => crate::serving::status(StatusCode::NOT_FOUND),
             }

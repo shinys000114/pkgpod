@@ -353,6 +353,14 @@ impl GroupRules for Rules {
         ))
     }
 
+    /// cargo publishes at the config's api, the group's address.
+    fn publish(&self, group: &str, _base: &str) -> Option<String> {
+        Some(format!(
+            "  cargo publish --registry {}\n",
+            group.replace('.', "-")
+        ))
+    }
+
     fn own(&self, rel: &[String], o: Own<'_>) -> Option<Response> {
         is_config(rel).then(|| config(o.base, o.auth, o.headers, o.head))
     }

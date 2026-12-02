@@ -409,6 +409,13 @@ pub trait GroupRules: Send + Sync {
     fn note(&self, _group: &str, _base: &str) -> Option<String> {
         None
     }
+    /// The lines of a group's note that tell a client how to publish
+    /// through group `group` at its address `base`, where it has a
+    /// deploy member (its format's groups take one: see
+    /// `pkgpod_engine::Format::deploys`), as [`GroupRules::note`]'s.
+    fn publish(&self, _group: &str, _base: &str) -> Option<String> {
+        None
+    }
     /// The file whose being in a hosted member's tree says that it has
     /// the package at state-tree directory `key`, where the directory
     /// alone does not say it (maven's metadata: `com/acme` may be only

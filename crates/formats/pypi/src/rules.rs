@@ -384,6 +384,12 @@ impl GroupRules for Rules {
         ))
     }
 
+    fn publish(&self, _group: &str, base: &str) -> Option<String> {
+        Some(format!(
+            "  twine upload --repository-url {base} -u __token__ dist/*\n"
+        ))
+    }
+
     fn packages(
         &self,
         names: &[String],

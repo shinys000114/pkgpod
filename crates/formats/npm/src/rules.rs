@@ -315,6 +315,10 @@ impl GroupRules for Rules {
         Some(format!("  npm install --registry {base} <package>\n"))
     }
 
+    fn publish(&self, _group: &str, base: &str) -> Option<String> {
+        Some(format!("  npm publish --registry {base}\n"))
+    }
+
     fn own_write(&self, rel: &[String]) -> Option<Response> {
         own_write(rel)
     }

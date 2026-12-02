@@ -2126,3 +2126,55 @@ fn deploy_guard_refuses_a_name_a_proxy_member_keeps() {
     cli_ok(&s, "repo set ng reserve=lodash*");
     assert_eq!(deploy_publish(&s, "npm", "ng", "lodash", &w).0, 201);
 }
+
+/// A group with a deploy member says so to every reader, member names
+/// aside: its note gives the line that publishes through it, to that
+/// member, and the token line; its How to use the same, with the
+/// format's publish lines at the group's address (`pkgpod upload`,
+/// which writes through the API, left out). Without one, publishing
+/// goes to a member.
+#[test]
+fn deploy_lines_are_in_the_group_s_note_and_how_to_use() {
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create nd -f npm -s visibility=public
+         repo create ng -f npm -k group -s members=nd -s deploy=nd -s visibility=public
+         repo create pd -f pypi
+         repo create pg -f pypi -k group -s members=pd -s deploy=pd",
+    );
+    let (st, note) = anon_get(&s, "/ng/");
+    let base = s.url("/ng/");
+    let line = "pkgpod token create ng-deploy --repos ng,nd --write";
+    let want = format!(
+        "\nPublishing here goes to nd, its first member, with a token that may write nd and names both:\n\n  npm publish --registry {base}\n  {line}\n"
+    );
+    assert!(st == 200 && note.ends_with(&want), "{st} {note}");
+    let con = ConsoleUser::login(&s, "admin", &admin_password(&s));
+    let usage = con.page("/r/ng/use");
+    for want in [
+        line,
+        "npm publish",
+        "_authToken=",
+        "Publishing here goes to nd, its first member.",
+    ] {
+        assert!(usage.contains(want), "{want}: {usage}");
+    }
+    let usage = con.page("/r/pg/use");
+    let twine = format!("twine upload --repository-url {}", s.url("/pg/"));
+    for want in [twine.as_str(), "--repos pg,pd --write"] {
+        assert!(usage.contains(want), "{want}: {usage}");
+    }
+    assert!(!usage.contains("pkgpod upload"), "{usage}");
+    cli_ok(&s, "repo set ng deploy=");
+    let (_, note) = anon_get(&s, "/ng/");
+    assert!(
+        note.ends_with("\nPublish to a hosted repository.\n"),
+        "{note}"
+    );
+    let usage = con.page("/r/ng/use");
+    assert!(
+        !usage.contains("npm publish") && !usage.contains("ng-deploy"),
+        "{usage}"
+    );
+}

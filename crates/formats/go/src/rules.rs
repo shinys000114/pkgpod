@@ -136,6 +136,13 @@ impl GroupRules for Rules {
             "  GOPROXY={base}\n  GONOSUMDB=<your module prefix>\n"
         ))
     }
+
+    /// A module's zip, as `git archive` makes it, PUT at the address.
+    fn publish(&self, _group: &str, base: &str) -> Option<String> {
+        Some(format!(
+            "  curl -u token:<token> -T module.zip {base}upload\n"
+        ))
+    }
 }
 
 #[cfg(test)]

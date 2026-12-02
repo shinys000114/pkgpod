@@ -1358,6 +1358,14 @@ pub(crate) fn use_lines(
     if matches!(r.kind, Kind::Proxy | Kind::Group) {
         // Read through: nothing is published here and it has no labels.
         usage.retain(|l| !for_publishing(&l.label));
+        // But a group's deploy member, named to every reader, takes what
+        // is published here.
+        let deploy = (r.kind == Kind::Group)
+            .then(|| app.engine.deploy_of(r))
+            .flatten();
+        if let Some(d) = &deploy {
+            usage.extend(deploy_lines(app, r, &d.name, urls, host, &place));
+        }
         usage.push(UseLine {
             label: "Note".into(),
             text: if r.kind == Kind::Proxy && crate::serving::sees_upstream(app, caller, r) {
@@ -1369,14 +1377,65 @@ pub(crate) fn use_lines(
                 "A proxy: what is not here yet is fetched from its upstream when first asked for, then kept.\nPublish to a hosted repository; this proxy's Cache tab lists, pins and evicts what is kept.".to_string()
             } else {
                 let (shown, hidden) = crate::serving::group::shown_members(app, caller, r);
+                let publish = match &deploy {
+                    Some(d) => format!("Publishing here goes to {}, its first member.", d.name),
+                    None => "Publish to one of them.".to_string(),
+                };
                 format!(
-                    "A group of {}: for each package the first of them that has it answers.\nPublish to one of them.",
+                    "A group of {}: for each package the first of them that has it answers.\n{publish}",
                     crate::serving::group::members_words(&shown, hidden)
                 )
             },
         });
     }
     usage
+}
+
+/// How clients publish through group `g` to its deploy member `d`: the
+/// publishing lines of its format's hosted repositories, at the group's
+/// address (a group's labels aside, and `pkgpod upload`, which writes
+/// through the API, not the group's address), then the token that
+/// writes through it.
+fn deploy_lines(
+    app: &App,
+    g: &pkgpod_engine::RepoInfo,
+    d: &str,
+    urls: &[String],
+    host: &str,
+    place: &str,
+) -> Vec<UseLine> {
+    let mut hosted = g.clone();
+    hosted.kind = Kind::Hosted;
+    let mut out: Vec<UseLine> = usage(app, &hosted, urls, host, place)
+        .into_iter()
+        .filter(|l| for_publishing(&l.label) && !l.label.to_lowercase().starts_with("a labelled"))
+        .map(|mut l| {
+            l.text = l
+                .text
+                .lines()
+                .filter(|x| !x.trim_start().starts_with("pkgpod upload"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            l
+        })
+        .collect();
+    // npm sends the token from .npmrc, which a public group's does not
+    // name.
+    if g.format == "npm" && crate::serving::visibility(app, g).is_public() {
+        let base = base_url(app, g, urls, host);
+        let nerf = base.split_once("://").map_or(base.as_str(), |x| x.1);
+        for l in &mut out {
+            l.text = format!("# .npmrc: //{nerf}:_authToken=<token>\n{}", l.text);
+        }
+    }
+    out.push(UseLine {
+        label: "Publish: token".into(),
+        text: format!(
+            "Publishing here goes to {d}: a token that may write {d}, and names both:\n{}",
+            crate::serving::group::deploy_token_line(&g.name, d)
+        ),
+    });
+    out
 }
 
 /// The How to use part for `place` (empty: the default), with `token` in
