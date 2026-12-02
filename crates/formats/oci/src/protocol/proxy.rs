@@ -103,6 +103,11 @@ pub(super) enum Said {
     Failed,
 }
 
+/// How long a request for a tag kept as not there waits for the
+/// upstream, as the coordinator waits before it answers what is kept:
+/// then the tag is still not there, and the fetch goes on.
+const MISS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The server's own failure as a proxy's client is told it: 500, or 507
 /// when a disk is full, in words that name nothing (the log has what).
 fn here(f: pkgpod_proto::Failed) -> Response {
@@ -265,7 +270,19 @@ pub(super) async fn proxy(
             } else {
                 want.expect = Some(Expect::Sha256(re.clone()));
             }
-            let (sha, size, mt, body) = match app.lookup(want).await {
+            // That a tag is not there is kept: so it is while the
+            // upstream does not answer, or cannot be asked (docker asks
+            // such tags as it pulls, the referrers' `sha256-<hex>`).
+            let kept_missing = by_tag && have.as_ref().is_some_and(|h| h.kind == CacheKind::Miss);
+            let asked = app.lookup(want);
+            let answer = match kept_missing {
+                true => match tokio::time::timeout(MISS_WAIT, asked).await {
+                    Ok(a) => a,
+                    Err(_) => return (Said::Missing, unknown(re)),
+                },
+                false => asked.await,
+            };
+            let (sha, size, mt, body) = match answer {
                 fetch::Answer::Fresh(row) | fetch::Answer::Stale(row) => match row.sha256 {
                     Some(sha) => (sha, row.size, row.content_type, None),
                     None => return (Said::Missing, unknown(re)),
@@ -283,11 +300,7 @@ pub(super) async fn proxy(
                 }
                 fetch::Answer::Missing => return (Said::Missing, unknown(re)),
                 fetch::Answer::Failed(fetch::Fault::Upstream(kind, why)) => {
-                    // That a tag is not there is kept: still not there
-                    // while the upstream cannot be asked (docker asks
-                    // such tags as it pulls, the referrers'
-                    // `sha256-<hex>`).
-                    if have.as_ref().is_some_and(|h| h.kind == CacheKind::Miss) {
+                    if kept_missing {
                         app.upstream_failed(&r.name, kind, &why);
                         return (Said::Missing, unknown(re));
                     }

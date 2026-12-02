@@ -385,6 +385,35 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), [1, 2]);
     }
 
+    /// A tag kept as not there is still not there while the upstream
+    /// does not answer: in a few seconds, as what is kept is, where the
+    /// request waited for the upstream's minute.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oci_fetch_a_tag_kept_as_not_there_is_so_while_the_upstream_hangs() {
+        use crate::serving::proxy::tests::{app, reply, stub};
+        let (_d, app) = app();
+        let up = stub(|n, _, c| {
+            if n > 1 {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+            reply(
+                c,
+                "404 Not Found",
+                br#"{"errors":[{"code":"MANIFEST_UNKNOWN"}]}"#,
+            );
+        });
+        let r = oci_proxy(&app, "ohang", &format!("{up}x"));
+        assert_eq!(ask(&app, &r, "app/manifests/1.0").await.0, 404);
+        let t = std::time::Instant::now();
+        let said = ask(&app, &r, "app/manifests/1.0").await;
+        assert_eq!((said.0, said.1.as_str()), (404, "MANIFEST_UNKNOWN"));
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(15),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
     /// What a stand-in registry was asked: each request's method and
     /// path.
     type Asked = Arc<Mutex<Vec<String>>>;
