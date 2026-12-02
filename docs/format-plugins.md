@@ -348,7 +348,9 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   registry's uploads in parts, hands such a failure to
   `Host::store_failed`). Then into a version with `engine().upload`,
   `upload_batch` or `change`, inside `tokio::task::spawn_blocking`,
-  and are recorded with `Host::audit_in`. Each takes the repository
+  and are recorded with `Host::audit_in`, only when the write made a
+  version (`out.version.is_some()`): one that changed nothing (what
+  was there already) writes no row. Each takes the repository
   the request found (its `RepoInfo`), not its name: once that one is
   deleted, the write is refused with `Error::Deleted`, though one was
   made again under its name meanwhile (answer 404, as for a repository
