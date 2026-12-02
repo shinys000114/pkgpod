@@ -345,10 +345,12 @@ pub fn import(
             insert(tx, "teams", &["name", "created"], t)?;
         }
         for m in rows(&server, "team_members") {
+            // An older dump's members are members.
             let n = tx.execute(
-                "INSERT INTO team_members (team, user)
-                 SELECT t.id, u.id FROM teams t, users u WHERE t.name = ?1 AND u.name = ?2",
-                rusqlite::params![sql(m.get("team")), sql(m.get("user"))],
+                "INSERT INTO team_members (team, user, role)
+                 SELECT t.id, u.id, ifnull(?3, 'member') FROM teams t, users u
+                 WHERE t.name = ?1 AND u.name = ?2",
+                rusqlite::params![sql(m.get("team")), sql(m.get("user")), sql(m.get("role"))],
             )?;
             if n == 0 {
                 return Err(Error::Invalid(format!("team member {m}: no such team or user")));
@@ -366,10 +368,27 @@ pub fn import(
             if let Some(url) = w.get("name").and_then(|n| addrs.hooks.get(n.as_str()?)) {
                 w["url"] = Value::String(url.clone());
             }
+            // An older dump's hooks have no template.
+            for k in ["template", "content_type"] {
+                if w.get(k).is_none_or(Value::is_null) {
+                    w[k] = Value::String(String::new());
+                }
+            }
             insert(
                 tx,
                 "webhooks",
-                &["name", "url", "kind", "secret", "events", "repos", "active", "created"],
+                &[
+                    "name",
+                    "url",
+                    "kind",
+                    "secret",
+                    "events",
+                    "repos",
+                    "active",
+                    "template",
+                    "content_type",
+                    "created",
+                ],
                 &w,
             )?;
         }
@@ -775,14 +794,18 @@ fn import_repo(
                 out.same_root = Some(v.root.hex() == root);
             }
             for l in rows(r, "labels") {
+                let label = text(l, "name")?;
                 app.engine.label(
                     name,
-                    text(l, "name")?,
+                    label,
                     None,
                     l.get("note").and_then(Value::as_str).unwrap_or(""),
                     false,
                     l.get("actor").and_then(Value::as_str).unwrap_or("import"),
                 )?;
+                if l.get("protected").and_then(Value::as_bool) == Some(true) {
+                    app.engine.set_label_protected(name, label, true)?;
+                }
             }
         }
         Kind::Proxy => {
@@ -995,7 +1018,10 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|l| (l["name"].clone(), l["note"].clone(), l["actor"].clone()))
+                .map(|l| {
+                    let f = |k: &str| l[k].clone();
+                    (f("name"), f("note"), f("actor"), f("protected"))
+                })
                 .collect::<Vec<_>>()
         };
         assert_eq!(label(&a), label(&b));
@@ -1010,6 +1036,77 @@ mod tests {
         assert_eq!(
             std::fs::read(one.join("rsa/server.secret")).unwrap(),
             new.keys.url_secret().unwrap()
+        );
+    }
+
+    /// A team's admins, a protected label and a template hook come
+    /// back as they were, exported again the same.
+    #[test]
+    fn schema_a_dump_keeps_team_admins_protected_labels_and_templates() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
+        old.engine.set_label_protected("tree", "now", true).unwrap();
+        old.db
+            .write(|tx| {
+                tx.execute_batch(
+                    "UPDATE team_members SET role = 'admin';
+                     INSERT INTO webhooks (name, url, kind, secret, events, repos, active,
+                                           template, content_type, created)
+                       VALUES ('chat', 'https://chat.example.invalid/in', 'template', '', '*',
+                               '*', 1, '{\"text\": \"{{event}} {{repo}}\"}',
+                               'application/json', 3);",
+                )
+            })
+            .unwrap();
+        let one = d.path().join("one");
+        export(&old, &one, all(), &mut |_| {}).unwrap();
+        let s = json_file(&one.join("server.json"));
+        assert_eq!(s["team_members"][0]["role"], "admin");
+        let r = json_file(&one.join("repos/tree/repo.json"));
+        assert_eq!(r["labels"][0]["protected"], true);
+
+        let new = open(&d.path().join("new"));
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let rep = import(&new, &one, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        let got: (String, bool, String, String) = new
+            .db
+            .read(|c| {
+                c.query_row(
+                    "SELECT (SELECT role FROM team_members),
+                            (SELECT l.protected FROM labels l JOIN repos r ON r.id = l.repo
+                             WHERE r.name = 'tree' AND l.name = 'now'),
+                            w.template, w.content_type
+                     FROM webhooks w WHERE w.name = 'chat'",
+                    [],
+                    |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            got,
+            (
+                "admin".to_string(),
+                true,
+                "{\"text\": \"{{event}} {{repo}}\"}".to_string(),
+                "application/json".to_string()
+            )
+        );
+        let two = d.path().join("two");
+        export(&new, &two, all(), &mut |_| {}).unwrap();
+        let (a, b) = (
+            json_file(&one.join("server.json")),
+            json_file(&two.join("server.json")),
+        );
+        assert_eq!(a["team_members"], b["team_members"]);
+        assert_eq!(a["webhooks"], b["webhooks"]);
+        assert_eq!(
+            json_file(&two.join("repos/tree/repo.json"))["labels"][0]["protected"],
+            true
         );
     }
 
@@ -1180,6 +1277,24 @@ mod tests {
             assert_eq!(json!(row.added), l["added"], "{}", row.path);
         }
         assert!(new.engine.resolve("files", "stable").is_ok());
+        // What the build before them had not: its defaults.
+        let defaults: (String, bool, String, String) = new
+            .db
+            .read(|c| {
+                c.query_row(
+                    "SELECT (SELECT role FROM team_members),
+                            (SELECT protected FROM labels WHERE name = 'stable'),
+                            w.template, w.content_type
+                     FROM webhooks w WHERE w.name = 'hook'",
+                    [],
+                    |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            defaults,
+            ("member".into(), false, String::new(), String::new())
+        );
         assert!(
             new.engine
                 .cache_get("cloud", "b.img")

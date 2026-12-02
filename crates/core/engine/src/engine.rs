@@ -1198,6 +1198,23 @@ impl Engine {
         Ok(())
     }
 
+    /// Sets whether label `label` of repository `name` is protected (a
+    /// dump's flag, taken in again).
+    pub fn set_label_protected(&self, name: &str, label: &str, protected: bool) -> Result<()> {
+        let r = self.repo(name)?;
+        let n = self.db.write(|tx| {
+            tx.execute(
+                "UPDATE labels SET protected = ?3 WHERE repo = ?1 AND name = ?2",
+                params![r.id, label, protected],
+            )
+        })?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("{name} has no label {label}")));
+        }
+        self.bump();
+        Ok(())
+    }
+
     // ---- catalog ----
 
     /// Catalog rows (packages, images' tags, files) of every repository,

@@ -523,14 +523,16 @@ It is safe while the server runs (it reads one copy of the database,
 taken first) and goes into a directory that is not there or is empty
 (mode 0700, its files 0600). Rows are written by name, not by id:
 
-- `server.json`: users with their password hashes, teams and members,
-  grants, trust rules, webhooks with their secrets, host pages,
-  settings, listeners, badge tokens, keys; API tokens with `--tokens`;
+- `server.json`: users with their password hashes, teams and members
+  (each a member or an admin of the team), grants, trust rules,
+  webhooks with their secrets and templates, host pages, settings,
+  listeners, badge tokens, keys; API tokens with `--tokens`;
 - `keys/` and `rsa/`: the signing keys' files;
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
   settings, its `visibility` among them, whether a server admin set its
   address last, its upstream generation, current version, the labels
-  on it, the origins and kinds of its upstream secrets), `tree.jsonl`
+  on it, protected or not, the origins and kinds of its upstream
+  secrets), `tree.jsonl`
   (each entry of its current tree, with when it came in, which cleanup
   rules go by) and, for a proxy, `cache.jsonl` (each row with the fetch
   it came from);
@@ -591,7 +593,7 @@ when its storage has them, else taken from the dump's `blobs/` or the
 `--blobs-from` stores, hard-linked where they can be, otherwise copied
 and hashed. Its tree becomes one new version (its summary says which
 version it was), with the times its files came in; the labels on it
-come along. The import prints, per repository, whether its tree is the
+come along, a protected one protected. The import prints, per repository, whether its tree is the
 one exported, then runs the check `admin check` runs. What it does not
 take in is printed to make again: trust rules, API tokens, and each
 proxy's upstream secret as the `pkgpod repo secret ... set` command

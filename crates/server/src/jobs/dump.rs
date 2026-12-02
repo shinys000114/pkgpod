@@ -11,8 +11,10 @@
 //! purpose: sessions, jobs and their logs, formats' state of their
 //! repositories (as OCI's uploads), webhook deliveries, publish tokens,
 //! proxies' upstream secrets (given again after an import), versions
-//! before the current one and the labels on them; tokens,
-//! downloads and the audit log only when asked.
+//! before the current one and the labels on them, the OIDC tokens
+//! exchanged, login locks, the server's own markers, the names
+//! repositories have held; tokens, downloads and the audit log only
+//! when asked.
 //! A mirror's received tree stays where it is: a repository of the same
 //! name on the same storage serves it again.
 //!
@@ -25,16 +27,18 @@
 //! ```text
 //! DUMP.json                 format, made_by, made, source_schema, options,
 //!                           repositories, counts, missing blobs
-//! server.json               users, teams, members, grants, trust rules,
-//!                           webhooks, host pages, settings, listeners,
-//!                           badge tokens, keys (tokens with --tokens)
+//! server.json               users, teams, members (with their roles),
+//!                           grants, trust rules, webhooks, host pages,
+//!                           settings, listeners, badge tokens, keys
+//!                           (tokens with --tokens)
 //! keys/ rsa/                the signing keys' files, as in the data directory
 //! storages.json             [{name, path}]
 //! repos/<name>/repo.json    format, kind, storage, settings, created,
 //!                           whether its address is trusted, its
 //!                           upstream generation, current version, its
-//!                           labels, the origins and kinds of its
-//!                           upstream secrets (not their values)
+//!                           labels (protected or not), the origins and
+//!                           kinds of its upstream secrets (not their
+//!                           values)
 //! repos/<name>/tree.jsonl   a line per entry of the current state tree
 //! repos/<name>/cache.jsonl  a proxy's cache, a line per row (with the
 //!                           fetch it came from: seq, gen)
@@ -241,7 +245,7 @@ const SERVER: &[(&str, &str)] = &[
     ("teams", "SELECT name, created FROM teams ORDER BY name"),
     (
         "team_members",
-        "SELECT t.name AS team, u.name AS user FROM team_members m
+        "SELECT t.name AS team, u.name AS user, m.role FROM team_members m
          JOIN teams t ON t.id = m.team JOIN users u ON u.id = m.user
          ORDER BY t.name, u.name",
     ),
@@ -259,7 +263,8 @@ const SERVER: &[(&str, &str)] = &[
     ),
     (
         "webhooks",
-        "SELECT name, url, kind, secret, events, repos, active, created FROM webhooks ORDER BY name",
+        "SELECT name, url, kind, secret, events, repos, active, template, content_type, created
+         FROM webhooks ORDER BY name",
     ),
     (
         "host_pages",
@@ -574,7 +579,7 @@ pub fn export(
         let mut labels = Vec::new();
         {
             let mut st = c.prepare(
-                "SELECT l.name, l.note, l.created, l.actor, v.seq, l.version IS ?2
+                "SELECT l.name, l.note, l.created, l.actor, v.seq, l.version IS ?2, l.protected
                  FROM labels l JOIN versions v ON v.id = l.version
                  WHERE l.repo = ?1 ORDER BY l.name",
             )?;
@@ -587,6 +592,7 @@ pub fn export(
                         "note": x.get::<_, String>(1)?,
                         "created": x.get::<_, i64>(2)?,
                         "actor": x.get::<_, String>(3)?,
+                        "protected": x.get::<_, bool>(6)?,
                     }));
                 } else {
                     rep.warnings.push(format!(
@@ -1090,7 +1096,10 @@ pub(super) mod tests {
             .find(|u| u["name"] == "alice")
             .unwrap();
         assert!(alice["password"].as_str().unwrap().starts_with("$argon2"));
-        assert_eq!(s["team_members"], json!([{"team": "dev", "user": "alice"}]));
+        assert_eq!(
+            s["team_members"],
+            json!([{"team": "dev", "user": "alice", "role": "member"}])
+        );
         let grants = s["grants"].as_array().unwrap();
         assert!(
             grants.contains(&json!({"repo": "tree", "user": null, "team": "dev", "role": "write"}))
@@ -1134,7 +1143,7 @@ pub(super) mod tests {
         assert_eq!(r["current"]["summary"], "put gone.txt");
         assert_eq!(
             r["labels"],
-            json!([{"name": "now", "note": "the newest", "created": r["labels"][0]["created"], "actor": "test"}])
+            json!([{"name": "now", "note": "the newest", "created": r["labels"][0]["created"], "actor": "test", "protected": false}])
         );
         assert!(
             rep.warnings.iter().any(|w| w.contains("label old")),
