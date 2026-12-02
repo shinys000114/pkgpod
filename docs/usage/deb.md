@@ -142,8 +142,9 @@ Upload parameters:
 A pool file's name stays when its content changes (`replace`, a
 removal and a new upload, a rollback), so caches in front are told to
 ask again each time (`Cache-Control: no-cache`; the answer is a short
-304 while the ETag, its SHA-256, is the same). Only the indexes under
-`by-hash/` are kept for a year. A by-hash name is served while the
+304 while the ETag, its SHA-256, is the same). Only an index's
+`by-hash/<algorithm>/<hash>` name is kept for a year (a pool directory
+named by-hash is not). A by-hash name is served while the
 version asked lists it: once a new version replaces an index, its old
 by-hash name is not found (404), as Debian's archive answers after its
 retention, never a stale index; through a label (`@<label>/`), that
@@ -335,8 +336,8 @@ is a short 304 while the file is the same): a sync puts other content
 at a pool name when upstream rebuilt a file under it, an rsync pass
 copies a changed file over, and a source moved to another upstream may
 have other builds under the same names. A cache that kept the old file
-would fail apt's hash check. Only the files under `by-hash/` are kept
-for a year.
+would fail apt's hash check. Only the indexes' by-hash names
+(`by-hash/<algorithm>/<hash>`) are kept for a year.
 
 ### Re-signing
 

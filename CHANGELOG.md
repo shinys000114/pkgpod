@@ -275,8 +275,10 @@ by-hash name of an index the current version no longer lists is not
 found. Each answer's `Cache-Control` comes from its cache class
 (stored file, content-named, index, mirror tree, proxy copy, note,
 answer, error, personal); a mirror's files are kept by its own
-format's rules only, notes at an address are `no-cache`, and npm's
-whoami and Conan's token given back are `no-store`. A group's answer
+format's rules only (none: revalidated), by-hash is an index's
+`by-hash/<algorithm>/<hash>` alone, notes at an address are
+`no-cache`, and npm's whoami and Conan's token given back are
+`no-store`. A group's answer
 for a name is revalidated too (a member before the one answering may
 come to have it), as is the console's download whatever version it
 names, and a 304 carries the `Cache-Control`, `ETag` and `Vary` its

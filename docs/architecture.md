@@ -313,12 +313,13 @@ Every answer's `Cache-Control` comes from its cache class
 (`pkgpod_proto::cache::Class`), picked where the answer is made:
 Stored (a stored version's file at a name: `no-cache`, revalidated by
 its ETag, as a replace or a rollback may put other content there),
-Content (named by its content, as its format says: deb's `by-hash`
-files, rpm's `<sha256>-*` repodata; kept a year, `immutable`), Index
-(made per request: packuments, index lines, listings; `no-cache` with
-an ETag), Tree (a mirror's file, by its own format's rows,
-`serving::tree_rule`, then the rows of every tree: indexes and pool
-files `no-cache`, most other files an hour), Upstream (a proxy's
+Content (named by its content, as its format says: deb's
+`by-hash/<algorithm>/<hash>` indexes, rpm's `<sha256>-*` repodata;
+kept a year, `immutable`), Index (made per request: packuments, index
+lines, listings; `no-cache` with an ETag), Tree (a mirror's file, by
+its own format's rows, `serving::tree_rule`, then the rows of every
+tree: indexes and pool files `no-cache`, most other files an hour; a
+format without rows has its mirrors' files Stored), Upstream (a proxy's
 copy: metadata `no-cache`, files by their names), Note (`no-cache`),
 Answer and Error (`no-cache`; a file lost from the store `no-store`)
 and Personal (whoami, a token given back: `no-store`).

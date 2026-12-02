@@ -235,9 +235,10 @@ implement `publish` for that, and return `Ok(None)`.
    `crates/server/src/registry.rs`, with what the server asks of it:
    `.tree(pkgpod_<id>::TREE)` for its rules on its trees' files
    (`pkgpod_proto::tree::TreeRules`: Cache-Control rows of its
-   mirrors' trees, asked of its own trees alone, names by content,
-   kept a year in any of its trees, content types, PUT to a path,
-   plain files),
+   mirrors' trees, asked of its own trees alone and of its proxies'
+   files by name, where a format without rows has its mirrors' files
+   revalidated; names by content, kept a year in any of its trees;
+   content types, PUT to a path, plain files),
    `.protocol(..)` for a protocol module and `.unlisted()` for an
    address that is an API (below), `.hooks(..)` for answers of its own
    in its trees, `.host(..)` for what it answers at a host's root,
