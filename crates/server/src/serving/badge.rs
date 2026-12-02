@@ -80,7 +80,11 @@ pub fn serve(
     query_s: &str,
     if_none_match: Option<&str>,
 ) -> Response {
-    let missing = || plain(StatusCode::NOT_FOUND, "no such badge");
+    // Every 404 alike, whatever it stands for (no repository, one the
+    // caller may not read, no such kind): an error, kept out of shared
+    // caches as a repository's that is not public is, so that one kept
+    // for a caller without a right is never handed to one with it.
+    let missing = || error(StatusCode::NOT_FOUND, "no such badge", false);
     let [repo, file] = rest else {
         return missing();
     };
@@ -108,7 +112,7 @@ pub fn serve(
     let package = query(query_s, "package");
     let st = match crate::serving::status::status(app, &r, package.as_deref()) {
         Ok(s) => s,
-        Err(e) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), public),
     };
     let label = query(query_s, "label");
     let (l, v, colour) = match kind {
@@ -149,7 +153,8 @@ pub fn serve(
         }
         "version" => {
             let Some(p) = &package else {
-                return plain(StatusCode::BAD_REQUEST, "a version badge needs ?package=");
+                let m = "a version badge needs ?package=";
+                return error(StatusCode::BAD_REQUEST, m, public);
             };
             match st["package"]["latest"].as_str() {
                 Some(v) => (p.clone(), v.to_string(), BLUE),
@@ -201,13 +206,21 @@ pub fn serve(
     resp
 }
 
-fn plain(st: StatusCode, m: &str) -> Response {
+/// A refusal or a failure, as text: revalidated (the error class), and
+/// kept out of shared caches unless it is the same to every caller
+/// (`shared`: of a public repository).
+fn error(st: StatusCode, m: &str, shared: bool) -> Response {
     let mut r = Response::new(Body::from(format!("{m}\n")));
     *r.status_mut() = st;
-    r.headers_mut().insert(
+    let h = r.headers_mut();
+    h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    pkgpod_proto::cache::set(h, pkgpod_proto::cache::Class::Error, st);
+    if !shared {
+        crate::serving::private(&mut r);
+    }
     r
 }
 
@@ -357,6 +370,65 @@ mod tests {
         let open = ["open".to_string(), "version.svg".to_string()];
         let r = serve(&app, &anon, &open, "", None);
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // The same to every caller: revalidated, not kept from shared
+        // caches.
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-cache");
+        assert!(!r.headers().contains_key(header::VARY));
+    }
+
+    /// A badge not there, one the caller may not read and a kind not
+    /// known are answered alike, each an error kept out of shared caches:
+    /// an anonymous 404 a cache kept is never a reader's answer, and its
+    /// headers do not tell a hidden repository from none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_badge_s_404s_are_alike_and_private() {
+        use crate::serving::status::tests::repo;
+        use serde_json::json;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        repo(&app, "hidden", Kind::Hosted, json!({}));
+        repo(&app, "open", Kind::Hosted, json!({"visibility": "public"}));
+        let dev = app.auth.create_user("dev", "dev-password", false).unwrap();
+        let dev = Caller {
+            user: Some(dev),
+            scope: None,
+        };
+        let anon = Caller::anonymous();
+        let mut seen = Vec::new();
+        for (who, repo, file) in [
+            (&anon, "hidden", "status.svg"),
+            (&dev, "hidden", "status.svg"),
+            (&anon, "nothing", "status.svg"),
+            (&dev, "nothing", "status.svg"),
+            (&anon, "open", "nope.svg"),
+            (&anon, "open", "status.svg"),
+        ] {
+            let at = format!("{repo}/{file}");
+            let rest = [repo.to_string(), file.to_string()];
+            let r = serve(&app, who, &rest, "", None);
+            if file == "status.svg" && repo == "open" {
+                assert_eq!(r.status(), StatusCode::OK, "{at}");
+                continue;
+            }
+            let h = r.headers();
+            let got = (
+                r.status(),
+                h[header::CACHE_CONTROL].clone(),
+                h[header::VARY].clone(),
+                h[header::CONTENT_TYPE].clone(),
+            );
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            seen.push((at, got, body));
+        }
+        let want = (
+            StatusCode::NOT_FOUND,
+            HeaderValue::from_static("private, no-cache"),
+            HeaderValue::from_static("Authorization"),
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        for (at, got, body) in seen {
+            assert_eq!(got, want, "{at}");
+            assert_eq!(body, "no such badge\n", "{at}");
+        }
     }
 
     /// An internal repository's badges, and a public group's with an

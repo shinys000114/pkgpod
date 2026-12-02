@@ -700,8 +700,11 @@ Badges, SVG, on every serving listener:
 and `packages`. A public repository's are open. An internal or private
 one's need its badge token (`?token=`), which grants nothing else:
 `pkgpod badge <repo>` shows it (repository admins), `--new` makes one
-(an old one stops working), `--remove` removes it. A repository's
-Badges card in the console gives each badge's Markdown.
+(an old one stops working), `--remove` removes it. Without it or a
+right to read the repository a badge is not found (404), answered as
+one of a repository that is not there and kept by no shared cache
+(`private, no-cache`, `Vary: Authorization`). A repository's Badges
+card in the console gives each badge's Markdown.
 
 The server logs to standard output (the journal: `journalctl -u
 pkgpod`), at the configuration's `log` level (`PKGPOD_LOG` overrides
