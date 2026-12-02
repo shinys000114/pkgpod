@@ -1315,6 +1315,48 @@ fn schemas() -> Value {
             ),
         ),
         (
+            "UpstreamSecret",
+            object(
+                "A proxy's upstream secret (never its value).",
+                vec![
+                    ("origin", text("scheme://host[:port] it is sent to.")),
+                    (
+                        "kind",
+                        json!({"type": "string", "enum": ["basic", "bearer"]}),
+                    ),
+                    ("actor", text("Who set it.")),
+                    ("updated", integer()),
+                    (
+                        "used",
+                        json!({"type": "boolean", "description": "Whether the upstream is at that origin now."}),
+                    ),
+                ],
+                &["origin", "kind", "actor", "updated", "used"],
+            ),
+        ),
+        (
+            "UpstreamSecretSet",
+            object(
+                "",
+                vec![
+                    (
+                        "kind",
+                        json!({"type": "string", "enum": ["basic", "bearer"]}),
+                    ),
+                    ("user", text("Basic's user.")),
+                    (
+                        "secret",
+                        text("Basic's password, or the token; never shown again."),
+                    ),
+                    (
+                        "origin",
+                        text("An address whose origin it is for (default: the upstream's)."),
+                    ),
+                ],
+                &["kind", "secret"],
+            ),
+        ),
+        (
             "PasswordChange",
             object(
                 "",
@@ -1720,6 +1762,14 @@ fn ops() -> Vec<Op> {
             .empty(204, "Given."),
         op("delete", "/api/v1/repos/{repo}/grants/{subject}", "revoke", "Take a right away.")
             .empty(204, "Taken away."),
+        op("get", "/api/v1/repos/{repo}/secrets", "secrets", "A proxy's upstream secrets, by origin (repository admin).")
+            .reply(200, "The secrets, without their values.", array(sref("UpstreamSecret"))),
+        op("put", "/api/v1/repos/{repo}/secrets", "secret_set", "Set a proxy's upstream secret {kind: basic|bearer, user?, secret, origin?} (repository admin); in place of one for that origin.")
+            .body("UpstreamSecretSet")
+            .reply(200, "The secret, without its value.", sref("UpstreamSecret")),
+        op("delete", "/api/v1/repos/{repo}/secrets", "secret_remove", "Remove a proxy's upstream secret (repository admin).")
+            .query("origin", string(), "An address whose origin's secret goes (default: the upstream's).")
+            .empty(204, "Removed."),
         op("get", "/api/v1/repos/{repo}/key", "repo_key", "The public key the repository is signed with.")
             .reply_as(200, "The key.", "application/pgp-keys", pgp()),
         op("get", "/api/v1/plans/{id}", "plan_get", "A kept plan.")
@@ -1975,13 +2025,20 @@ mod tests {
 
     const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
-    /// (method, path, handler) of every `.route(..)` in the API router.
+    /// (method, path, handler) of every `.route(..)` in the API's
+    /// routers.
     fn routed() -> BTreeSet<(String, String, String)> {
-        let src = include_str!("mod.rs");
-        let start = src.find("pub fn router()").expect("router() in api/mod.rs");
+        let mut out = BTreeSet::new();
+        for src in [include_str!("mod.rs"), include_str!("secrets.rs")] {
+            routes_of(src, &mut out);
+        }
+        out
+    }
+
+    fn routes_of(src: &str, out: &mut BTreeSet<(String, String, String)>) {
+        let start = src.find("pub fn router()").expect("router()");
         let body = &src[start..];
         let body = &body[..body.find("\n}\n").expect("end of router()")];
-        let mut out = BTreeSet::new();
         for chunk in body.split(".route(").skip(1) {
             let q = chunk.find('"').expect("route path");
             let rest = &chunk[q + 1..];
@@ -2006,7 +2063,6 @@ mod tests {
             }
             assert!(found, "no method found for route {path}");
         }
-        out
     }
 
     fn documented(doc: &Value) -> BTreeSet<(String, String, String)> {

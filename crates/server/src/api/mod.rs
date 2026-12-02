@@ -15,6 +15,7 @@
 //! changed meanwhile.
 
 pub mod openapi;
+pub mod secrets;
 pub(crate) mod trust;
 
 use std::sync::Arc;

@@ -608,6 +608,24 @@ fn openapi_describes_what_the_api_sends() {
     let list = json!({"paths": ["example.com/x/@v/list"]});
     let p = a.ok("post", "/api/v1/repos/gp/cache/prefetch", Some(list), 200);
     assert!(p[0]["state"].as_str().unwrap().starts_with("failed"), "{p}");
+    // An upstream secret: set, listed without its value, removed.
+    let secrets = "/api/v1/repos/gp/secrets";
+    let basic = json!({"kind": "basic", "user": "acme", "secret": "hello-pass"});
+    let v = a.ok("put", secrets, Some(basic), 200);
+    let said = (&v["origin"], &v["kind"], &v["used"]);
+    assert_eq!(
+        said,
+        (&json!("http://127.0.0.1:9"), &json!("basic"), &json!(true))
+    );
+    let v = a.get(secrets);
+    assert_eq!(len(&v), 1);
+    assert!(!v.to_string().contains("hello-pass"), "{v}");
+    a.ok(
+        "delete",
+        &format!("{secrets}?origin=http://127.0.0.1:9/"),
+        None,
+        204,
+    );
     assert_eq!(a.get("/api/v1/settings")["downloads_days"], 365);
     let days = json!({"downloads_days": 400});
     let st = a.ok("patch", "/api/v1/settings", Some(days), 200);

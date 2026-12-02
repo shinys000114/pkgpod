@@ -11,6 +11,7 @@ use crate::App;
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .merge(crate::api::router())
+        .merge(crate::api::secrets::router())
         .route("/metrics", axum::routing::get(crate::ops::metrics::metrics))
         // The pkgpod command, from the server (its own build and version).
         .route(
