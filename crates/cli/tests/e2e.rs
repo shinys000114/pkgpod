@@ -2541,6 +2541,101 @@ fn visibility_surface_api_and_cli_show_set_and_list_it() {
     }
 }
 
+/// The console shows a repository's visibility as it is read: the list
+/// and the header tag a public group with an internal member internal,
+/// its settings form keeps its own; the Access tab says every user who
+/// logs in may read an internal one, and How to use begins with the
+/// line on logging in.
+#[test]
+fn visibility_surface_console_shows_how_it_is_read() {
+    let s = Server::start();
+    for (r, vis) in [
+        ("hello", "public"),
+        ("lib", "public"),
+        ("acme", "internal"),
+        ("tools", "private"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            r,
+            "-f",
+            "files",
+            "-s",
+            &format!("visibility={vis}"),
+        ])
+        .unwrap();
+    }
+    s.cli(&[
+        "repo",
+        "create",
+        "pkgs",
+        "-f",
+        "files",
+        "-k",
+        "group",
+        "-s",
+        "members=hello,lib",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    s.cli(&["repo", "set", "lib", "visibility=internal"])
+        .unwrap();
+    let pw = admin_password(&s);
+    let (c, sid, _) = console_login(&s, "admin", &pw);
+    let page = |p: &str| {
+        c.get(format!("{}{p}", s.api))
+            .header("cookie", format!("pkgpod_session={sid}"))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
+    // The tags between `from` and the next `to`.
+    let tags = |html: &str, from: &str, to: &str| -> Vec<String> {
+        let at = html
+            .find(from)
+            .unwrap_or_else(|| panic!("no {from} in {html}"));
+        let end = at + html[at..].find(to).unwrap();
+        html[at..end]
+            .split("<span class=\"tag\">")
+            .skip(1)
+            .map(|t| t[..t.find('<').unwrap()].to_string())
+            .collect()
+    };
+    let index = page("/");
+    for (r, want) in [
+        ("hello", &["public"][..]),
+        ("lib", &["internal"]),
+        ("acme", &["internal"]),
+        ("tools", &[]),
+        ("pkgs", &["group", "internal"]),
+    ] {
+        let row = tags(&index, &format!("href=\"/r/{r}\">"), "</div>");
+        assert_eq!(row, want, "{r}");
+        let head = tags(&page(&format!("/r/{r}")), "<h1>", "</h1>");
+        assert_eq!(head, want, "{r}");
+    }
+    let form = page("/r/pkgs/settings");
+    assert!(
+        form.contains("<option selected>public</option>") && !form.contains("name=\"public\""),
+        "{form}"
+    );
+    for (r, internal) in [("hello", false), ("acme", true), ("pkgs", true)] {
+        let access = page(&format!("/r/{r}/access"));
+        let hint = "every user who logs in may read (internal)";
+        assert_eq!(access.contains(hint), internal, "{r}: {access}");
+        let usage = page(&format!("/r/{r}/use"));
+        let line = format!("pkgpod token create {r}-read --repos {r}");
+        assert_eq!(
+            usage.contains("Log in (internal)") && usage.contains(&line),
+            internal,
+            "{r}: {usage}"
+        );
+    }
+}
+
 /// A disabled user gets in no longer: not with the password, a token, a
 /// trust rule's token or the console session they had; nor logs in
 /// again, nor gets a trust rule's token that works.

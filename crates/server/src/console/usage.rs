@@ -1341,6 +1341,20 @@ pub(crate) fn use_lines(
         places.first().cloned().unwrap_or_default()
     };
     let mut usage = with_names(app, r, usage(app, r, urls, host, &place));
+    // Read by every user, each with credentials of their own: the lines
+    // below ask for a token as a private repository's do.
+    if crate::serving::visibility(app, r) == pkgpod_proto::Visibility::Internal {
+        usage.insert(
+            0,
+            UseLine {
+                label: "Log in (internal)".into(),
+                text: format!(
+                    "Every user of this server reads it, with a token of their own (for {n} or for every repository):\npkgpod token create {n}-read --repos {n}\nA client that sends none is asked to log in (401).",
+                    n = r.name
+                ),
+            },
+        );
+    }
     if matches!(r.kind, Kind::Proxy | Kind::Group) {
         // Read through: nothing is published here and it has no labels.
         usage.retain(|l| !for_publishing(&l.label));
@@ -1783,6 +1797,84 @@ mod tests {
         assert_eq!(without_token(provider), provider);
         // An empty block of its own stays; a line after a dropped one too.
         assert_eq!(without_token("a {\n}\nb = <token>\nc"), "a {\n}\nc");
+    }
+
+    /// How to use an internal repository, and a public group with an
+    /// internal member, begins with the line on logging in and keeps
+    /// the token lines of a private one; a public or private one has no
+    /// such line.
+    #[test]
+    fn visibility_surface_internal_usage_has_the_login_line() {
+        let (_d, app) = app();
+        let mut made = Vec::new();
+        for (name, vis) in [
+            ("hello", "public"),
+            ("acme", "internal"),
+            ("tools", "private"),
+        ] {
+            made.push(repo(
+                &app,
+                name,
+                "oci",
+                Kind::Hosted,
+                json!({"visibility": vis}),
+            ));
+        }
+        let g = json!({"members": ["hello", "acme"], "visibility": "public"});
+        made.push(repo(&app, "pkgs", "files", Kind::Group, g));
+        for r in &made {
+            let ls = lines(&app, r);
+            let internal = r.name == "acme" || r.name == "pkgs";
+            let first = &ls[0];
+            assert_eq!(
+                first.0 == "Log in (internal)",
+                internal,
+                "{}: {ls:?}",
+                r.name
+            );
+            assert_eq!(
+                ls.iter().filter(|(l, _)| l == "Log in (internal)").count(),
+                usize::from(internal),
+                "{}",
+                r.name
+            );
+            if internal {
+                assert!(
+                    first.1.contains(&format!(
+                        "pkgpod token create {0}-read --repos {0}\n",
+                        r.name
+                    )),
+                    "{}",
+                    first.1
+                );
+            }
+        }
+        // docker logs in to pull from an internal registry, as from a
+        // private one.
+        let docker: Vec<String> = made[..3]
+            .iter()
+            .map(|r| {
+                let ls = lines(&app, r);
+                ls.into_iter()
+                    .map(|(l, _)| l)
+                    .find(|l| l.starts_with("Log in (") && l != "Log in (internal)")
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            docker,
+            [
+                "Log in (to push; pulling needs none)",
+                "Log in (pull and push)",
+                "Log in (pull and push)",
+            ]
+        );
+        let files = lines(&app, &made[3]);
+        let download = files.iter().find(|(l, _)| l == "Download");
+        assert!(
+            download.is_some_and(|(_, t)| t.contains(" -u token:<token> ")),
+            "{files:?}"
+        );
     }
 
     /// Make a token puts it in every line that logs in or gives a
