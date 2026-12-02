@@ -58,6 +58,61 @@ mod tests {
     use pkgpod_engine::{Entry, Kind, NewRepo};
     use serde_json::json;
 
+    /// The formats a group may deploy to write only through the
+    /// request's writer: their crates read the engine (its objects, a
+    /// format) and nothing else of it, and record no row themselves.
+    /// npm, PyPI and cargo take a writer; Maven, files and Go are
+    /// written by the tree's PUT, which writes through one too.
+    #[test]
+    fn write_path_deploy_member_formats_write_only_through_the_writer() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let formats = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats");
+        let (mut reads, mut writers) = (0, 0);
+        for (format, writes) in [
+            ("npm", true),
+            ("pypi", true),
+            ("cargo", true),
+            ("maven", false),
+            ("files", false),
+            ("go", false),
+        ] {
+            let mut files = Vec::new();
+            walk(&formats.join(format).join("src"), &mut files);
+            assert!(!files.is_empty(), "{format}");
+            // As one line without spaces: a call split over lines too.
+            let s: String = files
+                .iter()
+                .map(|f| std::fs::read_to_string(f).unwrap())
+                .collect::<String>()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            for (i, _) in s.match_indices("engine()") {
+                let next = &s[i + "engine()".len()..];
+                assert!(
+                    next.starts_with(".objects()") || next.starts_with(".format("),
+                    "{format}: engine(){}",
+                    &next[..next.len().min(40)]
+                );
+                reads += 1;
+            }
+            assert!(!s.contains("audit_in("), "{format} records a row itself");
+            assert_eq!(s.contains("Writer"), writes, "{format}");
+            writers += usize::from(writes);
+        }
+        assert!(reads > 5, "{reads} reads of the engine");
+        assert_eq!(writers, 3);
+    }
+
     /// A request's writes make versions as its caller, each recorded
     /// under the action it was asked as; one that changes nothing makes
     /// no version and writes no row; an upload is taken in as its
