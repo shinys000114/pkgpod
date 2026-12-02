@@ -29,13 +29,15 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_base::Digest;
 use pkgpod_base::addr::{Address, HttpAddr, Use};
 use pkgpod_engine::RepoInfo;
 use pkgpod_engine::cache::{CacheKind, CacheRow};
-use pkgpod_proto::fetch::{self, Answer, Fault, Follower, Key, Want};
+use pkgpod_proto::fetch::{
+    self, Answer, Fault, Follower, Key, UpError, UpRequest, UpResponse, Verb, Want,
+};
 use pkgpod_proto::rules::{Doc, Failure, Made, Own, ProxyCx, ProxyRules};
 use serde_json::{Value, json};
 
@@ -295,18 +297,6 @@ pub fn check_settings(format: &str, upstream: Option<&Address>) -> Result<()> {
         rules.check_settings(upstream).map_err(Error::Invalid)?;
     }
     Ok(())
-}
-
-fn client() -> &'static reqwest::Client {
-    static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(60))
-            .user_agent(concat!("pkgpod/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("an HTTP client")
-    })
 }
 
 /// How long the upstream is waited for when what it is asked for again
@@ -637,9 +627,9 @@ enum Got {
 
 /// Whether the upstream answered for what it has (it or a gateway in
 /// front failing is no answer): a late one that did ends the quiet.
-fn answered(sent: &reqwest::Result<reqwest::Response>) -> bool {
+fn answered(sent: &std::result::Result<UpResponse, UpError>) -> bool {
     sent.as_ref().is_ok_and(|resp| {
-        let st = resp.status();
+        let st = resp.status;
         st.is_success() || matches!(st.as_u16(), 304 | 404 | 410)
     })
 }
@@ -769,9 +759,9 @@ async fn whole(a: &Asked, f: Follower) -> std::result::Result<CacheRow, Failed> 
     })
 }
 
-/// What the upstream sent for `a` at `url` (`have`: what was kept),
-/// asked for at `began`, kept if it is at most `max` bytes: [`get`]'s
-/// answer.
+/// What the upstream sent for a file server's file `a` at `url`
+/// (`have`: what was kept), asked for at `began`, kept if it is at most
+/// `max` bytes, when no client waits for it any more.
 #[allow(clippy::too_many_arguments)]
 async fn got(
     app: &Arc<App>,
@@ -780,7 +770,7 @@ async fn got(
     a: &Asked,
     have: Option<CacheRow>,
     url: &str,
-    sent: reqwest::Result<reqwest::Response>,
+    sent: std::result::Result<UpResponse, UpError>,
     began: i64,
     max: u64,
 ) -> std::result::Result<Got, Failed> {
@@ -791,17 +781,11 @@ async fn got(
             // Not there: the metadata as it was.
             return match have {
                 Some(row) if renews(r, &row) => Ok(Got::Row(Box::new(row))),
-                _ => Err(Failed::new(
-                    Failure::Unanswered,
-                    format!("the upstream: {e}"),
-                )),
+                _ => Err(Failed::new(e.failure(), format!("{url}: {e}"))),
             };
         }
     };
-    let st = resp.status();
-    if file_server(&r.format) && a.kind == CacheKind::Meta && resp.url().as_str() != url {
-        return Ok(Got::Moved(resp.url().to_string()));
-    }
+    let st = resp.status;
     // A row of the second the fetch began in was kept since too, unless
     // the one it was sent for is of that second.
     let since = match &have {
@@ -812,14 +796,14 @@ async fn got(
         let (app2, r2) = (app.clone(), r.clone());
         tokio::task::spawn_blocking(move || keep(&app2, &r2, &row, Some(since)))
     };
-    if st == reqwest::StatusCode::NOT_MODIFIED
+    if st == StatusCode::NOT_MODIFIED
         && let Some(row) = have.clone().filter(|row| renews(r, row))
     {
         let (app2, r2, path) = (app.clone(), r.clone(), a.path.clone());
         let _ = tokio::task::spawn_blocking(move || renew(&app2, &r2, &path, Some(since))).await;
         return Ok(Got::Row(Box::new(row)));
     }
-    if st == reqwest::StatusCode::NOT_FOUND || st == reqwest::StatusCode::GONE {
+    if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
         let _ = put(CacheRow {
             path: a.path.clone(),
             kind: CacheKind::Miss,
@@ -846,13 +830,7 @@ async fn got(
             )),
         };
     }
-    let h = |k: header::HeaderName| {
-        resp.headers()
-            .get(k)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string()
-    };
+    let h = |k: header::HeaderName| header_str(&resp.headers, k);
     let (etag, lm, ct) = (
         h(header::ETAG),
         h(header::LAST_MODIFIED),
@@ -866,12 +844,12 @@ async fn got(
             format!("{url} is larger than {max} bytes"),
         )
     };
-    if resp.content_length().is_some_and(|n| n > max) {
+    if length_of(&resp.headers).is_some_and(|n| n > max) {
         return Err(large());
     }
     // Cut off by the upstream, or not stored here.
     let cut = std::sync::atomic::AtomicBool::new(false);
-    let body = futures_util::TryStreamExt::inspect_err(resp.bytes_stream(), |_| {
+    let body = futures_util::TryStreamExt::inspect_err(resp.body, |_| {
         cut.store(true, std::sync::atomic::Ordering::Relaxed)
     });
     let (sha, size) = crate::serving::stream_to_store(r.store(), body, max)
@@ -921,6 +899,21 @@ async fn got(
         let _ = tokio::task::spawn_blocking(move || app2.engine.cache_shrink(&name, max)).await;
     }
     Ok(Got::Row(Box::new(row)))
+}
+
+/// The value of header `k` of `hs`, or nothing.
+fn header_str(hs: &HeaderMap, k: header::HeaderName) -> String {
+    hs.get(k)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The length an answer's headers `hs` say, if they say one.
+fn length_of(hs: &HeaderMap) -> Option<u64> {
+    hs.get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
 }
 
 /// Whether a proxy has a package, as a group asks.
@@ -1245,23 +1238,31 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
     if fresh || (ranged && have.is_none()) || (head && have.is_some()) {
         return files_cached(&app, &r, &up, &a, req).await;
     }
-    let url = format!("{}{}", up.base, a.path);
+    let url = match from_of(&up, &a) {
+        Ok(addr) => addr.to_string(),
+        Err(e) => return e.answer(&r.name),
+    };
+    // Asked as the proxy's flights ask: held to its reach, its secret
+    // sent to its upstream's origin alone.
+    let port = match app.fetch.upstream(r.id, up.generation).await {
+        Ok(p) => p,
+        Err(f) => return Failed::from(f).answer(&r.name),
+    };
     if head {
         // Not kept: what the upstream says of it, nothing fetched.
-        return match client().head(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
+        let ask = UpRequest {
+            verb: Verb::Head,
+            url: url.clone(),
+            headers: HeaderMap::new(),
+        };
+        return match port.send(ask).await {
+            Ok(resp) if resp.status.is_success() => {
                 // The headers its GET, streamed through, then has. Its
                 // length as the upstream's Content-Length says it (the
                 // answer to a HEAD has no body to measure), or none, as
                 // that GET then says none: a body of no known size,
                 // never sent to a HEAD, where an empty one would say 0.
-                let h = |k: header::HeaderName| {
-                    resp.headers()
-                        .get(k)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string()
-                };
+                let h = |k: header::HeaderName| header_str(&resp.headers, k);
                 let length = h(header::CONTENT_LENGTH).parse::<u64>().ok();
                 let none = futures_util::stream::empty::<std::io::Result<axum::body::Bytes>>();
                 let mut out = Response::new(Body::from_stream(none));
@@ -1269,15 +1270,13 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
                 streamed_headers(out.headers_mut(), length, &ct, &lm);
                 out
             }
-            Ok(resp) if matches!(resp.status().as_u16(), 404 | 410) => {
-                status(StatusCode::NOT_FOUND)
-            }
+            Ok(resp) if matches!(resp.status.as_u16(), 404 | 410) => status(StatusCode::NOT_FOUND),
             Ok(resp) => upstream_failed(
                 &r.name,
-                Failure::Answered(resp.status().as_u16()),
-                &format!("the upstream answered {} for {url}", resp.status()),
+                Failure::Answered(resp.status.as_u16()),
+                &format!("the upstream answered {} for {url}", resp.status),
             ),
-            Err(e) => upstream_failed(&r.name, Failure::Unanswered, &format!("the upstream: {e}")),
+            Err(e) => upstream_failed(&r.name, e.failure(), &format!("{url}: {e}")),
         };
     }
     // While the upstream did not answer in time: what is kept, without
@@ -1291,15 +1290,24 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         flights::Claim::Lead(l) => Some(l),
     };
     let began = pkgpod_base::now();
-    let mut q = client().get(&url);
+    let mut headers = HeaderMap::new();
     if let Some(row) = &have {
-        if !row.etag.is_empty() {
-            q = q.header(header::IF_NONE_MATCH, &row.etag);
-        }
-        if !row.last_modified.is_empty() {
-            q = q.header(header::IF_MODIFIED_SINCE, &row.last_modified);
+        for (k, v) in [
+            (header::IF_NONE_MATCH, &row.etag),
+            (header::IF_MODIFIED_SINCE, &row.last_modified),
+        ] {
+            if let Ok(v) = HeaderValue::from_str(v)
+                && !v.is_empty()
+            {
+                headers.insert(k, v);
+            }
         }
     }
+    let q = port.send(UpRequest {
+        verb: Verb::Get,
+        url: url.clone(),
+        headers,
+    });
     let sent = match &have {
         // A copy to serve: not waited for long (what comes later is
         // still kept). With no client to stream it to, as metadata is:
@@ -1309,34 +1317,34 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
         Some(_) => {
             let (app2, r2, up2, a2) = (app.clone(), r.clone(), up.clone(), a.clone());
             let (have2, url2) = (have.clone(), url.clone());
-            let then = move |sent: reqwest::Result<reqwest::Response>| async move {
+            let then = move |sent: std::result::Result<UpResponse, UpError>| async move {
                 let answered = answered(&sent);
                 let max = limit(&r2, &a2);
                 let _ = got(&app2, &r2, &up2, &a2, have2, &url2, sent, began, max).await;
                 answered
             };
-            match waited(&r.name, &a.path, q.send(), then).await {
+            match waited(&r.name, &a.path, q, then).await {
                 Some(sent) => sent,
                 None => return files_kept(&app, &r, &a, have, req).await,
             }
         }
-        None => q.send().await,
+        None => q.await,
     };
     let resp = match sent {
         Ok(resp) => resp,
         // Not there: what is kept, as it was.
         Err(_) if have.is_some() => return files_kept(&app, &r, &a, have, req).await,
         Err(e) => {
-            return upstream_failed(&r.name, Failure::Unanswered, &format!("the upstream: {e}"));
+            return upstream_failed(&r.name, e.failure(), &format!("{url}: {e}"));
         }
     };
-    let st = resp.status();
-    if st == reqwest::StatusCode::NOT_MODIFIED && have.is_some() {
+    let st = resp.status;
+    if st == StatusCode::NOT_MODIFIED && have.is_some() {
         let (app2, name, path) = (app.clone(), r.name.clone(), a.path.clone());
         let _ = tokio::task::spawn_blocking(move || app2.engine.cache_fresh(&name, &path)).await;
         return files_kept(&app, &r, &a, have, req).await;
     }
-    if st == reqwest::StatusCode::NOT_FOUND || st == reqwest::StatusCode::GONE {
+    if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
         // Gone upstream: so here, from now on.
         files_gone(&app, &r, &a).await;
         return status(StatusCode::NOT_FOUND);
@@ -1677,24 +1685,18 @@ async fn files_stream(
     up: &Upstream,
     a: &Asked,
     pinned: bool,
-    resp: reqwest::Response,
+    resp: UpResponse,
     lead: Option<flights::Lead>,
 ) -> Response {
     use futures_util::StreamExt;
     use std::io::Write;
-    let h = |k: header::HeaderName| {
-        resp.headers()
-            .get(k)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string()
-    };
+    let h = |k: header::HeaderName| header_str(&resp.headers, k);
     let (etag, lm, ct) = (
         h(header::ETAG),
         h(header::LAST_MODIFIED),
         h(header::CONTENT_TYPE),
     );
-    let length = resp.content_length();
+    let length = length_of(&resp.headers);
     let store = r.store();
     let inc = if length.is_some_and(|n| n > MAX_FILE) {
         None
@@ -1729,7 +1731,10 @@ async fn files_stream(
         version: String::new(),
     };
     struct Tee {
-        up: futures_util::stream::BoxStream<'static, reqwest::Result<axum::body::Bytes>>,
+        up: futures_util::stream::BoxStream<
+            'static,
+            std::result::Result<axum::body::Bytes, UpError>,
+        >,
         inc: Option<pkgpod_base::store::Incoming>,
         n: u64,
         /// What the upstream said it sends.
@@ -1771,7 +1776,7 @@ async fn files_stream(
         }
     }
     let tee = Tee {
-        up: resp.bytes_stream().boxed(),
+        up: resp.body,
         inc,
         n: 0,
         length,
