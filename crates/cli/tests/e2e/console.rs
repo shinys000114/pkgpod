@@ -235,7 +235,7 @@ fn console_changes_need_their_rights() {
     let plan = plan_of(&console_send(&boss, true, &focal, "boss").1);
     s.add_repo("fl files");
     s.add_repo("fl2 files");
-    s.upload_text("a.txt", "a", "fl -s path=a/");
+    s.cli_upload_text("a.txt", "a", "fl -s path=a/");
     s.add_repo("gone files");
     s.add_repo(&format!("mir deb mirror source={nothing} dists=noble"));
     assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
@@ -499,7 +499,7 @@ fn console_links_lead_to_pages_there() {
         s.pkgpod(&format!("upload web {} -s dists=noble", deb.display()));
     }
     s.add_repo("fl files");
-    s.upload_text(
+    s.cli_upload_text(
         "tool.tar.gz",
         "tool",
         "fl -s path=tool/1.0/ -s link=tool/latest",
@@ -1130,7 +1130,7 @@ fn console_errors_stay_in_place() {
     // A label named twice: the second says so beside the form; the
     // first's Versions tab goes in place of the tab.
     s.add_repo("f files");
-    s.upload_text("up/a.txt", "a", "f");
+    s.cli_upload_text("up/a.txt", "a", "f");
     let v = er.text("/r/f/versions");
     let target = "hx-post=\"/c/r/f/labels\" hx-target=\"#ver-result\"";
     assert!(v.contains(target), "{v}");
@@ -1167,7 +1167,7 @@ fn console_errors_stay_in_place() {
     assert!(ok, "{to:?} {body}");
     // A private repository's badge token is its admins'.
     s.add_repo("priv files");
-    s.upload_text("up/a.txt", "a", "priv");
+    s.cli_upload_text("up/a.txt", "a", "priv");
     let (_, b) = post("/c/r/priv/badge-token", &[]);
     let bt = b.split("token=").nth(1).unwrap();
     let bt = bt.split(['"', '<', ')', '&']).next().unwrap().to_string();
@@ -1378,7 +1378,7 @@ fn console_downloads_are_revalidated() {
     s.add_repo("fr files visibility=public");
     // A files repository's by-hash is a path like another.
     for path in ["d/", "by-hash/SHA256/"] {
-        s.upload_text("a.txt", "one", &format!("fr -s path={path}"));
+        s.cli_upload_text("a.txt", "one", &format!("fr -s path={path}"));
     }
     let versions = s.json(&["versions", "fr"]);
     let seq = versions
@@ -1566,7 +1566,7 @@ fn console_versions_labels_and_activity() {
     let s = Server::start();
     let ver = Console::admin(&s, "ver");
     s.add_repo("f files");
-    s.upload_text("a.txt", "a", "f");
+    s.cli_upload_text("a.txt", "a", "f");
     s.pkgpod("label f first");
     // Versions to tick and compare; labels with their addresses.
     let v = ver.text("/r/f/versions");

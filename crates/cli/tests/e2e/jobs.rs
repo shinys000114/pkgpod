@@ -480,7 +480,7 @@ fn a_stopping_server_stops_its_syncs() {
 fn builds(s: &Server, current: bool) {
     s.add_repo("b files visibility=public");
     for run in ["b1", "b2", "b3", "b4"] {
-        s.upload_text(
+        s.cli_upload_text(
             "app.bin",
             &format!("app {run}"),
             &format!("b -s path=builds/{run}/"),
@@ -895,7 +895,7 @@ fn import_an_apt_repository_as_one_version() {
     );
 
     // Other files beside the archive: a README, a keyring.
-    let out = s.upload_text("README.md", "# packages\n", "new -s path=README.md");
+    let out = s.cli_upload_text("README.md", "# packages\n", "new -s path=README.md");
     assert!(out.contains("README.md put beside the archive"), "{out}");
     s.pkgpod(&format!("upload new {kf} -s path=keys/old.asc"));
     assert_eq!(
@@ -904,7 +904,7 @@ fn import_an_apt_repository_as_one_version() {
     );
     assert_eq!(get(&s.url("/new/keys/old.asc"), auth).1, key);
     assert_eq!(get(&s.url("/new/dists/focal/InRelease"), auth).0, 200);
-    let out = s.upload_text("README.md", "# packages\n", "new -s path=README.md");
+    let out = s.cli_upload_text("README.md", "# packages\n", "new -s path=README.md");
     assert!(out.contains("unchanged"), "{out}");
     let readme = s.dir.path().join("README.md");
     for bad in ["dists/focal/Release", "pool/x", "key.asc", "../x", "a//b"] {
@@ -1593,7 +1593,7 @@ fn mirror_listing_that_cannot_be_read_says_so() {
     use std::os::unix::fs::PermissionsExt;
     let s = Server::start();
     s.add_repo("src files visibility=public");
-    s.upload_text("hello.txt", "hello", "src -s path=iso/hello.txt");
+    s.cli_upload_text("hello.txt", "hello", "src -s path=iso/hello.txt");
     s.add_repo(&format!(
         "m files mirror source={} visibility=public",
         s.url("/src/")
@@ -1644,7 +1644,7 @@ fn a_large_directory_survives_garbage_collection() {
     args.extend(["-s", "path=many/"]);
     s.cli(&args).unwrap();
     // A second version, so the first one's objects become garbage.
-    s.upload_text("lots/extra.txt", "extra", "lots -s path=many/");
+    s.cli_upload_text("lots/extra.txt", "extra", "lots -s path=many/");
     let out = s.pkgpod("gc --grace-hours 0");
     assert!(out.contains("objects"), "{out}");
     // Read back cold, from what the collection left.
@@ -1662,7 +1662,7 @@ fn admin_check_finds_what_is_missing() {
     let s = Server::start();
     s.add_repo("f files");
     for (n, body) in [("a.txt", "alpha"), ("b.txt", "bravo"), ("c.txt", "charlie")] {
-        s.upload_text(&format!("src/{n}"), body, "f");
+        s.cli_upload_text(&format!("src/{n}"), body, "f");
     }
     let (ok, out) = s.admin(&["check", "--deep"]);
     assert!(ok && out.contains("ok"), "{out}");
@@ -1871,7 +1871,7 @@ fn export_then_import_elsewhere() {
     std::fs::write(&apk_file, apk).unwrap();
     s.pkgpod(&format!("upload alp {}", apk_file.display()));
     s.pkgpod("repo create f -f files --storage hdd -s visibility=public");
-    s.upload_text(
+    s.cli_upload_text(
         "tool.tar.gz",
         "tool 1.0",
         "f -s path=tool/1.0/ -s link=tool/latest",

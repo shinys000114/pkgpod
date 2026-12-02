@@ -1574,7 +1574,7 @@ impl Server {
     /// with `pkgpod upload <repo> <file> <flags>`, `to` being the
     /// repository and its flags: the output.
     #[track_caller]
-    pub(crate) fn upload_text(&self, file: &str, content: &str, to: &str) -> String {
+    pub(crate) fn cli_upload_text(&self, file: &str, content: &str, to: &str) -> String {
         let path = self.dir.path().join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, content).unwrap();
