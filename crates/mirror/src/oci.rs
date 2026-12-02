@@ -6,14 +6,16 @@
 //! through [`Blocking`]), with the authentication registries ask for: a
 //! Bearer token from the realm a 401 names (Docker Hub, GitLab, ...;
 //! anonymous or with credentials), kept by that realm and the token's
-//! scope, or Basic. What it asks comes to one of three ([`Asked`]):
-//! found, not there ([`missing`]), or failed ([`Fault`]).
+//! scope, or Basic. Credentials go to the registry itself, and to a
+//! token realm only of the registry's own registrable domain
+//! ([`realm_takes_credentials`]). What it asks comes to one of three
+//! ([`Asked`]): found, not there ([`missing`]), or failed ([`Fault`]).
 
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Mutex;
 
-use pkgpod_base::addr::{Address, HttpAddr, RegistryAddr, Use};
+use pkgpod_base::addr::{Address, Host, HttpAddr, RegistryAddr, Use};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, WWW_AUTHENTICATE};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use sha2::Digest as _;
@@ -98,6 +100,35 @@ pub fn upstream_name(reg: &RegistryAddr, image: &str) -> String {
         name.insert_str(0, "library/");
     }
     name
+}
+
+/// Whether the credentials of the registry at `registry` may go to the
+/// token realm `realm` its challenge names: where the realm's host is
+/// the registry's own registrable domain (by the public suffix list:
+/// Docker Hub's `registry-1.docker.io` and `auth.docker.io` share
+/// `docker.io`; a host written as an address only itself), and never
+/// over http from a registry asked over https.
+pub fn realm_takes_credentials(registry: &HttpAddr, realm: &HttpAddr) -> bool {
+    (realm.secure() || !registry.secure()) && same_site(registry.host(), realm.host())
+}
+
+/// Whether two hosts are of one registrable domain: the same name, or
+/// names whose registrable domains are one; the same address.
+fn same_site(a: &Host, b: &Host) -> bool {
+    match (a, b) {
+        (Host::Dns(x), Host::Dns(y)) => {
+            let (x, y) = (x.trim_end_matches('.'), y.trim_end_matches('.'));
+            x == y
+                || matches!(
+                    (psl::domain_str(x), psl::domain_str(y)),
+                    (Some(p), Some(q)) if p == q
+                )
+        }
+        _ => matches!(
+            (a.ip(), b.ip()),
+            (Some(x), Some(y)) if x.to_canonical() == y.to_canonical()
+        ),
+    }
 }
 
 /// A challenge's `key="value"` parameters.
@@ -394,14 +425,15 @@ impl Registry {
             return Ok(resp);
         }
         drop(resp);
-        self.challenge(rest, name).await?;
+        self.challenge(rest, url, name).await?;
         self.send(&method, url, name, headers, Auth::Kept).await
     }
 
     /// Answers a Bearer challenge (its parameters `rest`) to a request
-    /// for image `name`: a token from its realm, kept; or why there is
-    /// none to have.
-    async fn challenge(&self, rest: &str, name: &str) -> Result<(), Lack> {
+    /// of `at` for image `name`: a token from its realm, kept; or why
+    /// there is none to have. The realm is given the Basic credentials
+    /// only where it is the registry's own ([`realm_takes_credentials`]).
+    async fn challenge(&self, rest: &str, at: &HttpAddr, name: &str) -> Result<(), Lack> {
         let p = params(rest);
         let unusable = |e: String| Lack::Failed(Fault::Unusable(format!("token: {e}")));
         let realm = p
@@ -422,7 +454,9 @@ impl Registry {
         }
         q.push(("scope", scope.clone()));
         let mut req = self.request(&Method::GET, &realm_at)?.query(&q);
-        if let Some(Creds::Basic { user, password }) = &self.creds {
+        if let Some(Creds::Basic { user, password }) = &self.creds
+            && realm_takes_credentials(at, &realm_at)
+        {
             req = req.basic_auth(user, Some(password));
         }
         let r = req.send().await.map_err(|e| unanswered("token", &e))?;
@@ -676,6 +710,74 @@ mod tests {
             ("http://127.0.0.1:5000/x", "team/app", "x/team/app"),
         ] {
             assert_eq!(upstream_name(&reg(up), image), name, "{up} {image}");
+        }
+    }
+
+    /// Credentials go to a token realm of the registry's own
+    /// registrable domain only, never from https to http: Docker Hub's
+    /// two hosts share docker.io; a realm of another domain (NVIDIA's),
+    /// under another name of a public suffix (co.uk, github.io), or at
+    /// another address is not given them.
+    #[test]
+    fn oci_fetch_realms_take_credentials_of_their_registry_s_domain() {
+        let at = |t: &str| match Address::parse(t, Use::Named) {
+            Ok(Address::Http(a)) => a,
+            a => panic!("{t}: {a:?}"),
+        };
+        for (registry, realm, takes) in [
+            (
+                "https://registry-1.docker.io/v2/",
+                "https://auth.docker.io/token",
+                true,
+            ),
+            ("https://ghcr.io/v2/", "https://ghcr.io/token", true),
+            (
+                "https://registry.gitlab.com/v2/",
+                "https://gitlab.com/jwt/auth",
+                true,
+            ),
+            (
+                "https://registry.acme.co.uk/v2/",
+                "https://auth.acme.co.uk/token",
+                true,
+            ),
+            (
+                "https://nvcr.io/v2/",
+                "https://authn.nvidia.com/token",
+                false,
+            ),
+            ("https://acme.co.uk/v2/", "https://hello.co.uk/token", false),
+            (
+                "https://acme.github.io/v2/",
+                "https://hello.github.io/token",
+                false,
+            ),
+            (
+                "https://registry-1.docker.io/v2/",
+                "http://auth.docker.io/token",
+                false,
+            ),
+            ("http://127.0.0.1:5000/v2/", "http://127.0.0.1:5001/t", true),
+            (
+                "http://127.0.0.1:5000/v2/",
+                "http://127.0.0.2:5000/t",
+                false,
+            ),
+            (
+                "http://127.0.0.1:5000/v2/",
+                "http://localhost:5000/t",
+                false,
+            ),
+            ("http://[::1]:5000/v2/", "http://[::1]:5001/t", true),
+            ("http://localhost:5000/v2/", "http://localhost:5001/t", true),
+            ("http://hello:5000/v2/", "http://acme:5000/t", false),
+            ("http://acme.test/v2/", "https://acme.test/t", true),
+        ] {
+            assert_eq!(
+                realm_takes_credentials(&at(registry), &at(realm)),
+                takes,
+                "{registry} {realm}"
+            );
         }
     }
 
@@ -1029,6 +1131,36 @@ mod tests {
         // Found the second time with the token kept: no challenge.
         let last = &seen[seen.len() - 1];
         assert!(last.ends_with("[Bearer tok-found]"), "{seen:?}");
+    }
+
+    /// Basic credentials go to the token realm where it is the
+    /// registry's own (here the same address), and nowhere else: a
+    /// realm at another host (`localhost`, of the same server) is asked
+    /// for an anonymous token. The registry is never sent them where it
+    /// asks for a token.
+    #[tokio::test]
+    async fn oci_fetch_basic_credentials_go_to_the_registry_s_realm_only() {
+        let d = format!("sha256:{}", "0".repeat(64));
+        let hello = "Basic aGVsbG86YWNtZQ==";
+        for (realm_host, sent) in [("127.0.0.1", true), ("localhost", false)] {
+            let (base, seen) = tokened("500 Internal Server Error", "UNKNOWN", realm_host);
+            let reg = registry(basic());
+            let r = parse_ref(&base, "found").unwrap();
+            let got = reg.blob(&r, &d, u64::MAX, &mut Vec::new()).await.unwrap();
+            assert_eq!(got, Asked::Found(4), "{realm_host}");
+            let seen = seen.lock().unwrap().clone();
+            let token: Vec<&String> = seen.iter().filter(|s| s.starts_with("/token")).collect();
+            assert_eq!(token.len(), 1, "{seen:?}");
+            let want = if sent {
+                format!("[{hello}]")
+            } else {
+                "[]".into()
+            };
+            assert!(token[0].ends_with(&want), "{realm_host}: {seen:?}");
+            for s in seen.iter().filter(|s| s.starts_with("/v2/")) {
+                assert!(!s.contains(hello), "{realm_host}: {seen:?}");
+            }
+        }
     }
 
     /// A Bearer secret is sent to the registry itself, and a realm is
