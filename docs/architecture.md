@@ -67,12 +67,14 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   proxy resolves names, so the check sees host names only and is
   weaker. rsync is run against the checked address in place of the
   name, with its environment cleared, and never through the proxy.
-- **`pkgpod-mirror`**: the engines that fetch from elsewhere: apt
-  archives over HTTP following their Release files (`http.rs`,
-  `release.rs`, `fetch.rs`), dnf, Arch and Alpine repositories over
+- **`pkgpod-mirror`**: the engines that fetch from elsewhere, from a
+  parsed source: apt archives over HTTP following their Release files
+  (`http.rs`, `release.rs`), dnf, Arch and Alpine repositories over
   HTTP following their indexes (`rpm.rs`, `arch.rs`, `apk.rs`, with
-  what they share in `pkgs.rs`), rsync (`rsync.rs`, which runs the
-  rsync program), plain trees from HTTP directory listings
+  what they share in `pkgs.rs`), all through the Egress client they
+  are given (`fetch.rs`), rsync (`rsync.rs`, which runs the rsync
+  program against the address the Egress checked, its environment
+  cleared), plain trees from HTTP directory listings
   (`files.rs`), the known hashes of received files (`cache.rs`), and a
   registry client for importing OCI images and for OCI proxies
   (`oci.rs`).
@@ -99,7 +101,7 @@ pkgpod ─────────────┬──> pkgpod-server ─┬─
 pkgpod-<format> ──> pkgpod-proto ──> pkgpod-engine ──> pkgpod-base
                     (and the engine and the base directly)
 pkgpod-ipk ──> pkgpod-deb            (control files, package reading, version order)
-pkgpod-mirror ──> pkgpod-base, pkgpod-deb, pkgpod-apk   (and through them the engine)
+pkgpod-mirror ──> pkgpod-base, pkgpod-net, pkgpod-deb, pkgpod-apk   (and through them the engine)
 pkgpod-net ──> pkgpod-base
 ```
 

@@ -338,9 +338,29 @@ pkgpod settings --upstream-allow '' --egress-proxy ''   # neither
 ```
 
 Both are kept in their normal form, and the fetches that start after a
-change go by it. The proxies, mirrors and imports are moving to these
-rules; until one has, it fetches as before, the environment's proxy
-included.
+change go by it.
+
+Mirrors, webhooks and OIDC issuers go by these rules, and so do imports
+over http(s) and rsync:
+
+- A mirror's sync reaches internal addresses (the loopback, private
+  networks) only from the host of a source a server admin set, and
+  what `upstream_allow` lists. A source a repository admin set reaches
+  global addresses only: when its host is, or resolves only to, other
+  ones, the sync fails before anything is fetched. Other hosts, which
+  a redirect may name, are held to global addresses (and what
+  `upstream_allow` lists) either way.
+- rsync is run against the address the source's host resolved to, with
+  no environment but `PATH`: no `RSYNC_PROXY`, `RSYNC_RSH` or
+  `RSYNC_PASSWORD` of the server's reaches it, so a daemon that asks
+  for a password is not given one.
+- Webhooks and OIDC issuers are a server admin's: they reach internal
+  addresses, a cloud metadata service only where it is listed.
+- An import reaches its source's host as a server admin's address.
+
+The proxies and the registry client of OCI's proxies and imports are
+still moving to these rules; until they have, they fetch as before, the
+environment's proxy included.
 
 Who set an address decides what else it may reach. A proxy's upstream
 or a mirror's source that a server admin set (making the repository,
