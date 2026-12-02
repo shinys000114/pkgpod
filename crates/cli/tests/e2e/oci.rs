@@ -1244,6 +1244,172 @@ fn oci_rekey_format_state_of_a_deleted_repository_is_not_a_new_ones() {
     assert_eq!(reg2.status(Method::HEAD, &at), 200);
 }
 
+/// A blob uploaded to a repository, in one request, in parts or
+/// mounted, is recorded in its format state at `uploads/<hex>`, until
+/// garbage collection's grace (a day) is past. Past it, the repository
+/// neither serves the blob nor takes a manifest naming it, and garbage
+/// collection drops the record; uploaded again, the blob is its again.
+#[test]
+fn oci_kv_an_upload_is_recorded_until_the_gc_grace() {
+    let s = Server::start();
+    s.mkrepo("img -f oci");
+    s.mkrepo("other -f oci");
+    let tok = s.mktoken("ci --repos img,other --write");
+    let reg = Reg::of(&s, Some(&tok));
+    let data: &[u8] = b"hello, a layer of acme 1.0.0";
+    let layer = digest_of(data);
+    let one = reg
+        .req(
+            Method::POST,
+            &format!("/v2/img/app/blobs/uploads/?digest={layer}"),
+        )
+        .body(data.to_vec())
+        .send()
+        .unwrap();
+    assert_eq!(one.status().as_u16(), 201, "in one request");
+    let cfg = reg.blob("img/app", b"{}");
+    let mount = format!("/v2/other/app/blobs/uploads/?mount={layer}&from=img/app");
+    assert_eq!(reg.status(Method::POST, &mount), 201, "mounted");
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    // (repository, key, how long it is kept) of every row OCI keeps.
+    let rows = || -> Vec<(String, String, i64)> {
+        let mut st = c
+            .prepare(
+                "SELECT r.name, f.key, f.expires - f.created
+                 FROM format_state f JOIN repos r ON r.id = f.repo
+                 WHERE f.format = 'oci' ORDER BY r.name, f.key",
+            )
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let key = |d: &str| format!("uploads/{}", d.trim_start_matches("sha256:"));
+    let mut want = vec![
+        ("img".to_string(), key(&layer)),
+        ("img".to_string(), key(&cfg)),
+        ("other".to_string(), key(&layer)),
+    ];
+    want.sort();
+    let kept = rows();
+    let got: Vec<(String, String)> = kept
+        .iter()
+        .map(|(r, k, _)| (r.clone(), k.clone()))
+        .collect();
+    assert_eq!(got, want);
+    for (repo, key, secs) in &kept {
+        // The time it expires is taken just before the time it is put.
+        assert!((86_399..=86_400).contains(secs), "{repo} {key}: {secs}");
+    }
+    let at = format!("/v2/img/app/blobs/{layer}");
+    assert_eq!(reg.status(Method::HEAD, &at), 200);
+
+    // Past its time, img's are not there; other's are.
+    sql(
+        &s,
+        "UPDATE format_state SET expires = 1
+         WHERE repo = (SELECT id FROM repos WHERE name = 'img')",
+    );
+    blob_unknown(&reg, &at);
+    assert_eq!(reg.status(Method::HEAD, &at), 404);
+    let m = image_manifest(&cfg, &[(&layer, data.len())], None);
+    let (st, body) = reg.manifest("img/app", "1.0", OCI_M, &m);
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("MANIFEST_BLOB_UNKNOWN"), "{body}");
+    let other_at = format!("/v2/other/app/blobs/{layer}");
+    assert_eq!(reg.status(Method::HEAD, &other_at), 200);
+    // Garbage collection drops the expired records alone.
+    s.cli(&["gc"]).unwrap();
+    let left: Vec<(String, String)> = rows().into_iter().map(|(r, k, _)| (r, k)).collect();
+    assert_eq!(left, [("other".to_string(), key(&layer))]);
+
+    // Uploaded again: served, and a manifest naming it taken.
+    assert_eq!(reg.blob("img/app", data), layer);
+    assert_eq!(reg.blob("img/app", b"{}"), cfg);
+    assert_eq!(reg.status(Method::HEAD, &at), 200);
+    let (st, body) = reg.manifest("img/app", "1.0", OCI_M, &m);
+    assert_eq!(st, 201, "{body}");
+}
+
+/// An upload the server could not record is not one: in one request,
+/// in parts or mounted, the registry answers 500 in fixed words, never
+/// the database's, and does not serve the blob. Recorded once the
+/// database takes it, the blob is served.
+#[test]
+fn oci_kv_an_upload_not_recorded_is_a_500_in_fixed_words() {
+    let s = Server::start();
+    s.mkrepo("img -f oci");
+    s.mkrepo("other -f oci");
+    let tok = s.mktoken("ci --repos img,other --write");
+    let reg = Reg::of(&s, Some(&tok));
+    let data: &[u8] = b"hello, a layer of acme 1.0.0";
+    let layer = reg.blob("other/app", data);
+    let secret = "database disk image at /srv/acme/pkgpod.db is malformed";
+    sql(
+        &s,
+        &format!(
+            "CREATE TRIGGER no_record BEFORE INSERT ON format_state
+               BEGIN SELECT RAISE(ABORT, '{secret}'); END;"
+        ),
+    );
+    let one = || {
+        reg.req(
+            Method::POST,
+            &format!("/v2/img/app/blobs/uploads/?digest={layer}"),
+        )
+        .body(data.to_vec())
+        .send()
+        .unwrap()
+    };
+    let parts = || {
+        let r = reg
+            .req(Method::POST, "/v2/img/app/blobs/uploads/")
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 202);
+        let loc = r.headers()["location"].to_str().unwrap().to_string();
+        let r = reg
+            .req(Method::PATCH, &loc)
+            .body(data.to_vec())
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 202);
+        reg.req(Method::PUT, &format!("{loc}?digest={layer}"))
+            .send()
+            .unwrap()
+    };
+    let mounted = || {
+        reg.req(
+            Method::POST,
+            &format!("/v2/img/app/blobs/uploads/?mount={layer}&from=other/app"),
+        )
+        .send()
+        .unwrap()
+    };
+    let at = format!("/v2/img/app/blobs/{layer}");
+    for (how, r) in [
+        ("in one request", one()),
+        ("in parts", parts()),
+        ("mounted", mounted()),
+    ] {
+        assert_eq!(r.status().as_u16(), 500, "{how}");
+        assert!(r.headers().get("location").is_none(), "{how}");
+        let body: Value = r.json().unwrap();
+        assert_eq!(
+            body,
+            json!({"errors": [{"code": "UNKNOWN", "message": "internal error", "detail": null}]}),
+            "{how}"
+        );
+        blob_unknown(&reg, &at);
+    }
+    sql(&s, "DROP TRIGGER no_record;");
+    assert_eq!(reg.status(Method::HEAD, &at), 404, "nothing recorded");
+    let r = one();
+    assert_eq!(r.status().as_u16(), 201);
+    assert_eq!(reg.status(Method::HEAD, &at), 200);
+}
+
 /// An upload begun in a repository since deleted is unknown to one made
 /// again under its name, to a writer of that one who holds the old
 /// upload's address: neither finished (the new repository would serve

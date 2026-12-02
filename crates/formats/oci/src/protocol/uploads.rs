@@ -126,7 +126,7 @@ pub(super) async fn start_upload(cx: &Ctx, req: Request) -> Response {
             .store_body(cx.r.store(), req.into_body(), MAX_BLOB)
             .await
         {
-            Ok((got, _)) if got == d => match record_upload(&*cx.app, &cx.r, &d) {
+            Ok((got, _)) if got == d => match record_upload(cx, &d).await {
                 Ok(()) => blob_created(&cx.name, &d),
                 Err(r) => r,
             },
@@ -204,7 +204,7 @@ pub(super) async fn mount(cx: &Ctx, d: &Digest, from: &str) -> Option<Response> 
         blocking(move || dst.put_file(&srcp)).await?.ok()?;
     }
     // Mounted, but not recorded: an error, not a new upload.
-    Some(match record_upload(&*cx.app, &cx.r, d) {
+    Some(match record_upload(cx, d).await {
         Ok(()) => blob_created(&cx.name, d),
         Err(r) => r,
     })
@@ -325,7 +325,7 @@ pub(super) async fn finish_upload(cx: &Ctx, id: &str, req: Request) -> Response 
     };
     let store = cx.r.store();
     match blocking(move || store.commit(s.incoming, Some(&d))).await {
-        Some(Ok(_)) => match record_upload(&*cx.app, &cx.r, &d) {
+        Some(Ok(_)) => match record_upload(cx, &d).await {
             Ok(()) => blob_created(&cx.name, &d),
             Err(r) => r,
         },

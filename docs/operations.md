@@ -634,7 +634,9 @@ that retention no longer keeps go, then the files nothing kept names.
 Retention, per hosted repository: `keep_versions` (50) versions besides
 the labelled ones and the current one, and those younger than
 `keep_days` (30). Files younger than a day stay, as a plan shown but not
-yet applied may name them.
+yet applied may name them. What a format keeps of a repository for a
+while (an OCI repository's record of a blob uploaded to it) goes once
+its time is past.
 
 ```sh
 pkgpod gc --dry-run              # what would go

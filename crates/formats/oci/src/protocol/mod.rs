@@ -11,9 +11,11 @@
 //! whole name), else one without addresses named by its first segment.
 //!
 //! A repository serves a blob only if one of its manifests references
-//! it or it was uploaded to it (the registry's state of the repository,
-//! which the server keeps in `format_state` and drops with it), never
-//! another repository's by digest. Every manifest pushed is a version.
+//! it or it was uploaded to it within garbage collection's grace (the
+//! registry's state of the repository, keys `uploads/<hex>`, which the
+//! server keeps in `format_state`, drops once expired and with the
+//! repository), never another repository's by digest. Every manifest
+//! pushed is a version.
 //! Upload sessions are kept in memory: a restart loses them, and
 //! clients start the upload again. A session is its repository's while
 //! that lives: one made again under the name does not know it.
@@ -258,27 +260,43 @@ fn referenced(app: &dyn Host, r: &RepoInfo) -> Arc<HashSet<Digest>> {
 
 /// The registry's state of repository `r`, which the server keeps: the
 /// blobs uploaded to it (it may serve them before a manifest names
-/// them), by their digest's hex.
+/// them), each at [`upload_key`].
 fn uploaded<'a>(app: &'a dyn Host, r: &RepoInfo) -> Box<dyn pkgpod_proto::host::Kv + 'a> {
     app.kv(r)
 }
 
-/// Records that blob `d` was uploaded to `r`; if that fails (`r` was
-/// deleted meanwhile, say), the reply, in the server's fixed words: the
-/// client is not told the blob is there. Blocks.
-fn record_upload(app: &dyn Host, r: &RepoInfo, d: &Digest) -> Result<(), Response> {
-    uploaded(app, r)
-        .put(&d.hex(), b"", None)
-        .map_err(|f| oci_err(f.status(), "UNKNOWN", f.to_string()))
+/// Where the registry's state records that blob `d` was uploaded.
+fn upload_key(d: &Digest) -> String {
+    format!("uploads/{}", d.hex())
+}
+
+/// How long an upload is recorded, in seconds: as long as garbage
+/// collection keeps a blob nothing names, by when a manifest has named
+/// it (or it goes).
+const UPLOAD_KEPT: i64 = pkgpod_engine::GRACE.as_secs() as i64;
+
+/// Records, off the async threads, that blob `d` was uploaded to the
+/// request's repository, for [`UPLOAD_KEPT`]. If that fails (the
+/// repository was deleted meanwhile, say), the reply, in the server's
+/// fixed words: the client is not told the blob is there.
+async fn record_upload(cx: &Ctx, d: &Digest) -> Result<(), Response> {
+    let (app, r, key) = (cx.app.clone(), cx.r.clone(), upload_key(d));
+    let until = pkgpod_base::now() + UPLOAD_KEPT;
+    let failed = match blocking(move || uploaded(&*app, &r).put(&key, b"", Some(until))).await {
+        Some(Ok(())) => return Ok(()),
+        Some(Err(f)) => f,
+        None => pkgpod_proto::Failed::default(),
+    };
+    Err(oci_err(failed.status(), "UNKNOWN", failed.to_string()))
 }
 
 /// May `r` serve blob `d`: referenced by its manifests or uploaded to
-/// it, and in its store?
+/// it (recorded, not expired), and in its store?
 fn has_blob(app: &dyn Host, r: &RepoInfo, d: &Digest) -> bool {
     if !r.store().has(d) {
         return false;
     }
-    referenced(app, r).contains(d) || uploaded(app, r).has(&d.hex())
+    referenced(app, r).contains(d) || uploaded(app, r).has(&upload_key(d))
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
