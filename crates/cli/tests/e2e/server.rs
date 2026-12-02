@@ -72,10 +72,8 @@ fn one_server_per_data_directory() {
     }
     let out = second.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && err.contains("another pkgpod (pid "),
-        "{err}"
-    );
+    let ok = !out.status.success() && err.contains("another pkgpod (pid ");
+    assert!(ok, "{err}");
     let j = &s.json(&["jobs", "slow"])[0];
     assert_eq!(j["state"], "running", "{j}");
 }
@@ -408,10 +406,8 @@ fn assert_drained(port: u16, rows: &[Refused], next: &str, answered: fn(&str, &[
         let case = format!("{method} {path} {who}");
         let (head, next) = refused_then(port, method, path, &fields_of(who), body, next);
         let head = head.unwrap_or_else(|| panic!("{case}: no answer"));
-        assert!(
-            head.starts_with(&format!("HTTP/1.1 {want} ")),
-            "{case}: {head}"
-        );
+        let ok = head.starts_with(&format!("HTTP/1.1 {want} "));
+        assert!(ok, "{case}: {head}");
         assert!(!says_close(&head), "{case}: {head}");
         let ok = next.as_ref().is_some_and(|(h, b)| answered(h, b));
         let next = next.map(|(h, _)| h);
@@ -433,16 +429,12 @@ fn assert_closed_after(
     (closed, more): (bool, Vec<u8>),
 ) -> Vec<u8> {
     let (head, body) = answer.unwrap_or_else(|| panic!("{case}: no answer"));
-    assert!(
-        head.starts_with(&format!("HTTP/1.1 {want} ")),
-        "{case}: {head}"
-    );
+    let ok = head.starts_with(&format!("HTTP/1.1 {want} "));
+    assert!(ok, "{case}: {head}");
     assert!(says_close(&head), "{case}: {head}");
     let more = String::from_utf8_lossy(&more);
-    assert!(
-        closed && more.is_empty(),
-        "{case}: the connection stayed open: {more:?}"
-    );
+    let ok = closed && more.is_empty();
+    assert!(ok, "{case}: the connection stayed open: {more:?}");
     body
 }
 
@@ -737,10 +729,8 @@ fn store_error_is_a_500_that_names_no_path() {
     let data = s.dir.path().join("data").display().to_string();
     let names_none = |case: &str, st: u16, body: &str| {
         assert_eq!(st, 500, "{case}: {body}");
-        assert!(
-            !body.contains(&data) && !body.contains("tmp"),
-            "{case}: {body}"
-        );
+        let ok = !body.contains(&data) && !body.contains("tmp");
+        assert!(ok, "{case}: {body}");
     };
     let tmp = store.join("tmp");
     std::fs::remove_dir_all(&tmp).unwrap();
@@ -981,10 +971,8 @@ fn uploads_are_not_held_in_memory() {
     });
     for (what, grew) in [("ipk", ipk), ("galaxy", raw), ("galaxy in base64", b64)] {
         let mib = grew >> 20;
-        assert!(
-            grew < 48 << 20,
-            "{what}: the server's peak memory grew by {mib} MiB"
-        );
+        let ok = grew < 48 << 20;
+        assert!(ok, "{what}: the server's peak memory grew by {mib} MiB");
     }
 }
 

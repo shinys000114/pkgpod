@@ -111,23 +111,17 @@ fn host_pages() {
         p.find("Kept by <em>ops</em>").expect("footer"),
     );
     assert!(h < list && list < f, "{p}");
-    assert!(
-        p.contains("&lt;script&gt;") && !p.contains("<script"),
-        "{p}"
-    );
+    let ok = p.contains("&lt;script&gt;") && !p.contains("<script");
+    assert!(ok, "{p}");
     // The admin sees the private one too.
     let pw = admin_password(&s);
     let p = page(Some(("admin", &pw)));
-    assert!(
-        p.contains("Not for everyone") && p.contains("3 repositories"),
-        "{p}"
-    );
+    let ok = p.contains("Not for everyone") && p.contains("3 repositories");
+    assert!(ok, "{p}");
     // Listed with its page; shown as written; removed.
     let l = s.pkgpod("host list");
-    assert!(
-        l.contains("pkgs.test") && l.contains("Packages, header, footer"),
-        "{l}"
-    );
+    let ok = l.contains("pkgs.test") && l.contains("Packages, header, footer");
+    assert!(ok, "{l}");
     let sh = s.pkgpod("host show pkgs.test");
     assert!(sh.contains("# Team packages"), "{sh}");
     s.pkgpod("host clear pkgs.test");
@@ -140,10 +134,8 @@ fn host_pages() {
     let l = s.pkgpod("host list");
     assert!(l.contains("repository root"), "{l}");
     let p = page(None);
-    assert!(
-        !p.contains("repositories</div>"),
-        "the repository's own listing: {p}"
-    );
+    let ok = !p.contains("repositories</div>");
+    assert!(ok, "the repository's own listing: {p}");
 }
 
 /// A host's index lists the repositories its caller may read: another
@@ -238,10 +230,8 @@ fn host_prefix_index_of_nothing_readable_is_as_nothing_there() {
     for who in [None, Some("dev")] {
         let (st, _, body) = ask("GET", "/mixed/", who);
         assert_eq!(st, 200, "{who:?}: {body}");
-        assert!(
-            body.contains("hello") && !body.contains("secret"),
-            "{who:?}: {body}"
-        );
+        let ok = body.contains("hello") && !body.contains("secret");
+        assert!(ok, "{who:?}: {body}");
     }
 }
 
