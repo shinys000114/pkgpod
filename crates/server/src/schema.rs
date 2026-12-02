@@ -166,11 +166,13 @@ CREATE TABLE audit (
     hash BLOB
 );
 CREATE INDEX audit_target ON audit(target, id);
--- Jobs (a sync, an import, ...) and how each ended: 'stopped' when the
--- server stopped under it; `retry_of` is the job it runs again.
+-- Jobs (a sync, an import, ...) of a repository (`repo`, its engine
+-- id: they go with it) and how each ended: 'stopped' when the server
+-- stopped under it; `retry_of` is the job it runs again. An id is never
+-- given again, a removed job's neither.
 CREATE TABLE jobs (
-    id INTEGER PRIMARY KEY,
-    repo TEXT NOT NULL,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     kind TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'ok', 'failed', 'cancelled',
                                          'stopped')),
@@ -361,13 +363,13 @@ mod tests {
 
         // A job stopped with the server, and the one that runs it again.
         run(
-            "INSERT INTO jobs (id, repo, kind, state, actor, created) VALUES (1, 'r', 'sync', 'stopped', 's', 1);
+            "INSERT INTO jobs (id, repo, kind, state, actor, created) VALUES (1, 1, 'sync', 'stopped', 's', 1);
              INSERT INTO jobs (id, repo, kind, state, actor, retry_of, created)
-               VALUES (2, 'r', 'sync', 'queued', 'server', 1, 2);",
+               VALUES (2, 1, 'sync', 'queued', 'server', 1, 2);",
         )
         .unwrap();
         assert!(
-            run("INSERT INTO jobs (repo, kind, state, actor, created) VALUES ('r', 'sync', 'paused', 's', 1)")
+            run("INSERT INTO jobs (repo, kind, state, actor, created) VALUES (1, 'sync', 'paused', 's', 1)")
                 .is_err()
         );
         run("DELETE FROM jobs WHERE id = 1").unwrap();
@@ -422,6 +424,58 @@ mod tests {
             })
             .unwrap();
         assert_eq!(t, (String::new(), String::new()));
+    }
+
+    /// The server's rows of a repository refer to the engine's, made
+    /// after them: SQLite takes the reference, and drops the grants,
+    /// jobs and formats' state of a repository with its row. A job's id
+    /// is never given again, the last one's removed neither.
+    #[test]
+    fn rekey_a_repositorys_rows_go_with_it_and_job_ids_are_not_given_again() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("s.db")).unwrap();
+        super::migrate(&db).unwrap();
+        pkgpod_engine::schema::migrate(&db).unwrap();
+        let run = |q: &str| db.write(|tx| tx.execute_batch(q));
+        let count = |q: &str| -> i64 { db.read(|c| c.query_row(q, [], |r| r.get(0))).unwrap() };
+        run(
+            "INSERT INTO storages (name, path) VALUES ('main', '/nonexistent');
+             INSERT INTO repos (name, format, kind, storage, settings, created)
+               VALUES ('hello', 'files', 'hosted', 'main', '{}', 1);
+             INSERT INTO users (id, name, password, created) VALUES (1, 'dev', 'x', 1);
+             INSERT INTO grants (repo, user, role) VALUES (1, 1, 'write');
+             INSERT INTO grants (repo, user, role) VALUES (NULL, 1, 'read');
+             INSERT INTO jobs (repo, kind, state, actor, created) VALUES (1, 'import', 'ok', 'dev', 1);
+             INSERT INTO format_state (format, repo, key, value, created)
+               VALUES ('oci', 1, 'ab', x'', 1);",
+        )
+        .unwrap();
+        let of_hello = "SELECT (SELECT count(*) FROM grants WHERE repo = 1)
+                          + (SELECT count(*) FROM jobs WHERE repo = 1)
+                          + (SELECT count(*) FROM format_state WHERE repo = 1)";
+        assert_eq!(count(of_hello), 3);
+        run("DELETE FROM repos WHERE id = 1").unwrap();
+        assert_eq!(count(of_hello), 0, "gone with hello");
+        assert_eq!(
+            count("SELECT count(*) FROM grants"),
+            1,
+            "every repository's"
+        );
+        // None of a repository that is not there.
+        for q in [
+            "INSERT INTO grants (repo, user, role) VALUES (1, 1, 'read')",
+            "INSERT INTO jobs (repo, kind, state, actor, created) VALUES (1, 'sync', 'ok', 'dev', 1)",
+            "INSERT INTO format_state (format, repo, key, value, created) VALUES ('oci', 1, 'cd', x'', 1)",
+        ] {
+            assert!(run(q).is_err(), "{q}");
+        }
+        run(
+            "INSERT INTO repos (name, format, kind, storage, settings, created)
+               VALUES ('hello', 'files', 'hosted', 'main', '{}', 2);
+             INSERT INTO jobs (repo, kind, state, actor, created) VALUES (2, 'import', 'ok', 'dev', 2);",
+        )
+        .unwrap();
+        assert_eq!(count("SELECT max(id) FROM jobs"), 2, "job 1's id again");
     }
 
     #[test]

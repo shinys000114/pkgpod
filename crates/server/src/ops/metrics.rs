@@ -118,7 +118,7 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
     }
     let mut syncs = Vec::new();
     for r in repos.iter().filter(|r| r.kind == Kind::Mirror) {
-        let jobs: Vec<_> = crate::jobs::list(&app.db, Some(&r.name), 50)?
+        let jobs: Vec<_> = crate::jobs::list(&app.db, Some(r.id), 50)?
             .into_iter()
             .filter(|j| j.kind == "sync")
             .collect();

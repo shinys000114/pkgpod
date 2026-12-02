@@ -108,7 +108,7 @@ pub fn overview(app: &App, c: &Caller) -> crate::Result<Overview> {
         let Some(role) = crate::serving::role(app, c, &r) else {
             continue;
         };
-        let syncs: Vec<_> = crate::jobs::list(&app.db, Some(&r.name), 50)?
+        let syncs: Vec<_> = crate::jobs::list(&app.db, Some(r.id), 50)?
             .into_iter()
             .filter(|j| j.kind == "sync")
             .map(|j| j.shown_to(app, c, &r))

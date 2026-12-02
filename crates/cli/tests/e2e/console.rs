@@ -1036,10 +1036,10 @@ fn console_offers_what_the_kind_has() {
     sql(
         &s,
         r#"INSERT INTO jobs (repo, kind, state, actor, created, started, finished, summary, report) VALUES
-           ('m', 'sync', 'failed', 'ki', 1, 1, 2, '1 file(s) gone upstream', '{"missing_upstream":["pool/main/h/hello_1.0_amd64.deb"]}'),
-           ('rm', 'sync', 'failed', 'ki', 1, 1, 2, '1 file(s) gone upstream', '{"missing_upstream":["Packages/h/hello-1.0-1.noarch.rpm"]}'),
-           ('h', 'import', 'ok', 'ki', 1, 1, 2, 'imported', NULL),
-           ('m', 'sync', 'queued', 'ki', 3, NULL, NULL, '', NULL);"#,
+           ((SELECT id FROM repos WHERE name = 'm'), 'sync', 'failed', 'ki', 1, 1, 2, '1 file(s) gone upstream', '{"missing_upstream":["pool/main/h/hello_1.0_amd64.deb"]}'),
+           ((SELECT id FROM repos WHERE name = 'rm'), 'sync', 'failed', 'ki', 1, 1, 2, '1 file(s) gone upstream', '{"missing_upstream":["Packages/h/hello-1.0-1.noarch.rpm"]}'),
+           ((SELECT id FROM repos WHERE name = 'h'), 'import', 'ok', 'ki', 1, 1, 2, 'imported', NULL),
+           ((SELECT id FROM repos WHERE name = 'm'), 'sync', 'queued', 'ki', 3, NULL, NULL, '', NULL);"#,
     );
     for (job, has, hasnt) in [
         (

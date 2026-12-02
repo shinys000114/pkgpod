@@ -761,7 +761,8 @@ Ended jobs older than `jobs_days` (default 90) go with their logs in
 the daily run, except each repository's newest ten; a log whose job is
 gone goes too. A repository's jobs and their logs go when it is
 deleted: one made again under its name starts with none (the audit log
-keeps that they ran). A full rsync mirror's log lists every file it
+keeps that they ran). A job's id is never given again, a removed
+job's neither. A full rsync mirror's log lists every file it
 moved and can be large: fewer days keep the data directory small.
 
 ```sh

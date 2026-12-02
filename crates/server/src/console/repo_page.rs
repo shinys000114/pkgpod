@@ -215,7 +215,7 @@ async fn repo_page_of(
             .get(&r.name)
             .copied()
             .unwrap_or(0);
-        let last = crate::jobs::list(&app2.db, Some(&r.name), 10)?
+        let last = crate::jobs::list(&app2.db, Some(r.id), 10)?
             .into_iter()
             .find(|j| j.kind == "sync");
         Ok((r, count, last))

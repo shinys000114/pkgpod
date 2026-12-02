@@ -566,11 +566,14 @@ impl App {
                 )));
             }
             let r = self.engine.repo(repo)?;
+            // Its jobs go with it; their logs after it.
+            let jobs = jobs::ids_of(self, r.id).unwrap_or_default();
             self.engine.delete_repo(repo)?;
             // Its fetches stop, and nothing of them is left for one made
             // again under its id.
             self.fetch.forget_repo(r.id);
             crate::jobs::import::remove_staging(&r);
+            jobs::remove_logs(self, repo, &jobs);
             if let Err(e) = self.forget_name(repo, actor) {
                 tracing::warn!("{repo} deleted, but not all kept by its name was dropped: {e}");
             }
@@ -615,17 +618,16 @@ impl App {
     }
 
     /// Drops what is kept by repository name `repo` outside the engine:
-    /// its place in publisher trust rules and in groups, its downloads,
-    /// badge token and jobs. Each is tried, a failure logged; the first
-    /// is returned. (What is kept by its id, its grants and the formats'
-    /// state, goes with its row.)
+    /// its place in publisher trust rules and in groups, its downloads
+    /// and badge token. Each is tried, a failure logged; the first is
+    /// returned. (What is kept by its id, its grants, jobs and the
+    /// formats' state, goes with its row.)
     fn forget_name(&self, repo: &str, actor: &str) -> Result<()> {
         let dropped = [
             ("place in trust rules", oidc::forget_repo(self, repo)),
             ("downloads", self.stats.forget(self, repo)),
             ("badge token", crate::serving::badge::drop_token(self, repo)),
             ("place in groups", self.leave_groups(repo, actor)),
-            ("jobs", jobs::forget(self, repo)),
         ];
         let mut first = None;
         for (what, r) in dropped {
@@ -1051,9 +1053,9 @@ mod tests {
     }
 
     /// `hello`, and all that is kept of it outside the engine: by its id
-    /// dev's grant and a format's state; by its name the group `all`
-    /// listing it, a publisher trust rule, a badge token, downloads and
-    /// a job.
+    /// dev's grant, a format's state and a job; by its name the group
+    /// `all` listing it, a publisher trust rule, a badge token and
+    /// downloads.
     fn hello_and_its_own(app: &App) -> RepoInfo {
         let r = app
             .create_repo(new("hello", Kind::Hosted, json!({})), "test")
@@ -1079,7 +1081,7 @@ mod tests {
                      INSERT INTO downloads (repo, day, name, version, n)
                        VALUES ('hello', 1, 'hello', '1.0.0', 3);
                      INSERT INTO jobs (repo, kind, state, actor, created)
-                       VALUES ('hello', 'import', 'ok', 'test', 0);",
+                       VALUES ((SELECT id FROM repos WHERE name = 'hello'), 'import', 'ok', 'test', 0);",
                 )
             })
             .unwrap();
@@ -1087,9 +1089,10 @@ mod tests {
         r
     }
 
-    /// What is kept of `hello`: the grants on a repository (none is on
-    /// another), the trust rules naming it, its badge token, downloads,
-    /// the formats' state (only its), the groups listing it, its jobs.
+    /// What is kept of `hello`: the grants on a repository, the trust
+    /// rules naming it, its badge token, downloads, the formats' state,
+    /// the groups listing it, the jobs (only hello has grants, state and
+    /// jobs).
     fn kept(app: &App) -> [i64; 7] {
         let [a, b, c, d, e, f] = app
             .db
@@ -1100,7 +1103,7 @@ mod tests {
                        (SELECT count(*) FROM badge_tokens WHERE repo = 'hello'),
                        (SELECT count(*) FROM downloads WHERE repo = 'hello'),
                        (SELECT count(*) FROM format_state),
-                       (SELECT count(*) FROM jobs WHERE repo = 'hello')",
+                       (SELECT count(*) FROM jobs)",
                     [],
                     |r| {
                         Ok([

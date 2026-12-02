@@ -105,7 +105,12 @@ impl Job {
     }
 }
 
-const COLS: &str = "id, repo, kind, state, actor, created, started, finished, summary, report";
+/// A job's columns, its repository by name: of `jobs j JOIN repos r`
+/// ([`FROM`]).
+const COLS: &str =
+    "j.id, r.name, j.kind, j.state, j.actor, j.created, j.started, j.finished, j.summary, j.report";
+/// Jobs with their repositories, which they go with.
+const FROM: &str = "jobs j JOIN repos r ON r.id = j.repo";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     let report: Option<String> = r.get(9)?;
@@ -125,10 +130,12 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     })
 }
 
-pub fn list(db: &Db, repo: Option<&str>, limit: usize) -> Result<Vec<Job>> {
+/// The newest jobs, at most `limit`, of the repository of id `repo`
+/// (or of all).
+pub fn list(db: &Db, repo: Option<i64>, limit: usize) -> Result<Vec<Job>> {
     Ok(db.read(|c| {
         let mut st = c.prepare(&format!(
-            "SELECT {COLS} FROM jobs WHERE ?1 IS NULL OR repo = ?1 ORDER BY id DESC LIMIT ?2"
+            "SELECT {COLS} FROM {FROM} WHERE ?1 IS NULL OR j.repo = ?1 ORDER BY j.id DESC LIMIT ?2"
         ))?;
         let v = st
             .query_map(params![repo, limit as i64], row)?
@@ -164,11 +171,11 @@ pub fn find(db: &Db, f: &Filter, limit: usize) -> Result<Vec<Job>> {
     };
     Ok(db.read(|c| {
         let mut st = c.prepare(&format!(
-            "SELECT {COLS} FROM jobs
-             WHERE (?1 IS NULL OR repo = ?1) AND (?2 IS NULL OR kind = ?2)
-               AND (?3 IS NULL OR state = ?3) AND (?4 = 0 OR state IN ('queued', 'running'))
-               AND (?5 IS NULL OR id < ?5)
-             ORDER BY id DESC LIMIT ?6"
+            "SELECT {COLS} FROM {FROM}
+             WHERE (?1 IS NULL OR r.name = ?1) AND (?2 IS NULL OR j.kind = ?2)
+               AND (?3 IS NULL OR j.state = ?3) AND (?4 = 0 OR j.state IN ('queued', 'running'))
+               AND (?5 IS NULL OR j.id < ?5)
+             ORDER BY j.id DESC LIMIT ?6"
         ))?;
         let v = st
             .query_map(
@@ -189,8 +196,12 @@ pub fn find(db: &Db, f: &Filter, limit: usize) -> Result<Vec<Job>> {
 
 pub fn get(db: &Db, id: i64) -> Result<Job> {
     db.read(|c| {
-        c.query_row(&format!("SELECT {COLS} FROM jobs WHERE id = ?1"), [id], row)
-            .optional()
+        c.query_row(
+            &format!("SELECT {COLS} FROM {FROM} WHERE j.id = ?1"),
+            [id],
+            row,
+        )
+        .optional()
     })?
     .ok_or_else(|| Error::NotFound(format!("no job {id}")))
 }
@@ -265,29 +276,29 @@ pub fn prune(app: &App) -> Result<(usize, u64)> {
     Ok((gone.len(), bytes))
 }
 
-/// Drops the jobs kept by repository name `repo`, with their logs (one
-/// not removed now goes with the daily [`prune`]): a deleted
-/// repository's syncs and imports (a sync names its source) are not
-/// those of one made again under its name, nor its status and schedule
-/// (which go by the last sync). The audit log keeps that they ran.
-pub(crate) fn forget(app: &App, repo: &str) -> Result<()> {
-    let ids = app.db.write(|tx| {
-        let ids = tx
-            .prepare("SELECT id FROM jobs WHERE repo = ?1")?
+/// The ids of the jobs of the repository of id `repo`: those whose
+/// logs [`remove_logs`] removes once it is deleted.
+pub(crate) fn ids_of(app: &App, repo: i64) -> Result<Vec<i64>> {
+    Ok(app.db.read(|c| {
+        c.prepare("SELECT id FROM jobs WHERE repo = ?1")?
             .query_map([repo], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        tx.execute("DELETE FROM jobs WHERE repo = ?1", [repo])?;
-        Ok::<_, rusqlite::Error>(ids)
-    })?;
+            .collect::<rusqlite::Result<Vec<i64>>>()
+    })?)
+}
+
+/// Removes the logs of jobs `ids` of repository `repo`, deleted: its
+/// jobs went with it (a deleted repository's syncs and imports, a sync
+/// naming its source, are no one's), and the audit log keeps that they
+/// ran. A log not removed now goes with the daily [`prune`].
+pub(crate) fn remove_logs(app: &App, repo: &str, ids: &[i64]) {
     for id in ids {
-        let log = log_path(app, id);
+        let log = log_path(app, *id);
         if let Err(e) = std::fs::remove_file(&log)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!("{repo}: removing {}: {e}", log.display());
         }
     }
-    Ok(())
 }
 
 /// Most of a job's log one request reads: a log can be gigabytes (rsync
@@ -445,8 +456,7 @@ impl Jobs {
 
     /// Asks job `id`, running in repository `repo` as its caller found
     /// it, to stop: not a job of another repository, made again under
-    /// its name, which has that id again (a deleted repository's jobs
-    /// are dropped with it). Returns the job's repository.
+    /// its name. Returns the job's repository.
     pub fn cancel(&self, id: i64, repo: &RepoInfo) -> Result<RepoInfo> {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let Some(j) = running
@@ -689,8 +699,8 @@ pub fn start(
             let n = tx.execute(
                 "INSERT INTO jobs (repo, kind, state, actor, created, started)
                  SELECT ?1, ?2, 'running', ?3, ?4, ?4
-                 WHERE EXISTS (SELECT 1 FROM repos WHERE id = ?5 AND name = ?1)",
-                params![repo, kind, actor, now(), r.id],
+                 WHERE EXISTS (SELECT 1 FROM repos WHERE id = ?1)",
+                params![r.id, kind, actor, now()],
             )?;
             Ok::<_, rusqlite::Error>((n == 1).then(|| tx.last_insert_rowid()))
         })?;
@@ -717,8 +727,8 @@ pub fn start(
             if let Some(d) = path.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            // Emptied: a job's id may be a deleted repository's job's
-            // again (dropped with it), whose log may be left.
+            // Emptied: what a database restored from a backup gave this
+            // id to may have left a log.
             let file = Mutex::new(std::fs::File::create(&path).ok());
             let log = |line: &str| {
                 let t = crate::console::when(Some(now()));
@@ -1466,7 +1476,7 @@ mod tests {
         app.forget_name("m", "test").unwrap();
         std::fs::remove_dir_all(&tree).unwrap();
         drop(delete);
-        made(&app, "m", Kind::Hosted, json!({}));
+        let again = made(&app, "m", Kind::Hosted, json!({}));
         t.join().unwrap();
         let running = app.jobs.running("m");
         for _ in 0..syncs_per_storage(&app) {
@@ -1478,7 +1488,7 @@ mod tests {
             "the deleted m's sync runs as the new m's job"
         );
         assert!(!tree.exists(), "the deleted m's sync made its tree again");
-        assert!(list(&app.db, Some("m"), 10).unwrap().is_empty());
+        assert!(list(&app.db, Some(again.id), 10).unwrap().is_empty());
         assert!(!during, "m's sync started during its delete");
     }
 
@@ -1540,7 +1550,7 @@ mod tests {
         let (_d, app) = app();
         let old = made(&app, "m", Kind::Hosted, json!({}));
         app.delete_repo("m", "test", false).unwrap();
-        made(&app, "m", Kind::Hosted, json!({}));
+        let again = made(&app, "m", Kind::Hosted, json!({}));
         let started = start(
             &app,
             &app.hold_names(),
@@ -1552,7 +1562,7 @@ mod tests {
         all_ended(&app);
         assert!(matches!(started, Err(Error::NotFound(_))), "{started:?}");
         assert!(
-            list(&app.db, Some("m"), 10).unwrap().is_empty(),
+            list(&app.db, Some(again.id), 10).unwrap().is_empty(),
             "the deleted m's job is the new m's"
         );
     }
@@ -1635,8 +1645,7 @@ mod tests {
 
     /// A writer of m checked, whose cancel of m's job comes once the job
     /// ended, m was deleted and made again, and the new m's job started
-    /// with the old one's id (a deleted repository's jobs are dropped
-    /// with it): the new m's job is not cancelled.
+    /// (with an id of its own): the new m's job is not cancelled.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_deleted_repositorys_writer_cancels_no_job_of_a_new_one() {
         let (_d, app) = app();
@@ -1666,7 +1675,7 @@ mod tests {
         .await;
         *app.checked.lock().unwrap() = None;
         let other = other.lock().unwrap().expect("the new m's job started");
-        assert_eq!(other, id, "the new m's job has the deleted m's job's id");
+        assert_ne!(other, id, "the new m's job has the deleted m's job's id");
         again.store(true, Ordering::Relaxed);
         all_ended(&app);
         let j = get(&app.db, other).unwrap();
@@ -1676,46 +1685,45 @@ mod tests {
         );
     }
 
-    /// A deleted repository's newest jobs are dropped with it, so a job
-    /// started next has the id of one of them again, whose log may be
-    /// left (its removal failed): the new job's log is its own.
+    /// A job's id is never given again: not that of a deleted
+    /// repository's job (gone with it, its log removed), nor that of the
+    /// last job, removed (as the daily prune removes old ones).
     #[test]
-    fn a_deleted_repositorys_job_log_is_not_a_new_jobs() {
+    fn rekey_job_ids_are_not_given_again() {
         let (_d, app) = app();
-        made(&app, "old", Kind::Hosted, json!({}));
-        app.db
-            .write(|tx| {
-                tx.execute(
-                    "INSERT INTO jobs (repo, kind, state, actor, created)
-                     VALUES ('old', 'import', 'ok', 'test', 0)",
-                    [],
-                )
-            })
+        let old = made(&app, "old", Kind::Hosted, json!({}));
+        let run = |r: RepoInfo| {
+            let id = start(
+                &app,
+                &app.hold_names(),
+                r,
+                "test",
+                "ann",
+                Box::new(|_, _, _, log| {
+                    log("hello");
+                    Ok((true, "done".into(), Value::Null))
+                }),
+            )
             .unwrap();
+            all_ended(&app);
+            id
+        };
+        let first = run(old);
+        assert!(log_path(&app, first).exists());
         app.delete_repo("old", "test", false).unwrap();
-        let left = log_path(&app, 1);
-        std::fs::create_dir_all(left.parent().unwrap()).unwrap();
-        std::fs::write(&left, "the deleted old's import\n").unwrap();
-        let m = made(&app, "m", Kind::Hosted, json!({}));
-        let id = start(
-            &app,
-            &app.hold_names(),
-            m,
-            "test",
-            "ann",
-            Box::new(|_, _, _, log| {
-                log("hello");
-                Ok((true, "done".into(), Value::Null))
-            }),
-        )
-        .unwrap();
-        all_ended(&app);
-        assert_eq!(id, 1, "the id of the deleted old's job");
-        let text = log_tail(&app, id, LOG_PART).text;
-        assert!(
-            text.contains("hello") && !text.contains("old's import"),
-            "{text}"
-        );
+        assert!(get(&app.db, first).is_err(), "gone with old");
+        assert!(!log_path(&app, first).exists(), "its log too");
+        let m = made(&app, "old", Kind::Hosted, json!({}));
+        let second = run(m.clone());
+        assert!(second > first, "{second}: the deleted old's job's id");
+        assert_eq!(list(&app.db, Some(m.id), 10).unwrap().len(), 1);
+        app.db
+            .write(|tx| tx.execute("DELETE FROM jobs WHERE id = ?1", [second]))
+            .unwrap();
+        let third = run(m);
+        assert!(third > second, "{third}: the last job's id again");
+        let text = log_tail(&app, third, LOG_PART).text;
+        assert!(text.contains("hello"), "{text}");
     }
 
     #[test]

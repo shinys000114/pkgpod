@@ -1594,7 +1594,7 @@ fn job_logs_are_pruned_and_backed_up() {
         sql(
             &s,
             "INSERT INTO jobs (repo, kind, state, actor, created, started, finished, summary)
-             SELECT 'm', 'sync', 'failed', 'admin', created, started, finished, 'old' FROM jobs LIMIT 1",
+             SELECT repo, 'sync', 'failed', 'admin', created, started, finished, 'old' FROM jobs LIMIT 1",
         );
         let id = s.json(&["jobs", "m"])[0]["id"].as_i64().unwrap();
         std::fs::write(logs.join(format!("{id}.log")), format!("log {i}")).unwrap();
@@ -1627,6 +1627,33 @@ fn job_logs_are_pruned_and_backed_up() {
     let id = s.json(&["jobs", "m"])[0]["id"].as_i64().unwrap();
     let log = |dir: &Path| std::fs::read(dir.join(format!("{id}.log"))).unwrap();
     assert_eq!(log(&backup.join("jobs")), log(&logs));
+}
+
+/// A job's id is never given again: a deleted mirror's job goes with it
+/// (its log too), and the job of one made again under its name has an
+/// id of its own, as one has after the last job was removed.
+#[test]
+fn rekey_job_ids_are_not_given_again() {
+    let s = Server::start();
+    let logs = s.dir.path().join("data/jobs");
+    let first = failed_mirror(&s);
+    assert!(logs.join(format!("{first}.log")).exists());
+    s.cli(&["repo", "delete", "m", "-y"]).unwrap();
+    assert!(!logs.join(format!("{first}.log")).exists(), "its log");
+    let second = failed_mirror(&s);
+    assert!(second > first, "{second}: the deleted m's job's id");
+    let ids: Vec<i64> = s
+        .json(&["jobs", "m"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, [second], "the new m's jobs");
+    sql(&s, "DELETE FROM jobs");
+    let _ = s.try_pkgpod("sync m --wait");
+    let third = s.json(&["jobs", "m"])[0]["id"].as_i64().unwrap();
+    assert!(third > second, "{third}: the last job's id again");
 }
 
 /// The console's stream of a job's log passes a line longer than one

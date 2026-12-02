@@ -43,7 +43,7 @@ pub fn status(app: &App, r: &RepoInfo, package: Option<&str>) -> Result<Value> {
         v["members"] = json!(r.setting_list("members").len());
     }
     if r.kind == Kind::Mirror {
-        let syncs: Vec<_> = crate::jobs::list(&app.db, Some(&r.name), 50)?
+        let syncs: Vec<_> = crate::jobs::list(&app.db, Some(r.id), 50)?
             .into_iter()
             .filter(|j| j.kind == "sync")
             .collect();

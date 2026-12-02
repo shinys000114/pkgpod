@@ -413,8 +413,9 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
     // that still runs holds none back).
     let jobs: Vec<(i64, String, String, String, String, i64, String)> = app.db.read(|c| {
         let mut st = c.prepare(
-            "SELECT id, repo, kind, state, summary, finished, actor FROM jobs
-             WHERE finished >= ?1 ORDER BY finished, id LIMIT 500",
+            "SELECT j.id, r.name, j.kind, j.state, j.summary, j.finished, j.actor
+             FROM jobs j JOIN repos r ON r.id = j.repo
+             WHERE j.finished >= ?1 ORDER BY j.finished, j.id LIMIT 500",
         )?;
         st.query_map([cur.job_time], |r| {
             Ok((
