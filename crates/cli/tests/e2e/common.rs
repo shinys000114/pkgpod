@@ -86,8 +86,22 @@ impl Server {
         Server::start_new(free_port())
     }
 
+    /// [`Server::start`], the server run with `env` set in its
+    /// environment besides the test's.
+    pub(crate) fn start_with_env(env: &[(&str, &str)]) -> Server {
+        let s = Server::start_new_in(free_port(), env);
+        s.cli(&["settings", "--upstream-allow", TEST_ALLOW])
+            .unwrap();
+        s
+    }
+
     /// A new server, logged in to, its serving listener on `sport`.
     fn start_new(sport: u16) -> Server {
+        Server::start_new_in(sport, &[])
+    }
+
+    /// [`Server::start_new`], with `env` set in the server's environment.
+    fn start_new_in(sport: u16, env: &[(&str, &str)]) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let mport = free_port();
         let cfg = dir.path().join("pkgpod.toml");
@@ -102,6 +116,7 @@ impl Server {
         let child = Command::new(env!("CARGO_BIN_EXE_pkgpod"))
             .args(["serve", "-c"])
             .arg(&cfg)
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()

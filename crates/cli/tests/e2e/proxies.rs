@@ -762,3 +762,279 @@ fn secret_gone_with_the_repository() {
     proxy(&s, "px", "npm", "http://127.0.0.1:9/", "");
     assert_eq!(s.json(&["repo", "secret", "px", "list"]), json!([]));
 }
+
+/// What a [`noting`] upstream was sent: each request's path and its
+/// Authorization ("" where none).
+type Noted = Arc<Mutex<Vec<(String, String)>>>;
+
+/// What a [`noting`] upstream answers a path with: its status line and
+/// header lines, and its body.
+type Answer = (String, Vec<u8>);
+
+/// A stand-in upstream on the loopback, at the port returned: it
+/// answers a path with what `answer` gives for it (given its own port,
+/// to name itself), and 404, noting each request's path and
+/// Authorization first.
+fn noting(answer: impl Fn(u16, &str) -> Option<Answer> + Send + Sync + 'static) -> (u16, Noted) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let noted: Noted = Default::default();
+    let (answer, log) = (Arc::new(answer), noted.clone());
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let (answer, log) = (answer.clone(), log.clone());
+            std::thread::spawn(move || {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).is_err() {
+                    return;
+                }
+                let mut auth = String::new();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = v.trim().to_string();
+                    }
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push((path.clone(), auth));
+                let (head, body) = answer(port, &path).unwrap_or(("404 Not Found".into(), vec![]));
+                let _ = c.write_all(
+                    format!(
+                        "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = c.write_all(&body);
+            });
+        }
+    });
+    (port, noted)
+}
+
+/// An npm packument of package `name`, its versions' tarballs at
+/// `tarballs` (version, URL).
+fn packument(name: &str, tarballs: &[(&str, String)]) -> Vec<u8> {
+    let versions: serde_json::Map<String, Value> = tarballs
+        .iter()
+        .map(|(v, url)| {
+            let m = json!({"name": name, "version": v, "dist": {"tarball": url}});
+            (v.to_string(), m)
+        })
+        .collect();
+    json!({"name": name, "versions": versions, "dist-tags": {}})
+        .to_string()
+        .into_bytes()
+}
+
+/// The paths a [`noting`] upstream was asked for.
+fn paths(noted: &Noted) -> Vec<String> {
+    noted.lock().unwrap().iter().map(|n| n.0.clone()).collect()
+}
+
+/// A proxy a server admin set reaches its upstream's own host, on the
+/// loopback, and no other internal one: not a tarball URL its
+/// packument names on another (A19), nor a redirect to one (A18), where
+/// it answers 502 and keeps nothing, asking that host nothing. A URL or
+/// a redirect on its own host is followed.
+#[test]
+fn meta_fetch_named_urls_and_redirects_stay_within_reach() {
+    let s = Server::start_without_allow();
+    let (port, noted) = noting(|port, path| {
+        let ok = |b: &[u8]| Some(("200 OK".to_string(), b.to_vec()));
+        let moved = |to: String| Some((format!("302 Found\r\nLocation: {to}"), vec![]));
+        match path {
+            "/hello" => ok(&packument(
+                "hello",
+                &[
+                    (
+                        "1.0.0",
+                        format!("http://127.0.0.1:{port}/t/hello-1.0.0.tgz"),
+                    ),
+                    (
+                        "2.0.0",
+                        format!("http://localhost:{port}/t/hello-2.0.0.tgz"),
+                    ),
+                ],
+            )),
+            "/t/hello-1.0.0.tgz" | "/t/hello-2.0.0.tgz" => ok(b"hello"),
+            "/away" => moved(format!("http://localhost:{port}/elsewhere")),
+            "/near" => moved(format!("http://127.0.0.1:{port}/acme")),
+            "/elsewhere" | "/acme" => ok(&packument("acme", &[])),
+            _ => None,
+        }
+    });
+    proxy(&s, "np", "npm", &format!("http://127.0.0.1:{port}/"), "");
+    let ask = |p: &str| get(&s.url(p), None);
+    assert_eq!(ask("/np/hello/-/hello-1.0.0.tgz"), (200, "hello".into()));
+    let refused = "np: its upstream could not be asked\n".to_string();
+    assert_eq!(ask("/np/hello/-/hello-2.0.0.tgz"), (502, refused.clone()));
+    assert_eq!(ask("/np/away"), (502, refused));
+    let near = ask("/np/near");
+    assert_eq!(near.0, 200, "{}", near.1);
+    let asked = paths(&noted);
+    for p in ["/t/hello-2.0.0.tgz", "/elsewhere"] {
+        assert!(!asked.iter().any(|a| a == p), "{p} asked: {asked:?}");
+    }
+    assert!(asked.iter().any(|a| a == "/acme"), "{asked:?}");
+    let rows = s.json(&["cache", "np"])["rows"].clone();
+    let kept: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(kept, ["hello", "hello/-/hello-1.0.0.tgz", "near"], "{rows}");
+}
+
+/// A proxy's upstream secret goes to its upstream's origin alone: with
+/// each request for its documents, not with a tarball its packument
+/// names at another origin, nor past a redirect to one (A21).
+#[test]
+fn meta_fetch_sends_a_secret_to_its_upstream_s_origin_alone() {
+    let s = Server::start();
+    let (other, other_noted) = noting(|_, path| match path {
+        "/hello-1.0.0.tgz" => Some(("200 OK".into(), b"hello".to_vec())),
+        "/landed" => Some(("200 OK".into(), packument("acme", &[]))),
+        _ => None,
+    });
+    let (port, noted) = noting(move |_, path| match path {
+        "/hello" => {
+            let tgz = format!("http://127.0.0.1:{other}/hello-1.0.0.tgz");
+            Some(("200 OK".into(), packument("hello", &[("1.0.0", tgz)])))
+        }
+        "/hop" => Some((
+            format!("302 Found\r\nLocation: http://127.0.0.1:{other}/landed"),
+            vec![],
+        )),
+        _ => None,
+    });
+    proxy(&s, "np", "npm", &format!("http://127.0.0.1:{port}/"), "");
+    let set = ["repo", "secret", "np", "set", "basic", "--user", "ci"];
+    s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), "hello")
+        .unwrap();
+    for p in ["/np/hello", "/np/hello/-/hello-1.0.0.tgz", "/np/hop"] {
+        assert_eq!(get(&s.url(p), None).0, 200, "{p}");
+    }
+    let basic = format!("Basic {}", b64(b"ci:hello"));
+    let mine = noted.lock().unwrap().clone();
+    assert_eq!(
+        mine,
+        [
+            ("/hello".to_string(), basic.clone()),
+            ("/hop".into(), basic)
+        ]
+    );
+    let theirs = other_noted.lock().unwrap().clone();
+    assert_eq!(
+        theirs,
+        [
+            ("/hello-1.0.0.tgz".to_string(), String::new()),
+            ("/landed".into(), String::new())
+        ]
+    );
+}
+
+/// Requests for one document at once, to a proxy and to a group of it,
+/// follow one fetch: the upstream is asked once (C1, C19).
+#[test]
+fn meta_fetch_asks_once_for_requests_at_once() {
+    let s = Server::start();
+    let (port, noted) = noting(|_, path| {
+        (path == "/hello").then(|| {
+            std::thread::sleep(Duration::from_millis(1500));
+            ("200 OK".to_string(), packument("hello", &[]))
+        })
+    });
+    proxy(&s, "np", "npm", &format!("http://127.0.0.1:{port}/"), "");
+    cli_ok(
+        &s,
+        "repo create ng -f npm -k group -s members=np -s visibility=public",
+    );
+    let asks: Vec<_> = [
+        "/np/hello",
+        "/np/hello",
+        "/np/hello",
+        "/ng/hello",
+        "/ng/hello",
+    ]
+    .into_iter()
+    .map(|p| {
+        let url = s.url(p);
+        std::thread::spawn(move || get(&url, None))
+    })
+    .collect();
+    for a in asks {
+        let (st, body) = a.join().unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert!(body.contains("\"hello\""), "{body}");
+    }
+    assert_eq!(paths(&noted), ["/hello"]);
+}
+
+/// A proxy takes no proxy from the server's environment (`HTTP_PROXY`,
+/// `HTTPS_PROXY`, `ALL_PROXY`): its upstream is asked directly, and the
+/// proxy named there is sent nothing (A22).
+#[test]
+fn meta_fetch_takes_no_proxy_from_the_environment() {
+    let (via, via_noted) = noting(|_, _| Some(("502 Bad Gateway".into(), vec![])));
+    let via = format!("http://127.0.0.1:{via}");
+    let mut env = vec![("NO_PROXY", ""), ("no_proxy", "")];
+    for k in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+    ] {
+        env.push((k, via.as_str()));
+    }
+    let s = Server::start_with_env(&env);
+    let (port, noted) = noting(|_, path| {
+        (path == "/hello").then(|| ("200 OK".to_string(), packument("hello", &[])))
+    });
+    proxy(&s, "np", "npm", &format!("http://127.0.0.1:{port}/"), "");
+    let (st, body) = get(&s.url("/np/hello"), None);
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(paths(&noted), ["/hello"]);
+    assert!(via_noted.lock().unwrap().is_empty());
+}
+
+/// A files proxy's own requests for its files go as its flights do,
+/// through its Egress client: its secret to its upstream's origin, and a
+/// redirect to another internal host refused (502), by GET and HEAD.
+#[test]
+fn meta_fetch_a_files_proxy_s_own_requests_go_as_its_flights_do() {
+    let s = Server::start_without_allow();
+    let (port, noted) = noting(|port, path| match path {
+        "/a.txt" => Some(("200 OK".into(), b"hello".to_vec())),
+        "/b.txt" => Some((
+            format!("302 Found\r\nLocation: http://localhost:{port}/c.txt"),
+            vec![],
+        )),
+        "/c.txt" => Some(("200 OK".into(), b"acme".to_vec())),
+        _ => None,
+    });
+    proxy(&s, "fp", "files", &format!("http://127.0.0.1:{port}/"), "");
+    let set = ["repo", "secret", "fp", "set", "bearer", "--secret-stdin"];
+    s.cli_in(&set, "hello").unwrap();
+    let ask = |m: Method, p: &str| send_as(m, &s.url(p), Who::Anon, "");
+    assert_eq!(ask(Method::HEAD, "/fp/a.txt").status, 200);
+    let r = ask(Method::GET, "/fp/a.txt");
+    assert_eq!((r.status, r.body.as_str()), (200, "hello"));
+    for m in [Method::HEAD, Method::GET] {
+        assert_eq!(ask(m.clone(), "/fp/b.txt").status, 502, "{m}");
+    }
+    let seen = noted.lock().unwrap().clone();
+    assert!(!seen.is_empty());
+    for (path, auth) in &seen {
+        assert_ne!(path, "/c.txt", "{seen:?}");
+        assert_eq!(auth, "Bearer hello", "{path}");
+    }
+}
