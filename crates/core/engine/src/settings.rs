@@ -327,7 +327,7 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
         ));
         v.insert(1, Field::patterns(
             "reserve",
-            "Names that never come from a proxy member (a * at the end matches the rest), published here yet or not: your own scope (@acme/*, com.acme:*).",
+            "Names that never come from a proxy member (a * at the end matches the rest), published here yet or not: your own scope (@example/*, com.example:*).",
         ));
         v.insert(2, Field::patterns(
             "block",
