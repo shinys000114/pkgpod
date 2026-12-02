@@ -122,7 +122,8 @@ pub async fn blocking<T: Send + 'static>(
 impl App {
     /// The repository, if `c` has at least `need` on it (read, anyone at
     /// a public repository, every user at an internal one:
-    /// [`crate::serving::visibility`]).
+    /// [`crate::serving::visibility`]). An anonymous caller with less is
+    /// asked to log in (401), as the serving gate asks it.
     pub fn repo_for(&self, c: &Caller, name: &str, need: Role) -> Result<RepoInfo> {
         let r = self.engine.repo(name).map_err(|e| match e {
             pkgpod_engine::Error::NotFound(_) if c.is_anonymous() => Error::Unauthorized,
@@ -134,6 +135,9 @@ impl App {
                 self.after_check(name);
                 Ok(r)
             }
+            // As the serving gate: an anonymous caller is asked to log
+            // in, whatever it may read.
+            Some(_) if c.is_anonymous() => Err(Error::Unauthorized),
             Some(_) => Err(Error::Forbidden(format!(
                 "{} may not do that on {name} ({} needed)",
                 c.name(),

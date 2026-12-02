@@ -680,7 +680,9 @@ console, the API, the CLI and every client.
   for byte, in every format: the server's, never the format's words
   (OCI's registry answers both in its own, as a name no repository
   holds). To a request with credentials (Authorization, a NuGet key)
-  it says `Vary` on them as a private repository's does.
+  it says `Vary` on them as a private repository's does. One that may
+  read but not do what it asks is refused (403) if it logged in, and
+  asked to (401) if it did not, by the API as by the serving gate.
 
 Changes are written to the `audit` table. Failed logins are counted
 in one row per user (unknown users share one, tokens another) and

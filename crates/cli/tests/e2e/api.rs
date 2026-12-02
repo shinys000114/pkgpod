@@ -2095,3 +2095,53 @@ fn errors_unknown_fields_in_a_body_are_refused() {
         "versoin",
     );
 }
+
+/// An anonymous write to a repository it may read is asked to log in
+/// (401, with WWW-Authenticate), as the serving listeners ask it; a
+/// user who may only read is refused (403).
+#[test]
+fn errors_an_anonymous_api_write_is_asked_to_log_in() {
+    let s = Server::start();
+    cli_ok(&s, "repo create acme -f files -s visibility=public");
+    add_users(&s, &["ann"]);
+    let url = |p: &str| format!("{}{p}", s.api);
+    let label = r#"{"name": "stable"}"#;
+    let r = send_as(Method::GET, &url("/api/v1/repos/acme"), Who::Anon, "");
+    assert_eq!(r.status, 200, "{}", r.body);
+    for (m, p, body) in [
+        (Method::POST, "/api/v1/repos/acme/labels", label),
+        (
+            Method::POST,
+            "/api/v1/repos/acme/remove",
+            r#"{"paths": ["a"]}"#,
+        ),
+        (Method::DELETE, "/api/v1/repos/acme/labels/stable", ""),
+    ] {
+        let send = |who: Who| {
+            let c = reqwest::blocking::Client::new();
+            let r = c
+                .request(m.clone(), url(p))
+                .header("content-type", "application/json")
+                .body(body.to_string());
+            let r = match who {
+                Who::User(u) => r.basic_auth(u, Some(format!("{u}-password"))),
+                _ => r,
+            };
+            let r = r.send().unwrap();
+            let st = r.status().as_u16();
+            let asks = r.headers().contains_key("www-authenticate");
+            let v: Value = r.json().unwrap();
+            (st, asks, v["code"].clone())
+        };
+        assert_eq!(
+            send(Who::Anon),
+            (401, true, json!("unauthorized")),
+            "{m} {p}"
+        );
+        assert_eq!(
+            send(Who::User("ann")),
+            (403, false, json!("forbidden")),
+            "{m} {p}"
+        );
+    }
+}
