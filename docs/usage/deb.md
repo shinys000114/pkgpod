@@ -143,8 +143,9 @@ A pool file's name stays when its content changes (`replace`, a
 removal and a new upload, a rollback), so caches in front are told to
 ask again each time (`Cache-Control: no-cache`; the answer is a short
 304 while the ETag, its SHA-256, is the same). Only an index's
-`by-hash/<algorithm>/<hash>` name is kept for a year (a pool directory
-named by-hash is not). A by-hash name is served while the
+`by-hash/<algorithm>/<hash>` name under `dists/` is kept for a year (a
+pool directory named by-hash is not, nor a `path` file named as one).
+A by-hash name is served while the
 version asked lists it: once a new version replaces an index, its old
 by-hash name is not found (404), as Debian's archive answers after its
 retention, never a stale index; through a label (`@<label>/`), that

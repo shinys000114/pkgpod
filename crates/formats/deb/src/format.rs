@@ -72,11 +72,15 @@ const CACHE: &[(&str, &str)] = &[
 ];
 
 /// What is named by its content: an index's `by-hash/<algorithm>/<hash>`
-/// (the algorithms a Release lists: MD5Sum, SHA1, SHA256, SHA512), a
-/// name that changes with its content. Nothing else under a directory
-/// named by-hash is (the pool directory of a source package named so,
-/// an extra file): a replace may put other content there.
+/// under `dists/` (the algorithms a Release lists: MD5Sum, SHA1, SHA256,
+/// SHA512), a name that changes with its content. Nothing else under a
+/// directory named by-hash is (the pool directory of a source package
+/// named so, an extra file, which is never under `dists/`): a replace or
+/// a removal may put other content there.
 fn content_named(path: &str) -> bool {
+    if !path.starts_with("dists/") {
+        return false;
+    }
     let mut up = path.rsplit('/');
     let (Some(hash), Some(algo), Some("by-hash")) = (up.next(), up.next(), up.next()) else {
         return false;
@@ -1803,9 +1807,10 @@ fn generate_dist(
 mod tests {
     use super::*;
 
-    /// Only an index's by-hash name is named by its content: a package
-    /// in the pool directory of a source named by-hash, or an extra
-    /// file under such a directory, may be replaced.
+    /// Only an index's by-hash name under dists/ is named by its
+    /// content: a package in the pool directory of a source named
+    /// by-hash, or an extra file under such a directory (even one named
+    /// as an index's would be), may be replaced or removed.
     #[test]
     fn tree_cache_by_hash_names_only() {
         let (h32, h40, h64) = ("a".repeat(32), "b".repeat(40), "c".repeat(64));
@@ -1819,10 +1824,13 @@ mod tests {
         ] {
             assert!(content_named(&format!("{dir}/{algo}/{h}")), "{algo}");
         }
-        assert!(content_named(&format!("by-hash/SHA256/{h64}")));
         for p in [
             "pool/main/b/by-hash/by-hash_1.0_all.deb".to_string(),
             "docs/by-hash/README".into(),
+            format!("docs/by-hash/SHA256/{h64}"),
+            format!("by-hash/SHA256/{h64}"),
+            format!("pool/main/b/by-hash/SHA256/{h64}"),
+            format!("x/{dir}/SHA256/{h64}"),
             format!("{dir}/SHA256/{h40}"),
             format!("{dir}/SHA512/{h64}"),
             format!("{dir}/SHA256/{}", "x".repeat(64)),
