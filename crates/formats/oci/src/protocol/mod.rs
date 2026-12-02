@@ -58,7 +58,7 @@ use manifests::*;
 use proxy::*;
 use uploads::*;
 
-pub use proxy::{Fetch, Fetched, Unfetched, pin_closure};
+pub use proxy::pin_closure;
 
 /// Largest blob taken: in one upload, and from a proxy's upstream.
 pub const MAX_BLOB: u64 = 16 << 30;
@@ -182,33 +182,11 @@ pub trait Names: Send + Sync {
 /// What the registry's code asks of the server it runs in, besides what
 /// every format does.
 pub trait Host: pkgpod_proto::host::Host {
-    /// Keeps a proxy's cache row, unless one was kept for its path
-    /// after `began` or the proxy's upstream changed meanwhile; whether
-    /// it was kept. Blocks. (Not asked by the registry's proxies, which
-    /// fetch through [`Host::lookup`]; it goes with the server's.)
-    fn keep(&self, r: &RepoInfo, row: &CacheRow, began: Option<i64>) -> Result<bool, String>;
-    /// Whether proxy `repo`'s upstream is quiet: it did not answer in
-    /// time lately, and what is kept is served without asking it. (Not
-    /// asked by the registry's proxies.)
-    fn is_quiet(&self, repo: &str, path: &str) -> bool;
-    /// How long a proxy's upstream has to answer (seconds). (Not asked
-    /// by the registry's proxies.)
-    fn quiet_secs(&self) -> i64;
     /// Logs that proxy `repo`'s upstream could not be asked, and why
     /// (`why`, which may name its address; of kind `kind`), for the
     /// operator, once a while for each proxy and kind: its client is
     /// told only that it could not be asked.
     fn upstream_failed(&self, repo: &str, kind: Failure, why: &str);
-    /// `fetch` waited for a while; past that `None` (and what is kept
-    /// is served), the fetch going on: what it brings is kept if `got`
-    /// says it got something. (Not asked by the registry's proxies.)
-    fn waited(
-        &self,
-        repo: &str,
-        path: &str,
-        fetch: Fetch,
-        got: fn(&Option<Fetched>) -> bool,
-    ) -> futures_util::future::BoxFuture<'static, Option<Option<Fetched>>>;
     /// Proxy `repo`'s upstream as it is now: the generation of it, what
     /// asks it (its registry, as the proxy is logged in there), and its
     /// fallbacks' registries, in order, which a blob or a manifest by

@@ -25,9 +25,8 @@
 //! digest the upstream's metadata gives comes from the proxy's
 //! `fallbacks` where the upstream fails (see [`super::fallback`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -272,28 +271,15 @@ pub fn check_settings(
     Ok(())
 }
 
-/// How long the upstream is waited for when what it is asked for again
-/// is kept: then the kept copy is served (shorter than clients' own
-/// timeouts, pip's 15 s, and than the connect timeout).
-const STALE_WAIT: Duration = Duration::from_secs(5);
-
-/// For how long, after the upstream did not answer in time, what a
-/// proxy keeps is served without asking it, so that not every request
-/// waits during an outage (or until the late answer comes).
+/// How long a failure that goes on is not told in the log again: a
+/// proxy's of one kind ([`tell`]), a group's member's
+/// ([`once_a_while`]).
 pub(crate) const QUIET_SECS: i64 = 60;
-
-/// Proxies whose upstream did not answer in time, and until when. One
-/// that ended is remembered for as long again, so that an upstream slow
-/// for a while is told in the log once.
-fn quiet() -> &'static Mutex<HashMap<String, i64>> {
-    static Q: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
-    Q.get_or_init(Default::default)
-}
 
 /// Marks `name` in `marks` (names, and until when) until [`QUIET_SECS`]
 /// from `now`: whether it was not marked, so that what goes on for a
 /// while is told in the log once. Each time renews the mark, and one
-/// that ended is remembered for as long again, as [`quiet`]'s are.
+/// that ended is remembered for as long again.
 pub(crate) fn once_a_while(marks: &Mutex<HashMap<String, i64>>, name: &str, now: i64) -> bool {
     let mut m = marks.lock().unwrap();
     m.retain(|_, until| now < *until + QUIET_SECS);
@@ -427,146 +413,6 @@ impl From<Fault> for Failed {
     }
 }
 
-/// What proxies asked their upstream again for and still wait for,
-/// after [`STALE_WAIT`]: by repository and path.
-fn late() -> &'static Mutex<HashSet<(String, String)>> {
-    static L: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
-    L.get_or_init(Default::default)
-}
-
-/// Whether what proxy `repo` keeps at `path` is served without asking
-/// its upstream: it did not answer in time a moment ago, or is still
-/// answering an earlier request for it.
-pub(crate) fn is_quiet(repo: &str, path: &str) -> bool {
-    let now = pkgpod_base::now();
-    quiet()
-        .lock()
-        .unwrap()
-        .get(repo)
-        .is_some_and(|until| now < *until)
-        || late()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(repo.to_string(), path.to_string()))
-}
-
-/// `f`, the upstream asked again for what proxy `repo` keeps at `path`,
-/// run as a task of its own and waited for [`STALE_WAIT`] at most:
-/// `None` when it did not answer in time. `repo` is then quiet for
-/// [`QUIET_SECS`], and `f` goes on: `then` gets what it brings in that
-/// time, to keep it in what is left of it (so a slow upstream still
-/// renews what is kept), and says whether the upstream answered, which
-/// ends the quiet.
-pub(crate) async fn waited<T, F>(
-    repo: &str,
-    path: &str,
-    f: impl std::future::Future<Output = T> + Send + 'static,
-    then: impl FnOnce(T) -> F + Send + 'static,
-) -> Option<T>
-where
-    T: Send + 'static,
-    F: std::future::Future<Output = bool> + Send,
-{
-    let mut task = tokio::spawn(f);
-    if let Ok(done) = tokio::time::timeout(STALE_WAIT, &mut task).await {
-        return done.ok();
-    }
-    if once_a_while(quiet(), repo, pkgpod_base::now()) {
-        tracing::warn!(
-            "{repo}: the upstream did not answer in {} s; what is kept is served meanwhile",
-            STALE_WAIT.as_secs()
-        );
-    }
-    /// The path off [`late`] however the task ends.
-    struct Late((String, String));
-    impl Drop for Late {
-        fn drop(&mut self) {
-            late()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.0);
-        }
-    }
-    let key = (repo.to_string(), path.to_string());
-    if !late()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key.clone())
-    {
-        // Asked for by another request a moment before: that one keeps
-        // what comes.
-        task.abort();
-        return None;
-    }
-    let (held, repo) = (Late(key), repo.to_string());
-    tokio::spawn(async move {
-        // The path is held while its answer is waited for and kept, a
-        // minute at most (an image's fetch may take an hour to fail, a
-        // large file's body as long to come): then it is asked again,
-        // and what this one brings later is not kept, nor read on.
-        let wait = Duration::from_secs(QUIET_SECS as u64);
-        let stop = task.abort_handle();
-        let answered = tokio::time::timeout(wait, async move {
-            match task.await {
-                Ok(v) => then(v).await,
-                Err(_) => false,
-            }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            stop.abort();
-            false
-        });
-        drop(held);
-        if answered {
-            // Slow, but there: asked again from now on.
-            let now = pkgpod_base::now();
-            if let Some(until) = quiet().lock().unwrap().get_mut(&repo) {
-                *until = (*until).min(now);
-            }
-        }
-    });
-    None
-}
-
-/// Held while a row an OCI proxy fetched is kept ([`keep`]), and while a
-/// proxy's rows are forgotten for another upstream: a fetch from the old
-/// one never lands in between. (What the fetch coordinator keeps, its
-/// upstream's generation guards.)
-static KEEPING: Mutex<()> = Mutex::new(());
-
-/// Keeps `row`, fetched for proxy `r` as it was when the fetch began,
-/// unless its upstream changed since: what the old one sent late is
-/// not kept once the new one is to be asked (it would be served from
-/// then on). Nor is it kept over a row kept after `began`, when the
-/// fetch began (given for one that may answer late): that one is what
-/// a later request was sent, and an upstream may answer an earlier one
-/// later, with older content (a node lagging behind a balancer).
-/// Whether it was kept.
-pub(crate) fn keep(app: &App, r: &RepoInfo, row: &CacheRow, began: Option<i64>) -> Result<bool> {
-    let _k = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
-    if app.engine.repo(&r.name)?.setting_str("upstream") != r.setting_str("upstream")
-        || kept_since(app, r, &row.path, began)?
-    {
-        return Ok(false);
-    }
-    app.engine.cache_put(&r.name, row)?;
-    Ok(true)
-}
-
-/// Whether a row was kept at `path` after `began`, in a later second
-/// (one of the same second may be the row the fetch was sent for: a
-/// caller that knows it is not gives the second before).
-fn kept_since(app: &App, r: &RepoInfo, path: &str, began: Option<i64>) -> Result<bool> {
-    let Some(began) = began else {
-        return Ok(false);
-    };
-    Ok(app
-        .engine
-        .cache_get(&r.name, path)?
-        .is_some_and(|row| row.fetched > began))
-}
-
 /// Forgets all proxy `repo` keeps, its upstream changed (its generation
 /// raised): the coordinator stops its fetches of the upstream it left
 /// (their clients' answers cut, nothing of them kept) and starts none
@@ -574,7 +420,6 @@ fn kept_since(app: &App, r: &RepoInfo, path: &str, began: Option<i64>) -> Result
 pub(crate) fn forget_all(app: &App, repo: &str) -> Result<usize> {
     let r = app.engine.repo(repo)?;
     app.fetch.abort_repo(r.id, app.engine.upstream_gen(r.id)?);
-    let _k = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
     let paths: Vec<String> = app
         .engine
         .cache_list(repo, "", i64::MAX as usize)?
@@ -1348,6 +1193,7 @@ pub(crate) async fn group_entries(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
@@ -2687,11 +2533,6 @@ pub(crate) mod tests {
         (st, len, body.unwrap().to_vec())
     }
 
-    /// Whether proxy `repo` holds a path for a late answer.
-    pub(crate) fn holds(repo: &str) -> bool {
-        late().lock().unwrap().iter().any(|(r, _)| r == repo)
-    }
-
     /// Writes a reply's head, and then `body` with no length said (the
     /// connection closed after it): read as it comes, and counted.
     fn reply_unsized(c: &mut std::net::TcpStream, body: &[u8]) {
@@ -2995,21 +2836,6 @@ pub(crate) mod tests {
         }
         // Asked again (its metadata is old at once): the upstream answers.
         assert_eq!(get(&app, &path).await, (200, b"v1.2.0\n".to_vec()));
-    }
-
-    /// A late answer whose body is slow to come holds its path a minute
-    /// at most, as promised: then the upstream is asked again.
-    #[tokio::test(start_paused = true)]
-    async fn a_late_answer_holds_its_path_a_minute_at_most() {
-        let headers = tokio::time::sleep(STALE_WAIT + Duration::from_secs(1));
-        let then = |()| async {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-            true
-        };
-        assert!(waited("late-hold", "f", headers, then).await.is_none());
-        assert!(holds("late-hold"));
-        tokio::time::sleep(Duration::from_secs(QUIET_SECS as u64 + 1)).await;
-        assert!(!holds("late-hold"), "held while the body comes");
     }
 
     /// A proxy's HEAD says the length its GET has, and sends no body:

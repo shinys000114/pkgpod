@@ -75,27 +75,6 @@ fn reach(paths: &[String], kept: impl Fn(&str) -> Option<(Digest, Vec<u8>)>) -> 
     out
 }
 
-/// What a fetch waited for through [`Host::waited`] brings: its row,
-/// kept, or why not. (The registry's proxies fetch through
-/// [`Host::lookup`]; the server's port still takes it.)
-pub type Fetched = Result<pkgpod_engine::cache::CacheRow, Unfetched>;
-
-/// Why a fetch brought no row.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Unfetched {
-    /// The upstream has no such manifest.
-    Missing,
-    /// The upstream could not be asked, or what it sent could not be
-    /// used.
-    Failed,
-    /// What it sent could not be kept here: the server's failure.
-    Here(pkgpod_proto::Failed),
-}
-
-/// A fetch, as [`Host::waited`] waits for it.
-pub type Fetch =
-    futures_util::future::Shared<futures_util::future::BoxFuture<'static, Option<Fetched>>>;
-
 /// What a proxy says where its upstream could not be asked, whatever
 /// failed: one text for every caller, which names no address (only
 /// those who may write the proxy are shown where it fetches from, and

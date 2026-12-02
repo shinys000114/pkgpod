@@ -21,7 +21,7 @@ use pkgpod_proto::Route;
 use crate::App;
 use crate::serving::{At, client_note, note_route};
 
-pub use pkgpod_oci::protocol::{Fetch, Fetched, Host, Names, State, handle, pin_closure};
+pub use pkgpod_oci::protocol::{Host, Names, State, handle, pin_closure};
 pub(crate) use upstream::Upstreams;
 
 /// Is `/v2/<rest>` on `host` the registry's: a name that resolves to an

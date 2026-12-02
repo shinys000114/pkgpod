@@ -1183,7 +1183,8 @@ pub(crate) fn patch_held(
     }
     // What a proxy keeps is what its upstream gave: another upstream
     // is asked afresh, and a fetch from the old one still running is
-    // not kept after this (see proxy::keep).
+    // kept nowhere (its generation is not the proxy's now; see
+    // proxy::forget_all).
     let mut evicted = 0;
     if r.kind == Kind::Proxy && r.setting_str("upstream") != r0.setting_str("upstream") {
         evicted = crate::serving::proxy::forget_all(app, repo)?;

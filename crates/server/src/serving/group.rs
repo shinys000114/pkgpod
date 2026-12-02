@@ -1836,11 +1836,6 @@ mod tests {
             [1, 1],
             "{got:?}"
         );
-        // Marked apart from the proxies' quiet: neither the group nor
-        // its member is served from what is kept for it.
-        for r in ["grplog-once", "grplog-once-up"] {
-            assert!(!crate::serving::proxy::is_quiet(r, "hello/"), "{r}");
-        }
         // Told again once quiet for as long again after the last time,
         // each group on its own.
         let marks = Mutex::new(HashMap::new());
