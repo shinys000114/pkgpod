@@ -172,7 +172,7 @@ async fn job_with_log(
 ) -> Result<(crate::jobs::Job, crate::jobs::LogPart, bool)> {
     let c = v.caller.clone();
     api::blocking(app, move |app| {
-        let (j, r) = api::job_for(app, &c, id)?;
+        let (j, r) = api::job_for(app, &c, id, Role::Read)?;
         let whole = crate::jobs::whole_to(app, &c, &r, &j.kind);
         let log = if whole {
             crate::jobs::log_tail(app, id, PAGE_LOG)
@@ -223,7 +223,7 @@ async fn job_page_of(State(app): St, v: Viewer, Path(id): Path<i64>) -> Result<R
 /// Missing files allowed, and syncs again.
 pub(crate) async fn job_allow_missing(State(app): St, v: Viewer, Path(id): Path<i64>) -> Response {
     let c = v.caller.clone();
-    let job = match api::blocking(&app, move |app| api::job_for(app, &c, id)).await {
+    let job = match api::blocking(&app, move |app| api::job_for(app, &c, id, Role::Read)).await {
         Ok((j, _)) => j,
         Err(e) => return err_part(e),
     };
@@ -332,7 +332,7 @@ pub(crate) async fn job_stream(
     // shown it whole.
     let c = v.caller.clone();
     let whole = match api::blocking(&app, move |app| {
-        let (j, r) = api::job_for(app, &c, id)?;
+        let (j, r) = api::job_for(app, &c, id, Role::Read)?;
         Ok(crate::jobs::whole_to(app, &c, &r, &j.kind))
     })
     .await

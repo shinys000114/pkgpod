@@ -1017,6 +1017,84 @@ fn resigned_deb_mirror_with_apt() {
     );
 }
 
+/// Job ids are sequential, and a job names its repository: a job of a
+/// repository the caller may not read is answered as an id of no job.
+/// A user with no role on a private mirror, and a user's token limited
+/// to another repository on an internal one, get from the API's job,
+/// log and cancel and from the console's job page, log, stream, cancel
+/// and allow-missing what an id of no job gets, the id aside; an
+/// anonymous caller gets 401 for both.
+#[test]
+fn job_ids_hide_names() {
+    let s = Server::start();
+    let src = format!("source=http://127.0.0.1:{}/files/", dead_port());
+    s.add_repo(&format!("zqprivate files mirror {src}"));
+    s.add_repo(&format!(
+        "zqinternal files mirror {src} visibility=internal"
+    ));
+    s.add_repo("zqother files");
+    s.add_user("ann", &[("zqother", "read")]);
+    let id = |m: &str| {
+        assert!(s.try_pkgpod(&format!("sync {m} --wait")).is_err(), "{m}");
+        s.json(&["jobs", m])[0]["id"].as_i64().unwrap()
+    };
+    let (private, internal) = (id("zqprivate"), id("zqinternal"));
+    let missing = 4242;
+    // ann's token for zqother alone: it reads no other internal one.
+    let ann = As::User("ann", "ann-password");
+    let body = json!({"name": "t", "repos": ["zqother"]});
+    let (st, tok, _) = call(&s, Method::POST, "/api/v1/tokens", ann, body);
+    assert_eq!(st, 201, "{tok}");
+    let tok = tok["token"].as_str().unwrap().to_string();
+    let n = |id: i64, (st, body): (u16, String)| (st, body.replace(&format!("job {id}"), "job N"));
+    let api = |id: i64, who: Who| -> Vec<(u16, String)> {
+        let at = |p: &str| format!("{}/api/v1/jobs/{id}{p}", s.api);
+        [
+            (Method::GET, ""),
+            (Method::GET, "/log"),
+            (Method::POST, "/cancel"),
+        ]
+        .into_iter()
+        .map(|(m, p)| {
+            let r = send_as(m, &at(p), who, "");
+            n(id, (r.status, r.body))
+        })
+        .collect()
+    };
+    let mut wrong = Vec::new();
+    for (job, m, who, st) in [
+        (private, "zqprivate", Who::User("ann"), 404),
+        (internal, "zqinternal", Who::Bearer(&tok), 404),
+        (private, "zqprivate", Who::Anon, 401),
+        (internal, "zqinternal", Who::Anon, 401),
+    ] {
+        let (got, none) = (api(job, who), api(missing, who));
+        if got != none || got.iter().any(|(s, b)| *s != st || b.contains(m)) {
+            wrong.push(format!(
+                "{m}'s job {job}: {got:?}, an id of no job: {none:?}"
+            ));
+        }
+    }
+    let console = ConsoleUser::login(&s, "ann", "ann-password");
+    let pages = |id: i64| -> Vec<(u16, String)> {
+        let mut v: Vec<_> = ["", "/log", "/stream?from=0"]
+            .into_iter()
+            .map(|p| console.get(&format!("/jobs/{id}{p}")))
+            .collect();
+        for p in ["cancel", "allow-missing"] {
+            let r = console.post(&format!("/c/jobs/{id}/{p}"), &[]);
+            v.push((r.status, r.body));
+        }
+        v.into_iter().map(|x| n(id, x)).collect()
+    };
+    let (got, none) = (pages(private), pages(missing));
+    let named = got.iter().any(|(_, b)| b.contains("zqprivate"));
+    if got != none || named {
+        wrong.push(format!("console: {got:?}, an id of no job: {none:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// What a mirror's sync did, and why it failed, can name its source: a
 /// failed sync's summary holds the error, the address it could not
 /// reach, and its log names the source as it fetches. They are shown

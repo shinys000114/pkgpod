@@ -1822,7 +1822,7 @@ fn ops() -> Vec<Op> {
             .query("q", string(), "Only events with this text (any case).")
             .query("limit", integer(), "The newest this many (1 to 5000, default 500).")
             .reply(200, "The events, newest last.", sref("Logs")),
-        op("get", "/api/v1/jobs/{id}", "job", "A job with a part of its log.")
+        op("get", "/api/v1/jobs/{id}", "job", "A job with a part of its log. A job of a repository the caller may not read is answered as an id of no job (404 no job N; 401 to an anonymous caller), as are its log and cancel.")
             .query("from", integer(), "The log from this byte on (to follow it, the last log_next); without, its end.")
             .query("max", integer(), "At most this many bytes of the log (1 to 262144, the default).")
             .reply(200, "The job.", sref("JobDetail")),

@@ -2890,11 +2890,24 @@ pub(crate) async fn all_jobs(
     .await
 }
 
-/// A job and its repository, for who may read the repository; what of
-/// the job the caller is shown is [`crate::jobs::whole_to`]'s.
-pub(crate) fn job_for(app: &App, c: &Caller, id: i64) -> Result<(crate::jobs::Job, RepoInfo)> {
-    let j = crate::jobs::get(&app.db, id)?;
-    let r = app.repo_for(c, &j.repo, Role::Read)?;
+/// A job and its repository, for who may do `need` there; what of the
+/// job the caller is shown is [`crate::jobs::whole_to`]'s. Ids are
+/// sequential, so a job of a repository the caller may not read is
+/// answered as an id of no job (`no job N`; to an anonymous caller 401,
+/// for both): else its id would name the repository to anyone.
+pub(crate) fn job_for(
+    app: &App,
+    c: &Caller,
+    id: i64,
+    need: Role,
+) -> Result<(crate::jobs::Job, RepoInfo)> {
+    let none = |e: Error| match e.status() {
+        StatusCode::NOT_FOUND if c.is_anonymous() => Error::Unauthorized,
+        StatusCode::NOT_FOUND => Error::NotFound(format!("no job {id}")),
+        _ => e,
+    };
+    let j = crate::jobs::get(&app.db, id).map_err(none)?;
+    let r = app.repo_for(c, &j.repo, need).map_err(none)?;
     Ok((j, r))
 }
 
@@ -2918,7 +2931,7 @@ pub(crate) async fn job(
     Query(q): Query<JobQ>,
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
-        let (j, r) = job_for(app, &c, id)?;
+        let (j, r) = job_for(app, &c, id, Role::Read)?;
         let max = q
             .max
             .unwrap_or(crate::jobs::LOG_PART)
@@ -2942,7 +2955,7 @@ pub(crate) async fn job(
 /// ([`crate::jobs::whole_to`]).
 pub(crate) async fn job_log(State(app): St, Who(c): Who, Path(id): Path<i64>) -> Result<Response> {
     blocking(&app, move |app| {
-        let (j, r) = job_for(app, &c, id)?;
+        let (j, r) = job_for(app, &c, id, Role::Read)?;
         if crate::jobs::whole_to(app, &c, &r, &j.kind) {
             Ok(())
         } else {
@@ -2979,8 +2992,7 @@ pub(crate) async fn job_cancel(
     Path(id): Path<i64>,
 ) -> Result<StatusCode> {
     blocking(&app, move |app| {
-        let j = crate::jobs::get(&app.db, id)?;
-        let r = app.repo_for(&c, &j.repo, Role::Write)?;
+        let (_, r) = job_for(app, &c, id, Role::Write)?;
         // Only a job of the repository checked, and its row that
         // repository's: written while it is there, never in the Activity
         // of one made again under its name.

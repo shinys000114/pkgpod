@@ -474,7 +474,9 @@ streamed: an rsync log can be gigabytes. A stopping server cancels its
 jobs and waits up to 10 seconds for them; jobs still running when it
 stopped otherwise are marked failed on the next start.
 
-Who may read a repository may read its jobs, but a sync is shown whole
+Who may read a repository may read its jobs; anyone else is answered
+as for an id of no job (`no job N`, or 401 if anonymous), as ids are
+sequential and a job names its repository. A sync is shown whole
 only to who sees the mirror's source (`jobs::whole_to`, which asks
 `serving::sees_upstream`): its log names the source as it fetches, and
 a failed sync's summary and report hold the error, with the address it

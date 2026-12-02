@@ -713,7 +713,7 @@ The main routes:
 | `POST /api/v1/repos/<repo>/labels`, `DELETE .../labels/<label>` | Label a version (`{name, version, note, force}`); remove a label. |
 | `POST /api/v1/repos/<repo>/republish` | Publish the current state again. |
 | `POST /api/v1/repos/<repo>/sync`, `POST .../import` | Start a job; the reply names it (`{job}`). |
-| `GET /api/v1/jobs`, `.../repos/<repo>/jobs`, `.../jobs/<id>`, `.../jobs/<id>/log`, `POST .../jobs/<id>/cancel` | Jobs (a job with its log's end; `/log` the whole log). |
+| `GET /api/v1/jobs`, `.../repos/<repo>/jobs`, `.../jobs/<id>`, `.../jobs/<id>/log`, `POST .../jobs/<id>/cancel` | Jobs (a job with its log's end; `/log` the whole log). A job of a repository the caller may not read is answered as an id of no job. |
 | `GET, PUT /api/v1/repos/<repo>/grants`, `DELETE .../grants/<subject>` | Rights. |
 | `GET, POST /api/v1/tokens`, `DELETE /api/v1/tokens/<id>` | Tokens. |
 | `GET /api/v1/repos/<repo>/key` | The public key the repository signs with. |
