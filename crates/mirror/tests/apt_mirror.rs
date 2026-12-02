@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use common::{Resign, Server, Upstream};
+use pkgpod_base::addr::Address;
 use pkgpod_deb::testutil::missing_tool;
 use pkgpod_deb::verify::Keyring;
 use pkgpod_mirror::http::{Ctx, HttpMirror, sync};
@@ -158,7 +159,8 @@ fn apt_uses_the_mirror_with_the_upstream_key() {
     let srv = Server::start(&up.root);
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("mirror");
-    let mut m = HttpMirror::new(&srv.url, &["noble", "focal"]);
+    let src = Address::Http(common::source(&srv.url));
+    let mut m = HttpMirror::at(&src, &["noble", "focal"]).unwrap();
     m.keyring = Some(Keyring::from_bytes(&up.key.public).unwrap());
     m.components = vec!["main".into()];
     m.architectures = vec!["amd64".into()];

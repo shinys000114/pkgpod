@@ -12,6 +12,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use pkgpod_base::addr::{Address, HttpAddr, Use};
+
 use crate::Error;
 use crate::cache::HashCache;
 use crate::fetch::Http;
@@ -25,6 +27,16 @@ pub(crate) fn http(read_timeout: Duration) -> Http {
         .read_timeout(read_timeout);
     let egress = pkgpod_net::Egress::new(pkgpod_net::Allow::default(), None);
     Http::with_client(egress.client(pkgpod_net::Scope::Admin, &opts).unwrap()).unwrap()
+}
+
+/// An address an rpm, apk or arch mirror is made at in these tests,
+/// before its `url` is set to [`Places::url`]: those mirrors read over
+/// http(s) alone, and these tests read the upstream tree by `file://`.
+pub(crate) fn placeholder() -> HttpAddr {
+    match Address::parse("https://up.example/", Use::MirrorSource { format: "rpm" }) {
+        Ok(Address::Http(a)) => a,
+        a => panic!("{a:?}"),
+    }
 }
 
 /// A watched directory.
@@ -148,6 +160,13 @@ impl Places {
     /// The upstream's base URL.
     pub(crate) fn url(&self) -> String {
         format!("file://{}/", self.up.path().display())
+    }
+
+    /// The upstream as a directory on the server, as a deb mirror's
+    /// source names one.
+    pub(crate) fn local(&self) -> Address {
+        let dir = self.up.path().display().to_string();
+        Address::parse(&dir, Use::MirrorSource { format: "deb" }).unwrap()
     }
 
     /// Writes `data` upstream at `rel`.

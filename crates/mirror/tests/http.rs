@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{Resign, Server, Upstream, read, tree};
+use pkgpod_base::addr::Address;
 use pkgpod_deb::verify::Keyring;
 use pkgpod_mirror::Error;
 use pkgpod_mirror::fetch::Http;
@@ -41,7 +42,8 @@ impl Env {
     }
 
     fn mirror(&self, dists: &[&str]) -> HttpMirror {
-        let mut m = HttpMirror::new(&self.srv.url, dists);
+        let src = Address::Http(common::source(&self.srv.url));
+        let mut m = HttpMirror::at(&src, dists).unwrap();
         m.keyring = Some(Keyring::from_bytes(&self.up.key.public).unwrap());
         m.retries = 2;
         m.prune = true;

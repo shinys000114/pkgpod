@@ -889,6 +889,16 @@ pub fn join_url(base: &str, path: &str) -> String {
     out
 }
 
+/// The URL of the directory at `src`, ending with `/`, that paths
+/// upstream names are joined to ([`join_url`]).
+pub(crate) fn dir_url(src: &pkgpod_base::addr::HttpAddr) -> String {
+    let mut url = src.to_string();
+    if !url.ends_with('/') {
+        url.push('/');
+    }
+    url
+}
+
 /// The local path of a `file://` URL (percent-decoded), if it is one.
 pub fn file_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;

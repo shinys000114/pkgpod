@@ -54,12 +54,8 @@ pub struct FilesMirror {
 impl FilesMirror {
     /// Mirrors the tree under `src`.
     pub fn at(src: &HttpAddr) -> Self {
-        Self::new(&src.to_string())
-    }
-
-    pub fn new(url: &str) -> Self {
         Self {
-            url: url.into(),
+            url: src.to_string(),
             parallel: 4,
             retries: 3,
             delete: true,
@@ -1047,21 +1043,28 @@ mod tests {
         assert!(!ex.matches("keep.iso", false));
     }
 
+    /// A tree is mirrored from an http(s) address, as it is stored; what
+    /// is no such address never reaches the mirror (an rsync one is
+    /// mirrored by rsync).
     #[test]
-    fn urls() {
-        let mut m = FilesMirror::new("https://h/pub");
+    fn addr_a_tree_is_mirrored_from_its_typed_source() {
+        use pkgpod_base::addr::{Address, Use};
+        let src = |t: &str| Address::parse(t, Use::MirrorSource { format: "files" });
+        let Ok(Address::Http(a)) = src("HTTPS://H/pub") else {
+            panic!("not http")
+        };
+        let mut m = FilesMirror::at(&a);
         m.validate().unwrap();
-        assert_eq!(m.url.as_str(), "https://h/pub/");
+        assert_eq!(m.url, "https://h/pub/");
         for bad in [
             "ftp://h/pub/",
             "https://u:p@h/",
             "https://h/x?y",
-            "rsync://h/x/",
             "https://h/x#f",
             "https://",
         ] {
-            let mut m = FilesMirror::new(bad);
-            assert!(m.validate().is_err(), "{bad}");
+            assert!(src(bad).is_err(), "{bad}");
         }
+        assert!(matches!(src("rsync://h/x/"), Ok(Address::Rsync(_))));
     }
 }

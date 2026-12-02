@@ -111,7 +111,10 @@ fn dnf_repositories_then_nothing_to_do_then_kept_and_pruned() {
         None,
     );
     rpm_repo(root, "9/AppStream", &[("Packages/c-1.rpm", "c1")], None);
-    let mut m = RpmMirror::new(&e.srv.url, &["9/BaseOS".into(), "9/AppStream".into()]);
+    let mut m = RpmMirror::at(
+        &common::source(&e.srv.url),
+        &["9/BaseOS".into(), "9/AppStream".into()],
+    );
     m.prune = true;
     m.retries = 1;
     let (cancel, log) = (AtomicBool::new(false), |l: &str| eprintln!("mirror: {l}"));
@@ -189,7 +192,7 @@ fn an_older_repomd_is_not_taken() {
     };
     rpm_repo(root, "9/BaseOS", &[("Packages/a-2.rpm", "a2")], None);
     stamp(2000);
-    let mut m = RpmMirror::new(&e.srv.url, &["9/BaseOS".into()]);
+    let mut m = RpmMirror::at(&common::source(&e.srv.url), &["9/BaseOS".into()]);
     m.prune = true;
     m.retries = 1;
     let (cancel, log) = (AtomicBool::new(false), |l: &str| eprintln!("mirror: {l}"));
@@ -224,7 +227,10 @@ fn a_failed_repository_inside_another_keeps_its_packages() {
         &[("Packages/a-debuginfo-1.rpm", "d1")],
         None,
     );
-    let mut m = RpmMirror::new(&e.srv.url, &["9/BaseOS".into(), "9/BaseOS/debug".into()]);
+    let mut m = RpmMirror::at(
+        &common::source(&e.srv.url),
+        &["9/BaseOS".into(), "9/BaseOS/debug".into()],
+    );
     m.prune = true;
     m.retries = 1;
     let (cancel, log) = (AtomicBool::new(false), |l: &str| eprintln!("mirror: {l}"));
@@ -258,8 +264,8 @@ fn arch_databases_sharing_a_directory() {
         &[("a-1-1-x86_64.pkg.tar.zst", "a1")],
     );
     arch_repo(root, "x86_64", "extra", &[("b-1-1-any.pkg.tar.zst", "b1")]);
-    let mut m = ArchMirror::new(
-        &e.srv.url,
+    let mut m = ArchMirror::at(
+        &common::source(&e.srv.url),
         &["core".into(), "extra".into()],
         &["x86_64".into()],
     );
@@ -324,8 +330,8 @@ fn arch_repositories_with_their_signatures_database_last() {
         "extra",
         &[("b-1-1-any.pkg.tar.zst", "b1")],
     );
-    let mut m = ArchMirror::new(
-        &e.srv.url,
+    let mut m = ArchMirror::at(
+        &common::source(&e.srv.url),
         &["core".into(), "extra".into()],
         &["x86_64".into()],
     );
@@ -412,8 +418,8 @@ fn alpine_repositories_checked_by_their_control_checksum() {
         "v3.22/community/x86_64",
         &[make_apk("tool", "2-r0", "x86_64", ("usr/bin/tool", b"t"))],
     );
-    let mut m = ApkMirror::new(
-        &e.srv.url,
+    let mut m = ApkMirror::at(
+        &common::source(&e.srv.url),
         &["v3.22".into()],
         &["main".into(), "community".into()],
         &["x86_64".into()],

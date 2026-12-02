@@ -31,6 +31,15 @@ pub fn http(read_timeout: std::time::Duration) -> pkgpod_mirror::fetch::Http {
     pkgpod_mirror::fetch::Http::with_client(client).unwrap()
 }
 
+/// The http(s) address at `url`, as a mirror's source is stored.
+pub fn source(url: &str) -> pkgpod_base::addr::HttpAddr {
+    use pkgpod_base::addr::{Address, Use};
+    match Address::parse(url, Use::MirrorSource { format: "rpm" }) {
+        Ok(Address::Http(a)) => a,
+        a => panic!("{url}: {a:?}"),
+    }
+}
+
 /// What the server does wrong, per path relative to its root.
 #[derive(Default)]
 pub struct Faults {

@@ -5,7 +5,7 @@
 mod common;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,6 +122,21 @@ fn run(
     (r, lines.into_inner().unwrap())
 }
 
+/// A mirror of the daemon at `url`, run as the server runs one: against
+/// the target its Egress checked the address for.
+fn mirror(url: &str, mode: Mode) -> RsyncMirror {
+    let Ok(Address::Rsync(addr)) = Address::parse(url, Use::MirrorSource { format: "files" })
+    else {
+        panic!("{url}");
+    };
+    let egress = Egress::new(Allow::default(), None);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let target = rt
+        .block_on(egress.rsync_target(&addr, Reach::Internal))
+        .unwrap();
+    RsyncMirror::to(&target, mode)
+}
+
 fn ok(m: &RsyncMirror, dest: &Path) -> (RsyncReport, Vec<String>) {
     let (r, lines) = run(m, dest, &AtomicBool::new(false));
     let r = r.unwrap();
@@ -154,7 +169,7 @@ fn apt_mode_two_passes_trace_and_deletes() {
     };
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("m");
-    let mut m = RsyncMirror::new(&d.url, Mode::Apt);
+    let mut m = mirror(&d.url, Mode::Apt);
     m.trace_host = Some("mirror.example".into());
     let (r, lines) = ok(&m, &dest);
     assert_eq!(r.passes.len(), 2);
@@ -226,7 +241,7 @@ fn tree_mode_and_cancel() {
     };
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("t");
-    let mut m = RsyncMirror::new(&d.url, Mode::Tree);
+    let mut m = mirror(&d.url, Mode::Tree);
     let (r, _) = ok(&m, &dest);
     assert_eq!(r.passes.len(), 1);
     assert_eq!(tree(&dest), ["SHA256SUMS", "images/v1/disk.img"]);
@@ -270,7 +285,7 @@ fn partial_dirs_go_after_a_complete_run() {
     };
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("t");
-    let m = RsyncMirror::new(&d.url, Mode::Tree);
+    let m = mirror(&d.url, Mode::Tree);
     ok(&m, &dest);
     let partial = dest.join("images/.rsync-partial");
     std::fs::create_dir_all(&partial).unwrap();
@@ -305,7 +320,7 @@ fn cancel_stops_a_forked_rsync() {
             .unwrap()
             .success()
     );
-    let mut m = RsyncMirror::new("rsync://127.0.0.1:1/up/", Mode::Tree);
+    let mut m = mirror("rsync://127.0.0.1:1/up/", Mode::Tree);
     m.rsync = fake;
     let dest = dir.path().join("t");
     let cancel = AtomicBool::new(false);
@@ -343,7 +358,7 @@ fn apt_mode_brings_every_index_with_its_release() {
     };
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("m");
-    let (_, lines) = ok(&RsyncMirror::new(&dm.url, Mode::Apt), &dest);
+    let (_, lines) = ok(&mirror(&dm.url, Mode::Apt), &dest);
     let split = lines
         .iter()
         .position(|l| l.starts_with("rsync indexes"))
@@ -371,7 +386,7 @@ fn no_limit_on_deletions() {
     };
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("t");
-    let mut m = RsyncMirror::new(&d.url, Mode::Tree);
+    let mut m = mirror(&d.url, Mode::Tree);
     m.max_delete = usize::MAX;
     ok(&m, &dest);
     assert_eq!(tree(&dest), ["a"]);
@@ -403,7 +418,7 @@ fn a_failed_pass_says_why() {
             .unwrap()
             .success()
     );
-    let mut m = RsyncMirror::new("rsync://127.0.0.1:1/up/", Mode::Apt);
+    let mut m = mirror("rsync://127.0.0.1:1/up/", Mode::Apt);
     m.rsync = fake;
     let (r, _) = run(&m, &dir.path().join("t"), &AtomicBool::new(false));
     let r = r.unwrap();
@@ -416,15 +431,6 @@ fn a_failed_pass_says_why() {
     );
     assert_eq!(r.passes[0].errors.len(), 3, "{:#?}", r.passes[0]);
     assert!(r.passes[0].errors[2].starts_with("rsync error:"));
-}
-
-#[test]
-fn only_daemon_sources() {
-    let out = tempfile::tempdir().unwrap();
-    let m = RsyncMirror::new("localhost:/etc", Mode::Tree);
-    let (r, _) = run(&m, &out.path().join("x"), &AtomicBool::new(false));
-    assert!(matches!(r, Err(Error::Config(_))), "{r:?}");
-    let _ = PathBuf::new();
 }
 
 /// Made-up names: `mirror.example` is the IPv4 loopback,
@@ -457,7 +463,7 @@ fn egress_rsync_target_of_an_ipv6_address_is_a_daemon_source() {
         .unwrap();
     assert_eq!(target.url(), "rsync://user@[::1]:8873/up/os/");
     let m = RsyncMirror::to(&target, Mode::Apt);
-    assert!(m.validate().is_ok(), "{}", m.source);
+    assert!(m.validate().is_ok(), "{}", m.source());
 }
 
 /// rsync runs against the address the Egress checked: its command line

@@ -10,7 +10,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -34,8 +34,9 @@ pub enum Mode {
 
 #[derive(Debug, Clone)]
 pub struct RsyncMirror {
-    /// `rsync://host/module/path/` or `host::module/path/`.
-    pub source: String,
+    /// The daemon's address as the server's Egress checked it:
+    /// `rsync://[user@]address:port/module/path/`.
+    source: RsyncTarget,
     pub mode: Mode,
     pub rsync: PathBuf,
     /// Delete what upstream dropped (otherwise only add and update).
@@ -56,12 +57,8 @@ impl RsyncMirror {
     /// Mirrors from `target`: the source's address as the server's
     /// Egress checked it, its host written as that address.
     pub fn to(target: &RsyncTarget, mode: Mode) -> Self {
-        Self::new(target.url(), mode)
-    }
-
-    pub fn new(source: &str, mode: Mode) -> Self {
         Self {
-            source: source.into(),
+            source: target.clone(),
             mode,
             rsync: "rsync".into(),
             delete: true,
@@ -75,16 +72,15 @@ impl RsyncMirror {
         }
     }
 
-    /// Only rsync daemon sources: a `host:path` source would run a remote
-    /// shell, and a leading `-` would be an option.
+    /// The daemon's address rsync is run against.
+    pub fn source(&self) -> &str {
+        self.source.url()
+    }
+
+    /// Checks the trace host. The source is a daemon's by its type: no
+    /// `host:path` that would run a remote shell, no leading `-` that
+    /// would be an option.
     pub fn validate(&self) -> Result<(), Error> {
-        let s = &self.source;
-        let daemon = pkgpod_base::source_kind(s) == pkgpod_base::Source::Rsync;
-        if !daemon || s.contains(char::is_whitespace) {
-            return Err(Error::Config(format!(
-                "{s:?} is not an rsync daemon source (rsync://host/module/ or host::module)"
-            )));
-        }
         if let Some(h) = &self.trace_host
             && (h.is_empty() || h.contains('/') || h.starts_with('.'))
         {
@@ -206,7 +202,7 @@ pub fn sync(m: &RsyncMirror, ctx: &Ctx) -> Result<RsyncReport, Error> {
     for (stage, extra, delete) in passes {
         (ctx.log)(&format!(
             "rsync {stage}: {} -> {}",
-            m.source,
+            m.source(),
             ctx.dest.display()
         ));
         let pass = run_pass(m, ctx, stage, &extra, delete)?;
@@ -325,20 +321,6 @@ fn remove_update_markers(dest: &Path, log: &(dyn Fn(&str) + Sync)) {
     }
 }
 
-/// The rsync program with an environment of `PATH` alone, as
-/// [`RsyncTarget::command`] gives it: no `RSYNC_PROXY`,
-/// `RSYNC_CONNECT_PROG` or `RSYNC_RSH` takes it elsewhere than its
-/// source, no `RSYNC_PASSWORD` of the server's goes to whoever runs that
-/// daemon, and it speaks in the C locale its output is read in.
-fn rsync(program: &Path) -> Command {
-    let mut c = Command::new(program);
-    c.env_clear();
-    if let Some(path) = std::env::var_os("PATH") {
-        c.env("PATH", path);
-    }
-    c
-}
-
 fn run_pass(
     m: &RsyncMirror,
     ctx: &Ctx,
@@ -346,7 +328,11 @@ fn run_pass(
     extra: &[String],
     delete: bool,
 ) -> Result<Pass, Error> {
-    let mut cmd = rsync(&m.rsync);
+    // The environment is PATH alone: no RSYNC_PROXY, RSYNC_CONNECT_PROG
+    // or RSYNC_RSH takes it elsewhere than its source, no RSYNC_PASSWORD
+    // of the server's goes to whoever runs that daemon, and it speaks in
+    // the C locale its output is read in.
+    let mut cmd = m.source.command(&m.rsync);
     cmd.args([
         "--recursive",
         "--times",
@@ -387,7 +373,7 @@ fn run_pass(
         cmd.arg(format!("--exclude={e}"));
     }
     cmd.args(extra)
-        .arg(&m.source)
+        .arg(m.source())
         .arg(format!("{}/", ctx.dest.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -487,33 +473,5 @@ fn wait(child: &mut Child, cancel: &AtomicBool) -> Result<i32, Error> {
             return Err(Error::Interrupted);
         }
         std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_daemon_sources() {
-        for ok in [
-            "rsync://ftp.example.org/debian/",
-            "ftp.example.org::debian/",
-        ] {
-            assert!(RsyncMirror::new(ok, Mode::Apt).validate().is_ok(), "{ok}");
-        }
-        for bad in [
-            "ftp.example.org:/srv/debian",
-            "/srv/debian",
-            "-e ssh x::y",
-            "rsync://a b/",
-            "h:/p::",
-            "rsync://h:x/",
-        ] {
-            assert!(
-                RsyncMirror::new(bad, Mode::Apt).validate().is_err(),
-                "{bad}"
-            );
-        }
     }
 }

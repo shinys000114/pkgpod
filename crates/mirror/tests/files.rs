@@ -308,7 +308,7 @@ fn upstream() -> tempfile::TempDir {
 fn scenario(url: &str, up: &Path, faults: &Mutex<Faults>) {
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("tree");
-    let mut m = FilesMirror::new(url);
+    let mut m = FilesMirror::at(&source(url));
     m.excludes = vec!["*.tmp".into()];
     m.retries = 2;
 
@@ -452,7 +452,7 @@ fn http_listings() {
     // A server that ignores If-Modified-Since: same length and time count
     // as unchanged.
     let out = tempfile::tempdir().unwrap();
-    let m = FilesMirror::new(&url);
+    let m = FilesMirror::at(&source(&url));
     let first = run(&m, out.path());
     assert!(first.ok);
     faults.lock().unwrap().no_ims = true;
@@ -471,7 +471,7 @@ fn nothing_deleted_when_upstream_lists_nothing() {
     let url = http_server(up.path(), faults);
     let out = tempfile::tempdir().unwrap();
     write(out.path(), "keep", b"x");
-    let r = run(&FilesMirror::new(&url), out.path());
+    let r = run(&FilesMirror::at(&source(&url)), out.path());
     assert!(!r.ok && r.deleted == 0, "{r:?}");
     assert!(out.path().join("keep").exists());
 }
@@ -523,7 +523,7 @@ fn local_times_no_http_date_can_say() {
     let up = upstream();
     let url = http_server(up.path(), Arc::default());
     let out = tempfile::tempdir().unwrap();
-    let m = FilesMirror::new(&url);
+    let m = FilesMirror::at(&source(&url));
     assert!(run(&m, out.path()).ok);
     let p = out.path().join("README");
     for t in [
@@ -558,7 +558,7 @@ fn etags_and_bandwidth() {
     let url = http_server(up.path(), faults.clone());
     let out = tempfile::tempdir().unwrap();
     let (dest, state) = (out.path().join("tree"), out.path().join("state"));
-    let m = FilesMirror::new(&url);
+    let m = FilesMirror::at(&source(&url));
     let t = std::time::Instant::now();
     let r = run_with(&m, &dest, Some(&state), Some(200));
     assert!(r.ok && r.transferred == 6, "{r:?}");

@@ -13,7 +13,7 @@ use pkgpod_base::addr::HttpAddr;
 use serde::Serialize;
 
 use crate::cache::HashCache;
-use crate::fetch::{FetchError, join_url};
+use crate::fetch::{FetchError, dir_url, join_url};
 use crate::http::{Ctx, MirrorFs};
 use crate::pkgs::{
     Wanted, decompress_any, fetch_all, fetch_optional, index_path, prune, write_atomic,
@@ -39,16 +39,8 @@ pub struct ArchMirror {
 impl ArchMirror {
     /// Mirrors `repos` for `arches` under `src`.
     pub fn at(src: &HttpAddr, repos: &[String], arches: &[String]) -> Self {
-        Self::new(&src.to_string(), repos, arches)
-    }
-
-    pub fn new(url: &str, repos: &[String], arches: &[String]) -> Self {
         ArchMirror {
-            url: if url.ends_with('/') {
-                url.to_string()
-            } else {
-                format!("{url}/")
-            },
+            url: dir_url(src),
             repos: repos.to_vec(),
             arches: arches.to_vec(),
             layout: "$repo/os/$arch".into(),
@@ -390,7 +382,7 @@ mod tests {
 
     #[test]
     fn layouts() {
-        let mut m = ArchMirror::new("https://m/archlinux", &[], &[]);
+        let mut m = ArchMirror::at(&crate::testing::placeholder(), &[], &[]);
         assert_eq!(m.dir("core", "x86_64"), "core/os/x86_64");
         m.layout = "$arch/$repo".into();
         assert_eq!(m.dir("core", "aarch64"), "aarch64/core");
@@ -420,7 +412,12 @@ mod tests {
         );
         p.put(&format!("{dir}/{a}"), a.as_bytes());
         let (ra, rb) = (format!("{dir}/{a}"), format!("{dir}/{b}"));
-        let mut m = ArchMirror::new(&p.url(), &["core".into()], &["x86_64".into()]);
+        let mut m = ArchMirror::at(
+            &crate::testing::placeholder(),
+            &["core".into()],
+            &["x86_64".into()],
+        );
+        m.url = p.url();
         m.retries = 0;
         // b not served: a is fetched, then the repository fails; the
         // flush before the cache is saved fails.
@@ -485,11 +482,12 @@ mod tests {
             );
             p.put(&format!("{dir}/{file}"), file.as_bytes());
         }
-        let mut m = ArchMirror::new(
-            &p.url(),
+        let mut m = ArchMirror::at(
+            &crate::testing::placeholder(),
             &["core".into(), "extra".into()],
             &["x86_64".into()],
         );
+        m.url = p.url();
         m.retries = 0;
         let mark = p.mark();
         let r = sync(&m, &p.ctx()).unwrap();

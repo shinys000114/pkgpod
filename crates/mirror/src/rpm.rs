@@ -18,7 +18,7 @@ use quick_xml::events::{BytesStart, Event};
 use serde::Serialize;
 
 use crate::cache::HashCache;
-use crate::fetch::{FetchError, join_url, sha256_file, sha256_hex};
+use crate::fetch::{FetchError, dir_url, join_url, sha256_file, sha256_hex};
 use crate::http::{Ctx, MirrorFs};
 use crate::pkgs::{Wanted, fetch_all, fetch_optional, index_path, prune, write_atomic};
 use crate::{Error, swap_dir};
@@ -47,16 +47,8 @@ pub struct RpmMirror {
 impl RpmMirror {
     /// Mirrors the repositories `repos` under `src`.
     pub fn at(src: &HttpAddr, repos: &[String]) -> Self {
-        Self::new(&src.to_string(), repos)
-    }
-
-    pub fn new(url: &str, repos: &[String]) -> Self {
         RpmMirror {
-            url: if url.ends_with('/') {
-                url.to_string()
-            } else {
-                format!("{url}/")
-            },
+            url: dir_url(src),
             repos: repos
                 .iter()
                 .map(|r| r.trim_matches('/').to_string())
@@ -742,7 +734,8 @@ mod tests {
     #[test]
     fn an_rpm_mirror_caches_only_flushed_files() {
         let p = crate::testing::Places::new();
-        let mut m = RpmMirror::new(&p.url(), &[]);
+        let mut m = RpmMirror::at(&crate::testing::placeholder(), &[]);
+        m.url = p.url();
         m.retries = 0;
         let (a, b) = (("Packages/a-1.rpm", "a1"), ("Packages/b-1.rpm", "b1"));
         repo(&p, &[a, b]);
@@ -798,7 +791,8 @@ mod tests {
     #[test]
     fn an_rpm_mirror_run_flushes_through_one_handle_opened_first() {
         let p = crate::testing::Places::new();
-        let mut m = RpmMirror::new(&p.url(), &[]);
+        let mut m = RpmMirror::at(&crate::testing::placeholder(), &[]);
+        m.url = p.url();
         m.retries = 0;
         repo(&p, &[("Packages/a-1.rpm", "a1")]);
         let mark = p.mark();

@@ -76,12 +76,8 @@ impl HttpMirror {
                 ));
             }
         };
-        Ok(Self::new(&url, dists))
-    }
-
-    pub fn new(url: &str, dists: &[&str]) -> Self {
-        Self {
-            url: url.into(),
+        Ok(Self {
+            url,
             dists: dists.iter().map(|d| d.to_string()).collect(),
             components: vec![],
             architectures: vec![],
@@ -97,7 +93,7 @@ impl HttpMirror {
             prune: false,
             max_delete: 10_000,
             allow_older: false,
-        }
+        })
     }
 }
 
@@ -1424,7 +1420,7 @@ mod tests {
         let p = Places::new();
         let pool = "pool/main/h/hello/hello_1.0_amd64.deb";
         dist(&p, pool, b"hello 1.0");
-        let mut m = HttpMirror::new(&p.url(), &["stable"]);
+        let mut m = HttpMirror::at(&p.local(), &["stable"]).unwrap();
         m.retries = 0;
         p.fail_flushes(1);
         let n = p.flushes();
@@ -1466,7 +1462,7 @@ mod tests {
         let p = Places::new();
         let pool = "pool/main/h/hello/hello_1.0_amd64.deb";
         dist(&p, pool, b"hello 1.0");
-        let mut m = HttpMirror::new(&p.url(), &["stable"]);
+        let mut m = HttpMirror::at(&p.local(), &["stable"]).unwrap();
         m.retries = 0;
         let mark = p.mark();
         let r = sync(&m, &p.ctx()).unwrap();

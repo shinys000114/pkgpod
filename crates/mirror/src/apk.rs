@@ -16,7 +16,7 @@ use pkgpod_base::addr::HttpAddr;
 use serde::Serialize;
 
 use crate::cache::HashCache;
-use crate::fetch::{FetchError, join_url};
+use crate::fetch::{FetchError, dir_url, join_url};
 use crate::http::{Ctx, MirrorFs};
 use crate::pkgs::{index_path, prune, write_atomic};
 use crate::{Error, safe_rel};
@@ -40,16 +40,8 @@ pub struct ApkMirror {
 impl ApkMirror {
     /// Mirrors `branches`, `repos` and `arches` under `src`.
     pub fn at(src: &HttpAddr, branches: &[String], repos: &[String], arches: &[String]) -> Self {
-        Self::new(&src.to_string(), branches, repos, arches)
-    }
-
-    pub fn new(url: &str, branches: &[String], repos: &[String], arches: &[String]) -> Self {
         ApkMirror {
-            url: if url.ends_with('/') {
-                url.to_string()
-            } else {
-                format!("{url}/")
-            },
+            url: dir_url(src),
             branches: branches.to_vec(),
             repos: repos.to_vec(),
             arches: arches.to_vec(),
@@ -410,12 +402,13 @@ mod tests {
             format!("{dir}/tool-2-r0.apk"),
         );
         p.put(&rh, &hello);
-        let mut m = ApkMirror::new(
-            &p.url(),
+        let mut m = ApkMirror::at(
+            &crate::testing::placeholder(),
             &["v3.22".into()],
             &["main".into()],
             &["x86_64".into()],
         );
+        m.url = p.url();
         m.retries = 0;
         // tool not served: hello is fetched, then the repository fails;
         // the flush before the cache is saved fails.
@@ -475,12 +468,13 @@ mod tests {
         .unwrap();
         p.put(&format!("{dir}/APKINDEX.tar.gz"), &idx);
         p.put(&format!("{dir}/hello-1.0-r0.apk"), &hello);
-        let mut m = ApkMirror::new(
-            &p.url(),
+        let mut m = ApkMirror::at(
+            &crate::testing::placeholder(),
             &["v3.22".into()],
             &["main".into()],
             &["x86_64".into()],
         );
+        m.url = p.url();
         m.retries = 0;
         let mark = p.mark();
         let r = sync(&m, &p.ctx()).unwrap();
