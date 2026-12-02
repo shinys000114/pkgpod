@@ -857,6 +857,20 @@ in its database until the token expires, so a restart forgets none
 Each exchange is in the audit log under the rule's user, with the
 job's repository and ref.
 
+A version such a token makes keeps where it came from (its
+**provenance**): the claims of the job's token among `repository`,
+`workflow`, `workflow_ref`, `ref`, `sha` and `run_id`, as text. That
+is an upload (`pkgpod upload`, the action, the API's upload, a PUT to
+the repository's address) or a publish by npm, PyPI's and cargo's
+clients; a remove, roll back or promote keeps none, nor yet a publish
+by another format's own client (docker, gem, helm, NuGet and the
+others). The API's versions (`provenance`) and the console's
+Versions tab (under who made it) show it to whoever logged in; an
+anonymous reader of a public repository does not see it. The server
+keeps a token's claims in memory while the token lasts: a version it
+makes after a restart of the server keeps none (log in again for a
+new token).
+
 ## Webhooks
 
 What happens on the server can be sent to other services as it
@@ -1087,7 +1101,7 @@ your role):
 | --- | --- |
 | Packages (Images for OCI, All files for files) | The current version's packages, filtered by name (a name with several files, versions or places folded under one row, which chooses them all); a package's details and downloads; Remove… and Promote… on the checked ones. A mirror's Packages come from its own indexes: a deb mirror's by dist, component and architecture, with promotion of the checked ones into a hosted repository; an RPM, Arch or Alpine mirror's by repository (as its settings name them, or as found in an rsync tree), each file linked where the mirror serves it. |
 | Browse | The repository's tree, by directory. |
-| Versions | Versions and labels: compare two versions, label one, see its changes, roll back to it. |
+| Versions | Versions and labels: compare two versions, label one, see its changes, roll back to it; where a CI deploy came from, under who made it. |
 | How to use | The client commands for this repository with its address (for deb, per dist; rpm, per group; apk, per branch/repository; ipk, per feed); Make a token puts a token for this repository in them. |
 | Activity | What was done to the repository since it was made, and by whom (writers): not what was done to a deleted repository of its name, nor to a user, team, webhook or trust rule of that name (those stay in the server's audit log). |
 | Upload & change | Upload files first (all in one version, with the format's upload fields; not for OCI and npm, whose clients publish); then Change, the format's operations (each previewed as a plan before it is applied); then Import (deb, files, oci) and Promote into another repository of the format. |
@@ -1128,7 +1142,7 @@ The main routes:
 | `GET /api/v1/formats` | Every format: kinds, settings per kind, operations. |
 | `GET, POST /api/v1/repos` | Repositories you may read; create one (`{name, format, kind, storage, settings}`, `settings.visibility` among them). A repository says its own `visibility`, and a group as it is read `effective_visibility`. |
 | `GET, PATCH, DELETE /api/v1/repos/<repo>` | One repository; change settings (`{settings: {...}}`, `{"settings": {"visibility": "internal"}}` too; a member's admin may take it out of a group, see groups above); delete. |
-| `GET /api/v1/repos/<repo>/versions`, `.../versions/<n>` | Versions. |
+| `GET /api/v1/repos/<repo>/versions`, `.../versions/<n>` | Versions; a CI deploy's `provenance` to a caller who logged in (trusted publishing). |
 | `GET /api/v1/repos/<repo>/diff?from=&to=` | What changed. |
 | `GET /api/v1/repos/<repo>/tree?path=&version=&served=1` | A directory of a version. |
 | `GET /api/v1/repos/<repo>/packages?q=`, `GET /api/v1/search?q=&repo=` | Packages (search: in the repositories you may read). |
