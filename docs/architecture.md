@@ -39,8 +39,14 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   format says of its trees' files (`tree.rs`).
 - **`pkgpod-base`**: the SQLite database with per-component migrations
   (`db.rs`), the content store (`store.rs`), sha256 digests
-  (`digest.rs`), a small zip reader (`zip.rs`) and a YAML loader that
-  bounds what aliases expand to (`yaml.rs`).
+  (`digest.rs`), a small zip reader (`zip.rs`), a YAML loader that
+  bounds what aliases expand to (`yaml.rs`), and addresses (`addr.rs`):
+  one parse of a mirror's source, a proxy's upstream, an import's
+  source, a repository's own address and the URLs metadata names, by
+  the parser the HTTP client uses, into a typed value with a normal form
+  and no place for a password; and the class of an IP address
+  (loopback, private, metadata service, ...) that the reach of a fetch
+  is decided by.
 - **`pkgpod-mirror`**: the engines that fetch from elsewhere: apt
   archives over HTTP following their Release files (`http.rs`,
   `release.rs`, `fetch.rs`), dnf, Arch and Alpine repositories over

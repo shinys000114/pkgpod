@@ -18,6 +18,8 @@ getrandom.workspace = true
 flate2.workspace = true
 crc32fast.workspace = true
 yaml-rust2.workspace = true
+# Addresses are read by the parser the HTTP client uses.
+url.workspace = true
 
 [dev-dependencies]
 

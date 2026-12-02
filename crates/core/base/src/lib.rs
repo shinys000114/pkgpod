@@ -4,6 +4,7 @@
 //! per-component schema migrations, content stores (blobs by sha256) and
 //! digests.
 
+pub mod addr;
 pub mod db;
 pub mod digest;
 pub mod percent;
