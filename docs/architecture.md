@@ -315,7 +315,12 @@ over HTTP/1: over HTTP/2 a refusal ends its own stream, the connection
 goes on, and it is answered at once. A 429 or a 503 sheds load: its
 body is not read, and its connection closes after it.
 Downloads served whole are counted by package, version and day
-(`serving/stats.rs`).
+(`serving/stats.rs`), named as they are served (a hosted file by its
+catalog row then, so one removed a moment later still counts). They
+wait in memory by repository id a few seconds and are then written
+with the repositories' names held, only for those still there: a
+deleted repository's, even one served as it was deleted, are dropped,
+never written for one made again under its name.
 Every answer's `Cache-Control` comes from its cache class
 (`pkgpod_proto::cache::Class`), picked where the answer is made:
 Stored (a stored version's file at a name: `no-cache`, revalidated by
