@@ -10,19 +10,27 @@
 //! dump's `blobs/` or the stores given, hard-linked or else copied (and
 //! hashed on the way). Trust rules, API tokens and proxies' upstream
 //! secrets are not taken in: they are made again, and the import says
-//! what to make. The storage `main`
+//! what to make.
+//!
+//! Every address the dump holds is read again first, as this pkgpod
+//! reads addresses: one it refuses stops the import before anything is
+//! written, naming each. The addresses taken in are a server admin's
+//! (who imports): trusted, and the repositories whose address is on an
+//! internal network are named. The storage `main`
 //! stays in the new data directory; other storages keep the dump's
 //! paths unless told otherwise, so a mirror's tree there is served as
 //! it is.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use pkgpod_base::Digest;
+use pkgpod_base::addr::{Address, Use};
 use pkgpod_base::store::Store;
 use pkgpod_engine::cache::{CacheKind, CacheRow, Stamped};
-use pkgpod_engine::{Entry, Kind, NewRepo};
+use pkgpod_engine::{Entry, Kind, NewRepo, Trust};
+use pkgpod_net::Reach;
 use rusqlite::Transaction;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -65,6 +73,11 @@ pub struct ImportReport {
     pub failed: Vec<(String, String)>,
     /// What to make again by hand.
     pub remake: Vec<String>,
+    /// Repositories taken in whose address (a mirror's source, a
+    /// proxy's upstream) is, or resolves to, one on an internal network
+    /// that `upstream_allow` does not list: `repo: setting address`.
+    /// Fetched from as a server admin's address, which they all are.
+    pub internal: Vec<String>,
     /// What the check after the import found.
     pub problems: Vec<String>,
     pub warnings: Vec<String>,
@@ -221,6 +234,18 @@ pub fn import(
     }
     let made_by = text(&dump, "made_by")?.to_string();
     let server = read_json(&from.join("server.json"))?;
+    let mut repos = Vec::new();
+    for name in rows(&dump, "repos") {
+        let name = name
+            .as_str()
+            .ok_or_else(|| Error::Invalid("dump: a repository's name is not text".into()))?;
+        pkgpod_engine::check_name("repository", name)?;
+        let r = read_json(&from.join("repos").join(name).join("repo.json"))?;
+        repos.push((name.to_string(), r));
+    }
+    repos.sort_by_key(|(_, r)| r["kind"] == "group");
+    // Before anything is written.
+    let addrs = readdress(app, &server, &repos)?;
 
     // Storages: main is the new data directory's; the others where the
     // dump has them, unless they were inside the old data directory.
@@ -337,11 +362,15 @@ pub fn import(
             )?;
         }
         for w in rows(&server, "webhooks") {
+            let mut w = w.clone();
+            if let Some(url) = w.get("name").and_then(|n| addrs.hooks.get(n.as_str()?)) {
+                w["url"] = Value::String(url.clone());
+            }
             insert(
                 tx,
                 "webhooks",
                 &["name", "url", "kind", "secret", "events", "repos", "active", "created"],
-                w,
+                &w,
             )?;
         }
         for h in rows(&server, "host_pages") {
@@ -397,6 +426,8 @@ pub fn import(
         }
         Ok::<_, Error>(())
     })?;
+    // Fetches go by what fetches may reach as taken in.
+    app.egress_changed()?;
     for n in unknown {
         rep.warnings.push(format!(
             "setting {n} is not one this pkgpod knows: left out"
@@ -443,16 +474,6 @@ pub fn import(
     ));
 
     // Repositories, groups after their members.
-    let mut repos = Vec::new();
-    for name in rows(&dump, "repos") {
-        let name = name
-            .as_str()
-            .ok_or_else(|| Error::Invalid("dump: a repository's name is not text".into()))?;
-        pkgpod_engine::check_name("repository", name)?;
-        let r = read_json(&from.join("repos").join(name).join("repo.json"))?;
-        repos.push((name.to_string(), r));
-    }
-    repos.sort_by_key(|(_, r)| r["kind"] == "group");
     let mut sources = vec![Store::new(from.join("blobs"))];
     sources.extend(opt.blobs_from.iter().map(Store::new));
     sources.retain(|s| s.root().is_dir());
@@ -474,6 +495,13 @@ pub fn import(
         }
     }
 
+    match internal(app, &addrs.fetched, &rep.repos) {
+        Ok(v) => rep.internal = v,
+        Err(e) => rep
+            .warnings
+            .push(format!("which addresses are on an internal network: {e}")),
+    }
+
     let check = app.engine.check(false)?;
     let more = check.more();
     rep.problems = check.problems;
@@ -481,6 +509,105 @@ pub fn import(
         rep.problems.push(format!("... and {more} more problems"));
     }
     Ok(rep)
+}
+
+/// The addresses of a dump, read again as this pkgpod reads them.
+struct Readdressed {
+    /// Each repository's address it fetches from (a mirror's source, a
+    /// proxy's upstream): the repository, the setting, the address.
+    fetched: Vec<(String, &'static str, Address)>,
+    /// Each webhook's URL in its normal form, by the hook's name.
+    hooks: HashMap<String, String>,
+}
+
+/// Reads every address of the dump again, as this pkgpod reads them:
+/// each repository's address settings (for its format and kind; one
+/// whose format or kind this pkgpod does not know is left to fail on
+/// its own) and each webhook's URL. Refused, when one is, naming each
+/// (never with more of the text than the parser's words quote).
+fn readdress(app: &App, server: &Value, repos: &[(String, Value)]) -> Result<Readdressed> {
+    let mut out = Readdressed {
+        fetched: Vec::new(),
+        hooks: HashMap::new(),
+    };
+    let mut refused = Vec::new();
+    for (name, r) in repos {
+        let kind = match r.get("kind").and_then(Value::as_str).map(Kind::parse) {
+            Some(Ok(k)) => k,
+            _ => continue,
+        };
+        let format = r.get("format").and_then(Value::as_str).unwrap_or("");
+        let Ok(fields) = app.engine.fields(format, kind) else {
+            continue;
+        };
+        let fetched = crate::serving::address_setting(kind);
+        for f in &fields {
+            let Some(u) = f.addr else {
+                continue;
+            };
+            let texts: Vec<&str> = match r["settings"].get(f.name) {
+                Some(Value::String(t)) => vec![t],
+                Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            for t in texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+                match Address::parse(t, u) {
+                    Ok(a) if fetched == Some(f.name) => {
+                        out.fetched.push((name.clone(), f.name, a));
+                    }
+                    Ok(_) => {}
+                    Err(e) => refused.push(format!("{name}: setting {}: {e}", f.name)),
+                }
+            }
+        }
+    }
+    for w in rows(server, "webhooks") {
+        let name = w.get("name").and_then(Value::as_str).unwrap_or("");
+        let url = w.get("url").and_then(Value::as_str).unwrap_or("");
+        match Address::parse(url.trim(), Use::Webhook) {
+            Ok(a) => {
+                out.hooks.insert(name.to_string(), a.to_string());
+            }
+            Err(e) => refused.push(format!("webhook {name}: {e}")),
+        }
+    }
+    if !refused.is_empty() {
+        return Err(Error::Invalid(format!(
+            "{} address(es) of the dump are not ones this pkgpod takes; correct them in the dump and import again:\n  {}",
+            refused.len(),
+            refused.join("\n  ")
+        )));
+    }
+    Ok(out)
+}
+
+/// Of `fetched`, the addresses of repositories taken in (`taken`)
+/// whose host is, or resolves only to, addresses an address anyone may
+/// set does not reach (public ones and what `upstream_allow` lists):
+/// `repo: setting address`. A name that does not resolve here is not
+/// named.
+fn internal(
+    app: &App,
+    fetched: &[(String, &'static str, Address)],
+    taken: &[RepoReport],
+) -> std::result::Result<Vec<String>, String> {
+    let egress = app.egress();
+    let checks = async {
+        let mut out = Vec::new();
+        for (repo, key, addr) in fetched {
+            if !taken.iter().any(|t| t.name == *repo) {
+                continue;
+            }
+            let Some(host) = crate::api::trust::host_of(addr) else {
+                continue;
+            };
+            if egress.check(&host, Reach::Public).await.is_err() {
+                out.push(format!("{repo}: {key} {addr}"));
+            }
+        }
+        out
+    };
+    crate::jobs::block_on(checks)
 }
 
 /// The commands that set repository `name`'s upstream secrets again,
@@ -561,7 +688,8 @@ fn import_repo(
     // kept by the name first): the data is new, and what the dump keeps
     // by this name, taken in above (grants, a badge token, downloads),
     // is this repository's.
-    let info = app.engine.create_repo(
+    // Its addresses as a server admin's, who imports it.
+    let info = app.engine.create_repo_as(
         NewRepo {
             name: name.into(),
             format: text(r, "format")?.into(),
@@ -570,12 +698,10 @@ fn import_repo(
             settings: r.get("settings").cloned().unwrap_or(Value::Null),
         },
         "import",
+        Trust::Admin,
     )?;
     if let Some(t) = r.get("created").and_then(Value::as_i64) {
         app.engine.set_created(name, t)?;
-    }
-    if r.get("addr_trusted").and_then(Value::as_bool) == Some(true) {
-        app.engine.set_addr_trusted(name, true)?;
     }
     // Before the cache rows, which were fetched under it.
     if let Some(g) = r.get("upstream_gen").and_then(Value::as_i64) {
@@ -1088,5 +1214,112 @@ mod tests {
         assert_eq!((prox.cache_rows, prox.cache_skipped), (1, 1));
         assert!(rep.problems.is_empty(), "{:?}", rep.problems);
         assert!(slow.join("store").is_dir());
+    }
+
+    /// Every address a dump takes in is a server admin's: trusted, as
+    /// set in the dump or not, and in its normal form (a webhook's too).
+    /// The repositories fetching from an internal network that
+    /// upstream_allow does not list are named.
+    #[test]
+    fn import_addr_dump_addresses_are_trusted_and_internal_ones_named() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
+        // Set by others than a server admin: not trusted there.
+        for (name, source) in [
+            ("inside", "rsync://127.0.0.1/up/"),
+            ("listed", "http://10.20.0.5/files/"),
+        ] {
+            let n = NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind: Kind::Mirror,
+                storage: None,
+                settings: json!({ "source": source }),
+            };
+            old.engine.create_repo(n, "test").unwrap();
+        }
+        old.db
+            .write(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO webhooks (name, url, kind, secret, events, repos, active, created)
+                       VALUES ('loud', 'HTTPS://Hooks.Example.invalid:443/y', 'json', '', '*', '*', 1, 2);",
+                )
+            })
+            .unwrap();
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        let new = open(&d.path().join("new"));
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        for r in new.engine.repos().unwrap() {
+            assert!(new.engine.addr_trusted(r.id).unwrap(), "{}", r.name);
+        }
+        assert_eq!(
+            rep.internal,
+            [
+                "inside: source rsync://127.0.0.1/up/",
+                "prox: upstream http://127.0.0.1:10/"
+            ]
+        );
+        let url: String = new
+            .db
+            .read(|c| {
+                c.query_row("SELECT url FROM webhooks WHERE name = 'loud'", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(url, "https://hooks.example.invalid/y");
+    }
+
+    /// An address of a dump this pkgpod refuses stops the import before
+    /// anything is written, and every one is named, never with what may
+    /// be a secret.
+    #[test]
+    fn import_addr_dump_with_a_refused_address_is_not_taken_in() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        let edit = |p: &Path, f: &dyn Fn(&mut Value)| {
+            let mut v = json_file(p);
+            f(&mut v);
+            std::fs::write(p, serde_json::to_vec(&v).unwrap()).unwrap();
+        };
+        edit(&dump.join("repos/prox/repo.json"), &|v| {
+            v["settings"]["upstream"] = json!("https://u:a/secret@127.0.0.1:10/");
+        });
+        edit(&dump.join("repos/tree/repo.json"), &|v| {
+            v["settings"]["urls"] = json!([
+                "https://pkgs.example.invalid/x/",
+                "ftp://pkgs.example.invalid/"
+            ]);
+        });
+        edit(&dump.join("server.json"), &|v| {
+            v["webhooks"][0]["url"] = json!("https://hooks.example.invalid/a/../b");
+        });
+        let new = open(&d.path().join("new"));
+        let e = import(&new, &dump, &ImportOptions::default(), &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("3 address(es) of the dump"), "{e}");
+        for said in [
+            "\n  prox: setting upstream: an address takes no user or password",
+            "\n  tree: setting urls: \"ftp://pkgs.example.invalid/\": ",
+            "\n  webhook hook: \"https://hooks.example.invalid/a/../b\": ",
+        ] {
+            assert!(e.contains(said), "{said:?} in {e}");
+        }
+        assert!(!e.contains("secret"), "{e}");
+        assert!(new.engine.repos().unwrap().is_empty());
+        let storages = new.engine.storages().unwrap();
+        assert!(storages.iter().all(|(n, _)| n != "slow"), "{storages:?}");
+        assert_eq!(new.auth.users().unwrap().len(), 1);
     }
 }

@@ -808,6 +808,9 @@ fn import(
         }
         println!("{line}");
     }
+    for l in &rep.internal {
+        println!("on an internal network, trusted as imported: {l}");
+    }
     for (n, why) in &rep.failed {
         println!("not taken in: {n}: {why}");
     }

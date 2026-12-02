@@ -913,8 +913,8 @@ impl Fetching {
     }
 }
 
-/// Waits for `f` on a job's thread, which is outside tokio.
-fn block_on<F: std::future::Future>(f: F) -> std::result::Result<F::Output, String> {
+/// Waits for `f` on a job's thread, or another outside tokio.
+pub(crate) fn block_on<F: std::future::Future>(f: F) -> std::result::Result<F::Output, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

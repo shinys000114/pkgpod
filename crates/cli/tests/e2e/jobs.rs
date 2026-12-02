@@ -2194,6 +2194,50 @@ fn secret_kept_across_a_backup_and_restore() {
     assert!(!d3.join("secrets.key").exists());
 }
 
+/// A dump's addresses are read again as it is taken in: each is a
+/// server admin's then (trusted, whoever set it), and the repositories
+/// that fetch from an internal network are named. One address this
+/// pkgpod refuses stops the import before any repository is made.
+#[test]
+fn import_addr_dump_addresses_are_read_again() {
+    let mut s = Server::start_without_allow();
+    s.add_repo("px files proxy upstream=http://127.0.0.1:9/");
+    s.add_repo("m files mirror source=rsync://127.0.0.1:9/up/");
+    // As a repository's admin would have left it.
+    trusted(&s, "m", false);
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", dump.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    let (cfg2, d2, _) = elsewhere(&s, "taken");
+    let (ok, out) = admin_of(&cfg2, &["import", dump.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    for l in [
+        "m: source rsync://127.0.0.1:9/up/",
+        "px: upstream http://127.0.0.1:9/",
+    ] {
+        let said = format!("on an internal network, trusted as imported: {l}\n");
+        assert!(out.contains(&said), "{l}: {out}");
+    }
+    let count = |db: &Path, q: &str| -> i64 {
+        let c = rusqlite::Connection::open(db.join("pkgpod.db")).unwrap();
+        c.query_row(q, [], |r| r.get(0)).unwrap()
+    };
+    let untrusted = "SELECT count(*) FROM repos WHERE addr_trusted = 0";
+    assert_eq!(count(&d2, untrusted), 0);
+
+    let p = dump.join("repos/px/repo.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    v["settings"]["upstream"] = json!("http://127.0.0.1:9/a/../b/");
+    std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+    let (cfg3, d3, _) = elsewhere(&s, "refused");
+    let (ok, out) = admin_of(&cfg3, &["import", dump.to_str().unwrap()]);
+    let said = "\n  px: setting upstream: \"http://127.0.0.1:9/a/../b/\": the path may not hold";
+    assert!(!ok && out.contains(said), "{out}");
+    assert_eq!(count(&d3, "SELECT count(*) FROM repos"), 0);
+}
+
 /// A dump of one server taken in by a new one, on new data: the same
 /// repositories, served and signed as before; a storage elsewhere taken
 /// over where it is, main's blobs taken from the old store.
