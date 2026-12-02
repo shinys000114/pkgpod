@@ -832,9 +832,10 @@ pkgpod webhook remove audit
 The event's fields: `event`, `repo`, `time`, and for a version
 `format`, `version`, `summary`, `actor`; for a label `label`,
 `version`; for a job `job`, `kind`, `state`, `summary`. Events are taken
-from what the server records, so none is missed whatever caused it; a
-delivery that fails is tried again after 1, 5 and 30 minutes and 2
-hours, and deliveries are kept 30 days.
+from what the server records, so none is missed whatever caused it. A
+webhook is sent what happens from the second it is made on, never what
+happened before, however late the server reads it. A delivery that fails is tried again after 1, 5 and 30
+minutes and 2 hours, and deliveries are kept 30 days.
 
 ## Badges and status
 

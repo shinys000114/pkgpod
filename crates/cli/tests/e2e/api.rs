@@ -1229,6 +1229,12 @@ fn webhooks_and_trust_for_some_repositories() {
     for r in ["a", "b", "c"] {
         s.mkrepo(&format!("{r} -f files"));
     }
+    // The hooks are made a second later at least: what was made before
+    // (each repository's version 1) is sent to none.
+    let made = pkgpod_base_now();
+    while pkgpod_base_now() == made {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let (url, got) = receiver(std::sync::Arc::new(AtomicU16::new(200)));
     let console = Browser::admin(&s, "ops", "ops-password");
     // A webhook posted from the console, with `ticked` repositories, as
@@ -1262,9 +1268,7 @@ fn webhooks_and_trust_for_some_repositories() {
     }
     let t0 = Instant::now();
     loop {
-        // Each uploaded to (version 2). Whether its making (version 1),
-        // before the hooks were, is sent depends on whether the worker
-        // looked in between.
+        // Each uploaded to (version 2).
         let n = |p: &str| {
             let got = got.lock().unwrap();
             let to = got
@@ -1293,8 +1297,13 @@ fn webhooks_and_trust_for_some_repositories() {
         })
         .collect();
     to_two.sort();
-    to_two.dedup();
     assert_eq!(to_two, ["a", "b"]);
+    let before = got
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|g| g.2.contains("\"version\":1"));
+    assert!(!before, "{:?}", got.lock().unwrap());
     // The Server page fills the form from a name, ticks included.
     let pubs = console.page("/admin/server/publishing");
     assert!(

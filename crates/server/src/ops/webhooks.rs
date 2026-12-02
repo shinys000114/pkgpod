@@ -24,8 +24,9 @@
 //!
 //! Events are found by watching the database (versions, labels, ended
 //! jobs), so none is missed whatever made it; each becomes a delivery
-//! per hook, tried at once and again after 1, 5, 30 minutes and 2 hours
-//! when it fails; deliveries are kept 30 days.
+//! per hook that was there when it happened (from the second the hook
+//! was made on), tried at once and again after 1, 5, 30 minutes and 2
+//! hours when it fails; deliveries are kept 30 days.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -458,32 +459,37 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
     Ok(out)
 }
 
-/// Queues the events for the hooks that take them.
+/// Queues the events for the hooks that take them: a hook takes what
+/// happened from the second it was made on, never what happened before,
+/// however late the watch reads it.
 fn fan_out(app: &App, events: &[(String, Option<String>, Value)]) -> Result<usize> {
     if events.is_empty() {
         return Ok(0);
     }
-    let all: Vec<(i64, Vec<String>, Vec<String>)> = app.db.read(|c| {
-        let mut st = c.prepare("SELECT id, events, repos FROM webhooks WHERE active = 1")?;
+    let all: Vec<(i64, Vec<String>, Vec<String>, i64)> = app.db.read(|c| {
+        let mut st =
+            c.prepare("SELECT id, events, repos, created FROM webhooks WHERE active = 1")?;
         st.query_map([], |r| {
             Ok((
                 r.get(0)?,
                 serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
                 serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                r.get(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
     })?;
     let mut n = 0;
     for (kind, repo, payload) in events {
-        for (id, evs, repos) in &all {
+        let time = payload["time"].as_i64().unwrap_or(0);
+        for (id, evs, repos, created) in &all {
             // job-failed is a job too: a hook on job takes it.
             let wants = evs
                 .iter()
                 .any(|e| e == kind || (e == "job" && kind == "job-failed"));
             let here =
                 repos.is_empty() || repo.as_ref().is_some_and(|r| repos.iter().any(|x| x == r));
-            if wants && here {
+            if wants && here && time >= *created {
                 queue(app, *id, kind, payload)?;
                 n += 1;
             }
@@ -748,6 +754,63 @@ mod tests {
         let e = send(&c, url, "json", "", 1, "ping", &json!({})).await;
         let why = "169.254.169.254: an internal address is for server admins (or upstream_allow)";
         assert_eq!(e, Err((None, why.to_string())));
+    }
+
+    /// A webhook `name` of `kind` for `events`, of every repository.
+    fn hook(name: &str, kind: &str, events: &[&str]) -> Hook {
+        Hook {
+            name: name.into(),
+            url: "http://127.0.0.1:9/hook".into(),
+            kind: kind.into(),
+            secret: None,
+            has_secret: false,
+            events: events.iter().map(|e| e.to_string()).collect(),
+            repos: Vec::new(),
+            active: true,
+            created: 0,
+            last: None,
+        }
+    }
+
+    /// A hosted files repository `name`, made now (its version 1).
+    fn hosted(app: &App, name: &str) {
+        let n = pkgpod_engine::NewRepo {
+            name: name.into(),
+            format: "files".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        app.engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+    }
+
+    /// A hook takes what happened from the second it was made on: a
+    /// version of an earlier second the watch reads only after the hook
+    /// was made is sent to none.
+    #[test]
+    fn hooks_take_only_what_happened_after_they_were_made() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        assert!(scan(&app).unwrap().is_empty());
+        let h = put_hook(&app, hook("h", "json", &["version"])).unwrap();
+        hosted(&app, "old");
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE versions SET created = ?1
+                     WHERE repo = (SELECT id FROM repos WHERE name = 'old')",
+                    [h.created - 1],
+                )
+            })
+            .unwrap();
+        hosted(&app, "new");
+        let events = scan(&app).unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(fan_out(&app, &events).unwrap(), 1);
+        let sent = deliveries(&app, "h", 10).unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["payload"]["repo"], "new", "{sent:?}");
     }
 
     #[test]
