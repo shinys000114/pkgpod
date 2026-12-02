@@ -3469,4 +3469,42 @@ pub(crate) mod tests {
         }
         assert!(bad.is_empty(), "{bad:#?}");
     }
+
+    /// A prefetch whose proxy is deleted and made again under its name
+    /// once the caller is checked: its row, written as the fetch ends, is
+    /// not in the new proxy's Activity.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_proxys_prefetch_is_not_in_a_new_ones_activity() {
+        let (_d, app) = app();
+        let up = "http://127.0.0.1:9/";
+        proxy_repo(&app, "p", "files", up);
+        let ops = app.auth.create_user("ops", "ops-password", true).unwrap();
+        let again = Arc::new(Mutex::new(None));
+        let (a, g) = (app.clone(), again.clone());
+        *app.checked.lock().unwrap() = Some(Arc::new(move |repo: &str| {
+            let mut g = g.lock().unwrap();
+            if g.is_none() {
+                a.delete_repo(repo, "test", false).unwrap();
+                *g = Some(proxy_repo(&a, repo, "files", up));
+            }
+        }));
+        let res = crate::api::cache_change(
+            axum::extract::State(app.clone()),
+            crate::api::Who(crate::auth::Caller {
+                user: Some(ops),
+                scope: None,
+            }),
+            axum::extract::Path(("p".to_string(), "prefetch".to_string())),
+            axum::Json(crate::api::CacheReq { paths: vec![] }),
+        )
+        .await;
+        *app.checked.lock().unwrap() = None;
+        assert!(res.is_ok(), "{res:?}");
+        let again = again.lock().unwrap().clone().expect("p made again");
+        let shown = app.auth.audit_for("p", again.created, 50).unwrap();
+        assert!(
+            shown.iter().all(|r| r["action"] != "cache prefetch"),
+            "the deleted p's prefetch is in the new p's Activity: {shown:?}"
+        );
+    }
 }

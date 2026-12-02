@@ -809,7 +809,10 @@ pub(crate) struct CacheReq {
     pub(crate) paths: Vec<String>,
 }
 
-/// pin, unpin, evict or prefetch cache paths.
+/// pin, unpin, evict or prefetch cache paths. Its row is the proxy's
+/// checked, as every write's: written with the names held through a
+/// change of the cache, and while the proxy is there after a prefetch
+/// (which waits on the upstream, so holds no names).
 pub(crate) async fn cache_change(
     State(app): St,
     Who(c): Who,
@@ -818,8 +821,17 @@ pub(crate) async fn cache_change(
 ) -> Result<Json<Value>> {
     let (app2, c2, repo2) = (app.clone(), c.clone(), repo.clone());
     let r = blocking(&app, move |_| proxy_for(&app2, &c2, &repo2, Role::Write)).await?;
+    let (what, detail) = (format!("cache {action}"), req.paths.join(" "));
     let out = match action.as_str() {
-        "prefetch" => json!(crate::serving::proxy::prefetch(&app, &r, &req.paths).await?),
+        "prefetch" => {
+            let out = crate::serving::proxy::prefetch(&app, &r, &req.paths).await?;
+            blocking(&app, move |app| {
+                pkgpod_proto::host::Host::audit_in(app, c.name(), &what, &r, &detail);
+                Ok(())
+            })
+            .await?;
+            json!(out)
+        }
         "pin" | "unpin" | "evict" => {
             let (paths, a, c2) = (req.paths.clone(), action.clone(), c.clone());
             let n = blocking(&app, move |app| {
@@ -846,11 +858,13 @@ pub(crate) async fn cache_change(
                 } else {
                     paths
                 };
-                Ok(match a.as_str() {
+                let n = match a.as_str() {
                     "pin" => app.engine.cache_pin(&repo, &paths, true)?,
                     "unpin" => app.engine.cache_pin(&repo, &paths, false)?,
                     _ => app.engine.cache_evict(&repo, &paths)?,
-                })
+                };
+                app.auth.audit(c2.name(), &what, &repo, &detail);
+                Ok(n)
             })
             .await?;
             json!({"changed": n})
@@ -861,12 +875,6 @@ pub(crate) async fn cache_change(
             )));
         }
     };
-    app.auth.audit(
-        c.name(),
-        &format!("cache {action}"),
-        &r.name,
-        &req.paths.join(" "),
-    );
     Ok(Json(out))
 }
 
