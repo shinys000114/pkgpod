@@ -1517,3 +1517,60 @@ pub(crate) fn crate_publish_body(dir: &Path, name: &str, version: &str) -> Vec<u
     body.extend_from_slice(&krate);
     body
 }
+
+// ---- fixtures (lane b)
+
+impl Server {
+    /// Runs the CLI with `args`, split at spaces (no argument holds
+    /// one), and fails the test if it fails: its output.
+    #[track_caller]
+    pub(crate) fn pkgpod(&self, args: &str) -> String {
+        let a: Vec<&str> = args.split_whitespace().collect();
+        match self.cli(&a) {
+            Ok(out) => out,
+            Err(e) => panic!("pkgpod {args}: {e}"),
+        }
+    }
+
+    /// Makes a repository of `spec`: its name, its format, its kind
+    /// unless hosted, then its settings as KEY=VALUE, split at spaces.
+    #[track_caller]
+    pub(crate) fn add_repo(&self, spec: &str) {
+        self.add_repo_with(spec, &[]);
+    }
+
+    /// [`Server::add_repo`] with more settings, which may hold spaces.
+    #[track_caller]
+    pub(crate) fn add_repo_with(&self, spec: &str, settings: &[&str]) {
+        let mut words = spec.split_whitespace();
+        let (name, format) = (words.next().unwrap(), words.next().unwrap());
+        let mut a = vec!["repo", "create", name, "-f", format];
+        for w in words.chain(settings.iter().copied()) {
+            a.extend([if w.contains('=') { "-s" } else { "-k" }, w]);
+        }
+        if let Err(e) = self.cli(&a) {
+            panic!("repo create {spec}: {e}");
+        }
+    }
+
+    /// Adds user `name`, whose password is `{name}-password`, with each
+    /// (repository, role) of `grants`.
+    #[track_caller]
+    pub(crate) fn add_user(&self, name: &str, grants: &[(&str, &str)]) {
+        let pw = format!("{name}-password");
+        if let Err(e) = self.cli_in(&["user", "add", name, "--password-stdin"], &pw) {
+            panic!("user add {name}: {e}");
+        }
+        for (repo, role) in grants {
+            self.pkgpod(&format!("grant set {repo} user:{name} {role}"));
+        }
+    }
+
+    /// `pkgpod token create <spec>`: the token made.
+    #[track_caller]
+    pub(crate) fn add_token(&self, spec: &str) -> String {
+        self.pkgpod(&format!("token create {spec}"))
+            .trim()
+            .to_string()
+    }
+}
