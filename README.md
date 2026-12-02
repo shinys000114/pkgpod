@@ -83,16 +83,21 @@ Status: in development, nothing released.
   minutes; no secret is kept in the CI. The server hands out the
   `pkgpod` command (`/cli/install.sh`), and `action.yml` makes
   publishing one step of a workflow.
-- Webhooks: new versions, labels and ended jobs sent as JSON (signed
-  when the hook has a secret), a GitHub `repository_dispatch` or a
-  Slack line, with a delivery log and retries.
+- Webhooks: new versions, labels, ended jobs and a proxy's upstream
+  failing or back, sent as JSON (signed with the time sent, when the
+  hook has a secret), a GitHub `repository_dispatch`, a Slack line or
+  a body of your own (Discord, Mattermost, ntfy), with a delivery log
+  and retries.
 - Download statistics by package, version and day (`pkgpod downloads
   <repo>`), kept a year unless set otherwise; a status API, SVG badges
   for READMEs (`/.well-known/pkgpod/badges/<repo>/status.svg`; private
   repositories with a badge-only token) and `/metrics` for Prometheus.
-- Group repositories (files, npm, PyPI, Maven, Go, Cargo, OCI): one address
-  reading other repositories in order, the first that has a package
-  answering for it.
+- Group repositories (files, npm, PyPI, Maven, Go, Cargo, OCI): one
+  address reading your hosted repositories before proxies of public
+  registries, the first that has a package answering for it; a
+  package name you have published, or reserved, never comes from a
+  proxy, and a publish through the group goes to its deploy member
+  (not OCI's).
 - Cleanup rules (keep the newest N, pre-releases after N days, not
   downloaded for N days) for Debian, npm, Cargo, Helm and Go
   repositories, and for build directories in files repositories,
