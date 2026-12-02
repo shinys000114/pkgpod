@@ -391,17 +391,21 @@ impl App {
     /// at a time, so no delete of the name comes between the two, and
     /// its "repo create" audit row comes after every row of a deleted
     /// one's delete: its Activity begins there ([`auth::Auth::audit_for`]).
+    /// The addresses it fetches from are not trusted, as the engine
+    /// makes them; the API's create trusts a server admin's.
     pub fn create_repo(&self, n: pkgpod_engine::NewRepo, actor: &str) -> Result<RepoInfo> {
-        self.create_repo_checked(actor, |_| Ok(n))
+        self.create_repo_checked(actor, pkgpod_engine::Trust::Other, |_| Ok(n))
     }
 
     /// Makes the repository `make` checks and says ([`App::create_repo`]),
     /// `make` run with no repository made or deleted meanwhile: what it
     /// finds of others by their names (a group's members) holds for the
-    /// repository made.
+    /// repository made. The addresses it fetches from are trusted as
+    /// `trust` says.
     pub fn create_repo_checked(
         &self,
         actor: &str,
+        trust: pkgpod_engine::Trust,
         make: impl FnOnce(&App) -> Result<pkgpod_engine::NewRepo>,
     ) -> Result<RepoInfo> {
         let _one = self.names();
@@ -415,7 +419,7 @@ impl App {
             Err(pkgpod_engine::Error::NotFound(_)) => self.forget_name(&n.name, actor)?,
             Err(e) => return Err(e.into()),
         }
-        let r = self.engine.create_repo(n, actor)?;
+        let r = self.engine.create_repo_as(n, actor, trust)?;
         self.auth.audit(
             actor,
             "repo create",
@@ -1488,6 +1492,7 @@ mod tests {
         let dev = dev_on_hello(&app, auth::Role::Admin);
         let req = api::PatchReq {
             settings: json!({"visibility": "public"}),
+            trust_address: false,
         };
         let write = api::repo_patch(
             State(app.clone()),
@@ -1552,6 +1557,7 @@ mod tests {
             Path("g".into()),
             Json(api::PatchReq {
                 settings: json!({ "members": list }),
+                trust_address: false,
             }),
         )
     }

@@ -15,6 +15,7 @@
 //! changed meanwhile.
 
 pub mod openapi;
+pub(crate) mod trust;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,9 +27,8 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use pkgpod_base::addr::Address;
 use pkgpod_engine::tree::Entry;
-use pkgpod_engine::{Kind, NewRepo, Outcome, Plan, RepoInfo, Upload};
+use pkgpod_engine::{Kind, NewRepo, Outcome, Plan, RepoInfo, Trust, Upload};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -340,6 +340,10 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
     }
     if let Some(key) = crate::serving::address_setting(r.kind) {
         v["hidden"] = json!({ key: h.address });
+        // Shown with the address: whether a server admin set it last.
+        if !h.address {
+            v["address_trusted"] = json!(app.engine.addr_trusted(r.id).unwrap_or(false));
+        }
     }
     v
 }
@@ -611,8 +615,9 @@ pub(crate) async fn repo_create(
     app.require_admin(&c)?;
     blocking(&app, move |app| {
         // Checked as no repository is made or deleted: the members
-        // checked are the group's.
-        let r = app.create_repo_checked(c.name(), |app| {
+        // checked are the group's. Its addresses are a server admin's:
+        // trusted.
+        let r = app.create_repo_checked(c.name(), Trust::Admin, |app| {
             app.check_urls(&req.name, &req.settings)?;
             if req.kind == "group" {
                 // Every member is added at create.
@@ -1038,7 +1043,16 @@ pub(crate) async fn settings_patch(
 
 #[derive(Deserialize)]
 pub(crate) struct PatchReq {
+    #[serde(default = "no_settings")]
     pub(crate) settings: Value,
+    /// A server admin trusts the address the repository fetches from as
+    /// it is (a mirror's source, a proxy's upstream), whoever set it.
+    #[serde(default)]
+    pub(crate) trust_address: bool,
+}
+
+fn no_settings() -> Value {
+    json!({})
 }
 
 pub(crate) async fn repo_patch(
@@ -1047,13 +1061,16 @@ pub(crate) async fn repo_patch(
     Path(repo): Path<String>,
     Json(req): Json<PatchReq>,
 ) -> Result<Json<Value>> {
+    // The address one not a server admin sets, checked before anything
+    // is held (a name may take long to resolve).
+    let reached = trust::reach_of_patch(&app, &c, &repo, &req.settings).await?;
     blocking(&app, move |app| {
         // Through the change, its republish and its audit row: they are
         // the repository's checked, and so are the members checked.
         let _held = app.hold_names();
         // Before anything the change is computed from is read.
         let _settings = app.hold_settings(&repo);
-        patch_held(app, &c, &repo, req)
+        patch_held(app, &c, &repo, req, reached.as_deref())
     })
     .await
 }
@@ -1062,8 +1079,16 @@ pub(crate) async fn repo_patch(
 /// and `repo`'s settings held by the caller ([`App::hold_names`], then
 /// [`App::hold_settings`]), from before it read anything the change is
 /// computed from: what is stored is read again here, and the change
-/// written, with no other change of them in between.
-pub(crate) fn patch_held(app: &App, c: &Caller, repo: &str, req: PatchReq) -> Result<Json<Value>> {
+/// written, with no other change of them in between. An address it
+/// fetches from that `c`, not a server admin, changes is to be the one
+/// checked before (`reached`, [`trust::reach_of_patch`]).
+pub(crate) fn patch_held(
+    app: &App,
+    c: &Caller,
+    repo: &str,
+    req: PatchReq,
+    reached: Option<&str>,
+) -> Result<Json<Value>> {
     // A member's admin may take it out of a group whose admin it is
     // not (group::leaving); any other change by one who is not the
     // repository's admin is refused as it was.
@@ -1072,9 +1097,32 @@ pub(crate) fn patch_held(app: &App, c: &Caller, repo: &str, req: PatchReq) -> Re
         Err(e) => {
             let (g, settings) =
                 crate::serving::group::leaving(app, c, repo, &req.settings).ok_or(e)?;
-            (g, PatchReq { settings }, true)
+            let trust_address = req.trust_address;
+            (
+                g,
+                PatchReq {
+                    settings,
+                    trust_address,
+                },
+                true,
+            )
         }
     };
+    // Where it fetches from, if anywhere.
+    let address = crate::serving::address_setting(r0.kind);
+    if req.trust_address {
+        if !c.is_admin() {
+            return Err(Error::Forbidden(
+                "trusting an address is for server admins".into(),
+            ));
+        }
+        if address.is_none() {
+            return Err(Error::Invalid(format!(
+                "trust_address: a {} repository fetches from no address",
+                r0.kind.as_str()
+            )));
+        }
+    }
     // Addresses decide which repository a request reaches, so one
     // could take over another's paths: server admins set them. The
     // ones it has may come back as they are (the console sends every
@@ -1101,14 +1149,12 @@ pub(crate) fn patch_held(app: &App, c: &Caller, repo: &str, req: PatchReq) -> Re
     // The settings as they would be, their addresses parsed as they
     // would be kept: what is checked is what is used.
     let merged = pkgpod_engine::settings::merge(&r0.settings, &req.settings);
-    let (_, addrs) = app.engine.read_settings(&r0.format, r0.kind, &merged)?;
-    if req.settings.get("source").is_some()
-        && matches!(addrs.get("source"), Some(Address::Local(_)))
-        && !c.is_admin()
-    {
-        return Err(Error::Forbidden(
-            "a source on the server's own disk is for server admins".into(),
-        ));
+    let (next, addrs) = app.engine.read_settings(&r0.format, r0.kind, &merged)?;
+    // An address it fetches from sent back as it is (the console sends
+    // every field) keeps its trust and is not checked again; one
+    // changed is trusted as who changed it is.
+    if let Some(key) = address.filter(|k| next.get(*k) != r0.settings.get(*k)) {
+        trust::checked_change(c, key, addrs.get(key), reached)?;
     }
     if r0.kind == Kind::Group {
         // Checked where the change adds members (the console sends
@@ -1125,14 +1171,21 @@ pub(crate) fn patch_held(app: &App, c: &Caller, repo: &str, req: PatchReq) -> Re
     if r0.kind == Kind::Proxy {
         crate::serving::proxy::check_settings(&r0.format, addrs.get("upstream"))?;
     }
+    let trust = match (req.trust_address, c.is_admin()) {
+        (true, _) => Trust::Set(true),
+        (false, true) => Trust::Admin,
+        (false, false) => Trust::Other,
+    };
+    let was_trusted = app.engine.addr_trusted(r0.id)?;
     #[cfg(test)]
     app.before_settings_write(repo);
-    let mut r = app.engine.update_settings(repo, &req.settings)?;
+    let mut r = app.engine.update_settings_as(repo, &req.settings, trust)?;
     // Settings may change what is published (Release fields, key);
     // a republish that fails takes the change back.
     if r.kind.versioned() && r.settings != r0.settings {
         if let Err(e) = app.engine.republish(repo, c.name()) {
-            app.engine.update_settings(repo, &r0.settings)?;
+            app.engine
+                .update_settings_as(repo, &r0.settings, Trust::Set(was_trusted))?;
             return Err(e.into());
         }
         // The reply names the version the republish made.
@@ -1145,10 +1198,18 @@ pub(crate) fn patch_held(app: &App, c: &Caller, repo: &str, req: PatchReq) -> Re
     if r.kind == Kind::Proxy && r.setting_str("upstream") != r0.setting_str("upstream") {
         evicted = crate::serving::proxy::forget_all(app, repo)?;
     }
-    if r.settings != r0.settings {
+    let trusted = app.engine.addr_trusted(r.id)?;
+    if r.settings != r0.settings || trusted != was_trusted {
         let mut detail = req.settings.to_string();
         if evicted > 0 {
             detail.push_str(&format!("; {evicted} cached paths forgotten"));
+        }
+        if trusted != was_trusted {
+            detail.push_str(if trusted {
+                "; address trusted"
+            } else {
+                "; address no longer trusted"
+            });
         }
         app.auth.audit(c.name(), "repo settings", repo, &detail);
     }

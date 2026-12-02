@@ -661,7 +661,10 @@ pub(crate) async fn settings_save(
         State(app.clone()),
         v.who(),
         Path(repo.clone()),
-        Json(api::PatchReq { settings }),
+        Json(api::PatchReq {
+            settings,
+            trust_address: false,
+        }),
     )
     .await
     {
@@ -794,6 +797,7 @@ mod tests {
                 Path(repo.to_string()),
                 Json(api::PatchReq {
                     settings: json!({"layout": {}}),
+                    trust_address: false,
                 }),
             )
         };

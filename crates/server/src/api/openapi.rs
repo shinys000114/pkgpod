@@ -215,6 +215,10 @@ fn schemas() -> Value {
                         json!({"type": "integer", "description": "A proxy's upstream changed: the cached paths it forgot."}),
                     ),
                     (
+                        "address_trusted",
+                        json!({"type": "boolean", "description": "A proxy's or a mirror's, to a caller who may see its address: whether a server admin set the address last (or trusted it with trust_address), so its host may be on an internal network. One anyone else set may reach public addresses and what the server's upstream_allow lists."}),
+                    ),
+                    (
                         "hidden",
                         json!({"type": "object", "description": "What settings leave out, as the caller may not see it: a group's members (how many settings.members leaves out), a proxy's upstream, a mirror's source (whether left out, for a caller who may not write it).", "properties": {"members": integer(), "upstream": boolean(), "source": boolean()}}),
                     ),
@@ -1202,11 +1206,17 @@ fn schemas() -> Value {
             "RepoPatch",
             object(
                 "",
-                vec![(
-                    "settings",
-                    json!({"type": "object", "description": "Settings to change; others stay.", "properties": {"visibility": visibility("Who may read it without a grant; a group no more open than any member it lists.")}}),
-                )],
-                &["settings"],
+                vec![
+                    (
+                        "settings",
+                        json!({"type": "object", "description": "Settings to change; others stay (default: none).", "properties": {"visibility": visibility("Who may read it without a grant; a group no more open than any member it lists.")}}),
+                    ),
+                    (
+                        "trust_address",
+                        json!({"type": "boolean", "default": false, "description": "Server admins: trust the address it fetches from (a mirror's source, a proxy's upstream) as it is, whoever set it."}),
+                    ),
+                ],
+                &[],
             ),
         ),
         (
@@ -1577,12 +1587,12 @@ fn ops() -> Vec<Op> {
             .reply(200, "The formats compiled in.", array(sref("Format"))),
         op("get", "/api/v1/repos", "repos", "Repositories the caller may read.")
             .reply(200, "The repositories.", array(sref("Repo"))),
-        op("post", "/api/v1/repos", "repo_create", "Create a repository {name, format, kind, storage?, settings?} (server admin).")
+        op("post", "/api/v1/repos", "repo_create", "Create a repository {name, format, kind, storage?, settings?} (server admin; the address it fetches from, a server admin's, is trusted).")
             .body("RepoCreate")
             .reply(201, "The new repository.", sref("Repo")),
         op("get", "/api/v1/repos/{repo}", "repo_get", "A repository.")
             .reply(200, "The repository.", sref("Repo")),
-        op("patch", "/api/v1/repos/{repo}", "repo_patch", "Change settings {settings} (repository admin; its addresses, urls, server admins only; at a group, a member's admin may take that member out by sending members alone: those of the group's it may read by itself, in order, less that member; a token limited to some repositories must name the group too); republishes. A proxy given another upstream forgets what it cached (evicted).")
+        op("patch", "/api/v1/repos/{repo}", "repo_patch", "Change settings {settings?, trust_address?} (repository admin; its addresses, urls, server admins only; at a group, a member's admin may take that member out by sending members alone: those of the group's it may read by itself, in order, less that member; a token limited to some repositories must name the group too); republishes. A proxy given another upstream forgets what it cached (evicted). A mirror's source or a proxy's upstream is trusted as who changes it is (address_trusted): a server admin's may be on an internal network; anyone else's is refused (403) if its host is, or resolves only to, an address other than a public one or one upstream_allow lists. One sent back as it is keeps its trust. trust_address: true (server admins) trusts it as it is.")
             .body("RepoPatch")
             .reply(200, "The repository as changed; to a member's admin who took it out of a group it may not read, the group's name, format and kind alone.", json!({"anyOf": [
                 sref("Repo"),

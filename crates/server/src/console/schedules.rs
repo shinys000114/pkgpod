@@ -208,6 +208,7 @@ pub(crate) async fn schedule_set(
         Path(repo),
         Json(api::PatchReq {
             settings: json!({ "schedule": expr }),
+            trust_address: false,
         }),
     )
     .await
