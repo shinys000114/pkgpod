@@ -1039,13 +1039,27 @@ impl Auth {
 
     // ---- audit ----
 
+    /// Writes an audit row: `actor` did `action` to `target`. A row the
+    /// database does not take (busy, disk full) is in the server's log
+    /// instead, as one of a deleted repository's is
+    /// ([`pkgpod_proto::host::Host::audit_in`]): no action goes
+    /// unrecorded, and what was done is neither undone nor refused.
     pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &str) {
-        let _ = self.db.write(|tx| {
+        let wrote = self.db.write(|tx| {
             tx.execute(
                 "INSERT INTO audit (time, actor, action, target, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![now(), actor, action, target, detail],
             )
         });
+        if let Err(e) = wrote {
+            // An empty target (the server's) or detail leaves no gap.
+            let sp = |s: &str| if s.is_empty() { "" } else { " " };
+            tracing::warn!(
+                "not in the audit log: {actor} {action}{}{target}: {detail}{}({e})",
+                sp(target),
+                sp(detail)
+            );
+        }
     }
 
     /// The server's audit log, newest first.
@@ -1363,5 +1377,39 @@ mod tests {
         assert_eq!(rows(), ["api, 19 times, tokens"]);
         assert!(a.token_at("pkgpod_not-a-token", "serving").is_none());
         assert_eq!(rows(), ["serving, 1 time, tokens", "api, 19 times, tokens"]);
+    }
+
+    /// An audit row the database does not take (busy, disk full) is in
+    /// the server's log instead, with what was done, by whom, to what,
+    /// and why it was not written: no action goes unrecorded.
+    #[test]
+    fn a_row_an_audit_write_fails_on_is_logged() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let (_d, a) = auth();
+        a.db.write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER no_room BEFORE INSERT ON audit
+                 BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+            )
+        })
+        .unwrap();
+        let w = crate::serving::proxy::tests::Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        // Tracing keeps a callsite's interest from its first use: used
+        // once, then its interest made again here, it is logged.
+        a.audit("dev", "upload", "hello", "hello-1.0.0.txt");
+        tracing::callsite::rebuild_interest_cache();
+        w.0.lock().unwrap().clear();
+        a.audit("dev", "upload", "hello", "hello-1.0.0.txt");
+        a.audit("admin", "settings", "", "");
+        assert_eq!(
+            *w.0.lock().unwrap(),
+            [
+                "not in the audit log: dev upload hello: hello-1.0.0.txt (database or disk is full)",
+                "not in the audit log: admin settings: (database or disk is full)",
+            ],
+            "a row not written is logged"
+        );
+        assert!(a.audit_log(10).unwrap().is_empty());
     }
 }
