@@ -164,7 +164,9 @@ manifest is kept; it names no registry address (the server's log has
 it and why). What the proxy fetched but could not store is the
 server's failure: 500, or 507 when its disk is full. A reference that
 is neither a tag nor a `sha256:` digest is answered 400 and never sent
-upstream.
+upstream. A manifest is read up to 4 MiB, and the token a registry
+hands out (an import's too) from a reply of up to 64 KiB: what is
+larger is read no further, and is a failure (502).
 
 ## Groups
 

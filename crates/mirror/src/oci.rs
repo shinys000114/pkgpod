@@ -26,6 +26,12 @@ application/vnd.oci.image.manifest.v1+json, \
 application/vnd.docker.distribution.manifest.list.v2+json, \
 application/vnd.docker.distribution.manifest.v2+json";
 
+/// Largest manifest read: as large as pkgpod takes one pushed.
+pub const MAX_MANIFEST: u64 = 4 << 20;
+
+/// Largest token reply read: a token, and a few words about it.
+pub const MAX_TOKEN_REPLY: u64 = 64 << 10;
+
 /// An image reference split: registry base URL, name, tag or digest.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageRef {
@@ -290,7 +296,9 @@ impl Registry {
         if !r.status().is_success() {
             return Err(self.refused("token", r));
         }
-        let v: serde_json::Value = r.json().map_err(|e| unusable(e.to_string()))?;
+        let body = read_up_to(r, MAX_TOKEN_REPLY, "token")?;
+        let v: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|e| unusable(e.to_string()))?;
         let tok = v["token"]
             .as_str()
             .or_else(|| v["access_token"].as_str())
@@ -391,14 +399,10 @@ impl Registry {
             .unwrap_or("")
             .trim()
             .to_string();
-        let mut body = Vec::new();
-        if let Err(e) = resp.take(4 << 20 | 1).read_to_end(&mut body) {
-            return Asked::Failed(Fault::Unanswered(format!("{url}: {e}")));
-        }
-        if body.len() > 4 << 20 {
-            let e = format!("{url}: the manifest is larger than 4 MiB");
-            return Asked::Failed(Fault::Unusable(e));
-        }
+        let body = match read_up_to(resp, MAX_MANIFEST, &url) {
+            Ok(body) => body,
+            Err(lack) => return lack.into(),
+        };
         let digest = format!(
             "sha256:{}",
             pkgpod_base::digest::hex(&sha2::Sha256::digest(&body))
@@ -444,6 +448,24 @@ impl Registry {
             n += k as u64;
         }
     }
+}
+
+/// `resp`'s body (of what `what` names), at most `max` bytes: one its
+/// length says is larger is not read, and one that comes larger is read
+/// no further.
+fn read_up_to(resp: Response, max: u64, what: &str) -> Result<Vec<u8>, Lack> {
+    let large = || Lack::Failed(Fault::Unusable(format!("{what}: larger than {max} bytes")));
+    if resp.content_length().is_some_and(|n| n > max) {
+        return Err(large());
+    }
+    let mut body = Vec::new();
+    if let Err(e) = resp.take(max + 1).read_to_end(&mut body) {
+        return Err(Lack::Failed(Fault::Unanswered(format!("{what}: {e}"))));
+    }
+    if body.len() as u64 > max {
+        return Err(large());
+    }
+    Ok(body)
 }
 
 /// `r`, to be done by `until` (its body read too) if given.
@@ -537,6 +559,127 @@ mod tests {
             assert!(
                 matches!(got, Ok(Asked::Failed(Fault::Unanswered(_)))),
                 "{name}: {got:?}"
+            );
+        }
+    }
+
+    /// A stand-in registry at the base URL returned: `answer` gives a
+    /// request's path and Authorization its reply, whole; the
+    /// connection is closed after it.
+    fn stand_in(answer: impl Fn(&str, &str) -> Vec<u8> + Send + Sync + 'static) -> String {
+        use std::io::BufRead;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let answer = std::sync::Arc::new(answer);
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let answer = answer.clone();
+                std::thread::spawn(move || {
+                    let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                    let mut line = String::new();
+                    let _ = r.read_line(&mut line);
+                    let mut auth = String::new();
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':')
+                            && k.eq_ignore_ascii_case("authorization")
+                        {
+                            auth = v.trim().to_string();
+                        }
+                    }
+                    let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let _ = c.write_all(&answer(&path, &auth));
+                });
+            }
+        });
+        base
+    }
+
+    /// A reply of `head` (its status and header lines) and `body`, its
+    /// length said (`Some`, what it says) or not.
+    fn reply(head: &str, body: &[u8], said: Option<u64>) -> Vec<u8> {
+        let len = said.map_or(String::new(), |n| format!("Content-Length: {n}\r\n"));
+        let mut out = format!("HTTP/1.1 {head}\r\n{len}Connection: close\r\n\r\n").into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// The image `name`/app's manifest `1` at registry `up`, asked for.
+    fn ask(reg: &Registry, up: &str, name: &str) -> Asked<(Vec<u8>, String, String)> {
+        let r = parse_ref(up, &format!("{name}/app:1")).unwrap();
+        reg.ask_manifest(&r, "1", Some(Duration::from_secs(20)))
+    }
+
+    /// A token reply is read up to 64 KiB: one larger is not used, nor
+    /// read further, nor read at all where its length says so, and the
+    /// manifest it was for is a failure (not that it is not there). One
+    /// of 64 KiB is used.
+    #[test]
+    fn caps_a_token_reply_past_64_kib_is_not_read() {
+        let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let b2 = base.clone();
+        let up = stand_in(move |path, auth| {
+            if let Some(rest) = path.strip_prefix("/token/") {
+                let mut tok = br#"{"token":"T"}"#.to_vec();
+                let max = MAX_TOKEN_REPLY as usize;
+                return match rest.split('?').next().unwrap_or("") {
+                    "fit" => {
+                        tok.resize(max, b' ');
+                        reply("200 OK", &tok, None)
+                    }
+                    "big" => {
+                        tok.resize(max + 1, b' ');
+                        reply("200 OK", &tok, None)
+                    }
+                    _ => reply("200 OK", &tok, Some(MAX_TOKEN_REPLY + 1)),
+                };
+            }
+            if auth == "Bearer T" {
+                return reply("200 OK", b"{}", Some(2));
+            }
+            let n = path.trim_start_matches("/v2/").split('/').next().unwrap();
+            let realm = format!("{}/token/{n}", b2.get().unwrap());
+            let head = format!("401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{realm}\"");
+            reply(&head, b"", Some(0))
+        });
+        base.set(up.clone()).unwrap();
+        let reg = Registry::new(None).unwrap();
+        assert!(matches!(ask(&reg, &up, "fit"), Asked::Found(_)));
+        for n in ["big", "said"] {
+            let got = ask(&reg, &up, n);
+            assert!(
+                matches!(got, Asked::Failed(Fault::Unusable(_))),
+                "{n}: {got:?}"
+            );
+        }
+    }
+
+    /// A manifest is read up to 4 MiB: one larger is a failure, read no
+    /// further, nor read at all where its length says so. One of 4 MiB
+    /// is had.
+    #[test]
+    fn caps_a_manifest_past_4_mib_is_not_read() {
+        let up = stand_in(|path, _| {
+            let max = MAX_MANIFEST as usize;
+            match path.trim_start_matches("/v2/").split('/').next() {
+                Some("fit") => reply("200 OK", &vec![b' '; max], None),
+                Some("big") => reply("200 OK", &vec![b' '; max + 1], None),
+                _ => reply("200 OK", b"{}", Some(MAX_MANIFEST + 1)),
+            }
+        });
+        let reg = Registry::new(None).unwrap();
+        let Asked::Found((body, _, _)) = ask(&reg, &up, "fit") else {
+            panic!("fit: not had");
+        };
+        assert_eq!(body.len() as u64, MAX_MANIFEST);
+        for n in ["big", "said"] {
+            let got = ask(&reg, &up, n);
+            assert!(
+                matches!(got, Asked::Failed(Fault::Unusable(_))),
+                "{n}: {got:?}"
             );
         }
     }
