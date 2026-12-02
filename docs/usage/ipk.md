@@ -80,6 +80,26 @@ while `check_signature` is on. A labelled version, as it was:
 src/gz ipks_label https://token:<token>@pkg.example.org/ipks/@<label>/main
 ```
 
+## A new key
+
+The server signs with one usign key, `<data_dir>/rsa/server.usign`. To
+sign with a new one (the old one was exposed, say), move it aside and
+start the server again:
+
+```sh
+systemctl stop pkgpod
+mv <data_dir>/rsa/server.usign <data_dir>/rsa/server.usign.old
+systemctl start pkgpod
+pkgpod jobs --kind republish   # server admins: one job per repository
+```
+
+As it starts, the server makes a new key and publishes every ipk
+repository again, signed with it (it keeps which key each one was last
+signed with): `key.pub` at the repository's address is the new key.
+Until a client has added it (`opkg-key add`, as above), opkg refuses
+the feeds while `check_signature` is on; the old key may stay.
+Labelled versions published before stay signed with the old key.
+
 ## Example
 
 ```sh

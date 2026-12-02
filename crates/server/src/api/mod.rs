@@ -2922,7 +2922,7 @@ pub(crate) async fn key_set(
     Json(req): Json<KeyReq>,
 ) -> Result<Json<Value>> {
     app.require_admin(&c)?;
-    blocking(&app, move |app| {
+    let k = blocking(&app, move |app| {
         let k = app.keys.import(
             &name,
             req.secret_key.as_bytes(),
@@ -2933,7 +2933,10 @@ pub(crate) async fn key_set(
             .audit(c.name(), "key import", &name, &k.fingerprint);
         Ok(Json(json!(k)))
     })
-    .await
+    .await?;
+    // What signs with a key replaced, or with the first key, signs anew.
+    crate::jobs::republish::soon(&app);
+    Ok(k)
 }
 
 /// The repositories that sign with key `name`: those naming it, and,
@@ -2993,13 +2996,15 @@ pub(crate) async fn key_generate(
     Json(req): Json<GenReq>,
 ) -> Result<Json<Value>> {
     app.require_admin(&c)?;
-    blocking(&app, move |app| {
+    let k = blocking(&app, move |app| {
         let k = app.keys.generate(&name, &req.uid, yes_to(&q.replace))?;
         app.auth
             .audit(c.name(), "key generate", &name, &k.fingerprint);
         Ok(Json(json!(k)))
     })
-    .await
+    .await?;
+    crate::jobs::republish::soon(&app);
+    Ok(k)
 }
 
 pub(crate) async fn key_default(
@@ -3010,6 +3015,8 @@ pub(crate) async fn key_default(
     app.require_admin(&c)?;
     app.keys.set_default(&name)?;
     app.auth.audit(c.name(), "key default", &name, "");
+    // What signs with the default is published again, signed with it.
+    crate::jobs::republish::soon(&app);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3244,9 +3251,11 @@ pub(crate) async fn all_jobs(
     }
     // A filter nothing can match is a mistake, not an empty list.
     if let Some(k) = given(&q.kind)
-        && !["sync", "import"].contains(&k)
+        && !["sync", "import", "republish"].contains(&k)
     {
-        return Err(Error::Invalid(format!("kind {k:?}: sync or import")));
+        return Err(Error::Invalid(format!(
+            "kind {k:?}: sync, import or republish"
+        )));
     }
     if let Some(st) = given(&q.state)
         && ![

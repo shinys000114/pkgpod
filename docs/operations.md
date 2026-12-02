@@ -530,8 +530,15 @@ pkgpod key public main > key.asc
 
 The first key made or imported becomes the default. `key generate` and
 `key import` answer 409 for a name that is taken (unless its secret
-key file is gone, to be imported again); `--replace` replaces that key,
-and what it signs is signed with the new one from its next publish on.
+key file is gone, to be imported again); `--replace` replaces that key.
+The server keeps which key each repository was last signed with
+(`signed_with:<id>` in its own state). As it starts, every hour, and
+after `key default`, `key generate` or `key import`, it publishes again
+each repository whose key is another now (a job of kind `republish`,
+by `server`): what signed with the default signs with the new default
+at once, and what a replaced key signed, with its new one. A deb
+repository with `valid_days` is published again the same way in the
+last day of its validity, so its Release files never lapse.
 `key delete` of a key that repositories sign with (by name, or as the
 default) answers 409 with their names; `--force` deletes it anyway. A
 secret key is kept in `<data_dir>/keys/<name>.asc` (mode 0600); the
@@ -542,7 +549,10 @@ backups. `key import` sends the secret key over the API; use it on the
 server's machine or over TLS.
 
 The RSA key (apk) and the usign key (ipk) are made on first use in
-`<data_dir>/rsa/` and are backed up with the data.
+`<data_dir>/rsa/` and are backed up with the data. To replace one, move
+its file aside and start the server again: it makes a new one and
+publishes those repositories again ([apk](usage/apk.md#a-new-key),
+[ipk](usage/ipk.md#a-new-key)).
 
 ## Backups and restore
 
@@ -830,8 +840,8 @@ cancelled like a running one.
 
 ## Jobs and their logs
 
-Syncs and imports are jobs: one at a time per repository, each with a
-log.
+Syncs, imports and the server's republishes (signing keys below) are
+jobs: one at a time per repository, each with a log.
 
 ```sh
 pkgpod jobs                      # recent jobs of every repository
@@ -873,13 +883,14 @@ recorded so too. On the next start, a job still recorded as running (the
 server was killed) is marked `stopped` ("the server stopped during the
 job"), and what imports and uploads left half done is removed.
 
-Then the server runs each stopped sync again, as a new job by `server`
-whose `retry_of` names the stopped one (`pkgpod job` says so), when it
-is still its mirror's newest sync. A sync that keeps stopping the
-server (it runs it out of memory, say) is not started forever: once
-three runs of it have started, the stopped one is marked failed ("the
-server stopped during it 3 times: not started again"). A run that
-stopped as it waited for a slot never started and does not count. An
+Then the server runs each stopped sync (or republish) again, as a new
+job by `server` whose `retry_of` names the stopped one (`pkgpod job`
+says so), when it is still its repository's newest of its kind. A sync
+that keeps stopping the server (it runs it out of memory, say) is not
+started forever: once three runs of it have started, the stopped one
+is marked failed ("the server stopped during it 3 times: not started
+again"). A run that stopped as it waited for a slot never started and
+does not count. An
 import is not run again: what it imports, and a registry's password,
 are not kept; start it again by hand. The repository's status and the
 console count a stopped sync as running, as good as the sync before it;

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Jobs: mirror syncs and imports, run in the background with a log,
-//! one at a time per repository; syncs are started by hand or by a
-//! mirror's schedule, imports by hand.
+//! Jobs: mirror syncs, imports and republishes, run in the background
+//! with a log, one at a time per repository; syncs are started by hand
+//! or by a mirror's schedule, imports by hand, republishes by the
+//! server ([`republish`]).
 
 pub mod backup;
 pub mod cleanup;
@@ -11,6 +12,7 @@ pub mod dump;
 pub mod import;
 pub(crate) mod mirror_pkgs;
 pub mod promote;
+pub mod republish;
 pub mod resign;
 pub mod schedules;
 
@@ -462,7 +464,7 @@ pub const STARTS: i64 = 3;
 /// The kinds of job [`requeue`] starts again: those its repository
 /// alone says how to run. An import is not: what it imports (and a
 /// registry's password) is not kept.
-const AGAIN: &[&str] = &["sync"];
+const AGAIN: &[&str] = &["sync", republish::KIND];
 
 /// At start, after [`recover`]: starts again every stopped job of a kind
 /// in [`AGAIN`] that is its repository's newest of its kind and that no
@@ -550,6 +552,14 @@ fn again(app: &Arc<App>, id: i64, repo: i64, kind: &str) -> Result<()> {
     };
     let new = match kind {
         "sync" => sync_job(app, &names, &r, "server", Some(id))?,
+        republish::KIND => republish::start(
+            app,
+            &names,
+            &r,
+            "server",
+            Some(id),
+            "the server stopped during the one before",
+        )?,
         _ => return Ok(()),
     };
     tracing::info!(
@@ -844,7 +854,7 @@ pub fn start(
 /// Its `started` is when its work starts: a sync that waits for a slot
 /// has none until then, so a stop while it waits is no start of its
 /// chain's ([`STARTS`]).
-fn start_again(
+pub(crate) fn start_again(
     app: &Arc<App>,
     _names: &Names,
     r: RepoInfo,

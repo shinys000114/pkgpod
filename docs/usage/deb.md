@@ -44,10 +44,15 @@ pkgpod key public main > main.asc
 ```
 
 A key name is made or imported once: for one that exists, `key
-generate` and `key import` answer 409 unless `--replace` is given (the
-repositories the old key signed for are then signed with the new one
-from their next publish on). `key delete` answers 409 for a key
-repositories sign with, unless `--force` is given.
+generate` and `key import` answer 409 unless `--replace` is given.
+`key delete` answers 409 for a key repositories sign with, unless
+`--force` is given. The server keeps which key each repository was last
+signed with: after `key default` names another key, or `--replace`
+replaces one, it publishes again every repository whose key that
+changed, signed with the new one (a job of kind `republish` each;
+`pkgpod jobs --kind republish`). Clients need the new key before that
+(`key.asc` below); one that trusts only the old key refuses the
+repository after it.
 
 `key.asc` at the repository's address is the public key its Release
 files are signed with (also `GET /api/v1/repos/<repo>/key`). With
@@ -64,7 +69,7 @@ cleanup rules:
 | `origin` | Origin | empty | `Origin:` field of the Release files. |
 | `label` | Label | empty | `Label:` field of the Release files. |
 | `sign` | Sign | true | Sign the Release files (InRelease, Release.gpg). |
-| `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. |
+| `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. The server publishes the repository again in the last day of that (the last half of it for 1 day). |
 | `by_hash` | By-hash indexes | true | Index files can be fetched by hash (`Acquire-By-Hash`). |
 
 Mirror, besides `description`, `urls` and `visibility`:

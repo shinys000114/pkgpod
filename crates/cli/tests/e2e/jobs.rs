@@ -578,6 +578,122 @@ fn jobs_d4_a_killed_server_runs_its_sync_again_up_to_three_starts() {
     assert_eq!(s.json(&["status", "m"])["sync"]["state"], "failed");
 }
 
+/// `repo`'s republishes, newest first, once none runs.
+fn republishes(s: &Server, repo: &str) -> Vec<Value> {
+    let t = Instant::now();
+    loop {
+        let jobs: Vec<Value> = jobs_of(s, repo)
+            .into_iter()
+            .filter(|j| j["kind"] == "republish")
+            .collect();
+        if jobs
+            .iter()
+            .all(|j| !matches!(j["state"].as_str(), Some("queued" | "running")))
+        {
+            return jobs;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "{jobs:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Waits until `repo` has `n` republishes, ended; returns them.
+#[track_caller]
+fn republished(s: &Server, repo: &str, n: usize) -> Vec<Value> {
+    let t = Instant::now();
+    loop {
+        let jobs = republishes(s, repo);
+        if jobs.len() >= n {
+            return jobs;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "{jobs:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A deb repository whose Release files are valid for a day is published
+/// again by the server before they lapse (as it starts, and hourly);
+/// one that does not lapse yet is not.
+#[test]
+fn jobs_d9_a_release_about_to_lapse_is_published_again() {
+    let mut s = Server::start();
+    key(&s, "a");
+    s.add_repo("ppa deb visibility=public valid_days=1");
+    s.pkgpod("op ppa dist-set name=noble components=main -y");
+    upload_deb(&s, "ppa", "hello", "1.0", "all", "-s dists=noble");
+    let seqs = |s: &Server| s.json(&["versions", "ppa"]).as_array().unwrap().len();
+    // Published once by the server, which did not know its key.
+    s.restart();
+    let first = republished(&s, "ppa", 1);
+    assert_eq!(first[0]["actor"], "server", "{first:?}");
+    let n = seqs(&s);
+    // Nothing due: no other.
+    s.restart();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(republishes(&s, "ppa").len(), 1);
+    assert_eq!(seqs(&s), n);
+    // Published more than half a day ago.
+    sql(
+        &s,
+        "UPDATE versions SET created = created - 43201
+         WHERE id = (SELECT current FROM repos WHERE name = 'ppa')",
+    );
+    s.restart();
+    let jobs = republished(&s, "ppa", 2);
+    assert_eq!(jobs[0]["state"], "ok", "{jobs:?}");
+    let log = s.pkgpod(&format!("job {}", jobs[0]["id"]));
+    assert!(
+        log.contains("its Release files are valid for 1 day(s)"),
+        "{log}"
+    );
+    assert_eq!(seqs(&s), n + 1);
+    let v = &s.json(&["versions", "ppa"])[0];
+    assert_eq!(
+        (v["actor"].as_str(), v["summary"].as_str()),
+        (Some("server"), Some("republished"))
+    );
+    let (st, inrel) = get(&s.url("/ppa/dists/noble/InRelease"), None);
+    assert_eq!(st, 200);
+    assert!(inrel.contains("Valid-Until: "), "{inrel}");
+}
+
+/// `key default` naming another key publishes again, at once, what signs
+/// with the default; a repository that names its key keeps it (its
+/// republish changes nothing).
+#[test]
+fn jobs_d9_key_default_republishes_what_signs_with_the_default() {
+    let s = Server::start();
+    key(&s, "a");
+    key(&s, "b");
+    public_deb(&s, "ppa", "name=noble components=main");
+    s.add_repo("own deb visibility=public key=a");
+    s.pkgpod("op own dist-set name=noble components=main -y");
+    for r in ["ppa", "own"] {
+        upload_deb(&s, r, "hello", "1.0", "all", "-s dists=noble");
+    }
+    let public = |k: &str| s.cli(&["key", "public", k]).unwrap().trim().to_string();
+    let served = |r: &str| {
+        get(&s.url(&format!("/{r}/key.asc")), None)
+            .1
+            .trim()
+            .to_string()
+    };
+    assert_eq!(served("ppa"), public("a"));
+    let own = s.json(&["versions", "own"]).as_array().unwrap().len();
+    s.pkgpod("key default b");
+    let jobs = republished(&s, "ppa", 1);
+    assert_eq!(
+        (jobs[0]["actor"].as_str(), jobs[0]["state"].as_str()),
+        (Some("server"), Some("ok")),
+        "{jobs:?}"
+    );
+    assert_eq!(served("ppa"), public("b"));
+    let jobs = republished(&s, "own", 1);
+    assert_eq!(jobs[0]["summary"], "nothing changed", "{jobs:?}");
+    assert_eq!(served("own"), public("a"));
+    assert_eq!(s.json(&["versions", "own"]).as_array().unwrap().len(), own);
+}
+
 /// Sets whether `repo`'s address counts as a server admin's (what a
 /// patch by one or by a repository admin leaves).
 fn trusted(s: &Server, repo: &str, yes: bool) {

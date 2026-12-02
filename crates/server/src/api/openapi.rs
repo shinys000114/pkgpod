@@ -1182,11 +1182,11 @@ fn schemas() -> Value {
         (
             "Job",
             object(
-                "A background job (sync, import).",
+                "A background job (sync, import, republish).",
                 vec![
                     ("id", integer()),
                     ("repo", string()),
-                    ("kind", text("sync or import.")),
+                    ("kind", text("sync, import or republish.")),
                     (
                         "state",
                         json!({"type": "string", "enum": ["queued", "running", "ok", "failed", "cancelled", "stopped"]}),
@@ -1216,8 +1216,8 @@ fn schemas() -> Value {
                     ),
                 ],
                 &[
-                    "id", "repo", "kind", "state", "actor", "created", "started", "finished",
-                    "summary", "report",
+                    "id", "repo", "kind", "state", "actor", "retry_of", "created", "started",
+                    "finished", "summary", "report",
                 ],
             ),
         ),
@@ -1984,7 +1984,7 @@ fn ops() -> Vec<Op> {
             .reply(200, "Newest first.", array(sref("Job"))),
         op("get", "/api/v1/jobs", "all_jobs", "Every repository's jobs, filtered (server admin).")
             .query("repo", string(), "Only this repository's.")
-            .query("kind", json!({"type": "string", "enum": ["sync", "import"]}), "Only syncs or imports.")
+            .query("kind", json!({"type": "string", "enum": ["sync", "import", "republish"]}), "Only syncs, imports or republishes.")
             .query("state", json!({"type": "string", "enum": ["queued", "running", "ok", "failed", "cancelled", "stopped", "active"]}), "Only in this state; active: queued or running.")
             .query("before", integer(), "Only jobs older than this one (the next page).")
             .query("limit", integer(), "At most this many (1 to 500, default 200).")

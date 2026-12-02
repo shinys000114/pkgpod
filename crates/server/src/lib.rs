@@ -876,6 +876,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
         });
     listeners::reconcile(&app);
     let sched = jobs::scheduler(app.clone());
+    let republish = jobs::republish::worker(app.clone());
     let counts = stats::writer(app.clone());
     let failed = auth::failed_writer(app.clone());
     let hooks = webhooks::worker(app.clone());
@@ -959,6 +960,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     let serving = listeners::stop_all(&app);
     app.jobs.cancel_all();
     sched.abort();
+    republish.abort();
     gc.abort();
     hooks.abort();
     // Meanwhile the jobs stop (a sync's rsync with it), up to JOBS_STOP:

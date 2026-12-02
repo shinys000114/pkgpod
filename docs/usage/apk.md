@@ -118,6 +118,28 @@ https://token:<token>@pkg.example.org/alp/@<label>/v3.22/main
 apk does not fetch an index again while its copy is younger than a
 minute; `apk --cache-max-age 0 update` fetches it at once.
 
+## A new key
+
+The server signs with one RSA key, `<data_dir>/rsa/server.rsa`. To sign
+with a new one (the old one was exposed, say), move it aside and start
+the server again:
+
+```sh
+systemctl stop pkgpod
+mv <data_dir>/rsa/server.rsa <data_dir>/rsa/server.rsa.old
+systemctl start pkgpod
+pkgpod jobs --kind republish   # server admins: one job per repository
+```
+
+As it starts, the server makes a new key and publishes every apk
+repository again, signed with it (it keeps which key each one was last
+signed with): the new key's file, `pkgpod-<8 other hex digits>.rsa.pub`,
+is at the repository's address, and How to use gives its name. Until a
+client has it in `/etc/apk/keys`, `apk update` refuses the index; put
+it there as above (the old file may stay). Labelled versions published
+before stay signed with the old key: a client that reads one keeps the
+old key too. A backup of the old data directory holds the old key.
+
 ## Example
 
 ```sh
