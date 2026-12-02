@@ -587,6 +587,14 @@ in the commands it shows. A token cannot make a token that may do more
 than itself. A user who stops being a server admin has its admin
 tokens lowered to write.
 
+A password change ends the user's console sessions. Changed by the
+user (`pkgpod user passwd`, the console's Account page), it keeps the
+user's tokens unless asked to delete them (`--revoke-tokens`, "Delete
+my tokens"); set by a server admin (`pkgpod user set <user>
+--password`, the console's People page, `pkgpod admin password
+<user>`), it deletes them unless `--keep-tokens`, as for a password
+that may have leaked.
+
 ## Trusted publishing (CI)
 
 A CI job can log in with the OIDC token its CI gives it instead of a
@@ -921,7 +929,10 @@ pkgpod login --url https://pkg.example.org:8090 -u admin   # asks for the passwo
 `$XDG_CONFIG_HOME/pkgpod/client.json` (`~/.config/pkgpod/client.json`).
 A server admin logs in with `--admin` for a token of role admin, which
 the server administration commands need (users, keys, listeners,
-settings); without it the token writes at most.
+settings); without it the token writes at most. Either lasts 90 days
+(`pkgpod token list` shows it, of kind `login`); log in again then.
+A login token is made only with your password (the API's `login`
+field, which a token may not send).
 `pkgpod status` shows the server's version and who you are.
 
 | Command | What |

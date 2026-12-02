@@ -78,6 +78,7 @@ pub(crate) async fn password(
     let req = api::PasswordReq {
         old: form_get(&form, "old").to_string(),
         new: form_get(&form, "new").to_string(),
+        revoke_tokens: form_get(&form, "revoke_tokens") == "on",
     };
     match api::my_password(State(app), v.who(), Json(req)).await {
         Ok(_) => {

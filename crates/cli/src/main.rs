@@ -58,6 +58,10 @@ pub(crate) enum Cmd {
     },
     /// Log in and save a token for later commands.
     ///
+    /// The token writes at most and lasts 90 days; a server admin logs
+    /// in with `--admin` for one that acts as a server admin (users,
+    /// keys, listeners, settings), as long.
+    ///
     /// In a CI job, `--oidc` logs in with the CI's OIDC token instead of
     /// a password (GitHub Actions: `permissions: id-token: write`), as a
     /// trust rule on the server allows; the token saved lasts minutes.
@@ -70,6 +74,7 @@ pub(crate) enum Cmd {
         password_stdin: bool,
         /// A token that acts as a server admin (server admins only):
         /// users, keys, settings. Without it the token writes at most.
+        /// Either lasts 90 days.
         #[arg(long)]
         admin: bool,
         /// Exchange the CI's OIDC token (GitHub Actions', or the one in
@@ -424,11 +429,16 @@ pub(crate) enum Cmd {
 #[derive(Subcommand)]
 enum AdminCmd {
     /// Set a user's password (creating the user as an admin if missing).
+    /// Its console sessions end, and its tokens are deleted unless
+    /// --keep-tokens.
     Password {
         user: String,
         /// Read the password from stdin.
         #[arg(long)]
         password_stdin: bool,
+        /// Keep the user's tokens.
+        #[arg(long)]
+        keep_tokens: bool,
     },
     /// Back up the data into an empty directory: the database, the
     /// signing keys, the content stores (hard links on the same
@@ -651,6 +661,7 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
         AdminCmd::Password {
             user,
             password_stdin,
+            keep_tokens,
         } => {
             let pw = if password_stdin {
                 term::read_stdin_line()
@@ -659,8 +670,15 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             }
             .map_err(|e| client::CliError::other(format!("reading the password: {e}")))?;
             if app.auth.user(&user).is_ok() {
-                app.auth.set_password(&user, &pw).map_err(err)?;
-                println!("password of {user} changed");
+                let n = app
+                    .auth
+                    .set_password(&user, &pw, !keep_tokens)
+                    .map_err(err)?;
+                if keep_tokens {
+                    println!("password of {user} changed; its tokens kept");
+                } else {
+                    println!("password of {user} changed; {n} token(s) of it deleted");
+                }
             } else {
                 app.auth.create_user(&user, &pw, true).map_err(err)?;
                 println!("admin {user} created");

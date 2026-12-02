@@ -92,6 +92,9 @@ pub struct TokenInfo {
     pub id: i64,
     pub user: String,
     pub name: String,
+    /// How it was made: user (token create), login (pkgpod login) or
+    /// trust (a trust rule's, for a CI's OIDC token).
+    pub kind: String,
     /// Repositories it may be used for; empty: all the user's.
     pub repos: Vec<String>,
     /// The most it may do, whatever its user may.
@@ -204,6 +207,9 @@ impl Caller {
 
 /// Token prefix: lets a password field tell a token from a password.
 pub const TOKEN_PREFIX: &str = "pkgpod_";
+
+/// Days a login token (`pkgpod login`) lasts at most, and by default.
+pub const LOGIN_DAYS: i64 = 90;
 
 pub fn check_user_name(name: &str) -> Result<()> {
     if name.is_empty()
@@ -425,25 +431,33 @@ impl Auth {
         self.user(name)
     }
 
-    pub fn set_password(&self, name: &str, password: &str) -> Result<()> {
+    /// Sets `name`'s password. Its console sessions end with it, and
+    /// its tokens too (every one: logins', token create's, trust rules')
+    /// when `drop_tokens` says, at once. Returns how many tokens went.
+    pub fn set_password(&self, name: &str, password: &str, drop_tokens: bool) -> Result<usize> {
         let hash = hash_password(password)?;
-        let n = self.db.write(|tx| {
+        let dropped = self.db.write(|tx| {
+            let Some(id) = tx
+                .query_row("SELECT id FROM users WHERE name = ?1", [name], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+            else {
+                return Ok(None);
+            };
             tx.execute(
-                "UPDATE users SET password = ?1 WHERE name = ?2",
-                params![hash, name],
-            )
+                "UPDATE users SET password = ?1 WHERE id = ?2",
+                params![hash, id],
+            )?;
+            tx.execute("DELETE FROM sessions WHERE user = ?1", [id])?;
+            let n = if drop_tokens {
+                tx.execute("DELETE FROM tokens WHERE user = ?1", [id])?
+            } else {
+                0
+            };
+            Ok::<_, rusqlite::Error>(Some(n))
         })?;
-        if n == 0 {
-            return Err(Error::NotFound(format!("no user {name}")));
-        }
-        // Sessions end with a password change.
-        self.db.write(|tx| {
-            tx.execute(
-                "DELETE FROM sessions WHERE user = (SELECT id FROM users WHERE name = ?1)",
-                [name],
-            )
-        })?;
-        Ok(())
+        dropped.ok_or_else(|| Error::NotFound(format!("no user {name}")))
     }
 
     /// Changes the admin and disabled flags; the last enabled admin stays.
@@ -878,7 +892,7 @@ impl Auth {
     pub fn tokens(&self, user: Option<&str>) -> Result<Vec<TokenInfo>> {
         Ok(self.db.read(|c| {
             let mut st = c.prepare(
-                "SELECT t.id, u.name, t.name, t.repos, t.role, t.expires, t.created, t.used
+                "SELECT t.id, u.name, t.name, t.repos, t.role, t.expires, t.created, t.used, t.kind
                  FROM tokens t JOIN users u ON u.id = t.user
                  WHERE ?1 IS NULL OR u.name = ?1 ORDER BY u.name, t.created",
             )?;
@@ -890,6 +904,7 @@ impl Auth {
                         id: r.get(0)?,
                         user: r.get(1)?,
                         name: r.get(2)?,
+                        kind: r.get(8)?,
                         repos: serde_json::from_str(&repos).unwrap_or_default(),
                         role: Role::parse(&role).unwrap_or(Role::Read),
                         expires: r.get(5)?,
@@ -1674,13 +1689,28 @@ mod tests {
         let u = a.user("admin").unwrap();
         let (sid, csrf) = a.create_session(&u).unwrap();
         assert_eq!(a.session(&sid).unwrap().1, csrf);
-        a.set_password("admin", "new-password").unwrap();
+        let (tok, _) = a
+            .create_token("admin", "cli", &[], Role::Admin, None, TokenKind::Login)
+            .unwrap();
+        assert_eq!(a.set_password("admin", "new-password", false).unwrap(), 0);
         assert!(a.session(&sid).is_none(), "a password change ends sessions");
+        assert!(a.token(&tok).is_some(), "and keeps tokens if asked");
+        let (sid, _) = a.create_session(&u).unwrap();
+        assert_eq!(a.set_password("admin", "new-password", true).unwrap(), 1);
+        assert!(a.session(&sid).is_none());
+        assert!(a.token(&tok).is_none(), "or drops them");
+        assert!(matches!(
+            a.set_password("nobody", "new-password", true),
+            Err(Error::NotFound(_))
+        ));
         assert!(a.create_user("x", "short", false).is_err());
         assert!(a.create_user("bad name", "long-enough", false).is_err());
         // It would be read as a token, never as a password.
         assert!(a.create_user("x", "pkgpod_long-enough", false).is_err());
-        assert!(a.set_password("admin", "pkgpod_long-enough").is_err());
+        assert!(
+            a.set_password("admin", "pkgpod_long-enough", false)
+                .is_err()
+        );
     }
 
     #[test]

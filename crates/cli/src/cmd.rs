@@ -152,15 +152,23 @@ pub enum UserCmd {
         /// Set a new password, read from stdin.
         #[arg(long)]
         password_stdin: bool,
+        /// With a new password: keep the user's tokens (else they are
+        /// deleted).
+        #[arg(long)]
+        keep_tokens: bool,
     },
     /// Delete a user.
     Delete { name: String },
-    /// Change your own password.
+    /// Change your own password; your console sessions end, your
+    /// tokens are kept unless --revoke-tokens.
     Passwd {
         /// Read the current and the new password from stdin, a line
         /// each.
         #[arg(long)]
         password_stdin: bool,
+        /// Delete every token of yours too (this login's included).
+        #[arg(long)]
+        revoke_tokens: bool,
     },
 }
 
@@ -1020,6 +1028,7 @@ pub fn run(
                         "ID".into(),
                         "USER".into(),
                         "NAME".into(),
+                        "KIND".into(),
                         "REPOS".into(),
                         "ROLE".into(),
                         "EXPIRES".into(),
@@ -1032,6 +1041,7 @@ pub fn run(
                             s(&t["id"]),
                             s(&t["user"]),
                             s(&t["name"]),
+                            s(&t["kind"]),
                             if repos.is_empty() {
                                 "*".into()
                             } else {
@@ -2551,10 +2561,16 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
             disabled,
             password,
             password_stdin,
+            keep_tokens,
         } => {
             if admin.is_none() && disabled.is_none() && !password && !password_stdin {
                 return Err(CliError::usage(
                     "nothing to change: give --admin, --disabled, --password or --password-stdin",
+                ));
+            }
+            if keep_tokens && !password && !password_stdin {
+                return Err(CliError::usage(
+                    "--keep-tokens goes with --password or --password-stdin",
                 ));
             }
             let pw = if password || password_stdin {
@@ -2568,7 +2584,7 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
             c.send(
                 Method::PATCH,
                 &format!("/api/v1/users/{}", enc(&name)),
-                &json!({"admin": admin, "disabled": disabled, "password": pw}),
+                &json!({"admin": admin, "disabled": disabled, "password": pw, "keep_tokens": keep_tokens}),
             )?;
         }
         UserCmd::Delete { name } => {
@@ -2578,11 +2594,21 @@ fn user(x: &Ctx, cmd: UserCmd) -> Result<(), CliError> {
                 &Value::Null,
             )?;
         }
-        UserCmd::Passwd { password_stdin } => {
+        UserCmd::Passwd {
+            password_stdin,
+            revoke_tokens,
+        } => {
             let old = read_pw(password_stdin, "Current password: ")?;
             let new = read_pw(password_stdin, "New password: ")?;
-            c.post("/api/v1/me/password", &json!({"old": old, "new": new}))?;
-            println!("password changed");
+            c.post(
+                "/api/v1/me/password",
+                &json!({"old": old, "new": new, "revoke_tokens": revoke_tokens}),
+            )?;
+            if revoke_tokens {
+                println!("password changed; your tokens are deleted (log in again)");
+            } else {
+                println!("password changed");
+            }
         }
     }
     Ok(())
@@ -2686,8 +2712,9 @@ fn login(url: &str, user: &str, stdin: bool, admin: bool) -> Result<(), CliError
         token: token.to_string(),
     })?;
     println!(
-        "logged in as {user}{}; token saved in {}",
+        "logged in as {user}{} until {}; token saved in {}",
         if admin { " (server admin)" } else { "" },
+        when(v["info"]["expires"].as_i64()),
         p.display()
     );
     Ok(())

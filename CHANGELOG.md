@@ -184,7 +184,13 @@ create --admin`, `login --admin`) and only such a token naming no
 repository acts as a server admin (any other user's token writes at
 most; a user no longer a server admin has its admin tokens lowered to
 write); a token it makes does neither more nor lasts longer (one a
-trust rule gave makes none); only a
+trust rule gave makes none); `pkgpod login` makes a token that writes
+at most, or acts as a server admin with `--admin`, and lasts 90 days
+(only with a password: a token makes no login token), so a server
+admin logs in again with `--admin` (console sessions are unchanged);
+a password a server admin sets (`user set --password`, `admin
+password`) deletes the user's tokens unless `--keep-tokens`, one the
+user changes only with `--revoke-tokens`; only a
 token without limits manages its user's tokens; `token create` names
 only repositories its user may read (another name is a 404, as one
 that is not there) and takes `--expires-days` from 1 to 36500 (left

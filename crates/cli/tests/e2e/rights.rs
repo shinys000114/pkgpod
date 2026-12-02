@@ -1197,25 +1197,184 @@ fn schema_tokens_are_rows_of_their_kind_and_role() {
 /// `pkgpod login -u <user>` with the password `<user>-password` and
 /// `args`, saved in a configuration of its own: the token it saved.
 fn tokens_login(s: &Server, user: &str, args: &[&str]) -> Result<String, String> {
+    tokens_cli(
+        s,
+        user,
+        &["login", "-u", user],
+        args,
+        &format!("{user}-password"),
+    )?;
+    let cfg = s.dir.path().join(format!("cfg-{user}"));
+    let saved = std::fs::read_to_string(cfg.join("pkgpod/client.json")).unwrap();
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    Ok(saved["token"].as_str().unwrap().to_string())
+}
+
+/// `pkgpod <cmd> --password-stdin <args>` with `stdin`, in `user`'s
+/// configuration (its saved login): its output, or its error.
+fn tokens_cli(
+    s: &Server,
+    user: &str,
+    cmd: &[&str],
+    args: &[&str],
+    stdin: &str,
+) -> Result<String, String> {
     use std::io::Write;
     let cfg = s.dir.path().join(format!("cfg-{user}"));
     let mut c = s.cmd();
     c.env("XDG_CONFIG_HOME", &cfg)
-        .args(["login", "-u", user, "--password-stdin"])
+        .args(cmd)
+        .arg("--password-stdin")
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut ch = c.spawn().unwrap();
-    let pw = format!("{user}-password\n");
-    let _ = ch.stdin.take().unwrap().write_all(pw.as_bytes());
+    let _ = ch
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{stdin}\n").as_bytes());
     let out = ch.wait_with_output().unwrap();
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }
-    let saved = std::fs::read_to_string(cfg.join("pkgpod/client.json")).unwrap();
-    let saved: Value = serde_json::from_str(&saved).unwrap();
-    Ok(saved["token"].as_str().unwrap().to_string())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether a token is that of a user (the API's `me` answers it).
+fn tokens_work(s: &Server, token: &str) -> bool {
+    call(s, Method::GET, "/api/v1/me", As::Token(token), Value::Null).0 == 200
+}
+
+/// How many days from now unix time `t` is.
+fn tokens_days(t: &Value) -> f64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as f64;
+    (t.as_f64().expect("a time") - now) / 86400.0
+}
+
+/// A login token (`pkgpod login`) writes at most and lasts 90 days, or
+/// with --admin acts as a server admin, as long. The API's `login`
+/// field is taken with a password (or a session) alone, never from a
+/// token, for 1 to 90 days. `token create` makes one as long as asked,
+/// or one that never expires.
+#[test]
+fn tokens_login_tokens_last_90_days() {
+    let s = Server::start();
+    add_users(&s, &["dev"]);
+    let near = |t: &Value, days: f64| (tokens_days(t) - days).abs() < 0.01;
+    // The admin's, as the server started: --admin.
+    let mine = s.json(&["token", "list"]);
+    let login = mine
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "login");
+    let login = login.expect("the admin's login token");
+    assert_eq!(login["role"], "admin", "{login}");
+    assert!(near(&login["expires"], 90.0), "{login}");
+    let dev = As::User("dev", "dev-password");
+    let dev_tok = tokens_login(&s, "dev", &[]).unwrap();
+    let (st, v, _) = call(&s, Method::GET, "/api/v1/tokens", dev, Value::Null);
+    assert_eq!(st, 200, "{v}");
+    let t = &v[0];
+    assert_eq!((&t["kind"], &t["role"]), (&json!("login"), &json!("write")));
+    assert!(near(&t["expires"], 90.0), "{t}");
+    let mk = |who: As, body: Value| call(&s, Method::POST, "/api/v1/tokens", who, body);
+    let (st, v, _) = mk(dev, json!({"name": "l", "login": true, "expires_days": 91}));
+    assert_eq!((st, &v["field"]), (400, &json!("expires_days")), "{v}");
+    let (st, v, _) = mk(dev, json!({"name": "l", "login": true, "expires_days": 7}));
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(v["info"]["kind"], "login", "{v}");
+    assert!(near(&v["info"]["expires"], 7.0), "{v}");
+    let (st, v, _) = mk(As::Token(&dev_tok), json!({"name": "l", "login": true}));
+    assert_eq!(st, 403, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("password"), "{v}");
+    // token create: never expires, or as long as asked (a year here);
+    // one a login token makes lasts no longer than it.
+    let (st, v, _) = mk(As::Token(&dev_tok), json!({"name": "f"}));
+    assert_eq!(st, 201, "{v}");
+    assert!(near(&v["info"]["expires"], 90.0), "{v}");
+    let (st, v, _) = mk(dev, json!({"name": "f"}));
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(
+        (&v["info"]["kind"], &v["info"]["expires"]),
+        (&json!("user"), &Value::Null)
+    );
+    let (st, v, _) = mk(dev, json!({"name": "y", "expires_days": 365}));
+    assert_eq!(st, 201, "{v}");
+    assert!(near(&v["info"]["expires"], 365.0), "{v}");
+}
+
+/// A password its user changes keeps the user's tokens unless asked
+/// (`revoke_tokens`, `user passwd --revoke-tokens`); one a server admin
+/// sets (`user set --password`, `pkgpod admin password`) deletes them
+/// unless --keep-tokens. The user's console sessions end either way.
+#[test]
+fn tokens_a_password_change_keeps_or_revokes_them() {
+    let s = Server::start();
+    add_users(&s, &["dev"]);
+    // By the user, with the API: kept unless asked.
+    let t1 = token_of(&s, "dev", "dev-password");
+    let con = ConsoleUser::login(&s, "dev", "dev-password");
+    assert_eq!(con.get("/account").0, 200);
+    let change = |old: &str, new: &str, revoke: bool| {
+        let body = json!({"old": old, "new": new, "revoke_tokens": revoke});
+        let path = "/api/v1/me/password";
+        call(&s, Method::POST, path, As::User("dev", old), body).0
+    };
+    assert_eq!(change("dev-password", "dev-password-2", false), 204);
+    assert!(tokens_work(&s, &t1));
+    assert_ne!(con.get("/account").0, 200, "the session ended");
+    assert_eq!(change("dev-password-2", "dev-password", true), 204);
+    assert!(!tokens_work(&s, &t1));
+    // By the user, with the CLI and its login.
+    let t2 = tokens_login(&s, "dev", &[]).unwrap();
+    let passwd = |args: &[&str], pws: &str| tokens_cli(&s, "dev", &["user", "passwd"], args, pws);
+    passwd(&[], "dev-password\ndev-password-2").unwrap();
+    assert!(tokens_work(&s, &t2));
+    let out = passwd(&["--revoke-tokens"], "dev-password-2\ndev-password-3").unwrap();
+    assert!(out.contains("deleted"), "{out}");
+    assert!(!tokens_work(&s, &t2));
+    // By a server admin: deleted unless kept.
+    let t3 = token_of(&s, "dev", "dev-password-3");
+    let set = |args: &[&str], pw: &str| {
+        let mut a = vec!["user", "set", "dev", "--password-stdin"];
+        a.extend_from_slice(args);
+        s.cli_in(&a, pw).unwrap();
+    };
+    set(&["--keep-tokens"], "dev-password-4");
+    assert!(tokens_work(&s, &t3));
+    set(&[], "dev-password-5");
+    assert!(!tokens_work(&s, &t3));
+    let e = cli_fails(&s, "user set dev --admin false --keep-tokens");
+    assert!(e.contains("--keep-tokens goes with"), "{e}");
+    // pkgpod admin password, on the database: deleted unless kept.
+    let t4 = token_of(&s, "dev", "dev-password-5");
+    let cfg = s.dir.path().join("pkgpod.toml");
+    let cfg = cfg.to_str().unwrap();
+    let admin = |args: &[&str], pw: &str| {
+        let mut a = vec!["admin", "-c", cfg, "password", "dev"];
+        a.extend_from_slice(args);
+        tokens_cli(&s, "admin", &a, &[], pw).unwrap()
+    };
+    let out = admin(&["--keep-tokens"], "dev-password-6");
+    assert!(out.contains("tokens kept"), "{out}");
+    assert!(tokens_work(&s, &t4));
+    let out = admin(&[], "dev-password-7");
+    assert!(out.contains("1 token(s) of it deleted"), "{out}");
+    assert!(!tokens_work(&s, &t4));
+    assert_eq!(
+        get(
+            &format!("{}/api/v1/me", s.api),
+            Some(("dev", "dev-password-7"))
+        )
+        .0,
+        200
+    );
 }
 
 /// A token's role is its ceiling: one that writes is refused at a

@@ -2000,6 +2000,9 @@ pub(crate) async fn me(State(app): St, Who(c): Who) -> Result<Json<Value>> {
 pub(crate) struct PasswordReq {
     pub(crate) old: String,
     pub(crate) new: String,
+    /// Delete every token of the user too (left out: they are kept).
+    #[serde(default)]
+    pub(crate) revoke_tokens: bool,
 }
 
 pub(crate) async fn my_password(
@@ -2017,11 +2020,20 @@ pub(crate) async fn my_password(
         {
             return Err(Error::Forbidden("the current password is wrong".into()));
         }
-        app.auth.set_password(&name, &req.new)?;
-        app.auth.audit(&name, "password", &name, "");
+        let n = app.auth.set_password(&name, &req.new, req.revoke_tokens)?;
+        app.auth.audit(&name, "password", &name, &tokens_gone(n));
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// An audit row's detail of a password change that deleted `n` tokens.
+fn tokens_gone(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => "1 token deleted".into(),
+        n => format!("{n} tokens deleted"),
+    }
 }
 
 pub(crate) async fn users(State(app): St, Who(c): Who) -> Result<Json<Value>> {
@@ -2066,6 +2078,10 @@ pub(crate) struct UserPatch {
     pub(crate) admin: Option<bool>,
     #[serde(default)]
     pub(crate) disabled: Option<bool>,
+    /// With a password: keep the user's tokens (left out, they are
+    /// deleted, as for a password reset by `pkgpod admin password`).
+    #[serde(default)]
+    pub(crate) keep_tokens: bool,
 }
 
 pub(crate) async fn user_patch(
@@ -2075,12 +2091,20 @@ pub(crate) async fn user_patch(
     Json(req): Json<UserPatch>,
 ) -> Result<Json<Value>> {
     app.require_admin(&c)?;
+    if req.keep_tokens && req.password.is_none() {
+        return Err(Error::field(
+            "keep_tokens",
+            "keep_tokens goes with a password",
+        ));
+    }
     blocking(&app, move |app| {
+        let mut gone = 0;
         if let Some(p) = &req.password {
-            app.auth.set_password(&user, p)?;
+            gone = app.auth.set_password(&user, p, !req.keep_tokens)?;
         }
         let u = app.auth.set_flags(&user, req.admin, req.disabled)?;
-        app.auth.audit(c.name(), "user change", &user, "");
+        app.auth
+            .audit(c.name(), "user change", &user, &tokens_gone(gone));
         Ok(Json(json!(u)))
     })
     .await
@@ -2257,22 +2281,42 @@ pub(crate) async fn token_create(
             "a token of role admin is made by a server admin only".into(),
         ));
     }
-    // Left out, the token never expires. A number counts days: 0 or
-    // less is a mistake, not "never" (it was read as that).
-    if let Some(d) = req.expires_days
-        && !(1..=pkgpod_engine::settings::DAYS).contains(&d)
-    {
-        return Err(Error::Invalid(format!(
-            "expires_days {d}: 1 to {} (left out: never)",
-            pkgpod_engine::settings::DAYS
-        )));
+    // A login token (`pkgpod login`) is the caller's own, made as it
+    // logs in: with its password or a console session, never by another
+    // token (which would make itself one that lasts 90 days more).
+    // It lasts 90 days at most and by default; its kind tells it apart
+    // in the list.
+    if req.login && c.scope.is_some() {
+        return Err(Error::Forbidden(
+            "a login token is made with a password or a session, not with a token".into(),
+        ));
     }
+    let most = if req.login {
+        crate::auth::LOGIN_DAYS
+    } else {
+        pkgpod_engine::settings::DAYS
+    };
+    // Left out, the token never expires (a login token: 90 days). A
+    // number counts days: 0 or less is a mistake, not "never" (it was
+    // read as that).
+    if let Some(d) = req.expires_days
+        && !(1..=most).contains(&d)
+    {
+        let left_out = if req.login { "90" } else { "never" };
+        return Err(Error::field(
+            "expires_days",
+            format!("expires_days {d}: 1 to {most} (left out: {left_out})"),
+        ));
+    }
+    let expires_days = req
+        .expires_days
+        .or(req.login.then_some(crate::auth::LOGIN_DAYS));
     // A repository there is not would make a token for nothing; one the
     // user may not read is answered alike.
     for r in &req.repos {
         app.repo_for(&c, r, Role::Read)?;
     }
-    let mut expires = req.expires_days.map(|d| pkgpod_base::now() + d * 86400);
+    let mut expires = expires_days.map(|d| pkgpod_base::now() + d * 86400);
     if let Some(until) = c.scope.as_ref().and_then(|s| s.expires) {
         expires = Some(expires.map_or(until, |e| e.min(until)));
     }

@@ -130,6 +130,9 @@ pub(crate) async fn user_change(
         password: Some(form_get(&form, "password").to_string()).filter(|p| !p.is_empty()),
         admin: flag("admin"),
         disabled: flag("disabled"),
+        // A password set here is a reset: the user's tokens go with
+        // the old one, as with `pkgpod admin password`.
+        keep_tokens: false,
     };
     match api::user_patch(State(app), v.who(), Path(user), Json(req)).await {
         Ok(_) => refresh(),

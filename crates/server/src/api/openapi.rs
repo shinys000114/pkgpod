@@ -696,6 +696,10 @@ fn schemas() -> Value {
                     ("user", string()),
                     ("name", string()),
                     (
+                        "kind",
+                        json!({"type": "string", "enum": ["user", "login", "trust"], "description": "How it was made: user (token create), login (pkgpod login: login true), trust (a trust rule's, for a CI's OIDC token)."}),
+                    ),
+                    (
                         "repos",
                         json!({"type": "array", "items": {"type": "string"}, "description": "Repositories it may be used for; empty: all the user's."}),
                     ),
@@ -708,7 +712,7 @@ fn schemas() -> Value {
                     ("used", nullable("integer", "Last use.")),
                 ],
                 &[
-                    "id", "user", "name", "repos", "role", "expires", "created", "used",
+                    "id", "user", "name", "kind", "repos", "role", "expires", "created", "used",
                 ],
             ),
         ),
@@ -1411,7 +1415,14 @@ fn schemas() -> Value {
             "PasswordChange",
             object(
                 "",
-                vec![("old", string()), ("new", string())],
+                vec![
+                    ("old", string()),
+                    ("new", string()),
+                    (
+                        "revoke_tokens",
+                        json!({"type": "boolean", "description": "Delete every token of the user too; left out: they are kept."}),
+                    ),
+                ],
                 &["old", "new"],
             ),
         ),
@@ -1435,6 +1446,10 @@ fn schemas() -> Value {
                     ("password", nullable("string", "")),
                     ("admin", nullable("boolean", "")),
                     ("disabled", nullable("boolean", "")),
+                    (
+                        "keep_tokens",
+                        json!({"type": "boolean", "description": "With a password: keep the user's tokens; left out, they are deleted."}),
+                    ),
                 ],
                 &[],
             ),
@@ -1459,14 +1474,14 @@ fn schemas() -> Value {
                     ),
                     (
                         "login",
-                        json!({"type": "boolean", "description": "Made by pkgpod login."}),
+                        json!({"type": "boolean", "description": "Made by pkgpod login: only with a password or a console session (never by a token), for the caller itself; it lasts 1 to 90 days (expires_days left out: 90) and is told apart in the list by its kind."}),
                     ),
                     (
                         "expires_days",
                         nullable(
                             "integer",
                             &format!(
-                                "1 to {}; null: never expires.",
+                                "1 to {}; null: never expires (a login token: 1 to 90, null: 90).",
                                 pkgpod_engine::settings::DAYS
                             ),
                         ),
@@ -1841,7 +1856,7 @@ fn ops() -> Vec<Op> {
             .reply(200, "The packages the caller may read.", array(sref("Package"))),
         op("get", "/api/v1/me", "me", "The caller.")
             .reply(200, "The caller.", sref("Me")),
-        op("post", "/api/v1/me/password", "my_password", "Change one's password {old, new}.")
+        op("post", "/api/v1/me/password", "my_password", "Change one's password {old, new, revoke_tokens?}: one's console sessions end; one's tokens are kept unless revoke_tokens.")
             .body("PasswordChange")
             .empty(204, "Changed."),
         op("get", "/api/v1/users", "users", "Users (server admin).")
@@ -1849,7 +1864,7 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/users", "user_create", "Create {name, password, admin?} (server admin).")
             .body("UserCreate")
             .reply(201, "The new user.", sref("User")),
-        op("patch", "/api/v1/users/{user}", "user_patch", "Change {password?, admin?, disabled?} (server admin).")
+        op("patch", "/api/v1/users/{user}", "user_patch", "Change {password?, admin?, disabled?, keep_tokens?} (server admin). A new password ends the user's console sessions and deletes its tokens unless keep_tokens.")
             .body("UserPatch")
             .reply(200, "The user as changed.", sref("User")),
         op("delete", "/api/v1/users/{user}", "user_delete", "Delete a user (server admin).")

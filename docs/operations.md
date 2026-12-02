@@ -149,7 +149,10 @@ default: the saved login, else `http://127.0.0.1:8090`) and `--token`
 (or `PKGPOD_TOKEN`; default: the saved login's, sent only to the
 server it was saved for). `pkgpod login` saves the URL and a token in
 `~/.config/pkgpod/client.json` (under `$XDG_CONFIG_HOME` when it is
-set).
+set): one that writes at most, or with `--admin` (server admins) one
+that acts as a server admin, as these commands need; either lasts 90
+days. `pkgpod admin password <user>` sets a password on the database
+and deletes the user's tokens unless `--keep-tokens`.
 
 ### API errors
 
@@ -1104,7 +1107,12 @@ has what failed, with its path. An API error's `id` is in its log line
 
   `--expires-days` takes 1 to 36500 (left out, the token never
   expires), and `--repos` only repositories the user may read: another
-  name is answered 404, as one that is not there.
+  name is answered 404, as one that is not there. A login token
+  (`pkgpod login`) lasts 90 days.
+- A password change ends the user's console sessions; set by a server
+  admin (`pkgpod user set --password`, `pkgpod admin password`) it
+  deletes the user's tokens too unless `--keep-tokens`, changed by the
+  user only when asked (`pkgpod user passwd --revoke-tokens`).
 
 - A badge token shows an internal or private repository's badges and
   nothing else.
