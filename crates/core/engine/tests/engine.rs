@@ -605,6 +605,85 @@ fn retention_and_gc() {
     assert!(store.has(&Digest::of(b"young")));
 }
 
+/// A protected label is neither moved (forced or not) nor removed, and
+/// its version stays whatever retention says; unprotected, it moves
+/// again, and a move keeps it unprotected.
+#[test]
+fn labels_protect_refuses_moves_and_removal() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    e.update_settings("r", &json!({"keep_versions": 0, "keep_days": 0}))
+        .unwrap();
+    upload(&e, "r", "f/a_1", "first");
+    e.label("r", "stable", None, "the first", false, "t")
+        .unwrap();
+    assert!(e.set_label_protected("r", "stable", true).unwrap());
+    // Protected already: nothing changes.
+    assert!(!e.set_label_protected("r", "stable", true).unwrap());
+    let is = |l: &str| -> (i64, bool) {
+        let all = e.labels("r").unwrap();
+        let x = all.iter().find(|x| x.name == l).unwrap();
+        (x.version, x.protected)
+    };
+    assert_eq!(is("stable"), (2, true));
+    upload(&e, "r", "f/a_1", "second");
+    upload(&e, "r", "f/a_1", "third");
+    let refused = |r: pkgpod_engine::Result<()>| match r {
+        Err(Error::Conflict(m)) => assert_eq!(m, "label stable is protected"),
+        other => panic!("not refused: {other:?}"),
+    };
+    refused(e.label("r", "stable", None, "", false, "t").map(|_| ()));
+    refused(e.label("r", "stable", None, "", true, "t").map(|_| ()));
+    refused(
+        e.label("r", "stable", Some(2), "the first", true, "t")
+            .map(|_| ()),
+    );
+    refused(e.unlabel("r", "stable"));
+    assert_eq!(is("stable"), (2, true));
+    // Retention keeps the labelled version, a collection its files.
+    e.gc(Duration::ZERO, false).unwrap();
+    let seqs: Vec<i64> = e.versions("r").unwrap().iter().map(|v| v.seq).collect();
+    assert_eq!(seqs, [4, 2]);
+    assert!(e.repo("r").unwrap().store().has(&Digest::of(b"first")));
+    // Unprotected: it moves, and stays unprotected.
+    assert!(e.set_label_protected("r", "stable", false).unwrap());
+    e.label("r", "stable", None, "", true, "t").unwrap();
+    assert_eq!(is("stable"), (4, false));
+    e.unlabel("r", "stable").unwrap();
+    assert!(e.labels("r").unwrap().is_empty());
+    assert!(matches!(
+        e.set_label_protected("r", "stable", true),
+        Err(Error::NotFound(_))
+    ));
+}
+
+/// A forced move onto the version a label names changes nothing, but
+/// its note; a move elsewhere is a change.
+#[test]
+fn labels_protect_same_version_move_changes_nothing() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    upload(&e, "r", "f/a_1", "first");
+    let (v, changed) = e
+        .label_changed("r", "rel", None, "a note", false, "t")
+        .unwrap();
+    assert_eq!((v.seq, changed), (2, true));
+    let (v, changed) = e
+        .label_changed("r", "rel", None, "a note", true, "t")
+        .unwrap();
+    assert_eq!((v.seq, changed), (2, false));
+    let (_, changed) = e
+        .label_changed("r", "rel", Some(2), "another", true, "t")
+        .unwrap();
+    assert!(changed);
+    assert_eq!(e.labels("r").unwrap()[0].note, "another");
+    upload(&e, "r", "f/a_1", "second");
+    let (v, changed) = e
+        .label_changed("r", "rel", None, "another", true, "t")
+        .unwrap();
+    assert_eq!((v.seq, changed), (3, true));
+}
+
 fn hosted_on(e: &Engine, name: &str, storage: &str) {
     e.create_repo(
         NewRepo {

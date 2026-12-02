@@ -21,6 +21,7 @@ mod engine;
 mod gc;
 mod storage;
 
+pub use engine::Label;
 pub use engine::{CatalogRow, Engine, Found, NewRepo, Outcome, Plan, Trust, Version};
 pub use format::{Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload};
 pub use gc::{GRACE, GcReport};

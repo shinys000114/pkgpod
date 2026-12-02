@@ -1293,7 +1293,8 @@ impl Engine {
     // ---- labels ----
 
     /// Names version `seq` (or the current one) `label`; an existing
-    /// label moves only with `force`.
+    /// label moves only with `force`, and a protected one not at all
+    /// ([`Engine::label_changed`]).
     pub fn label(
         &self,
         name: &str,
@@ -1303,6 +1304,22 @@ impl Engine {
         force: bool,
         actor: &str,
     ) -> Result<Version> {
+        Ok(self.label_changed(name, label, seq, note, force, actor)?.0)
+    }
+
+    /// [`Engine::label`], and whether it changed anything: a forced
+    /// move onto the version the label names already changes nothing,
+    /// unless its note is another (then only the note changes). A
+    /// protected label is refused (a conflict), forced or not.
+    pub fn label_changed(
+        &self,
+        name: &str,
+        label: &str,
+        seq: Option<i64>,
+        note: &str,
+        force: bool,
+        actor: &str,
+    ) -> Result<(Version, bool)> {
         check_label(label)?;
         if label.parse::<i64>().is_ok()
             || label
@@ -1320,60 +1337,135 @@ impl Engine {
                 .current(&r)?
                 .ok_or_else(|| Error::Invalid(format!("{name} has no versions")))?,
         };
-        self.db.write(|tx| {
-            let exists: Option<i64> = tx
+        let changed = self.db.write(|tx| {
+            let exists: Option<(i64, String, bool)> = tx
                 .query_row(
-                    "SELECT version FROM labels WHERE repo = ?1 AND name = ?2",
+                    "SELECT version, note, protected FROM labels WHERE repo = ?1 AND name = ?2",
+                    params![r.id, label],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            match &exists {
+                Some((_, _, true)) => return Err(protected(label)),
+                Some(_) if !force => {
+                    return Err(Error::Conflict(format!(
+                        "{name} already has a label {label}"
+                    )));
+                }
+                Some((at, was, _)) if *at == v.id => {
+                    if was == note {
+                        return Ok(false);
+                    }
+                    tx.execute(
+                        "UPDATE labels SET note = ?3 WHERE repo = ?1 AND name = ?2",
+                        params![r.id, label, note],
+                    )?;
+                    return Ok(true);
+                }
+                _ => {}
+            }
+            // A row of its own (a new rowid): webhooks are sent the
+            // labels set since the last they were sent.
+            tx.execute(
+                "INSERT OR REPLACE INTO labels (repo, name, version, created, actor, note, protected)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    r.id,
+                    label,
+                    v.id,
+                    now(),
+                    actor,
+                    note,
+                    exists.is_some_and(|e| e.2)
+                ],
+            )?;
+            Ok(true)
+        })?;
+        if changed {
+            self.bump();
+        }
+        Ok((self.version(name, v.seq)?, changed))
+    }
+
+    /// Removes label `label` of repository `name`; a protected one is
+    /// refused (a conflict).
+    pub fn unlabel(&self, name: &str, label: &str) -> Result<()> {
+        let r = self.repo(name)?;
+        self.db.write(|tx| {
+            let p: Option<bool> = tx
+                .query_row(
+                    "SELECT protected FROM labels WHERE repo = ?1 AND name = ?2",
                     params![r.id, label],
                     |r| r.get(0),
                 )
                 .optional()?;
-            if exists.is_some() && !force {
-                return Err(Error::Conflict(format!(
-                    "{name} already has a label {label}"
-                )));
+            match p {
+                None => Err(Error::NotFound(format!("{name} has no label {label}"))),
+                Some(true) => Err(protected(label)),
+                Some(false) => {
+                    tx.execute(
+                        "DELETE FROM labels WHERE repo = ?1 AND name = ?2",
+                        params![r.id, label],
+                    )?;
+                    Ok(())
+                }
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO labels (repo, name, version, created, actor, note)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![r.id, label, v.id, now(), actor, note],
+        })?;
+        self.bump();
+        Ok(())
+    }
+
+    /// Sets whether label `label` of repository `name` is protected:
+    /// while it is, it is neither moved nor removed. Whether that
+    /// changed it.
+    pub fn set_label_protected(&self, name: &str, label: &str, protected: bool) -> Result<bool> {
+        let r = self.repo(name)?;
+        let changed = self.db.write(|tx| {
+            let was: Option<bool> = tx
+                .query_row(
+                    "SELECT protected FROM labels WHERE repo = ?1 AND name = ?2",
+                    params![r.id, label],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match was {
+                None => Err(Error::NotFound(format!("{name} has no label {label}"))),
+                Some(p) if p == protected => Ok(false),
+                Some(_) => {
+                    tx.execute(
+                        "UPDATE labels SET protected = ?3 WHERE repo = ?1 AND name = ?2",
+                        params![r.id, label, protected],
+                    )?;
+                    Ok(true)
+                }
+            }
+        })?;
+        if changed {
+            self.bump();
+        }
+        Ok(changed)
+    }
+
+    /// The labels of repository `name`, by name.
+    pub fn labels(&self, name: &str) -> Result<Vec<Label>> {
+        let r = self.repo(name)?;
+        Ok(self.db.read(|c| {
+            let mut st = c.prepare(
+                "SELECT l.name, v.seq, l.note, l.created, l.protected
+                 FROM labels l JOIN versions v ON v.id = l.version
+                 WHERE l.repo = ?1 ORDER BY l.name",
             )?;
-            Ok(())
-        })?;
-        self.bump();
-        self.version(name, v.seq)
-    }
-
-    pub fn unlabel(&self, name: &str, label: &str) -> Result<()> {
-        let r = self.repo(name)?;
-        let n = self.db.write(|tx| {
-            tx.execute(
-                "DELETE FROM labels WHERE repo = ?1 AND name = ?2",
-                params![r.id, label],
-            )
-        })?;
-        if n == 0 {
-            return Err(Error::NotFound(format!("{name} has no label {label}")));
-        }
-        self.bump();
-        Ok(())
-    }
-
-    /// Sets whether label `label` of repository `name` is protected (a
-    /// dump's flag, taken in again).
-    pub fn set_label_protected(&self, name: &str, label: &str, protected: bool) -> Result<()> {
-        let r = self.repo(name)?;
-        let n = self.db.write(|tx| {
-            tx.execute(
-                "UPDATE labels SET protected = ?3 WHERE repo = ?1 AND name = ?2",
-                params![r.id, label, protected],
-            )
-        })?;
-        if n == 0 {
-            return Err(Error::NotFound(format!("{name} has no label {label}")));
-        }
-        self.bump();
-        Ok(())
+            st.query_map([r.id], |r| {
+                Ok(Label {
+                    name: r.get(0)?,
+                    version: r.get(1)?,
+                    note: r.get(2)?,
+                    created: r.get(3)?,
+                    protected: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?)
     }
 
     // ---- catalog ----
@@ -1717,6 +1809,23 @@ fn retention(r: &RepoInfo) -> (i64, i64) {
     let keep = int("keep_versions", 50).saturating_add(1);
     let before = now().saturating_sub(int("keep_days", 30).saturating_mul(86400));
     (keep, before)
+}
+
+/// A label of a repository.
+#[derive(Debug, Clone, Serialize)]
+pub struct Label {
+    pub name: String,
+    /// The number of the version it names.
+    pub version: i64,
+    pub note: String,
+    pub created: i64,
+    /// Neither moved nor removed until a repository admin unprotects it.
+    pub protected: bool,
+}
+
+/// What a move or removal of protected label `label` is answered.
+fn protected(label: &str) -> Error {
+    Error::Conflict(format!("label {label} is protected"))
 }
 
 /// A catalog row of a current version.
