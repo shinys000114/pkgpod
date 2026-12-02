@@ -77,7 +77,8 @@ fn galaxy_collections_with_ansible_galaxy() {
 
 /// The server's own failure is told in words that name nothing of the
 /// server: a publish the database does not record answers 500 "internal
-/// error".
+/// error". A collection that is no tar.gz is the client's error, told
+/// why.
 #[test]
 fn galaxy_error_bodies_name_no_path() {
     if !have("tar") {
@@ -90,21 +91,20 @@ fn galaxy_error_bodies_name_no_path() {
         r#"{"collection_info": {"namespace": "acme", "name": "hello", "version": "1.0.0"}}"#;
     write_files(&d, &[("MANIFEST.json", manifest)]);
     let data = tar_gz(&d, &["MANIFEST.json"]);
-    no_versions(&s);
     use reqwest::blocking::multipart::{Form, Part};
-    let form = Form::new().part("file", Part::bytes(data).file_name("a.tar.gz"));
-    let r = reqwest::blocking::Client::new().post(s.url("/ans/api/v3/artifacts/collections/"));
-    let r = r
-        .basic_auth("token", Some(&tok))
-        .multipart(form)
-        .send()
-        .unwrap();
-    let said = r.status().as_u16();
-    let body: Value = r.json().unwrap();
-    assert_eq!(
-        (said, &body["errors"][0]["title"]),
-        (500, &Value::from("internal error"))
-    );
+    let publish = |data: Vec<u8>| {
+        let form = Form::new().part("file", Part::bytes(data).file_name("a.tar.gz"));
+        let r = reqwest::blocking::Client::new().post(s.url("/ans/api/v3/artifacts/collections/"));
+        let r = r.basic_auth("token", Some(&tok)).multipart(form);
+        let r = r.send().unwrap();
+        let st = r.status().as_u16();
+        let body: Value = r.json().unwrap();
+        (st, body["errors"][0]["title"].as_str().unwrap().to_string())
+    };
+    let (st, why) = publish(data[..data.len() / 2].to_vec());
+    assert!(st == 400 && why.starts_with("the artifact"), "{st} {why}");
+    no_versions(&s);
+    assert_eq!(publish(data), (500, "internal error".into()));
 }
 
 /// A sha256 given in upper case is the file's; a collection was made

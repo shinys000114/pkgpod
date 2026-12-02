@@ -148,7 +148,8 @@ fn gems_bug_repush_reyank_spellings_and_yank_bodies() {
 /// The server's own failures are told in words that name nothing of
 /// the server: a push the database does not record, a yank and a
 /// removal by the API whose new indexes cannot be stored (the store's
-/// error names its path) answer 500 "internal error".
+/// error names its path) answer 500 "internal error". A gem that is no
+/// tar is the client's error, told why.
 #[test]
 fn gems_error_bodies_name_no_path() {
     if !have("tar") || !have("gzip") {
@@ -160,6 +161,8 @@ fn gems_error_bodies_name_no_path() {
     for v in ["1.0.0", "1.1.0"] {
         assert_eq!(push(&s, &tok, false, gem(&work.join(v), v, "a")).0, 200);
     }
+    let (st, why) = push(&s, &tok, false, b"hello, not a gem".to_vec());
+    assert!(st == 422 && why.starts_with("the gem"), "{st} {why}");
     let failed = (500, "internal error".to_string());
     no_versions(&s);
     assert_eq!(

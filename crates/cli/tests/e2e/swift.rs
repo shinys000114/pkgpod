@@ -160,7 +160,8 @@ fn swift_registry_with_swiftpm() {
 
 /// The server's own failure is told in words that name nothing of the
 /// server: a publish the database does not record answers 500 "internal
-/// error".
+/// error". A source archive that is no zip is the client's error, told
+/// why.
 #[test]
 fn swift_error_bodies_name_no_path() {
     if !have("zip") {
@@ -172,17 +173,19 @@ fn swift_error_bodies_name_no_path() {
     let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Greeting\")\n";
     write_files(&work, &[("G/Package.swift", manifest)]);
     let zip = zip_of(&work, &["G"]);
+    let publish = |data: Vec<u8>| {
+        let part = reqwest::blocking::multipart::Part::bytes(data).file_name("g.zip");
+        let form = reqwest::blocking::multipart::Form::new().part("source-archive", part);
+        let r = reqwest::blocking::Client::new().put(s.url("/sw/team/Greeting/1.0.0"));
+        let r = r.bearer_auth(&tok).multipart(form).send().unwrap();
+        let st = r.status().as_u16();
+        let body: serde_json::Value = r.json().unwrap();
+        (st, body["detail"].as_str().unwrap().to_string())
+    };
+    let (st, why) = publish(b"hello, not a zip".to_vec());
+    assert!(st == 422 && why != "internal error", "{st} {why}");
     no_versions(&s);
-    let part = reqwest::blocking::multipart::Part::bytes(zip).file_name("g.zip");
-    let form = reqwest::blocking::multipart::Form::new().part("source-archive", part);
-    let r = reqwest::blocking::Client::new().put(s.url("/sw/team/Greeting/1.0.0"));
-    let r = r.bearer_auth(&tok).multipart(form).send().unwrap();
-    let said = r.status().as_u16();
-    let body: serde_json::Value = r.json().unwrap();
-    assert_eq!(
-        (said, body["detail"].as_str()),
-        (500, Some("internal error"))
-    );
+    assert_eq!(publish(zip), (500, "internal error".into()));
 }
 
 /// A release's version keeps its case, scope and name are in any case.
