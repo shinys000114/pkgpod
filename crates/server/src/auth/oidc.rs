@@ -17,10 +17,12 @@
 //! once.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use pkgpod_base::addr::{Address, Use};
+use pkgpod_net::{Client, Egress, Options, Scope};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -140,29 +142,9 @@ impl Rule {
 /// An issuer's address: https, or http on the loopback (tests, a local
 /// CI); never with a user or password in it.
 fn check_issuer(url: &str) -> Result<()> {
-    let ok = reqwest::Url::parse(url).is_ok_and(|u| {
-        let host = u.host_str().unwrap_or("");
-        let loopback = host == "localhost"
-            || host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|a| a.is_loopback());
-        u.username().is_empty()
-            && u.password().is_none()
-            && !host.is_empty()
-            && match u.scheme() {
-                "https" => true,
-                "http" => loopback,
-                _ => false,
-            }
-    });
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::Invalid(format!(
-            "issuer {url:?}: an https address (http only on the loopback)"
-        )))
+    match Address::parse(url, Use::OidcIssuer) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(Error::Invalid(format!("issuer: {e}"))),
     }
 }
 
@@ -392,25 +374,34 @@ pub struct Verifier {
     seen: Mutex<HashMap<String, i64>>,
 }
 
-fn client() -> &'static reqwest::Client {
-    static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent(concat!("pkgpod/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("an HTTP client")
-    })
+/// The client issuers are asked by: the server's Egress, at the reach
+/// of a server admin's address (trust rules are theirs to set), held to
+/// what that reaches still (no cloud metadata service, say).
+fn client(egress: &Egress) -> std::result::Result<Client, String> {
+    let opts =
+        Options::new(format!("pkgpod/{}", pkgpod_base::version())).timeout(Duration::from_secs(10));
+    egress
+        .client(Scope::Admin, &opts)
+        .map_err(|e| format!("an HTTP client: {e}"))
 }
 
-/// A JSON document of at most [`MAX_DOC`] bytes.
-async fn fetch_json(url: &str) -> std::result::Result<Value, String> {
-    let mut r = client()
-        .get(url)
+/// A JSON document of at most [`MAX_DOC`] bytes, at `url`.
+async fn fetch_json(client: &Client, url: &str) -> std::result::Result<Value, String> {
+    let addr = match Address::parse(url, Use::Named) {
+        Ok(Address::Http(a)) => a,
+        Ok(_) => return Err(format!("{url}: not an http(s) URL")),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut r = client
+        .get(&addr)
+        .map_err(|e| e.to_string())?
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match pkgpod_net::refused(&e) {
+            Some(r) => r.to_string(),
+            None => e.to_string(),
+        })?;
     let mut body = Vec::new();
     while let Some(c) = r.chunk().await.map_err(|e| e.to_string())? {
         body.extend_from_slice(&c);
@@ -421,14 +412,21 @@ async fn fetch_json(url: &str) -> std::result::Result<Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("{url}: {e}"))
 }
 
-/// An issuer's keys, from the key set its discovery document names.
-async fn fetch_keys(issuer: &str) -> std::result::Result<Vec<Jwk>, String> {
-    let doc = fetch_json(&format!("{issuer}/.well-known/openid-configuration")).await?;
+/// An issuer's keys, from the key set its discovery document names,
+/// asked for through `egress`.
+async fn fetch_keys(egress: &Egress, issuer: &str) -> std::result::Result<Vec<Jwk>, String> {
+    let client = client(egress)?;
+    let doc = fetch_json(
+        &client,
+        &format!("{issuer}/.well-known/openid-configuration"),
+    )
+    .await?;
     let uri = doc["jwks_uri"]
         .as_str()
         .ok_or("no jwks_uri in its discovery document")?;
-    check_issuer(uri).map_err(|e| e.to_string())?;
-    let set = fetch_json(uri).await?;
+    // https, or http on the loopback, as an issuer.
+    check_issuer(uri).map_err(|e| format!("jwks_uri: {e}"))?;
+    let set = fetch_json(&client, uri).await?;
     Ok(serde_json::from_value(set["keys"].clone()).unwrap_or_default())
 }
 
@@ -443,7 +441,7 @@ impl Verifier {
     /// when old or when asked to (that at most every
     /// [`KEYS_ASKED_AGAIN`]); after a failure, not asked for again
     /// within that either.
-    async fn keys(&self, issuer: &str, again: bool) -> Result<Vec<Jwk>> {
+    async fn keys(&self, egress: &Egress, issuer: &str, again: bool) -> Result<Vec<Jwk>> {
         let fail = |e: String| Error::Forbidden(format!("the issuer's keys: {e}"));
         // Keys kept fresh need no wait behind an asking (one any caller
         // can bring about with a key the issuer does not have).
@@ -491,7 +489,7 @@ impl Verifier {
                 asked.insert(issuer.to_string(), Instant::now());
             }
         }
-        let keys = match fetch_keys(issuer).await {
+        let keys = match fetch_keys(egress, issuer).await {
             Ok(k) => k,
             Err(e) => {
                 self.failed
@@ -513,8 +511,9 @@ impl Verifier {
     }
 
     /// The claims of a token whose signature, issuer and times hold;
-    /// `issuers`: the ones some rule names.
-    pub async fn verify(&self, jwt: &str, issuers: &[String]) -> Result<Value> {
+    /// `issuers`: the ones some rule names, whose keys are asked for
+    /// through `egress`.
+    pub async fn verify(&self, egress: &Egress, jwt: &str, issuers: &[String]) -> Result<Value> {
         let bad = || Error::Forbidden("the OIDC token is not well formed".into());
         let mut parts = jwt.trim().split('.');
         let (Some(h), Some(p), Some(sig), None) =
@@ -539,7 +538,7 @@ impl Verifier {
         let input = format!("{h}.{p}");
         let mut ok = false;
         for again in [false, true] {
-            let keys = self.keys(iss, again).await?;
+            let keys = self.keys(egress, iss, again).await?;
             let mut found = keys
                 .iter()
                 .filter(|k| kid.is_empty() || k.kid == kid)
@@ -634,7 +633,7 @@ pub async fn exchange(app: &Arc<App>, jwt: &str, rule: Option<&str>) -> Result<V
         crate::api::blocking(app, move |_| rules(&app2)).await?
     };
     let issuers: Vec<String> = all.iter().map(|r| r.issuer.clone()).collect();
-    let claims = app.oidc.verify(jwt, &issuers).await?;
+    let claims = app.oidc.verify(&app.egress(), jwt, &issuers).await?;
     let iss = claims["iss"].as_str().unwrap_or("").trim_end_matches('/');
     let auds: Vec<String> = match &claims["aud"] {
         Value::String(s) => vec![s.clone()],
@@ -932,6 +931,7 @@ mod tests {
             }
         });
         let v = Verifier::default();
+        let egress = Egress::new(pkgpod_net::Allow::default(), None);
         let t = iss.token(json!({"aud": "pkgpod"}));
         let rest = t.split_once('.').unwrap().1;
         let other = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -939,14 +939,14 @@ mod tests {
         let issuers = [url.clone()];
         for _ in 0..5 {
             assert!(
-                v.verify(&format!("{other}.{rest}"), &issuers)
+                v.verify(&egress, &format!("{other}.{rest}"), &issuers)
                     .await
                     .is_err()
             );
         }
         // The two documents once, and once again for the unknown key.
         assert_eq!(asked.load(Ordering::SeqCst), 4);
-        assert!(v.verify(&t, &issuers).await.is_ok());
+        assert!(v.verify(&egress, &t, &issuers).await.is_ok());
         assert_eq!(asked.load(Ordering::SeqCst), 4);
     }
 
@@ -1038,6 +1038,40 @@ mod tests {
         assert!(app.auth.token(&t).is_some());
     }
 
+    /// An issuer is asked through the Egress: though a server admin set
+    /// it, the key set its document names is not fetched from a cloud
+    /// metadata service.
+    #[tokio::test]
+    async fn egress_oidc_keys_never_come_from_a_metadata_service() {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let doc = json!({"issuer": url, "jwks_uri": "https://169.254.169.254/keys"}).to_string();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let mut r = BufReader::new(conn.try_clone().unwrap());
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{doc}",
+                    doc.len()
+                );
+            }
+        });
+        let v = Verifier::default();
+        let egress = Egress::new(pkgpod_net::Allow::default(), None);
+        let t = testutil::Issuer::new(&url).token(json!({"aud": "pkgpod"}));
+        let e = v.verify(&egress, &t, &[url]).await.unwrap_err().to_string();
+        let why = "169.254.169.254: an internal address is for server admins (or upstream_allow)";
+        assert!(e.ends_with(why), "{e}");
+    }
+
     /// Keys kept fresh are used while their issuer is asked (for a key
     /// it does not have, say), not after that is answered.
     #[tokio::test]
@@ -1045,6 +1079,7 @@ mod tests {
         let url = "http://127.0.0.1:1";
         let iss = testutil::Issuer::new(url);
         let v = Verifier::default();
+        let egress = Egress::new(pkgpod_net::Allow::default(), None);
         let keys: Vec<Jwk> = serde_json::from_value(iss.jwks()["keys"].clone()).unwrap();
         v.keys
             .lock()
@@ -1060,7 +1095,7 @@ mod tests {
         let _asking = one.lock().await;
         let t = iss.token(json!({"aud": "pkgpod"}));
         let issuers = [url.to_string()];
-        let r = tokio::time::timeout(Duration::from_secs(5), v.verify(&t, &issuers)).await;
+        let r = tokio::time::timeout(Duration::from_secs(5), v.verify(&egress, &t, &issuers)).await;
         assert!(r.expect("it waited for the asking").is_ok());
     }
 
@@ -1094,19 +1129,24 @@ mod tests {
             }
         });
         let v = Verifier::default();
+        let egress = Egress::new(pkgpod_net::Allow::default(), None);
         let t = testutil::Issuer::new(&url).token(json!({"aud": "pkgpod"}));
         let issuers = [url.clone()];
         let (a, b, c) = tokio::join!(
-            v.verify(&t, &issuers),
-            v.verify(&t, &issuers),
-            v.verify(&t, &issuers)
+            v.verify(&egress, &t, &issuers),
+            v.verify(&egress, &t, &issuers),
+            v.verify(&egress, &t, &issuers)
         );
         for r in [a, b, c] {
             let e = r.unwrap_err().to_string();
             assert!(e.contains("500"), "{e}");
         }
         for _ in 0..3 {
-            let e = v.verify(&t, &issuers).await.unwrap_err().to_string();
+            let e = v
+                .verify(&egress, &t, &issuers)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(e.contains("500"), "{e}");
         }
         assert_eq!(asked.load(Ordering::SeqCst), 1);
