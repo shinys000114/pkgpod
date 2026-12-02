@@ -8,6 +8,44 @@ meaning. Data of the development builds before it is refused (their
 schema was one baseline, edited in place); it moves with `pkgpod admin
 export`, run by the build that made it, and `pkgpod admin import`.
 
+Coming from a development build, these change what people, clients and
+scripts see (each is described below):
+
+- Admins log in again with `pkgpod login --admin`: the token a plain
+  `pkgpod login` saves writes at most, and only a token of role admin
+  does an admin's work, of the server or of a repository's settings
+  and grants. Console sessions are as they were.
+- Tokens made before are not taken in by `admin import`, and one of
+  their shape is refused: a token is `pkgpod_` and 36 base62
+  characters, the last six a checksum. Make CI and client tokens
+  anew.
+- Webhook receivers check the new signature: `X-Pkgpod-Signature-256`
+  is the HMAC of `<X-Pkgpod-Timestamp>.<body>`, no longer of the body
+  alone, and a delivery says when it was sent.
+- The API's errors, and the console's JSON ones, are one envelope,
+  `{"error", "code", "class", "id", "field"}` (`error` is still the
+  sentence); a body with a top-level field the API does not know is
+  refused (422), and an anonymous write to a repository the caller may
+  read is 401, not 403.
+- A caller who has not logged in no longer sees who made a version or
+  started a job, nor an import's or a republish's summary and log.
+- A group that lists a proxy before a hosted or mirror member is
+  refused (400), not reordered; a name a hosted member has held no
+  longer comes from a proxy member.
+- Each storage holds its mark, `.pkgpod-storage`: one without it (a
+  storage an import took over in place) is offline, its repositories
+  answering 503, until `pkgpod storage adopt <name>`.
+- A job the server stopped under is `stopped`, not `cancelled`, and a
+  sync or republish so stopped runs again at the next start.
+- `pkgpod login --oidc` and the action ask the CI for a token for the
+  server's address, no longer for `pkgpod`: a trust rule made again
+  from a dump keeps the audience it had, so give the job `--audience`
+  (the action's `audience`) as the rule names it, or make the rule
+  again without one, which then takes `console_url` (set it first).
+- Behind a reverse proxy, set `trusted_proxies`: password logins lock
+  for 15 minutes after more than ten failures in a row, by user alone
+  where the setting does not say who the client is.
+
 Formats:
 
 - **Debian**: hosted repositories with signed indexes for every version
@@ -138,11 +176,13 @@ Formats:
   outcome told at the finalizing URL, retract and unretract.
 
 Everywhere: versions of every hosted repository with labels
-(`@label` addresses; `-/label/<label>/` for npm), diffs, rollback and
-promotion as previewed plans, which say which links (files links, OCI
-and npm tags) they leave pointing at nothing; repositories reached by
-their own host names and paths; users, teams, roles per repository and
-scoped tokens;
+(`@label` addresses; `-/label/<label>/` for npm; a repository's admins
+protect one, which then is neither moved nor removed, 409, until it is
+unprotected: `pkgpod label --protect`, `--unprotect`), diffs, rollback
+and promotion as previewed plans, which say which links (files links,
+OCI and npm tags) they leave pointing at nothing; repositories reached
+by their own host names and paths; users, teams, roles per repository
+and scoped tokens;
 each repository's `visibility`: `public` (anyone reads it), `internal`
 (every user who logs in, a token only within its scope) or `private`
 (the default: those granted read), a group's the least open of its
@@ -165,7 +205,19 @@ what is signed), an issuer is https (http only on a loopback address),
 and changing or removing a rule deletes the tokens it gave; a token is
 made only if its rule, read again as it is made, still says what it
 said when the CI's token was checked (else the CI asks for a new OIDC
-token). An issuer's keys are fetched for one exchange at a time, the
+token). An exchanged token is remembered in the database until it
+expires, so a restart forgets none; one that would live more than an
+hour more is refused. A GitHub rule is pinned by the first token it
+accepts to that token's `repository_id` and `repository_owner_id`
+(an audit row, `trust pin`), refusing tokens of other ids after. A
+rule made without `--audience` takes the server's `console_url` as it
+then is, and `pkgpod login --oidc` and the action ask the CI for a
+token for the address of the server they talk to. A version such a
+token makes by an upload, or by npm's, PyPI's or cargo's publish,
+keeps where it came from (the job's `repository`, `workflow`,
+`workflow_ref`, `ref`, `sha` and `run_id`): its `provenance` in the
+API and the console's Versions tab, for callers who logged in. An
+issuer's keys are fetched for one exchange at a time, the
 others waiting for its answer, and a failed fetch is remembered for a
 minute and given to the exchanges that need its keys meanwhile; kept
 keys older than ten minutes are not used while it fails. The server
@@ -173,10 +225,20 @@ hands out the `pkgpod` command (`/cli/pkgpod`, `/cli/install.sh`, `GET
 /api/v1/cli`), and `action.yml` makes publishing one step of a
 workflow.
 
-Webhooks: new versions, labels and ended jobs (or only failed ones)
-sent as JSON (signed when the hook has a secret), a GitHub
-`repository_dispatch` or a Slack line, retried after 1, 5 and 30
-minutes and 2 hours, with a delivery log kept 30 days.
+Webhooks: new versions, labels and ended jobs (or only failed ones),
+and a proxy's source (its upstream or a fallback) that begins to fail
+or answers again (`upstream`, `failing` and `recovered`, one an hour
+at most for each proxy), sent as JSON, a GitHub `repository_dispatch`,
+a Slack line, or a body of the hook's own (`template`: `{{event}}`,
+`{{repo}}`, `{{version}}`, `{{summary}}`, `{{actor}}`, `{{time}}`,
+`{{url}}` filled in, escaped where its content type is JSON; another
+placeholder is refused as the hook is saved), for Discord, Mattermost,
+ntfy and the like; retried after 1, 5 and 30 minutes and 2 hours, with
+a delivery log kept 30 days. Each delivery has `X-Pkgpod-Timestamp`,
+the Unix seconds it was sent at, and a `json` or `template` hook with
+a secret signs that time and the body, `sha256=` and the HMAC-SHA256
+of `<time>.<body>`, so a receiver can refuse one sent again later. A
+hook is sent only what happens after it was made.
 
 Rights: a token does at most what its user may, and at most its role:
 read, write, or admin, which a token has only when asked for (`token
@@ -209,12 +271,28 @@ A token is `pkgpod_`, 30 random base62 characters and
 their CRC32 in 6 more, so that leak scanners recognise one offline; a
 token that fails the check is refused before the database is read, and
 tokens of an earlier shape no longer work. A password beginning with
-`pkgpod_`, as tokens do, is refused. Failed logins are logged as warnings and counted, every
-one, in the audit log (counts held back are written every ten seconds
-and when the server stops); a refused token, however it is sent (as a
-password, `Bearer`, `Token`, alone, or as NuGet's API key), is counted
-in its surface's `tokens` row and logged for each of the first ten,
-then with its count at most every ten seconds. The API refuses writes
+`pkgpod_`, as tokens do, is refused. Password logins (the console's,
+and a password in Basic on the API and the serving listeners) wait
+from the third failure in a row, a second doubling up to 8, and after
+more than ten are locked for 15 minutes (429 with `Retry-After`), the
+right password too; tokens are never locked. They are counted by user
+and client address where the server setting `trusted_proxies` names
+the reverse proxies whose `X-Forwarded-For` says who the client is,
+else by user alone. A lock is an audit row, kept across a restart, and
+lifted by `pkgpod admin unlock <user>` or `DELETE
+/api/v1/users/<user>/locks`. A team has admins, who add and take out
+its members and make them admins (`pkgpod team join`, `leave`,
+`admin`, `unadmin`, `show`); server admins make and delete teams,
+name a new one's first admin and alone take its last admin away. Who
+made a version and who started a job, and an import's or a
+republish's summary and log, are shown to callers who logged in, not
+to anonymous readers. Failed logins are logged as warnings and
+counted, every one, in the audit log (counts held back are written
+every ten seconds and when the server stops); a refused token,
+however it is sent (as a password, `Bearer`, `Token`, alone, or as
+NuGet's API key), is counted in its surface's `tokens` row and logged
+for each of the first ten, then with its count at most every ten
+seconds. The API refuses writes
 a browser sends from another site (by `Origin` and `Sec-Fetch-Site`),
 as the serving listeners do.
 
@@ -249,6 +327,16 @@ the repositories whose address is on an internal network that
 
 The API and the CLI:
 
+- Every error of the API, and every JSON error of the console, is one
+  envelope: `error` (a sentence), `code` (`not_found`,
+  `unknown_field`, ...), `class` (`validation`, `auth`, `rate`,
+  `transient`, `permanent`), `id` and, where one is at fault,
+  `field`. The server logs one line with the id (`answered <status>
+  <code>, id <id>: ...`), and `pkgpod` prints an error with it. A body
+  with a top-level field the API does not know is refused (422,
+  `unknown_field`); an anonymous write to a repository the caller may
+  read is 401. A write that changes nothing (a file uploaded again, a
+  tag moved to the version it names) writes no audit row.
 - A list cut at its limit says so: `x-pkgpod-more: true` on a
   repository's packages and on search, `more` in a proxy's cache list;
   the CLI's `--limit` sets the limit, and the CLI says when a list was
@@ -397,7 +485,10 @@ login page says where the first admin's password is kept only until
 the first login to the console. Every answer of the management
 listener (the API's and its 404 too) has `X-Content-Type-Options:
 nosniff` and `Referrer-Policy: same-origin`, its pages also
-`no-store` and a Content-Security-Policy.
+`no-store` and a Content-Security-Policy. Over https (TLS, or
+`X-Forwarded-Proto: https`) the session cookie is
+`__Host-pkgpod_session`, `Secure`, which no other host or plain http
+page can set in its place.
 
 Signing keys are kept by pkgpod itself: OpenPGP keys are generated
 (Ed25519) or imported (`pkgpod key import`, as `gpg
@@ -412,8 +503,16 @@ browser does not tick them again on reload.
 Operations:
 
 - `pkgpod admin check [--deep]` checks that every version reads whole
-  and every blob it names is stored (and, deep, has its hash); it
-  gives the total when there are more problems than it lists.
+  and every blob it names is stored (and, deep, has its hash), and that
+  the audit log's hash chain holds; it gives the total when there are
+  more problems than it lists.
+- The audit log: each row has what its target is, a repository's id
+  and a hash chained to the row before, so a row changed or removed by
+  hand shows (the daily run checks it, `/metrics` has
+  `pkgpod_audit_chain_broken`); rows older than `audit_days` (0, the
+  default: none) go in the daily run, which `pkgpod cleanup` runs
+  now, unless the chain is broken. `admin export --audit` writes them
+  with their hashes.
 - `pkgpod admin backup <dir>` and `pkgpod admin restore <dir>`: the
   database, signing keys, job logs and content stores (mirrors' trees
   with `--mirrors`), while the server runs.
@@ -431,11 +530,17 @@ Operations:
 - `pkgpod serve` holds a lock on `<data_dir>/pkgpod.lock` (its pid in
   it): a second server on the same data directory is refused. At start
   it removes what a stopped or killed server left half done (import
-  staging, `state/.<repo>.import` beside the mirrors' state, and
-  partial uploads).
+  staging, `state/.<id>.import` beside the mirrors' state, by the
+  repository's id, and partial uploads).
 - Stopping answers the requests in flight (30 s) and gives the jobs it
-  cancels 10 s to end; they are recorded cancelled, "the server
-  stopped". The data survives the server being killed. The Debian
+  stops 10 s to end; they are recorded `stopped`, "the server
+  stopped", as are those of a server that was killed, at its next
+  start. Then each stopped sync or republish that is its repository's
+  newest of its kind runs again, as a new job by `server` (its
+  `retry_of` the stopped one), until three runs of it have started;
+  an import is not run again. The repository's status, the console's
+  jobs and `/metrics` (`pkgpod_jobs_stopped`, `pkgpod_jobs_retried`)
+  say so. The data survives the server being killed. The Debian
   package's unit sends SIGTERM to the server alone, kills what is left
   once it is gone (`KillMode=mixed`), waits 60 s and allows 65536 open
   files.
@@ -452,10 +557,25 @@ Operations:
   `pkgpod schedule pause` stops scheduled syncs until resumed. At most
   `syncs_per_storage` syncs (2) run at once on one storage; the others
   queue. A failed rsync pass reports rsync's first error line.
-- Jobs: syncs and imports, one at a time per repository, each with a
-  log (streamed live in the console, in backups). Ended jobs older than
+- Jobs: syncs, imports and the server's republishes, one at a time per
+  repository, each with a log (streamed live in the console, in
+  backups); a job's id is never given again. Ended jobs older than
   `jobs_days` (90) go with their logs in the daily run, each
   repository's newest ten kept.
+- Storages: each directory holds its storage's mark
+  (`.pkgpod-storage`, its name and id), written by `storage set` into
+  an empty directory (one holding other files is refused, 409). A
+  storage whose directory lacks its mark as the server starts (a disk
+  not mounted, another server's storage) is offline: its repositories,
+  and groups listing one, answer 503, nothing is written or collected
+  there, and `storage list`, a status and `/metrics` say so, while the
+  other storages serve. `pkgpod storage adopt <name>` takes files that
+  are the storage's for its own.
+- Republishing on the server's own (a job of kind `republish`): a deb
+  repository with `valid_days` in the last day of its validity, and a
+  repository whose signing key is no longer the one it was signed with
+  (`key default` naming another, a key replaced, a new RSA or usign
+  key), checked at start, hourly and after a key changes.
 - The public address of the console (`console_url`) and the GitHub
   action's place (`ci_action`) are server settings, which the install
   script and the console's CI examples name; without `console_url` a
@@ -503,14 +623,30 @@ Operations:
   one is read so). For each package the first member that has it answers
   alone (versions are not merged, so a package further down never adds
   to or outranks it); a proxy member whose upstream fails, keeping
-  nothing for the name, ends the search with a 502. Listings, pypi's
-  project list and npm's and cargo's search show every member's. Readers
+  nothing for the name, ends the search with a 502. Names are compared
+  by the key their clients take them by (pypi's PEP 503 name, a crate's
+  with `-` as `_`, ...). A name a hosted member has held (from its first
+  version on, removed since or not, and kept by the group when the
+  member leaves it, unless `--release`) or one the group's `reserve`
+  names never comes from a proxy member; its `block` names come from
+  none, and its `release` names from a proxy again (a go group answers
+  the refused ones 403, so that go stops there); a proxy member is
+  asked only for what its `include` takes and its `exclude` leaves.
+  Listings, pypi's project list and npm's and cargo's search show each
+  name once, the first member's, less what the group blocks. Readers
   of a group read its members through it (a group is read as open as its
   least open member, so while it has one that is not public its answers
   are private, as above; it may not be set more open than a member it
-  lists, nor be given a member less open than itself); only who may read
-  a repository makes it a member; a deleted member leaves its groups.
-  Publishing goes to a member.
+  lists, nor be given a member less open than itself); adding a member
+  that is not public needs admin on it, a member's admin may take it
+  out, and a member's name is shown only to the group's admins and its
+  own readers; a deleted member leaves its groups. A group of npm, PyPI,
+  cargo, Maven, Go or files may have a deploy member (`deploy`), its
+  first, hosted: what is published through the group goes there, with
+  the caller's own rights on it, and takes no name new to it that the
+  group has from another member unless the group reserves or releases
+  it (npm 403, cargo 409, PyPI 400, Maven and Go 409). Without one,
+  publishing goes to a member.
 - Proxy repositories (`-k proxy -s upstream=<registry>`): a registry's
   files fetched when asked for and kept (garbage collection keeps them),
   its metadata asked for again after `metadata_minutes` and served as it
@@ -518,7 +654,8 @@ Operations:
   without asking it for a minute or until its late answer, which is
   kept all the same when it is in whole within that minute and nothing
   newer was kept meanwhile); names in `exclude` are never asked
-  upstream; only the upstream and URLs its own metadata named are
+  upstream, and where `include` names some, only those are; only the
+  upstream and URLs its own metadata named are
   fetched, and a file whose digest is not the one its metadata gives is
   refused and not kept. The cache is managed by hand (`pkgpod cache
   <repo> list|pin|unpin|evict|prefetch`, the console's Cache tab), with
