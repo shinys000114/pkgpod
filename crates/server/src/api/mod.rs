@@ -219,8 +219,11 @@ impl App {
     pub fn plan_reply(&self, c: &Caller, plan: Plan, apply: bool) -> Result<Value> {
         if apply {
             let out = self.engine.apply(&plan, c.name())?;
-            self.auth
-                .audit(c.name(), "change", &plan.repo, &out.summary);
+            // A plan that changed nothing is no change to record.
+            if out.version.is_some() {
+                self.auth
+                    .audit(c.name(), "change", &plan.repo, &out.summary);
+            }
             return Ok(outcome_json(&out));
         }
         let shown = plan_json(&plan);
@@ -869,7 +872,9 @@ pub(crate) async fn cache_change(
                     ("unpin", None) => e.cache_pin(&repo, &paths, false)?,
                     _ => e.cache_evict(&repo, &paths)?,
                 };
-                app.auth.audit(c2.name(), &what, &repo, &detail);
+                if n > 0 {
+                    app.auth.audit(c2.name(), &what, &repo, &detail);
+                }
                 Ok(n)
             })
             .await?;
@@ -1730,7 +1735,9 @@ pub(crate) async fn plan_apply(
         // Rights may have changed since the plan was made.
         app.repo_for(&c, &plan.repo, Role::Write)?;
         let out = app.engine.apply(&plan, c.name())?;
-        app.auth.audit(c.name(), "change", &plan.repo, &out.summary);
+        if out.version.is_some() {
+            app.auth.audit(c.name(), "change", &plan.repo, &out.summary);
+        }
         Ok(Json(outcome_json(&out)))
     })
     .await
@@ -1821,7 +1828,10 @@ pub(crate) async fn upload(
     // repository found above, not one made again under its name since.
     blocking(&app, move |app| {
         let out = app.engine.upload_batch(&r, &files, &params, c.name())?;
-        pkgpod_proto::host::Host::audit_in(app, c.name(), "upload", &r, &out.summary);
+        // Files all there already changed nothing: no row.
+        if out.version.is_some() {
+            pkgpod_proto::host::Host::audit_in(app, c.name(), "upload", &r, &out.summary);
+        }
         Ok(Json(
             json!([{"summary": out.summary, "version": out.version.map(|v| v.seq)}]),
         ))

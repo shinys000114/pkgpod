@@ -997,3 +997,34 @@ fn files_fetch_a_head_of_a_file_not_kept_asks_only_head() {
     assert_eq!((st, got.as_str()), (200, "hello head\n"));
     assert_eq!(up.asked("GET"), 1);
 }
+
+/// A write that changes nothing (the same file PUT again, uploaded
+/// again through the API) writes no audit row; the one that changed the
+/// tree writes its one. A tree PUT's answer is revalidated, as a write's
+/// answer is (it had no Cache-Control).
+#[test]
+fn errors_a_write_that_changes_nothing_writes_no_audit_row() {
+    let s = Server::start();
+    cli_ok(&s, "repo create acme -f files");
+    let tok = cli_token(&s, "writer --write");
+    let put = || {
+        let r = send_as(
+            reqwest::Method::PUT,
+            &s.url("/acme/docs/hello.txt"),
+            Who::Bearer(&tok),
+            "hello",
+        );
+        assert_eq!(r.status, 201, "{}", r.body);
+        // Of a caller with credentials: kept out of shared caches too.
+        assert_eq!(r.h("cache-control").as_deref(), Some("private, no-cache"));
+        serde_json::from_str::<Value>(&r.body).unwrap()["version"].clone()
+    };
+    let first = put();
+    assert!(first.is_u64(), "{first}");
+    assert_eq!(put(), Value::Null);
+    assert_eq!(audited_rows(&s, "acme", "upload").len(), 1);
+    upload_text(&s, "acme", "docs/hello.txt", "hello");
+    assert_eq!(audited_rows(&s, "acme", "upload").len(), 1);
+    upload_text(&s, "acme", "docs/other.txt", "hello, again");
+    assert_eq!(audited_rows(&s, "acme", "upload").len(), 2);
+}

@@ -2205,19 +2205,26 @@ async fn put(
         let out = app2.engine.upload(&r, &up, &params, &actor)?;
         #[cfg(test)]
         app2.after_change(&r.name);
-        pkgpod_proto::host::Host::audit_in(&*app2, &actor, "upload", &r, &out.summary);
+        // What changed nothing (already there) is no change to record.
+        if out.version.is_some() {
+            pkgpod_proto::host::Host::audit_in(&*app2, &actor, "upload", &r, &out.summary);
+        }
         Ok::<_, pkgpod_engine::Error>(out)
     })
     .await;
     match res {
-        Ok(Ok(out)) => (
-            StatusCode::CREATED,
-            axum::Json(json!({
-                "summary": out.summary,
-                "version": out.version.map(|v| v.seq),
-            })),
-        )
-            .into_response(),
+        Ok(Ok(out)) => {
+            let mut r = (
+                StatusCode::CREATED,
+                axum::Json(json!({
+                    "summary": out.summary,
+                    "version": out.version.map(|v| v.seq),
+                })),
+            )
+                .into_response();
+            cache::set(r.headers_mut(), Class::Answer, StatusCode::CREATED);
+            r
+        }
         Ok(Err(e)) => Error::from(e).into_response(),
         Err(e) => Error::from(e).into_response(),
     }
