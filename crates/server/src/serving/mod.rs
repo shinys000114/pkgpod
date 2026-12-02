@@ -3887,7 +3887,8 @@ mod tests {
     /// 16 MiB of it were: the answer says the connection closes (the
     /// client still sends what is not read), where it said nothing and
     /// the connection was closed under the client. A tree PUT past its
-    /// format's limit, and `npm audit`'s query past its own.
+    /// format's limit, and `npm audit`'s query past the read-off's (npm
+    /// leaves its body to the server).
     #[tokio::test(flavor = "multi_thread")]
     async fn drain_none_past_a_limit_and_say_the_connection_closes() {
         use base64::Engine;
