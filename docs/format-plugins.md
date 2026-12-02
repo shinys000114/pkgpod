@@ -325,7 +325,8 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   role (`serving::take_label`; a label's version is read-only), and
   hands `serve` the version and the label in `At`. Most pass an `Ask`
   (repository, version, `rel`, `base`, caller, and the caller's role
-  where an answer depends on it: cargo's owners) to the format's
+  where an answer depends on it: cargo's owners; npm's and cargo's
+  also the request's writer, `protocols::writer`) to the format's
   `pub async fn handle(app, ask, req)`.
 - `serving::client_base` gives the repository's URL as the request
   reached it, for absolute URLs in answers (`serving::labelled_base`,
@@ -351,7 +352,16 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   `upload_batch` or `change`, inside `tokio::task::spawn_blocking`,
   and are recorded with `Host::audit_in`, only when the write made a
   version (`out.version.is_some()`): one that changed nothing (what
-  was there already) writes no row. Each takes the repository
+  was there already) writes no row. npm, PyPI and cargo write only
+  through the request's writer instead (`pkgpod_proto::host::Writer`,
+  which the server hands out with the request, for the repository it
+  found and its caller), as the tree's PUT does (Maven's, files' and
+  Go's uploads): its `change` and `upload` make the version and record
+  the row under the action named, so that every write of their
+  requests passes one place. A test holds the crates of these six
+  formats to reading the engine alone
+  (`write_path_deploy_member_formats_write_only_through_the_writer`).
+  Each takes the repository
   the request found (its `RepoInfo`), not its name: once that one is
   deleted, the write is refused with `Error::Deleted`, though one was
   made again under its name meanwhile (answer 404, as for a repository
