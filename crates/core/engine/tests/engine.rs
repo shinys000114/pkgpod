@@ -10,6 +10,7 @@ use pkgpod_base::Digest;
 use pkgpod_base::db::Db;
 use pkgpod_engine::cache::{CacheKind, CacheRow, Commit};
 use pkgpod_engine::format::{NoSigner, OpSpec};
+use pkgpod_engine::secrets::SecretKind;
 use pkgpod_engine::settings::Field;
 use pkgpod_engine::tree::{Edit, Entry};
 use pkgpod_engine::{Cx, Engine, Error, Format, Item, Kind, NewRepo, PublishCx, Trust, Upload};
@@ -936,7 +937,7 @@ fn errors_name_what_is_taken() {
 /// recorded after. The flag and the upstream secret go with their
 /// repository.
 #[test]
-fn schema_addr_trusted_and_upstream_secrets_go_with_the_repository() {
+fn schema_addr_trusted_and_upstream_secret_go_with_the_repository() {
     let (_d, e) = engine();
     let r = proxy(&e, "px");
     assert!(!e.addr_trusted(r.id).unwrap());
@@ -944,15 +945,10 @@ fn schema_addr_trusted_and_upstream_secrets_go_with_the_repository() {
     assert!(e.addr_trusted(r.id).unwrap());
     e.set_addr_trusted("px", false).unwrap();
     assert!(!e.addr_trusted(r.id).unwrap());
-    e.db()
-        .write(|tx| {
-            tx.execute(
-                "INSERT INTO upstream_secrets (repo, origin, username, secret, updated, actor)
-                 VALUES (?1, 'https://up.example.org:443', 'acme', x'00', 1, 'admin')",
-                [r.id],
-            )
-        })
+    let origin = "https://up.example.org";
+    e.set_upstream_secret(r.id, origin, SecretKind::Basic, b"sealed", "admin")
         .unwrap();
+    assert_eq!(e.upstream_secrets(r.id).unwrap().len(), 1);
     e.delete_repo("px").unwrap();
     let left: i64 = e
         .db()
@@ -964,6 +960,14 @@ fn schema_addr_trusted_and_upstream_secrets_go_with_the_repository() {
         e.set_addr_trusted("px", true),
         Err(Error::NotFound(_))
     ));
+    // Nor are they set for the one deleted, or found on one made again
+    // under its name.
+    let set = e.set_upstream_secret(r.id, origin, SecretKind::Basic, b"sealed", "admin");
+    assert!(matches!(set, Err(Error::NotFound(_))), "{set:?}");
+    let again = proxy(&e, "px");
+    assert_ne!(again.id, r.id);
+    assert!(e.upstream_secrets(again.id).unwrap().is_empty());
+    assert_eq!(e.sealed_upstream_secret(again.id, origin).unwrap(), None);
 }
 
 /// The trust in an address fetched from follows who set it, written

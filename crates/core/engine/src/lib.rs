@@ -11,6 +11,7 @@ pub mod cache;
 pub mod check;
 pub mod format;
 pub mod schema;
+pub mod secrets;
 pub mod settings;
 pub mod tree;
 pub mod version;

@@ -95,15 +95,18 @@ CREATE TABLE cache (
     PRIMARY KEY (repo, path)
 ) WITHOUT ROWID;
 -- What a proxy logs in to its upstream with, given for that origin
--- (scheme://host:port) only; the secret is sealed.
+-- (scheme://host[:port]) only: `kind` basic or bearer, `secret` the
+-- value sealed (the server's key, bound to the row's repo, origin and
+-- kind); who set it and when.
 CREATE TABLE upstream_secrets (
-    repo INTEGER PRIMARY KEY REFERENCES repos(id) ON DELETE CASCADE,
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     origin TEXT NOT NULL,
-    username TEXT NOT NULL,
+    kind TEXT NOT NULL,
     secret BLOB NOT NULL,
     updated INTEGER NOT NULL,
-    actor TEXT NOT NULL
-);
+    actor TEXT NOT NULL,
+    PRIMARY KEY (repo, origin)
+) WITHOUT ROWID;
 "];
 
 pub fn migrate(db: &Db) -> pkgpod_base::Result<()> {
