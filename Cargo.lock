@@ -2594,6 +2594,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkgpod-net"
+version = "0.0.0"
+dependencies = [
+ "pkgpod-base",
+ "reqwest",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "pkgpod-npm"
 version = "0.0.0"
 dependencies = [

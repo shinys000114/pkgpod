@@ -1,0 +1,16 @@
+[package]
+name = "pkgpod-net"
+description = "pkgpod platform: outbound fetches, held to the reach of who set the address (resolver, redirects, proxy, rsync)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pkgpod-base.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true

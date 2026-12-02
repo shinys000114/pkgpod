@@ -35,7 +35,10 @@ The workspace, in brief:
 - `crates/core/proto`: what a format's client protocol is held to and
   given (the rights rule, bodies, replies, forms, what it asks of the
   server) and what a format says of its trees' files.
-- `crates/core/base`: the database, the content store, digests.
+- `crates/core/base`: the database, the content store, digests,
+  addresses.
+- `crates/core/net`: outbound HTTP clients and rsync targets, held to
+  the reach of who set the address.
 - `crates/mirror`: the mirror engines (apt, dnf, Arch and Alpine
   repositories over HTTP, rsync, file trees over HTTP listings) and
   the registry client for OCI imports.

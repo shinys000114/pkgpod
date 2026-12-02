@@ -6,7 +6,7 @@ module's doc comment for more.
 
 ## Crates
 
-One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, the engine and `proto`, `formats/` one crate per format, `mirror/`, `server/`, `cli/`):
+One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, the engine, `proto` and `net`, `formats/` one crate per format, `mirror/`, `server/`, `cli/`):
 
 - **`pkgpod`**: the binary. `pkgpod serve` runs the server; every other
   command is a client of the JSON API (`--url`, `--token`, `--json`),
@@ -47,6 +47,19 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   and no place for a password; and the class of an IP address
   (loopback, private, metadata service, ...) that the reach of a fetch
   is decided by.
+- **`pkgpod-net`**: what fetches from elsewhere go out by (`Egress`):
+  every outbound HTTP client, held to a reach (global addresses only,
+  or also internal ones for the trusted host of an address a server
+  admin set), and the server's `upstream_allow`, which opens names and
+  networks to every fetch (`allow.rs`). A client's resolver drops the
+  addresses outside its reach at connect time; a host written as an
+  address, which no resolver sees, is checked before a request and at
+  each redirect; redirects stop after five hops and never go from
+  https to http; `HTTP(S)_PROXY` in the environment is never used
+  (`policy.rs`, `egress.rs`). With the server's `egress_proxy` set, the
+  proxy resolves names, so the check sees host names only and is
+  weaker. rsync is run against the checked address in place of the
+  name, with its environment cleared, and never through the proxy.
 - **`pkgpod-mirror`**: the engines that fetch from elsewhere: apt
   archives over HTTP following their Release files (`http.rs`,
   `release.rs`, `fetch.rs`), dnf, Arch and Alpine repositories over
@@ -80,6 +93,7 @@ pkgpod-<format> ──> pkgpod-proto ──> pkgpod-engine ──> pkgpod-base
                     (and the engine and the base directly)
 pkgpod-ipk ──> pkgpod-deb            (control files, package reading, version order)
 pkgpod-mirror ──> pkgpod-base, pkgpod-deb, pkgpod-apk   (and through them the engine)
+pkgpod-net ──> pkgpod-base
 ```
 
 The formats compiled in are the rows of the server's registry
