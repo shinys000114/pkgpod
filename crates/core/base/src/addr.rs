@@ -988,8 +988,9 @@ const METADATA_V4: [Ipv4Addr; 4] = [
 const METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
 
 /// The class of `ip`. An IPv6 address that carries an IPv4 one
-/// (`::ffff:a.b.c.d`, `::a.b.c.d`, 64:ff9b::/96, 6to4's 2002::/16) is
-/// of the class of the IPv4 address.
+/// (`::ffff:a.b.c.d`, `::a.b.c.d`, SIIT's `::ffff:0:a.b.c.d`, NAT64's
+/// 64:ff9b::/96 and 64:ff9b:1::/48, 6to4's 2002::/16, Teredo's
+/// 2001::/32) is of the class of the IPv4 address.
 pub fn class(ip: IpAddr) -> NetClass {
     match ip {
         IpAddr::V4(a) => class_v4(a),
@@ -1057,7 +1058,8 @@ fn class_v6(a: Ipv6Addr) -> NetClass {
     }
 }
 
-/// The IPv4 address an IPv6 one carries, where it carries one.
+/// The IPv4 address an IPv6 one carries, where it carries one: what a
+/// translator or tunnel on the way sends it to.
 fn embedded_v4(a: Ipv6Addr) -> Option<Ipv4Addr> {
     let s = a.segments();
     let o = a.octets();
@@ -1065,12 +1067,19 @@ fn embedded_v4(a: Ipv6Addr) -> Option<Ipv4Addr> {
     if s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0) {
         // Mapped (::ffff:a.b.c.d) or compatible (::a.b.c.d).
         Some(last)
-    } else if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        // NAT64.
+    } else if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        // SIIT's IPv4-translated (::ffff:0:a.b.c.d).
+        Some(last)
+    } else if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || s[..3] == [0x64, 0xff9b, 1] {
+        // NAT64: the well-known prefix, and the local-use one read as
+        // its /96 form is (the IPv4 address in the last 32 bits).
         Some(last)
     } else if s[0] == 0x2002 {
         // 6to4.
         Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]))
+    } else if s[..2] == [0x2001, 0] {
+        // Teredo: the client's address, in the last 32 bits inverted.
+        Some(Ipv4Addr::from(!u32::from(last)))
     } else {
         None
     }
@@ -1678,10 +1687,22 @@ mod tests {
             ("64:ff9b::a9fe:a9fe", Metadata),
             ("2002:7f00:1::1", Loopback),
             ("2002:c0a8:101::", Private),
+            ("::ffff:0:127.0.0.1", Loopback),
+            ("::ffff:0:a9fe:a9fe", Metadata),
+            ("::ffff:0:8.8.8.8", Global),
+            ("64:ff9b:1::7f00:1", Loopback),
+            ("64:ff9b:1:ab::c0a8:101", Private),
+            ("64:ff9b:1::1", Unspecified),
+            ("64:ff9b:1::808:808", Global),
+            ("2001::80ff:fffe", Loopback),
+            ("2001:0:4136:e378:8000:63bf:3f57:fefe", Private),
+            ("2001::5601:5601", Metadata),
+            ("2001::f7f7:f7f7", Global),
             ("1.1.1.1", Global),
             ("8.8.8.8", Global),
             ("2606:4700::1111", Global),
-            ("64:ff9b:1::1", Global),
+            ("64:ff9b:2::7f00:1", Global),
+            ("2001:1::80ff:fffe", Global),
         ] {
             assert_eq!(class(ip.parse().unwrap()), c, "{ip}");
         }
