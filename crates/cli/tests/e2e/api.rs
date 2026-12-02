@@ -715,11 +715,19 @@ fn openapi_describes_what_the_api_sends() {
     let (issuer, iss) = fake_issuer(json!({}));
     let rule = json!({"name": "ci", "issuer": issuer, "claims": {"repository": "org/app"},
                       "user": "dev", "repos": ["web"]});
+    // Made without an audience: refused while the server has no
+    // console_url, then it takes the console_url as it is.
+    let (st, v) = a.check(a.req("post", "/api/v1/trust").json(&rule));
+    assert_eq!((st, &v["field"]), (400, &json!("audience")), "{v}");
+    let console_url = |u: &str| json!({ "console_url": u });
+    let aud = "https://pkg.example.org";
+    a.ok("patch", "/api/v1/settings", Some(console_url(aud)), 200);
     let v = a.ok("post", "/api/v1/trust", Some(rule), 201);
+    a.ok("patch", "/api/v1/settings", Some(console_url("")), 200);
     let said = (&v["minutes"], &v["audience"]);
-    assert_eq!(said, (&json!(15), &json!("pkgpod")));
+    assert_eq!(said, (&json!(15), &json!(aud)));
     assert_eq!(len(&a.get("/api/v1/trust")), 1);
-    let claims = json!({"aud": "pkgpod", "repository": "org/app", "jti": "o"});
+    let claims = json!({"aud": aud, "repository": "org/app", "jti": "o"});
     let exchange = json!({"token": iss.token(claims)});
     let (st, v) = a.check(a.anon("post", "/api/v1/oidc/token").json(&exchange));
     assert_eq!((st, &v["user"]), (200, &json!("dev")), "{v}");
@@ -1318,6 +1326,7 @@ fn webhooks_and_trust_for_some_repositories() {
         .unwrap();
     let trust = |name: &str, ticked: &[&str]| {
         let mut form = vec![("name", name), ("github", "o/r"), ("user", "ci")];
+        form.push(("audience", "pkgpod"));
         form.extend(ticked.iter().map(|r| ("repos", *r)));
         form.push(("minutes", "15"));
         console.post("/c/trust", &form)

@@ -30,11 +30,12 @@ fn exchange(s: &Server, token: &str) -> (u16, Value) {
     (r.status().as_u16(), r.json().unwrap_or(Value::Null))
 }
 
-/// A fake issuer, and trust rule `rule` trusting its tokens of org/app,
-/// with `more` (its user and repositories).
+/// A fake issuer, and trust rule `rule` trusting its tokens of org/app
+/// for audience pkgpod, with `more` (its user and repositories).
 fn trust_rule(s: &Server, rule: &str, more: &str) -> (String, Arc<Issuer>) {
     let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
-    let add = format!("trust add {rule} --issuer {issuer} --claim repository=org/app");
+    let add =
+        format!("trust add {rule} --issuer {issuer} --claim repository=org/app --audience pkgpod");
     cli_ok(s, &format!("{add} {more}"));
     (issuer, iss)
 }
@@ -813,7 +814,10 @@ fn cli_uploads_with_trust_tokens() {
     cli_ok(&s, "grant set * user:ci write");
     let (issuer, _iss) = trust_rule(&s, "pub", "--repos out");
     let add = format!("trust add user --issuer {issuer} --claim repository=org/app");
-    cli_ok(&s, &format!("{add} --repos out --user ci"));
+    cli_ok(
+        &s,
+        &format!("{add} --repos out --user ci --audience pkgpod"),
+    );
     let dist = s.dir.path().join("dist");
     std::fs::create_dir_all(&dist).unwrap();
     let file = |n: &str| {
@@ -827,7 +831,7 @@ fn cli_uploads_with_trust_tokens() {
     for (rule, who) in [("pub", "trust:pub"), ("user", "ci")] {
         let cfg = s.dir.path().join(format!("cfg-{rule}"));
         let run = |args: &[&str]| ci_cli(&s, &cfg, Some(&issuer), args);
-        let (code, out) = run(&["login", "--oidc", "--rule", rule]);
+        let (code, out) = run(&["login", "--oidc", "--rule", rule, "--audience", "pkgpod"]);
         assert_eq!(code, Some(0), "{out}");
         let said = format!("logged in as {who} by trust rule {rule} (for out;");
         assert!(out.contains(&said), "{out}");
@@ -965,7 +969,7 @@ fn repository_admins_and_tokens_keep_to_their_rights() {
          team add secret
          team join ops bob
          webhook add secrethook https://hooks.example.invalid/x --events version
-         trust add secretrule --github org/app --repos team",
+         trust add secretrule --github org/app --repos team --audience pkgpod",
     );
     let (_, v, _) = call(&s, Method::GET, "/api/v1/teams", bob, Value::Null);
     assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
@@ -1130,7 +1134,10 @@ fn trust_tokens_go_with_their_rule() {
     assert_eq!(st, 403);
     // The rule saved again, or removed, takes its tokens.
     let add = format!("trust add ci-rule --issuer {issuer} --claim repository=org/app");
-    cli_ok(&s, &format!("{add} --user ci --repos out"));
+    cli_ok(
+        &s,
+        &format!("{add} --user ci --repos out --audience pkgpod"),
+    );
     assert!(matches!(put(&tok, "two.txt"), 401 | 403));
     let (_, v) = exchange(&s, &iss.token(ci_claims("again")));
     let tok = v["token"].as_str().unwrap().to_string();
@@ -1159,6 +1166,41 @@ fn oidc_seen_refused_again_after_a_restart() {
     // Another of the same job's, by its jti too.
     let (st, v) = exchange(&s, &iss.token(ci_claims("once-more")));
     assert_eq!(st, 200, "{v}");
+}
+
+/// A trust rule made without an audience takes the server's console_url
+/// as it is then, and the CLI in a CI job asks for a token for the
+/// server it talks to: they meet. A token that would live more than an
+/// hour more is refused.
+#[test]
+fn oidc_d7_rule_audience_is_the_server_the_cli_talks_to() {
+    let s = Server::start();
+    cli_ok(&s, "repo create out -f files");
+    let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
+    let add = format!("trust add rel --issuer {issuer} --claim repository=org/app --repos out");
+    let e = cli_fails(&s, &add);
+    assert!(e.contains("console_url"), "{e}");
+    cli_ok(&s, &format!("settings --console-url {}/", s.api));
+    cli_ok(&s, &add);
+    // Kept as it was when made.
+    cli_ok(&s, "settings --console-url https://pkg.example.org");
+    let rules = s.json(&["trust", "list"]);
+    assert_eq!(rules[0]["audience"], json!(s.api), "{rules}");
+    let cfg = s.dir.path().join("ci-cfg");
+    let (code, out) = ci_cli(&s, &cfg, Some(&issuer), &["login", "--oidc"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("by trust rule rel"), "{out}");
+    let at = |exp: i64, jti: &str| {
+        let c = json!({"aud": s.api, "repository": "org/app", "jti": jti, "exp": exp});
+        exchange(&s, &iss.token(c))
+    };
+    let (st, v) = at(pkgpod_base_now() + 3700, "far");
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("more than an hour"),
+        "{v}"
+    );
+    assert_eq!(at(pkgpod_base_now() + 3500, "near").0, 200);
 }
 
 /// Each way a token is made gives a row of its kind: `pkgpod login`'s
@@ -1687,7 +1729,7 @@ fn tokens_repo_admin_write_token_is_refused_at_admin_calls() {
     let desc = json!({"settings": {"description": "x"}});
     let grant = json!({"subject": "user:other", "role": "read"});
     let claims = json!({"repository": "org/app"});
-    let rule = json!({"name": "rel", "claims": claims, "repos": ["ppa"]});
+    let rule = json!({"name": "rel", "claims": claims, "repos": ["ppa"], "audience": "pkgpod"});
     let calls = [
         (Method::PATCH, "/api/v1/repos/ppa", desc),
         (Method::GET, "/api/v1/repos/ppa/grants", Value::Null),
@@ -2457,7 +2499,9 @@ fn trusted_publishing_without_a_user() {
     }
     // A server admin's rule, no user (the fake issuer is not GitHub's).
     let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
-    let add = format!("trust add pub --issuer {issuer} --claim repository=org/app --repos");
+    let add = format!(
+        "trust add pub --issuer {issuer} --claim repository=org/app --audience pkgpod --repos"
+    );
     let out = cli_ok(&s, &format!("{add} out"));
     assert!(out.contains("token of trust:pub for out"), "{out}");
     let (_, v) = exchange(&s, &iss.token(ci_claims("p1")));
@@ -2503,7 +2547,8 @@ fn trusted_publishing_without_a_user() {
         (st, v.to_string())
     };
     let rule = |name: &str, extra: Value| {
-        let mut b = json!({"name": name, "claims": {"repository": "org/app"}, "repos": ["mine"]});
+        let mut b = json!({"name": name, "claims": {"repository": "org/app"}, "repos": ["mine"],
+                           "audience": "pkgpod"});
         for (k, v) in extra.as_object().unwrap() {
             b[k] = v.clone();
         }
@@ -2527,8 +2572,8 @@ fn trusted_publishing_without_a_user() {
     // admin; neither replaced nor removed.
     cli_each(
         &s,
-        "trust add admins --github org/app --user ci --repos mine
-         trust add elsewhere --github org/app --repos theirs",
+        "trust add admins --github org/app --user ci --repos mine --audience pkgpod
+         trust add elsewhere --github org/app --repos theirs --audience pkgpod",
     );
     for name in ["admins", "elsewhere"] {
         let (st, t) = lead(Method::POST, "/api/v1/trust", rule(name, json!({})));
@@ -2608,7 +2653,7 @@ fn trust_rule_names() {
         s.add_repo(&format!("{r} files"));
     }
     s.add_user("lead", &[("zqmine", "admin"), ("zqread", "read")]);
-    s.pkgpod("trust add wide --github org/app --repos zqmine,zqread,zqhidden");
+    s.pkgpod("trust add wide --github org/app --repos zqmine,zqread,zqhidden --audience pkgpod");
     let rules = |who: As| {
         let (st, v, _) = call(&s, Method::GET, "/api/v1/trust", who, Value::Null);
         assert_eq!(st, 200, "{v}");
@@ -2795,6 +2840,8 @@ fn trusted_publishing() {
     let s = Server::start();
     cli_ok(&s, "repo create out -f files");
     cli_ok(&s, "repo create other -f files");
+    // Rules made without an audience take the server's address.
+    cli_ok(&s, &format!("settings --console-url {}", s.api));
     add_users(&s, &["ci"]);
     cli_ok(&s, "grant set out user:ci write");
     cli_ok(&s, "grant set other user:ci write");
@@ -2832,7 +2879,7 @@ fn trusted_publishing() {
     );
 
     let claims = |extra: Value| {
-        let mut c = json!({"aud": "pkgpod", "repository": "org/app", "ref": "refs/tags/v1.0"});
+        let mut c = json!({"aud": s.api, "repository": "org/app", "ref": "refs/tags/v1.0"});
         for (k, v) in extra.as_object().unwrap() {
             c[k] = v.clone();
         }

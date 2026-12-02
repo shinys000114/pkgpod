@@ -860,6 +860,8 @@ pub(crate) fn fake_issuer(
                         .split('&')
                         .find_map(|kv| kv.strip_prefix("audience="))
                         .unwrap_or("");
+                    let aud = pkgpod_server::serving::percent_decode(aud);
+                    let aud = String::from_utf8(aud).unwrap();
                     let mut c = claims.clone();
                     c["aud"] = json!(aud);
                     c["jti"] = json!(format!(

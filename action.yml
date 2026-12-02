@@ -38,9 +38,9 @@ inputs:
     required: false
     default: ""
   audience:
-    description: the audience to ask the job's token for, as the trust rule names it
+    description: the audience to ask the job's token for, as the trust rule names it (empty - the url)
     required: false
-    default: pkgpod
+    default: ""
   rule:
     description: the trust rule to use when several match
     required: false
@@ -65,7 +65,8 @@ runs:
         RULE: ${{ inputs.rule }}
       run: |
         set -euo pipefail
-        args=(login --oidc --audience "$AUDIENCE")
+        args=(login --oidc)
+        if [ -n "$AUDIENCE" ]; then args+=(--audience "$AUDIENCE"); fi
         if [ -n "$RULE" ]; then args+=(--rule "$RULE"); fi
         pkgpod "${args[@]}"
     - name: Upload

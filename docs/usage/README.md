@@ -616,6 +616,7 @@ what its user may, on those repositories only; it is not kept anywhere
 in the CI.
 
 ```sh
+pkgpod settings --console-url https://pkg.example.org   # once: the rules' audience
 pkgpod user add ci                            # a user for CI, with grants
 pkgpod grant set ppa user:ci write
 pkgpod trust add release --github org/app --ref 'refs/tags/v*' \
@@ -626,7 +627,16 @@ pkgpod trust remove release
 
 `--github owner/name` trusts that repository's GitHub Actions jobs
 (a GitHub rule must name its repository); `--ref`, `--workflow` and
-`--environment` narrow it (`*` matches any run of characters). Any
+`--environment` narrow it (`*` matches any run of characters). The
+first CI run a GitHub rule accepts pins it to that repository: the
+rule takes the token's `repository_id` and `repository_owner_id`
+(GitHub's numbers, which a name does not have), in the audit log as
+`trust pin`, and from then on refuses a token of other ids. A
+repository deleted and made again under the same name (or one moved
+to that name) has new ids: a server admin, or a repository admin for
+their rule, saves the rule again without them (`pkgpod trust add` with
+the same name, or the console's form with those lines taken out of its
+claims), and the next run pins it again. Any
 other OIDC issuer (GitLab, a Gitea or Forgejo runner) works with
 `--issuer <https URL>` and `--claim name=pattern` for its claims.
 A rule without `--user` gives a **publisher token** instead: it writes
@@ -694,11 +704,18 @@ puts it in `$PKGPOD_BIN` (default `~/.local/bin`). It is the server's
 platform only (a static build runs on any Linux of that architecture).
 
 `pkgpod login --oidc` asks the runner for a token made for the
-audience `pkgpod` (`--audience` otherwise; the rule names the same),
-sends it to `POST /api/v1/oidc/token` and saves the token it gets.
+audience of the server's address it talks to (`--url`, as
+`https://pkg.example.org`; `--audience` otherwise, and the action's
+`audience` input), sends it to `POST /api/v1/oidc/token` and saves the
+token it gets. A rule made without `--audience` takes the server's
+`console_url` as it is then (`pkgpod settings --console-url
+https://pkg.example.org`; a rule cannot be made without either), and
+keeps it: a later change of `console_url` leaves the rules made before
+as they are, so set it first, to the address the CI jobs use.
 Elsewhere, put the CI's token in `PKGPOD_OIDC_TOKEN`. The server checks
 the token's signature with its issuer's published keys, its issuer,
-audience and expiry, and takes each token once: what it took is kept
+audience and expiry (one that would live more than an hour more is
+refused), and takes each token once: what it took is kept
 in its database until the token expires, so a restart forgets none
 (each is told by its issuer and what it signs, and by its `jti`).
 Each exchange is in the audit log under the rule's user, with the

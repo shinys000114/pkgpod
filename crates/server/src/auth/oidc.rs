@@ -33,10 +33,16 @@ use crate::{App, Error, Result};
 
 /// GitHub Actions' issuer.
 pub const GITHUB: &str = "https://token.actions.githubusercontent.com";
-/// The audience a rule expects unless told otherwise.
-pub const AUDIENCE: &str = "pkgpod";
+/// The claims a GitHub rule is pinned to by the first token it accepts
+/// ([`pin`]): GitHub's ids of the repository and its owner, which a
+/// repository deleted and made again under the same name does not have.
+const PINNED: [&str; 2] = ["repository_id", "repository_owner_id"];
 /// Clock skew allowed on `exp` and `nbf`.
 const LEEWAY: i64 = 60;
+/// The furthest a token's `exp` may be, in seconds from now: a CI's
+/// lasts minutes, and one that lasts long could be kept and used later
+/// (it also bounds how long `oidc_seen` keeps one).
+const MAX_LIFE: i64 = 3600;
 /// How long an issuer's keys are used before they are asked for again.
 const KEYS_KEPT: Duration = Duration::from_secs(600);
 /// How often at most an issuer's keys are asked for again for a token
@@ -53,7 +59,10 @@ pub struct Rule {
     pub name: String,
     #[serde(default = "github")]
     pub issuer: String,
-    #[serde(default = "audience")]
+    /// The audience the token must be made for: as sent, or left out
+    /// the rule's own (one changed), else the server's `console_url` as
+    /// it is when the rule is made ([`put_rule`]).
+    #[serde(default)]
     pub audience: String,
     /// Claim -> pattern; all must match.
     pub claims: BTreeMap<String, String>,
@@ -76,9 +85,6 @@ pub struct Rule {
 
 fn github() -> String {
     GITHUB.into()
-}
-fn audience() -> String {
-    AUDIENCE.into()
 }
 fn yes() -> bool {
     true
@@ -196,9 +202,6 @@ pub fn put_rule(app: &App, mut r: Rule) -> Result<Rule> {
     }
     r.issuer = r.issuer.trim().trim_end_matches('/').to_string();
     check_issuer(&r.issuer)?;
-    if r.audience.trim().is_empty() {
-        return Err(Error::Invalid("a rule needs an audience".into()));
-    }
     r.claims
         .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
     // Who it trusts is said by at least one claim that is not a bare *.
@@ -223,19 +226,36 @@ pub fn put_rule(app: &App, mut r: Rule) -> Result<Rule> {
             "a rule names the repositories its tokens are for".into(),
         ));
     }
-    // Names it already had stay, a repository deleted since included.
-    let had: Vec<String> = app
-        .db
-        .read(|c| {
-            c.query_row(
-                "SELECT repos FROM trust_rules WHERE name = ?1",
-                [&r.name],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-        })?
-        .and_then(|s| serde_json::from_str(&s).ok())
+    // The rule there is: names it had stay, a repository deleted since
+    // included, and so does its audience when none is sent.
+    let stored: Option<(String, String)> = app.db.read(|c| {
+        c.query_row(
+            "SELECT repos, audience FROM trust_rules WHERE name = ?1",
+            [&r.name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+    })?;
+    let had: Vec<String> = stored
+        .as_ref()
+        .and_then(|(s, _)| serde_json::from_str(s).ok())
         .unwrap_or_default();
+    r.audience = r.audience.trim().to_string();
+    if r.audience.is_empty() {
+        // The server's address as it is now, kept as it is: a later
+        // change of console_url leaves the CI's audience as it was.
+        r.audience = match (stored, crate::ops::cli_dl::console_url(app)) {
+            (Some((_, a)), _) => a,
+            (None, Some(url)) => url,
+            (None, None) => {
+                return Err(Error::field(
+                    "audience",
+                    "a rule needs an audience: give one, or set the server's console_url \
+                     (pkgpod settings --console-url), which a rule made without one takes",
+                ));
+            }
+        };
+    }
     for repo in r.repos.iter().filter(|x| !had.contains(x)) {
         app.engine
             .repo(repo)
@@ -574,6 +594,13 @@ impl Verifier {
         if exp + LEEWAY < now {
             return Err(Error::Forbidden("the OIDC token has expired".into()));
         }
+        if exp - LEEWAY > now + MAX_LIFE {
+            return Err(Error::Forbidden(
+                "the OIDC token expires more than an hour from now: ask the CI for one that \
+                 lasts less"
+                    .into(),
+            ));
+        }
         if claims["nbf"].as_i64().is_some_and(|n| n - LEEWAY > now) {
             return Err(Error::Forbidden("the OIDC token is not valid yet".into()));
         }
@@ -722,13 +749,17 @@ pub async fn exchange(app: &Arc<App>, jwt: &str, rule: Option<&str>) -> Result<V
             "this OIDC token was exchanged already: ask the CI for a new one".into(),
         ));
     }
-    let (r2, who2) = (r.clone(), who.clone());
-    let (token, info) = crate::api::blocking(app, move |app| give(app, &r2, &who2)).await?;
+    let (r2, who2, c2) = (r.clone(), who.clone(), claims.clone());
+    let (token, info, pinned) =
+        crate::api::blocking(app, move |app| give(app, &r2, &who2, &c2)).await?;
     let actor = if r.user.is_empty() {
         format!("trust:{}", r.name)
     } else {
         r.user.clone()
     };
+    if let Some(p) = pinned {
+        app.auth.audit(&actor, "trust pin", &r.name, &p);
+    }
     app.auth.audit(&actor, "trust token", &r.name, &who);
     Ok(json!({
         "token": token,
@@ -740,9 +771,61 @@ pub async fn exchange(app: &Arc<App>, jwt: &str, rule: Option<&str>) -> Result<V
     }))
 }
 
-/// Makes the token rule `r` gives for a CI's claims (`who`); returns it
-/// and when it expires.
-fn give(app: &App, r: &Rule, who: &str) -> Result<(String, Option<i64>)> {
+/// Whether rule `stored`, read where a token is given, is rule `r` the
+/// CI's `claims` matched: says the same, or has only been pinned
+/// meanwhile ([`pin`], by another token of the same ids).
+fn same_rule(stored: &Rule, r: &Rule, claims: &Value) -> bool {
+    if stored.says_as(r) {
+        return true;
+    }
+    let mut unpinned = stored.clone();
+    for k in PINNED.iter().filter(|k| !r.claims.contains_key(**k)) {
+        unpinned.claims.remove(*k);
+    }
+    stored.issuer == GITHUB && stored.matches(claims) && unpinned.says_as(r)
+}
+
+/// Pins GitHub rule `id` (saying `said`) to the first token it accepts
+/// (`claims`): each of [`PINNED`] it does not name is added as the
+/// token has it, so that a token of another repository of the same
+/// name (one deleted and made again) no longer matches. Not an edit:
+/// its tokens stay. Returns what was added.
+fn pin(
+    tx: &rusqlite::Transaction,
+    id: i64,
+    said: &BTreeMap<String, String>,
+    claims: &Value,
+) -> rusqlite::Result<Option<String>> {
+    let mut now = said.clone();
+    let mut added = Vec::new();
+    for k in PINNED.iter().filter(|k| !said.contains_key(**k)) {
+        if let Some(v) = claims.get(*k).and_then(claim_text)
+            && !v.is_empty()
+            && !v.contains('*')
+        {
+            added.push(format!("{k}={v}"));
+            now.insert(k.to_string(), v);
+        }
+    }
+    if added.is_empty() {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE trust_rules SET claims = ?1 WHERE id = ?2",
+        params![serde_json::to_string(&now).expect("map"), id],
+    )?;
+    Ok(Some(added.join(" ")))
+}
+
+/// Makes the token rule `r` gives for a CI's claims (`claims`, `who` as
+/// they are shown); returns it, when it expires, and what a GitHub rule
+/// was pinned to by it ([`pin`]).
+fn give(
+    app: &App,
+    r: &Rule,
+    who: &str,
+    claims: &Value,
+) -> Result<(String, Option<i64>, Option<String>)> {
     let now = pkgpod_base::now();
     let expires = now + r.minutes * 60;
     // The claims cut to fit, never the rule's name it is shown by.
@@ -752,7 +835,7 @@ fn give(app: &App, r: &Rule, who: &str) -> Result<(String, Option<i64>)> {
         end -= 1;
     }
     name.push_str(&who[..end]);
-    let token = app.db.write(|tx| {
+    let given = app.db.write(|tx| {
         // Old exchanged tokens go: one is made for every CI run.
         tx.execute(
             "DELETE FROM tokens WHERE kind = 'trust' AND expires < ?1",
@@ -767,7 +850,8 @@ fn give(app: &App, r: &Rule, who: &str) -> Result<(String, Option<i64>)> {
                 Ok((rule_row(x)?, x.get::<_, i64>(10)?, x.get(11)?))
             })
             .optional()?;
-        let Some((_, id, user)) = found.filter(|(now_r, ..)| now_r.says_as(r)) else {
+        let Some((stored, id, user)) = found.filter(|(now_r, ..)| same_rule(now_r, r, claims))
+        else {
             return Err(Error::Forbidden(format!(
                 "the trust rule {} changed meanwhile: ask again",
                 r.name
@@ -777,7 +861,12 @@ fn give(app: &App, r: &Rule, who: &str) -> Result<(String, Option<i64>)> {
             "UPDATE trust_rules SET used = ?1 WHERE id = ?2",
             params![now, id],
         )?;
-        Ok(match user {
+        let pinned = if stored.issuer == GITHUB {
+            pin(tx, id, &stored.claims, claims)?
+        } else {
+            None
+        };
+        let token = match user {
             // A publisher token: checked against its rule when used.
             None => crate::auth::insert_publisher_token(tx, id, expires)?,
             Some(u) => {
@@ -785,9 +874,10 @@ fn give(app: &App, r: &Rule, who: &str) -> Result<(String, Option<i64>)> {
                 let role = if r.write { Role::Write } else { Role::Read };
                 crate::auth::insert_token(tx, u, &name, &r.repos, role, Some(expires), kind)?.0
             }
-        })
+        };
+        Ok((token, pinned))
     })?;
-    Ok((token, Some(expires)))
+    Ok((given.0, Some(expires), given.1))
 }
 
 /// Whether a trust rule of this name exists (for the console).
@@ -881,7 +971,7 @@ mod tests {
         let r = Rule {
             name: "r".into(),
             issuer: GITHUB.into(),
-            audience: AUDIENCE.into(),
+            audience: "https://pkg.example.org".into(),
             claims: [
                 ("repository".to_string(), "org/repo".to_string()),
                 ("ref".to_string(), "refs/tags/v*".to_string()),
@@ -1008,7 +1098,7 @@ mod tests {
         let rule = |name: &str, write| Rule {
             name: name.into(),
             issuer: "http://127.0.0.1:1".into(),
-            audience: AUDIENCE.into(),
+            audience: "https://pkg.example.org".into(),
             claims: [("repository".to_string(), "acme/hello".to_string())].into(),
             user: "ci".into(),
             repos: vec!["hello".into()],
@@ -1019,7 +1109,7 @@ mod tests {
         };
         for (name, write, role) in [("rel", true, "write"), ("look", false, "read")] {
             let r = put_rule(&app, rule(name, write)).unwrap();
-            give(&app, &r, "repository=acme/hello").unwrap();
+            give(&app, &r, "", &json!({"repository": "acme/hello"})).unwrap();
             let row: (String, i64, String, Option<i64>) = app
                 .db
                 .read(|c| {
@@ -1070,7 +1160,7 @@ mod tests {
         let rule = Rule {
             name: "rel".into(),
             issuer: "http://127.0.0.1:1".into(),
-            audience: AUDIENCE.into(),
+            audience: "https://pkg.example.org".into(),
             claims: [("repository".to_string(), "me/x".to_string())].into(),
             user: "ci".into(),
             repos: vec!["r1".into()],
@@ -1079,7 +1169,8 @@ mod tests {
             created: 0,
             used: None,
         };
-        let refused = |r: &Rule| match give(&app, r, "repository=me/x") {
+        let me_x = json!({"repository": "me/x"});
+        let refused = |r: &Rule| match give(&app, r, "repository=me/x", &me_x) {
             Err(Error::Forbidden(_)) => true,
             Err(e) => panic!("{e}"),
             Ok(_) => false,
@@ -1109,7 +1200,7 @@ mod tests {
         assert_eq!(tokens(), 0);
         // As it was read: given.
         let seen = put_rule(&app, rule.clone()).unwrap();
-        let (t, _) = give(&app, &seen, "repository=me/x").unwrap();
+        let (t, ..) = give(&app, &seen, "repository=me/x", &me_x).unwrap();
         assert!(app.auth.token(&t).is_some());
         // A publisher's rule the same.
         let publ = Rule {
@@ -1128,8 +1219,144 @@ mod tests {
         .unwrap();
         assert!(refused(&seen));
         let seen = put_rule(&app, publ).unwrap();
-        let (t, _) = give(&app, &seen, "").unwrap();
+        let (t, ..) = give(&app, &seen, "", &me_x).unwrap();
         assert!(app.auth.token(&t).is_some());
+    }
+
+    /// An app with repository `r1`, user `ci`, and a rule `name` of
+    /// `issuer` trusting acme/hello for them, as sent.
+    fn app_with_rule(d: &std::path::Path, name: &str, issuer: &str) -> (Arc<App>, Rule) {
+        let app = App::open(crate::config::Config {
+            data_dir: d.join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        app.engine
+            .create_repo(
+                pkgpod_engine::NewRepo {
+                    name: "r1".into(),
+                    format: "files".into(),
+                    kind: pkgpod_engine::Kind::Hosted,
+                    storage: None,
+                    settings: json!({}),
+                },
+                "test",
+            )
+            .unwrap();
+        app.auth.create_user("ci", "password1", false).unwrap();
+        let rule = Rule {
+            name: name.into(),
+            issuer: issuer.into(),
+            audience: "https://pkg.example.org".into(),
+            claims: [("repository".to_string(), "acme/hello".to_string())].into(),
+            user: "ci".into(),
+            repos: vec!["r1".into()],
+            write: true,
+            minutes: 15,
+            created: 0,
+            used: None,
+        };
+        (app, rule)
+    }
+
+    /// A GitHub rule without GitHub's ids of the repository and its
+    /// owner takes them from the first token it gives one for: a token
+    /// of other ids (a repository of that name made again) no longer
+    /// matches it. One given meanwhile by the rule as it was read is
+    /// given for the same ids alone. Saved again without them, the rule
+    /// is pinned again by its next token; other issuers' rules never.
+    #[test]
+    fn oidc_d7_github_rule_pinned_by_its_first_token() {
+        let d = tempfile::tempdir().unwrap();
+        let (app, rule) = app_with_rule(d.path(), "rel", GITHUB);
+        let token = |id: &str| json!({"repository": "acme/hello", "repository_id": id, "repository_owner_id": 7});
+        let read = put_rule(&app, rule.clone()).unwrap();
+        let (t, _, pinned) = give(&app, &read, "", &token("101")).unwrap();
+        assert!(app.auth.token(&t).is_some());
+        let said = "repository_id=101 repository_owner_id=7";
+        assert_eq!(pinned.as_deref(), Some(said));
+        let now = rules(&app).unwrap().remove(0);
+        let claims: Vec<String> = now.claims.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let want = [
+            "repository=acme/hello",
+            "repository_id=101",
+            "repository_owner_id=7",
+        ];
+        assert_eq!(claims, want);
+        assert!(now.matches(&token("101")) && !now.matches(&token("202")));
+        // As read before the pin: the same ids given, others refused.
+        let (_, _, again) = give(&app, &read, "", &token("101")).unwrap();
+        assert_eq!(again, None);
+        assert!(matches!(
+            give(&app, &read, "", &token("202")),
+            Err(Error::Forbidden(_))
+        ));
+        // The pin is no edit: the tokens given stay.
+        assert_eq!(app.auth.tokens(Some("ci")).unwrap().len(), 2);
+        // Saved again without the ids (a repository made again): the
+        // next token pins it.
+        let read = put_rule(&app, rule.clone()).unwrap();
+        let (_, _, pinned) = give(&app, &read, "", &token("202")).unwrap();
+        assert_eq!(
+            pinned.as_deref(),
+            Some("repository_id=202 repository_owner_id=7")
+        );
+        // Another issuer's rule is not pinned.
+        let other = put_rule(
+            &app,
+            Rule {
+                name: "gitea".into(),
+                issuer: "https://ci.example.org".into(),
+                ..rule
+            },
+        )
+        .unwrap();
+        let (_, _, pinned) = give(&app, &other, "", &token("303")).unwrap();
+        assert_eq!(pinned, None);
+        assert_eq!(rules(&app).unwrap()[0].claims.len(), 1);
+    }
+
+    /// A rule made without an audience takes the server's console_url
+    /// as it is then (none set: refused, naming the field), and keeps
+    /// it: a later console_url is not followed, and an edit without
+    /// one keeps the rule's own.
+    #[test]
+    fn oidc_d7_audience_is_the_console_url_when_made() {
+        let d = tempfile::tempdir().unwrap();
+        let (app, rule) = app_with_rule(d.path(), "rel", GITHUB);
+        let none = Rule {
+            audience: String::new(),
+            ..rule
+        };
+        match put_rule(&app, none.clone()) {
+            Err(Error::Field { field, message }) => {
+                assert_eq!(field, "audience");
+                assert!(message.contains("console_url"), "{message}");
+            }
+            r => panic!("{r:?}"),
+        }
+        let url = crate::ops::cli_dl::CONSOLE_URL;
+        crate::auth::keys::set_setting(&app.db, url, Some("https://pkg.example.org")).unwrap();
+        let r = put_rule(&app, none.clone()).unwrap();
+        assert_eq!(r.audience, "https://pkg.example.org");
+        crate::auth::keys::set_setting(&app.db, url, Some("https://other.example.org")).unwrap();
+        let edited = Rule {
+            minutes: 20,
+            ..none.clone()
+        };
+        let r = put_rule(&app, edited).unwrap();
+        assert_eq!(
+            (r.audience.as_str(), r.minutes),
+            ("https://pkg.example.org", 20)
+        );
+        let new = Rule {
+            name: "rel2".into(),
+            ..none
+        };
+        assert_eq!(
+            put_rule(&app, new).unwrap().audience,
+            "https://other.example.org"
+        );
     }
 
     /// The OIDC tokens exchanged are remembered in the database by

@@ -1543,7 +1543,7 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         "team create" | "team delete" | "team member" => "team",
         "host page" | "host page remove" => "host",
         "webhook" | "webhook remove" => "webhook",
-        "trust rule" | "trust rule remove" | "trust token" => "trust",
+        "trust rule" | "trust rule remove" | "trust token" | "trust pin" => "trust",
         "listener" | "listener delete" => "listener",
         "key import" | "key generate" | "key default" | "key delete" => "key",
         "storage" | "storage delete" => "storage",

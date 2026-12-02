@@ -225,7 +225,7 @@ fn a_deleted_repository_or_other_object_of_its_name_is_not_in_its_activity() {
             "team add hello
              team join hello hello
              webhook add hello {hook} --events label
-             trust add hello --github acme/hello-ci --repos hello
+             trust add hello --github acme/hello-ci --repos hello --audience pkgpod
              storage set hello {}",
             extra.display()
         ),

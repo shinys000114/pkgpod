@@ -532,7 +532,7 @@ pub(crate) fn trust_prefill(app: &App) -> Result<String> {
                 "environment": environment, "user": r.user, "repos": r.repos,
                 "minutes": r.minutes, "read_only": !r.write,
                 "issuer": if r.issuer == crate::auth::oidc::GITHUB { String::new() } else { r.issuer.clone() },
-                "audience": if r.audience == crate::auth::oidc::AUDIENCE { String::new() } else { r.audience.clone() },
+                "audience": r.audience,
                 "claims": other.join("\n"),
             }),
         );

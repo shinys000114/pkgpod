@@ -2430,10 +2430,11 @@ fn export_then_import_elsewhere() {
     // the import prints.
     s.pkgpod(
         "trust add release --github example/project --ref refs/tags/v* --workflow release.yml \
-         --user alice --repos ppa,f --minutes 20",
+         --user alice --repos ppa,f --minutes 20 --audience pkgpod",
     );
     s.pkgpod(
-        "trust add builds --github example/project --ref refs/heads/main --repos f --read-only",
+        "trust add builds --github example/project --ref refs/heads/main --repos f --read-only \
+         --audience pkgpod",
     );
     let rules = |s: &Server| {
         let mut v = s.json(&["trust", "list"]);

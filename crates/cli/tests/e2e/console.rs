@@ -269,7 +269,7 @@ fn console_changes_need_their_rights() {
     ));
     s.pkgpod(&format!("listener set extra 127.0.0.1:{}", free_port()));
     s.pkgpod("host set pkg.example.org --title Packages");
-    s.pkgpod("trust add t-srv --github org/app --user other --repos web");
+    s.pkgpod("trust add t-srv --github org/app --user other --repos web --audience pkgpod");
     s.pkgpod("token create spare");
     let (_, v, _) = call(&s, Method::GET, "/api/v1/tokens", admin, Value::Null);
     let spare = v.as_array().unwrap().iter().find(|t| t["name"] == "spare");
@@ -341,7 +341,8 @@ fn console_changes_need_their_rights() {
         ),
         ch(Write, "/c/r/:repo=dst/import", "Import started")
             .form(&format!("source={nothing} dists=noble")),
-        ch(RepoAdmin, "/c/trust", "").form("new=1 name=t2 github=org/app repos=web"),
+        ch(RepoAdmin, "/c/trust", "")
+            .form("new=1 name=t2 github=org/app repos=web audience=pkgpod"),
         ch(ServerAdmin, "/c/trust/:name=t-srv/delete", ""),
         ch(
             ServerAdmin,

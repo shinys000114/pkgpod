@@ -734,11 +734,13 @@ fn schemas() -> Value {
                     ),
                     (
                         "audience",
-                        text("The audience the token must be made for (default: pkgpod)."),
+                        text(
+                            "The audience the token must be made for. Left out: the rule's own (a rule changed), else the server's console_url as it is when the rule is made (none set: refused, field audience); kept as it was when console_url changes.",
+                        ),
                     ),
                     (
                         "claims",
-                        json!({"type": "object", "additionalProperties": {"type": "string"}, "description": "Claim -> pattern (* matches any run of characters); all must match."}),
+                        json!({"type": "object", "additionalProperties": {"type": "string"}, "description": "Claim -> pattern (* matches any run of characters); all must match. A GitHub rule without repository_id or repository_owner_id takes them from the first token it accepts (audit row trust pin): a token of other ids is refused from then on; saved again without them, the next pins it again."}),
                     ),
                     (
                         "user",
@@ -1901,7 +1903,7 @@ fn ops() -> Vec<Op> {
             .reply(201, "The rule.", sref("TrustRule")),
         op("delete", "/api/v1/trust/{name}", "trust_delete", "Remove a trust rule: server admins any; a repository's admins one without a user for repositories they admin.")
             .empty(204, "Removed."),
-        op("post", "/api/v1/oidc/token", "oidc_token", "A CI job's OIDC token for a short-lived pkgpod token, as a trust rule allows; no other credential.")
+        op("post", "/api/v1/oidc/token", "oidc_token", "A CI job's OIDC token for a short-lived pkgpod token, as a trust rule allows; no other credential. Each token is taken once (remembered until it expires, a restart between or not); one that would live more than an hour more is refused.")
             .body("OidcExchange")
             .reply(200, "The token.", sref("OidcToken")),
         op("get", "/api/v1/cli", "cli_info", "The pkgpod command this server hands out (its own build): version, platform, SHA-256, where to get it; no credentials needed.")

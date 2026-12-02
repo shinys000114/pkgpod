@@ -24,7 +24,7 @@
   {% if as_user %}<details class="more"><summary>Another CI (any OIDC issuer)</summary>
   <div class="fields">
     <label class="field"><span>Issuer</span><input name="issuer" placeholder="https://gitlab.example.org" autocomplete="off" spellcheck="false"><small>Empty: GitHub Actions'.</small></label>
-    <label class="field"><span>Audience</span><input name="audience" placeholder="pkgpod" autocomplete="off" spellcheck="false"><small>What the job asks its token for.</small></label>
+    <label class="field"><span>Audience</span><input name="audience" placeholder="https://pkg.example.org" autocomplete="off" spellcheck="false"><small>What the job asks its token for. Empty: the rule's, or for a new one the console's address (console_url).</small></label>
     <label class="field wide"><span>Claims</span><textarea name="claims" rows="3" spellcheck="false" placeholder="project_path=team/app&#10;ref_protected=true"></textarea><small>A claim=pattern a line; all must match.</small></label>
   </div>
   </details>{% endif %}

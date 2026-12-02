@@ -82,9 +82,10 @@ pub(crate) enum Cmd {
         /// $PKGPOD_OIDC_TOKEN) for a short-lived token.
         #[arg(long, conflicts_with_all = ["user", "password_stdin", "admin"])]
         oidc: bool,
-        /// The audience to ask the CI's token for (as the trust rule says).
-        #[arg(long, default_value = "pkgpod", requires = "oidc")]
-        audience: String,
+        /// The audience to ask the CI's token for, as the trust rule
+        /// says (default: the server's address, as --url gives it).
+        #[arg(long, requires = "oidc")]
+        audience: Option<String>,
         /// The trust rule to use when several match.
         #[arg(long, requires = "oidc")]
         rule: Option<String>,

@@ -379,10 +379,8 @@ pub(crate) async fn trust_set(
     let rule = crate::auth::oidc::Rule {
         name: f("name"),
         issuer,
-        audience: match f("audience") {
-            a if a.is_empty() => crate::auth::oidc::AUDIENCE.to_string(),
-            a => a,
-        },
+        // Empty: the rule's own, or the server's console_url.
+        audience: f("audience"),
         claims,
         user: f("user"),
         repos: match picked_repos(&form, false) {

@@ -346,9 +346,10 @@ pub enum TrustCmd {
         /// Another issuer than GitHub's (its https URL).
         #[arg(long)]
         issuer: Option<String>,
-        /// The audience the CI's token must be for.
-        #[arg(long, default_value = "pkgpod")]
-        audience: String,
+        /// The audience the CI's token must be for (default: the
+        /// server's console_url; a changed rule keeps its own).
+        #[arg(long)]
+        audience: Option<String>,
         /// The pkgpod user whose token is given (server admins). Without
         /// one, the token writes to the rule's repositories and nothing
         /// else (as trust:<rule>): what a repository's admins may make.
@@ -629,7 +630,7 @@ pub fn run(
     } = &cmd
     {
         if *oidc {
-            return login_oidc(&url, audience, rule.as_deref());
+            return login_oidc(&url, audience.as_deref(), rule.as_deref());
         }
         return login(
             &url,
@@ -1541,13 +1542,14 @@ pub fn run(
                     (Some(i), _) => i,
                     (None, _) => GITHUB_ISSUER.to_string(),
                 };
-                let v = c.post(
-                    "/api/v1/trust",
-                    &json!({
-                        "name": name, "issuer": issuer, "audience": audience, "claims": m,
-                        "user": user.unwrap_or_default(), "repos": repos, "write": !read_only, "minutes": minutes,
-                    }),
-                )?;
+                let mut rule = json!({
+                    "name": name, "issuer": issuer, "claims": m,
+                    "user": user.unwrap_or_default(), "repos": repos, "write": !read_only, "minutes": minutes,
+                });
+                if let Some(a) = audience {
+                    rule["audience"] = json!(a);
+                }
+                let v = c.post("/api/v1/trust", &rule)?;
                 x.print(&v, |v| {
                     println!(
                         "trust rule {}: {} gets a {}-minute token of {} for {}",
@@ -2671,9 +2673,18 @@ fn ci_token(audience: &str) -> Result<String, CliError> {
         .ok_or_else(|| CliError::other("GitHub Actions gave no OIDC token"))
 }
 
+/// The audience the CI's token is asked for by default: the server's
+/// address `url`, as the server's console_url is written (a trust rule
+/// made without an audience takes that).
+fn server_audience(url: &str) -> String {
+    pkgpod_server::ops::cli_dl::check_console_url(url)
+        .unwrap_or_else(|_| url.trim().trim_end_matches('/').to_string())
+}
+
 /// Logs in with the CI's OIDC token, as a trust rule allows.
-fn login_oidc(url: &str, audience: &str, rule: Option<&str>) -> Result<(), CliError> {
-    let jwt = ci_token(audience)?;
+fn login_oidc(url: &str, audience: Option<&str>, rule: Option<&str>) -> Result<(), CliError> {
+    let audience = audience.map_or_else(|| server_audience(url), String::from);
+    let jwt = ci_token(&audience)?;
     let c = Client::new(url, None)?;
     let v = c.post("/api/v1/oidc/token", &json!({"token": jwt, "rule": rule}))?;
     let token = v["token"]
@@ -2733,4 +2744,27 @@ fn login(url: &str, user: &str, stdin: bool, admin: bool) -> Result<(), CliError
         p.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The audience a CI's token is asked for by default is the server's
+    /// address as the server writes its console_url, which a trust rule
+    /// made without one takes: the two compare equal.
+    #[test]
+    fn oidc_d7_default_audience_is_the_server_url() {
+        for (url, aud) in [
+            ("https://Pkg.Example.org/", "https://pkg.example.org"),
+            ("https://pkg.example.org:443", "https://pkg.example.org"),
+            ("http://127.0.0.1:8090", "http://127.0.0.1:8090"),
+            (
+                "https://pkg.example.org/sub/",
+                "https://pkg.example.org/sub",
+            ),
+        ] {
+            assert_eq!(server_audience(url), aud, "{url}");
+        }
+    }
 }
