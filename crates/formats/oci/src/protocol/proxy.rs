@@ -220,13 +220,12 @@ pub(super) async fn proxy(
     {
         return (Said::Answer, e);
     }
-    let excluded = r
-        .setting_list("exclude")
-        .iter()
-        .any(|p| match p.strip_suffix('*') {
-            Some(pre) => image.starts_with(pre),
-            None => image == p,
-        });
+    // Its `include` and `exclude`, of the image's name in its format's
+    // key, as a group reads them.
+    let format = app.engine().format(&r.format).ok().cloned();
+    let key = |n: &str| format.as_ref().and_then(|f| f.name_key(n));
+    let named = key(image).unwrap_or_else(|| image.to_string());
+    let excluded = !pkgpod_proto::group::Names::of(r, &key).asks(&named);
     let unknown = |what: &str| {
         oci_err(
             StatusCode::NOT_FOUND,

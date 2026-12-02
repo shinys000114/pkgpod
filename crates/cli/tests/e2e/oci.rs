@@ -2216,12 +2216,13 @@ fn oci_upstream_a_group_follows_the_tag_and_digest_rules() {
     assert_eq!(r.body.as_bytes(), other.as_slice());
 }
 
-/// A hosted member that has the image but not a digest asked for goes
-/// on to the next member, as a proxy whose upstream has it not: a
-/// group answers 502 where no member has the digest and a proxy after
-/// the hosted member failed (it was the hosted member's 404
-/// BLOB_UNKNOWN), its 404 where none failed, and what a later proxy's
-/// upstream has (it was a 404).
+/// A hosted member that has the image holds it for the group: a digest
+/// it lacks is its 404 (BLOB_UNKNOWN, MANIFEST_UNKNOWN), and no proxy
+/// after it is asked, its upstream failing or having the digest (it
+/// went on to them). An image no hosted member has goes on past a proxy
+/// that failed, as a digest names the same content anywhere: a group
+/// answers 502 where no member has the digest and a proxy failed, 404
+/// where none failed, and what a later proxy's upstream has.
 #[test]
 fn oci_group_502_where_a_proxy_failed_and_a_hosted_member_lacks_the_digest() {
     let s = Server::start();
@@ -2232,8 +2233,8 @@ fn oci_group_502_where_a_proxy_failed_and_a_hosted_member_lacks_the_digest() {
     let other = b"acme layer".to_vec();
     let od = digest_of(&other);
     let (od2, other2) = (od.clone(), other.clone());
-    let (has, _) = stand_in(move |path, _| {
-        if path == format!("/v2/x/app/blobs/{od2}") {
+    let (has, asked) = stand_in(move |path, _| {
+        if path.ends_with(&format!("/blobs/{od2}")) {
             return ("200 OK", String::new(), other2.clone());
         }
         ("404 Not Found", String::new(), oci_error("BLOB_UNKNOWN"))
@@ -2259,19 +2260,47 @@ fn oci_group_502_where_a_proxy_failed_and_a_hosted_member_lacks_the_digest() {
     }
     let unknown = format!("sha256:{}", "1".repeat(64));
     let failed = "the proxy's upstream could not be asked";
-    for (g, what, want) in [
-        ("gdead", format!("blobs/{unknown}"), (502, "BLOB_UNKNOWN")),
-        ("gdead", format!("manifests/{unknown}"), (502, "UNKNOWN")),
-        ("gnone", format!("blobs/{unknown}"), (404, "BLOB_UNKNOWN")),
+    for (g, image, what, want) in [
         (
-            "gnone",
+            "gdead",
+            "app",
+            format!("blobs/{unknown}"),
+            (404, "BLOB_UNKNOWN"),
+        ),
+        (
+            "gdead",
+            "app",
             format!("manifests/{unknown}"),
             (404, "MANIFEST_UNKNOWN"),
         ),
-        ("ghas", format!("blobs/{unknown}"), (404, "BLOB_UNKNOWN")),
-        ("ghas", format!("blobs/{od}"), (200, "")),
+        ("ghas", "app", format!("blobs/{od}"), (404, "BLOB_UNKNOWN")),
+        (
+            "gdead",
+            "other",
+            format!("blobs/{unknown}"),
+            (502, "BLOB_UNKNOWN"),
+        ),
+        (
+            "gdead",
+            "other",
+            format!("manifests/{unknown}"),
+            (502, "UNKNOWN"),
+        ),
+        (
+            "gnone",
+            "other",
+            format!("blobs/{unknown}"),
+            (404, "NAME_UNKNOWN"),
+        ),
+        (
+            "ghas",
+            "other",
+            format!("blobs/{unknown}"),
+            (404, "NAME_UNKNOWN"),
+        ),
+        ("ghas", "other", format!("blobs/{od}"), (200, "")),
     ] {
-        let p = format!("/v2/{g}/app/{what}");
+        let p = format!("/v2/{g}/{image}/{what}");
         let said = oci_said(&s, Method::GET, &p);
         assert_eq!((said.0, said.1.as_str()), want, "{p}: {said:?}");
         if want.0 == 502 {
@@ -2279,9 +2308,17 @@ fn oci_group_502_where_a_proxy_failed_and_a_hosted_member_lacks_the_digest() {
         }
         assert_eq!(oci_said(&s, Method::HEAD, &p).0, want.0, "HEAD {p}");
     }
+    let held: Vec<String> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|a| a.0.clone())
+        .filter(|p| p.contains("/app/"))
+        .collect();
+    assert!(held.is_empty(), "{held:?}");
     let r = send_as(
         Method::GET,
-        &s.url(&format!("/v2/ghas/app/blobs/{od}")),
+        &s.url(&format!("/v2/ghas/other/blobs/{od}")),
         Who::Anon,
         "",
     );
