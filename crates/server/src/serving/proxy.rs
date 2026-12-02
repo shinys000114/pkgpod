@@ -992,22 +992,9 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
     let counts = crate::serving::stats::counts(req.method(), req.headers());
     let file = r.store().path(&sha);
     let name = at.rel.last().cloned().unwrap_or_default();
-    let mut resp = crate::serving::serve_blob(&file, &sha, &name, None, false, req).await;
+    let class = crate::serving::upstream_class(&r.format, &name, a.kind == CacheKind::Meta);
+    let mut resp = crate::serving::serve_kept(&file, &sha, &name, None, class, req).await;
     kept_type(&mut resp, &row);
-    // Not over a lost file's no-store, nor another error's.
-    if a.kind == CacheKind::Meta
-        && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED)
-    {
-        let st = resp.status();
-        pkgpod_proto::cache::set(
-            resp.headers_mut(),
-            pkgpod_proto::cache::Class::Upstream {
-                meta: true,
-                file: "",
-            },
-            st,
-        );
-    }
     if a.count {
         app.stats.named(counts, &resp, &r.name, &a.name, &a.version);
     }
@@ -1565,7 +1552,8 @@ async fn files_kept(
     let file = r.store().path(&sha);
     let name = a.path.rsplit('/').next().unwrap_or("").to_string();
     let name = String::from_utf8_lossy(&crate::serving::percent_decode(&name)).into_owned();
-    let mut resp = crate::serving::serve_blob(&file, &sha, &name, None, true, req).await;
+    let class = crate::serving::upstream_class(&r.format, &name, a.kind == CacheKind::Meta);
+    let mut resp = crate::serving::serve_kept(&file, &sha, &name, None, class, req).await;
     kept_type(&mut resp, &row);
     app.stats.named(counts, &resp, &r.name, &a.name, "");
     used(app, &r.name, &a.path);

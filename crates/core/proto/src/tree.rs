@@ -2,7 +2,8 @@
 
 //! What a format says of the files of its repositories' trees, which the
 //! server serves alike for every format: how long a cache may keep each
-//! (by its path), which are named by their content, what type each is,
+//! (by its path, its own rows), which are named by their content, what
+//! type each is,
 //! whether an upload by PUT goes where its URL says, and whether its
 //! trees are plain files served as they are. Data and plain functions,
 //! so the server builds its tables from every format's, and a format's
@@ -13,14 +14,16 @@
 /// alone.
 #[derive(Clone, Copy, Debug)]
 pub struct TreeRules {
-    /// Cache-Control by a file's path in the tree (without a leading
-    /// slash): (glob, value), the first row that matches answering; a
-    /// glob `**/x` matches `x` at the top too.
+    /// Cache-Control by a file's path in a mirror's tree (without a
+    /// leading slash): (glob, value), the first row that matches
+    /// answering, then the server's rows for every tree; a glob `**/x`
+    /// matches `x` at the top too. Only this format's trees ask them.
     pub cache: &'static [(&'static str, &'static str)],
-    /// Whether a file of a stored version at this path is named by its
-    /// content, so that the name never holds anything else: it is kept as
-    /// its Cache-Control row says, where any other file of a stored
-    /// version is revalidated.
+    /// Whether the file at this path is named by its content, so that
+    /// the name never holds anything else: it is kept a year, in a stored
+    /// version or a mirror's tree ([`crate::cache::Class::Content`]),
+    /// where any other file of a stored version is revalidated and a
+    /// mirror's is kept as the rows say.
     pub content_named: Option<fn(&str) -> bool>,
     /// The content type of a file by its path in the tree, where the
     /// format names one.

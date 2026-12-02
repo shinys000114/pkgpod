@@ -87,7 +87,7 @@ impl Host for App {
     ) -> futures_util::future::BoxFuture<'a, Response> {
         Box::pin(async move {
             let req = req.map(axum::body::Body::new);
-            crate::serving::serve_counted(self, repo, path, &file, &sha, name, None, false, req)
+            crate::serving::serve_counted(self, repo, path, &file, &sha, name, None, req)
                 .await
                 .map(body::boxed)
         })

@@ -239,8 +239,8 @@ pub(crate) async fn file_download(
     // its whole path, so what is named by its content is still kept):
     // the address names the current version's file, or a label's, and
     // either may change; a version number may be a label's name too.
-    let files = r.format == "files";
-    let mut resp = crate::serving::serve_stored(&file, &sha, &q.path, files, req).await;
+    let class = crate::serving::tree_class(&r.format, &q.path, true);
+    let mut resp = crate::serving::serve_stored(&file, &sha, &q.path, class, req).await;
     // Only for the browser that asked: the session is a cookie, which a
     // shared cache in front does not tell apart.
     crate::serving::private(&mut resp);

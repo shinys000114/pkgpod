@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The rules of the served trees as the serving module wrote them for
-//! every format, kept here as they were so that what it answers can be
-//! held to them while they move into the formats: the Cache-Control of
-//! a path (28 rows, the first match winning), the content type of a
-//! name, and which files of a stored version are named by their content.
-//! Each is asked of many paths: every row's pattern, paths made of the
-//! patterns' pieces and of the names the content types know, at the top
-//! and under one and two directories, in other cases, and the paths the
-//! e2e tests and the replay's seeds ask for.
+//! The content types of the served trees' names as the serving module
+//! wrote them for every format, kept here as they were so that what it
+//! answers can be held to them while they move into the formats. Each
+//! is asked of many paths: the patterns of the Cache-Control rows the
+//! serving module once had for every format and their pieces, the names
+//! the content types know, at the top and under one and two
+//! directories, in other cases, and the paths the e2e tests and the
+//! replay's seeds ask for. (The Cache-Control rows themselves are each
+//! format's now: see `tree_rule`.)
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::{cache_control, cache_rows, content_type, stored_cache_control};
+use super::content_type;
 
-/// The Cache-Control rows, as they were.
+/// The Cache-Control rows every format's tree once had, whose patterns
+/// make paths to ask.
 const TABLE: [(&str, &str); 28] = [
     ("**/by-hash/**", "public, max-age=31536000, immutable"),
     ("dists/**", "no-cache"),
@@ -50,40 +51,6 @@ const TABLE: [(&str, &str); 28] = [
     ("**", "public, max-age=3600"),
 ];
 
-/// [`TABLE`] compiled as it was: each pattern, and for "**/x" also "x"
-/// (which matches at the top).
-fn compiled() -> Vec<Vec<glob::Pattern>> {
-    TABLE
-        .iter()
-        .map(|(p, _)| {
-            std::iter::once(*p)
-                .chain(p.strip_prefix("**/"))
-                .filter_map(|p| glob::Pattern::new(p).ok())
-                .collect()
-        })
-        .collect()
-}
-
-/// Whether a compiled row matches `rel`, as it was matched.
-fn matches(pats: &[glob::Pattern], rel: &str) -> bool {
-    let opts = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: true,
-        require_literal_leading_dot: false,
-    };
-    let rel = rel.trim_start_matches('/');
-    pats.iter().any(|g| g.matches_with(rel, opts))
-}
-
-/// The row of [`TABLE`] that answered `rel`.
-fn first_row(rules: &[Vec<glob::Pattern>], rel: &str) -> Option<usize> {
-    rules.iter().position(|pats| matches(pats, rel))
-}
-
-fn was_cache_control(rules: &[Vec<glob::Pattern>], rel: &str) -> &'static str {
-    first_row(rules, rel).map_or("public, max-age=3600", |i| TABLE[i].1)
-}
-
 /// The content type of a name as it was, with the arm that gave it.
 fn was_content_type(name: &str) -> (usize, &'static str) {
     let base = name.rsplit('/').next().unwrap_or(name);
@@ -110,35 +77,6 @@ fn was_content_type(name: &str) -> (usize, &'static str) {
         Some("zip") => (13, "application/zip"),
         _ if base.contains("SUMS") => (14, "text/plain; charset=utf-8"),
         _ => (15, "application/octet-stream"),
-    }
-}
-
-/// Which stored files were named by their content (and kept as the
-/// table says): 1 for what is under by-hash, 2 for rpm's repodata
-/// files, 0 for any other (revalidated).
-fn was_named(rel: &str) -> usize {
-    let rel = rel.trim_start_matches('/');
-    let mut up = rel.rsplit('/');
-    let repodata = match (up.next(), up.next()) {
-        (Some(f), Some("repodata")) => f
-            .split_once('-')
-            .is_some_and(|(h, _)| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())),
-        _ => false,
-    };
-    if rel.split('/').any(|s| s == "by-hash") {
-        1
-    } else if repodata {
-        2
-    } else {
-        0
-    }
-}
-
-fn was_stored_cache_control(rules: &[Vec<glob::Pattern>], rel: &str) -> &'static str {
-    if was_named(rel) > 0 {
-        was_cache_control(rules, rel.trim_start_matches('/'))
-    } else {
-        "no-cache"
     }
 }
 
@@ -369,60 +307,6 @@ fn paths() -> BTreeSet<String> {
 }
 
 #[test]
-fn cache_control_is_as_it_was() {
-    let rules = compiled();
-    let mut first = [0usize; 28];
-    let paths = paths();
-    for p in &paths {
-        if let Some(i) = first_row(&rules, p) {
-            first[i] += 1;
-        }
-        assert_eq!(cache_control(p), was_cache_control(&rules, p), "{p:?}");
-    }
-    // Each row answered some path first: none is left unasked.
-    for (i, n) in first.iter().enumerate() {
-        assert!(*n > 0, "{:?} answered no path", TABLE[i].0);
-    }
-    assert!(paths.len() > 50_000, "{} paths", paths.len());
-}
-
-/// The registry's rows are [`TABLE`]'s, each once, in another order: a
-/// pair of rows whose order changed gives one value, so whichever comes
-/// first answers alike, or else no path matches both. By-hash's row (the
-/// only one kept for a year) is still first, "**" still last.
-#[test]
-fn rows_reordered_only_where_it_cannot_matter() {
-    let union = cache_rows(crate::registry::get());
-    let (mut a, mut b) = (union.clone(), TABLE.to_vec());
-    a.sort();
-    b.sort();
-    assert_eq!(a, b, "the rows are not the table's, each once");
-    assert_eq!(union.first(), TABLE.first());
-    assert_eq!(union.last(), TABLE.last());
-    let at = |row: (&str, &str)| union.iter().position(|r| *r == row).unwrap();
-    let rules = compiled();
-    let paths = paths();
-    for i in 0..TABLE.len() {
-        for j in i + 1..TABLE.len() {
-            if at(TABLE[i]) < at(TABLE[j]) {
-                continue;
-            }
-            if TABLE[i].1 == TABLE[j].1 {
-                continue;
-            }
-            for p in &paths {
-                assert!(
-                    !(matches(&rules[i], p) && matches(&rules[j], p)),
-                    "{:?} and {:?} change places and both match {p:?}",
-                    TABLE[i].0,
-                    TABLE[j].0
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn content_types_are_as_they_were() {
     let mut arms = [0usize; 16];
     for p in &paths() {
@@ -433,19 +317,4 @@ fn content_types_are_as_they_were() {
     for (i, n) in arms.iter().enumerate() {
         assert!(*n > 0, "arm {i} answered no name");
     }
-}
-
-#[test]
-fn content_named_files_are_as_they_were() {
-    let rules = compiled();
-    let mut named = [0usize; 3];
-    for p in &paths() {
-        named[was_named(p)] += 1;
-        assert_eq!(
-            stored_cache_control(p),
-            was_stored_cache_control(&rules, p),
-            "{p:?}"
-        );
-    }
-    assert!(named.iter().all(|n| *n > 0), "{named:?}");
 }

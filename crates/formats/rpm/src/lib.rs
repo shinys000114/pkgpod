@@ -56,7 +56,9 @@ const CACHE: &[(&str, &str)] = &[
 ];
 
 /// What is named by its content: the repodata files
-/// (`<sha256>-primary.xml.gz`).
+/// (`<sha256>-primary.xml.gz`), which rpm's own rule names so (dnf
+/// fetches the ones repomd.xml lists): kept a year, hosted or mirrored.
+/// Any other name under repodata/ (`comps.xml` of a mirror) is not.
 fn content_named(path: &str) -> bool {
     let mut up = path.rsplit('/');
     match (up.next(), up.next()) {

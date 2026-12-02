@@ -6705,6 +6705,179 @@ fn release_sha256(release: &str, path: &str) -> String {
     panic!("{path} not in Release:\n{release}")
 }
 
+/// A GET (with If-None-Match `inm`) of `path`: its status, the headers
+/// the cache_class tests look at, and whether it had a body's headers.
+fn cache_class_get(s: &Server, path: &str, auth: Option<(&str, &str)>, inm: Option<&str>) -> Seen {
+    let mut r = reqwest::blocking::Client::new().get(s.url(path));
+    if let Some((u, p)) = auth {
+        r = r.basic_auth(u, Some(p));
+    }
+    if let Some(e) = inm {
+        r = r.header("if-none-match", e);
+    }
+    seen(r.send().unwrap())
+}
+
+/// A mirror (whose source is never asked here) with `files` written
+/// into its received tree.
+fn cache_class_mirror(s: &Server, name: &str, format: &str, files: &[(&str, &str)]) {
+    s.cli(&[
+        "repo",
+        "create",
+        name,
+        "-f",
+        format,
+        "-k",
+        "mirror",
+        "-s",
+        "source=rsync://127.0.0.1:9/m/",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let tree = s.dir.path().join("data/storages/main/trees").join(name);
+    for (path, body) in files {
+        let p = tree.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+}
+
+/// A tree's files are kept as their own format's rows say, never
+/// another format's: deb's `dists/` rule is not an apk mirror's. What a
+/// format names by its content is kept a year, hosted or mirrored
+/// (rpm's `<sha256>-*` repodata by rpm's own rule, which another name
+/// under repodata/ is not); a hosted repository's other files are
+/// revalidated, and every file of a files tree.
+#[test]
+fn cache_class_trees_keep_by_their_format() {
+    let s = Server::start();
+    const YEAR: &str = "public, max-age=31536000, immutable";
+    const HOUR: &str = "public, max-age=3600";
+    // A hosted rpm repository: repomd.xml revalidated, the repodata it
+    // lists kept.
+    s.cli(&[
+        "repo",
+        "create",
+        "rpms",
+        "-f",
+        "rpm",
+        "-s",
+        "sign=false",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
+    let admin = ("admin", pw.trim());
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/rpm/tests/fixtures");
+    let r = reqwest::blocking::Client::new()
+        .put(s.url("/rpms/upload?group=el"))
+        .basic_auth(admin.0, Some(admin.1))
+        .body(std::fs::read(fixtures.join("hello-rpm-1.0-1.noarch.rpm")).unwrap())
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    let repomd = cache_class_get(&s, "/rpms/el/repodata/repomd.xml", None, None);
+    assert_eq!((repomd.status, repomd.cache.as_str()), (200, "no-cache"));
+    let primary = repomd
+        .body
+        .split("href=\"")
+        .skip(1)
+        .map(|h| h.split('"').next().unwrap())
+        .find(|h| h.ends_with("-primary.xml.gz"))
+        .unwrap()
+        .to_string();
+    let r = cache_class_get(&s, &format!("/rpms/el/{primary}"), None, None);
+    assert_eq!((r.status, r.cache.as_str()), (200, YEAR), "{primary}");
+    let pkg = cache_class_get(
+        &s,
+        "/rpms/el/Packages/hello-rpm-1.0-1.noarch.rpm",
+        None,
+        None,
+    );
+    assert_eq!((pkg.status, pkg.cache.as_str()), (200, "no-cache"));
+
+    // Mirrors, each of its own format's rows and the rows of every tree.
+    let hex = "ab".repeat(32);
+    let named = format!("el/repodata/{hex}-primary.xml.gz");
+    cache_class_mirror(
+        &s,
+        "rmir",
+        "rpm",
+        &[
+            (named.as_str(), "primary"),
+            ("el/repodata/repomd.xml", "repomd"),
+            ("el/repodata/comps-f40.xml", "comps"),
+            ("el/hello-1.0-1.noarch.rpm", "rpm"),
+            ("dists/x/InRelease", "not deb's"),
+            ("SHA256SUMS", "sums"),
+        ],
+    );
+    cache_class_mirror(
+        &s,
+        "amir",
+        "apk",
+        &[
+            ("v3.22/main/x86_64/APKINDEX.tar.gz", "index"),
+            ("v3.22/main/x86_64/hello-1.0-r0.apk", "apk"),
+            ("dists/x/InRelease", "not deb's"),
+            ("pool/main/h/hello.deb", "not deb's"),
+        ],
+    );
+    cache_class_mirror(
+        &s,
+        "dmir",
+        "deb",
+        &[
+            ("dists/x/InRelease", "release"),
+            (&format!("dists/x/main/by-hash/SHA256/{hex}"), "index"),
+            (named.as_str(), "not rpm's"),
+            ("README", "readme"),
+        ],
+    );
+    cache_class_mirror(
+        &s,
+        "fmir",
+        "files",
+        &[
+            ("images/disk.img", "disk"),
+            (&format!("dists/x/main/by-hash/SHA256/{hex}"), "a path"),
+        ],
+    );
+    for (path, want) in [
+        (format!("/rmir/{named}"), YEAR),
+        ("/rmir/el/repodata/repomd.xml".into(), "no-cache"),
+        ("/rmir/el/repodata/comps-f40.xml".into(), HOUR),
+        ("/rmir/el/hello-1.0-1.noarch.rpm".into(), HOUR),
+        ("/rmir/dists/x/InRelease".into(), HOUR),
+        ("/rmir/SHA256SUMS".into(), "no-cache"),
+        ("/amir/v3.22/main/x86_64/APKINDEX.tar.gz".into(), "no-cache"),
+        ("/amir/v3.22/main/x86_64/hello-1.0-r0.apk".into(), HOUR),
+        ("/amir/dists/x/InRelease".into(), HOUR),
+        ("/amir/pool/main/h/hello.deb".into(), HOUR),
+        ("/dmir/dists/x/InRelease".into(), "no-cache"),
+        (format!("/dmir/dists/x/main/by-hash/SHA256/{hex}"), YEAR),
+        (format!("/dmir/{named}"), HOUR),
+        ("/dmir/README".into(), HOUR),
+        ("/fmir/images/disk.img".into(), "no-cache"),
+        (
+            format!("/fmir/dists/x/main/by-hash/SHA256/{hex}"),
+            "no-cache",
+        ),
+    ] {
+        let r = cache_class_get(&s, &path, None, None);
+        assert_eq!((r.status, r.cache.as_str()), (200, want), "{path}");
+        // Its 304 says the same.
+        let n = cache_class_get(&s, &path, None, Some(&r.etag));
+        assert_eq!(
+            (n.status, n.cache.as_str(), n.etag.as_str()),
+            (304, want, r.etag.as_str()),
+            "{path}"
+        );
+    }
+}
+
 #[test]
 fn indexes_by_hash_stay_while_versions_change() {
     if !have("dpkg-deb") || !have("gpg") {

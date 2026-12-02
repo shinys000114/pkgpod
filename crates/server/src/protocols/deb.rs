@@ -14,7 +14,7 @@ use pkgpod_base::Digest;
 use pkgpod_engine::RepoInfo;
 
 use crate::App;
-use crate::serving::{cache_control, content_type, inm_matches, status};
+use crate::serving::{content_type, inm_matches, status, tree_class};
 
 /// A re-signing mirror's Release files and key.
 pub(crate) struct Hooks;
@@ -116,10 +116,7 @@ async fn resigned(
         header::CONTENT_TYPE,
         HeaderValue::from_static(content_type(&rel_s)),
     );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(cache_control(&rel_s)),
-    );
+    pkgpod_proto::cache::set(h, tree_class(&repo.format, &rel_s, false), StatusCode::OK);
     h.insert(header::ETAG, HeaderValue::from_str(&etag).expect("hex"));
     Some(r)
 }

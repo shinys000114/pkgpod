@@ -57,16 +57,15 @@ pub const TREE: TreeRules = TreeRules {
     ..TreeRules::DEFAULT
 };
 
-/// Cache-Control by path: apt indexes are revalidated (they change
-/// in place), by-hash files kept (their names change with their
-/// content), pool files revalidated (cheap, by ETag): a replace in a
-/// hosted repository and a mirror's sync (of a file upstream rebuilt,
-/// by rsync, from another source) put other content at a pool name, and
-/// a cache that kept the old file would fail apt's hash check. A
-/// mirror's trace files (project/trace/<host>, written at each sync)
-/// are revalidated too.
+/// Cache-Control by path, of a mirror's tree: apt indexes are
+/// revalidated (they change in place), pool files too (cheap, by ETag):
+/// a mirror's sync (of a file upstream rebuilt, by rsync, from another
+/// source) puts other content at a pool name, and a cache that kept the
+/// old file would fail apt's hash check. A mirror's trace files
+/// (project/trace/<host>, written at each sync) are revalidated too.
+/// By-hash files are kept a year, hosted or mirrored: their names change
+/// with their content ([`content_named`]).
 const CACHE: &[(&str, &str)] = &[
-    ("**/by-hash/**", "public, max-age=31536000, immutable"),
     ("dists/**", "no-cache"),
     ("pool/**", "no-cache"),
     ("project/trace/**", "no-cache"),

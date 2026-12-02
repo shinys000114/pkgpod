@@ -1134,7 +1134,7 @@ async fn get(
             return r;
         }
         let counts = crate::serving::stats::counts(req.method(), req.headers());
-        let r = serve_mirror(s.repo.tree_dir(), &rel, raw_path, plain, req).await;
+        let r = serve_mirror(s.repo.tree_dir(), &rel, raw_path, &s.repo.format, req).await;
         if !raw_path.ends_with('/') {
             app.stats
                 .mirrored(counts, &r, &s.repo.name, &s.repo.format, &rel.join("/"));
@@ -1265,7 +1265,8 @@ async fn get(
             };
             let counts = crate::serving::stats::counts(req.method(), req.headers());
             let file = s.repo.store().path(&sha256);
-            let r = serve_tagged(&file, &etag, &rel_s, mtime, plain, true, req).await;
+            let class = tree_class(&s.repo.format, &rel_s, true);
+            let r = serve_tagged(&file, &etag, &rel_s, mtime, class, req).await;
             app.stats
                 .file(counts, &r, &s.repo.name, &rel_s, Some(&sha256));
             r
@@ -1323,46 +1324,65 @@ const SHARED_CACHE: [(&str, &str); 5] = [
     ("**", "public, max-age=3600"),
 ];
 
-/// The Cache-Control rows of the served trees: every format's own (its
-/// [`TreeRules`](pkgpod_proto::tree::TreeRules)), in the registry's
-/// order, then [`SHARED_CACHE`]; the first that matches answers. One
-/// table answers for every repository whatever its format (a pypi
-/// repository's tree is asked deb's rows too), as it did when the
-/// server wrote them all.
+/// The Cache-Control rows of format `format`'s trees: its own (its
+/// [`TreeRules`](pkgpod_proto::tree::TreeRules)), then [`SHARED_CACHE`];
+/// the first that matches answers. No other format's: a files or an apk
+/// tree's `dists/` is not deb's.
 pub(crate) fn cache_rows(
     registry: &crate::registry::Registry,
+    format: &str,
 ) -> Vec<(&'static str, &'static str)> {
     registry
-        .rows()
+        .tree(format)
+        .cache
         .iter()
-        .flat_map(|r| r.tree.cache.iter().copied())
+        .copied()
         .chain(SHARED_CACHE)
         .collect()
 }
 
-/// [`cache_rows`] compiled, once: each pattern, and for "**/x" also
-/// "x" (which matches at the top).
-static CACHE_RULES: LazyLock<Vec<(Vec<glob::Pattern>, &'static str)>> = LazyLock::new(|| {
-    cache_rows(crate::registry::get())
-        .iter()
-        .map(|(p, v)| {
-            let pats = std::iter::once(*p)
-                .chain(p.strip_prefix("**/"))
-                .filter_map(|p| glob::Pattern::new(p).ok())
-                .collect();
-            (pats, *v)
-        })
-        .collect()
-});
+/// A tree's rows compiled: each pattern, and for "**/x" also "x" (which
+/// matches at the top).
+type Rows = Vec<(Vec<glob::Pattern>, &'static str)>;
 
-pub fn cache_control(rel: &str) -> &'static str {
+/// [`cache_rows`] of every format, compiled once; and of a format the
+/// registry does not know ([`SHARED_CACHE`] alone).
+static CACHE_RULES: LazyLock<(std::collections::HashMap<String, Rows>, Rows)> =
+    LazyLock::new(|| {
+        let compile = |rows: Vec<(&'static str, &'static str)>| -> Rows {
+            rows.iter()
+                .map(|(p, v)| {
+                    let pats = std::iter::once(*p)
+                        .chain(p.strip_prefix("**/"))
+                        .filter_map(|p| glob::Pattern::new(p).ok())
+                        .collect();
+                    (pats, *v)
+                })
+                .collect()
+        };
+        let reg = crate::registry::get();
+        let each = reg
+            .rows()
+            .iter()
+            .map(|r| {
+                let id = r.format.id();
+                (id.to_string(), compile(cache_rows(reg, id)))
+            })
+            .collect();
+        (each, compile(SHARED_CACHE.to_vec()))
+    });
+
+/// The Cache-Control the rows of `format`'s trees give the file at
+/// `rel` ([`cache_rows`]).
+pub fn tree_rule(format: &str, rel: &str) -> &'static str {
     let opts = glob::MatchOptions {
         case_sensitive: true,
         require_literal_separator: true,
         require_literal_leading_dot: false,
     };
     let rel = rel.trim_start_matches('/');
-    for (pats, v) in CACHE_RULES.iter() {
+    let (each, shared) = &*CACHE_RULES;
+    for (pats, v) in each.get(format).unwrap_or(shared) {
         if pats.iter().any(|g| g.matches_with(rel, opts)) {
             return v;
         }
@@ -1370,32 +1390,45 @@ pub fn cache_control(rel: &str) -> &'static str {
     "public, max-age=3600"
 }
 
-/// [`cache_control`] for a file of a stored version (not a mirror's
-/// received tree): revalidated (by its ETag), as a replace, a removal
-/// and a new upload, or a rollback put other content at its name, in
-/// any format; only what a format says is named by its content is still
-/// kept (deb's by-hash files, rpm's repodata files): any format's, as
-/// one table answers for every tree.
-fn stored_cache_control(rel: &str) -> &'static str {
+/// The cache class of the file at `rel` of a tree of `format`, a stored
+/// version's (`stored`) or a mirror's received tree: what its format
+/// says is named by its content is kept ([`Class::Content`]: deb's
+/// by-hash files, rpm's `<sha256>-*` repodata), in either; any other
+/// file of a stored version is revalidated ([`Class::Stored`]), as a
+/// replace, a removal and a new upload, or a rollback put other content
+/// at its name; a mirror's is kept as its format's rows say
+/// ([`tree_rule`]). A plain tree's (a files repository's) path may get
+/// other content any time: always revalidated.
+pub(crate) fn tree_class(format: &str, rel: &str, stored: bool) -> Class {
+    let rules = crate::registry::get().tree(format);
     let rel = rel.trim_start_matches('/');
-    let named = crate::registry::get()
-        .rows()
-        .iter()
-        .any(|r| r.tree.content_named.is_some_and(|f| f(rel)));
-    if named {
-        cache_control(rel)
+    if rules.plain {
+        Class::Stored
+    } else if rules.content_named.is_some_and(|f| f(rel)) {
+        Class::Content
+    } else if stored {
+        Class::Stored
     } else {
-        "no-cache"
+        Class::Tree(tree_rule(format, rel))
     }
 }
 
-/// A blob of the content store. `mtime` (the entry's, unix seconds) is
-/// its Last-Modified, not the store file's, which a re-upload touches;
-/// `files`: a files repository's, served sandboxed (anyone may have
-/// uploaded the HTML).
-/// [`serve_blob`] for a file of a repository's stored version (its
-/// lifetime by [`stored_cache_control`]), counted as a download when it
-/// is one (`path`: where its catalog row would be, if it is known).
+/// The cache class of what a proxy of `format` keeps named `name`:
+/// metadata (`meta`) revalidated, a file as its format's rows say for
+/// its name; but every file of a plain tree's format (a files proxy's)
+/// is revalidated as metadata is, as the upstream may put other content
+/// at any path.
+pub(crate) fn upstream_class(format: &str, name: &str, meta: bool) -> Class {
+    Class::Upstream {
+        meta: meta || crate::registry::get().tree(format).plain,
+        file: tree_rule(format, name),
+    }
+}
+
+/// [`serve_blob`] for a file of a repository's stored version (a
+/// [`Class::Stored`] answer, whose file a format serves at a name),
+/// counted as a download when it is one (`path`: where its catalog row
+/// would be, if it is known).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_counted(
     app: &App,
@@ -1405,16 +1438,19 @@ pub(crate) async fn serve_counted(
     sha: &Digest,
     rel: &str,
     mtime: Option<i64>,
-    files: bool,
     req: Request,
 ) -> Response {
     let counts = crate::serving::stats::counts(req.method(), req.headers());
     let etag = format!("\"{}\"", sha.hex());
-    let r = serve_tagged(file, &etag, rel, mtime, files, true, req).await;
+    let r = serve_tagged(file, &etag, rel, mtime, Class::Stored, req).await;
     app.stats.file(counts, &r, repo, path, Some(sha));
     r
 }
 
+/// A blob of the content store, named `rel` to the client, kept as
+/// [`SHARED_CACHE`] says for that name, or revalidated if `files`.
+/// `mtime` (the entry's, unix seconds) is its Last-Modified, not the
+/// store file's, which a re-upload touches.
 pub(crate) async fn serve_blob(
     file: &std::path::Path,
     sha: &Digest,
@@ -1423,31 +1459,49 @@ pub(crate) async fn serve_blob(
     files: bool,
     req: Request,
 ) -> Response {
-    let etag = format!("\"{}\"", sha.hex());
-    serve_tagged(file, &etag, rel, mtime, files, false, req).await
+    let class = if files {
+        Class::Stored
+    } else {
+        Class::Tree(tree_rule("", rel))
+    };
+    serve_kept(file, sha, rel, mtime, class, req).await
 }
 
-/// [`serve_counted`] without counting it (the console's download).
+/// [`serve_blob`] as an answer of `class`.
+pub(crate) async fn serve_kept(
+    file: &std::path::Path,
+    sha: &Digest,
+    rel: &str,
+    mtime: Option<i64>,
+    class: Class,
+    req: Request,
+) -> Response {
+    let etag = format!("\"{}\"", sha.hex());
+    serve_tagged(file, &etag, rel, mtime, class, req).await
+}
+
+/// [`serve_counted`] without counting it (the console's download), as
+/// an answer of `class`.
 pub(crate) async fn serve_stored(
     file: &std::path::Path,
     sha: &Digest,
     rel: &str,
-    files: bool,
+    class: Class,
     req: Request,
 ) -> Response {
     let etag = format!("\"{}\"", sha.hex());
-    serve_tagged(file, &etag, rel, None, files, true, req).await
+    serve_tagged(file, &etag, rel, None, class, req).await
 }
 
-/// [`serve_blob`] with its ETag given (quoted); `stored`: a file of a
-/// stored version, kept as [`stored_cache_control`] says.
+/// [`serve_blob`] with its ETag given (quoted), as an answer of `class`.
+/// Whatever was uploaded (an HTML page in a source package, say) is
+/// served sandboxed: anyone with write access may have put it there.
 async fn serve_tagged(
     file: &std::path::Path,
     etag: &str,
     rel: &str,
     mtime: Option<i64>,
-    files: bool,
-    stored: bool,
+    class: Class,
     mut req: Request,
 ) -> Response {
     // Within what an HTTP date can say, for a time stored before that
@@ -1471,23 +1525,13 @@ async fn serve_tagged(
                 .is_some_and(|since| m <= since)
         }),
     };
-    // A files repository's path may get other content any time: always
-    // revalidated (cheap, by ETag).
-    let cache = if files {
-        "no-cache"
-    } else if stored {
-        stored_cache_control(rel)
-    } else {
-        cache_control(rel)
-    };
     if fresh {
         // With the Cache-Control the 200 would have: a cache takes the
         // 304's in place of what it kept, so one that kept the file for
         // an hour under an older rule learns it is now revalidated. No
         // body, so none of a body's headers either.
         let mut r = StatusCode::NOT_MODIFIED.into_response();
-        r.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        cache::set(r.headers_mut(), class, StatusCode::NOT_MODIFIED);
         if let Ok(v) = HeaderValue::from_str(etag) {
             r.headers_mut().insert(header::ETAG, v);
         }
@@ -1540,7 +1584,7 @@ async fn serve_tagged(
         header::CONTENT_TYPE,
         HeaderValue::from_static(content_type(rel)),
     );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    cache::set(h, class, StatusCode::OK);
     if let Ok(v) = HeaderValue::from_str(etag) {
         h.insert(header::ETAG, v);
     }
@@ -1590,15 +1634,16 @@ pub(crate) fn mirror_hidden(files: bool, name: &str) -> bool {
     pkgpod_files::engine_name(name) || (!files && name.starts_with('.'))
 }
 
-/// A mirror's received tree; what [`mirror_hidden`] names is not
-/// served.
+/// A mirror's received tree, of format `format`; what [`mirror_hidden`]
+/// names is not served. Its files are kept as [`tree_class`] says.
 async fn serve_mirror(
     tree: PathBuf,
     rel: &[String],
     raw_path: &str,
-    files: bool,
+    format: &str,
     mut req: Request,
 ) -> Response {
+    let files = crate::registry::get().tree(format).plain;
     let rel_s = rel.join("/");
     let full = tree.join(&rel_s);
     let head = req.method() == Method::HEAD;
@@ -1709,14 +1754,8 @@ async fn serve_mirror(
     // A 304 too, as serve_tagged's: a cache takes its Cache-Control in
     // place of what it kept.
     if r.status().is_success() || r.status() == StatusCode::NOT_MODIFIED {
-        r.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(if files {
-                "no-cache"
-            } else {
-                cache_control(&rel_s)
-            }),
-        );
+        let st = r.status();
+        cache::set(r.headers_mut(), tree_class(format, &rel_s, false), st);
     }
     if r.status().is_success() {
         // The types a hosted repository gives these names: ServeDir
@@ -3369,72 +3408,110 @@ mod tests {
         }
     }
 
+    /// Each format's trees are kept by its own rows, then the rows of
+    /// every tree; what a format names by its content is kept a year,
+    /// hosted or mirrored; any other file of a stored version is
+    /// revalidated, and every file of a plain tree.
     #[test]
-    fn cache_rules() {
-        assert_eq!(cache_control("dists/noble/InRelease"), "no-cache");
-        assert!(
-            cache_control("dists/noble/main/binary-amd64/by-hash/SHA256/ab").contains("immutable")
-        );
-        // A pool file may get other content (a replace, a mirror's sync):
-        // asked again; by-hash indexes are still kept.
-        assert_eq!(
-            cache_control("pool/main/h/hello/hello_1_all.deb"),
-            "no-cache"
-        );
-        assert!(cache_control("pool/main/by-hash/SHA256/ab").contains("immutable"));
-        assert_eq!(cache_control("releases/noble/SHA256SUMS"), "no-cache");
-        assert_eq!(cache_control("SHA256SUMS"), "no-cache");
-        for index in [
-            "v3.22/main/x86_64/APKINDEX.tar.gz",
-            "el9/repodata/repomd.xml",
-            "el9/repodata/repomd.xml.asc",
-            "pk/x86_64/pk.db",
-            "pk/x86_64/pk.db.sig",
-            "pk/x86_64/pk.files.tar.gz",
-            "index.yaml",
-            "versions",
-            "info/hello",
-            "org/x/a/maven-metadata.xml",
-            "org/x/a/maven-metadata.xml.sha1",
-            "x86_64/Packages",
-            "x86_64/Packages.gz",
-            "x86_64/Packages.sig",
-            "Packages",
-            "key.pub",
-        ] {
-            assert_eq!(cache_control(index), "no-cache", "{index}");
-        }
-        assert!(cache_control("pk/x86_64/hello-1.0-1-x86_64.pkg.tar.zst").contains("3600"));
-        assert_eq!(cache_control("images/disk.img"), "public, max-age=3600");
-        assert!(cache_control("x86_64/hello_1.0_x86_64.ipk").contains("3600"));
-        // A hosted repository's pool file may get other content: asked
-        // again; its by-hash indexes are still kept.
-        assert_eq!(
-            stored_cache_control("pool/main/h/hello/hello_1_all.deb"),
-            "no-cache"
-        );
-        assert!(
-            stored_cache_control("dists/noble/main/binary-amd64/by-hash/SHA256/ab")
-                .contains("immutable")
-        );
-        assert_eq!(stored_cache_control("dists/noble/InRelease"), "no-cache");
-        // So may any other package file (a replace, a rollback): only
-        // what is named by its content is still kept.
-        for file in [
-            "pk/x86_64/hello-1.0-1-x86_64.pkg.tar.zst",
-            "x86_64/hello_1.0_x86_64.ipk",
-            "el9/hello-1.0-1.noarch.rpm",
-            "v3.22/main/x86_64/hello-1.0-r0.apk",
-            "charts/hello-1.0.0.tgz",
-            "com/acme/x/1.0/x-1.0.jar",
-            "hello-1.0.0.crate",
-            "el9/repodata/repomd.xml",
-            "el9/repodata/primary.xml.gz",
-        ] {
-            assert_eq!(stored_cache_control(file), "no-cache", "{file}");
-        }
+    fn cache_class_tree_rules_are_each_format_s() {
+        let tree = |format: &str, rel: &str| tree_class(format, rel, false);
+        let stored = |format: &str, rel: &str| tree_class(format, rel, true);
+        let kept = |rule| Class::Tree(rule);
+        let hour = kept("public, max-age=3600");
+        let revalidated = kept("no-cache");
+        let by_hash = "dists/noble/main/binary-amd64/by-hash/SHA256/ab";
         let primary = format!("el9/repodata/{}-primary.xml.gz", "ab".repeat(32));
-        assert!(stored_cache_control(&primary).contains("3600"));
+        for (format, rel, want) in [
+            ("deb", "dists/noble/InRelease", revalidated),
+            ("deb", by_hash, Class::Content),
+            ("deb", "pool/main/by-hash/SHA256/ab", Class::Content),
+            // A pool file may get other content (a mirror's sync).
+            ("deb", "pool/main/h/hello/hello_1_all.deb", revalidated),
+            ("deb", "project/trace/acme", revalidated),
+            ("deb", "README", hour),
+            // Another format's tree has none of deb's rows.
+            ("apk", "dists/noble/InRelease", hour),
+            ("arch", "pool/packages/hello-1.0-1-x86_64.pkg.tar.zst", hour),
+            ("rpm", by_hash, hour),
+            // rpm's repodata named by its content, by rpm's own rule.
+            ("rpm", &primary, Class::Content),
+            ("rpm", "el9/repodata/repomd.xml", revalidated),
+            ("rpm", "el9/repodata/repomd.xml.asc", revalidated),
+            ("rpm", "el9/repodata/comps-f40.xml", hour),
+            ("deb", &primary, hour),
+            ("apk", "v3.22/main/x86_64/APKINDEX.tar.gz", revalidated),
+            ("arch", "pk/x86_64/pk.db", revalidated),
+            ("arch", "pk/x86_64/pk.db.sig", revalidated),
+            ("arch", "pk/x86_64/pk.files.tar.gz", revalidated),
+            ("apk", "pk/x86_64/pk.db", hour),
+            ("ipk", "x86_64/Packages", revalidated),
+            ("ipk", "x86_64/Packages.gz", revalidated),
+            ("ipk", "key.pub", revalidated),
+            ("ipk", "x86_64/hello_1.0_x86_64.ipk", hour),
+            ("deb", "key.pub", hour),
+            ("conda", "linux-64/repodata.json", revalidated),
+            ("cran", "src/contrib/PACKAGES.gz", revalidated),
+            // The rows of every tree.
+            ("deb", "releases/noble/SHA256SUMS", revalidated),
+            ("apk", "SHA256SUMS", revalidated),
+            ("rpm", "key.asc", revalidated),
+            ("arch", "images/disk.img", hour),
+            // A format the registry does not know: those rows alone.
+            ("nope", "dists/noble/InRelease", hour),
+            ("nope", "SHA256SUMS", revalidated),
+            // A plain tree's every file.
+            ("files", "images/disk.img", Class::Stored),
+            ("files", by_hash, Class::Stored),
+        ] {
+            assert_eq!(tree(format, rel), want, "{format} {rel}");
+        }
+        // A stored version's file is revalidated (a replace, a rollback
+        // put other content at its name), but what is named by its
+        // content.
+        for (format, rel, want) in [
+            ("deb", "pool/main/h/hello/hello_1_all.deb", Class::Stored),
+            ("deb", by_hash, Class::Content),
+            ("deb", "dists/noble/InRelease", Class::Stored),
+            ("rpm", &primary, Class::Content),
+            ("rpm", "el9/repodata/repomd.xml", Class::Stored),
+            ("rpm", "el9/repodata/primary.xml.gz", Class::Stored),
+            ("rpm", "el9/hello-1.0-1.noarch.rpm", Class::Stored),
+            (
+                "arch",
+                "pk/x86_64/hello-1.0-1-x86_64.pkg.tar.zst",
+                Class::Stored,
+            ),
+            ("ipk", "x86_64/hello_1.0_x86_64.ipk", Class::Stored),
+            ("apk", "v3.22/main/x86_64/hello-1.0-r0.apk", Class::Stored),
+            ("helm", "charts/hello-1.0.0.tgz", Class::Stored),
+            ("maven", "com/acme/x/1.0/x-1.0.jar", Class::Stored),
+            ("files", by_hash, Class::Stored),
+        ] {
+            assert_eq!(stored(format, rel), want, "stored {format} {rel}");
+        }
+        // A proxy's metadata is revalidated, its files kept by its
+        // format's rows for their names; a files proxy's revalidated.
+        let up = |meta, file| Class::Upstream { meta, file };
+        assert_eq!(
+            upstream_class("maven", "x-1.0.jar", false),
+            up(false, "public, max-age=3600")
+        );
+        assert_eq!(
+            upstream_class("maven", "x-1.0.jar.sha1", false),
+            up(false, "no-cache")
+        );
+        assert_eq!(
+            upstream_class("npm", "hello", true),
+            up(true, "public, max-age=3600")
+        );
+        assert_eq!(
+            upstream_class("files", "disk.img", false),
+            up(true, "public, max-age=3600")
+        );
+        assert_eq!(
+            upstream_class("npm", "x.sha1", false),
+            up(false, "public, max-age=3600")
+        );
     }
 
     #[test]
@@ -3510,7 +3587,7 @@ mod tests {
                 tree.clone(),
                 &rel,
                 &path,
-                false,
+                "deb",
                 req.body(Body::empty()).unwrap(),
             )
         };
@@ -3605,7 +3682,7 @@ mod tests {
                     tree.clone(),
                     &rel,
                     &path,
-                    false,
+                    "deb",
                     req.body(Body::empty()).unwrap(),
                 )
             };
@@ -3616,7 +3693,7 @@ mod tests {
                 r.headers()[header::CONTENT_TYPE],
                 "application/vnd.debian.binary-package"
             );
-            assert_eq!(r.headers()[header::CACHE_CONTROL], cache_control(name));
+            assert_eq!(r.headers()[header::CACHE_CONTROL], tree_rule("deb", name));
             let etag = r.headers()[header::ETAG].to_str().unwrap().to_string();
             let body = axum::body::to_bytes(r.into_body(), 64).await.unwrap();
             assert_eq!(&body[..], b"hello");
@@ -3725,7 +3802,7 @@ mod tests {
                     req.headers_mut()
                         .insert(header::IF_MODIFIED_SINCE, HeaderValue::from_static(v));
                 }
-                let r = serve_tagged(&file, "\"e\"", "f", Some(t), true, false, req).await;
+                let r = serve_tagged(&file, "\"e\"", "f", Some(t), Class::Stored, req).await;
                 assert_eq!(
                     r.status(),
                     if since.is_some() {
@@ -3751,10 +3828,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let file = d.path().join("f");
         std::fs::write(&file, "x").unwrap();
-        for (files, stored, cc) in [
-            (false, true, "no-cache"),
-            (false, false, "public, max-age=3600"),
-            (true, false, "no-cache"),
+        for (class, cc) in [
+            (Class::Stored, "no-cache"),
+            (Class::Tree("public, max-age=3600"), "public, max-age=3600"),
+            (Class::Content, pkgpod_proto::cache::IMMUTABLE),
         ] {
             let ask = |inm: Option<&'static str>| {
                 let mut req = Request::new(Body::empty());
@@ -3762,14 +3839,14 @@ mod tests {
                     req.headers_mut()
                         .insert(header::IF_NONE_MATCH, HeaderValue::from_static(v));
                 }
-                serve_tagged(&file, "\"e\"", "x-1.0.jar", None, files, stored, req)
+                serve_tagged(&file, "\"e\"", "x-1.0.jar", None, class, req)
             };
             let ok = ask(None).await;
             assert_eq!(ok.status(), StatusCode::OK);
             assert_eq!(ok.headers()[header::CACHE_CONTROL], cc);
             let r = ask(Some("\"e\"")).await;
             assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
-            assert_eq!(r.headers()[header::CACHE_CONTROL], cc, "{files} {stored}");
+            assert_eq!(r.headers()[header::CACHE_CONTROL], cc, "{class:?}");
             assert_eq!(r.headers()[header::ETAG], "\"e\"");
             assert!(r.headers().get(header::CONTENT_TYPE).is_none());
             let body = axum::body::to_bytes(r.into_body(), 64).await.unwrap();

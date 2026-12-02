@@ -787,9 +787,8 @@ mod tests {
         );
     }
 
-    /// Each row holds its own crate's rules, not another format's: the
-    /// union the server builds would not tell two swapped rows apart, the
-    /// rows scoped to their formats would.
+    /// Each row holds its own crate's rules, not another format's: a
+    /// format's trees are served by its rows alone.
     #[test]
     fn every_row_holds_its_own_crates_tree() {
         let own: &[(&str, TreeRules)] = &[
