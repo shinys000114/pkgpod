@@ -51,7 +51,7 @@ impl PgpKey {
         let key = p
             .build()
             .map_err(err)?
-            .generate(rand::thread_rng())
+            .generate(rsa::rand_core::OsRng)
             .map_err(err)?;
         Ok(PgpKey {
             key,
