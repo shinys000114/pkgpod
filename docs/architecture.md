@@ -22,7 +22,7 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   tasks of its own that a stopping server aborts (`fetch/`: `mod.rs`,
   `flight.rs`, `follow.rs`, and `backend.rs`, its side in the server),
   the management listener with the API (`api/mod.rs`, `openapi.rs`,
-  `secrets.rs`) and the console
+  `secrets.rs`; its errors' envelope, `envelope.rs`) and the console
   (`console/`, askama templates, htmx), rights, trusted publishing,
   signing keys and proxies' sealed upstream secrets (`auth/`:
   `mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`,

@@ -394,6 +394,7 @@ end-to-end tests with its real client. See
 | Which repository a request is for | `crates/server/src/routes.rs`; serving it: `serving/mod.rs` |
 | The formats compiled in, and what the server asks of each | `crates/server/src/registry.rs` |
 | The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from; a proxy's upstream secrets: `secrets.rs`) |
+| The API's and the console's error envelope, its id and log line | `crates/server/src/envelope.rs`; `Error` in `crates/server/src/lib.rs` |
 | The console | `crates/server/src/console/`, `templates/`, `assets/` |
 | Users, teams, rights, tokens, sessions; trusted publishing; signing keys and server settings; sealing upstream secrets | `crates/server/src/auth/` (`mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`, `seal.rs`) |
 | Jobs, mirror syncs, schedules, imports, cleanup, backup | `crates/server/src/jobs/` (`mod.rs`, `cron.rs`, `schedules.rs`, `import.rs`, `cleanup.rs`, `backup.rs`) |
