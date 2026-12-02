@@ -20,8 +20,9 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   and group repositories and host pages (`serving/proxy.rs`,
   `group.rs`, `hosts.rs`), the fetch coordinator, whose fetches are
   tasks of its own that a stopping server aborts (`fetch/`: `mod.rs`,
-  `flight.rs`, `follow.rs`), the management listener with the API
-  (`api/mod.rs`, `openapi.rs`, `secrets.rs`) and the console
+  `flight.rs`, `follow.rs`, and `backend.rs`, its side in the server),
+  the management listener with the API (`api/mod.rs`, `openapi.rs`,
+  `secrets.rs`) and the console
   (`console/`, askama templates, htmx), rights, trusted publishing,
   signing keys and proxies' sealed upstream secrets (`auth/`:
   `mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`,
@@ -409,37 +410,54 @@ changes, kept until it is evicted by hand or for `max_mib`, unless
 pinned) or **metadata** (a version list, asked for again when older
 than `metadata_minutes`, with its validators, and served as it was
 while the upstream is not there). Asked again for what is kept, the
-upstream is waited for 5 s (`proxy::waited`), and after it did not
-answer in time the proxy serves what it keeps without asking it for a
-minute (`proxy::is_quiet`); a files proxy's files and an OCI proxy's
-tags are renewed the same way. A **miss** records that the upstream
-had nothing there. A fetch is held to the limit the format's rules
+upstream is waited for 5 s, and after it did not answer in time the
+proxy serves what it keeps without asking it for a minute: the fetch
+coordinator does this for the proxies of npm, pypi, cargo, go and
+maven and a files proxy's listings, and `proxy::waited` and
+`proxy::is_quiet` for a files proxy's files and an OCI proxy's tags.
+A **miss** records that the upstream had nothing there. A fetch is
+held to the limit the format's rules
 give (`ProxyRules::limit`: a document 256 MiB, a file 4 GiB, cargo's
 upstream `config.json` 64 KiB, a maven checksum 4 KiB); past it the
 body is read no further and nothing is kept. Maven's `.sha1` beside a
-file is read through the same path (`ProxyCx::peek`), as a request for
-it would be. Names in `exclude` are never asked for upstream. A
+file is peeked at (`ProxyCx::peek`): what a request for it kept, while
+fresh, else a side fetch the coordinator runs once for all who peek at
+it, kept nowhere. Names in `exclude` are never asked for upstream. A
 files proxy renews its files as metadata (a file server replaces files
 under the same name), lists directories from the upstream's HTML
 listings, and streams a file not kept yet to the client while it is
-stored. A fetched row is kept (`proxy::keep`) only if the proxy's
-upstream is still the one the fetch began with, under a lock that
-forgetting the cache for a new upstream holds too. In the engine, a
-change of a proxy's upstream raises its `upstream_gen` in the same
+stored. A files proxy's file and an OCI proxy's fetch are kept
+(`proxy::keep`) only if the proxy's upstream is still the one the
+fetch began with, under a lock that forgetting the cache for a new
+upstream holds too. In the engine, a change of a proxy's upstream
+raises its `upstream_gen` in the same
 transaction, and each cache row records the fetch it came from: its
 place in order (`seq`, from `Engine::next_seq`, taken before the
 fetch is sent; after every row kept, across restarts) and the
 generation. `cache_commit` and `cache_renew` keep an answer only
 while its generation is the proxy's, and only over a row from an
 earlier fetch, so the later-sent answer wins whichever lands first;
-the proxies move to them with the fetch coordinator. A path the
+the fetch coordinator keeps what it fetches through them. A path the
 classifier makes nothing of (a go module path with an `@` segment, a
 lone npm `@scope`) is answered 404, and the upstream is not asked. A
 cargo proxy's `index/config.json` is its own, made as a cargo group's
 is (`pkgpod_cargo::rules::config`).
-The **fetch coordinator** (`fetch/`) is what proxies are to ask their
-upstreams through (none does yet). One fetch, a flight, runs for each
-key (proxy id, upstream generation, path, GET or HEAD), a task of the
+The **fetch coordinator** (`fetch/`) is what proxies ask their
+upstreams through: the proxies of npm, pypi, cargo, go and maven for
+their documents and files (a request for a file reads it to its end,
+then serves it from the store), a files proxy for its listings and
+the parts of files it asks for; a files proxy's files and OCI's still
+go their own way. Its backend in the server (`fetch/backend.rs`)
+keeps rows in the engine and asks through the Egress: one client for
+each proxy and upstream generation, held to the reach of who set the
+upstream (`addr_trusted`: internal addresses for the upstream's own
+host only where a server admin set it, every other host a document or
+a redirect names at public reach), made again when the server's
+egress settings or the trust change; the proxy's upstream secret goes
+to its upstream's origin alone (reqwest drops it on a redirect to
+another). A URL a document names is parsed as such (`Use::Named`)
+before it is asked. One fetch, a flight, runs for each key (proxy
+id, upstream generation, path, GET or HEAD), a task of the
 coordinator's: requests follow it, and one leaving does not end it. A
 file's flight no request follows goes on, eight for each proxy and 64
 in all at most. A flight takes a seq as it starts (microseconds, after
@@ -454,9 +472,11 @@ waits 5 s for a document's whole answer or a file's headers, then gets
 what is kept, and the proxy (at that generation) is not asked for a
 minute; the flight goes on and keeps what comes. Headers are waited
 for a minute, a document's whole flight a minute, a file's next bytes
-a minute; 32 connections to one origin at a time. `abort_repo` aborts
-a proxy's flights of older generations as its upstream changes, and
-none of them starts again.
+a minute; 32 connections to one origin at a time. A flight whose
+proxy's upstream changed meanwhile keeps nothing, its followers
+reading what they asked the old upstream for whole; `abort_repo`
+aborts a proxy's flights of older generations, and none of them
+starts again.
 `pkgpod cache` lists, pins, unpins, evicts and prefetches. Proxies take
 no uploads, refusing a write in their own words, which name no
 upstream, and have no versions. Every 502 of a proxy is its own, one

@@ -197,7 +197,9 @@ too.
 
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless
-pinned). Documents that change upstream (a package's version list) are
+pinned). At an npm, pypi, cargo, go or maven proxy, requests for the
+same path at once share one fetch of it, which goes on when they
+leave. Documents that change upstream (a package's version list) are
 asked for again when older than `metadata_minutes`; while the upstream
 is not there, the last one is served (an upstream that does not answer
 is waited for 5 seconds, and then not asked again for what is kept for
@@ -232,8 +234,10 @@ named. Its admins set it, as they set the upstream; the value is never
 shown again, only the origin, the kind, who set it and when, and
 whether the upstream is at that origin now (one for another origin is
 kept, unused). It is sealed in the database with the server's key,
-`<data_dir>/secrets.key`, and goes with its repository. Fetches do not
-send it yet.
+`<data_dir>/secrets.key`, and goes with its repository. A proxy sends
+it with what it asks its upstream's origin, and to no other: not with
+a tarball its packument names at another host, nor past a redirect to
+another origin. OCI proxies do not send it yet.
 
 ```sh
 pkgpod repo secret npm-private set basic --user ci       # asks for the password

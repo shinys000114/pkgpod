@@ -358,8 +358,12 @@ over http(s) and rsync:
   addresses, a cloud metadata service only where it is listed.
 - An import reaches its source's host as a server admin's address.
 
-The proxies and the registry client of OCI's proxies and imports are
-still moving to these rules; until they have, they fetch as before, the
+So do proxies. A proxy's upstream is reached as a mirror's source is,
+by who set it; the URLs its documents name (an npm tarball's, cargo's
+`dl`, pypi's file links) and its upstream's redirects reach internal
+addresses only on the upstream's own host, and only where a server
+admin set it. The registry client of OCI's proxies and imports is
+still moving to these rules; until it has, it fetches as before, the
 environment's proxy included.
 
 Who set an address decides what else it may reach. A proxy's upstream
