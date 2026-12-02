@@ -40,7 +40,9 @@ pkgpod upload rpkgs <package>_<version>.tar.gz
 ```
 
 A version is uploaded once: the same package again changes nothing,
-other content under the same name and version is refused.
+other content under the same name and version is refused. Versions
+are compared as R compares them, so 1.0, 1-0 and 1.00 are one version:
+the first uploaded is kept.
 
 ## Operations
 
