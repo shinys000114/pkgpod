@@ -33,11 +33,17 @@ fn reply(st: StatusCode, v: Value) -> Response {
     r
 }
 
+/// An error in the API's words: its code follows the status, as
+/// Galaxy's (Django REST framework's) do; a server's failure is no
+/// client's `invalid`.
 fn error(st: StatusCode, m: impl Into<String>) -> Response {
-    let code = if st == StatusCode::NOT_FOUND {
-        "not_found"
-    } else {
-        "invalid"
+    let code = match st.as_u16() {
+        401 => "not_authenticated",
+        403 => "permission_denied",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        s if s >= 500 => "server_error",
+        _ => "invalid",
     };
     reply(
         st,
@@ -437,6 +443,28 @@ async fn upload(app: &Arc<dyn Host>, a: &Ask, req: Request) -> Response {
 mod tests {
     use super::*;
     use http::header;
+
+    /// An error's code follows its status: a server's failure (500, 507)
+    /// is not the client's `invalid`.
+    #[tokio::test]
+    async fn errors_codes_follow_the_status() {
+        for (st, code) in [
+            (400, "invalid"),
+            (401, "not_authenticated"),
+            (403, "permission_denied"),
+            (404, "not_found"),
+            (405, "method_not_allowed"),
+            (500, "server_error"),
+            (507, "server_error"),
+        ] {
+            let r = error(StatusCode::from_u16(st).unwrap(), "hello");
+            assert_eq!(r.status().as_u16(), st);
+            let b = body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(v["errors"][0]["code"], code, "{st}");
+            assert_eq!(v["errors"][0]["status"], st.to_string(), "{st}");
+        }
+    }
 
     #[test]
     fn base64_in_pieces() {

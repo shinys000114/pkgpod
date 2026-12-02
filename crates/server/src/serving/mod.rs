@@ -3254,10 +3254,10 @@ mod tests {
             cargo group cgroup HEAD index noone | Hidden | cgroup | group | 404 | content-type: text/plain; charset=utf-8 | Not Found
             conan kpriv/@first anon | Unauthenticated | kpriv | hosted | 401 | content-type: text/plain | log in: conan remote login <remote> token -p <token>
             conan upload kpub noone | Forbidden | kpub | hosted | 403 | content-type: text/plain | no write access to kpub
-            galaxy galpriv anon | Unauthenticated | galpriv | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Token realm="pkgpod" | {"errors":[{"status":"401","code":"invalid","title":"authentication required"}]}
+            galaxy galpriv anon | Unauthenticated | galpriv | hosted | 401 | cache-control: no-cache; content-type: application/json; www-authenticate: Token realm="pkgpod" | {"errors":[{"status":"401","code":"not_authenticated","title":"authentication required"}]}
             galaxy galpriv/@first/api/ noone | Hidden | galpriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
-            galaxy publish galpub noone | Forbidden | galpub | hosted | 403 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"403","code":"invalid","title":"no write access to galpub"}]}
-            galaxy labelled noone | LabelReadOnly | galpub | hosted | 405 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"405","code":"invalid","title":"a labelled version is read-only"}]}
+            galaxy publish galpub noone | Forbidden | galpub | hosted | 403 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"403","code":"permission_denied","title":"no write access to galpub"}]}
+            galaxy labelled noone | LabelReadOnly | galpub | hosted | 405 | cache-control: no-cache; content-type: application/json | {"errors":[{"status":"405","code":"method_not_allowed","title":"a labelled version is read-only"}]}
             gems push gempub anon | Unauthenticated | gempub | hosted | 401 | content-type: text/plain; charset=utf-8; www-authenticate: Basic realm="pkgpod" | authentication required
             gems push gempriv noone | Hidden | gempriv | hosted | 404 | content-type: text/plain; charset=utf-8 | Not Found
             gems push gempub noone | Forbidden | gempub | hosted | 403 | content-type: text/plain; charset=utf-8 | no write access to gempub

@@ -1458,8 +1458,12 @@ fn anon_reader_write_is_asked_to_log_in_in_the_format_s_words() {
         Some(format!("Bearer realm=\"pub\", message=\"{m}\""))
     };
     let pub_err = |code: &str, m: &str| json!({"error": {"code": code, "message": m}}).to_string();
-    let galaxy_err = |code: &str, m: &str| {
-        json!({"errors": [{"status": code, "code": "invalid", "title": m}]}).to_string()
+    let galaxy_err = |status: &str, m: &str| {
+        let code = match status {
+            "401" => "not_authenticated",
+            _ => "permission_denied",
+        };
+        json!({"errors": [{"status": status, "code": code, "title": m}]}).to_string()
     };
     let swift_err = |m: &str| json!({"detail": m}).to_string();
     let basic = Some("Basic realm=\"pkgpod\"".to_string());
