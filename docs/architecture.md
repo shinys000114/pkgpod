@@ -19,8 +19,8 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   (`protocols/`: `npm.rs`, `cargo.rs`, `oci/`, `nuget.rs`, ...), proxy
   and group repositories and host pages (`serving/proxy.rs`,
   `group.rs`, `hosts.rs`), the fetch coordinator, whose fetches are
-  tasks of its own that a stopping server aborts (`fetch/`), the
-  management listener with the API
+  tasks of its own that a stopping server aborts (`fetch/`: `mod.rs`,
+  `flight.rs`, `follow.rs`), the management listener with the API
   (`api/mod.rs`, `openapi.rs`) and the console (`console/`, askama
   templates, htmx), rights, trusted publishing and signing keys
   (`auth/`: `mod.rs`, `oidc.rs`, `keys.rs`, `rsa_key.rs`,
@@ -427,6 +427,26 @@ classifier makes nothing of (a go module path with an `@` segment, a
 lone npm `@scope`) is answered 404, and the upstream is not asked. A
 cargo proxy's `index/config.json` is its own, made as a cargo group's
 is (`pkgpod_cargo::rules::config`).
+The **fetch coordinator** (`fetch/`) is what proxies are to ask their
+upstreams through (none does yet). One fetch, a flight, runs for each
+key (proxy id, upstream generation, path, GET or HEAD), a task of the
+coordinator's: requests follow it, and one leaving does not end it. A
+file's flight no request follows goes on, eight for each proxy and 64
+in all at most. A flight takes a seq as it starts (microseconds, after
+every one taken and every one kept) and keeps what it fetched in one
+commit the backend guards: a row of a later seq is never replaced, nor
+anything kept for an upstream the proxy left. A file is written to a
+spool as it arrives and followed by every request that wants it
+(ranges too), its last chunk held back until its length and digest are
+checked and it is kept, so that a follower of a fetch that fails gets
+an error, never a clean end. Asked again for what is kept, a request
+waits 5 s for a document's whole answer or a file's headers, then gets
+what is kept, and the proxy (at that generation) is not asked for a
+minute; the flight goes on and keeps what comes. Headers are waited
+for a minute, a document's whole flight a minute, a file's next bytes
+a minute; 32 connections to one origin at a time. `abort_repo` aborts
+a proxy's flights of older generations as its upstream changes, and
+none of them starts again.
 `pkgpod cache` lists, pins, unpins, evicts and prefetches. Proxies take
 no uploads, refusing a write in their own words, which name no
 upstream, and have no versions. Every 502 of a proxy is its own, one

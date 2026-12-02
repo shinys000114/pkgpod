@@ -1,0 +1,825 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A flight: the one fetch of a key, a task of the coordinator's. It
+//! asks the upstream (once a connection to its origin is free), and
+//! keeps what it answers: a file written to a spool as it arrives,
+//! hashed as it is written, its last bytes held back from its followers
+//! until it is whole, of the length and digest the upstream said, and
+//! kept; a 304 renews what was validated; a 404 is kept as a miss. A
+//! side fetch is asked the same way and kept nowhere.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::body::Bytes;
+use futures_util::StreamExt;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+use pkgpod_base::Digest;
+use pkgpod_engine::cache::{CacheKind, CacheRow};
+use pkgpod_proto::Failed;
+use pkgpod_proto::fetch::{self, Derived, Fault, Key, UpRequest, UpResponse, Verb, Want};
+use pkgpod_proto::rules::{Expect, Failure};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::AbortHandle;
+
+use super::{HEADERS, IDLE, Inner, Kept, WHOLE, renews, stopping};
+
+/// One fetch of a key, as its followers see it.
+pub(super) struct Flight {
+    pub(super) key: Key,
+    /// Taken as it started, before it asked: what it keeps is kept over
+    /// what one of a lower seq keeps, never over one of a higher.
+    pub(super) seq: i64,
+    /// A file's GET: followed as it arrives, and left detached by its
+    /// last follower.
+    pub(super) file: bool,
+    tx: watch::Sender<Progress>,
+    /// A follower stopped waiting for it: one that would wait again is
+    /// answered with what is kept at once.
+    late: AtomicBool,
+    abort: Mutex<Option<AbortHandle>>,
+}
+
+/// How far a flight is.
+#[derive(Clone, Default)]
+pub(super) struct Progress {
+    /// What the upstream said of what it sends (a 2xx).
+    pub(super) decided: Option<Arc<Decided>>,
+    /// The bytes written to the spool.
+    pub(super) written: u64,
+    /// Those followers may read: the last written held back until the
+    /// end, which says whether they are right.
+    pub(super) verified: u64,
+    pub(super) end: Option<End>,
+}
+
+/// What the upstream said of what it sends, and where it is written.
+pub(super) struct Decided {
+    pub(super) len: Option<u64>,
+    pub(super) content_type: String,
+    pub(super) etag: String,
+    pub(super) last_modified: String,
+    /// The spool, open: read as it is written, and after it is kept
+    /// under its digest (a GET's; a HEAD has none).
+    pub(super) spool: Option<Arc<std::fs::File>>,
+}
+
+/// How a flight ended.
+#[derive(Clone)]
+pub(super) enum End {
+    /// Kept (a file all written: its followers read it to the end).
+    Kept(Box<CacheRow>),
+    /// What was kept is fresh again (a 304).
+    Renewed(Box<CacheRow>),
+    /// Not kept: a row sent later is (a file's followers read it to the
+    /// end, as it was whole and right).
+    Newer,
+    /// Not kept: the proxy's upstream changed.
+    Changed,
+    /// Nothing there (kept as a miss, but for a HEAD).
+    Missing,
+    /// Answered from another address, the client's to follow.
+    Moved(String),
+    /// A HEAD answered: what it said is decided.
+    Head,
+    Failed(Fault),
+}
+
+impl End {
+    /// Whether the upstream answered for what it has: a slow one that
+    /// did is asked again.
+    fn answered(&self) -> bool {
+        !matches!(self, End::Failed(_) | End::Changed)
+    }
+}
+
+impl Flight {
+    pub(super) fn new(key: Key, seq: i64, file: bool) -> Flight {
+        Flight {
+            key,
+            seq,
+            file,
+            tx: watch::channel(Progress::default()).0,
+            late: AtomicBool::new(false),
+            abort: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<Progress> {
+        self.tx.subscribe()
+    }
+
+    /// Ends it as `e`, unless it ended already: whether it did now.
+    pub(super) fn end(&self, e: End) -> bool {
+        self.tx.send_if_modified(|p| {
+            if p.end.is_some() {
+                return false;
+            }
+            p.end = Some(e);
+            true
+        })
+    }
+
+    pub(super) fn ended(&self) -> bool {
+        self.tx.borrow().end.is_some()
+    }
+
+    pub(super) fn late(&self) -> bool {
+        self.late.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn set_late(&self) {
+        self.late.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_abort(&self, h: AbortHandle) {
+        *self.abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+    }
+
+    pub(super) fn abort_handle(&self) -> Option<AbortHandle> {
+        self.abort.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn decide(&self, d: Decided) {
+        self.tx.send_modify(|p| p.decided = Some(Arc::new(d)));
+    }
+
+    fn wrote(&self, written: u64, verified: u64) {
+        self.tx.send_modify(|p| {
+            p.written = written;
+            p.verified = verified;
+        });
+    }
+}
+
+/// A flight's task's hold on it: however the task ends (aborted too),
+/// its end is published (a failure, where it has none), then it leaves
+/// the map, so that a request that comes after finds what it kept.
+pub(super) struct Landing {
+    inner: Arc<Inner>,
+    flight: Arc<Flight>,
+}
+
+impl Landing {
+    pub(super) fn new(inner: Arc<Inner>, flight: Arc<Flight>) -> Landing {
+        Landing { inner, flight }
+    }
+}
+
+/// The failure of a fetch stopped before it ended.
+fn stopped(inner: &Inner) -> Fault {
+    if inner.stopping.load(Ordering::SeqCst) {
+        stopping()
+    } else {
+        Fault::Upstream(Failure::Unanswered, "the fetch was stopped".into())
+    }
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        self.flight.end(End::Failed(stopped(&self.inner)));
+        self.inner.shared().remove(&self.flight);
+    }
+}
+
+/// What a flight asks for, of a [`Want`].
+pub(super) struct Ask {
+    from: fetch::From,
+    kind: CacheKind,
+    accept: Option<&'static str>,
+    expect: Option<Expect>,
+    limit: u64,
+    also: Vec<Derived>,
+    moves: bool,
+    name: String,
+    version: String,
+    /// What is kept, to be asked for again: its validators sent, and
+    /// renewed by a 304.
+    stale: Option<CacheRow>,
+    /// What is kept is pinned: what replaces it is.
+    pinned: bool,
+}
+
+impl Ask {
+    pub(super) fn of(want: &Want, have: Option<CacheRow>) -> Ask {
+        let pinned = have.as_ref().is_some_and(|r| r.pinned);
+        Ask {
+            from: want.from.clone(),
+            kind: want.kind,
+            accept: want.accept,
+            expect: want.expect.clone(),
+            limit: want.limit,
+            also: want.also.clone(),
+            moves: want.moves,
+            name: want.name.clone(),
+            version: want.version.clone(),
+            stale: have.filter(|r| renews(want, r)),
+            pinned,
+        }
+    }
+}
+
+/// A flight's task: it fetches, then ends the flight with what came
+/// (a slow upstream that answered is asked again: its quiet ends).
+pub(super) async fn run(inner: Arc<Inner>, flight: Arc<Flight>, ask: Ask, landing: Landing) {
+    let _landing = landing;
+    let end = if flight.file {
+        fly(&inner, &flight, &ask).await
+    } else {
+        tokio::time::timeout(WHOLE, fly(&inner, &flight, &ask))
+            .await
+            .unwrap_or_else(|_| {
+                End::Failed(Fault::Upstream(
+                    Failure::Unanswered,
+                    format!(
+                        "{}: no whole answer in {} s",
+                        ask.url(&flight.key),
+                        WHOLE.as_secs()
+                    ),
+                ))
+            })
+    };
+    let answered = end.answered();
+    if flight.end(end) && answered && flight.late() {
+        inner.end_quiet(flight.key.repo, flight.key.generation);
+    }
+}
+
+impl Ask {
+    /// Where it is asked, for the log.
+    fn url(&self, key: &Key) -> String {
+        match &self.from {
+            fetch::From::Url(u) => u.clone(),
+            fetch::From::Via(_) => key.path.clone(),
+        }
+    }
+}
+
+/// An upstream's origin: what its URL names before its path.
+fn origin_of(url: &str) -> &str {
+    let at = url.find("://").map_or(0, |i| i + 3);
+    let end = url[at..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| at + i);
+    &url[..end]
+}
+
+/// The connections to one upstream origin, as a flight holds them: a
+/// free one waited for, then held until it is dropped. The last that
+/// goes forgets the origin.
+pub(super) struct Origin {
+    inner: Arc<Inner>,
+    name: String,
+    sem: Option<Arc<Semaphore>>,
+    held: bool,
+}
+
+impl Origin {
+    pub(super) fn new(inner: Arc<Inner>, name: String, sem: Arc<Semaphore>) -> Origin {
+        Origin {
+            inner,
+            name,
+            sem: Some(sem),
+            held: false,
+        }
+    }
+
+    /// Waits for a connection free, then holds it.
+    async fn acquire(&mut self) {
+        let sem = self.sem.as_ref().expect("held until dropped");
+        if let Ok(p) = sem.acquire().await {
+            p.forget();
+            self.held = true;
+        }
+    }
+}
+
+impl Drop for Origin {
+    fn drop(&mut self) {
+        // Each clone is made and dropped under the lock, so its count
+        // says who else asks or waits to.
+        let mut s = self.inner.shared();
+        let Some(sem) = self.sem.take() else { return };
+        if self.held {
+            sem.add_permits(1);
+        }
+        let last = Arc::strong_count(&sem) == 2;
+        drop(sem);
+        if last {
+            s.origins.remove(&self.name);
+        }
+    }
+}
+
+/// Asks the upstream for `key` from `from`: its answer's headers, in
+/// [`HEADERS`] at most, the wait for a connection counted; the
+/// connection, held while its body is read; and where it was asked.
+async fn send(
+    inner: &Arc<Inner>,
+    key: &Key,
+    from: &fetch::From,
+    headers: HeaderMap,
+) -> Result<(Origin, UpResponse, String), Fault> {
+    let (up, url, origin) = match from {
+        fetch::From::Via(u) => (u.clone(), key.path.clone(), format!("via {}", key.repo)),
+        fetch::From::Url(u) => (
+            inner.client(key.repo, key.generation).await?,
+            u.clone(),
+            origin_of(u).to_string(),
+        ),
+    };
+    let mut conn = inner.origin(&origin);
+    let req = UpRequest {
+        verb: key.verb,
+        url: url.clone(),
+        headers,
+    };
+    let asked = tokio::time::timeout(HEADERS, async {
+        conn.acquire().await;
+        up.send(req).await
+    })
+    .await;
+    match asked {
+        Err(_) => Err(Fault::Upstream(
+            Failure::Unanswered,
+            format!("{url}: no answer in {} s", HEADERS.as_secs()),
+        )),
+        Ok(Err(e)) => Err(Fault::Upstream(e.failure(), format!("{url}: {e}"))),
+        Ok(Ok(r)) => Ok((conn, r, url)),
+    }
+}
+
+/// The server's failure to store what came, logged here.
+fn here(e: pkgpod_base::Error) -> Fault {
+    tracing::error!("a fetch could not be stored: {e}");
+    Fault::Here(Failed { full: e.full() })
+}
+
+fn too_large(url: &str, limit: u64) -> End {
+    End::Failed(Fault::Upstream(
+        Failure::Unusable,
+        format!("{url} is larger than {limit} bytes"),
+    ))
+}
+
+fn not_its_digest(url: &str) -> End {
+    End::Failed(Fault::Upstream(
+        Failure::Digest,
+        format!("{url}: its digest is not the one the upstream's metadata gives"),
+    ))
+}
+
+/// The digest a file must have, other than its sha256 (the store's),
+/// hashed as it is written.
+enum Hash {
+    None,
+    Sha1(sha1::Sha1, String),
+    Sha512(sha2::Sha512, Vec<u8>),
+}
+
+impl Hash {
+    fn of(e: Option<&Expect>) -> Hash {
+        use sha2::Digest as _;
+        match e {
+            Some(Expect::Sha1(h)) => Hash::Sha1(sha1::Sha1::new(), h.clone()),
+            Some(Expect::Sha512(b)) => Hash::Sha512(sha2::Sha512::new(), b.clone()),
+            _ => Hash::None,
+        }
+    }
+
+    fn update(&mut self, b: &[u8]) {
+        use sha2::Digest as _;
+        match self {
+            Hash::None => {}
+            Hash::Sha1(h, _) => h.update(b),
+            Hash::Sha512(h, _) => h.update(b),
+        }
+    }
+
+    fn matches(self) -> bool {
+        use sha2::Digest as _;
+        match self {
+            Hash::None => true,
+            Hash::Sha1(h, want) => {
+                pkgpod_base::digest::hex(&h.finalize()).eq_ignore_ascii_case(want.trim())
+            }
+            Hash::Sha512(h, want) => h.finalize().as_slice() == want.as_slice(),
+        }
+    }
+}
+
+/// The value of header `k` of `hs`, or nothing.
+fn header_str(hs: &HeaderMap, k: header::HeaderName) -> String {
+    hs.get(k)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Asks the upstream, and keeps what it answers: how the flight ends.
+async fn fly(inner: &Arc<Inner>, flight: &Flight, ask: &Ask) -> End {
+    let key = &flight.key;
+    let mut headers = HeaderMap::new();
+    if let Some(a) = ask.accept {
+        headers.insert(header::ACCEPT, HeaderValue::from_static(a));
+    }
+    if let Some(row) = &ask.stale {
+        for (k, v) in [
+            (header::IF_NONE_MATCH, &row.etag),
+            (header::IF_MODIFIED_SINCE, &row.last_modified),
+        ] {
+            if let Ok(v) = HeaderValue::from_str(v)
+                && !v.is_empty()
+            {
+                headers.insert(k, v);
+            }
+        }
+    }
+    let (_conn, resp, url) = match send(inner, key, &ask.from, headers).await {
+        Ok(x) => x,
+        Err(f) => return End::Failed(f),
+    };
+    let at = inner.now();
+    let st = resp.status;
+    if ask.moves && resp.final_url != url {
+        return End::Moved(resp.final_url);
+    }
+    if st == StatusCode::NOT_MODIFIED
+        && let Some(row) = &ask.stale
+    {
+        return renew(inner, flight, row, at).await;
+    }
+    if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
+        if key.verb == Verb::Head {
+            return End::Missing;
+        }
+        let miss = CacheRow {
+            path: key.path.clone(),
+            kind: CacheKind::Miss,
+            sha256: None,
+            size: 0,
+            content_type: String::new(),
+            etag: String::new(),
+            last_modified: String::new(),
+            fetched: at,
+            used: at,
+            pinned: false,
+            name: ask.name.clone(),
+            version: String::new(),
+        };
+        return match commit(inner, flight, vec![miss]).await {
+            End::Kept(_) => End::Missing,
+            e => e,
+        };
+    }
+    if !st.is_success() {
+        return End::Failed(Fault::Upstream(
+            Failure::Answered(st.as_u16()),
+            format!("the upstream answered {st} for {url}"),
+        ));
+    }
+    let len = resp
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let content_type = header_str(&resp.headers, header::CONTENT_TYPE);
+    let etag = header_str(&resp.headers, header::ETAG);
+    let last_modified = header_str(&resp.headers, header::LAST_MODIFIED);
+    if key.verb == Verb::Head {
+        flight.decide(Decided {
+            len,
+            content_type,
+            etag,
+            last_modified,
+            spool: None,
+        });
+        return End::Head;
+    }
+    // Larger than is kept: not read at all.
+    if len.is_some_and(|n| n > ask.limit) {
+        return too_large(&url, ask.limit);
+    }
+    let repo = key.repo;
+    let spooled = inner
+        .blocking(move |b| {
+            let store = b.store(repo).map_err(Fault::Here)?;
+            let inc = store.incoming().map_err(here)?;
+            let spool = std::fs::File::open(inc.path())
+                .map_err(|e| here(pkgpod_base::Error::io(inc.path(), e)))?;
+            Ok((store, inc, spool))
+        })
+        .await;
+    let (store, mut inc, spool) = match spooled {
+        Ok(x) => x,
+        Err(f) => return End::Failed(f),
+    };
+    flight.decide(Decided {
+        len,
+        content_type: content_type.clone(),
+        etag: etag.clone(),
+        last_modified: last_modified.clone(),
+        spool: Some(Arc::new(spool)),
+    });
+    let mut hash = Hash::of(ask.expect.as_ref());
+    let mut body = resp.body;
+    let mut n = 0u64;
+    loop {
+        let next = if flight.file {
+            match tokio::time::timeout(IDLE, body.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    return End::Failed(Fault::Upstream(
+                        Failure::Unanswered,
+                        format!("{url}: no more of it in {} s", IDLE.as_secs()),
+                    ));
+                }
+            }
+        } else {
+            body.next().await
+        };
+        let chunk = match next {
+            None => break,
+            Some(Ok(c)) => c,
+            Some(Err(e)) => {
+                return End::Failed(Fault::Upstream(e.failure(), format!("{url}: {e}")));
+            }
+        };
+        let before = n;
+        n += chunk.len() as u64;
+        if n > ask.limit {
+            return too_large(&url, ask.limit);
+        }
+        if let Err(e) = inc.write_all(&chunk) {
+            return End::Failed(here(pkgpod_base::Error::io(inc.path(), e)));
+        }
+        hash.update(&chunk);
+        // The chunk just written is held back.
+        flight.wrote(n, before);
+    }
+    drop(body);
+    if let Some(l) = len
+        && l != n
+    {
+        return End::Failed(Fault::Upstream(
+            Failure::Unanswered,
+            format!("{url}: cut off after {n} of {l} bytes"),
+        ));
+    }
+    if !hash.matches() {
+        return not_its_digest(&url);
+    }
+    let (sha, size) = match inner
+        .blocking(move |_| store.commit(inc, None).map_err(here))
+        .await
+    {
+        Ok(x) => x,
+        Err(f) => return End::Failed(f),
+    };
+    // Not kept where it is not what was expected: the stored blob goes
+    // at the next collection.
+    if let Some(Expect::Sha256(want)) = &ask.expect
+        && want.parse::<Digest>().ok() != Some(sha)
+    {
+        return not_its_digest(&url);
+    }
+    let row = CacheRow {
+        path: key.path.clone(),
+        kind: ask.kind,
+        sha256: Some(sha),
+        size,
+        content_type,
+        etag,
+        last_modified,
+        fetched: at,
+        used: inner.now(),
+        pinned: ask.pinned,
+        name: ask.name.clone(),
+        version: ask.version.clone(),
+    };
+    let mut rows = vec![row.clone()];
+    rows.extend(ask.also.iter().map(|d| CacheRow {
+        path: d.path(&sha),
+        kind: d.kind,
+        ..row.clone()
+    }));
+    commit(inner, flight, rows).await
+}
+
+/// Keeps `rows` (the first the one asked for) as flight `flight`'s.
+async fn commit(inner: &Inner, flight: &Flight, rows: Vec<CacheRow>) -> End {
+    let (repo, generation, seq) = (flight.key.repo, flight.key.generation, flight.seq);
+    let kept = inner
+        .blocking(move |b| {
+            let k = b
+                .commit(repo, generation, seq, &rows)
+                .map_err(Fault::Here)?;
+            Ok((k, rows))
+        })
+        .await;
+    match kept {
+        Ok((Kept::Kept, mut rows)) => End::Kept(Box::new(rows.swap_remove(0))),
+        Ok((Kept::Newer, _)) => End::Newer,
+        Ok((Kept::Changed, _)) => End::Changed,
+        Err(f) => End::Failed(f),
+    }
+}
+
+/// The upstream said `row`, kept and validated, has not changed (at
+/// `at`): it is renewed, if it is still what is kept.
+async fn renew(inner: &Inner, flight: &Flight, row: &CacheRow, at: i64) -> End {
+    let (repo, generation, seq) = (flight.key.repo, flight.key.generation, flight.seq);
+    let (path, sha) = (row.path.clone(), row.sha256);
+    let kept = inner
+        .blocking(move |b| {
+            b.renew(repo, generation, seq, &path, sha.as_ref(), at)
+                .map_err(Fault::Here)
+        })
+        .await;
+    match kept {
+        Ok(Kept::Kept) => End::Renewed(Box::new(CacheRow {
+            fetched: at,
+            ..row.clone()
+        })),
+        Ok(Kept::Newer) => End::Newer,
+        Ok(Kept::Changed) => End::Changed,
+        Err(f) => End::Failed(f),
+    }
+}
+
+/// What a side fetch is answered with: the bytes, `None` where the
+/// upstream has nothing there.
+pub(super) type SideAnswer = Result<Option<Bytes>, Fault>;
+
+/// A side fetch, as those who wait for it see it.
+pub(super) struct Side {
+    pub(super) key: Key,
+    tx: watch::Sender<Option<SideAnswer>>,
+    abort: Mutex<Option<AbortHandle>>,
+}
+
+impl Side {
+    pub(super) fn new(key: Key) -> Side {
+        Side {
+            key,
+            tx: watch::channel(None).0,
+            abort: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<Option<SideAnswer>> {
+        self.tx.subscribe()
+    }
+
+    /// Answers it with `r`, unless it is answered already.
+    pub(super) fn end(&self, r: SideAnswer) {
+        self.tx.send_if_modified(|v| {
+            if v.is_some() {
+                return false;
+            }
+            *v = Some(r);
+            true
+        });
+    }
+
+    pub(super) fn set_abort(&self, h: AbortHandle) {
+        *self.abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+    }
+
+    pub(super) fn abort_handle(&self) -> Option<AbortHandle> {
+        self.abort.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+/// A side fetch's task's hold on it, as [`Landing`]'s.
+pub(super) struct SideLanding {
+    inner: Arc<Inner>,
+    side: Arc<Side>,
+}
+
+impl SideLanding {
+    pub(super) fn new(inner: Arc<Inner>, side: Arc<Side>) -> SideLanding {
+        SideLanding { inner, side }
+    }
+}
+
+impl Drop for SideLanding {
+    fn drop(&mut self) {
+        self.side.end(Err(stopped(&self.inner)));
+        let mut s = self.inner.shared();
+        if s.sides
+            .get(&self.side.key)
+            .is_some_and(|x| Arc::ptr_eq(x, &self.side))
+        {
+            s.sides.remove(&self.side.key);
+        }
+    }
+}
+
+/// A side fetch's task: [`WHOLE`] at most.
+pub(super) async fn run_side(
+    inner: Arc<Inner>,
+    side: Arc<Side>,
+    from: fetch::From,
+    limit: u64,
+    landing: SideLanding,
+) {
+    let _landing = landing;
+    let r = tokio::time::timeout(WHOLE, side_fly(&inner, &side.key, &from, limit))
+        .await
+        .unwrap_or_else(|_| {
+            Err(Fault::Upstream(
+                Failure::Unanswered,
+                format!(
+                    "{}: no whole answer in {} s",
+                    side.key.path,
+                    WHOLE.as_secs()
+                ),
+            ))
+        });
+    side.end(r);
+}
+
+async fn side_fly(inner: &Arc<Inner>, key: &Key, from: &fetch::From, limit: u64) -> SideAnswer {
+    let get = Key {
+        verb: Verb::Get,
+        ..key.clone()
+    };
+    let (_conn, resp, url) = send(inner, &get, from, HeaderMap::new()).await?;
+    let st = resp.status;
+    if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
+        return Ok(None);
+    }
+    if !st.is_success() {
+        return Err(Fault::Upstream(
+            Failure::Answered(st.as_u16()),
+            format!("the upstream answered {st} for {url}"),
+        ));
+    }
+    let large = || {
+        Fault::Upstream(
+            Failure::Unusable,
+            format!("{url} is larger than {limit} bytes"),
+        )
+    };
+    if resp
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .is_some_and(|n| n > limit)
+    {
+        return Err(large());
+    }
+    let mut out = Vec::new();
+    let mut body = resp.body;
+    while let Some(c) = body.next().await {
+        let c = c.map_err(|e| Fault::Upstream(e.failure(), format!("{url}: {e}")))?;
+        if (out.len() + c.len()) as u64 > limit {
+            return Err(large());
+        }
+        out.extend_from_slice(&c);
+    }
+    Ok(Some(Bytes::from(out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_origins_are_what_urls_name_before_their_paths() {
+        for (url, origin) in [
+            ("https://acme.test/hello/1.0.0.tgz", "https://acme.test"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("http://127.0.0.1:8080?x=/y", "http://127.0.0.1:8080"),
+            ("https://acme.test#a/b", "https://acme.test"),
+            ("hello/1.0.0", "hello"),
+        ] {
+            assert_eq!(origin_of(url), origin, "{url}");
+        }
+    }
+
+    #[test]
+    fn fetch_digests_are_checked_as_written() {
+        use sha2::Digest as _;
+        let body = b"hello acme";
+        let sha1 = pkgpod_base::digest::hex(&sha1::Sha1::digest(body));
+        let sha512 = sha2::Sha512::digest(body).to_vec();
+        for (e, right) in [
+            (None, true),
+            (Some(Expect::Sha1(sha1.to_uppercase())), true),
+            (Some(Expect::Sha1("00".repeat(20))), false),
+            (Some(Expect::Sha512(sha512.clone())), true),
+            (Some(Expect::Sha512(vec![0; 64])), false),
+            // The store's own: checked once it is kept.
+            (Some(Expect::Sha256("00".repeat(32))), true),
+        ] {
+            let mut h = Hash::of(e.as_ref());
+            h.update(&body[..5]);
+            h.update(&body[5..]);
+            assert_eq!(h.matches(), right, "{e:?}");
+        }
+    }
+}

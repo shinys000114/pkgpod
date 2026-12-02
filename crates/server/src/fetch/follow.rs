@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A flight's followers: its spool read as it is written, up to what
+//! is held back, the rest once the flight ended with it whole; an error
+//! where it ended otherwise, never a clean end.
+
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
+use pkgpod_proto::fetch::Follow;
+use tokio::sync::watch;
+
+use super::Sub;
+use super::flight::{End, Progress};
+
+/// Bytes read at once.
+const READ: u64 = 256 << 10;
+
+/// A request's following of a file's flight, and its spool.
+pub(super) struct Reader {
+    sub: Sub,
+    spool: Arc<std::fs::File>,
+}
+
+impl Reader {
+    pub(super) fn new(sub: Sub, spool: Arc<std::fs::File>) -> Reader {
+        Reader { sub, spool }
+    }
+}
+
+impl Follow for Reader {
+    fn read(
+        self: Box<Self>,
+        start: u64,
+        end: Option<u64>,
+    ) -> BoxStream<'static, std::io::Result<Bytes>> {
+        let rx = self.sub.flight.subscribe();
+        let at = At {
+            reader: *self,
+            rx,
+            pos: start,
+            stop: end.map(|e| e.saturating_add(1)),
+            done: false,
+        };
+        futures_util::stream::unfold(at, next).boxed()
+    }
+}
+
+/// Where a follower is.
+struct At {
+    reader: Reader,
+    rx: watch::Receiver<Progress>,
+    pos: u64,
+    /// Where it stops (exclusive).
+    stop: Option<u64>,
+    done: bool,
+}
+
+/// What a follower may read now.
+enum May {
+    /// Up to here, more to come.
+    Some(u64),
+    /// Up to here, the end.
+    All(u64),
+    /// Nothing more: the flight ended without it whole.
+    Broken,
+}
+
+fn broken(what: &str) -> std::io::Error {
+    std::io::Error::other(format!("the upstream's file {what}"))
+}
+
+async fn next(mut at: At) -> Option<(std::io::Result<Bytes>, At)> {
+    loop {
+        if at.done || at.stop.is_some_and(|s| at.pos >= s) {
+            return None;
+        }
+        let may = {
+            let p = at.rx.borrow_and_update();
+            match &p.end {
+                None => May::Some(p.verified),
+                Some(End::Kept(_) | End::Newer) => May::All(p.written),
+                Some(_) => May::Broken,
+            }
+        };
+        let upto = match may {
+            May::Broken => {
+                at.done = true;
+                return Some((Err(broken("could not be fetched whole")), at));
+            }
+            May::Some(n) | May::All(n) => at.stop.map_or(n, |s| s.min(n)),
+        };
+        if at.pos < upto {
+            let n = (upto - at.pos).min(READ) as usize;
+            let (spool, pos) = (at.reader.spool.clone(), at.pos);
+            let read = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; n];
+                spool.read_exact_at(&mut buf, pos).map(|()| buf)
+            })
+            .await;
+            return match read {
+                Ok(Ok(buf)) => {
+                    at.pos += n as u64;
+                    Some((Ok(Bytes::from(buf)), at))
+                }
+                Ok(Err(e)) => {
+                    at.done = true;
+                    Some((Err(e), at))
+                }
+                Err(e) => {
+                    at.done = true;
+                    Some((Err(std::io::Error::other(e)), at))
+                }
+            };
+        }
+        if matches!(may, May::All(_)) {
+            return None;
+        }
+        if at.rx.changed().await.is_err() {
+            at.done = true;
+            return Some((Err(broken("went away")), at));
+        }
+    }
+}
+
+/// The body of a HEAD's answer: none.
+pub(super) struct Nothing;
+
+impl Follow for Nothing {
+    fn read(self: Box<Self>, _: u64, _: Option<u64>) -> BoxStream<'static, std::io::Result<Bytes>> {
+        futures_util::stream::empty().boxed()
+    }
+}
