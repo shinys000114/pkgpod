@@ -186,7 +186,8 @@ pkgpod repo set ppa urls=https://apt.example.org/ppa/,https://ppa.example.org/
   port matches that port only; one that names none matches any.
 - A repository without addresses is served at `/<name>/` on every
   serving listener.
-- The root of a host lists the repositories there.
+- The root of a host lists the repositories there that the reader may
+  read: those with an address on the host, else those without one.
 - OCI registries (`/v2/`), Terraform's service discovery
   (`/.well-known/terraform.json`) and the badges
   (`/.well-known/pkgpod/badges/`) are at the root of a host.

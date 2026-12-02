@@ -235,6 +235,64 @@ fn host_prefix_index_of_nothing_readable_is_as_nothing_there() {
     }
 }
 
+/// A host's root lists what its caller may read the same way on every
+/// host: the addresses there it may read, and with none of them the
+/// repositories without an address it may read. A host whose addresses
+/// are all private lists an anonymous caller, and one logged in without
+/// a role, what a host without addresses does, headers and all (the
+/// host's name aside), so it tells nothing of its addresses; a reader
+/// of one is shown that one, and a host with a public address shows
+/// that one to anyone. A HEAD has the GET's headers.
+#[test]
+fn host_root_lists_alike_on_every_host() {
+    let s = Server::start();
+    s.add_repo("acme files visibility=private urls=http://priv.test/acme/");
+    s.add_repo("open files visibility=public urls=http://pubs.test/open/");
+    s.add_repo("shut files visibility=private urls=http://pubs.test/shut/");
+    s.add_repo("hello files visibility=public");
+    s.add_repo("secret files visibility=private");
+    s.add_user("dev", &[]);
+    s.add_user("rd", &[("acme", "read")]);
+    // (status, the headers but Date, sorted, the body)
+    let ask = |m: Method, host: &str, who: Option<&str>| {
+        let mut r = on_host(&s, m, host, "/");
+        if let Some(u) = who {
+            r = r.basic_auth(u, Some(format!("{u}-password")));
+        }
+        let r = r.send().unwrap();
+        let mut headers: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| *k != "date")
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        headers.sort();
+        (r.status().as_u16(), headers, r.text().unwrap_or_default())
+    };
+    // The repositories a page lists, by their names' elements.
+    let listed = |body: &str| -> Vec<&str> {
+        let names = ["acme", "hello", "open", "secret", "shut"];
+        let named = |n: &&str| body.contains(&format!(">{n}</"));
+        names.into_iter().filter(named).collect()
+    };
+    for who in [None, Some("dev")] {
+        let get = ask(Method::GET, "priv.test", who);
+        let mut nothing = ask(Method::GET, "none.test", who);
+        nothing.2 = nothing.2.replace("none.test", "priv.test");
+        assert_eq!(get.0, 200, "{who:?}: {}", get.2);
+        assert_eq!(get, nothing, "{who:?}");
+        assert_eq!(listed(&get.2), ["hello"], "{who:?}: {}", get.2);
+        let head = ask(Method::HEAD, "priv.test", who);
+        assert_eq!(head, (200, get.1.clone(), String::new()), "HEAD {who:?}");
+        let pubs = ask(Method::GET, "pubs.test", who);
+        assert_eq!(listed(&pubs.2), ["open"], "{who:?}: {}", pubs.2);
+    }
+    let (st, _, body) = ask(Method::GET, "priv.test", Some("rd"));
+    assert_eq!((st, listed(&body)), (200, vec!["acme"]), "{body}");
+    let (st, _, body) = ask(Method::GET, "none.test", Some("rd"));
+    assert_eq!((st, listed(&body)), (200, vec!["hello"]), "{body}");
+}
+
 #[test]
 fn v2_paths_stay_with_file_trees() {
     let s = Server::start();

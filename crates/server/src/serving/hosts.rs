@@ -195,7 +195,13 @@ pub fn list(app: &App) -> Result<Vec<Value>> {
             );
         let (repos, root) = match table.route(&p.host, &[]) {
             Hit::Repo { repo, .. } => (vec![repo.clone()], Some(repo)),
-            Hit::Index(list) => {
+            Hit::Index(l) => {
+                // An admin's list: what the root lists who reads it all.
+                let list = if l.here.is_empty() {
+                    l.unrouted
+                } else {
+                    l.here
+                };
                 let mut v: Vec<String> = list.into_iter().map(|(_, r)| r).collect();
                 v.sort();
                 v.dedup();
@@ -373,15 +379,18 @@ fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Ve
     out
 }
 
-/// The page at `raw_path` of `host` listing `list` (path segment,
-/// repository); a host's root has its title and notes. A HEAD has the
-/// GET's headers, its Content-Length too, and no body.
+/// The page at `raw_path` of `host` listing what of `list` the caller
+/// may read: its addresses on the host, and with none of them the
+/// repositories without an address (at a host's root), so that the page
+/// tells nothing of addresses the caller may not read. A host's root
+/// has its title and notes. A HEAD has the GET's headers, its
+/// Content-Length too, and no body.
 pub async fn index(
     app: &Arc<App>,
     caller: &Caller,
     host: &str,
     raw_path: &str,
-    list: Vec<(String, String)>,
+    list: crate::routes::Listing,
     head: bool,
 ) -> Response {
     let (app2, caller2, host2, root) = (
@@ -396,7 +405,11 @@ pub async fn index(
         } else {
             None
         };
-        (rows(&app2, &caller2, &host2, &list), page)
+        let mut shown = rows(&app2, &caller2, &host2, &list.here);
+        if shown.is_empty() {
+            shown = rows(&app2, &caller2, &host2, &list.unrouted);
+        }
+        (shown, page)
     })
     .await;
     let Ok((rows, page)) = built else {
@@ -811,12 +824,15 @@ mod tests {
             "test",
         )
         .unwrap();
-        let list: Vec<(String, String)> = ["crates", "tools"]
-            .iter()
-            .map(|n| (n.to_string(), n.to_string()))
-            .collect();
+        let list = || crate::routes::Listing {
+            here: Vec::new(),
+            unrouted: ["crates", "tools"]
+                .iter()
+                .map(|n| (n.to_string(), n.to_string()))
+                .collect(),
+        };
         let anon = Caller::anonymous();
-        let get = index(&app, &anon, "pkg.example.org", "/", list.clone(), false).await;
+        let get = index(&app, &anon, "pkg.example.org", "/", list(), false).await;
         assert_eq!(get.status(), StatusCode::OK);
         let page = axum::body::to_bytes(get.into_body(), 1 << 20)
             .await
@@ -827,7 +843,7 @@ mod tests {
                 .contains("<h1>Acme packages</h1>"),
             "the page's notes"
         );
-        let head = index(&app, &anon, "pkg.example.org", "/", list, true).await;
+        let head = index(&app, &anon, "pkg.example.org", "/", list(), true).await;
         assert_eq!(head.status(), StatusCode::OK);
         assert_eq!(
             head.headers()

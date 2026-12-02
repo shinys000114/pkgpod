@@ -651,7 +651,9 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             // of is answered as a path with nothing there, which would
             // otherwise tell that something it may not read is there (a
             // host's root is on every host).
-            if !path.is_empty() && !crate::serving::hosts::lists_any(&app, &caller, &list).await {
+            if !path.is_empty()
+                && !crate::serving::hosts::lists_any(&app, &caller, &list.here).await
+            {
                 return nothing_here(req, authorized, keyed, !discovery).await;
             }
             if method != Method::GET && method != Method::HEAD {

@@ -280,17 +280,21 @@ operations.
 
 A host's root (`https://pkg.example.org/`) that no repository has
 shows a page of the repositories there, whatever their format, as far
-as the reader may read them: each with its description, kind, how it
-stands (a mirror's last sync, a hosted repository's version) and how to
-use it (as its How to use tab says, without what only publishing
-needs; for a public repository, whose readers need no token, without
-what asks for a token either: its logins and credentials, and a
-client file that held nothing else). A repository that is not public
-is tagged `internal` or `private` (a group as it is read). A tree
-(files, deb, rpm, ...) is
-linked to be browsed; a registry (npm, OCI, ...) is named with its
-clients' commands. A shared prefix (`/team/` above `/team/ppa/`) shows
-the same list; one above no repository the reader may read is answered
+as the reader may read them: those with an address on the host, and
+to a reader who may read none of those, the repositories without an
+address (reached on every host), as a host with no addresses lists
+them, so that the page tells nothing of addresses the reader may not
+read. Each is shown with its description, kind, how it stands (a
+mirror's last sync, a hosted repository's version) and how to use it
+(as its How to use tab says, without what only publishing needs; for
+a public repository, whose readers need no token, without what asks
+for a token either: its logins and credentials, and a client file
+that held nothing else). A repository that is not public is tagged
+`internal` or `private` (a group as it is read). A tree (files, deb,
+rpm, ...) is linked to be browsed; a registry (npm, OCI, ...) is named
+with its clients' commands. A shared prefix (`/team/` above
+`/team/ppa/`) shows the addresses under it the same way; one above no
+repository the reader may read is answered
 as a path with nothing there (404), so that it tells nothing of what is
 under it.
 

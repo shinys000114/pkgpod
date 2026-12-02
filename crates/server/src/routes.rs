@@ -118,10 +118,22 @@ pub enum Hit {
         base: Vec<String>,
         route: Option<Route>,
     },
-    /// The root of a host (or of a listener without routes): the
-    /// repositories there.
-    Index(Vec<(String, String)>),
+    /// The root of a host (or of a listener without routes), or a
+    /// shared prefix: the repositories there.
+    Index(Listing),
     None,
+}
+
+/// What a host's root or a shared prefix lists (path segment,
+/// repository): the addresses on the host there, and at a host's root
+/// the repositories without an address that are reached there, which it
+/// lists to a caller who may read none of the first (none below a
+/// prefix). So a host whose addresses are all private lists an
+/// anonymous caller what a host without addresses does.
+#[derive(Debug, PartialEq, Default)]
+pub struct Listing {
+    pub here: Vec<(String, String)>,
+    pub unrouted: Vec<(String, String)>,
 }
 
 fn host_matches(route_host: &str, req_host: &str) -> bool {
@@ -303,20 +315,20 @@ impl Table {
             };
         }
         if path.is_empty() {
-            let mut list: Vec<(String, String)> = if on_host.is_empty() {
-                self.unrouted
-                    .iter()
-                    .map(|r| (r.clone(), r.clone()))
-                    .collect()
-            } else {
-                on_host
-                    .iter()
-                    .filter_map(|r| r.prefix.first().map(|p| (p.clone(), r.repo.clone())))
-                    .collect()
-            };
-            list.sort();
-            list.dedup();
-            return Hit::Index(list);
+            let mut here: Vec<(String, String)> = on_host
+                .iter()
+                .filter_map(|r| r.prefix.first().map(|p| (p.clone(), r.repo.clone())))
+                .collect();
+            here.sort();
+            here.dedup();
+            // Not one whose every path an address of the host takes.
+            let unrouted = self
+                .unrouted
+                .iter()
+                .filter(|u| !on_host.iter().any(|r| r.prefix == [u.as_str()]))
+                .map(|u| (u.clone(), u.clone()))
+                .collect();
+            return Hit::Index(Listing { here, unrouted });
         }
         // Inside a host's shared prefix (mirror.example.org/ubuntu-x/...):
         // a listing of what lies below, if anything.
@@ -326,7 +338,10 @@ impl Table {
             .map(|r| (r.prefix[path.len()].clone(), r.repo.clone()))
             .collect();
         if !below.is_empty() {
-            return Hit::Index(below);
+            return Hit::Index(Listing {
+                here: below,
+                unrouted: Vec::new(),
+            });
         }
         Hit::None
     }
@@ -398,18 +413,38 @@ mod tests {
             repo(tab.route("anything", &p("scratch/a/b"))),
             ("scratch".into(), p("a/b"))
         );
-        // The root of a shared host lists its repositories.
+        // The root of a shared host lists its repositories, and those
+        // without an address, which it lists to who reads none of them.
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(
             tab.route("mirror.example.org", &[]),
-            Hit::Index(vec![
-                ("debian".into(), "debian".into()),
-                ("ubuntu".into(), "ports".into()),
-                ("ubuntu".into(), "ubuntu".into())
-            ])
+            Hit::Index(Listing {
+                here: vec![
+                    pair("debian", "debian"),
+                    pair("ubuntu", "ports"),
+                    pair("ubuntu", "ubuntu"),
+                ],
+                unrouted: vec![pair("scratch", "scratch")],
+            })
         );
         assert_eq!(
             tab.route("unknown.example.org", &[]),
-            Hit::Index(vec![("scratch".into(), "scratch".into())])
+            Hit::Index(Listing {
+                here: Vec::new(),
+                unrouted: vec![pair("scratch", "scratch")],
+            })
+        );
+        // Not one whose every path an address of the host takes.
+        let shadowed = t(
+            &[("https://h.example.org/scratch/", "other")],
+            &["scratch", "tmp"],
+        );
+        assert_eq!(
+            shadowed.route("h.example.org", &[]),
+            Hit::Index(Listing {
+                here: vec![pair("scratch", "other")],
+                unrouted: vec![pair("tmp", "tmp")],
+            })
         );
         assert_eq!(tab.route("mirror.example.org", &p("nothing")), Hit::None);
         assert_eq!(
