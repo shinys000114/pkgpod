@@ -1302,7 +1302,9 @@ fn job_ids_hide_names() {
     let (st, tok, _) = call(&s, Method::POST, "/api/v1/tokens", ann, body);
     assert_eq!(st, 201, "{tok}");
     let tok = tok["token"].as_str().unwrap().to_string();
-    let n = |id: i64, (st, body): (u16, String)| (st, body.replace(&format!("job {id}"), "job N"));
+    let n = |id: i64, (st, body): (u16, String)| {
+        (st, without_id(&body).replace(&format!("job {id}"), "job N"))
+    };
     let api = |id: i64, who: Who| -> Vec<(u16, String)> {
         let at = |p: &str| format!("{}/api/v1/jobs/{id}{p}", s.api);
         [

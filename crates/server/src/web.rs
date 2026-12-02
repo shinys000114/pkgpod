@@ -24,6 +24,9 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .merge(crate::console::router())
         .fallback(crate::console::not_found)
+        // An API path's refusals not made by the API's handlers (an
+        // extractor's, the router's 405) in the API's envelope.
+        .layer(axum::middleware::from_fn(crate::envelope::enveloped))
         // After the fallback, so a path nothing has gets them too.
         .layer(axum::middleware::map_response(
             crate::console::security_headers,

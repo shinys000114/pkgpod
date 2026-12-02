@@ -223,7 +223,7 @@ mod tests {
             },
         ] {
             let e = patch(&app, &c, req).await.unwrap_err();
-            assert!(matches!(e, Error::Invalid(_)), "{e}");
+            assert!(matches!(e, Error::Field { .. }), "{e}");
             assert!(!e.to_string().contains("secret"), "{e}");
         }
         assert_eq!(stored(UPSTREAM_ALLOW).unwrap(), "mirror.lan, 10.20.0.0/16");

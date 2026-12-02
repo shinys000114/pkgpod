@@ -184,8 +184,12 @@ fn gems_error_bodies_name_no_path() {
     let at = "/api/v1/repos/rb/remove?apply=1";
     let (st, said, _) = call(&s, reqwest::Method::POST, at, As::User("admin", &pw), paths);
     assert_eq!(
-        (st, said),
-        (500, serde_json::json!({"error": "internal error"}))
+        (st, &said["error"], &said["code"]),
+        (
+            500,
+            &serde_json::json!("internal error"),
+            &serde_json::json!("internal")
+        )
     );
 }
 

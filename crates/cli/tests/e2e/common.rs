@@ -1874,3 +1874,16 @@ impl<'a> Reg<'a> {
         (m, digest, l)
     }
 }
+
+/// An answer's body without its error's id, each answer's own: what
+/// two answers say, to compare. A body that is no JSON object is as it
+/// is.
+pub(crate) fn without_id(body: &str) -> String {
+    match serde_json::from_str::<Value>(body) {
+        Ok(Value::Object(mut o)) => {
+            o.remove("id");
+            Value::Object(o).to_string()
+        }
+        _ => body.to_string(),
+    }
+}

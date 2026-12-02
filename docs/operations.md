@@ -132,6 +132,38 @@ server it was saved for). `pkgpod login` saves the URL and a token in
 `~/.config/pkgpod/client.json` (under `$XDG_CONFIG_HOME` when it is
 set).
 
+### API errors
+
+Every error the API answers, and every JSON error of the console, is
+one envelope, whatever refused the request (a handler, or a body, query
+or content type that does not parse, a method the path does not take):
+
+```json
+{"error": "unknown field `visibility`, ...", "code": "unknown_field",
+ "class": "validation", "id": "3f9a0c21b7d4", "field": "visibility"}
+```
+
+- `error`: what went wrong, as a sentence. The server's own failures
+  say only "internal error" (see Troubleshooting).
+- `code`: a short word to tell the error by (`not_found`, `conflict`,
+  `unknown_field`, `missing_field`, `invalid_value`, `invalid_json`,
+  `unauthorized`, `forbidden`, `internal`, ...).
+- `class`: `validation` (fix the request), `auth` (credentials or
+  rights), `rate` (too many requests), `transient` (the server's
+  failure, which may pass: ask again later) or `permanent` (asking
+  again changes nothing: not found, a conflict).
+- `id`: this answer's. The server logs one line with it, `answered
+  <status> <code>, id <id>: <what>` (a 4xx at info, a 5xx at error,
+  with what failed whole), so the id a user gives finds the line:
+  `pkgpod logs --grep <id>`, or the console's server log (info lines
+  are there when `log` lets them through, as its default does).
+- `field`: the request's field at fault, where there is one
+  (`settings.x` for one inside another).
+
+What the serving listeners answer in a format's own words (npm's JSON,
+OCI's codes, plain text) stays as the format has it; the server's own
+answers there (a tree's) are the envelope too.
+
 ## The first start
 
 On a new database the server makes the user `admin`, writes its password
@@ -995,11 +1027,12 @@ make the proxy pass `/.well-known/pkgpod/badges/` at the host's root.
 The same address is in How to use.
 
 **A request is answered "internal error".** What failed on the server
-(a file it could not write, the database) may name its files, so a
-client is told only "internal error" (500), or "insufficient storage"
-(507) when a disk or a quota is full, in a format's answer, a badge's
-or a console form's alike; the server's log has what failed, with its
-path.
+(a file it could not write, the database, a task that panicked) may
+name its files, so a client is told only "internal error" (500), or
+"insufficient storage" (507) when a disk or a quota is full, in a
+format's answer, a badge's or a console form's alike; the server's log
+has what failed, with its path. An API error's `id` is in its log line
+([API errors](#api-errors)).
 
 **More detail.** `PKGPOD_LOG=pkgpod=debug` in the unit's environment
 (`systemctl edit pkgpod`) logs more.

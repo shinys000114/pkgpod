@@ -17,6 +17,7 @@ pub mod schema;
 pub mod serving;
 
 mod console;
+pub(crate) mod envelope;
 mod web;
 
 use std::collections::{HashMap, HashSet};
@@ -47,6 +48,10 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     Forbidden(String),
+    /// A field of the request that is not as it must be: a 400 that
+    /// names it ([`Error::field`]).
+    #[error("{message}")]
+    Field { field: String, message: String },
     #[error("authentication required")]
     Unauthorized,
     #[error(transparent)]
@@ -72,7 +77,9 @@ impl Error {
     pub fn status(&self) -> StatusCode {
         use pkgpod_engine::Error as E;
         match self {
-            Error::Invalid(_) | Error::Engine(E::Invalid(_)) => StatusCode::BAD_REQUEST,
+            Error::Invalid(_) | Error::Field { .. } | Error::Engine(E::Invalid(_)) => {
+                StatusCode::BAD_REQUEST
+            }
             Error::NotFound(_) | Error::Engine(E::NotFound(_) | E::Deleted(_)) => {
                 StatusCode::NOT_FOUND
             }
@@ -105,14 +112,39 @@ impl Error {
     }
 }
 
+impl Error {
+    /// Field `field` of the request at fault, as `why` says.
+    pub fn field(field: &str, why: impl std::fmt::Display) -> Error {
+        Error::Field {
+            field: field.to_string(),
+            message: why.to_string(),
+        }
+    }
+
+    /// The word a client tells it by: its status's
+    /// ([`envelope::code_of`]).
+    pub fn code(&self) -> &'static str {
+        envelope::code_of(self.status())
+    }
+}
+
+/// The error's envelope ([`envelope::answer`]): its words as
+/// [`Error::told`] has them, logged with its id, the server's own
+/// failure whole (a store's was logged where it failed).
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let st = self.status();
-        // A store's failure is logged where it failed.
-        if st.is_server_error() && !matches!(self, Error::Store(_)) {
-            tracing::error!("{self}");
-        }
-        let mut r = (st, axum::Json(serde_json::json!({"error": self.told()}))).into_response();
+        let told = self.told();
+        let logged = if st.is_server_error() && !matches!(self, Error::Store(_)) {
+            self.to_string()
+        } else {
+            told.clone()
+        };
+        let field = match &self {
+            Error::Field { field, .. } => Some(field.as_str()),
+            _ => None,
+        };
+        let mut r = envelope::answer(st, self.code(), &told, field, &logged);
         if st == StatusCode::UNAUTHORIZED {
             r.headers_mut().insert(
                 axum::http::header::WWW_AUTHENTICATE,
@@ -1202,7 +1234,67 @@ mod tests {
             let st = r.status().as_u16();
             let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!((st, body), (want.0, json!({"error": want.1})), "{said}");
+            assert_eq!((st, &body["error"]), (want.0, &json!(want.1)), "{said}");
+            assert!(!body.to_string().contains("/srv"), "{body}");
+        }
+    }
+
+    /// Every error is answered in the envelope: its words, a code and a
+    /// class by its status, an id of its own, the field at fault where
+    /// there is one, kept by no cache without asking.
+    #[tokio::test]
+    async fn errors_are_answered_in_the_envelope() {
+        use pkgpod_engine::Error as E;
+        let mut ids = HashSet::new();
+        for (e, want) in [
+            (
+                Error::Invalid("hello is not a name".into()),
+                json!({"error": "hello is not a name", "code": "invalid", "class": "validation"}),
+            ),
+            (
+                Error::field("jobs_days", "jobs_days: 0 (keep all) to 3650"),
+                json!({"error": "jobs_days: 0 (keep all) to 3650", "code": "invalid",
+                       "class": "validation", "field": "jobs_days"}),
+            ),
+            (
+                Error::Unauthorized,
+                json!({"error": "authentication required", "code": "unauthorized", "class": "auth"}),
+            ),
+            (
+                Error::Forbidden("server admins only".into()),
+                json!({"error": "server admins only", "code": "forbidden", "class": "auth"}),
+            ),
+            (
+                Error::Engine(E::NotFound("no repository acme".into())),
+                json!({"error": "no repository acme", "code": "not_found", "class": "permanent"}),
+            ),
+            (
+                Error::Conflict("acme changed".into()),
+                json!({"error": "acme changed", "code": "conflict", "class": "permanent"}),
+            ),
+            (
+                Error::Engine(E::Corrupt("label without version".into())),
+                json!({"error": "internal error", "code": "internal", "class": "transient"}),
+            ),
+        ] {
+            let r = e.into_response();
+            assert_eq!(r.headers()[axum::http::header::CACHE_CONTROL], "no-cache");
+            let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let id = body
+                .as_object_mut()
+                .unwrap()
+                .remove("id")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{id}"
+            );
+            assert!(ids.insert(id));
+            assert_eq!(body, want);
         }
     }
 

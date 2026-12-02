@@ -78,9 +78,32 @@ fn schemas() -> Value {
         (
             "Error",
             object(
-                "Every error reply of a handler.",
-                vec![("error", text("What went wrong."))],
-                &["error"],
+                "Every error reply of the API, and of the console's JSON: the same envelope whatever refused the request (a handler, or a path, query or body that does not parse).",
+                vec![
+                    ("error", text("What went wrong, as a sentence.")),
+                    (
+                        "code",
+                        text(
+                            "A short snake_case word a script tells the error by: not_found, conflict, unknown_field, ...",
+                        ),
+                    ),
+                    (
+                        "class",
+                        json!({"type": "string", "enum": crate::envelope::CLASSES,
+                               "description": "validation: the request is to be fixed; auth: its credentials or rights; rate: too many requests; transient: the server's failure, which may pass; permanent: asking again changes nothing."}),
+                    ),
+                    (
+                        "id",
+                        text("This answer's id; the server's log line of it carries it too."),
+                    ),
+                    (
+                        "field",
+                        text(
+                            "The field of the request at fault, where there is one (settings.x for a nested one).",
+                        ),
+                    ),
+                ],
+                &["error", "code", "class", "id"],
             ),
         ),
         (
@@ -2009,10 +2032,9 @@ pub fn document() -> Value {
             },
             "responses": {
                 "Error": {
-                    "description": "An error: 400 bad input, 401 authentication required (with WWW-Authenticate), 403 not allowed, 404 not found (or not visible to the caller), 409 conflict, 500 server error. Requests rejected before a handler runs get plain text instead: a path, query or body that does not parse (400), a body that is not JSON (415) or a JSON body of the wrong shape (422).",
+                    "description": "An error: 400 bad input, 401 authentication required (with WWW-Authenticate), 403 not allowed, 404 not found (or not visible to the caller), 405 a method the path does not take (with Allow), 409 conflict, 413 a body too large, 415 a body that is not JSON, 422 a JSON body of the wrong shape (an unknown or missing field), 500 server error, 507 no room. Every one is the Error envelope.",
                     "content": {
-                        "application/json": {"schema": sref("Error")},
-                        "text/plain": {"schema": {"type": "string", "description": "Why the request was rejected."}}
+                        "application/json": {"schema": sref("Error")}
                     }
                 }
             },

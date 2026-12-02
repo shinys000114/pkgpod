@@ -751,7 +751,11 @@ fn console_login_pages_and_csrf() {
     assert!(st == 404 && body.contains("Nothing here"), "{st} {body}");
     let r = c.get(format!("{}/api/v1/no/such", s.api)).send().unwrap();
     assert_eq!(r.status().as_u16(), 404);
-    assert_eq!(r.text().unwrap(), r#"{"error":"not found"}"#);
+    let v: serde_json::Value = r.json().unwrap();
+    assert_eq!(
+        (&v["error"], &v["code"]),
+        (&json!("not found"), &json!("not_found"))
+    );
     let people = ann.text("/admin/people");
     let offered = people.contains("/c/users/ann/delete");
     assert!(people.contains("your password") && !offered, "{people}");

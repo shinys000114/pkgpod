@@ -38,7 +38,7 @@ pub(crate) struct NotFoundPage {
 /// page for people, JSON under /api/.
 pub async fn not_found(uri: axum::http::Uri) -> Response {
     if uri.path().starts_with("/api/") {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response();
+        return Error::NotFound("not found".into()).into_response();
     }
     let mut r = render(&NotFoundPage { s: Shell::anon() });
     *r.status_mut() = StatusCode::NOT_FOUND;

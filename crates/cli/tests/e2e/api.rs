@@ -843,28 +843,43 @@ fn openapi_describes_what_the_api_sends() {
     let v = a.ok("post", "/api/v1/repos/web/sync", None, 400);
     assert!(v["error"].is_string(), "{v}");
 
-    // Rejected before the handler: plain text.
-    for (m, path, body, want) in [
-        ("delete", "/api/v1/tokens/abc", None, 400),
-        ("get", "/api/v1/repos/web/diff", None, 400),
-        ("post", repos, Some(json!({"name": "c"})), 422),
+    // Rejected before the handler: the same envelope.
+    for (m, path, body, want, code) in [
+        ("delete", "/api/v1/tokens/abc", None, 400, "invalid_path"),
+        ("get", "/api/v1/repos/web/diff", None, 400, "missing_field"),
+        (
+            "post",
+            repos,
+            Some(json!({"name": "c"})),
+            422,
+            "missing_field",
+        ),
         (
             "post",
             repos,
             Some(json!({"name": 1, "format": "deb"})),
             422,
+            "invalid_value",
         ),
     ] {
         let v = a.ok(m, path, body, want);
-        assert!(v.as_str().is_some_and(|t| !t.is_empty()), "{m} {path}: {v}");
+        assert!(
+            v["error"].as_str().is_some_and(|t| !t.is_empty()),
+            "{m} {path}: {v}"
+        );
+        assert_eq!(v["code"], code, "{m} {path}: {v}");
     }
     let r = a
         .req("post", repos)
         .header("content-type", "application/json");
     let (st, v) = a.check(r.body("{"));
-    assert_eq!(st, 400, "{v}");
+    assert_eq!((st, &v["code"]), (400, &json!("invalid_json")), "{v}");
     let (st, v) = a.check(a.req("post", repos).body("{}"));
-    assert_eq!(st, 415, "{v}");
+    assert_eq!(
+        (st, &v["code"]),
+        (415, &json!("unsupported_media_type")),
+        "{v}"
+    );
 
     a.ok("delete", "/api/v1/repos/b", None, 204);
     a.ok("delete", "/api/v1/repos/mir?remove_tree=1", None, 204);
@@ -1878,4 +1893,130 @@ fn addr_trust_local_source_by_server_admins_only() {
         .try_pkgpod(&format!("repo create rm -f rpm -k mirror -s {src}"))
         .unwrap_err();
     assert!(e.contains("setting source"), "{e}");
+}
+
+/// An API error is one envelope: its words, a code and a class, an id
+/// of the answer's own, and the field at fault where there is one;
+/// the server logs a line with that id (a 4xx at info). A refusal made
+/// before a handler runs (a field it does not know or lacks, a body
+/// that is not JSON, a method the path does not take, a path of none)
+/// is one too, and no error is kept by a cache without asking.
+#[test]
+fn errors_api_answers_in_the_envelope_with_its_id_logged() {
+    let s = Server::start_with_env(&[("PKGPOD_LOG", "info")]);
+    let pw = admin_password(&s);
+    let url = |p: &str| format!("{}{p}", s.api);
+    let hex = |id: &Value| {
+        id.as_str()
+            .is_some_and(|i| i.len() == 12 && i.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let (st, v, h) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos/nosuch",
+        As::User("admin", &pw),
+        Value::Null,
+    );
+    assert_eq!(st, 404, "{v}");
+    assert_eq!(h["cache-control"], "no-cache");
+    let id = v["id"].clone();
+    assert!(hex(&id), "{v}");
+    assert_eq!(
+        v,
+        json!({"error": "no repository nosuch", "code": "not_found", "class": "permanent", "id": id})
+    );
+    let (st, logs, _) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/logs?level=info&q={}", id.as_str().unwrap()),
+        As::User("admin", &pw),
+        Value::Null,
+    );
+    assert_eq!(st, 200, "{logs}");
+    let lines: Vec<(&str, &str)> = logs["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["level"].as_str().unwrap(), e["message"].as_str().unwrap()))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, "info");
+    assert!(lines[0].1.contains("404 not_found"), "{lines:?}");
+    assert!(lines[0].1.contains("no repository nosuch"), "{lines:?}");
+
+    // Anonymous: asked to log in, as before.
+    let r = send_as(Method::GET, &url("/api/v1/users"), Who::Anon, "");
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert!(r.h("www-authenticate").is_some());
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(
+        (&v["code"], &v["class"]),
+        (&json!("unauthorized"), &json!("auth"))
+    );
+    assert!(hex(&v["id"]), "{v}");
+
+    // A handler's refusal of a field names it.
+    let (st, v, _) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/settings",
+        As::User("admin", &pw),
+        json!({"jobs_days": 5000}),
+    );
+    assert_eq!(st, 400, "{v}");
+    assert_eq!(
+        (&v["code"], &v["class"], &v["field"]),
+        (&json!("invalid"), &json!("validation"), &json!("jobs_days"))
+    );
+
+    // Refused before a handler runs.
+    let c = reqwest::blocking::Client::new();
+    let send = |m: Method, p: &str, ct: Option<&str>, body: &str| {
+        let mut r = c.request(m, url(p)).basic_auth("admin", Some(&pw));
+        if let Some(ct) = ct {
+            r = r.header("content-type", ct);
+        }
+        let r = r.body(body.to_string()).send().unwrap();
+        let st = r.status().as_u16();
+        let allow = r
+            .headers()
+            .get("allow")
+            .map(|v| v.to_str().unwrap().to_string());
+        let cc = r
+            .headers()
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap().to_string());
+        let v: Value = serde_json::from_str(&r.text().unwrap()).unwrap();
+        assert!(hex(&v["id"]), "{v}");
+        assert_eq!(cc.as_deref(), Some("no-cache"), "{v}");
+        (st, v["code"].clone(), v["field"].clone(), allow)
+    };
+    let j = Some("application/json");
+    assert_eq!(
+        send(Method::PATCH, "/api/v1/settings", j, r#"{"jobs_dayz": 1}"#),
+        (422, json!("unknown_field"), json!("jobs_dayz"), None)
+    );
+    assert_eq!(
+        send(Method::POST, "/api/v1/teams", j, "{}"),
+        (422, json!("missing_field"), json!("name"), None)
+    );
+    assert_eq!(
+        send(Method::POST, "/api/v1/teams", j, r#"{"name": 1}"#),
+        (422, json!("invalid_value"), json!("name"), None)
+    );
+    assert_eq!(
+        send(Method::POST, "/api/v1/teams", j, r#"{"name": "#),
+        (400, json!("invalid_json"), Value::Null, None)
+    );
+    assert_eq!(
+        send(Method::POST, "/api/v1/teams", None, r#"{"name": "acme"}"#),
+        (415, json!("unsupported_media_type"), Value::Null, None)
+    );
+    let (st, code, _, allow) = send(Method::DELETE, "/api/v1/status", None, "");
+    assert_eq!((st, code), (405, json!("method_not_allowed")));
+    assert!(allow.is_some_and(|a| a.contains("GET")));
+    assert_eq!(
+        send(Method::GET, "/api/v1/nosuch", None, ""),
+        (404, json!("not_found"), Value::Null, None)
+    );
 }

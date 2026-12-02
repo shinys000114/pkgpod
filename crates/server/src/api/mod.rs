@@ -639,7 +639,7 @@ pub(crate) async fn repo_create(
             Ok(NewRepo {
                 name: req.name,
                 format: req.format,
-                kind: Kind::parse(&req.kind)?,
+                kind: Kind::parse(&req.kind).map_err(|e| Error::field("kind", e))?,
                 storage: req.storage,
                 settings: req.settings,
             })
@@ -930,6 +930,18 @@ pub(crate) async fn settings_get(State(app): St, Who(c): Who) -> Result<Json<Val
     Ok(Json(settings_json(&app)))
 }
 
+/// A refusal of the request's field `field` named so in the answer
+/// ([`Error::field`]); the server's own failure as it is.
+fn at_field(field: &'static str) -> impl Fn(Error) -> Error {
+    move |e| {
+        if e.status() == StatusCode::BAD_REQUEST {
+            Error::field(field, e)
+        } else {
+            e
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SettingsReq {
@@ -966,7 +978,7 @@ pub(crate) async fn settings_patch(
         // changes nothing.
         let mut set: Vec<(&str, String, Option<String>)> = Vec::new();
         if let Some(d) = req.downloads_days {
-            crate::serving::stats::check_days(d)?;
+            crate::serving::stats::check_days(d).map_err(at_field("downloads_days"))?;
             set.push((
                 crate::serving::stats::SETTING,
                 format!("downloads_days={d}"),
@@ -975,8 +987,9 @@ pub(crate) async fn settings_patch(
         }
         if let Some(n) = req.syncs_per_storage {
             if !(0..=64).contains(&n) {
-                return Err(Error::Invalid(
-                    "syncs_per_storage: 0 (no limit) to 64".into(),
+                return Err(Error::field(
+                    "syncs_per_storage",
+                    "syncs_per_storage: 0 (no limit) to 64",
                 ));
             }
             set.push((
@@ -987,7 +1000,7 @@ pub(crate) async fn settings_patch(
         }
         if let Some(d) = req.jobs_days {
             if !(0..=3650).contains(&d) {
-                return Err(Error::Invalid("jobs_days: 0 (keep all) to 3650".into()));
+                return Err(Error::field("jobs_days", "jobs_days: 0 (keep all) to 3650"));
             }
             set.push((
                 crate::jobs::DAYS_SETTING,
@@ -995,18 +1008,21 @@ pub(crate) async fn settings_patch(
                 Some(d.to_string()),
             ));
         }
-        for (name, v, check) in [
+        for (field, name, v, check) in [
             (
+                "console_url",
                 crate::ops::cli_dl::CONSOLE_URL,
                 &req.console_url,
                 crate::ops::cli_dl::check_console_url as fn(&str) -> Result<String>,
             ),
             (
+                "ci_action",
                 crate::ops::cli_dl::CI_ACTION,
                 &req.ci_action,
                 crate::ops::cli_dl::check_ci_action,
             ),
             (
+                "egress_proxy",
                 crate::ops::egress::EGRESS_PROXY,
                 &req.egress_proxy,
                 crate::ops::egress::check_proxy,
@@ -1016,13 +1032,14 @@ pub(crate) async fn settings_patch(
             let v = if v.trim().is_empty() {
                 None
             } else {
-                Some(check(v)?)
+                Some(check(v).map_err(at_field(field))?)
             };
             set.push((name, format!("{name}={}", v.as_deref().unwrap_or("")), v));
         }
         if let Some(items) = &req.upstream_allow {
             let name = crate::ops::egress::UPSTREAM_ALLOW;
-            let v = crate::ops::egress::check_allow(items.iter().map(String::as_str))?;
+            let v = crate::ops::egress::check_allow(items.iter().map(String::as_str))
+                .map_err(at_field("upstream_allow"))?;
             set.push((name, format!("{name}={}", v.as_deref().unwrap_or("")), v));
         }
         if let Some(p) = req.schedules_paused {

@@ -1106,6 +1106,11 @@ fn state_markers_are_kept_apart_from_the_settings() {
             body.contains(&format!("unknown field `{m}`")),
             "{m}: {body}"
         );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (&v["code"], &v["field"]),
+            (&json!("unknown_field"), &json!(m))
+        );
     }
     assert_eq!(rows(&s, "state"), kept);
     assert_eq!(rows(&s, "settings"), []);

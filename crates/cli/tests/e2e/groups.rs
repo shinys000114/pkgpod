@@ -299,7 +299,7 @@ fn group_members_added_are_refused_as_the_admin_may_see_them() {
             .json(&json!({"settings": {"members": ["a", m]}}))
             .send()
             .unwrap();
-        (r.status().as_u16(), r.text().unwrap())
+        (r.status().as_u16(), without_id(&r.text().unwrap()))
     };
     let (st, nosuch) = added("nosuch");
     assert_eq!(st, 404, "{nosuch}");
