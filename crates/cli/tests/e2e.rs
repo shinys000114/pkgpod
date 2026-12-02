@@ -13887,6 +13887,64 @@ fn group_answers_its_own_note() {
     }
 }
 
+/// The note at a registry's address (a hosted repository's, a proxy's,
+/// a group's) is asked for again each time: it names the address it was
+/// asked at, and a setting changed since may change it.
+#[test]
+fn index_etag_client_notes_are_no_cache() {
+    let s = Server::start();
+    let dead = format!("127.0.0.1:{}/", dead_port());
+    let made = |name: &str, f: &str, more: &[&str]| {
+        let mut args = vec!["repo", "create", name, "-f", f, "-s", "visibility=public"];
+        args.extend_from_slice(more);
+        s.cli(&args).unwrap();
+    };
+    for (name, f) in [
+        ("gomods", "go"),
+        ("npmr", "npm"),
+        ("crates", "cargo"),
+        ("dart", "pub"),
+        ("php", "composer"),
+        ("nu", "nuget"),
+        ("sw", "swift"),
+        ("tf", "terraform"),
+        ("cn", "conan"),
+        ("img", "oci"),
+    ] {
+        made(name, f, &[]);
+    }
+    let up = format!("upstream=http://{dead}");
+    made("np", "npm", &["-k", "proxy", "-s", &up]);
+    made("ng", "npm", &["-k", "group", "-s", "members=npmr,np"]);
+    let c = reqwest::blocking::Client::new();
+    let mut wrong = Vec::new();
+    for name in [
+        "gomods", "npmr", "crates", "dart", "php", "nu", "sw", "tf", "cn", "img", "np", "ng",
+    ] {
+        for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+            let r = c
+                .request(method.clone(), s.url(&format!("/{name}/")))
+                .send()
+                .unwrap();
+            let said = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+            let got = (
+                r.status().as_u16(),
+                said("cache-control"),
+                said("content-type"),
+            );
+            let want = (
+                200,
+                Some("no-cache".to_string()),
+                Some("text/plain; charset=utf-8".to_string()),
+            );
+            if got != want {
+                wrong.push(format!("{method} /{name}/: {got:?}, {want:?} expected"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A pypi or maven group whose first member is a proxy answers its
 /// address with its own words, not with the proxy's note (the proxy's
 /// name and upstream): pypi with the group's note, the same to every
