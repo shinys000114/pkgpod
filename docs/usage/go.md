@@ -183,6 +183,8 @@ by public ones.
 | Setting | Default | |
 |---------|---------|-|
 | `members` | none | Go repositories it reads, in this order, hosted ones before proxies. |
+| `deploy` | none | Its first member, hosted, that uploads (a `PUT` of a module's zip at `upload`) through the group go to. |
+| `reserve`, `block`, `release` | none | Names kept from its proxies, answered by none, and given back to them (see [Repositories](README.md#repositories)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
@@ -198,7 +200,13 @@ fetches no module from proxy.golang.org or directly, so what the group
 does not have is not found. A group has no labels: a path with a
 segment starting with `@` before `@v` or `@latest` is a 404, and no
 member is asked for it. A token for the group reads its members
-through it. Uploads go to a member, not to the group.
+through it. Uploads go to a member, or through the group to its deploy
+member, with your own rights on it (a token that names both):
+`curl -u token:<token> -T module.zip https://pkg.example.org/go-all/upload`.
+One there takes no module path the group has from another member (one
+proxy.golang.org has, kept by its proxy) unless the group reserves or
+releases it, refused with 409. Without a deploy member the group
+refuses uploads (405).
 
 ## Example
 

@@ -227,6 +227,8 @@ revalidation) is answered 304.
 | Setting | Default | |
 |---------|---------|-|
 | `members` | none | PyPI repositories it reads, in this order, hosted ones before proxies. |
+| `deploy` | none | Its first member, hosted, that `twine upload` through the group goes to. |
+| `reserve`, `block`, `release` | none | Names kept from its proxies, answered by none, and given back to them (see [Repositories](README.md#repositories)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
@@ -238,7 +240,20 @@ pip install --index-url https://__token__:<token>@pkg.example.org/pypi-all/simpl
 
 The group is the one index: pip is given no `--extra-index-url`, so it
 takes no name from anywhere else. A token for the group reads its
-members through it. Uploads go to a member, not to the group.
+members through it. Uploads go to a member, or through the group to
+its deploy member, with your own rights on it (a token that names
+both):
+
+```sh
+pkgpod repo set pypi-all deploy=py
+pkgpod token create ci --repos pypi-all,py --write
+twine upload --repository-url https://pkg.example.org/pypi-all/ -u __token__ -p <token> dist/*
+```
+
+An upload there takes no project name the group has from another
+member (one pypi.org has, kept by its proxy) unless the group reserves
+or releases it: twine shows the 400 and its reason. Without a deploy
+member the group refuses uploads (405).
 
 ## Example
 

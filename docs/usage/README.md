@@ -131,8 +131,9 @@ naming no member. A files or maven group's address redirects to the
 address with its slash, the group's listing. What a group makes itself
 (its listings, pypi's project list, cargo's `config.json`) has an ETag
 of what it sends, answered 304 to an `If-None-Match` that names it,
-and a HEAD has the GET's headers, `Content-Length` too. Nothing is
-uploaded to a group: a caller who has not logged in is asked to (401,
+and a HEAD has the GET's headers, `Content-Length` too. Without a
+deploy member (below), nothing is uploaded to a group: a caller who
+has not logged in is asked to (401,
 with the format's challenge, as at a hosted repository), and one who
 has and may read the group is answered 405, which names no member,
 `<group> is a group: it is read only` as plain text, at an npm group
@@ -148,8 +149,8 @@ install` sends) are not writes: every caller who may read the group
 gets that 404, an anonymous one too, as from a hosted registry. An OCI
 group refuses a write in the registry API's words: 401 to an anonymous
 caller, 405 `<group> is read through: push to a hosted repository` to
-any who logged in and may read it. Publish to a member. A group cannot
-be a member.
+any who logged in and may read it. Publish to a member, or through the
+group to its deploy member. A group cannot be a member.
 Whoever adds a member must be able to read it and, as the group's
 readers read every member through it, be its admin unless it is
 public: a member's admin consents to its being read through a group.
@@ -268,6 +269,64 @@ the end, after a prefix`. A proxy member's `include` and `exclude`
 (below) hold in the group too: it is not asked for a name they keep
 from its upstream, so a vendor's registry with `include=@vendor/*`
 answers no other name through the group.
+
+An npm, pypi, cargo, maven, files or go group may have a **deploy
+member**, its `deploy` setting: its first member, a hosted one, that
+what is published through the group goes to, so that one address
+installs and publishes (`pkgpod repo set <group> deploy=<member>`).
+Being first, what is published through the group is what the group
+answers. Another member, one not first or not hosted, is refused with
+400, `deploy: <name> is not the group's first member: list it first,
+...`, and so is an OCI group's (`deploy: oci groups have no deploy
+member, ...`): Docker skips a layer another member answers for, which
+the push then lacks. Whoever sets it needs write on it, besides admin
+on the group (403, `setting deploy to <name> needs write on it: ...`):
+its writers consent to what is written through the group. A member
+taken out of the group, by a change of its list or deleted, stops
+being its deploy member, the setting emptied with the change; a change
+that keeps it but not first is refused. A group taken in from a dump
+whose deploy member is not so has none.
+
+A write to such a group (a publish, a yank, an upload) goes to the
+deploy member, sent there as it came, at the group's address, and is
+answered by the member's own protocol with the caller's own rights on
+the member, never with a right on the group: a caller who has not
+logged in is asked to (401); one who may read the group but not write
+the member is refused 403, in the group's words (npm's JSON error at
+an npm group), `<group> publishes to <member>, which you may not
+write: writing through <group> needs write on <member>, with a token
+that names both: pkgpod token create <group>-deploy --repos
+<group>,<member> --write`. A grant or a token's scope on the group is
+none on the member: a token for the group alone is refused so, and so
+is a trust rule's token whose rule does not list the member; a token
+for the member alone may not read the group (404). A label's path
+(`<group>/@<label>/...`) is not found (404): the group has no labels.
+What is written is the member's, but its version's summary, and so its
+Activity row and its webhooks' `summary`, ends with `(via <group>)`.
+A write the member takes as no write (npm's own endpoints under `-/`)
+is answered as without a deploy member. The deploy member is named to
+every reader of the group: in that 403, and in the group's note and
+How to use, which give the publish lines at the group's address and
+the token line. cargo's `config.json` of the group gives the group's
+address as its `api`, so `cargo publish` and `cargo yank` go there.
+
+A publish through the group is guarded: it takes no name new to the
+deploy member (by the key above) that the group has from another
+member, one another hosted member it lists has held or one a proxy
+member keeps (fetched, not found missing), unless the group reserves
+or releases it. It is refused in the format's words, with the status
+its clients stop at for a name taken (npm 403, cargo 409, pypi 400,
+maven and go 409), `<name>: group <group> has this name from another
+of its members, so a publish through <group> does not take it;
+<group> lets one through where it reserves or releases the name (its
+reserve and release settings)`, naming no member. A name the deploy
+member has held already (a new version of its own) is not guarded,
+nor is a publish to the member itself, nor anything at a files group,
+which keeps no names. The guard reads the server's database alone and
+asks no upstream: a public name no proxy member has fetched yet may
+still be published through the group, and an upstream that does not
+answer stops no publish. Reserve your own names (`@acme/*`,
+`com.acme:*`) before you publish them through a group.
 
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless

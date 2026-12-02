@@ -35,7 +35,8 @@ Mirror, besides `description`, `urls` and `visibility`:
 | `bwlimit` | Bandwidth limit | 0 | KiB/s; 0: none. |
 | `parallel` | Parallel | 4 | Listings and downloads at once (http). |
 
-Group: `members`, `description`, `urls`, `visibility`.
+Group: `members`, `deploy`, `reserve`, `block`, `release`, `description`,
+`urls`, `visibility`.
 
 ## Creating a repository
 
@@ -265,8 +266,14 @@ names each entry once, the first member's that has it.
 pkgpod repo create all-tools -f files -k group -s members=tools,isos
 ```
 
-A token for the group alone reads through it. Nothing is uploaded to a
-group (405), and it has no labelled versions.
+A token for the group alone reads through it. It has no labelled
+versions. With a deploy member (`deploy`, its first member, hosted),
+an upload to the group goes to that member, with your own rights on it
+(a token that names both): `curl -u token:<token> -T tool-1.0.tar.gz
+https://pkg.example.org/all-tools/tool/1.0/tool-1.0.tar.gz`. A files
+group keeps no names, so its uploads are not guarded as other formats'
+are; its first member answers a path before the others do. Without a
+deploy member, nothing is uploaded to a group (405).
 
 ## Example
 

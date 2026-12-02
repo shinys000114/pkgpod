@@ -123,6 +123,7 @@ default. Types are in `pkgpod_engine` (`Cx`, `Upload`, `PublishCx`,
 | `proxy()` | `false` | Proxy repositories of this format are served. |
 | `proxy_upstream()` | `""` | The public registry a proxy fetches from unless told otherwise. |
 | `groups()` | `false` | Group repositories of this format are served. |
+| `deploys()` | `false` | Its groups may have a deploy member (`deploy`), that writes through the group go to. Only a format whose every write of a request passes the request's writer (below) says so: the group's guard is there. |
 | `name_key(name)` | `None` | The canonical key of a package by its catalog name: one for each package the clients take as the same (pypi's PEP 503 name, cargo's name lower-case with `-` as `_`, go's escaped module path, maven's `groupId:artifactId`, npm's name with its scope). A hosted repository records the key of every package it has held; `None` records none (files, a format without groups). The group's rules give a request for the package the same key (`GroupRules::canon`). |
 | `cleanup()` | `false` | Cleanup rules may remove package versions: only when `version_cmp` is the clients' order and removing a version leaves nothing of it behind. |
 | `prerelease(v)` | `false` | A pre-release version, for the cleanup rule on them (`version::semver_pre` for semantic versions). |
@@ -358,8 +359,11 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   found and its caller), as the tree's PUT does (Maven's, files' and
   Go's uploads): its `change` and `upload` make the version and record
   the row under the action named, so that every write of their
-  requests passes one place. A test holds the crates of these six
-  formats to reading the engine alone
+  requests passes one place: a write through a group to its deploy
+  member is guarded there (`pkgpod_engine::Via`, refused with
+  `Error::Conflict` for a name the group has from another member),
+  which the format answers in its words as any conflict. A test holds
+  the crates of these six formats to reading the engine alone
   (`write_path_deploy_member_formats_write_only_through_the_writer`).
   Each takes the repository
   the request found (its `RepoInfo`), not its name: once that one is
@@ -451,7 +455,8 @@ in its own crate (`src/rules.rs`), registered in its row with
   (`own`: the note at its address, cargo's `index/config.json`) and
   which name nothing through a group (a member's label: 404). `note`
   gives a client's lines for the group's note, as npm, pypi, cargo and
-  go do; `packages`, `member_query`, `hits`, `hit_name` and
+  go do, and `publish` those that publish through it where it has a
+  deploy member; `packages`, `member_query`, `hits`, `hit_name` and
   `search_answer` the format's listing and search; `name_file` the file
   that says a member has a package where its directory does not
   (maven's metadata). `canon` turns a package's directory into the

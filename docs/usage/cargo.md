@@ -222,6 +222,8 @@ its first 100 are on no page of the group's.
 | Setting | Default | |
 |---------|---------|-|
 | `members` | none | Cargo repositories it reads, in this order, hosted ones before proxies. |
+| `deploy` | none | Its first member, hosted, that `cargo publish` and `cargo yank` through the group go to. |
+| `reserve`, `block`, `release` | none | Names kept from its proxies, answered by none, and given back to them (see [Repositories](README.md#repositories)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
@@ -242,9 +244,17 @@ through it. It says `auth-required` unless the group and every member
 it lists are public, and has an ETag (answered 304 to
 `If-None-Match`).
 
-A token for the group reads its members through it. Publishing goes to
-a member (`cargo publish --registry crates`), not to the group, which
-refuses it (405, `crates-all is a group: it is read only`).
+A token for the group reads its members through it. With a deploy
+member, the api in the group's `config.json` is that member's:
+`cargo publish --registry crates-all` and `cargo yank` go through the
+group to it, with your own rights on it (a token that names both,
+`pkgpod token create ci --repos crates-all,crates --write`). A publish
+there takes no crate name the group has from another member (one
+crates.io has, kept by its proxy, `serde-json` and `serde_json` alike)
+unless the group reserves or releases it: cargo prints the 409 and its
+reason. Without a deploy member, publishing goes to a member (`cargo
+publish --registry crates`), not to the group, which refuses it (405,
+`crates-all is a group: it is read only`).
 
 ## Example
 

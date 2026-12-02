@@ -216,6 +216,8 @@ its document and tarballs are. A lone `@scope` names no package: it is a
 | Setting | Default | |
 |---------|---------|-|
 | `members` | none | npm repositories it reads, in this order, hosted ones before proxies. |
+| `deploy` | none | Its first member, hosted, that `npm publish` and `npm dist-tag` through the group go to. |
+| `reserve`, `block`, `release` | none | Names kept from its proxies, answered by none, and given back to them (see [Repositories](README.md#repositories)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
@@ -231,7 +233,22 @@ registry=https://pkg.example.org/npm-all/
 
 The group is the one registry: no `@scope:registry` line sends a scope
 elsewhere. A token for the group reads its members through it.
-Publishing goes to a member (with
+
+With a deploy member, `npm publish`, `npm unpublish`, `npm deprecate`
+and `npm dist-tag` go through the group to it, with your own rights on
+it: a token for the group alone does not write it, one for both does.
+
+```sh
+pkgpod repo set npm-all deploy=js reserve=@acme/*
+pkgpod token create ci --repos npm-all,js --write
+npm publish --registry https://pkg.example.org/npm-all/
+```
+
+A publish there takes no name the group has from another member (one
+npmjs has, kept by its proxy) unless the group reserves or releases
+it: npm prints the 403, `{"error":"lodash: group npm-all has this name
+from another of its members, ..."}`. Without a deploy member,
+publishing goes to a member (with
 `--registry https://pkg.example.org/js/` and that registry's token);
 the group refuses it with a 405 in the registry's JSON,
 `{"error":"npm-all is a group: it is read only"}`, which npm prints

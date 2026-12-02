@@ -230,6 +230,8 @@ first member's that has it.
 | Setting | Default | |
 |---------|---------|-|
 | `members` | none | Maven repositories it reads, in this order, hosted ones before proxies. |
+| `deploy` | none | Its first member, hosted, that `mvn deploy` through the group goes to. |
+| `reserve`, `block`, `release` | none | Names kept from its proxies, answered by none, and given back to them (see [Repositories](README.md#repositories)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
@@ -262,7 +264,17 @@ of the same id carries the token:
 ```
 
 A token for the group reads its members through it. Deploys go to a
-member, not to the group.
+member, or through the group to its deploy member, with your own
+rights on it (a token that names both,
+`pkgpod token create ci --repos maven-all,mvn --write`): the group's
+address in `<distributionManagement>`, the `<server>` of its id with
+that token. A deploy there takes no `groupId:artifactId` the group has
+from another member (one Central has, kept by its proxy) unless the
+group reserves or releases it (`reserve=com.acme:*`), refused with
+409. Reserve your own before the first deploy: `mvn deploy` reads the
+artifact's `maven-metadata.xml` first, which a proxy member may then
+fetch and keep. Without a deploy member the group refuses deploys
+(405).
 
 ## Example
 
