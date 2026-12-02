@@ -567,7 +567,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "egress_proxy",
-                        json!({"type": ["string", "null"], "description": "The http(s) proxy every HTTP fetch from elsewhere goes through (http://proxy.lan:3128/); HTTP(S)_PROXY in the server's environment are never used. The proxy resolves names, so the reach of a fetch is then checked by its host name only. \"\" clears it."}),
+                        json!({"type": ["string", "null"], "description": "The http(s) proxy every HTTP fetch from elsewhere goes through (http://proxy.lan:3128/): proxies', mirrors', imports', webhooks' and the OIDC issuers'; rsync does not. HTTP_PROXY, HTTPS_PROXY and ALL_PROXY in the server's environment are never used. The proxy resolves names, so the reach of a fetch is then checked by its host name only (a host written as an address by the address), which is weaker. \"\" clears it."}),
                     ),
                 ],
                 &[],
