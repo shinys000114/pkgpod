@@ -187,11 +187,12 @@ impl Table {
         t
     }
 
-    /// Where on `host` the Terraform registry is, for service discovery
-    /// (`/` or `/<segments>/`): the Terraform repository with an address
-    /// on the host (the shortest), else one without addresses (the first
-    /// by name).
-    pub fn terraform_prefix(&self, host: &str) -> Option<String> {
+    /// The Terraform registries service discovery may name on `host`,
+    /// in the order it asks them (repository, its path there: `/` or
+    /// `/<segments>/`): those with an address on the host, the shortest
+    /// path first, then those without addresses, by name. Discovery
+    /// names the first its caller may read.
+    pub fn terraform_registries(&self, host: &str) -> Vec<(String, String)> {
         let host = host.to_ascii_lowercase();
         let path = |segs: &[String]| {
             if segs.is_empty() {
@@ -200,18 +201,18 @@ impl Table {
                 format!("/{}/", segs.join("/"))
             }
         };
-        if let Some(r) = self
+        let mut routed: Vec<&Route> = self
             .routes
             .iter()
             .filter(|r| self.terraform.contains(&r.repo) && host_matches(&r.host, &host))
-            .min_by_key(|r| r.prefix.len())
-        {
-            return Some(path(&r.prefix));
-        }
-        self.unrouted
-            .iter()
-            .find(|r| self.terraform.contains(*r))
-            .map(|r| path(std::slice::from_ref(r)))
+            .collect();
+        routed.sort_by_key(|r| r.prefix.len());
+        let unrouted = self.unrouted.iter().filter(|r| self.terraform.contains(*r));
+        routed
+            .into_iter()
+            .map(|r| (r.repo.clone(), path(&r.prefix)))
+            .chain(unrouted.map(|r| (r.clone(), path(std::slice::from_ref(r)))))
+            .collect()
     }
 
     /// Another repository already has this address (a host without a
@@ -418,6 +419,46 @@ mod tests {
         assert_eq!(
             tab.taken("https://mirror.example.org/debian/", "debian"),
             None
+        );
+    }
+
+    /// Discovery asks a host's Terraform registries, the shortest path
+    /// first, then those without addresses, by name; no other format.
+    #[test]
+    fn terraform_registries_in_discovery_order() {
+        let mut tab = t(
+            &[
+                ("https://tf.example.org/z/long/", "long"),
+                ("https://tf.example.org/short/", "short"),
+                ("https://other.example.org/", "elsewhere"),
+                ("https://tf.example.org/", "files"),
+            ],
+            &["tfb", "tfa", "scratch"],
+        );
+        for r in ["long", "short", "elsewhere", "tfa", "tfb"] {
+            tab.terraform.insert(r.to_string());
+        }
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            tab.terraform_registries("TF.example.org:443"),
+            pairs(&[
+                ("short", "/short/"),
+                ("long", "/z/long/"),
+                ("tfa", "/tfa/"),
+                ("tfb", "/tfb/")
+            ])
+        );
+        assert_eq!(
+            tab.terraform_registries("unknown.example.org"),
+            pairs(&[("tfa", "/tfa/"), ("tfb", "/tfb/")])
+        );
+        assert_eq!(
+            tab.terraform_registries("other.example.org"),
+            pairs(&[("elsewhere", "/"), ("tfa", "/tfa/"), ("tfb", "/tfb/")])
         );
     }
 

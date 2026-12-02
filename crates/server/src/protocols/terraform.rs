@@ -28,6 +28,39 @@ impl Host for crate::App {
     }
 }
 
+/// What service discovery on `host` names to `caller`: the first of the
+/// host's registries ([`crate::routes::Table::terraform_registries`])
+/// the caller may read, its path, and whether every caller is told the
+/// same (it is the first, and public). None when it may read none: the
+/// path is then answered as if there were none, telling nothing of a
+/// registry it may not read.
+pub(crate) async fn discovered(
+    app: &Arc<App>,
+    caller: &crate::auth::Caller,
+    table: &crate::routes::Table,
+    host: &str,
+) -> Option<(String, bool)> {
+    let registries = table.terraform_registries(host);
+    if registries.is_empty() {
+        return None;
+    }
+    let (app, caller) = (app.clone(), caller.clone());
+    tokio::task::spawn_blocking(move || {
+        registries
+            .into_iter()
+            .enumerate()
+            .find_map(|(i, (repo, prefix))| {
+                let served = app.served(&repo).ok()?;
+                let vis = crate::serving::visibility(&app, &served.repo);
+                app.auth.role(&caller, &repo, vis)?;
+                Some((prefix, i == 0 && vis.is_public()))
+            })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// The registry's reads on a Terraform repository's address; its
 /// uploads are the tree's, as other formats'.
 pub(crate) struct Serving;

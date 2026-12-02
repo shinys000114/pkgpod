@@ -32721,6 +32721,116 @@ fn tf_sh(image: &str, work: &Path, rc: Option<&str>, script: &str) -> (bool, Str
     )
 }
 
+/// Terraform's service discovery names a registry its caller may read:
+/// on a host, the one with the shortest path, then one without an
+/// address. One who may read none is answered as before there was any
+/// (status, headers and body alike), anonymous or logged in. The answer
+/// is the same to every caller only when the first registry is public.
+#[test]
+fn terraform_discovery_names_only_a_registry_the_caller_may_read() {
+    let s = Server::start();
+    for u in ["dev", "rd"] {
+        s.cli_in(
+            &["user", "add", u, "--password-stdin"],
+            &format!("{u}-password"),
+        )
+        .unwrap();
+    }
+    let c = reqwest::blocking::Client::new();
+    let ask = |m: &str, host: &str, who: Option<&str>| {
+        let m = reqwest::Method::from_bytes(m.as_bytes()).unwrap();
+        let mut r = c
+            .request(m, s.url("/.well-known/terraform.json"))
+            .header("host", host);
+        if let Some(u) = who {
+            r = r.basic_auth(u, Some(format!("{u}-password")));
+        }
+        let r = r.send().unwrap();
+        let mut headers: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| *k != "date")
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect();
+        headers.sort();
+        (r.status().as_u16(), headers, r.text().unwrap_or_default())
+    };
+    let callers = [None, Some("dev"), Some("rd")];
+    let hosts = ["tf.test", "other.test"];
+    let mut before = Vec::new();
+    for host in hosts {
+        for who in callers {
+            for m in ["GET", "HEAD"] {
+                before.push(((host, who, m), ask(m, host, who)));
+            }
+        }
+    }
+    assert_eq!(before[0].1.0, 404, "{:?}", before[0]);
+    let create = |name: &str, vis: &str, url: Option<&str>| {
+        let vis = format!("visibility={vis}");
+        let mut args = vec!["repo", "create", name, "-f", "terraform", "-s", &vis];
+        let url = url.map(|u| format!("urls={u}"));
+        if let Some(u) = &url {
+            args.extend(["-s", u.as_str()]);
+        }
+        s.cli(&args).unwrap();
+    };
+    create("tfhost", "private", Some("http://tf.test/priv/"));
+    create("tfa", "private", None);
+    s.cli(&["grant", "set", "tfhost", "user:rd", "read"])
+        .unwrap();
+    // Nothing anyone but rd may read: as before, but to rd at tf.test.
+    for ((host, who, m), was) in &before {
+        if *host == "tf.test" && *who == Some("rd") {
+            continue;
+        }
+        assert_eq!(&ask(m, host, *who), was, "{m} {host} {who:?}");
+    }
+    let names = |host: &str, who: Option<&str>| {
+        let (st, headers, body) = ask("GET", host, who);
+        assert_eq!(st, 200, "{host} {who:?}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let varies = headers
+            .iter()
+            .any(|(k, v)| k == "vary" && v.contains("Authorization"));
+        (v["modules.v1"].as_str().unwrap().to_string(), varies)
+    };
+    assert_eq!(
+        names("tf.test", Some("rd")),
+        ("/priv/v1/modules/".into(), true)
+    );
+    // A public registry after the private ones: named to who may read
+    // no other, the answer varying by caller.
+    create("tfpub", "public", Some("http://tf.test/z/pub/"));
+    create("tfb", "public", None);
+    for who in [None, Some("dev")] {
+        assert_eq!(
+            names("tf.test", who),
+            ("/z/pub/v1/modules/".into(), true),
+            "{who:?}"
+        );
+        assert_eq!(
+            names("other.test", who),
+            ("/tfb/v1/modules/".into(), true),
+            "{who:?}"
+        );
+    }
+    assert_eq!(
+        names("tf.test", Some("rd")),
+        ("/priv/v1/modules/".into(), true)
+    );
+    // A public registry first is the same to every caller.
+    s.cli(&["repo", "set", "tfa", "visibility=public"]).unwrap();
+    assert_eq!(
+        names("other.test", None),
+        ("/tfa/v1/modules/".into(), false)
+    );
+    assert_eq!(
+        names("other.test", Some("dev")),
+        ("/tfa/v1/modules/".into(), true)
+    );
+}
+
 /// terraform: a module's archive cut short is refused, not taken in and
 /// served cut; a tree that cannot be read answers 500, not a module or
 /// provider not there.

@@ -19,7 +19,9 @@ pkgpod token (`pkgpod token create`).
   with a certificate, or a reverse proxy in front that has one.
 - **One Terraform repository per host**: discovery at the host's root
   names one registry. With several on a host, the one with the shortest
-  path is found.
+  path the client may read is found, then one without an address (by
+  name). A client that may read none is answered as if there were none,
+  so that the name of a registry it may not read is not told.
 - **A signing key**: `pkgpod key generate` (or `key import`) for the
   server's default key, or the repository's `key` setting for another.
   A key is made once: for a name that exists both answer 409, and

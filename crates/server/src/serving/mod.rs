@@ -528,14 +528,18 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     } else {
         Caller::anonymous()
     };
-    // Terraform's and OpenTofu's service discovery, at the host's root.
+    // Terraform's and OpenTofu's service discovery, at the host's root:
+    // a registry the caller may read, else the path as any other.
     if path.len() == 2
         && path[0] == ".well-known"
         && path[1] == "terraform.json"
         && matches!(method, Method::GET | Method::HEAD)
-        && let Some(prefix) = table.terraform_prefix(&host)
+        && let Some((prefix, shared)) =
+            crate::protocols::terraform::discovered(&app, &caller, &table, &host).await
     {
-        return crate::protocols::terraform::discovery(&prefix).map(axum::body::Body::new);
+        let mut r = crate::protocols::terraform::discovery(&prefix).map(axum::body::Body::new);
+        vary_on_caller(&mut r, authorized, keyed, shared);
+        return r;
     }
     // Badges, at every host's root.
     if path.len() > 3
