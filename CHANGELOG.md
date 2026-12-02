@@ -442,9 +442,11 @@ Operations:
   with a 502. Listings, pypi's project list and npm's and cargo's search
   show every member's. Readers of a group read its members through it
   (a group is read as open as its least open member, so while it has
-  one that is not public its answers are private, as above); only who
-  may read a repository makes it a member; a deleted
-  member leaves its groups. Publishing goes to a member.
+  one that is not public its answers are private, as above; it may not
+  be set more open than a member it lists, nor be given a member less
+  open than itself); only who may read a repository makes it a
+  member; a deleted member leaves its groups. Publishing goes to a
+  member.
 - Proxy repositories (`-k proxy -s upstream=<registry>`): a registry's
   files fetched when asked for and kept (garbage collection keeps them),
   its metadata asked for again after `metadata_minutes` and served as it

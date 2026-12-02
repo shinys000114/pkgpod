@@ -137,9 +137,16 @@ members are set: the API's create and settings change, and so `pkgpod
 repo create` and `repo set` and the console's settings. Members the
 change keeps, moves or takes out are not checked again, so a group's
 admin may reorder members it has no role on, and a member made private
-after it was added stays. `pkgpod admin import` checks no rights: it
-takes the members a dump lists, as the server that wrote it let them
-be added.
+after it was added stays. A group is no more open than any member it
+lists: one set more open than a member (at create, or a change of its
+`visibility`), and a member less open than the group added to it, are
+refused with 400, `<group> cannot be <visibility>: member <name> is
+<visibility> (...)`, naming a member the caller may see (else how many
+there are). A member's own change is never refused: its groups are
+read as less open at once, and a save of the group that keeps its
+`visibility` (the console sends every field) is not refused for it.
+`pkgpod admin import` checks no rights: it takes the members a dump
+lists, as the server that wrote it let them be added.
 
 A member's name is shown only to the group's admins and to those who
 may read the member by itself; anyone else is told how many others

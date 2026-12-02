@@ -752,10 +752,11 @@ fn tagged(mut r: Response, etag: &str) -> Response {
 /// before it is told it needs admin on it (403). Only the members the
 /// change adds are checked: one in `stored`, the group's list before
 /// the change (none at create), was checked when it was added, so
-/// keeping, moving or taking it out needs no right on it. The API's
-/// create and settings change ask this, and so the CLI and the console;
-/// `admin import` asks nothing of a caller, and takes the members a
-/// dump lists as the server that wrote it let them be added.
+/// keeping, moving or taking it out needs no right on it. Then the
+/// group's visibility ([`check_visibility`]). The API's create and
+/// settings change ask this, and so the CLI and the console; `admin
+/// import` asks nothing of a caller, and takes the members a dump lists
+/// as the server that wrote it let them be added.
 pub fn check_members(
     app: &App,
     who: &crate::auth::Caller,
@@ -781,12 +782,19 @@ pub fn check_members(
     // Text is split as the engine splits any list it stores (the CLI's
     // `a b`, the console's one per line); a value that is no list is
     // the engine's to refuse.
-    let list: Vec<&str> = match settings.get("members") {
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
-        Some(Value::String(s)) => pkgpod_engine::settings::list_items(s),
-        _ => return Ok(()),
+    let list: Option<Vec<&str>> = match settings.get("members") {
+        Some(Value::Array(a)) => Some(a.iter().filter_map(Value::as_str).collect()),
+        Some(Value::String(s)) => Some(pkgpod_engine::settings::list_items(s)),
+        Some(_) => return Ok(()),
+        None => None,
     };
-    for m in list.into_iter().filter(|m| !stored.iter().any(|s| s == m)) {
+    let added: Vec<&str> = list
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|m| !stored.iter().any(|s| s == m))
+        .collect();
+    for &m in &added {
         if m == group {
             return Err(crate::Error::Invalid(format!(
                 "{group} cannot be its own member"
@@ -819,7 +827,86 @@ pub fn check_members(
             )));
         }
     }
-    Ok(())
+    let listed: Vec<&str> = match &list {
+        Some(l) => l.clone(),
+        None => stored.iter().map(String::as_str).collect(),
+    };
+    check_visibility(app, who, group, &listed, &added, settings)
+}
+
+/// Checks a group's visibility as `who` makes or changes it, its
+/// change `settings` listing `listed` (the members after the change),
+/// of which `added` are new: a group is no more open than any member
+/// it lists, so it may not be set more open than one (a member not
+/// there counts as private), and a member less open than the group may
+/// not be added (400). The members of a change that sets no other
+/// visibility are not looked at again: a member made less open later,
+/// which is never refused, makes its groups less open at once
+/// ([`crate::serving::visibility`]), and a save of the group that keeps
+/// its visibility (the console sends every field) is not refused for
+/// it. The refusal names the member if `who` may see it
+/// ([`sees_member`]), else counts.
+fn check_visibility(
+    app: &App,
+    who: &crate::auth::Caller,
+    group: &str,
+    listed: &[&str],
+    added: &[&str],
+    settings: &Value,
+) -> crate::Result<()> {
+    let stored = app
+        .engine
+        .repo(group)
+        .ok()
+        .filter(|g| g.kind == Kind::Group);
+    let before = stored.as_ref().map(Visibility::of);
+    // A value that is not one the engine refuses.
+    let sent = match settings.get("visibility") {
+        None => None,
+        Some(Value::Null) => Some(Visibility::Private),
+        Some(Value::String(v)) => match Visibility::parse(v) {
+            Some(v) => Some(v),
+            None => return Ok(()),
+        },
+        Some(_) => return Ok(()),
+    };
+    let vis = sent.or(before).unwrap_or(Visibility::Private);
+    let checked: Vec<&str> = if before.is_none() || sent.is_some_and(|v| Some(v) != before) {
+        listed.to_vec()
+    } else {
+        added.to_vec()
+    };
+    let below: Vec<(&str, Visibility)> = checked
+        .into_iter()
+        .map(|m| {
+            let v = app
+                .served(m)
+                .map_or(Visibility::Private, |s| Visibility::of(&s.repo));
+            (m, v)
+        })
+        .filter(|(_, v)| *v < vis)
+        .collect();
+    if below.is_empty() {
+        return Ok(());
+    }
+    let seen = |m: &str| {
+        who.is_admin()
+            || stored.as_ref().is_some_and(|g| sees_member(app, who, g, m))
+            || app
+                .served(m)
+                .is_ok_and(|s| crate::serving::role(app, who, &s.repo).is_some())
+    };
+    let why = "a group is no more open than any of its members";
+    Err(crate::Error::Invalid(
+        match below.iter().find(|(m, _)| seen(m)) {
+            Some((m, v)) => format!("{group} cannot be {vis}: member {m} is {v} ({why})"),
+            None => {
+                let n = below.len();
+                let (s, are) = if n == 1 { ("", "is") } else { ("s", "are") };
+                format!("{group} cannot be {vis}: {n} member{s} {are} less open ({why})")
+            }
+        },
+    ))
 }
 
 /// A change `settings` of group `group`'s settings by `who`, who is not

@@ -2258,6 +2258,104 @@ fn visibility_of_a_group_is_its_least_open_member() {
     assert_eq!(ask("/g-int2/acme.txt", true).0, 200);
 }
 
+/// A group is no more open than any member it lists: one set more open
+/// than a member, at create or later, and a member less open than the
+/// group added to it, are refused (400) naming the member. A member
+/// made less open is never refused; the group then saved with its
+/// visibility as it was, or other settings, is not refused for it, and
+/// is read as its least open member until it is set to that.
+#[test]
+fn visibility_of_a_group_is_refused_more_open_than_a_member() {
+    let s = Server::start();
+    for (r, vis) in [
+        ("hello", "public"),
+        ("acme", "internal"),
+        ("tools", "private"),
+    ] {
+        s.cli(&[
+            "repo",
+            "create",
+            r,
+            "-f",
+            "files",
+            "-s",
+            &format!("visibility={vis}"),
+        ])
+        .unwrap();
+    }
+    let create = |g: &str, members: &str, vis: &str| {
+        s.cli(&[
+            "repo",
+            "create",
+            g,
+            "-f",
+            "files",
+            "-k",
+            "group",
+            "-s",
+            &format!("members={members}"),
+            "-s",
+            &format!("visibility={vis}"),
+        ])
+    };
+    let why = "(a group is no more open than any of its members)";
+    let refused = |r: Result<String, String>, words: &str| {
+        let e = r.expect_err(words);
+        assert!(e.contains(&format!("{words} {why}")), "{e}");
+    };
+    refused(
+        create("g", "hello,acme", "public"),
+        "g cannot be public: member acme is internal",
+    );
+    refused(
+        create("g", "hello,acme,tools", "internal"),
+        "g cannot be internal: member tools is private",
+    );
+    assert!(s.cli(&["repo", "show", "g"]).is_err(), "not made");
+    create("g", "hello,acme", "internal").unwrap();
+    // More open than a member: refused, as the API answers it.
+    let pw = admin_password(&s);
+    let (st, v, _) = call(
+        &s,
+        reqwest::Method::PATCH,
+        "/api/v1/repos/g",
+        As::User("admin", &pw),
+        json!({"settings": {"visibility": "public"}}),
+    );
+    assert_eq!(st, 400, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("g cannot be public: member acme is internal")),
+        "{v}"
+    );
+    // A member less open than the group: refused when added.
+    refused(
+        s.cli(&["repo", "set", "g", "members=hello,acme,tools"]),
+        "g cannot be internal: member tools is private",
+    );
+    let shown = s.json(&["repo", "show", "g"]);
+    assert_eq!(shown["settings"]["members"], json!(["hello", "acme"]));
+    assert_eq!(shown["settings"]["visibility"], "internal");
+    // A member made less open: never refused; the group follows.
+    s.cli(&["repo", "set", "acme", "visibility=private"])
+        .unwrap();
+    assert_eq!(s.json(&["status", "g"])["visibility"], "private");
+    // Its visibility kept, or other settings changed: not refused.
+    s.cli(&["repo", "set", "g", "visibility=internal", "description=all"])
+        .unwrap();
+    s.cli(&["repo", "set", "g", "members=acme,hello"]).unwrap();
+    // Set to another: as any member is.
+    refused(
+        s.cli(&["repo", "set", "g", "visibility=public"]),
+        "g cannot be public: member acme is private",
+    );
+    s.cli(&["repo", "set", "g", "visibility=private"]).unwrap();
+    s.cli(&["repo", "set", "g", "members=acme,hello,tools"])
+        .unwrap();
+    assert_eq!(s.json(&["status", "g"])["visibility"], "private");
+}
+
 /// A disabled user gets in no longer: not with the password, a token, a
 /// trust rule's token or the console session they had; nor logs in
 /// again, nor gets a trust rule's token that works.
@@ -7898,9 +7996,12 @@ fn group_of_files_repositories() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 405);
     assert_eq!(r.text().unwrap(), "g is a group: it is read only\n");
-    // A public group with a private member is not public: anonymous
-    // callers are asked to log in, its readers read every member.
+    // A public group with a member made private is not public:
+    // anonymous callers are asked to log in, its readers read every
+    // member.
+    s.cli(&["repo", "set", "a", "visibility=public"]).unwrap();
     s.cli(&["repo", "set", "g", "visibility=public"]).unwrap();
+    s.cli(&["repo", "set", "a", "visibility=private"]).unwrap();
     assert_eq!(get("/g/shared.txt", None).0, 401);
     assert_eq!(get("/g/only-a/x.txt", None).0, 401);
     assert_eq!(get("/g/shared.txt", Some(&gt)), (200, "from a".into()));
@@ -8698,23 +8799,24 @@ fn group_leave_is_not_for_a_members_writer() {
 }
 
 /// Two public groups of files repositories: `pkgs` of hello (public)
-/// and acme (not), `lone` of acme alone; neither is public to anyone,
-/// a member not being. Users: gr reads the groups only, mr the groups
-/// and acme, ga is the groups' admin (and reads nothing else), each
-/// with the password `<name>-password`.
+/// and acme (made private after), `lone` of acme alone; neither is
+/// public to anyone, a member not being. Users: gr reads the groups
+/// only, mr the groups and acme, ga is the groups' admin (and reads
+/// nothing else), each with the password `<name>-password`.
 fn member_names_server() -> Server {
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "hello",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&["repo", "create", "acme", "-f", "files"]).unwrap();
+    for r in ["hello", "acme"] {
+        s.cli(&[
+            "repo",
+            "create",
+            r,
+            "-f",
+            "files",
+            "-s",
+            "visibility=public",
+        ])
+        .unwrap();
+    }
     for (g, members) in [("pkgs", "members=hello,acme"), ("lone", "members=acme")] {
         s.cli(&[
             "repo",
@@ -8744,6 +8846,8 @@ fn member_names_server() -> Server {
         s.cli(&["grant", "set", g, "user:ga", "admin"]).unwrap();
     }
     s.cli(&["grant", "set", "acme", "user:mr", "read"]).unwrap();
+    s.cli(&["repo", "set", "acme", "visibility=private"])
+        .unwrap();
     s
 }
 
@@ -8911,7 +9015,17 @@ fn group_member_names_in_the_activity_tab() {
     use reqwest::Method;
     let s = member_names_server();
     let up = format!("http://127.0.0.1:{}/files/", dead_port());
-    s.cli(&["repo", "create", "gone", "-f", "files"]).unwrap();
+    // Public while they are added to the public group, private after.
+    s.cli(&[
+        "repo",
+        "create",
+        "gone",
+        "-f",
+        "files",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
     s.cli(&[
         "repo",
         "create",
@@ -8922,6 +9036,8 @@ fn group_member_names_in_the_activity_tab() {
         "proxy",
         "-s",
         &format!("upstream={up}"),
+        "-s",
+        "visibility=public",
     ])
     .unwrap();
     for u in ["gw", "gm"] {
@@ -8960,6 +9076,9 @@ fn group_member_names_in_the_activity_tab() {
         .text()
         .unwrap();
     assert!(saved.contains("Saved."), "{saved}");
+    for r in ["gone", "fp"] {
+        s.cli(&["repo", "set", r, "visibility=private"]).unwrap();
+    }
     s.cli(&["repo", "delete", "gone", "-y"]).unwrap();
     let activity = |who: &str| {
         let (c, sid, _) = console_login(&s, who, &format!("{who}-password"));
@@ -9779,6 +9898,7 @@ fn group_listing_has_an_etag_of_its_page() {
 #[test]
 fn group_refusals_name_no_member() {
     let s = Server::start();
+    // Made private once the public group lists it.
     s.cli(&[
         "repo",
         "create",
@@ -9786,7 +9906,7 @@ fn group_refusals_name_no_member() {
         "-f",
         "npm",
         "-s",
-        "visibility=private",
+        "visibility=public",
     ])
     .unwrap();
     s.cli(&[
@@ -9813,6 +9933,8 @@ fn group_refusals_name_no_member() {
         "visibility=public",
     ])
     .unwrap();
+    s.cli(&["repo", "set", "sec", "visibility=private"])
+        .unwrap();
     let w = s
         .cli(&["token", "create", "gw", "--repos", "g", "--write"])
         .unwrap()
@@ -12419,7 +12541,8 @@ fn group_answers_its_own_note() {
     let c = reqwest::blocking::Client::new();
     for (f, p) in [("npm", "n"), ("cargo", "c"), ("go", "g")] {
         let (sec, publ, up) = (format!("{p}sec"), format!("{p}pub"), format!("{p}up"));
-        s.cli(&["repo", "create", &sec, "-f", f, "-s", "visibility=private"])
+        // Made private once the public group lists it.
+        s.cli(&["repo", "create", &sec, "-f", f, "-s", "visibility=public"])
             .unwrap();
         s.cli(&["repo", "create", &publ, "-f", f, "-s", "visibility=public"])
             .unwrap();
@@ -12459,6 +12582,7 @@ fn group_answers_its_own_note() {
             ])
             .unwrap();
         }
+        s.cli(&["repo", "set", &sec, "visibility=private"]).unwrap();
         let token = |repos: &str| {
             s.cli(&["token", "create", repos, "--repos", repos])
                 .unwrap()
@@ -12689,7 +12813,8 @@ fn group_address_shows_no_proxy_note() {
 fn group_answers_its_own_cargo_config() {
     let s = Server::start();
     let c = reqwest::blocking::Client::new();
-    for (r, public) in [("cpub", "true"), ("csec", "false")] {
+    // csec is made private once the public group lists it.
+    for r in ["cpub", "csec"] {
         s.cli(&[
             "repo",
             "create",
@@ -12697,7 +12822,7 @@ fn group_answers_its_own_cargo_config() {
             "-f",
             "cargo",
             "-s",
-            &visibility_of(public),
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -12723,6 +12848,8 @@ fn group_answers_its_own_cargo_config() {
         ])
         .unwrap();
     }
+    s.cli(&["repo", "set", "csec", "visibility=private"])
+        .unwrap();
     let token = |repos: &str| {
         s.cli(&["token", "create", repos, "--repos", repos])
             .unwrap()
@@ -16068,7 +16195,8 @@ fn shared_caches_keep_only_what_anyone_may_read() {
 #[test]
 fn groups_with_a_private_member_are_kept_by_clients_only() {
     let s = Server::start();
-    for (name, public) in [("mpriv", false), ("mpub", true)] {
+    // mpriv is made private once the public group lists it.
+    for name in ["mpriv", "mpub"] {
         s.cli(&[
             "repo",
             "create",
@@ -16076,7 +16204,7 @@ fn groups_with_a_private_member_are_kept_by_clients_only() {
             "-f",
             "maven",
             "-s",
-            &visibility_of(public),
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -16096,6 +16224,8 @@ fn groups_with_a_private_member_are_kept_by_clients_only() {
         ])
         .unwrap();
     }
+    s.cli(&["repo", "set", "mpriv", "visibility=private"])
+        .unwrap();
     let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
     let pw = pw.trim();
     let c = reqwest::blocking::Client::new();
@@ -16211,9 +16341,11 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
         ("oci", "o"),
     ];
     for (f, x) in formats {
-        for (r, public) in [("pub", true), ("sec", false)] {
-            let (name, public) = (format!("{x}{r}"), visibility_of(public));
-            s.cli(&["repo", "create", &name, "-f", f, "-s", &public])
+        // The private one is made private once the public group lists
+        // it.
+        for r in ["pub", "sec"] {
+            let name = format!("{x}{r}");
+            s.cli(&["repo", "create", &name, "-f", f, "-s", "visibility=public"])
                 .unwrap();
         }
         for (g, members, public) in [
@@ -16235,6 +16367,8 @@ fn effective_public_group_with_a_private_member_is_read_as_private() {
             ])
             .unwrap();
         }
+        s.cli(&["repo", "set", &format!("{x}sec"), "visibility=private"])
+            .unwrap();
         s.cli(&["grant", "set", &format!("{x}mix"), "user:gr", "read"])
             .unwrap();
     }
@@ -16654,7 +16788,8 @@ fn console_downloads_are_revalidated() {
 #[test]
 fn oci_groups_with_a_private_member_are_kept_by_clients_only() {
     let s = Server::start();
-    for (name, public) in [("opriv", false), ("opub", true)] {
+    // opriv is made private once the public group lists it.
+    for name in ["opriv", "opub"] {
         s.cli(&[
             "repo",
             "create",
@@ -16662,7 +16797,7 @@ fn oci_groups_with_a_private_member_are_kept_by_clients_only() {
             "-f",
             "oci",
             "-s",
-            &visibility_of(public),
+            "visibility=public",
         ])
         .unwrap();
     }
@@ -16682,6 +16817,8 @@ fn oci_groups_with_a_private_member_are_kept_by_clients_only() {
         ])
         .unwrap();
     }
+    s.cli(&["repo", "set", "opriv", "visibility=private"])
+        .unwrap();
     let tok = s
         .cli(&[
             "token",
