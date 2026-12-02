@@ -208,14 +208,14 @@ pub(super) async fn proxy(
             return (Said::Missing, e);
         }
     };
-    // Where its upstream could not be asked: logged, and its 502 (a
-    // blob's code says so).
+    // Where its upstream could not be asked: logged (`why` names the
+    // path), and its 502 (a blob's code says so).
     let code = match target {
         Target::Blob(_) => "BLOB_UNKNOWN",
         _ => "UNKNOWN",
     };
     let failed = |kind: Failure, why: &str| {
-        app.upstream_failed(&r.name, kind, &format!("{path}: {why}"));
+        app.upstream_failed(&r.name, kind, why);
         let e = oci_err(StatusCode::BAD_GATEWAY, code, UPSTREAM_FAILED);
         (Said::Failed, e)
     };
@@ -229,7 +229,9 @@ pub(super) async fn proxy(
     .await;
     let (generation, up, have) = match now {
         Some(Ok(x)) => x,
-        Some(Err(fetch::Fault::Upstream(kind, why))) => return failed(kind, &why),
+        Some(Err(fetch::Fault::Upstream(kind, why))) => {
+            return failed(kind, &format!("{path}: {why}"));
+        }
         Some(Err(fetch::Fault::Here(f))) => return (Said::Answer, here(f)),
         None => return (Said::Answer, here(Default::default())),
     };
@@ -276,7 +278,7 @@ pub(super) async fn proxy(
                     };
                     match gather(f, crate::MAX_MANIFEST).await {
                         Ok(b) => (sha, b.len() as u64, mt, Some(b)),
-                        Err(e) => return failed(Failure::Unanswered, &e),
+                        Err(e) => return failed(Failure::Unanswered, &format!("{path}: {e}")),
                     }
                 }
                 fetch::Answer::Missing => return (Said::Missing, unknown(re)),
@@ -286,14 +288,14 @@ pub(super) async fn proxy(
                     // such tags as it pulls, the referrers'
                     // `sha256-<hex>`).
                     if have.as_ref().is_some_and(|h| h.kind == CacheKind::Miss) {
-                        app.upstream_failed(&r.name, kind, &format!("{path}: {why}"));
+                        app.upstream_failed(&r.name, kind, &why);
                         return (Said::Missing, unknown(re));
                     }
                     return failed(kind, &why);
                 }
                 fetch::Answer::Failed(fetch::Fault::Here(f)) => return (Said::Answer, here(f)),
                 fetch::Answer::Moved(to) => {
-                    return failed(Failure::Unusable, &format!("moved to {to}"));
+                    return failed(Failure::Unusable, &format!("{path}: moved to {to}"));
                 }
             };
             // As a hosted repository's: its ETag the digest, a 304 to
@@ -342,7 +344,9 @@ pub(super) async fn proxy(
                 }
                 fetch::Answer::Failed(fetch::Fault::Upstream(kind, why)) => failed(kind, &why),
                 fetch::Answer::Failed(fetch::Fault::Here(f)) => (Said::Answer, here(f)),
-                fetch::Answer::Moved(to) => failed(Failure::Unusable, &format!("moved to {to}")),
+                fetch::Answer::Moved(to) => {
+                    failed(Failure::Unusable, &format!("{path}: moved to {to}"))
+                }
             }
         }
         _ => unreachable!("only a manifest or a blob comes here"),

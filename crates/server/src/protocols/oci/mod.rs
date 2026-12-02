@@ -307,7 +307,7 @@ mod tests {
                 .filter(|m| m.starts_with("olog: "))
                 .cloned()
                 .collect();
-        let why = "app/manifests/1.0: the upstream answered 503 Service Unavailable for app/manifests/1.0";
+        let why = format!("app/manifests/1.0: {up}v2/x/app/manifests/1.0: 503 Service Unavailable");
         let why = format!(
             "olog: its upstream could not be asked: {}",
             why.escape_debug()

@@ -197,16 +197,13 @@ fn answer(resp: reqwest::Response, path: &str) -> UpResponse {
 }
 
 /// What a request with no answer to read came to: that the registry
-/// has nothing there, a 404; its error status; or why it was not
-/// answered.
+/// has nothing there, a 404; its error, with the address and what it
+/// said (that it needs credentials); or why it was not answered.
 fn lacking(l: Lack, path: &str) -> Result<UpResponse, UpError> {
     use client::Fault as F;
     match l {
         Lack::Missing(_) => Ok(bare(StatusCode::NOT_FOUND, HeaderMap::new(), path)),
-        Lack::Failed(F::Answered(st, _)) => {
-            let st = StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_GATEWAY);
-            Ok(bare(st, HeaderMap::new(), path))
-        }
+        Lack::Failed(F::Answered(st, why)) => Err(UpError::Answered(st, why)),
         Lack::Failed(F::Refused(e)) => Err(UpError::Refused(e)),
         Lack::Failed(F::Unanswered(e)) => Err(UpError::Unreachable(e)),
         Lack::Failed(F::Unusable(e) | F::Digest(e)) => Err(UpError::Unusable(e)),
@@ -234,7 +231,7 @@ impl Asker {
 
     /// What the registry answers `req`. That it has nothing there, as
     /// it says it ([`client::missing`]: an unknown code, an anonymous
-    /// refusal), is a 404; another error is its status. A HEAD's error
+    /// refusal), is a 404; another error a failure. A HEAD's error
     /// has no body to say which: the GET's is read for it (a HEAD that
     /// is answered asks for no body).
     async fn ask(&self, req: UpRequest) -> Result<UpResponse, UpError> {

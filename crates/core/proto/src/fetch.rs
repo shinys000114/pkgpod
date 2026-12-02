@@ -338,6 +338,10 @@ pub enum UpError {
     /// What it answered cannot be used: a token reply (an OCI
     /// registry's) with no token, or larger than is read.
     Unusable(String),
+    /// An error of this status, in words of the upstream's own client
+    /// (an OCI registry's, which reads what its error says): a status
+    /// answered that is not that it has nothing there.
+    Answered(u16, String),
 }
 
 impl UpError {
@@ -347,6 +351,7 @@ impl UpError {
             UpError::Refused(_) => Failure::Nowhere,
             UpError::Unreachable(_) | UpError::Timeout | UpError::Cut(_) => Failure::Unanswered,
             UpError::Unusable(_) => Failure::Unusable,
+            UpError::Answered(st, _) => Failure::Answered(*st),
         }
     }
 }
@@ -357,7 +362,8 @@ impl std::fmt::Display for UpError {
             UpError::Refused(why)
             | UpError::Unreachable(why)
             | UpError::Cut(why)
-            | UpError::Unusable(why) => f.write_str(why),
+            | UpError::Unusable(why)
+            | UpError::Answered(_, why) => f.write_str(why),
             UpError::Timeout => f.write_str("no answer in time"),
         }
     }
@@ -495,8 +501,8 @@ mod tests {
     }
 
     /// Refused is told as nothing to ask, an answer that cannot be used
-    /// as such; every other failure as no answer. Their words are their
-    /// own.
+    /// and an error answered as such; every other failure as no answer.
+    /// Their words are their own.
     #[test]
     fn fetch_upstream_errors_as_logged() {
         for (e, kind, words) in [
@@ -520,6 +526,14 @@ mod tests {
                 UpError::Unusable("token: the reply has no token".into()),
                 Failure::Unusable,
                 "token: the reply has no token",
+            ),
+            (
+                UpError::Answered(
+                    401,
+                    "401 Unauthorized: the registry needs credentials".into(),
+                ),
+                Failure::Answered(401),
+                "401 Unauthorized: the registry needs credentials",
             ),
         ] {
             assert_eq!(e.failure(), kind, "{e:?}");
