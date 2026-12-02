@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Groups: members, consent, leaving, member names, listings and
-//! refusals.
+//! Groups: members, consent, leaving, member names and listings. A
+//! group's write refusals are
+//! rights::write_to_a_proxy_or_group_asks_to_log_in_then_says_it_is_read_only.
 
 use pkgpod_deb::testutil::have;
 use reqwest::Method;
@@ -290,19 +291,22 @@ fn group_members_added_are_refused_as_the_admin_may_see_them() {
     }
     let members = || g_setting(&s, "members");
     // Not there; there and not readable by u: of the group's format, of
-    // another, a group. One answer, but for the name.
-    let (st, nosuch) = patch_g(&s, U, json!({"members": ["a", "nosuch"]}));
-    let nosuch = nosuch.to_string();
+    // another, a group. One answer, status and text, but for the name.
+    let added = |m: &str| {
+        let r = reqwest::blocking::Client::new()
+            .patch(format!("{}/api/v1/repos/g", s.api))
+            .basic_auth("u", Some("u-password"))
+            .json(&json!({"settings": {"members": ["a", m]}}))
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let (st, nosuch) = added("nosuch");
     assert_eq!(st, 404, "{nosuch}");
     assert!(nosuch.contains("no repository nosuch"), "{nosuch}");
     assert!(!nosuch.contains("public"), "{nosuch}");
     for m in ["p", "n", "hg"] {
-        let (st, v) = patch_g(&s, U, json!({"members": ["a", m]}));
-        assert_eq!(
-            (st, v.to_string()),
-            (404, nosuch.replace("nosuch", m)),
-            "{m}"
-        );
+        assert_eq!(added(m), (404, nosuch.replace("nosuch", m)), "{m}");
     }
     // What u may read is said what it is.
     let refused = "adding acme needs admin on it: it is not public";
