@@ -204,26 +204,28 @@ syncs, imports, webhooks, OIDC issuers' keys) goes out held to what it
 may reach. An address someone other than a server admin set (a proxy's
 upstream or a mirror's source a repository admin set, an import a
 writer started) reaches public addresses and what the server's
-`upstream_allow` lists (host names, `*.suffix`, networks, addresses),
-and is refused as it is set (403) when its host is, or resolves only
-to, another; one a server admin set may be on an internal network (the
-loopback, private networks), on its own host only: the URLs a proxy's
-documents name and the hosts redirects go to are held to public reach.
-A cloud metadata service is reached only where `upstream_allow` lists
-its own address. A name is checked by the addresses it resolves to as
-each connection is made; redirects stop after five and never go from
-https to http. Whether a server admin set an address is kept with it
-(`address_trusted` in `repo show --json`): saved again as it is, it
-keeps its trust, and a server admin trusts one as it is with `repo set
---trust-address` (the API's `trust_address: true`). `HTTP_PROXY`,
-`HTTPS_PROXY` and `ALL_PROXY` are never used: the server setting
-`egress_proxy` sends every HTTP fetch through a proxy, and what a fetch
-may reach is then checked by its host name alone. rsync is run against
-the address checked, with no environment but `PATH`. Addresses are read
-once, as they are set, and kept in a normal form, which `repo show`
-gives back; `admin import` reads a dump's again, takes nothing in when
-it refuses one (naming each), and prints the repositories whose address
-is on an internal network that `upstream_allow` does not list.
+`upstream_allow` lists (host names, `*.suffix`, networks, addresses): a
+proxy's upstream or a mirror's source whose host is, or resolves only
+to, another is refused as it is set (403), and such an import fails
+before anything is fetched. One a server admin set may be on an
+internal network (the loopback, private networks), on its own host
+only: the URLs a proxy's documents name and the hosts redirects go to
+are held to public reach. A cloud metadata service is reached only
+where `upstream_allow` lists its own address. A name is checked by the
+addresses it resolves to as each connection is made; redirects stop
+after five and never go from https to http. Whether a server admin set
+an address is kept with it (`address_trusted` in `repo show --json`):
+saved again as it is, it keeps its trust, and a server admin trusts one
+as it is with `repo set --trust-address` (the API's `trust_address:
+true`). `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` are never used: the
+server setting `egress_proxy` sends every HTTP fetch through a proxy,
+and what a fetch may reach is then checked by its host name alone.
+rsync is run against the address checked, with no environment but
+`PATH`. Addresses are read once, as they are set, and kept in a normal
+form, which `repo show` gives back; `admin import` reads a dump's
+again, takes nothing in when it refuses one (naming each), and prints
+the repositories whose address is on an internal network that
+`upstream_allow` does not list.
 
 The API and the CLI:
 
