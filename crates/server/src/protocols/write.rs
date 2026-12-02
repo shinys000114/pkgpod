@@ -3,9 +3,10 @@
 //! What a request writes through ([`Writer`]): the one place the
 //! versions a request makes in its repository pass, the formats' that
 //! may be a group's deploy member (npm, PyPI, cargo, and the tree's
-//! uploads of Maven, files and Go). A write made through a group to its
-//! deploy member is guarded there ([`pkgpod_engine::Via`]), and says so
-//! in its version's summary, which its audit row and webhooks carry.
+//! uploads of Maven, files and Go) and the API's uploads. A write made
+//! through a group to its deploy member is guarded there
+//! ([`pkgpod_engine::Via`]), and says so in its version's summary, which
+//! its audit row and webhooks carry.
 
 use std::sync::Arc;
 

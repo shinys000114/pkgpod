@@ -1943,13 +1943,17 @@ pub(crate) async fn upload(
     }
     // The files of one request are one upload: a source package comes
     // with its parts, and several packages make one version, of the
-    // repository found above, not one made again under its name since.
+    // repository found above, not one made again under its name since,
+    // written as every request's write ([`crate::protocols::writer`]).
+    let app2 = app.clone();
     blocking(&app, move |app| {
-        let out = app.engine.upload_batch(&r, &files, &params, c.name())?;
-        // Files all there already changed nothing: no row.
-        if out.version.is_some() {
-            pkgpod_proto::host::Host::audit_in(app, c.name(), "upload", &r, &out.summary);
-        }
+        app.engine.check_upload(&r, &params)?;
+        let f = app.engine.format(&r.format)?.clone();
+        let w = crate::protocols::writer(&app2, &r, &c, None);
+        let out = w.change(
+            "upload",
+            Box::new(move |cx, e| f.ingest_batch(cx, &files, &params, e)),
+        )?;
         Ok(Json(
             json!([{"summary": out.summary, "version": out.version.map(|v| v.seq)}]),
         ))
