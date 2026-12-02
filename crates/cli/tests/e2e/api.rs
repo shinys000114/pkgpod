@@ -673,6 +673,8 @@ fn openapi_describes_what_the_api_sends() {
     let unchanged = json!({"disabled": false, "admin": null});
     let v = a.ok("patch", "/api/v1/users/dev", Some(unchanged), 200);
     assert_eq!(v["name"], "dev");
+    let v = a.ok("delete", "/api/v1/users/dev/locks", None, 200);
+    assert_eq!((&v["user"], &v["unlocked"]), (&json!("dev"), &json!(0)));
     assert_eq!(len(&a.get("/api/v1/users")), 2);
     let v = a.get("/api/v1/me");
     assert_eq!(
