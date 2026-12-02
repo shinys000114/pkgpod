@@ -14,8 +14,11 @@
 //!   (404); a body past the format's own limit is refused as it comes.
 //!
 //! A request refused before anything takes its body in has the body read
-//! off and dropped first, up to 16 MiB, so that a client still sending it
-//! gets the refusal on a connection it may keep ([`drained`]).
+//! off and dropped first, up to 16 MiB and for a few seconds at most, so
+//! that a client still sending it gets the refusal on a connection it
+//! may keep ([`drained`]); so has what is left of one refused as it came,
+//! whoever refused it, here or on the management listener
+//! ([`drain_refused`]).
 
 pub mod badge;
 pub mod group;
@@ -57,6 +60,9 @@ pub fn router(app: Arc<App>) -> Router {
         // NuGet's, Swift's, helm's and Galaxy's are held to their limit
         // by pkgpod_proto::form.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_UPLOAD as usize))
+        // Whoever refused a request, the format or the registry too:
+        // what is left of its body is read off first.
+        .layer(axum::middleware::from_fn(drain_refused))
         .with_state(app)
 }
 
@@ -291,54 +297,107 @@ pub(crate) fn resolve_links_at(
 
 /// Answers `r` to `req`, refused before anything read its body: what
 /// the client sends with it is read (and dropped) first, up to
-/// [`DRAIN_BODY`]. A refusal sent while the client is still uploading
-/// closes the connection under it: the client reports a reset instead
-/// of the refusal's reason, and a connection it would keep is lost. A
-/// larger body (by its Content-Length, or as it comes) is read no
-/// further, nor one whose client waits to be asked for it (`Expect:
-/// 100-continue`: it is answered at once, not asked): `r` then says the
-/// connection closes after it. A body that cannot be read is answered
-/// as before (its connection is closed too).
-pub(crate) async fn drained(req: Request, mut r: Response) -> Response {
-    if !drain(req).await {
+/// [`DRAIN_BODY`] and for [`DRAIN_TIME`] at most. A refusal sent while
+/// the client is still uploading closes the connection under it: the
+/// client reports a reset instead of the refusal's reason, and a
+/// connection it would keep is lost. A larger body (by its
+/// Content-Length, or as it comes), one still coming after
+/// [`DRAIN_TIME`], is read no further, nor one whose client waits to be
+/// asked for it (`Expect: 100-continue`: it is answered at once, not
+/// asked): `r` then says the connection closes after it. A body that
+/// cannot be read is answered as before (its connection is closed too).
+pub(crate) async fn drained(req: Request, r: Response) -> Response {
+    let asks = asks(req.headers());
+    rest_drained(asks, req.into_body(), 0, r).await
+}
+
+/// [`drained`], of what is left of a body of which `read` bytes were
+/// read already (they count toward [`DRAIN_BODY`]); `asks`, whether its
+/// client still waits to be asked for it.
+async fn rest_drained(asks: bool, body: Body, read: u64, mut r: Response) -> Response {
+    if !drain(asks, body, read).await {
         r.headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     r
 }
 
-/// Reads (and drops) `req`'s body for [`drained`]: whether it was read,
-/// to its end or to where it could not be read; not where it is larger
-/// than [`DRAIN_BODY`] or its client waits to be asked for it.
-async fn drain(req: Request) -> bool {
+/// Whether a request's client waits to be asked for its body.
+fn asks(h: &HeaderMap) -> bool {
+    h.get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+}
+
+/// Reads (and drops) the rest of a body of which `read` bytes were read,
+/// for [`drained`]: whether it was read, to its end or to where it could
+/// not be read; not where it is larger than [`DRAIN_BODY`] in all, still
+/// comes after [`DRAIN_TIME`], or its client waits to be asked for it.
+async fn drain(asks: bool, body: Body, read: u64) -> bool {
     use axum::body::HttpBody;
-    let asks = req
-        .headers()
-        .get(header::EXPECT)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
-    let body = req.into_body();
     if body.is_end_stream() {
         return true;
     }
-    if asks || body.size_hint().lower() > DRAIN_BODY {
+    if asks || read.saturating_add(body.size_hint().lower()) > DRAIN_BODY {
         return false;
     }
-    let mut chunks = body.into_data_stream();
-    let mut read = 0u64;
-    while let Some(chunk) = chunks.next().await {
-        let Ok(chunk) = chunk else {
-            return true;
-        };
-        read += chunk.len() as u64;
-        if read > DRAIN_BODY {
-            return false;
+    let rest = async move {
+        let mut read = read;
+        let mut chunks = body.into_data_stream();
+        while let Some(chunk) = chunks.next().await {
+            let Ok(chunk) = chunk else {
+                return true;
+            };
+            read += chunk.len() as u64;
+            if read > DRAIN_BODY {
+                return false;
+            }
         }
-    }
-    true
+        true
+    };
+    tokio::time::timeout(DRAIN_TIME, rest)
+        .await
+        .unwrap_or(false)
 }
 
 /// The most of a refused request's body read before answering.
 const DRAIN_BODY: u64 = 16 << 20;
+/// The longest a refused request's body is read before answering, in
+/// all: a client that sends it slowly holds the connection no longer (an
+/// anonymous caller at a private repository is answered then, where it
+/// was at once before bodies were read off).
+const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Serves `req` with `next`, then reads off what is left of its body
+/// if the answer refuses it (a 4xx or 5xx) and does not already say the
+/// connection closes, as [`drained`] does (the bytes its handler read
+/// count toward [`DRAIN_BODY`]): whoever answered, a format's protocol,
+/// the registry (its own refusals, and the server's 404 when the
+/// repository a name went to is gone), a body refused past its limit as
+/// it came, the management listener. Not if the handler still holds
+/// the body (a task of its own reads it).
+pub(crate) async fn drain_refused(req: Request, next: axum::middleware::Next) -> Response {
+    use axum::body::HttpBody;
+    if req.body().is_end_stream() {
+        return next.run(req).await;
+    }
+    let asks = asks(req.headers());
+    let (parts, body) = req.into_parts();
+    let (body, lent) = pkgpod_proto::body::lend(pkgpod_proto::body::boxed(body));
+    let r = next.run(Request::from_parts(parts, Body::new(body))).await;
+    let refused = r.status().is_client_error() || r.status().is_server_error();
+    let closes = r
+        .headers()
+        .get(header::CONNECTION)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"close"));
+    if !refused || closes {
+        return r;
+    }
+    let Some(left) = lent.left() else {
+        return r;
+    };
+    // Asked for, its client was told to send it.
+    rest_drained(asks && !left.asked, Body::new(left.body), left.read, r).await
+}
 
 pub(crate) fn status(s: StatusCode) -> Response {
     (s, s.canonical_reason().unwrap_or("")).into_response()
@@ -3763,5 +3822,117 @@ mod tests {
             }
         }
         assert!(bound > 10, "{bound} rows recorded through audit_in");
+    }
+
+    /// A body of one byte, then nothing more, ever: a client that sends
+    /// slowly.
+    fn slow_body() -> Body {
+        let first = futures_util::stream::iter([Ok::<_, std::io::Error>(
+            axum::body::Bytes::from_static(b"x"),
+        )]);
+        Body::from_stream(first.chain(futures_util::stream::pending()))
+    }
+
+    /// A refused body that comes slowly is read off for a few seconds at
+    /// most: then the refusal is answered, saying the connection closes.
+    #[tokio::test(start_paused = true)]
+    async fn drain_a_slow_body_for_a_few_seconds_at_most() {
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri("/f/b.bin")
+            .body(slow_body())
+            .unwrap();
+        let t = tokio::time::Instant::now();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            drained(req, status(StatusCode::UNAUTHORIZED)),
+        )
+        .await
+        .expect("answered while the body still comes");
+        assert!(
+            t.elapsed() <= std::time::Duration::from_secs(10),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(r.headers().get(header::CONNECTION).unwrap(), "close");
+    }
+
+    /// A body refused past a limit, as it came, is read no further once
+    /// 16 MiB of it were: the answer says the connection closes (the
+    /// client still sends what is not read), where it said nothing and
+    /// the connection was closed under the client. A tree PUT past its
+    /// format's limit, and `npm audit`'s query past its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drain_none_past_a_limit_and_say_the_connection_closes() {
+        use base64::Engine;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        app.auth.create_user("dev", "dev-password", false).unwrap();
+        for (name, format, settings) in [
+            ("cr", "cran", json!({})),
+            ("js", "npm", json!({"public": true})),
+        ] {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: format.into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings,
+            };
+            app.engine.create_repo(n, "test").unwrap();
+        }
+        app.auth.grant("cr", "user:dev", Role::Write).unwrap();
+        let dev = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("dev:dev-password")
+        );
+        let cran = app.registry.put_max("cran");
+        for (case, method, path, auth, past, want) in [
+            (
+                "a tree PUT past cran's limit",
+                Method::PUT,
+                "/cr/src/contrib/hello_1.0.0.tar.gz",
+                Some(dev.as_str()),
+                cran + 1,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "npm audit's query past its limit",
+                Method::POST,
+                "/js/-/npm/v1/security/audits/quick",
+                None,
+                (16 << 20) + 1,
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            // Past the limit in one chunk (of zeroed pages, never
+            // touched), then one that never comes.
+            let first = axum::body::Bytes::from(vec![0u8; past as usize]);
+            let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(first)])
+                .chain(futures_util::stream::pending());
+            let mut req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "localhost");
+            if let Some(a) = auth {
+                req = req.header(header::AUTHORIZATION, a);
+            }
+            let req = req.body(Body::from_stream(chunks)).unwrap();
+            let r = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                router(app.clone()).oneshot(req),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: no answer"))
+            .unwrap();
+            assert_eq!(r.status(), want, "{case}");
+            assert_eq!(
+                r.headers()
+                    .get(header::CONNECTION)
+                    .and_then(|v| v.to_str().ok()),
+                Some("close"),
+                "{case}"
+            );
+        }
     }
 }

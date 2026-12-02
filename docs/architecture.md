@@ -289,12 +289,17 @@ formats keep for themselves (`_inputs`) are `Value` entries and answer
 Writes from a browser on another origin are refused. A request the
 serving dispatch refuses before anything takes its body in (by its
 rights, its method, a label, no repository) has the body read off and
-dropped first, up to 16 MiB, so that a client still sending it gets
-the refusal rather than a reset and keeps its connection
-(`serving::drained`); a larger body, or one whose client waits to be
-asked for it (`Expect: 100-continue`), is not read, and the refusal
-says `Connection: close`. Downloads served
-whole are counted by package, version and day (`serving/stats.rs`).
+dropped first, up to 16 MiB and for five seconds at most, so that a
+client still sending it gets the refusal rather than a reset and keeps
+its connection (`serving::drained`); a larger body, one still coming
+after that, or one whose client waits to be asked for it (`Expect:
+100-continue`), is not read further, and the refusal says `Connection:
+close`. What any other refusal leaves of a body is read off alike, on
+the serving listeners and the management one, whoever refused it (the
+registry, a format past its body limit, the API), the bytes read
+before counting toward the 16 MiB (`serving::drain_refused`).
+Downloads served whole are counted by package, version and day
+(`serving/stats.rs`).
 `serving::cache_control` gives each served path its `Cache-Control`:
 indexes and pool files `no-cache` (revalidated by their ETag; a
 replace or a mirror's sync may put other content at a pool name),

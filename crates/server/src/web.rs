@@ -27,5 +27,8 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(axum::middleware::map_response(
             crate::console::security_headers,
         ))
+        // A refused request's body read off first, as on the serving
+        // listeners: a CLI upload with bad credentials gets its 401.
+        .layer(axum::middleware::from_fn(crate::serving::drain_refused))
         .with_state(app)
 }

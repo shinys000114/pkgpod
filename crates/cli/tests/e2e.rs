@@ -27721,6 +27721,278 @@ fn drain_no_more_than_16_mib_of_a_refused_body() {
     }
 }
 
+/// `Authorization: Basic` of `user` and `pw`, as a header line.
+fn basic_field(user: &str, pw: &str) -> String {
+    use base64::Engine as _;
+    let b = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}"));
+    format!("Authorization: Basic {b}\r\n")
+}
+
+/// Sends `method path` with `fields` and `body` on a new connection to
+/// `port`, whole before its answer is read, as a client that uploads
+/// does (a write cut short by a reset shows in what is read), then
+/// `next` (a request with no body) on the same connection: the first
+/// answer's head, and the second answer, if the connection gave one.
+fn refused_then(
+    port: u16,
+    method: &str,
+    path: &str,
+    fields: &str,
+    body: &[u8],
+    next: &str,
+) -> (Option<String>, Option<(String, Vec<u8>)>) {
+    use std::io::Write;
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let _ = c.write_all(
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: t\r\n{fields}Content-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    let _ = c.write_all(body);
+    let Some((head, _)) = answer_on(&mut c) else {
+        return (None, None);
+    };
+    let _ = c.write_all(next.as_bytes());
+    (Some(head), answer_on(&mut c))
+}
+
+/// The registry's own refusals on a name under /v2/ read the refused
+/// body off first, as the server's do: a docker blob PATCH or PUT, or
+/// a manifest PUT, refused by the registry's gate (an anonymous caller,
+/// one without a role, a reader), at an upload no one began, without a
+/// digest, at a name that is no image's or that no repository holds,
+/// by a method not there; a manifest past its 4 MiB has the rest read
+/// off. The client gets the refusal, not a reset, and its connection
+/// answers the next request.
+#[test]
+fn drain_refused_registry_bodies_and_keep_the_connection() {
+    let s = Server::start();
+    for (u, pw) in [
+        ("dev", "dev-password"),
+        ("ro", "ro-password"),
+        ("nobody", "nobody-password"),
+    ] {
+        s.cli_in(&["user", "add", u, "--password-stdin"], pw)
+            .unwrap();
+    }
+    s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
+    s.cli(&["grant", "set", "img", "user:dev", "write"])
+        .unwrap();
+    s.cli(&["grant", "set", "img", "user:ro", "read"]).unwrap();
+    let dev = basic_field("dev", "dev-password");
+    let fields = |who: &str| match who {
+        "anon" => String::new(),
+        "dev" => dev.clone(),
+        "ro" => basic_field("ro", "ro-password"),
+        "nobody" => basic_field("nobody", "nobody-password"),
+        _ => unreachable!(),
+    };
+    let up = "/v2/img/app/blobs/uploads/nosuch";
+    let digest = format!("?digest=sha256:{}", "0".repeat(64));
+    let (mib, five) = (vec![b'x'; 1 << 20], vec![b'x'; 5 << 20]);
+    for (method, path, who, body, want) in [
+        ("PATCH", up.to_string(), "anon", &mib, 401),
+        ("PUT", format!("{up}{digest}"), "anon", &mib, 401),
+        ("PATCH", up.to_string(), "nobody", &mib, 404),
+        ("PATCH", up.to_string(), "ro", &mib, 403),
+        ("PATCH", up.to_string(), "dev", &mib, 404),
+        ("PUT", format!("{up}{digest}"), "dev", &mib, 404),
+        ("PUT", up.to_string(), "dev", &mib, 400),
+        ("PUT", "/v2/img/app/manifests/1.0".into(), "anon", &mib, 401),
+        ("PUT", "/v2/img/App/manifests/1.0".into(), "dev", &mib, 400),
+        (
+            "DELETE",
+            format!("/v2/img/app/blobs/sha256:{}", "0".repeat(64)),
+            "dev",
+            &mib,
+            405,
+        ),
+        ("POST", "/v2/img/app/tags/list".into(), "dev", &mib, 405),
+        (
+            "PATCH",
+            "/v2/none/app/blobs/uploads/x".into(),
+            "anon",
+            &mib,
+            401,
+        ),
+        (
+            "PATCH",
+            "/v2/none/app/blobs/uploads/x".into(),
+            "dev",
+            &mib,
+            404,
+        ),
+        ("PUT", "/v2/img/app/manifests/1.0".into(), "dev", &five, 413),
+    ] {
+        let case = format!("{method} {path} {who}");
+        let next = format!("GET /v2/ HTTP/1.1\r\nHost: t\r\n{dev}Connection: close\r\n\r\n");
+        let (head, next) = refused_then(s.serve_port, method, &path, &fields(who), body, &next);
+        let head = head.unwrap_or_else(|| panic!("{case}: no answer"));
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {want} ")),
+            "{case}: {head}"
+        );
+        assert!(
+            !head
+                .to_ascii_lowercase()
+                .contains("\r\nconnection: close\r\n"),
+            "{case}: {head}"
+        );
+        assert!(
+            next.as_ref()
+                .is_some_and(|(h, b)| h.starts_with("HTTP/1.1 200 ") && b == b"{}"),
+            "{case}: the connection's next request: {:?}",
+            next.map(|(h, _)| h)
+        );
+    }
+}
+
+/// Refusals on the management listener read the refused body off
+/// first: a CLI upload with bad credentials gets its 401 rather than a
+/// reset, and so does one without a login, by one without a role, by a
+/// reader, to no repository, from another site, by a method not there,
+/// to a path nothing has; a JSON body past its limit has the rest read
+/// off. The connection answers the next request.
+#[test]
+fn drain_refused_api_bodies_and_keep_the_connection() {
+    let s = Server::start();
+    for (u, pw) in [
+        ("dev", "dev-password"),
+        ("ro", "ro-password"),
+        ("nobody", "nobody-password"),
+    ] {
+        s.cli_in(&["user", "add", u, "--password-stdin"], pw)
+            .unwrap();
+    }
+    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
+    s.cli(&["grant", "set", "f", "user:dev", "write"]).unwrap();
+    s.cli(&["grant", "set", "f", "user:ro", "read"]).unwrap();
+    let api: u16 = s.api.rsplit(':').next().unwrap().parse().unwrap();
+    let dev = basic_field("dev", "dev-password");
+    let fields = |who: &str| match who {
+        "anon" => String::new(),
+        "dev" => dev.clone(),
+        "ro" => basic_field("ro", "ro-password"),
+        "nobody" => basic_field("nobody", "nobody-password"),
+        "wrong" => basic_field("dev", "not-the-password"),
+        "elsewhere" => format!("{dev}Origin: http://elsewhere.example\r\n"),
+        "json" => format!("{dev}Content-Type: application/json\r\n"),
+        _ => unreachable!(),
+    };
+    let up = "/api/v1/repos/f/upload?filename=b.bin";
+    let (mib, three) = (vec![b'x'; 1 << 20], vec![b'x'; 3 << 20]);
+    for (method, path, who, body, want) in [
+        ("POST", up, "wrong", &mib, 401),
+        ("POST", up, "anon", &mib, 401),
+        ("POST", up, "nobody", &mib, 404),
+        ("POST", up, "ro", &mib, 403),
+        ("POST", up, "elsewhere", &mib, 403),
+        ("POST", "/api/v1/repos/none/upload", "dev", &mib, 404),
+        ("PUT", up, "dev", &mib, 405),
+        ("POST", "/api/v1/nowhere", "dev", &mib, 404),
+        ("POST", "/api/v1/repos", "json", &three, 413),
+    ] {
+        let case = format!("{method} {path} {who}");
+        let next = "GET /api/v1/status HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        let (head, next) = refused_then(api, method, path, &fields(who), body, next);
+        let head = head.unwrap_or_else(|| panic!("{case}: no answer"));
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {want} ")),
+            "{case}: {head}"
+        );
+        assert!(
+            !head
+                .to_ascii_lowercase()
+                .contains("\r\nconnection: close\r\n"),
+            "{case}: {head}"
+        );
+        assert!(
+            next.as_ref()
+                .is_some_and(|(h, _)| h.starts_with("HTTP/1.1 200 ")),
+            "{case}: the connection's next request: {:?}",
+            next.map(|(h, _)| h)
+        );
+    }
+}
+
+/// A refused body sent slowly is read off for a few seconds at most:
+/// then the refusal is answered, says the connection closes, and
+/// closes it. An anonymous caller at a private repository cannot hold
+/// a connection by announcing a body and sending it slowly, where it
+/// got its 401 at once before bodies were read off. So for the server's
+/// refusals, the registry's and the management listener's.
+#[test]
+fn drain_a_slow_refused_body_for_a_few_seconds_only() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let s = Server::start();
+    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
+    s.cli(&["repo", "create", "img", "-f", "oci"]).unwrap();
+    let api: u16 = s.api.rsplit(':').next().unwrap().parse().unwrap();
+    let wrong = basic_field("someone", "not-the-password");
+    for (case, port, request, fields) in [
+        ("a tree PUT", s.serve_port, "PUT /f/b.bin", ""),
+        (
+            "a blob PATCH",
+            s.serve_port,
+            "PATCH /v2/img/app/blobs/uploads/nosuch",
+            "",
+        ),
+        (
+            "an API upload",
+            api,
+            "POST /api/v1/repos/f/upload?filename=b.bin",
+            wrong.as_str(),
+        ),
+    ] {
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        c.write_all(
+            format!(
+                "{request} HTTP/1.1\r\nHost: t\r\n{fields}Content-Length: {}\r\n\r\n",
+                1 << 20
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        // 4 KiB every 100 ms: the whole MiB would take 25 s.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mut w, stop2) = (c.try_clone().unwrap(), stop.clone());
+        let writer = std::thread::spawn(move || {
+            for _ in 0..256 {
+                if stop2.load(Ordering::Relaxed) || w.write_all(&[b'x'; 4096]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let t = Instant::now();
+        let answer = answer_on(&mut c);
+        let took = t.elapsed();
+        let (closed, more) = closed_after(&mut c);
+        stop.store(true, Ordering::Relaxed);
+        let _ = c.shutdown(std::net::Shutdown::Both);
+        writer.join().unwrap();
+        let (head, _) = answer.unwrap_or_else(|| panic!("{case}: no answer in {took:?}"));
+        assert!(head.starts_with("HTTP/1.1 401 "), "{case}: {head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\nconnection: close\r\n"),
+            "{case}: answered after {took:?}: {head}"
+        );
+        assert!(took < Duration::from_secs(15), "{case}: {took:?}");
+        assert!(
+            closed && more.is_empty(),
+            "{case}: the connection stayed open: {:?}",
+            String::from_utf8_lossy(&more)
+        );
+    }
+}
+
 const MINIFORGE_IMAGE: &str = "condaforge/miniforge3:latest";
 const MICROMAMBA_IMAGE: &str = "mambaorg/micromamba:2.3.3";
 
