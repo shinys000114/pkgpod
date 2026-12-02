@@ -449,13 +449,10 @@ fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
     out
 }
 
-/// A version's summary, or the audit row of a change, as caller `c` is
-/// shown it: a promote's names its source
-/// ([`pkgpod_engine::promoted_from`]) only to who may read the source,
-/// as a group's members are named; to others, that it is not shown.
 /// Version `v` as caller `c` is shown it: its summary as
-/// [`shown_summary`] says, who made it to logged-in readers only (an
-/// anonymous reader of a public repository is given "").
+/// [`shown_summary`] says; who made it and where a CI deploy came from
+/// to logged-in readers only (an anonymous reader of a public
+/// repository is given "" and no provenance).
 pub(crate) fn shown_version(app: &App, c: &Caller, v: &mut pkgpod_engine::Version) {
     v.summary = shown_summary(app, c, &v.summary);
     if c.is_anonymous() {
@@ -464,6 +461,10 @@ pub(crate) fn shown_version(app: &App, c: &Caller, v: &mut pkgpod_engine::Versio
     }
 }
 
+/// A version's summary, or the audit row of a change, as caller `c` is
+/// shown it: a promote's names its source
+/// ([`pkgpod_engine::promoted_from`]) only to who may read the source,
+/// as a group's members are named; to others, that it is not shown.
 pub(crate) fn shown_summary(app: &App, c: &Caller, summary: &str) -> String {
     match pkgpod_engine::promoted_from(summary) {
         Some((at, from))
