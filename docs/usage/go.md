@@ -3,7 +3,10 @@
 A Go repository is a module proxy for go (`GOPROXY`): `<module>/@v/list`,
 `.info`, `.mod`, `.zip` and `<module>/@latest`. Modules are uploaded as
 their zip, as `git archive` makes it. A module that is not here is a
-404, so go moves on to the next proxy in `GOPROXY`.
+404, so go moves on to the next proxy in `GOPROXY`. A version list, a
+`.info` and `@latest` are made for each request and asked for again
+each time (`Cache-Control: no-cache`), with an ETag of what is sent: an
+`If-None-Match` that names it is answered 304.
 
 Repositories, versions, labels, tokens and rights are the same for every
 format: see [the common part](README.md). On this page the repository

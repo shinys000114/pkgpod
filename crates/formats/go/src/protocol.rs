@@ -16,7 +16,7 @@ use http::{HeaderValue, Method, StatusCode, header};
 use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{RepoInfo, Version};
 use pkgpod_proto::Need;
-use pkgpod_proto::body::{self, Request, Response};
+use pkgpod_proto::body::{Request, Response};
 use pkgpod_proto::host::Host;
 use pkgpod_proto::route::{Label, Route, Words};
 
@@ -40,18 +40,12 @@ fn not_found() -> Response {
     pkgpod_proto::reply::text(StatusCode::NOT_FOUND, "not found\n")
 }
 
+/// A document made for the request (a version list, a version's
+/// `.info`, `@latest`): asked for again each time, with a strong ETag of
+/// its bytes, an If-None-Match that names it answered 304.
 fn text(req: &Request, ctype: &'static str, body: String) -> Response {
-    let len = body.len();
-    let mut r = Response::new(if req.method() == Method::HEAD {
-        body::empty()
-    } else {
-        body::full(body)
-    });
-    let h = r.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    pkgpod_proto::cache::set(h, pkgpod_proto::cache::Class::Index, StatusCode::OK);
-    r
+    let head = req.method() == Method::HEAD;
+    pkgpod_proto::reply::document(req.headers(), head, ctype, body)
 }
 
 /// Answers a read of `rel` (below the repository, after any label).

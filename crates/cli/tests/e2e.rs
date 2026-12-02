@@ -27414,6 +27414,115 @@ fn go_modules_through_the_proxy() {
     assert!(ok && out.trim() == "example.com/greet v1.1.0", "{out}");
 }
 
+/// What is wrong in the answers at `url`, read by `c`, of a document
+/// made for each request (an index): by GET and HEAD, a 200 of type
+/// `ct` with a strong ETag of its bytes and `Cache-Control: no-cache`
+/// (exactly: `url` is a public repository's, read anonymously); an
+/// If-None-Match that names the ETag (weakly too, or in a list), or `*`,
+/// a 304 with that ETag and Cache-Control and neither a body nor a
+/// Content-Type; another ETag, the document again.
+fn index_etag_wrongs(c: &reqwest::blocking::Client, url: &str, ct: &str) -> Vec<String> {
+    type Said = (u16, Option<String>, Option<String>, Option<String>);
+    let ask = |method: reqwest::Method, inm: Option<&str>| -> (Said, Vec<u8>) {
+        let mut b = c.request(method, url);
+        if let Some(v) = inm {
+            b = b.header("if-none-match", v);
+        }
+        let r = b.send().unwrap();
+        let said = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+        let got = (
+            r.status().as_u16(),
+            said("etag"),
+            said("cache-control"),
+            said("content-type"),
+        );
+        (got, r.bytes().unwrap().to_vec())
+    };
+    let mut wrong = Vec::new();
+    let (got, doc) = ask(reqwest::Method::GET, None);
+    let tag = format!("\"{}\"", pkgpod_deb::hash::hash_bytes(&doc).sha256);
+    let cc = Some("no-cache".to_string());
+    let ok: Said = (200, Some(tag.clone()), cc.clone(), Some(ct.to_string()));
+    if got != ok || doc.is_empty() {
+        wrong.push(format!("GET {url}: {got:?}, {ok:?} expected"));
+        return wrong;
+    }
+    let fresh: Said = (304, Some(tag.clone()), cc, None);
+    let weak = format!("W/{tag}");
+    let listed = format!("\"other\", {tag}");
+    for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+        let get = method == reqwest::Method::GET;
+        let mut asks: Vec<(Option<&str>, &Said, &[u8])> = vec![
+            (None, &ok, if get { &doc } else { &[] }),
+            (Some("\"other\""), &ok, if get { &doc } else { &[] }),
+        ];
+        for inm in [tag.as_str(), &weak, "*", &listed] {
+            asks.push((Some(inm), &fresh, &[]));
+        }
+        for (inm, want, body) in asks {
+            let (got, b) = ask(method.clone(), inm);
+            if got != *want || b != body {
+                wrong.push(format!(
+                    "{method} {url} If-None-Match {inm:?}: {got:?} ({} bytes), {want:?} ({} bytes) expected",
+                    b.len(),
+                    body.len()
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// go's version list, a version's `.info` and `@latest` are made for each
+/// request: an ETag of what is sent, a 304 to an If-None-Match that names
+/// it, asked for again each time.
+#[test]
+fn go_index_etag_revalidates() {
+    if !have("git") {
+        return;
+    }
+    let s = Server::start();
+    s.cli(&[
+        "repo",
+        "create",
+        "gomods",
+        "-f",
+        "go",
+        "-s",
+        "visibility=public",
+    ])
+    .unwrap();
+    let tok = s
+        .cli(&["token", "create", "ci", "--repos", "gomods", "--write"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let c = reqwest::blocking::Client::new();
+    let src = s.dir.path().join("gosrc");
+    for v in ["v1.0.0", "v1.1.0"] {
+        let r = c
+            .put(s.url("/gomods/upload"))
+            .basic_auth("token", Some(&tok))
+            .body(go_module_zip(&src, "example.com/hello", v, v))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201);
+    }
+    let mut wrong = Vec::new();
+    for (path, ct) in [
+        ("example.com/hello/@v/list", "text/plain; charset=utf-8"),
+        ("example.com/hello/@v/v1.0.0.info", "application/json"),
+        ("example.com/hello/@latest", "application/json"),
+    ] {
+        wrong.extend(index_etag_wrongs(
+            &c,
+            &s.url(&format!("/gomods/{path}")),
+            ct,
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Whether docker has `image` (asked of images built here when missing:
 /// never fails for it).
 fn image_here(image: &str) -> bool {
