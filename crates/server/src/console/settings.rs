@@ -666,6 +666,7 @@ pub(crate) async fn settings_save(
         Json(api::PatchReq {
             settings,
             trust_address: false,
+            release: false,
         }),
     )
     .await
@@ -722,6 +723,7 @@ pub(crate) async fn repo_delete(
     }
     let q = api::DeleteQ {
         remove_tree: (form_get(&form, "remove_tree") == "on").then(|| "1".into()),
+        release: None,
     };
     match api::repo_delete(State(app), v.who(), Path(repo), Query(q)).await {
         Ok(_) => {
@@ -800,6 +802,7 @@ mod tests {
                 Json(api::PatchReq {
                     settings: json!({"layout": {}}),
                     trust_address: false,
+                    release: false,
                 }),
             )
         };

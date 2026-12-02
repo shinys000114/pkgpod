@@ -1544,3 +1544,101 @@ fn names_a_hosted_repository_keeps_every_name_it_held() {
     assert_eq!(r.status().as_u16(), 200, "{}", r.text().unwrap());
     assert_eq!(names_of(&s, "crates"), names_from(&["hello_world"], ""));
 }
+
+/// A member a group leaves, taken out by a change of the group's
+/// settings or deleted, leaves the names it held with the group, under
+/// the group's name with its own as their origin; `--release` (the
+/// API's `release`) leaves none. A delete takes the member out of every
+/// group that lists it, each group's Activity saying so. `--release` is
+/// a change of a group's members only.
+#[test]
+fn names_a_member_leaving_a_group_leaves_its_names_with_it() {
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create js1 -f npm
+         repo create js2 -f npm
+         repo create js3 -f npm
+         repo create g -f npm -k group -s members=js1,js2,js3
+         repo create g2 -f npm -k group -s members=js2",
+    );
+    let w = cli_token(&s, "w --repos js1,js2,js3 --write");
+    npm_publish(&s, &w, "js1", "hello");
+    npm_publish(&s, &w, "js2", "@acme/tools");
+    npm_publish(&s, &w, "js3", "acme");
+    let members = |g: &str| s.json(&["repo", "show", g])["settings"]["members"].clone();
+    cli_ok(&s, "repo set g members=js2,js3");
+    assert_eq!(names_of(&s, "g"), names_from(&["hello"], "js1"));
+    assert_eq!(names_of(&s, "js1"), names_from(&["hello"], ""));
+    cli_ok(&s, "repo set g members=js2 --release");
+    assert_eq!(members("g"), json!(["js2"]));
+    assert_eq!(names_of(&s, "g"), names_from(&["hello"], "js1"));
+    let audited = audited_rows(&s, "g", "repo settings");
+    let released = "; the names of members taken out released";
+    assert!(audited.iter().any(|d| d.ends_with(released)), "{audited:?}");
+    // Deleted, js2 leaves both groups, each holding its name.
+    cli_ok(&s, "repo delete js2 -y");
+    assert_eq!((members("g"), members("g2")), (json!([]), json!([])));
+    let mut kept = names_from(&["@acme/tools"], "js2");
+    kept.extend(names_from(&["hello"], "js1"));
+    assert_eq!(names_of(&s, "g"), kept);
+    assert_eq!(names_of(&s, "g2"), names_from(&["@acme/tools"], "js2"));
+    // Deleted with --release, js3 leaves its group none.
+    cli_ok(&s, "repo set g members=js3");
+    cli_ok(&s, "repo delete js3 --release -y");
+    assert_eq!(members("g"), json!([]));
+    assert_eq!(names_of(&s, "g"), kept);
+    let audited = audited_rows(&s, "g", "repo settings");
+    for d in [
+        "member js2 deleted",
+        "member js3 deleted; its names released",
+    ] {
+        assert!(audited.iter().any(|a| a == d), "{d}: {audited:?}");
+    }
+    // The group's Activity names the member deleted, released or not.
+    let pw = admin_password(&s);
+    let page = ConsoleUser::login(&s, "admin", &pw).page("/r/g/activity");
+    assert!(
+        page.contains("member js3 deleted; its names released"),
+        "{page}"
+    );
+    // Of a repository that is not a group, refused.
+    let (st, v, _) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/repos/js1",
+        As::User("admin", &pw),
+        json!({"settings": {}, "release": true}),
+    );
+    assert_eq!(st, 400, "{v}");
+    assert_eq!(v["field"], "release", "{v}");
+    let err = cli_fails(&s, "repo set js1 description=x --release");
+    assert!(err.contains("only a group's members leave it"), "{err}");
+}
+
+/// What a group holds of a member that leaves it is the group's: a
+/// member's admin who takes it out of a group whose admin they are not
+/// may not release its names, and the group is kept as it was.
+#[test]
+fn names_a_members_admin_may_not_release_them() {
+    let (s, _) = group_leave_server(&["lea"]);
+    cli_ok(&s, "grant set acme user:lea admin");
+    let lea = As::User("lea", "lea-password");
+    let body = json!({"settings": {"members": ["hello"]}, "release": true});
+    let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/g", lea, body);
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(
+        v["error"],
+        "releasing the names a member held is for g's admins"
+    );
+    assert_eq!(
+        g_setting(&s, "members"),
+        json!(["hello", "secret", "acme", "tools"])
+    );
+    let (st, v) = patch_g(&s, lea, json!({"members": ["hello"]}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(
+        g_setting(&s, "members"),
+        json!(["hello", "secret", "tools"])
+    );
+}

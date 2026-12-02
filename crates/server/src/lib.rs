@@ -592,20 +592,34 @@ impl App {
     /// after. A drop that fails is logged: the next making of the name
     /// does it. A tree removed is set aside at once and removed once
     /// repositories may be made and deleted again: none waits for a
-    /// removal of terabytes. The engine takes it out of every group
-    /// that lists it as it deletes it, each group keeping the names it
-    /// held; each group's "repo settings" audit row says so.
+    /// removal of terabytes. Each group that listed it keeps the names
+    /// it held ([`App::delete_repo_leaving`]).
     pub fn delete_repo(&self, repo: &str, actor: &str, remove_tree: bool) -> Result<()> {
-        self.delete_repo_then(repo, actor, remove_tree, remove_set_aside)
+        self.delete_repo_leaving(repo, actor, remove_tree, Leave::Keep)
     }
 
-    /// [`App::delete_repo`], whose `remove` removes the trees set aside
-    /// in a storage's trees directory.
+    /// [`App::delete_repo`], each group that listed `repo` keeping what
+    /// `leave` says of it: the names it held, or none (`--release`).
+    /// The engine takes it out of its groups as it deletes it; each
+    /// group's "repo settings" audit row says so.
+    pub fn delete_repo_leaving(
+        &self,
+        repo: &str,
+        actor: &str,
+        remove_tree: bool,
+        leave: Leave,
+    ) -> Result<()> {
+        self.delete_repo_then(repo, actor, remove_tree, leave, remove_set_aside)
+    }
+
+    /// [`App::delete_repo_leaving`], whose `remove` removes the trees
+    /// set aside in a storage's trees directory.
     fn delete_repo_then(
         &self,
         repo: &str,
         actor: &str,
         remove_tree: bool,
+        leave: Leave,
         remove: impl FnOnce(&Path),
     ) -> Result<()> {
         let trees = {
@@ -620,9 +634,15 @@ impl App {
             let r = self.engine.repo(repo)?;
             // Its jobs go with it; their logs after it.
             let jobs = jobs::ids_of(self, r.id).unwrap_or_default();
-            for g in self.engine.delete_repo(repo)? {
-                self.auth
-                    .audit_repo(actor, "repo settings", g.id, &g.name, &member_deleted(repo));
+            let left = self.engine.delete_repo_leaving(repo, leave)?;
+            for g in &left {
+                self.auth.audit_repo(
+                    actor,
+                    "repo settings",
+                    g.id,
+                    &g.name,
+                    &member_deleted(repo, leave),
+                );
             }
             // Its fetches stop, and nothing of them is left for one made
             // again under its id.
@@ -701,8 +721,9 @@ impl App {
     /// Takes `repo` out of every group that lists it.
     fn leave_groups(&self, repo: &str, actor: &str) -> Result<()> {
         for g in self.engine.leave_groups(repo, Leave::Keep)? {
+            let detail = member_deleted(repo, Leave::Keep);
             self.auth
-                .audit_repo(actor, "repo settings", g.id, &g.name, &member_deleted(repo));
+                .audit_repo(actor, "repo settings", g.id, &g.name, &detail);
         }
         Ok(())
     }
@@ -811,15 +832,24 @@ fn set_aside(name: &str) -> bool {
         })
 }
 
+/// What a [`member_deleted`] detail says after the member when the
+/// group kept none of the names it held.
+const RELEASED: &str = "; its names released";
+
 /// The detail of a group's "repo settings" audit row that says member
-/// `repo` was taken out as it was deleted.
-fn member_deleted(repo: &str) -> String {
-    format!("member {repo} deleted")
+/// `repo` was taken out as it was deleted, leaving the group what
+/// `leave` says.
+fn member_deleted(repo: &str, leave: Leave) -> String {
+    match leave {
+        Leave::Keep => format!("member {repo} deleted"),
+        Leave::Release => format!("member {repo} deleted{RELEASED}"),
+    }
 }
 
 /// The member a [`member_deleted`] detail names.
 pub(crate) fn deleted_member(detail: &str) -> Option<&str> {
-    detail.strip_prefix("member ")?.strip_suffix(" deleted")
+    let d = detail.strip_suffix(RELEASED).unwrap_or(detail);
+    d.strip_prefix("member ")?.strip_suffix(" deleted")
 }
 
 /// Runs the server until SIGINT or SIGTERM: the management listener, the
@@ -1636,6 +1666,7 @@ mod tests {
         let req = api::PatchReq {
             settings: json!({"visibility": "public"}),
             trust_address: false,
+            release: false,
         };
         let write = api::repo_patch(
             State(app.clone()),
@@ -1701,6 +1732,7 @@ mod tests {
             Json(api::PatchReq {
                 settings: json!({ "members": list }),
                 trust_address: false,
+                release: false,
             }),
         )
     }
@@ -1855,7 +1887,7 @@ mod tests {
                 .collect()
         };
         let mut ran = false;
-        app.delete_repo_then("m", "test", true, |trees| {
+        app.delete_repo_then("m", "test", true, Leave::Keep, |trees| {
             let (tx, rx) = mpsc::channel();
             let a = app.clone();
             std::thread::spawn(move || {
@@ -2040,5 +2072,23 @@ mod tests {
                 "m"
             ]
         );
+    }
+
+    /// A group's row of a member deleted names the member, with or
+    /// without its names released, so the Activity tab shows it to
+    /// those who see it alone; another row names none.
+    #[test]
+    fn names_a_deleted_members_row_names_it_released_or_not() {
+        for leave in [Leave::Keep, Leave::Release] {
+            let d = member_deleted("hello", leave);
+            assert_eq!(deleted_member(&d), Some("hello"), "{d}");
+        }
+        assert_eq!(
+            member_deleted("hello", Leave::Release),
+            "member hello deleted; its names released"
+        );
+        for d in ["{\"members\": []}", "member hello", "hello deleted"] {
+            assert_eq!(deleted_member(d), None, "{d}");
+        }
     }
 }

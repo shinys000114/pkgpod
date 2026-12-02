@@ -31,7 +31,7 @@ use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use pkgpod_engine::tree::Entry;
-use pkgpod_engine::{Kind, NewRepo, Outcome, Plan, RepoInfo, Trust, Upload};
+use pkgpod_engine::{Kind, Leave, NewRepo, Outcome, Plan, RepoInfo, Trust, Upload};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -1130,6 +1130,10 @@ pub(crate) struct PatchReq {
     /// it is (a mirror's source, a proxy's upstream), whoever set it.
     #[serde(default)]
     pub(crate) trust_address: bool,
+    /// A group's admin takes members out without the group keeping the
+    /// names they held ([`Leave::Release`]).
+    #[serde(default)]
+    pub(crate) release: bool,
 }
 
 fn no_settings() -> Value {
@@ -1178,17 +1182,34 @@ pub(crate) fn patch_held(
         Err(e) => {
             let (g, settings) =
                 crate::serving::group::leaving(app, c, repo, &req.settings).ok_or(e)?;
+            // What a group holds of a member that leaves it is the
+            // group's: its admins release it, not the member's.
+            if req.release {
+                return Err(Error::Forbidden(format!(
+                    "releasing the names a member held is for {repo}'s admins"
+                )));
+            }
             let trust_address = req.trust_address;
             (
                 g,
                 PatchReq {
                     settings,
                     trust_address,
+                    release: false,
                 },
                 true,
             )
         }
     };
+    if req.release && r0.kind != Kind::Group {
+        return Err(Error::field(
+            "release",
+            format!(
+                "release: {repo} is a {} repository: only a group's members leave it",
+                r0.kind.as_str()
+            ),
+        ));
+    }
     // Where it fetches from, if anywhere.
     let address = crate::serving::address_setting(r0.kind);
     if req.trust_address {
@@ -1272,7 +1293,14 @@ pub(crate) fn patch_held(
     let was_trusted = app.engine.addr_trusted(r0.id)?;
     #[cfg(test)]
     app.before_settings_write(repo);
-    let mut r = app.engine.update_settings_as(repo, &req.settings, trust)?;
+    let leave = if req.release {
+        Leave::Release
+    } else {
+        Leave::Keep
+    };
+    let mut r = app
+        .engine
+        .update_settings_leaving(repo, &req.settings, trust, leave)?;
     // Settings may change what is published (Release fields, key);
     // a republish that fails takes the change back.
     if r.kind.versioned() && r.settings != r0.settings {
@@ -1305,6 +1333,10 @@ pub(crate) fn patch_held(
                 "; address no longer trusted"
             });
         }
+        let now = r.setting_list("members");
+        if req.release && r0.setting_list("members").iter().any(|m| !now.contains(m)) {
+            detail.push_str("; the names of members taken out released");
+        }
         app.auth.audit(c.name(), "repo settings", repo, &detail);
     }
     // One who left a group it may not read is told no more of it.
@@ -1325,6 +1357,10 @@ pub(crate) struct DeleteQ {
     /// Also delete a mirror's received tree.
     #[serde(default)]
     pub(crate) remove_tree: Option<String>,
+    /// The groups that list it keep none of the names it held
+    /// ([`Leave::Release`]).
+    #[serde(default)]
+    pub(crate) release: Option<String>,
 }
 
 pub(crate) async fn repo_delete(
@@ -1334,9 +1370,15 @@ pub(crate) async fn repo_delete(
     Query(q): Query<DeleteQ>,
 ) -> Result<StatusCode> {
     app.require_admin(&c)?;
-    let remove_tree = matches!(q.remove_tree.as_deref(), Some("1" | "true" | "yes"));
+    let yes = |v: &Option<String>| matches!(v.as_deref(), Some("1" | "true" | "yes"));
+    let remove_tree = yes(&q.remove_tree);
+    let leave = if yes(&q.release) {
+        Leave::Release
+    } else {
+        Leave::Keep
+    };
     blocking(&app, move |app| {
-        app.delete_repo(&repo, c.name(), remove_tree)?;
+        app.delete_repo_leaving(&repo, c.name(), remove_tree, leave)?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await

@@ -205,6 +205,23 @@ nothing changed, or another setting given, even as it is. A token
 limited to some repositories (`--repos`) leaves only a group it names
 too.
 
+A hosted npm, pypi, cargo, go, maven or OCI repository records every
+package name it has held, from the first version that has it, by the
+key its clients take it by: an npm package's name with its scope, a
+pypi project's PEP 503 name (`Hello_World` is `hello-world`), a
+crate's name lower-case with `-` as `_`, a go module's escaped path, a
+maven `groupId:artifactId`, an image's name. A package removed, rolled
+back or cleaned up away stays recorded. A member that leaves a group,
+taken out by a change of the group's settings or deleted, leaves the
+names it held with the group: those are the names the group holds for
+its own members. `--release` leaves none: `pkgpod repo set <group>
+members=... --release` (the API's `release: true`, for the group's
+admins; a member's admin who takes it out is refused it with 403), and
+`pkgpod repo delete <name> --release` (`?release=1`) for every group
+that lists it. A delete takes the repository out of every group that
+lists it as it deletes it; the group's Activity says `member <name>
+deleted`, with `; its names released` after `--release`.
+
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless
 pinned). What is pinned stays served where the upstream no longer has
@@ -973,8 +990,8 @@ field, which a token may not send).
 | --- | --- |
 | `repo list`, `repo show <name>` | Repositories you may read; one with its visibility (a group's as it is read too) and settings. |
 | `repo create <name> -f <format> -k <kind> -s key=value ...` | Make a repository (server admins); `--storage` picks a storage. |
-| `repo set <name> key=value ...` | Change settings. |
-| `repo delete <name>` | Delete it with all its versions and its jobs (`--remove-tree`: a mirror's received files too). |
+| `repo set <name> key=value ...` | Change settings (`--release`: a group keeps none of the names of the members taken out). |
+| `repo delete <name>` | Delete it with all its versions and its jobs (`--remove-tree`: a mirror's received files too; `--release`: the groups that list it keep none of the names it held). |
 | `repo republish <name>`, `repo packages <name> [query]`, `repo formats` | Publish again; list packages; every format's kinds, settings by kind and operations. |
 | `repo secret <name> set\|rm\|list` | A proxy's upstream secrets (repository admins); `set` asks for the password or token, or reads it with `--secret-stdin`. |
 | `upload <repo> <files>... -s key=value` | Upload; several files go in one version. |

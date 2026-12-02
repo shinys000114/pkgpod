@@ -209,6 +209,7 @@ pub(crate) async fn schedule_set(
         Json(api::PatchReq {
             settings: json!({ "schedule": expr }),
             trust_address: false,
+            release: false,
         }),
     )
     .await

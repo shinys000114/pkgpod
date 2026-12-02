@@ -56,6 +56,10 @@ pub enum RepoCmd {
         /// internal network (server admin).
         #[arg(long)]
         trust_address: bool,
+        /// Of a group: keep none of the names the members taken out held
+        /// (else the group holds them, as they did).
+        #[arg(long)]
+        release: bool,
     },
     /// Delete a repository.
     Delete {
@@ -63,6 +67,10 @@ pub enum RepoCmd {
         /// Also delete a mirror's received files.
         #[arg(long)]
         remove_tree: bool,
+        /// The groups that list it keep none of the names it held (else
+        /// each holds them, as it did).
+        #[arg(long)]
+        release: bool,
         #[command(flatten)]
         yes: Yes,
     },
@@ -2328,6 +2336,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
             mut settings,
             set,
             trust_address,
+            release,
         } => {
             settings.extend(set);
             if settings.is_empty() && !trust_address {
@@ -2338,6 +2347,9 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
             let mut body = json!({"settings": kv(&settings)?});
             if trust_address {
                 body["trust_address"] = json!(true);
+            }
+            if release {
+                body["release"] = json!(true);
             }
             let v = c.send(
                 Method::PATCH,
@@ -2353,18 +2365,27 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
         RepoCmd::Delete {
             name,
             remove_tree,
+            release,
             yes,
         } => {
             if !yes.yes && !term::confirm(&format!("Delete {name} with all its versions?")) {
                 return Err(CliError::usage("not deleted (use -y to skip the question)"));
             }
+            let mut q: Vec<&str> = Vec::new();
+            if remove_tree {
+                q.push("remove_tree=1");
+            }
+            if release {
+                q.push("release=1");
+            }
+            let q = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
             c.send(
                 Method::DELETE,
-                &format!(
-                    "/api/v1/repos/{}{}",
-                    enc(&name),
-                    if remove_tree { "?remove_tree=1" } else { "" }
-                ),
+                &format!("/api/v1/repos/{}{q}", enc(&name)),
                 &Value::Null,
             )?;
             println!("deleted {name}");

@@ -268,6 +268,7 @@ pub(crate) fn allow_missing(app: &App, c: &Caller, job: &crate::jobs::Job) -> Re
     let req = api::PatchReq {
         settings: json!({ "ignore_missing": list }),
         trust_address: false,
+        release: false,
     };
     // No address changed: none was checked.
     let _ = api::patch_held(app, c, &job.repo, req, &[])?;
@@ -496,6 +497,7 @@ mod tests {
             Json(api::PatchReq {
                 settings: json!({"ignore_missing": ["pool/a.deb"]}),
                 trust_address: false,
+                release: false,
             }),
         );
         let a = app.clone();
