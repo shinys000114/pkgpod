@@ -512,20 +512,6 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     if crate::api::cross_site_write(&method, req.headers(), &host) {
         return drained(req, status(StatusCode::FORBIDDEN)).await;
     }
-    // Checking a password is slow on purpose: off the async threads.
-    let authorized = req.headers().contains_key(header::AUTHORIZATION);
-    // A NuGet API key is a caller's credential as Authorization is: the
-    // answer is the key holder's, and another key's may be another.
-    let keyed = req.headers().contains_key(API_KEY);
-    let caller = if authorized {
-        let (app2, h) = (app.clone(), req.headers().clone());
-        match tokio::task::spawn_blocking(move || basic_caller(&app2, &h, "serving")).await {
-            Ok(Ok(c)) => c,
-            _ => return drained(req, deny(&Caller::anonymous())).await,
-        }
-    } else {
-        Caller::anonymous()
-    };
     // Terraform's and OpenTofu's service discovery, at the host's root:
     // a registry the caller may read, else the path as any other, which
     // then varies on credentials on every host, one with no registry too
@@ -535,6 +521,40 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         && path[0] == ".well-known"
         && path[1] == "terraform.json"
         && matches!(method, Method::GET | Method::HEAD);
+    let badge = path.len() > 3
+        && path[..3]
+            .iter()
+            .zip(crate::serving::badge::PREFIX)
+            .all(|(a, b)| a == b)
+        && matches!(method, Method::GET | Method::HEAD);
+    // Where the path goes when nothing before answers it: a repository
+    // is looked up with the caller, below.
+    let hit = table.route(&host, &path);
+    let reaches = match &hit {
+        Hit::Repo { repo, .. } if !claimed && !badge && !discovery => Some(repo.clone()),
+        _ => None,
+    };
+    // Checking a password is slow on purpose: off the async threads, and
+    // with it the repository the request reaches and the caller's role
+    // on it (queries), in the same call.
+    let authorized = req.headers().contains_key(header::AUTHORIZATION);
+    // A NuGet API key is a caller's credential as Authorization is: the
+    // answer is the key holder's, and another key's may be another.
+    let keyed = req.headers().contains_key(API_KEY);
+    let (caller, found) = if authorized {
+        let (app2, h) = (app.clone(), req.headers().clone());
+        let both = tokio::task::spawn_blocking(move || {
+            let c = basic_caller(&app2, &h, "serving")?;
+            let found = reaches.map(|r| repo_and_role(&app2, &c, &r));
+            Ok::<_, Error>((c, found))
+        });
+        match both.await {
+            Ok(Ok(both)) => both,
+            _ => return drained(req, deny(&Caller::anonymous())).await,
+        }
+    } else {
+        (Caller::anonymous(), None)
+    };
     if discovery
         && let Some((prefix, shared)) =
             crate::protocols::terraform::discovered(&app, &caller, &table, &host).await
@@ -544,13 +564,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         return r;
     }
     // Badges, at every host's root.
-    if path.len() > 3
-        && path[..3]
-            .iter()
-            .zip(crate::serving::badge::PREFIX)
-            .all(|(a, b)| a == b)
-        && matches!(method, Method::GET | Method::HEAD)
-    {
+    if badge {
         let (app2, rest) = (app.clone(), path[3..].to_vec());
         let q = req.uri().query().unwrap_or("").to_string();
         let inm = req
@@ -614,7 +628,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         // the path might take.
         return drained(req, not_allowed("GET, HEAD, PUT")).await;
     }
-    match table.route(&host, &path) {
+    match hit {
         Hit::None => nothing_here(req, authorized, keyed, !discovery).await,
         Hit::Index(list) => {
             // A shared prefix above repositories the caller may read none
@@ -650,15 +664,15 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         } => {
             // The repository, the caller's role on it and whether its
             // answers are the same to every caller, once, off the async
-            // threads (the role is a query).
-            let (app2, c) = (app.clone(), caller.clone());
-            let found = tokio::task::spawn_blocking(move || {
-                let served = app2.served(&repo).ok()?;
-                let vis = visibility(&app2, &served.repo);
-                let role = app2.auth.role(&c, &repo, vis);
-                Some((served, role, vis.is_public()))
-            })
-            .await;
+            // threads (the role is a query): found with the caller where
+            // it logged in.
+            let found = match found {
+                Some(f) => Ok(f),
+                None => {
+                    let (app2, c) = (app.clone(), caller.clone());
+                    tokio::task::spawn_blocking(move || repo_and_role(&app2, &c, &repo)).await
+                }
+            };
             let (served, role, shared) = match found {
                 Ok(Some(found)) => found,
                 Ok(None) => return nothing_here(req, authorized, keyed, !discovery).await,
@@ -681,6 +695,16 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             r
         }
     }
+}
+
+/// Repository `repo` as it is served, caller `c`'s role on it and
+/// whether its answers are the same to every caller (it is public);
+/// None if it is not there.
+fn repo_and_role(app: &App, c: &Caller, repo: &str) -> Option<(crate::Served, Option<Role>, bool)> {
+    let served = app.served(repo).ok()?;
+    let vis = visibility(app, &served.repo);
+    let role = app.auth.role(c, repo, vis);
+    Some((served, role, vis.is_public()))
 }
 
 /// What a path no repository holds answers: 404, kept out of shared

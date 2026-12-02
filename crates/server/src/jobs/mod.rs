@@ -133,12 +133,21 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
 /// The newest jobs, at most `limit`, of the repository of id `repo`
 /// (or of all).
 pub fn list(db: &Db, repo: Option<i64>, limit: usize) -> Result<Vec<Job>> {
+    // A statement each, which SQLite plans with its index.
+    let (q, p) = match repo {
+        Some(r) => (
+            format!("SELECT {COLS} FROM {FROM} WHERE j.repo = ?1 ORDER BY j.id DESC LIMIT ?2"),
+            vec![r, limit as i64],
+        ),
+        None => (
+            format!("SELECT {COLS} FROM {FROM} ORDER BY j.id DESC LIMIT ?1"),
+            vec![limit as i64],
+        ),
+    };
     Ok(db.read(|c| {
-        let mut st = c.prepare(&format!(
-            "SELECT {COLS} FROM {FROM} WHERE ?1 IS NULL OR j.repo = ?1 ORDER BY j.id DESC LIMIT ?2"
-        ))?;
+        let mut st = c.prepare_cached(&q)?;
         let v = st
-            .query_map(params![repo, limit as i64], row)?
+            .query_map(rusqlite::params_from_iter(p), row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok::<_, rusqlite::Error>(v)
     })?)
@@ -162,36 +171,53 @@ pub struct Filter {
 
 /// Jobs as the filter says, newest first.
 pub fn find(db: &Db, f: &Filter, limit: usize) -> Result<Vec<Job>> {
-    fn some(s: &Option<String>) -> Option<&str> {
-        s.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    }
-    let (active, state) = match some(&f.state) {
-        Some("active") => (true, None),
-        s => (false, s),
-    };
+    let (q, p) = find_query(f, limit);
     Ok(db.read(|c| {
-        let mut st = c.prepare(&format!(
-            "SELECT {COLS} FROM {FROM}
-             WHERE (?1 IS NULL OR r.name = ?1) AND (?2 IS NULL OR j.kind = ?2)
-               AND (?3 IS NULL OR j.state = ?3) AND (?4 = 0 OR j.state IN ('queued', 'running'))
-               AND (?5 IS NULL OR j.id < ?5)
-             ORDER BY j.id DESC LIMIT ?6"
-        ))?;
+        let mut st = c.prepare_cached(&q)?;
         let v = st
-            .query_map(
-                params![
-                    some(&f.repo),
-                    some(&f.kind),
-                    state,
-                    active,
-                    f.before,
-                    limit as i64
-                ],
-                row,
-            )?
+            .query_map(rusqlite::params_from_iter(p), row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok::<_, rusqlite::Error>(v)
     })?)
+}
+
+/// [`find`]'s statement and its values: only the conditions the filter
+/// gives, each a fixed fragment with its value bound, so that each set
+/// of them is a statement of its own, which SQLite plans with its
+/// indexes (`jobs_active` for the active ones, say).
+fn find_query(f: &Filter, limit: usize) -> (String, Vec<rusqlite::types::Value>) {
+    fn some(s: &Option<String>) -> Option<&str> {
+        s.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let mut conds: Vec<&str> = Vec::new();
+    let mut p: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(r) = some(&f.repo) {
+        conds.push("r.name = ?");
+        p.push(r.to_string().into());
+    }
+    if let Some(k) = some(&f.kind) {
+        conds.push("j.kind = ?");
+        p.push(k.to_string().into());
+    }
+    match some(&f.state) {
+        Some("active") => conds.push("j.state IN ('queued', 'running')"),
+        Some(s) => {
+            conds.push("j.state = ?");
+            p.push(s.to_string().into());
+        }
+        None => {}
+    }
+    if let Some(b) = f.before {
+        conds.push("j.id < ?");
+        p.push(b.into());
+    }
+    p.push((limit as i64).into());
+    let q = format!(
+        "SELECT {COLS} FROM {FROM}{}{} ORDER BY j.id DESC LIMIT ?",
+        if conds.is_empty() { "" } else { " WHERE " },
+        conds.join(" AND ")
+    );
+    (q, p)
 }
 
 pub fn get(db: &Db, id: i64) -> Result<Job> {
@@ -1425,6 +1451,91 @@ mod tests {
             "test",
         )
         .unwrap()
+    }
+
+    /// How SQLite runs statement `q` (EXPLAIN QUERY PLAN's details).
+    fn plan(db: &Db, q: &str, p: Vec<rusqlite::types::Value>) -> String {
+        db.read(|c| {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {q}"))?;
+            let v: Vec<String> = st
+                .query_map(rusqlite::params_from_iter(p), |r| r.get(3))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok::<_, rusqlite::Error>(v.join("; "))
+        })
+        .unwrap()
+    }
+
+    /// The jobs list takes each filter alone or with others, and each
+    /// set is a statement of its own that the indexes serve (no `?n IS
+    /// NULL OR` SQLite cannot plan with one).
+    #[test]
+    fn find_takes_each_filter_by_an_index() {
+        let (_d, app) = app();
+        let a = made(&app, "acme", Kind::Hosted, json!({}));
+        let h = made(&app, "hello", Kind::Hosted, json!({}));
+        app.db
+            .write(|tx| {
+                for (id, repo, kind, state) in [
+                    (1, a.id, "import", "ok"),
+                    (2, h.id, "sync", "failed"),
+                    (3, a.id, "sync", "queued"),
+                    (4, h.id, "import", "running"),
+                    (5, a.id, "import", "failed"),
+                ] {
+                    tx.execute(
+                        "INSERT INTO jobs (id, repo, kind, state, actor, created)
+                         VALUES (?1, ?2, ?3, ?4, 'test', ?1)",
+                        params![id, repo, kind, state],
+                    )?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let ids = |f: Filter| -> Vec<i64> {
+            find(&app.db, &f, 50)
+                .unwrap()
+                .iter()
+                .map(|j| j.id)
+                .collect()
+        };
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(ids(Filter::default()), [5, 4, 3, 2, 1]);
+        let acme = Filter {
+            repo: s("acme"),
+            ..Filter::default()
+        };
+        assert_eq!(ids(acme.clone()), [5, 3, 1]);
+        let imports = Filter {
+            kind: s("import"),
+            ..acme.clone()
+        };
+        assert_eq!(ids(imports), [5, 1]);
+        let active = Filter {
+            state: s("active"),
+            ..Filter::default()
+        };
+        assert_eq!(ids(active.clone()), [4, 3]);
+        let failed = Filter {
+            state: s(" failed "),
+            before: Some(5),
+            ..Filter::default()
+        };
+        assert_eq!(ids(failed), [2]);
+        let blank = Filter {
+            repo: s(" "),
+            kind: s(""),
+            ..Filter::default()
+        };
+        assert_eq!(ids(blank), [5, 4, 3, 2, 1]);
+        assert_eq!(list(&app.db, Some(h.id), 50).unwrap().len(), 2);
+        assert_eq!(list(&app.db, None, 2).unwrap().len(), 2);
+        // The active ones by their partial index, a repository's by its.
+        let (q, p) = find_query(&active, 50);
+        let how = plan(&app.db, &q, p);
+        assert!(how.contains("jobs_active"), "{how}");
+        let (q, p) = find_query(&acme, 50);
+        let how = plan(&app.db, &q, p);
+        assert!(how.contains("jobs_repo"), "{how}");
     }
 
     /// Waits for every job to end.

@@ -425,26 +425,44 @@ pub fn writer(app: std::sync::Arc<App>) -> tokio::task::JoinHandle<()> {
 /// `limit`); `name` narrows both to one package.
 pub fn report(app: &App, repo: &str, days: i64, name: Option<&str>, limit: usize) -> Result<Value> {
     let since = today() - days.max(1) + 1;
+    // A statement each, all packages' or one's, which SQLite plans with
+    // its index; the name, when there is one, is the last parameter.
+    let one = if name.is_some() { " AND name = ?3" } else { "" };
+    let named = |mut p: Vec<rusqlite::types::Value>| {
+        if let Some(n) = name {
+            p.insert(2, n.to_string().into());
+        }
+        p
+    };
     app.db
         .read(|c| {
-            let mut st = c.prepare_cached(
-                "SELECT day, SUM(n) FROM downloads WHERE repo = ?1 AND day >= ?2
-             AND (?3 IS NULL OR name = ?3) GROUP BY day ORDER BY day",
-            )?;
+            let mut st = c.prepare_cached(&format!(
+                "SELECT day, SUM(n) FROM downloads WHERE repo = ?1 AND day >= ?2{one}
+                 GROUP BY day ORDER BY day"
+            ))?;
+            let p = named(vec![repo.to_string().into(), since.into()]);
             let by_day: HashMap<i64, i64> = st
-                .query_map(params![repo, since, name], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map(rusqlite::params_from_iter(p), |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
                 .collect::<rusqlite::Result<_>>()?;
             let daily: Vec<Value> = (since..=today())
                 .map(|d| json!({"day": day_str(d), "n": by_day.get(&d).copied().unwrap_or(0)}))
                 .collect();
             let total: i64 = by_day.values().sum();
-            let mut st = c.prepare_cached(
+            let lim = if name.is_some() { "?4" } else { "?3" };
+            let mut st = c.prepare_cached(&format!(
                 "SELECT name, version, SUM(n) AS t, MAX(day) FROM downloads
-             WHERE repo = ?1 AND day >= ?2 AND (?3 IS NULL OR name = ?3)
-             GROUP BY name, version ORDER BY t DESC, name, version LIMIT ?4",
-            )?;
+                 WHERE repo = ?1 AND day >= ?2{one}
+                 GROUP BY name, version ORDER BY t DESC, name, version LIMIT {lim}"
+            ))?;
+            let p = named(vec![
+                repo.to_string().into(),
+                since.into(),
+                (limit as i64).into(),
+            ]);
             let packages: Vec<Value> = st
-                .query_map(params![repo, since, name, limit as i64], |r| {
+                .query_map(rusqlite::params_from_iter(p), |r| {
                     Ok(json!({
                         "name": r.get::<_, String>(0)?,
                         "version": r.get::<_, String>(1)?,
@@ -465,13 +483,15 @@ pub fn report(app: &App, repo: &str, days: i64, name: Option<&str>, limit: usize
 /// one package's.
 pub fn total(app: &App, repo: &str, days: i64, name: Option<&str>) -> Result<i64> {
     let since = today() - days.max(1) + 1;
-    Ok(app.db.read(|c| {
-        c.query_row(
-            "SELECT COALESCE(SUM(n), 0) FROM downloads WHERE repo = ?1 AND day >= ?2
-             AND (?3 IS NULL OR name = ?3)",
-            params![repo, since, name],
-            |r| r.get(0),
-        )
+    const SUM: &str = "SELECT COALESCE(SUM(n), 0) FROM downloads WHERE repo = ?1 AND day >= ?2";
+    // A statement each, which SQLite plans with its index.
+    Ok(app.db.read(|c| match name {
+        Some(n) => c
+            .prepare_cached(&format!("{SUM} AND name = ?3"))?
+            .query_row(params![repo, since, n], |r| r.get(0)),
+        None => c
+            .prepare_cached(SUM)?
+            .query_row(params![repo, since], |r| r.get(0)),
     })?)
 }
 
@@ -527,6 +547,52 @@ mod tests {
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .unwrap()
+    }
+
+    /// A repository's report and total, of every package or of one: a
+    /// statement each (no `?n IS NULL OR`), the same numbers.
+    #[test]
+    fn report_and_total_of_all_or_one_package() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let d = today();
+        app.db
+            .write(|tx| {
+                for (day, name, version, n) in [
+                    (d, "hello", "1.0.0", 3),
+                    (d - 1, "hello", "1.0.1", 2),
+                    (d, "acme", "1.0.0", 5),
+                    (d - 40, "acme", "0.9.0", 7),
+                ] {
+                    tx.execute(
+                        "INSERT INTO downloads (repo, day, name, version, n)
+                         VALUES ('hello', ?1, ?2, ?3, ?4)",
+                        params![day, name, version, n],
+                    )?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        assert_eq!(total(&app, "hello", 30, None).unwrap(), 10);
+        assert_eq!(total(&app, "hello", 30, Some("hello")).unwrap(), 5);
+        assert_eq!(total(&app, "hello", 60, Some("acme")).unwrap(), 12);
+        let all = report(&app, "hello", 30, None, 10).unwrap();
+        assert_eq!(all["total"], 10, "{all}");
+        let names: Vec<&str> = all["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["acme", "hello", "hello"]);
+        let one = report(&app, "hello", 30, Some("hello"), 1).unwrap();
+        assert_eq!(one["total"], 5, "{one}");
+        let p = &one["packages"];
+        assert_eq!(p.as_array().unwrap().len(), 1, "{one}");
+        assert_eq!((&p[0]["version"], &p[0]["n"]), (&json!("1.0.0"), &json!(3)));
+        let daily = one["daily"].as_array().unwrap();
+        assert_eq!(daily.len(), 30);
+        assert_eq!(daily[29]["n"], 3);
+        assert_eq!(daily[28]["n"], 2);
     }
 
     /// Counts wait by repository id: a deleted repository's, and one of

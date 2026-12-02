@@ -770,19 +770,20 @@ impl Auth {
         let h = sha(token);
         let t = now();
         type Row = (User, String, String, Option<i64>, i64, Option<i64>, bool);
+        // One statement, kept prepared: it runs for every request a
+        // token makes.
         let found: Option<Row> = self
             .db
             .read(|c| {
-                c.query_row(
+                c.prepare_cached(
                     "SELECT u.id, u.name, u.admin, u.disabled, u.created, t.repos, t.role, t.expires, t.id, t.used,
                             t.kind = 'trust'
                      FROM tokens t JOIN users u ON u.id = t.user WHERE t.hash = ?1",
-                    [&h],
-                    |r| {
-                        let t = (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?);
-                        Ok((row_user(r)?, t.0, t.1, t.2, t.3, t.4, r.get(10)?))
-                    },
-                )
+                )?
+                .query_row([&h], |r| {
+                    let t = (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?);
+                    Ok((row_user(r)?, t.0, t.1, t.2, t.3, t.4, r.get(10)?))
+                })
                 .optional()
             })
             .ok()?;
@@ -827,13 +828,14 @@ impl Auth {
         let (rule, repos, write, expires): (String, String, bool, i64) = self
             .db
             .read(|c| {
-                c.query_row(
+                c.prepare_cached(
                     "SELECT r.name, r.repos, r.write, p.expires FROM publish_tokens p
                      JOIN trust_rules r ON r.id = p.rule
                      WHERE p.hash = ?1 AND p.expires > ?2 AND r.user IS NULL",
-                    params![hash, t],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
+                )?
+                .query_row(params![hash, t], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
                 .optional()
             })
             .ok()??;
@@ -885,14 +887,21 @@ impl Auth {
 
     /// Tokens of a user (or everyone's).
     pub fn tokens(&self, user: Option<&str>) -> Result<Vec<TokenInfo>> {
+        const COLS: &str =
+            "SELECT t.id, u.name, t.name, t.repos, t.role, t.expires, t.created, t.used, t.kind
+             FROM tokens t JOIN users u ON u.id = t.user";
+        // A statement each, which SQLite plans with its index.
+        let (q, p): (String, Vec<&str>) = match user {
+            Some(u) => (
+                format!("{COLS} WHERE u.name = ?1 ORDER BY u.name, t.created"),
+                vec![u],
+            ),
+            None => (format!("{COLS} ORDER BY u.name, t.created"), vec![]),
+        };
         Ok(self.db.read(|c| {
-            let mut st = c.prepare(
-                "SELECT t.id, u.name, t.name, t.repos, t.role, t.expires, t.created, t.used, t.kind
-                 FROM tokens t JOIN users u ON u.id = t.user
-                 WHERE ?1 IS NULL OR u.name = ?1 ORDER BY u.name, t.created",
-            )?;
+            let mut st = c.prepare_cached(&q)?;
             let v = st
-                .query_map([user], |r| {
+                .query_map(rusqlite::params_from_iter(p), |r| {
                     let repos: String = r.get(3)?;
                     let role: String = r.get(4)?;
                     Ok(TokenInfo {
@@ -914,11 +923,12 @@ impl Auth {
 
     /// Deletes a token; `user`, if given, must own it.
     pub fn delete_token(&self, id: i64, user: Option<&str>) -> Result<()> {
-        let n = self.db.write(|tx| {
-            tx.execute(
-                "DELETE FROM tokens WHERE id = ?1 AND (?2 IS NULL OR user = (SELECT id FROM users WHERE name = ?2))",
-                params![id, user],
-            )
+        let n = self.db.write(|tx| match user {
+            Some(u) => tx.execute(
+                "DELETE FROM tokens WHERE id = ?1 AND user = (SELECT id FROM users WHERE name = ?2)",
+                params![id, u],
+            ),
+            None => tx.execute("DELETE FROM tokens WHERE id = ?1", [id]),
         })?;
         if n == 0 {
             return Err(Error::NotFound(format!("no token {id}")));
@@ -1099,17 +1109,26 @@ impl Auth {
     /// Grants on repository `repo` (or `*`: those on every repository;
     /// all, for `None`), each naming its repository (or `*`).
     pub fn grants(&self, repo: Option<&str>) -> Result<Vec<Grant>> {
+        const COLS: &str = "SELECT ifnull(r.name, '*'),
+                    CASE WHEN g.user IS NOT NULL THEN 'user:' || u.name ELSE 'team:' || t.name END,
+                    g.role
+             FROM grants g LEFT JOIN repos r ON r.id = g.repo
+               LEFT JOIN users u ON u.id = g.user LEFT JOIN teams t ON t.id = g.team";
+        // A statement each, which SQLite plans with its index.
+        let (q, p): (String, Vec<&str>) = match repo {
+            Some("*") => (format!("{COLS} WHERE g.repo IS NULL ORDER BY 1, 2"), vec![]),
+            Some(r) => (
+                format!(
+                    "{COLS} WHERE g.repo = (SELECT id FROM repos WHERE name = ?1) ORDER BY 1, 2"
+                ),
+                vec![r],
+            ),
+            None => (format!("{COLS} ORDER BY 1, 2"), vec![]),
+        };
         Ok(self.db.read(|c| {
-            let mut st = c.prepare(
-                "SELECT ifnull(r.name, '*'),
-                        CASE WHEN g.user IS NOT NULL THEN 'user:' || u.name ELSE 'team:' || t.name END,
-                        g.role
-                 FROM grants g LEFT JOIN repos r ON r.id = g.repo
-                   LEFT JOIN users u ON u.id = g.user LEFT JOIN teams t ON t.id = g.team
-                 WHERE ?1 IS NULL OR ifnull(r.name, '*') = ?1 ORDER BY 1, 2",
-            )?;
+            let mut st = c.prepare_cached(&q)?;
             let v = st
-                .query_map([repo], |r| {
+                .query_map(rusqlite::params_from_iter(p), |r| {
                     let role: String = r.get(2)?;
                     Ok(Grant {
                         repo: r.get(0)?,
