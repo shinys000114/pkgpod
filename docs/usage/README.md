@@ -589,7 +589,8 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `visibility` | Visibility | private | all | Who may read it without a grant: `public`, anyone without logging in; `internal`, every user who logs in; `private`, those granted read. The console sets it with a select. |
 | `keep_versions` | Versions to keep | 50 | hosted | Versions kept besides labelled ones and the current one. |
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
-| `members` | Members | none | group | The repositories it reads, in order. |
+| `members` | Members | none | group | The repositories it reads, in order, hosted and mirror ones before proxies (see [Groups](#groups)). |
+| `deploy` | Publishes go to | none | group | Its first member, a hosted one, that what is published through the group goes to (npm, pypi, cargo, maven, go and files groups). |
 | `reserve` | Never from a proxy | none | group | Names (a `*` at the end matches the rest) that never come from a proxy member, published yet or not (see above). |
 | `block` | Blocked | none | group | Names (a `*` at the end matches the rest) no member answers; listings and searches leave them out. |
 | `release` | From a proxy again | none | group | Exact names that come from a proxy member again where no hosted or mirror member has them, though the group holds or reserves them. |
