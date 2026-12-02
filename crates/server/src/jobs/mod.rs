@@ -86,26 +86,46 @@ pub struct Job {
 /// A sync's summary to a caller who is not shown it whole ([`whole_to`]).
 pub const HIDDEN: &str = "its summary and log are shown to those who may sync the mirror";
 
+/// Another job's summary (an import's, a republish's) to an anonymous
+/// caller ([`whole_to`]).
+pub const HIDDEN_ANONYMOUS: &str = "its summary and log are shown to logged-in readers";
+
+/// What a job of `kind`'s summary says to a caller not shown it whole.
+pub fn hidden(kind: &str) -> &'static str {
+    if kind == "sync" {
+        HIDDEN
+    } else {
+        HIDDEN_ANONYMOUS
+    }
+}
+
 /// Whether caller `c` is shown a job of `kind` of repository `r` whole:
 /// its summary, report and log. A sync names the mirror's source, in its
 /// log as it fetches and, failed, in its summary and report (the error,
 /// with the address it could not reach): it is shown whole only to who
-/// sees the source ([`crate::serving::sees_upstream`]). An import's
-/// source is its own, given to be shown to every reader of the
-/// repository ([`import::start`] takes none with a password); its log
-/// names that source, never the address its host resolved to here.
+/// sees the source ([`crate::serving::sees_upstream`]). Another job's
+/// (an import's source, a republish's packages) to logged-in readers:
+/// not to an anonymous reader of a public repository.
 pub(crate) fn whole_to(app: &App, c: &Caller, r: &RepoInfo, kind: &str) -> bool {
-    kind != "sync" || crate::serving::sees_upstream(app, c, r)
+    if kind == "sync" {
+        crate::serving::sees_upstream(app, c, r)
+    } else {
+        !c.is_anonymous()
+    }
 }
 
 impl Job {
     /// This job of repository `r` as caller `c` is shown it: whole, or
-    /// ([`whole_to`]) with [`HIDDEN`] for its summary and no report. Its
-    /// state, times and actor are shown to all who may read `r`.
+    /// ([`whole_to`]) with [`hidden`]'s words for its summary and no
+    /// report. Its state and times are shown to all who may read `r`, who
+    /// started it to logged-in readers (an anonymous one is given "").
     pub(crate) fn shown_to(mut self, app: &App, c: &Caller, r: &RepoInfo) -> Job {
         if !whole_to(app, c, r, &self.kind) {
-            self.summary = HIDDEN.to_string();
+            self.summary = hidden(&self.kind).to_string();
             self.report = Value::Null;
+        }
+        if c.is_anonymous() {
+            self.actor = String::new();
         }
         self
     }
@@ -1046,7 +1066,8 @@ pub(crate) struct Fetching {
     reach: Reach,
     /// Whether the job's log may name the address the source's host
     /// resolved to: a sync's, shown only to who sees its source, does;
-    /// an import's, shown to every reader ([`whole_to`]), does not.
+    /// an import's, shown to every logged-in reader ([`whole_to`]), does
+    /// not.
     shows_address: bool,
 }
 

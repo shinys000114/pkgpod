@@ -279,7 +279,10 @@ fn schemas() -> Value {
                         nullable("integer", "Number of the version it was made from."),
                     ),
                     ("created", integer()),
-                    ("actor", string()),
+                    (
+                        "actor",
+                        text("Who made it; empty to an anonymous caller (logged-in readers only)."),
+                    ),
                     (
                         "summary",
                         text(
@@ -1237,7 +1240,12 @@ fn schemas() -> Value {
                         "state",
                         json!({"type": "string", "enum": ["queued", "running", "ok", "failed", "cancelled", "stopped"]}),
                     ),
-                    ("actor", string()),
+                    (
+                        "actor",
+                        text(
+                            "Who started it; empty to an anonymous caller (logged-in readers only).",
+                        ),
+                    ),
                     (
                         "retry_of",
                         nullable(
@@ -1251,13 +1259,13 @@ fn schemas() -> Value {
                     (
                         "summary",
                         text(
-                            "What it did, or why it failed. A sync's can name the mirror's source: to a caller who may not write the mirror, it says only that it is shown to those who may sync it.",
+                            "What it did, or why it failed. A sync's can name the mirror's source: to a caller who may not write the mirror, it says only that it is shown to those who may sync it. Another job's to an anonymous caller says only that it is shown to logged-in readers.",
                         ),
                     ),
                     (
                         "report",
                         any(
-                            "What the job reports; null: nothing, or a sync's to a caller who may not write the mirror.",
+                            "What the job reports; null: nothing, a sync's to a caller who may not write the mirror, or another job's to an anonymous caller.",
                         ),
                     ),
                 ],
@@ -1274,7 +1282,7 @@ fn schemas() -> Value {
                 object(
                     "",
                     vec![
-                        ("log", text("Whole lines of the job's log, at most 256 KiB: from log_from on, or its end; none of a sync's to a caller who may not write the mirror.")),
+                        ("log", text("Whole lines of the job's log, at most 256 KiB: from log_from on, or its end; none of a sync's to a caller who may not write the mirror, nor of another job's to an anonymous caller.")),
                         ("log_from", text_int("Where in the log (bytes) the text starts.")),
                         ("log_next", text_int("Where it ends: the next part's from.")),
                         ("log_size", text_int("The log's size in bytes.")),
@@ -2047,7 +2055,7 @@ fn ops() -> Vec<Op> {
             .query("from", integer(), "The log from this byte on (to follow it, the last log_next); without, its end.")
             .query("max", integer(), "At most this many bytes of the log (1 to 262144, the default).")
             .reply(200, "The job.", sref("JobDetail")),
-        op("get", "/api/v1/jobs/{id}/log", "job_log", "A job's whole log, as text; a sync's only to those who may write the mirror (403 to others).")
+        op("get", "/api/v1/jobs/{id}/log", "job_log", "A job's whole log, as text; a sync's only to those who may write the mirror (403 to others), another job's to logged-in readers (401 to an anonymous caller, for a sync's too).")
             .reply_as(200, "The log so far.", "text/plain", string()),
         op("post", "/api/v1/jobs/{id}/cancel", "job_cancel", "Stop a running job (write).")
             .empty(202, "Asked to stop (no body)."),

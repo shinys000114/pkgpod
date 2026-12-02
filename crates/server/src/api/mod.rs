@@ -451,6 +451,17 @@ fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
 /// shown it: a promote's names its source
 /// ([`pkgpod_engine::promoted_from`]) only to who may read the source,
 /// as a group's members are named; to others, that it is not shown.
+/// Version `v` as caller `c` is shown it: its summary as
+/// [`shown_summary`] says, who made it to logged-in readers only (an
+/// anonymous reader of a public repository is given "").
+pub(crate) fn shown_version(app: &App, c: &Caller, v: &mut pkgpod_engine::Version) {
+    v.summary = shown_summary(app, c, &v.summary);
+    if c.is_anonymous() {
+        v.actor = String::new();
+        v.provenance = None;
+    }
+}
+
 pub(crate) fn shown_summary(app: &App, c: &Caller, summary: &str) -> String {
     match pkgpod_engine::promoted_from(summary) {
         Some((at, from))
@@ -469,12 +480,6 @@ pub(crate) fn shown_summary(app: &App, c: &Caller, summary: &str) -> String {
 /// Where version `v`'s deploy came from (its CI job's claims), as caller
 /// `c` is shown it: to a caller who logged in, not to an anonymous
 /// reader of a public repository.
-fn shown_provenance(c: &Caller, v: &mut pkgpod_engine::Version) {
-    if c.is_anonymous() {
-        v.provenance = None;
-    }
-}
-
 #[derive(Deserialize, Default)]
 pub struct ApplyQ {
     #[serde(default)]
@@ -1416,8 +1421,7 @@ pub(crate) async fn versions(
         app.repo_for(&c, &repo, Role::Read)?;
         let mut list = app.engine.versions(&repo)?;
         for v in &mut list {
-            v.summary = shown_summary(app, &c, &v.summary);
-            shown_provenance(&c, v);
+            shown_version(app, &c, v);
         }
         Ok(Json(json!(list)))
     })
@@ -1432,8 +1436,7 @@ pub(crate) async fn version(
     blocking(&app, move |app| {
         app.repo_for(&c, &repo, Role::Read)?;
         let mut v = app.engine.resolve(&repo, &seq)?;
-        v.summary = shown_summary(app, &c, &v.summary);
-        shown_provenance(&c, &mut v);
+        shown_version(app, &c, &mut v);
         Ok(Json(json!(v)))
     })
     .await
@@ -3381,6 +3384,9 @@ pub(crate) async fn job_log(State(app): St, Who(c): Who, Path(id): Path<i64>) ->
         let (j, r) = job_for(app, &c, id, Role::Read)?;
         if crate::jobs::whole_to(app, &c, &r, &j.kind) {
             Ok(())
+        } else if c.is_anonymous() {
+            // Another job's log is shown to logged-in readers.
+            Err(Error::Unauthorized)
         } else {
             Err(Error::Forbidden(format!(
                 "job {id}: a sync's log is shown to those who may sync {}",

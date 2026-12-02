@@ -3007,3 +3007,64 @@ fn mirror_schedules_on_one_page() {
     let planned = v["planned"].as_array().unwrap();
     assert_eq!(planned.iter().filter(|p| p["repo"] == "open").count(), 4);
 }
+
+/// D6: who made a version, who started a job, and an import's summary
+/// and log are shown to logged-in readers. An anonymous reader of a
+/// public repository is given none of them by the API, and the console
+/// asks it to log in; a logged-in reader is shown all of them.
+#[test]
+fn d6_actor_and_import_log_shown_to_logged_in_readers() {
+    let s = Server::start();
+    s.add_repo("src files visibility=public");
+    upload_text(&s, "src", "hello.txt", "hello");
+    s.add_repo("copy files visibility=public");
+    s.pkgpod(&format!("import copy {} --wait", s.url("/src/")));
+    s.add_user("rd", &[("copy", "read")]);
+    let id = s.json(&["jobs", "copy"])[0]["id"].as_i64().unwrap();
+    let api = |p: &str| format!("{}/api/v1{p}", s.api);
+    let json_of = |p: &str, auth| -> Value {
+        let (st, body) = get(&api(p), auth);
+        assert_eq!(st, 200, "{p}: {body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let rd = Some(("rd", "rd-password"));
+    let hidden = "its summary and log are shown to logged-in readers";
+
+    // Anonymous: no actor, no import summary, report or log.
+    let versions = json_of("/repos/copy/versions", None);
+    let list = versions.as_array().unwrap();
+    assert_eq!(list.len(), 2, "made, then imported: {versions}");
+    assert!(list.iter().all(|v| v["actor"] == ""), "{versions}");
+    assert_eq!(json_of("/repos/copy/versions/2", None)["actor"], "");
+    let jobs = json_of("/repos/copy/jobs", None);
+    assert_eq!(jobs[0]["kind"], "import", "{jobs}");
+    assert_eq!(jobs[0]["actor"], "", "{jobs}");
+    assert_eq!(jobs[0]["summary"], hidden, "{jobs}");
+    assert!(jobs[0]["report"].is_null(), "{jobs}");
+    let job = json_of(&format!("/jobs/{id}"), None);
+    let shown = (&job["actor"], &job["summary"], &job["log"]);
+    assert_eq!(shown, (&json!(""), &json!(hidden), &json!("")), "{job}");
+    assert_eq!(get(&api(&format!("/jobs/{id}/log")), None).0, 401);
+    for p in ["/r/copy/versions", "/r/copy/jobs", &format!("/jobs/{id}")] {
+        let (_, body) = get(&format!("{}{p}", s.api), None);
+        assert!(body.contains("action=\"/login\""), "{p}: {body}");
+    }
+
+    // A logged-in reader: all of it.
+    let versions = json_of("/repos/copy/versions", rd);
+    assert_eq!(versions[0]["actor"], "admin", "{versions}");
+    assert_eq!(json_of("/repos/copy/versions/2", rd)["actor"], "admin");
+    let jobs = json_of("/repos/copy/jobs", rd);
+    assert_eq!(jobs[0]["actor"], "admin", "{jobs}");
+    let summary = jobs[0]["summary"].as_str().unwrap();
+    assert!(summary.contains("imported"), "{jobs}");
+    let job = json_of(&format!("/jobs/{id}"), rd);
+    assert!(!job["log"].as_str().unwrap().is_empty(), "{job}");
+    let (st, log) = get(&api(&format!("/jobs/{id}/log")), rd);
+    assert_eq!(st, 200, "{log}");
+    let console = Console::login(&s, "rd", "rd-password");
+    let part = console.text("/r/copy/versions");
+    assert!(part.contains(">admin<"), "{part}");
+    let part = console.text("/r/copy/jobs");
+    assert!(part.contains(">admin<") && part.contains(summary), "{part}");
+}

@@ -1051,8 +1051,16 @@ admins), who see its source. Anyone else who may read it, a reader of
 a public one too, is shown a sync's state and times; its summary says
 `its summary and log are shown to those who may sync the mirror`, its
 report is null, `pkgpod job` and `GET /api/v1/jobs/<id>` give none of
-its log and `GET /api/v1/jobs/<id>/log` answers 403. The same holds for
-a mirror's status (`sync.summary`) and the schedules.
+its log and `GET /api/v1/jobs/<id>/log` answers 403 (401 to an
+anonymous caller). The same holds for a mirror's status
+(`sync.summary`) and the schedules.
+
+Who made a version and who started a job, and the summary and log of
+a job other than a sync (an import, a republish), are shown to
+logged-in readers. An anonymous reader of a public repository is
+given an empty `actor`, a summary that says `its summary and log are
+shown to logged-in readers`, a null report and none of the log
+(`/log` answers 401). The console has only logged-in readers.
 
 An **import** takes an upstream's content into a hosted repository as
 one version: an apt archive (deb), a tree (files) or chosen images
@@ -1061,8 +1069,8 @@ import that reads a directory on the server's own disk (`/srv/apt/`,
 `file:///srv/apt/`) is for server admins only, as is a deb mirror
 source there; the directory is read where it is and left as it was.
 An http(s) source, or an OCI import's registry, takes no user or
-password in its address (it is shown in the job's log and the
-version's summary, to every reader): one that holds them is refused
+password in its address (it is shown in the version's summary, to
+every reader, and in the job's log): one that holds them is refused
 before any job is made. The log names the source as it was given,
 never the address its host resolved to on the server (which goes to
 the server's own log). An import fetches as who started it: a server

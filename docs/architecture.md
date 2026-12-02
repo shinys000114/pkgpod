@@ -675,8 +675,12 @@ could not reach. To anyone else, the API's jobs, a mirror's status and
 the schedules give a sync's state and times, `jobs::HIDDEN` for its
 summary and a null report; `GET /api/v1/jobs/<id>` gives none of its
 log, `/log` answers 403, and the console's Sync tab, job page and log
-stream show none of it. What is stored is the same for everyone. An
-import's source is its own, given to be shown to every reader.
+stream show none of it. What is stored is the same for everyone.
+Another job (an import, a republish) is shown whole to logged-in
+readers; to an anonymous one as a sync is to a reader, with
+`jobs::HIDDEN_ANONYMOUS` and `/log` answering 401. Who started a job
+and who made a version (`api::shown_version`) are shown to logged-in
+readers too: an anonymous one is given an empty `actor`.
 
 ## Rights
 
