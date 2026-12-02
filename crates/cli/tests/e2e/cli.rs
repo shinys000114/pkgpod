@@ -371,7 +371,7 @@ fn cli_tables_and_help() {
     s.cli(&["key", "generate", "k", "K <k@example.invalid>"])
         .unwrap();
     let first = |line: &str| cli_ok(&s, line).lines().next().unwrap_or("").to_string();
-    assert_eq!(first("team list"), "NAME  MEMBERS");
+    assert_eq!(first("team list"), "NAME  ADMINS  MEMBERS");
     assert_eq!(first("grant list r"), "SUBJECT  ROLE");
     assert!(first("key list").starts_with("NAME  FINGERPRINT"));
     assert!(first("storage list").starts_with("NAME  PATH"));

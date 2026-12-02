@@ -182,16 +182,47 @@ pub enum UserCmd {
 
 #[derive(Subcommand)]
 pub enum TeamCmd {
-    /// Teams and their members.
+    /// Teams and their members: all (server admins), or yours.
     List,
-    /// Add a team.
-    Add { name: String },
-    /// Delete a team.
+    /// A team's members and what it reaches, its grants (server admins
+    /// and the team's admins).
+    Show { team: String },
+    /// Add a team (server admins).
+    Add {
+        name: String,
+        /// Its first admin, a user there is.
+        #[arg(long)]
+        admin: Option<String>,
+    },
+    /// Delete a team (server admins).
     Delete { name: String },
-    /// Add members.
-    Join { team: String, users: Vec<String> },
-    /// Remove members.
-    Leave { team: String, users: Vec<String> },
+    /// Add users there are as members (server admins and the team's
+    /// admins); one in the team keeps their role.
+    Join {
+        team: String,
+        #[arg(required = true)]
+        users: Vec<String>,
+    },
+    /// Remove members, admins too (the last admin: server admins only).
+    Leave {
+        team: String,
+        #[arg(required = true)]
+        users: Vec<String>,
+    },
+    /// Make users admins of the team, adding them if not in it: they
+    /// add and remove its members and make them admins.
+    Admin {
+        team: String,
+        #[arg(required = true)]
+        users: Vec<String>,
+    },
+    /// Make admins of the team members again (the last admin: server
+    /// admins only).
+    Unadmin {
+        team: String,
+        #[arg(required = true)]
+        users: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -518,6 +549,29 @@ fn table(rows: Vec<Vec<String>>) {
         }
         println!("{}", line.trim_end());
     }
+}
+
+/// The strings of a JSON list (none if it is not one).
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().map(s).collect()
+}
+
+/// `m` of each of `users` in team `team`'s `list` (members, admins).
+fn team_change(
+    c: &Client,
+    m: Method,
+    list: &str,
+    team: &str,
+    users: &[String],
+) -> Result<(), CliError> {
+    for u in users {
+        c.send(
+            m.clone(),
+            &format!("/api/v1/teams/{}/{list}/{}", enc(team), enc(u)),
+            &Value::Null,
+        )?;
+    }
+    Ok(())
 }
 
 fn s(v: &Value) -> String {
@@ -971,21 +1025,42 @@ pub fn run(
             TeamCmd::List => {
                 let v = c.get("/api/v1/teams")?;
                 x.print(&v, |v| {
-                    let mut rows = vec![vec!["NAME".into(), "MEMBERS".into()]];
+                    let mut rows = vec![vec!["NAME".into(), "ADMINS".into(), "MEMBERS".into()]];
                     for t in v.as_array().into_iter().flatten() {
-                        let m: Vec<String> = t["members"]
-                            .as_array()
+                        let admins = strs(&t["admins"]);
+                        let others: Vec<String> = strs(&t["members"])
                             .into_iter()
-                            .flatten()
-                            .map(s)
+                            .filter(|m| !admins.contains(m))
                             .collect();
-                        rows.push(vec![s(&t["name"]), m.join(" ")]);
+                        rows.push(vec![s(&t["name"]), admins.join(" "), others.join(" ")]);
                     }
                     table(rows);
                 });
             }
-            TeamCmd::Add { name } => {
-                c.post("/api/v1/teams", &json!({"name": name}))?;
+            TeamCmd::Show { team } => {
+                let v = c.get(&format!("/api/v1/teams/{}", enc(&team)))?;
+                x.print(&v, |v| {
+                    let admins = strs(&v["admins"]);
+                    let mut rows = vec![vec!["MEMBER".into(), "ROLE".into()]];
+                    for m in strs(&v["members"]) {
+                        let role = if admins.contains(&m) {
+                            "admin"
+                        } else {
+                            "member"
+                        };
+                        rows.push(vec![m, role.into()]);
+                    }
+                    table(rows);
+                    println!();
+                    let mut rows = vec![vec!["REPOSITORY".into(), "ROLE".into()]];
+                    for g in v["grants"].as_array().into_iter().flatten() {
+                        rows.push(vec![s(&g["repo"]), s(&g["role"])]);
+                    }
+                    table(rows);
+                });
+            }
+            TeamCmd::Add { name, admin } => {
+                c.post("/api/v1/teams", &json!({"name": name, "admin": admin}))?;
             }
             TeamCmd::Delete { name } => {
                 c.send(
@@ -994,23 +1069,13 @@ pub fn run(
                     &Value::Null,
                 )?;
             }
-            TeamCmd::Join { team, users } => {
-                for u in users {
-                    c.send(
-                        Method::PUT,
-                        &format!("/api/v1/teams/{}/members/{}", enc(&team), enc(&u)),
-                        &Value::Null,
-                    )?;
-                }
-            }
+            TeamCmd::Join { team, users } => team_change(c, Method::PUT, "members", &team, &users)?,
             TeamCmd::Leave { team, users } => {
-                for u in users {
-                    c.send(
-                        Method::DELETE,
-                        &format!("/api/v1/teams/{}/members/{}", enc(&team), enc(&u)),
-                        &Value::Null,
-                    )?;
-                }
+                team_change(c, Method::DELETE, "members", &team, &users)?
+            }
+            TeamCmd::Admin { team, users } => team_change(c, Method::PUT, "admins", &team, &users)?,
+            TeamCmd::Unadmin { team, users } => {
+                team_change(c, Method::DELETE, "admins", &team, &users)?
             }
         },
         Cmd::Grant(g) => match g {
