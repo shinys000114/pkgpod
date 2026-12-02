@@ -387,15 +387,18 @@ A mirror (deb, rpm, arch, apk or files) follows an upstream: a sync
 job runs a mirror engine of `pkgpod-mirror` into the repository's
 received tree, `<storage>/trees/<repo>/`, which is served where it
 lies; there are no versions. The `source` setting picks the engine
-(`pkgpod_base::source_kind` reads it): `rsync://` or `host::module`
-for rsync, `http(s)://` for the HTTP engines (apt archives by their
-Release files and dnf repositories by `repomd.xml`, signatures checked
-against the `keyring` if one is set; Arch and Alpine repositories by
-their databases and indexes, whose signatures their clients check;
-plain trees by their directory listings). Indexes are switched in only
-after the files they name are in place, so a failed run leaves the old
-state. A deb mirror with `resign` serves its Release files signed with
-the server's key instead of the upstream's (`jobs/resign.rs`).
+by the kind of address it is (`pkgpod_base::addr::Address`, kept in
+its normal form): `rsync://` or `host::module` for rsync, run against
+the address the Egress checked; `http(s)://` for the HTTP engines (apt
+archives by their Release files and dnf repositories by `repomd.xml`,
+signatures checked against the `keyring` if one is set; Arch and
+Alpine repositories by their databases and indexes, whose signatures
+their clients check; plain trees by their directory listings), which
+for deb also read a directory on the server. Indexes are switched in
+only after the files they name are in place, so a failed run leaves
+the old state. A deb mirror with `resign` serves its Release files
+signed with the server's key instead of the upstream's
+(`jobs/resign.rs`).
 Packages of a deb mirror can be promoted into a hosted repository
 (`jobs/promote.rs`).
 
