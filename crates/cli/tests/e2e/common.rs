@@ -1721,13 +1721,14 @@ pub(crate) struct Browser<'a> {
     pub(crate) s: &'a Server,
     pub(crate) c: reqwest::blocking::Client,
     pub(crate) sid: String,
+    pub(crate) csrf: String,
 }
 
 impl<'a> Browser<'a> {
     /// A session of `user`, made an admin with `password`.
     pub(crate) fn admin(s: &'a Server, user: &str, password: &str) -> Browser<'a> {
-        let (c, sid, _) = console_session(s, user, password);
-        Browser { s, c, sid }
+        let (c, sid, csrf) = console_session(s, user, password);
+        Browser { s, c, sid, csrf }
     }
 
     /// A GET of the console's `path`, with the session's cookie.
@@ -1740,6 +1741,20 @@ impl<'a> Browser<'a> {
     /// The console's page at `path`.
     pub(crate) fn page(&self, path: &str) -> String {
         self.get(path).send().unwrap().text().unwrap()
+    }
+
+    /// A form posted to `path`: whether the page is refreshed, and the
+    /// answer.
+    pub(crate) fn post(&self, path: &str, form: &[(&str, &str)]) -> (bool, String) {
+        let r = self
+            .c
+            .post(format!("{}{path}", self.s.api))
+            .header("cookie", format!("pkgpod_session={}", self.sid))
+            .header("x-csrf-token", &self.csrf)
+            .form(form)
+            .send()
+            .unwrap();
+        (r.headers().contains_key("hx-refresh"), r.text().unwrap())
     }
 }
 

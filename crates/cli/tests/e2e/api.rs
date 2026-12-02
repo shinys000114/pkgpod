@@ -7,6 +7,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use pkgpod_deb::testutil::{build_deb, have};
+use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -18,46 +19,31 @@ use crate::common::*;
 /// jobs page back; a proxy forgets what its old upstream gave.
 #[test]
 fn changes_that_would_break_something() {
-    use reqwest::Method;
     let s = Server::start();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let admin = As::User("admin", pw.trim());
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
     let get_as = |p: &str| call(&s, Method::GET, p, admin, Value::Null);
-    let audited = |target: &str, action: &str| -> Vec<String> {
-        get_as("/api/v1/audit")
-            .1
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|r| r["target"] == target && r["action"] == action)
-            .map(|r| r["detail"].as_str().unwrap().to_string())
-            .collect()
-    };
 
     // Taken back (its republish failed: no key to sign with), or with
     // nothing changed: not audited.
-    s.cli(&["repo", "create", "unsigned", "-s", "sign=false"])
-        .unwrap();
+    s.mkrepo("unsigned -s sign=false");
     s.cli(&["op", "unsigned", "dist-set", "name=x", "-y"])
         .unwrap();
     assert!(s.cli(&["repo", "set", "unsigned", "sign=true"]).is_err());
-    s.cli(&["repo", "set", "unsigned", "description=D"])
-        .unwrap();
-    s.cli(&["repo", "set", "unsigned", "description=D"])
-        .unwrap();
-    let a = audited("unsigned", "repo settings");
+    for _ in 0..2 {
+        s.cli(&["repo", "set", "unsigned", "description=D"])
+            .unwrap();
+    }
+    let a = audited_rows(&s, "unsigned", "repo settings");
     assert_eq!(a.len(), 1, "{a:?}");
     assert!(a[0].contains("description"), "{a:?}");
 
     // A key is not replaced by a key of the same name unless asked; one
     // whose secret key file is gone is imported again.
     let fpr = |name: &str| {
-        s.json(&["key", "list"])
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|k| k["name"] == name)
-            .map(|k| k["fingerprint"].as_str().unwrap().to_string())
+        let keys = s.json(&["key", "list"]);
+        let key = keys.as_array().unwrap().iter().find(|k| k["name"] == name);
+        key.map(|k| k["fingerprint"].as_str().unwrap().to_string())
     };
     s.cli(&["key", "generate", "main", "A <a@example.invalid>"])
         .unwrap();
@@ -78,135 +64,93 @@ fn changes_that_would_break_something() {
     assert_eq!(fpr("main").as_deref(), Some(other.fpr.as_str()));
     std::fs::remove_file(s.dir.path().join("data/keys/main.asc")).unwrap();
     s.cli(&["key", "import", "main", file]).unwrap();
-    s.cli(&[
-        "key",
-        "generate",
-        "main",
-        "C <c@example.invalid>",
-        "--replace",
-    ])
-    .unwrap();
+    let uid = "C <c@example.invalid>";
+    s.cli(&["key", "generate", "main", uid, "--replace"])
+        .unwrap();
     assert_ne!(fpr("main").as_deref(), Some(other.fpr.as_str()));
 
     // A key a repository names, or the default a signing repository
     // relies on, is deleted only when forced.
     s.cli(&["key", "generate", "second", "S <s@example.invalid>"])
         .unwrap();
-    s.cli(&["repo", "create", "named", "-s", "key=second"])
-        .unwrap();
+    s.mkrepo("named -s key=second");
     let e = s.cli(&["key", "delete", "second"]).unwrap_err();
-    assert!(
-        e.starts_with("exit status: 3") && e.contains("named"),
-        "{e}"
-    );
+    let refused = e.starts_with("exit status: 3") && e.contains("named");
+    assert!(refused, "{e}");
     s.cli(&["key", "delete", "second", "--force"]).unwrap();
-    s.cli(&["repo", "create", "signs"]).unwrap();
+    s.mkrepo("signs");
     let e = s.cli(&["key", "delete", "main"]).unwrap_err();
-    assert!(
-        e.contains("signs") && !e.contains("unsigned") && !e.contains("named"),
-        "{e}"
-    );
+    let named = e.contains("signs") && !e.contains("unsigned") && !e.contains("named");
+    assert!(named, "{e}");
     assert!(fpr("main").is_some());
 
     // Settings change whole, or not at all.
-    let e = s
-        .cli(&[
-            "settings",
-            "--downloads-days",
-            "5",
-            "--syncs-per-storage",
-            "100",
-        ])
-        .unwrap_err();
+    let both = [
+        "settings",
+        "--downloads-days",
+        "5",
+        "--syncs-per-storage",
+        "100",
+    ];
+    let e = s.cli(&both).unwrap_err();
     assert!(e.contains("syncs_per_storage"), "{e}");
     assert_eq!(s.json(&["settings"])["downloads_days"], 365);
 
     // An address in use: the management listener's, another listener's;
-    // a listener set again where it is, as it is.
+    // a listener set again where it is, as it is; a host name, as the
+    // addresses binding it take.
+    let listener = |name: &str, addr: &str| s.cli(&["listener", "set", name, addr]);
     let mport = s.api.rsplit(':').next().unwrap().to_string();
-    let e = s
-        .cli(&["listener", "set", "extra", &format!("127.0.0.1:{mport}")])
-        .unwrap_err();
+    let e = listener("extra", &format!("127.0.0.1:{mport}")).unwrap_err();
     assert!(e.starts_with("exit status: 3"), "{e}");
     let here = format!("127.0.0.1:{}", s.serve_port);
-    let e = s.cli(&["listener", "set", "extra", &here]).unwrap_err();
-    assert!(e.contains("default"), "{e}");
-    s.cli(&["listener", "set", "default", &here]).unwrap();
-    // A host name, as the addresses binding it takes.
-    let e = s
-        .cli(&["listener", "set", "extra", &format!("localhost:{mport}")])
-        .unwrap_err();
-    assert!(e.contains("management listener"), "{e}");
-    let there = format!("localhost:{}", s.serve_port);
-    let e = s.cli(&["listener", "set", "extra", &there]).unwrap_err();
-    assert!(e.contains("default"), "{e}");
+    listener("default", &here).unwrap();
     let named = format!("localhost:{}", free_port());
-    s.cli(&["listener", "set", "named", &named]).unwrap();
-    let e = s
-        .cli(&[
-            "listener",
-            "set",
-            "extra",
-            &named.replace("localhost", "0.0.0.0"),
-        ])
-        .unwrap_err();
-    assert!(e.contains("named"), "{e}");
+    listener("named", &named).unwrap();
+    for (addr, said) in [
+        (here.clone(), "default"),
+        (format!("localhost:{mport}"), "management listener"),
+        (format!("localhost:{}", s.serve_port), "default"),
+        (named.replace("localhost", "0.0.0.0"), "named"),
+    ] {
+        let e = listener("extra", &addr).unwrap_err();
+        assert!(e.contains(said), "{addr}: {e}");
+    }
     s.cli(&["listener", "delete", "named"]).unwrap();
 
     // Lists cut at their limit say so.
-    s.cli(&["repo", "create", "many", "-f", "files"]).unwrap();
+    s.mkrepo("many -f files");
     for n in ["one", "two", "three"] {
-        let f = s.dir.path().join(format!("{n}.txt"));
-        std::fs::write(&f, n).unwrap();
-        s.cli(&[
-            "upload",
-            "many",
-            f.to_str().unwrap(),
-            "-s",
-            &format!("path=lib/{n}.txt"),
-        ])
-        .unwrap();
+        s.upload_text("many", &format!("lib/{n}.txt"), n);
     }
-    let (st, v, h) = get_as("/api/v1/repos/many/packages?limit=2");
-    assert_eq!((st, v.as_array().map(Vec::len)), (200, Some(2)), "{v}");
-    assert_eq!(h.get("x-pkgpod-more").unwrap(), "true");
-    let (_, v, h) = get_as("/api/v1/repos/many/packages?limit=3");
-    assert_eq!(v.as_array().map(Vec::len), Some(3), "{v}");
-    assert!(h.get("x-pkgpod-more").is_none());
-    let (_, v, h) = get_as("/api/v1/search?q=.txt&limit=2");
-    assert_eq!(v.as_array().map(Vec::len), Some(2), "{v}");
-    assert_eq!(h.get("x-pkgpod-more").unwrap(), "true");
-    let out = s
-        .cli(&["repo", "packages", "many", "--limit", "2"])
-        .unwrap();
-    assert!(out.contains("more"), "{out}");
-    let out = s.cli(&["search", ".txt", "--limit", "2"]).unwrap();
-    assert!(out.contains("more"), "{out}");
-    let out = s.cli(&["search", ".txt"]).unwrap();
-    assert!(!out.contains("more"), "{out}");
+    for (path, n, more) in [
+        ("/api/v1/repos/many/packages?limit=2", 2, true),
+        ("/api/v1/repos/many/packages?limit=3", 3, false),
+        ("/api/v1/search?q=.txt&limit=2", 2, true),
+    ] {
+        let (st, v, h) = get_as(path);
+        let got = (st, v.as_array().map(Vec::len));
+        assert_eq!(got, (200, Some(n)), "{path}: {v}");
+        let said = h.get("x-pkgpod-more").map(|v| v.to_str().unwrap());
+        assert_eq!(said, more.then_some("true"), "{path}");
+    }
+    for (args, more) in [
+        (&["repo", "packages", "many", "--limit", "2"][..], true),
+        (&["search", ".txt", "--limit", "2"], true),
+        (&["search", ".txt"], false),
+    ] {
+        let out = s.cli(args).unwrap();
+        assert_eq!(out.contains("more"), more, "{args:?}: {out}");
+    }
 
     // Jobs: paged back, by a state and kind that are checked.
-    s.cli(&[
-        "repo",
-        "create",
-        "mir",
-        "-k",
-        "mirror",
-        "-s",
-        "source=http://127.0.0.1:9/",
-        "-s",
-        "dists=x",
-    ])
-    .unwrap();
+    s.mkrepo("mir -k mirror -s source=http://127.0.0.1:9/ -s dists=x");
     for _ in 0..2 {
         assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
     }
     let ids = |v: &Value| -> Vec<i64> {
-        v.as_array()
-            .unwrap()
-            .iter()
-            .map(|j| j["id"].as_i64().unwrap())
-            .collect()
+        let jobs = v.as_array().unwrap().iter();
+        jobs.map(|j| j["id"].as_i64().unwrap()).collect()
     };
     let all = ids(&s.json(&["jobs", "mir"]));
     assert_eq!(all.len(), 2, "{all:?}");
@@ -229,50 +173,22 @@ fn changes_that_would_break_something() {
 
     // A proxy whose upstream changes forgets what the old one gave.
     for (r, text) in [("up1", "one"), ("up2", "two")] {
-        s.cli(&[
-            "repo",
-            "create",
-            r,
-            "-f",
-            "files",
-            "-s",
-            "visibility=public",
-        ])
-        .unwrap();
+        s.mkrepo(&format!("{r} -f files -s visibility=public"));
         for name in ["a.txt", "b.txt"] {
-            let f = s.dir.path().join(format!("{r}-{name}"));
-            std::fs::write(&f, text).unwrap();
-            s.cli(&[
-                "upload",
-                r,
-                f.to_str().unwrap(),
-                "-s",
-                &format!("path={name}"),
-            ])
-            .unwrap();
+            s.upload_text(r, name, text);
         }
     }
-    s.cli(&[
-        "repo",
-        "create",
-        "p",
-        "-f",
-        "files",
-        "-k",
-        "proxy",
-        "-s",
-        &format!("upstream={}", s.url("/up1/")),
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    let up1 = s.url("/up1/");
+    s.mkrepo(&format!(
+        "p -f files -k proxy -s upstream={up1} -s visibility=public"
+    ));
     assert_eq!(get(&s.url("/p/a.txt"), None).1, "one");
     assert_eq!(get(&s.url("/p/b.txt"), None).1, "one");
     let (_, v, _) = get_as("/api/v1/repos/p/cache?limit=1");
     assert_eq!(v["rows"].as_array().map(Vec::len), Some(1), "{v}");
     assert_eq!(v["more"], true, "{v}");
-    s.cli(&["repo", "set", "p", &format!("upstream={}", s.url("/up2/"))])
-        .unwrap();
+    let up2 = format!("upstream={}", s.url("/up2/"));
+    s.cli(&["repo", "set", "p", &up2]).unwrap();
     assert_eq!(get(&s.url("/p/a.txt"), None).1, "two");
 }
 
@@ -282,21 +198,11 @@ fn changes_that_would_break_something() {
 /// number in a settings form.
 #[test]
 fn inputs_that_mean_nothing_are_refused() {
-    use reqwest::Method;
     let s = Server::start();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let admin = As::User("admin", pw.trim());
-    s.cli(&[
-        "repo",
-        "create",
-        "pub",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&["repo", "create", "priv", "-f", "files"]).unwrap();
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
+    s.mkrepo("pub -f files -s visibility=public");
+    s.mkrepo("priv -f files");
     s.cli_in(
         &["user", "add", "eve", "--password-stdin"],
         "eve-password-1",
@@ -327,28 +233,21 @@ fn inputs_that_mean_nothing_are_refused() {
     let (st, v, _) = mk(eve, json!({"name": "t", "repos": ["pub"]}));
     assert_eq!(st, 201, "{v}");
     assert!(s.cli(&["token", "create", "x", "--repos", "nope"]).is_err());
-    let names: Vec<Value> = s
-        .json(&["token", "list", "--all"])
+    let tokens = s.json(&["token", "list", "--all"]);
+    let names: Vec<&Value> = tokens
         .as_array()
         .unwrap()
         .iter()
-        .map(|t| t["name"].clone())
+        .map(|t| &t["name"])
         .collect();
-    assert!(!names.contains(&json!("x")), "{names:?}");
+    assert!(!names.contains(&&json!("x")), "{names:?}");
     // No lines of the log.
     let (st, v, _) = call(&s, Method::GET, "/api/v1/logs?limit=0", admin, Value::Null);
     assert_eq!(st, 400, "{v}");
     assert!(s.cli(&["logs", "-n", "0"]).is_err());
     assert!(s.cli(&["logs", "-n", "1", "--level", "trace"]).is_ok());
     // The console's number fields take no negative number.
-    let (c, sid, _) = console_session(&s, "ad", "ad-password-1");
-    let page = c
-        .get(format!("{}/r/pub/settings", s.api))
-        .header("cookie", format!("pkgpod_session={sid}"))
-        .send()
-        .unwrap()
-        .text()
-        .unwrap();
+    let page = Browser::admin(&s, "ad", "ad-password-1").page("/r/pub/settings");
     let field = page
         .split("<input type=\"number\" name=\"keep_versions\"")
         .nth(1)
@@ -360,24 +259,21 @@ fn inputs_that_mean_nothing_are_refused() {
 /// A settings change that republishes answers with the version it made.
 #[test]
 fn a_settings_change_answers_with_its_version() {
-    use reqwest::Method;
     let s = Server::start();
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let admin = As::User("admin", pw.trim());
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
     // A Release field: published, so the change is a version.
-    s.cli(&["repo", "create", "d", "-s", "sign=false"]).unwrap();
+    s.mkrepo("d -s sign=false");
     s.cli(&["op", "d", "dist-set", "name=x", "-y"]).unwrap();
-    let get = || call(&s, Method::GET, "/api/v1/repos/d", admin, Value::Null).1;
-    let before = get()["version"].as_i64().unwrap();
-    let (st, v, _) = call(
-        &s,
-        Method::PATCH,
-        "/api/v1/repos/d",
-        admin,
-        json!({"settings": {"origin": "Us"}}),
-    );
+    let version = || {
+        let v = call(&s, Method::GET, "/api/v1/repos/d", admin, Value::Null).1;
+        v["version"].as_i64().unwrap()
+    };
+    let before = version();
+    let origin = json!({"settings": {"origin": "Us"}});
+    let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/d", admin, origin);
     assert_eq!(st, 200, "{v}");
-    let after = get()["version"].as_i64().unwrap();
+    let after = version();
     assert!(after > before, "{before} {after}");
     assert_eq!(v["version"], json!(after), "{v}");
 }
@@ -398,21 +294,43 @@ impl Checked<'_> {
     }
 
     fn anon(&self, m: &str, path: &str) -> reqwest::blocking::RequestBuilder {
-        let m = reqwest::Method::from_bytes(m.to_uppercase().as_bytes()).unwrap();
+        let m = Method::from_bytes(m.to_uppercase().as_bytes()).unwrap();
         self.c.request(m, format!("{}{path}", self.s.api))
     }
 
-    /// Sends `r` (method `m` on the path template `tmpl`); checks the
-    /// reply against what the document says for its status.
-    fn check(&self, m: &str, tmpl: &str, r: reqwest::blocking::RequestBuilder) -> (u16, Value) {
-        let r = r.send().unwrap();
+    /// The documented path template that `path` is of: of those it
+    /// matches, the one with the most fixed segments.
+    fn template(&self, path: &str) -> String {
+        let segs: Vec<&str> = path.split('/').collect();
+        let fixed = |t: &str| t.split('/').filter(|x| !x.starts_with('{')).count();
+        let matching: Vec<&String> = self.doc["paths"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|t| {
+                let ts: Vec<&str> = t.split('/').collect();
+                let same = |(t, s): (&&str, &&str)| t.starts_with('{') || t == s;
+                ts.len() == segs.len() && ts.iter().zip(&segs).all(same)
+            })
+            .collect();
+        let most = matching.iter().map(|t| fixed(t)).max();
+        let best: Vec<_> = matching.iter().filter(|t| Some(fixed(t)) == most).collect();
+        assert_eq!(best.len(), 1, "{path} is documented once: {matching:?}");
+        best[0].to_string()
+    }
+
+    /// Sends `r`; checks the reply against what the document says for
+    /// its method, path and status.
+    fn check(&self, r: reqwest::blocking::RequestBuilder) -> (u16, Value) {
+        let r = r.build().unwrap();
+        let m = r.method().as_str().to_lowercase();
+        let tmpl = self.template(r.url().path());
+        let r = self.c.execute(r).unwrap();
         let st = r.status().as_u16();
-        let ct = r
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
+        let ct = r.headers().get("content-type");
+        let ct = ct
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
         let text = r.text().unwrap();
         let at = format!("{m} {tmpl} -> {st}");
         let op = self
@@ -431,9 +349,7 @@ impl Checked<'_> {
         if let Some(p) = resp["$ref"].as_str() {
             resp = self.doc.pointer(&p[1..]).expect("response $ref");
         }
-        self.seen
-            .borrow_mut()
-            .insert((m.to_string(), tmpl.to_string()));
+        self.seen.borrow_mut().insert((m.clone(), tmpl));
         let Some(content) = resp.get("content").and_then(Value::as_object) else {
             assert!(text.is_empty(), "{at}: documented without a body: {text}");
             return (st, Value::Null);
@@ -454,20 +370,24 @@ impl Checked<'_> {
     }
 
     /// As admin, with a JSON body if given; the status must be `want`.
-    fn ok(&self, m: &str, tmpl: &str, path: &str, body: Option<Value>, want: u16) -> Value {
+    fn ok(&self, m: &str, path: &str, body: Option<Value>, want: u16) -> Value {
         let mut r = self.req(m, path);
         if let Some(b) = body {
             r = r.json(&b);
         }
-        let (st, v) = self.check(m, tmpl, r);
+        let (st, v) = self.check(r);
         assert_eq!(st, want, "{m} {path}: {v}");
         v
+    }
+
+    /// A GET as admin, answered 200.
+    fn get(&self, path: &str) -> Value {
+        self.ok("get", path, None, 200)
     }
 }
 
 #[test]
 fn openapi_describes_what_the_api_sends() {
-    use serde_json::json;
     let s = Server::start();
     let c = reqwest::blocking::Client::new();
     let doc: Value = c
@@ -477,10 +397,7 @@ fn openapi_describes_what_the_api_sends() {
         .json()
         .unwrap();
     assert_eq!(doc["openapi"], "3.1.0");
-    let admin = std::fs::read_to_string(s.dir.path().join("data/admin-password"))
-        .unwrap()
-        .trim()
-        .to_string();
+    let admin = admin_password(&s);
     let a = Checked {
         s: &s,
         doc: doc.clone(),
@@ -489,169 +406,95 @@ fn openapi_describes_what_the_api_sends() {
         seen: Default::default(),
     };
     let tools = have("dpkg-deb") && have("gpg");
+    let len = |v: &Value| v.as_array().unwrap().len();
 
-    let (st, _) = a.check(
-        "get",
-        "/api/v1/openapi.json",
-        a.anon("get", "/api/v1/openapi.json"),
-    );
+    let (st, _) = a.check(a.anon("get", "/api/v1/openapi.json"));
     assert_eq!(st, 200);
-    let (st, v) = a.check("get", "/api/v1/status", a.anon("get", "/api/v1/status"));
+    let (st, v) = a.check(a.anon("get", "/api/v1/status"));
     assert_eq!((st, &v["user"]), (200, &Value::Null));
-    let v = a.ok("get", "/api/v1/status", "/api/v1/status", None, 200);
-    assert_eq!(v["user"], "admin");
-    let v = a.ok("get", "/api/v1/formats", "/api/v1/formats", None, 200);
-    assert!(!v.as_array().unwrap().is_empty());
+    assert_eq!(a.get("/api/v1/status")["user"], "admin");
+    assert!(len(&a.get("/api/v1/formats")) > 0);
 
     // Repositories.
     let repos = "/api/v1/repos";
-    for (body, name) in [
-        (
-            json!({"name": "web", "format": "deb", "settings": {"sign": false}}),
-            "web",
-        ),
-        (
-            json!({"name": "b", "format": "deb", "kind": "hosted", "storage": null, "settings": {"sign": false}}),
-            "b",
-        ),
-        (
-            json!({"name": "imp", "format": "deb", "settings": {"sign": false}}),
-            "imp",
-        ),
-        (
-            json!({"name": "mir", "format": "deb", "kind": "mirror", "settings": {"source": "http://127.0.0.1:9/", "dists": ["x"]}}),
-            "mir",
-        ),
+    for body in [
+        json!({"name": "web", "format": "deb", "settings": {"sign": false}}),
+        json!({"name": "b", "format": "deb", "kind": "hosted", "storage": null,
+               "settings": {"sign": false}}),
+        json!({"name": "imp", "format": "deb", "settings": {"sign": false}}),
+        json!({"name": "mir", "format": "deb", "kind": "mirror",
+               "settings": {"source": "http://127.0.0.1:9/", "dists": ["x"]}}),
     ] {
-        let v = a.ok("post", repos, repos, Some(body), 201);
-        assert_eq!(v["name"], name);
+        let v = a.ok("post", repos, Some(body.clone()), 201);
+        assert_eq!(v["name"], body["name"]);
     }
-    let v = a.ok("get", repos, repos, None, 200);
-    assert_eq!(v.as_array().unwrap().len(), 4);
-    let repo = "/api/v1/repos/{repo}";
-    let web = a.ok("get", repo, "/api/v1/repos/web", None, 200);
-    let v = a.ok(
-        "patch",
-        repo,
-        "/api/v1/repos/web",
-        Some(json!({"settings": {"description": "web packages"}})),
-        200,
-    );
+    assert_eq!(len(&a.get(repos)), 4);
+    let web = a.get("/api/v1/repos/web");
+    let description = json!({"settings": {"description": "web packages"}});
+    let v = a.ok("patch", "/api/v1/repos/web", Some(description), 200);
     assert_eq!(v["settings"]["description"], "web packages");
 
     // Plans: kept, shown, applied; or applied at once.
-    let ops = "/api/v1/repos/{repo}/ops/{op}";
-    let v = a.ok(
-        "post",
-        ops,
-        "/api/v1/repos/web/ops/dist-set",
-        Some(json!({"name": "noble", "components": ["main"]})),
-        200,
-    );
+    let noble = json!({"name": "noble", "components": ["main"]});
+    let v = a.ok("post", "/api/v1/repos/web/ops/dist-set", Some(noble), 200);
     let id = v["plan"].as_str().expect("a kept plan").to_string();
     assert!(v["total_changes"].as_u64().unwrap() > 0, "{v}");
-    let v = a.ok(
-        "get",
-        "/api/v1/plans/{id}",
-        &format!("/api/v1/plans/{id}"),
-        None,
-        200,
-    );
-    assert!(!v["changes"].as_array().unwrap().is_empty());
-    let v = a.ok(
-        "post",
-        "/api/v1/plans/{id}/apply",
-        &format!("/api/v1/plans/{id}/apply"),
-        None,
-        200,
-    );
+    let v = a.get(&format!("/api/v1/plans/{id}"));
+    assert!(len(&v["changes"]) > 0, "{v}");
+    let v = a.ok("post", &format!("/api/v1/plans/{id}/apply"), None, 200);
     assert!(v["version"].is_i64(), "{v}");
+    let jammy = json!({"name": "jammy"});
     let v = a.ok(
         "post",
-        ops,
         "/api/v1/repos/web/ops/dist-set?apply=1",
-        Some(json!({"name": "jammy"})),
+        Some(jammy),
         200,
     );
     assert_eq!(v["applied"], true);
 
     // Uploads, raw and as a form.
-    let upload = "/api/v1/repos/{repo}/upload";
     if have("dpkg-deb") {
         let debs = s.dir.path().join("debs");
         std::fs::create_dir_all(&debs).unwrap();
         let one = build_deb(&debs, "hello-api", "1.0", "all", "xz", "");
-        let r = a
-            .req(
-                "post",
-                "/api/v1/repos/web/upload?filename=hello-api_1.0_all.deb&dists=noble",
-            )
-            .header("content-type", "application/octet-stream")
-            .body(std::fs::read(&one).unwrap());
-        let (st, v) = a.check("post", upload, r);
+        let at = "/api/v1/repos/web/upload?filename=hello-api_1.0_all.deb&dists=noble";
+        let r = a.req("post", at);
+        let r = r.header("content-type", "application/octet-stream");
+        let (st, v) = a.check(r.body(std::fs::read(&one).unwrap()));
         assert_eq!(st, 200, "{v}");
-        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(len(&v), 1);
         let two = build_deb(&debs, "hello-api", "2.0", "all", "xz", "");
         let form = reqwest::blocking::multipart::Form::new()
             .text("dists", "noble")
             .file("file", &two)
             .unwrap();
-        let (st, v) = a.check(
-            "post",
-            upload,
-            a.req("post", "/api/v1/repos/web/upload").multipart(form),
-        );
+        let r = a.req("post", "/api/v1/repos/web/upload").multipart(form);
+        let (st, v) = a.check(r);
         assert_eq!(st, 200, "{v}");
         assert!(v[0]["version"].is_i64(), "{v}");
     }
 
     // Versions, diffs, trees, packages.
-    let v = a.ok(
-        "get",
-        "/api/v1/repos/{repo}/versions",
-        "/api/v1/repos/web/versions",
-        None,
-        200,
-    );
+    let v = a.get("/api/v1/repos/web/versions");
     let vs = v.as_array().unwrap();
     assert!(vs.len() >= 2, "{v}");
     let oldest = vs.last().unwrap()["seq"].as_i64().unwrap();
-    let v = a.ok(
-        "get",
-        "/api/v1/repos/{repo}/versions/{seq}",
-        &format!("/api/v1/repos/web/versions/{oldest}"),
-        None,
-        200,
-    );
+    let v = a.get(&format!("/api/v1/repos/web/versions/{oldest}"));
     assert_eq!(v["seq"], oldest);
-    let v = a.ok(
-        "get",
-        "/api/v1/repos/{repo}/diff",
-        &format!("/api/v1/repos/web/diff?from={oldest}"),
-        None,
-        200,
-    );
-    assert!(!v["changes"].as_array().unwrap().is_empty(), "{v}");
-    let tree = "/api/v1/repos/{repo}/tree";
-    let v = a.ok("get", tree, "/api/v1/repos/web/tree?path=", None, 200);
-    let entries = v["entries"].as_array().unwrap();
-    assert!(!entries.is_empty(), "{v}");
-    let top = entries[0]["name"].as_str().unwrap().to_string();
-    let v = a.ok("get", tree, "/api/v1/repos/web/tree?served=1", None, 200);
-    assert!(!v["entries"].as_array().unwrap().is_empty(), "{v}");
+    let v = a.get(&format!("/api/v1/repos/web/diff?from={oldest}"));
+    assert!(len(&v["changes"]) > 0, "{v}");
+    let v = a.get("/api/v1/repos/web/tree?path=");
+    assert!(len(&v["entries"]) > 0, "{v}");
+    let top = v["entries"][0]["name"].as_str().unwrap().to_string();
+    let v = a.get("/api/v1/repos/web/tree?served=1");
+    assert!(len(&v["entries"]) > 0, "{v}");
     if have("dpkg-deb") {
         // Down to the files, with their metadata; every kind of entry.
         let mut dirs = vec![String::new()];
         let mut kinds = std::collections::BTreeSet::new();
         let mut file = None;
         while let Some(path) = dirs.pop() {
-            let v = a.ok(
-                "get",
-                tree,
-                &format!("/api/v1/repos/web/tree?path={path}"),
-                None,
-                200,
-            );
+            let v = a.get(&format!("/api/v1/repos/web/tree?path={path}"));
             for e in v["entries"].as_array().unwrap() {
                 let name = e["name"].as_str().unwrap();
                 kinds.insert(e["type"].as_str().unwrap().to_string());
@@ -669,515 +512,210 @@ fn openapi_describes_what_the_api_sends() {
     let mtree = s.dir.path().join("data/storages/main/trees/mir");
     std::fs::create_dir_all(mtree.join("dists")).unwrap();
     std::fs::write(mtree.join("README"), "mirror\n").unwrap();
-    let v = a.ok("get", tree, "/api/v1/repos/mir/tree", None, 200);
-    let es = v["entries"].as_array().unwrap();
-    assert_eq!(es.len(), 2, "{v}");
-    assert!(es[1]["mtime"].is_i64(), "{v}");
-    let v = a.ok(
-        "get",
-        "/api/v1/repos/{repo}/packages",
-        "/api/v1/repos/web/packages?q=hello&limit=10",
-        None,
-        200,
-    );
-    let v2 = a.ok(
-        "get",
-        "/api/v1/search",
-        "/api/v1/search?q=hello&repo=web",
-        None,
-        200,
-    );
-    let d = a.ok(
-        "get",
-        "/api/v1/repos/{repo}/downloads",
-        "/api/v1/repos/web/downloads?days=7&name=hello",
-        None,
-        200,
-    );
-    assert_eq!(d["daily"].as_array().unwrap().len(), 7, "{d}");
-    let st = a.ok(
-        "get",
-        "/api/v1/repos/{repo}/status",
-        "/api/v1/repos/web/status?package=hello",
-        None,
-        200,
-    );
+    let v = a.get("/api/v1/repos/mir/tree");
+    assert_eq!(len(&v["entries"]), 2, "{v}");
+    assert!(v["entries"][1]["mtime"].is_i64(), "{v}");
+    let packages = a.get("/api/v1/repos/web/packages?q=hello&limit=10");
+    let found = a.get("/api/v1/search?q=hello&repo=web");
+    let d = a.get("/api/v1/repos/web/downloads?days=7&name=hello");
+    assert_eq!(len(&d["daily"]), 7, "{d}");
+    let st = a.get("/api/v1/repos/web/status?package=hello");
     assert_eq!(st["repo"], "web", "{st}");
-    let bt = "/api/v1/repos/{repo}/badge-token";
-    let t = a.ok("get", bt, "/api/v1/repos/web/badge-token", None, 200);
-    assert!(t["token"].is_null(), "{t}");
-    let t = a.ok("post", bt, "/api/v1/repos/web/badge-token", None, 200);
-    assert!(t["token"].is_string(), "{t}");
-    a.ok("delete", bt, "/api/v1/repos/web/badge-token", None, 204);
-    let cl = a.ok(
-        "post",
-        "/api/v1/repos/{repo}/cleanup",
-        "/api/v1/repos/web/cleanup",
-        None,
-        200,
-    );
+    let bt = "/api/v1/repos/web/badge-token";
+    assert!(a.get(bt)["token"].is_null());
+    assert!(a.ok("post", bt, None, 200)["token"].is_string());
+    a.ok("delete", bt, None, 204);
+    let cl = a.ok("post", "/api/v1/repos/web/cleanup", None, 200);
     assert_eq!(cl["notes"][0], "no cleanup rules are set", "{cl}");
-    let all = a.ok("post", "/api/v1/cleanup", "/api/v1/cleanup", None, 200);
-    assert!(all.is_array(), "{all}");
-    s.cli(&[
-        "repo",
-        "create",
-        "gp",
-        "-f",
-        "go",
-        "-k",
-        "proxy",
-        "-s",
-        "upstream=http://127.0.0.1:9/",
-    ])
-    .unwrap();
-    let cl = a.ok(
-        "get",
-        "/api/v1/repos/{repo}/cache",
-        "/api/v1/repos/gp/cache",
-        None,
-        200,
-    );
-    assert_eq!(cl["rows"], serde_json::json!([]), "{cl}");
-    let ca = "/api/v1/repos/{repo}/cache/{action}";
-    let p = a.ok(
-        "post",
-        ca,
-        "/api/v1/repos/gp/cache/pin",
-        Some(serde_json::json!({"paths": ["x"]})),
-        200,
-    );
+    assert!(a.ok("post", "/api/v1/cleanup", None, 200).is_array());
+    s.mkrepo("gp -f go -k proxy -s upstream=http://127.0.0.1:9/");
+    assert_eq!(a.get("/api/v1/repos/gp/cache")["rows"], json!([]));
+    let x = json!({"paths": ["x"]});
+    let p = a.ok("post", "/api/v1/repos/gp/cache/pin", Some(x), 200);
     assert_eq!(p["changed"], 0, "{p}");
-    let p = a.ok(
-        "post",
-        ca,
-        "/api/v1/repos/gp/cache/prefetch",
-        Some(serde_json::json!({"paths": ["example.com/x/@v/list"]})),
-        200,
-    );
+    let list = json!({"paths": ["example.com/x/@v/list"]});
+    let p = a.ok("post", "/api/v1/repos/gp/cache/prefetch", Some(list), 200);
     assert!(p[0]["state"].as_str().unwrap().starts_with("failed"), "{p}");
-    let st = a.ok("get", "/api/v1/settings", "/api/v1/settings", None, 200);
-    assert_eq!(st["downloads_days"], 365, "{st}");
-    let st = a.ok(
-        "patch",
-        "/api/v1/settings",
-        "/api/v1/settings",
-        Some(json!({"downloads_days": 400})),
-        200,
-    );
+    assert_eq!(a.get("/api/v1/settings")["downloads_days"], 365);
+    let days = json!({"downloads_days": 400});
+    let st = a.ok("patch", "/api/v1/settings", Some(days), 200);
     assert_eq!(st["downloads_days"], 400, "{st}");
     if have("dpkg-deb") {
-        assert!(!v.as_array().unwrap().is_empty());
-        assert!(!v2.as_array().unwrap().is_empty());
+        assert!(len(&packages) > 0 && len(&found) > 0, "{packages} {found}");
     }
 
     // More plans.
-    let v = a.ok(
-        "post",
-        "/api/v1/repos/{repo}/remove",
-        "/api/v1/repos/web/remove",
-        Some(json!({"paths": [top]})),
-        200,
-    );
+    let paths = json!({"paths": [top]});
+    let v = a.ok("post", "/api/v1/repos/web/remove", Some(paths), 200);
     assert!(v["plan"].is_string(), "{v}");
-    let v = a.ok(
-        "post",
-        "/api/v1/repos/{repo}/rollback",
-        "/api/v1/repos/web/rollback",
-        Some(json!({"version": oldest.to_string()})),
-        200,
-    );
+    let version = json!({"version": oldest.to_string()});
+    let v = a.ok("post", "/api/v1/repos/web/rollback", Some(version), 200);
     assert!(v["plan"].is_string(), "{v}");
+    let noble = json!({"name": "noble"});
     a.ok(
         "post",
-        ops,
         "/api/v1/repos/b/ops/dist-set?apply=yes",
-        Some(json!({"name": "noble"})),
+        Some(noble),
         200,
     );
-    let v = a.ok(
-        "post",
-        "/api/v1/repos/{repo}/promote",
-        "/api/v1/repos/b/promote",
-        Some(json!({"from": "web", "paths": [top]})),
-        200,
-    );
+    let from = json!({"from": "web", "paths": [top]});
+    let v = a.ok("post", "/api/v1/repos/b/promote", Some(from), 200);
     assert!(v["plan"].is_string(), "{v}");
-    let v = a.ok(
-        "post",
-        "/api/v1/repos/{repo}/republish",
-        "/api/v1/repos/web/republish",
-        None,
-        200,
-    );
     // Publishing the same again makes no version.
+    let v = a.ok("post", "/api/v1/repos/web/republish", None, 200);
     assert_eq!(v, json!({"version": null}));
-    let v = a.ok(
-        "post",
-        "/api/v1/repos/{repo}/labels",
-        "/api/v1/repos/web/labels",
-        Some(json!({"name": "stable", "note": "for the API test"})),
-        200,
-    );
+    let label = json!({"name": "stable", "note": "for the API test"});
+    let v = a.ok("post", "/api/v1/repos/web/labels", Some(label), 200);
     assert_eq!(v["labels"], json!(["stable"]));
-    a.ok(
-        "delete",
-        "/api/v1/repos/{repo}/labels/{label}",
-        "/api/v1/repos/web/labels/stable",
-        None,
-        204,
-    );
+    a.ok("delete", "/api/v1/repos/web/labels/stable", None, 204);
 
     // People and rights.
-    let v = a.ok(
-        "post",
-        "/api/v1/users",
-        "/api/v1/users",
-        Some(json!({"name": "dev", "password": "dev-password-1"})),
-        201,
+    let dev = json!({"name": "dev", "password": "dev-password-1"});
+    assert_eq!(
+        a.ok("post", "/api/v1/users", Some(dev), 201)["admin"],
+        false
     );
-    assert_eq!(v["admin"], false);
-    let v = a.ok(
-        "patch",
-        "/api/v1/users/{user}",
-        "/api/v1/users/dev",
-        Some(json!({"disabled": false, "admin": null})),
-        200,
-    );
+    let unchanged = json!({"disabled": false, "admin": null});
+    let v = a.ok("patch", "/api/v1/users/dev", Some(unchanged), 200);
     assert_eq!(v["name"], "dev");
-    let v = a.ok("get", "/api/v1/users", "/api/v1/users", None, 200);
-    assert_eq!(v.as_array().unwrap().len(), 2);
-    let v = a.ok("get", "/api/v1/me", "/api/v1/me", None, 200);
+    assert_eq!(len(&a.get("/api/v1/users")), 2);
+    let v = a.get("/api/v1/me");
     assert_eq!(
         (&v["user"]["name"], &v["token"]),
         (&json!("admin"), &json!(false))
     );
-    let (st, v) = a.check(
-        "get",
-        "/api/v1/me",
-        a.anon("get", "/api/v1/me")
-            .basic_auth("dev", Some("dev-password-1")),
-    );
+    let as_dev = |m: &str, path: &str| a.anon(m, path).basic_auth("dev", Some("dev-password-1"));
+    let (st, v) = a.check(as_dev("get", "/api/v1/me"));
     assert_eq!((st, &v["user"]["name"]), (200, &json!("dev")));
-    let (st, _) = a.check(
-        "post",
-        "/api/v1/me/password",
-        a.anon("post", "/api/v1/me/password")
-            .basic_auth("dev", Some("dev-password-1"))
-            .json(&json!({"old": "dev-password-1", "new": "dev-password-2"})),
-    );
+    let new = json!({"old": "dev-password-1", "new": "dev-password-2"});
+    let (st, _) = a.check(as_dev("post", "/api/v1/me/password").json(&new));
     assert_eq!(st, 204);
-    a.ok(
-        "post",
-        "/api/v1/teams",
-        "/api/v1/teams",
-        Some(json!({"name": "devs"})),
-        201,
-    );
-    let member = "/api/v1/teams/{team}/members/{user}";
-    a.ok("put", member, "/api/v1/teams/devs/members/dev", None, 204);
-    let v = a.ok("get", "/api/v1/teams", "/api/v1/teams", None, 200);
+    a.ok("post", "/api/v1/teams", Some(json!({"name": "devs"})), 201);
+    a.ok("put", "/api/v1/teams/devs/members/dev", None, 204);
+    let v = a.get("/api/v1/teams");
     assert_eq!(v, json!([{"name": "devs", "members": ["dev"]}]));
-    let grants = "/api/v1/repos/{repo}/grants";
-    a.ok(
-        "put",
-        grants,
-        "/api/v1/repos/web/grants",
-        Some(json!({"subject": "team:devs", "role": "read"})),
-        204,
-    );
-    let v = a.ok("get", grants, "/api/v1/repos/web/grants", None, 200);
-    assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
-    a.ok(
-        "delete",
-        "/api/v1/repos/{repo}/grants/{subject}",
-        "/api/v1/repos/web/grants/team:devs",
-        None,
-        204,
-    );
+    let grants = "/api/v1/repos/web/grants";
+    let read = json!({"subject": "team:devs", "role": "read"});
+    a.ok("put", grants, Some(read), 204);
+    assert_eq!(len(&a.get(grants)), 1);
+    a.ok("delete", "/api/v1/repos/web/grants/team:devs", None, 204);
     let tokens = "/api/v1/tokens";
-    let v = a.ok(
-        "post",
-        tokens,
-        tokens,
-        Some(json!({"name": "ci", "repos": ["web"], "write": true, "expires_days": 30})),
-        201,
-    );
+    let ci = json!({"name": "ci", "repos": ["web"], "write": true, "expires_days": 30});
+    let v = a.ok("post", tokens, Some(ci), 201);
     let tid = v["info"]["id"].as_i64().unwrap();
     assert!(v["info"]["expires"].is_i64(), "{v}");
-    let (st, v) = a.check(
-        "get",
-        "/api/v1/me",
-        a.anon("get", "/api/v1/me")
-            .bearer_auth(v["token"].as_str().unwrap()),
-    );
+    let bearer = v["token"].as_str().unwrap();
+    let (st, v) = a.check(a.anon("get", "/api/v1/me").bearer_auth(bearer));
     assert_eq!((st, &v["token"]), (200, &json!(true)));
     // The CLI's login made one too.
-    let v = a.ok("get", tokens, tokens, None, 200);
-    assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
-    let v = a.ok("get", tokens, "/api/v1/tokens?all=1", None, 200);
+    assert_eq!(len(&a.get(tokens)), 2);
+    let v = a.get("/api/v1/tokens?all=1");
     let ci = v.as_array().unwrap().iter().find(|t| t["id"] == tid);
     assert!(ci.expect("the new token")["used"].is_i64(), "{v}");
-    a.ok(
-        "delete",
-        "/api/v1/tokens/{id}",
-        &format!("/api/v1/tokens/{tid}"),
-        None,
-        204,
-    );
+    a.ok("delete", &format!("/api/v1/tokens/{tid}"), None, 204);
     // Trusted publishing: a rule, a CI's token exchanged by it, the rule
     // removed.
     let (issuer, iss) = fake_issuer(json!({}));
-    let trust = "/api/v1/trust";
-    let v = a.ok(
-        "post",
-        trust,
-        trust,
-        Some(
-            json!({"name": "ci", "issuer": issuer, "claims": {"repository": "org/app"},
-                    "user": "dev", "repos": ["web"]}),
-        ),
-        201,
-    );
-    assert_eq!(
-        (&v["minutes"], &v["audience"]),
-        (&json!(15), &json!("pkgpod"))
-    );
-    let v = a.ok("get", trust, trust, None, 200);
-    assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
-    let oidc = "/api/v1/oidc/token";
-    let (st, v) = a.check(
-        "post",
-        oidc,
-        a.anon("post", oidc).json(&json!({
-            "token": iss.token(json!({"aud": "pkgpod", "repository": "org/app", "jti": "o"}))
-        })),
-    );
+    let rule = json!({"name": "ci", "issuer": issuer, "claims": {"repository": "org/app"},
+                      "user": "dev", "repos": ["web"]});
+    let v = a.ok("post", "/api/v1/trust", Some(rule), 201);
+    let said = (&v["minutes"], &v["audience"]);
+    assert_eq!(said, (&json!(15), &json!("pkgpod")));
+    assert_eq!(len(&a.get("/api/v1/trust")), 1);
+    let claims = json!({"aud": "pkgpod", "repository": "org/app", "jti": "o"});
+    let exchange = json!({"token": iss.token(claims)});
+    let (st, v) = a.check(a.anon("post", "/api/v1/oidc/token").json(&exchange));
     assert_eq!((st, &v["user"]), (200, &json!("dev")), "{v}");
-    a.ok(
-        "delete",
-        "/api/v1/trust/{name}",
-        "/api/v1/trust/ci",
-        None,
-        204,
-    );
-    let v = a.ok("get", "/api/v1/cli", "/api/v1/cli", None, 200);
+    a.ok("delete", "/api/v1/trust/ci", None, 204);
+    let v = a.get("/api/v1/cli");
     assert!(v["sha256"].as_str().is_some_and(|h| h.len() == 64), "{v}");
     // A host's page: set, listed, removed.
-    let v = a.ok(
-        "put",
-        "/api/v1/hosts/{host}",
-        "/api/v1/hosts/pkg.example.org",
-        Some(json!({"title": "Packages", "header": "# Hello"})),
-        200,
-    );
-    assert_eq!(
-        (&v["host"], &v["footer"]),
-        (&json!("pkg.example.org"), &json!(""))
-    );
-    a.ok(
-        "patch",
-        "/api/v1/repos/{repo}",
-        "/api/v1/repos/mir",
-        Some(json!({"settings": {"schedule": "0 */6 * * *"}})),
-        200,
-    );
-    let v = a.ok(
-        "get",
-        "/api/v1/logs",
-        "/api/v1/logs?level=info&limit=5",
-        None,
-        200,
-    );
-    assert!(v["entries"].as_array().unwrap().len() <= 5, "{v}");
-    let v = a.ok("get", "/api/v1/schedules", "/api/v1/schedules", None, 200);
-    let m = &v["mirrors"].as_array().unwrap()[0];
+    let page = json!({"title": "Packages", "header": "# Hello"});
+    let v = a.ok("put", "/api/v1/hosts/pkg.example.org", Some(page), 200);
+    let said = (&v["host"], &v["footer"]);
+    assert_eq!(said, (&json!("pkg.example.org"), &json!("")));
+    let schedule = json!({"settings": {"schedule": "0 */6 * * *"}});
+    a.ok("patch", "/api/v1/repos/mir", Some(schedule), 200);
+    let v = a.get("/api/v1/logs?level=info&limit=5");
+    assert!(len(&v["entries"]) <= 5, "{v}");
+    let v = a.get("/api/v1/schedules");
+    let m = &v["mirrors"][0];
     assert_eq!(
         (&m["repo"], &m["schedule"]),
         (&json!("mir"), &json!("0 */6 * * *"))
     );
-    assert_eq!(v["planned"].as_array().unwrap().len(), 4, "{v}");
-    let v = a.ok("get", "/api/v1/hosts", "/api/v1/hosts", None, 200);
-    assert!(
-        v.as_array()
-            .unwrap()
-            .iter()
-            .any(|h| h["page"]["title"] == "Packages"),
-        "{v}"
-    );
-    a.ok(
-        "delete",
-        "/api/v1/hosts/{host}",
-        "/api/v1/hosts/pkg.example.org",
-        None,
-        204,
-    );
+    assert_eq!(len(&v["planned"]), 4, "{v}");
+    let v = a.get("/api/v1/hosts");
+    let titled = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["page"]["title"] == "Packages");
+    assert!(titled, "{v}");
+    a.ok("delete", "/api/v1/hosts/pkg.example.org", None, 204);
     // Webhooks: one to nowhere, pinged, its delivery sent again, removed.
-    let wh = "/api/v1/webhooks";
-    let v = a.ok(
-        "post",
-        wh,
-        wh,
-        Some(json!({"name": "w", "url": "http://127.0.0.1:1/", "events": ["version"], "secret": "k"})),
-        201,
-    );
-    assert_eq!(
-        (&v["has_secret"], &v["kind"]),
-        (&json!(true), &json!("json"))
-    );
-    a.ok("get", wh, wh, None, 200);
-    let v = a.ok(
-        "post",
-        "/api/v1/webhooks/{name}/ping",
-        "/api/v1/webhooks/w/ping",
-        None,
-        202,
-    );
+    let hook = json!({"name": "w", "url": "http://127.0.0.1:1/", "events": ["version"],
+                      "secret": "k"});
+    let v = a.ok("post", "/api/v1/webhooks", Some(hook), 201);
+    let said = (&v["has_secret"], &v["kind"]);
+    assert_eq!(said, (&json!(true), &json!("json")));
+    a.get("/api/v1/webhooks");
+    let v = a.ok("post", "/api/v1/webhooks/w/ping", None, 202);
     let did = v["delivery"].as_i64().unwrap();
-    let v = a.ok(
-        "get",
-        "/api/v1/webhooks/{name}/deliveries",
-        "/api/v1/webhooks/w/deliveries",
-        None,
-        200,
-    );
+    let v = a.get("/api/v1/webhooks/w/deliveries");
     assert_eq!(v[0]["id"], json!(did), "{v}");
-    a.ok(
-        "post",
-        "/api/v1/webhooks/{name}/deliveries/{id}/retry",
-        &format!("/api/v1/webhooks/w/deliveries/{did}/retry"),
-        None,
-        202,
-    );
-    a.ok(
-        "delete",
-        "/api/v1/webhooks/{name}",
+    let retry = format!("/api/v1/webhooks/w/deliveries/{did}/retry");
+    a.ok("post", &retry, None, 202);
+    for gone in [
         "/api/v1/webhooks/w",
-        None,
-        204,
-    );
-    a.ok(
-        "delete",
-        member,
         "/api/v1/teams/devs/members/dev",
-        None,
-        204,
-    );
-    a.ok(
-        "delete",
-        "/api/v1/teams/{team}",
         "/api/v1/teams/devs",
-        None,
-        204,
-    );
-    a.ok(
-        "delete",
-        "/api/v1/users/{user}",
         "/api/v1/users/dev",
-        None,
-        204,
-    );
+    ] {
+        a.ok("delete", gone, None, 204);
+    }
 
     // The server.
-    let v = a.ok("get", "/api/v1/listeners", "/api/v1/listeners", None, 200);
-    assert_eq!(v[0]["running"], true, "{v}");
-    let listener = "/api/v1/listeners/{name}";
-    a.ok(
-        "put",
-        listener,
-        "/api/v1/listeners/extra",
-        Some(json!({"addr": format!("127.0.0.1:{}", free_port()), "enabled": false})),
-        204,
-    );
-    a.ok("delete", listener, "/api/v1/listeners/extra", None, 204);
-    {
-        let v = a.ok(
-            "post",
-            "/api/v1/keys/{name}/generate",
-            "/api/v1/keys/main/generate",
-            Some(json!({"uid": "pkgpod api <api@example.invalid>"})),
-            200,
-        );
-        assert_eq!(v["uid"], "pkgpod api <api@example.invalid>");
-        // A key made elsewhere, imported armored.
-        let other = pkgpod_deb::testutil::TestKey::new().unwrap();
-        let key = "/api/v1/keys/{name}";
-        let v = a.ok(
-            "put",
-            key,
-            "/api/v1/keys/again",
-            Some(json!({"secret_key": other.key.armored_secret().unwrap()})),
-            200,
-        );
-        assert_eq!(v["name"], "again");
-        assert_eq!(v["fingerprint"], other.fpr);
-        a.ok(
-            "post",
-            "/api/v1/keys/{name}/default",
-            "/api/v1/keys/main/default",
-            None,
-            204,
-        );
-        let v = a.ok("get", "/api/v1/keys", "/api/v1/keys", None, 200);
-        assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
-        let v = a.ok(
-            "get",
-            "/api/v1/keys/{name}/public",
-            "/api/v1/keys/main/public",
-            None,
-            200,
-        );
-        assert!(v.as_str().unwrap().contains("BEGIN PGP PUBLIC KEY"));
-        let v = a.ok(
-            "get",
-            "/api/v1/repos/{repo}/key",
-            "/api/v1/repos/web/key",
-            None,
-            200,
-        );
-        assert!(v.as_str().unwrap().contains("BEGIN PGP PUBLIC KEY"));
-        a.ok("delete", key, "/api/v1/keys/again", None, 204);
+    assert_eq!(a.get("/api/v1/listeners")[0]["running"], true);
+    let addr = format!("127.0.0.1:{}", free_port());
+    let off = json!({"addr": addr, "enabled": false});
+    a.ok("put", "/api/v1/listeners/extra", Some(off), 204);
+    a.ok("delete", "/api/v1/listeners/extra", None, 204);
+    let uid = json!({"uid": "pkgpod api <api@example.invalid>"});
+    let v = a.ok("post", "/api/v1/keys/main/generate", Some(uid), 200);
+    assert_eq!(v["uid"], "pkgpod api <api@example.invalid>");
+    // A key made elsewhere, imported armored.
+    let other = pkgpod_deb::testutil::TestKey::new().unwrap();
+    let secret = json!({"secret_key": other.key.armored_secret().unwrap()});
+    let v = a.ok("put", "/api/v1/keys/again", Some(secret), 200);
+    assert_eq!(v["name"], "again");
+    assert_eq!(v["fingerprint"], other.fpr);
+    a.ok("post", "/api/v1/keys/main/default", None, 204);
+    assert_eq!(len(&a.get("/api/v1/keys")), 2);
+    for public in ["/api/v1/keys/main/public", "/api/v1/repos/web/key"] {
+        let v = a.get(public);
+        let armored = v.as_str().unwrap().contains("BEGIN PGP PUBLIC KEY");
+        assert!(armored, "{public}: {v}");
     }
-    let v = a.ok("get", "/api/v1/storages", "/api/v1/storages", None, 200);
-    assert_eq!(v[0]["name"], "main", "{v}");
-    let storage = "/api/v1/storages/{name}";
+    a.ok("delete", "/api/v1/keys/again", None, 204);
+    assert_eq!(a.get("/api/v1/storages")[0]["name"], "main");
     let extra = s.dir.path().join("extra-storage");
-    a.ok(
-        "put",
-        storage,
-        "/api/v1/storages/extra",
-        Some(json!({"path": extra.to_str().unwrap()})),
-        204,
-    );
-    a.ok("delete", storage, "/api/v1/storages/extra", None, 204);
+    let path = json!({"path": extra.to_str().unwrap()});
+    a.ok("put", "/api/v1/storages/extra", Some(path), 204);
+    a.ok("delete", "/api/v1/storages/extra", None, 204);
 
     // Jobs: a sync and an import of upstreams that are not there.
-    let v = a.ok(
-        "post",
-        "/api/v1/repos/{repo}/sync",
-        "/api/v1/repos/mir/sync",
-        None,
-        202,
-    );
-    let sync = v["job"].as_i64().unwrap();
-    let v = a.ok(
-        "post",
-        "/api/v1/repos/{repo}/import",
-        "/api/v1/repos/imp/import",
-        Some(json!({"source": "http://127.0.0.1:9/", "dists": ["x"]})),
-        202,
-    );
-    let import = v["job"].as_i64().unwrap();
+    let sync = a.ok("post", "/api/v1/repos/mir/sync", None, 202)["job"]
+        .as_i64()
+        .unwrap();
+    let source = json!({"source": "http://127.0.0.1:9/", "dists": ["x"]});
+    let import = a.ok("post", "/api/v1/repos/imp/import", Some(source), 202)["job"]
+        .as_i64()
+        .unwrap();
     for id in [sync, import] {
         let t = Instant::now();
         loop {
-            let v = a.ok(
-                "get",
-                "/api/v1/jobs/{id}",
-                &format!("/api/v1/jobs/{id}"),
-                None,
-                200,
-            );
+            let v = a.get(&format!("/api/v1/jobs/{id}"));
             if v["state"] != "running" {
                 assert_eq!(v["state"], "failed", "{v}");
                 assert!(v["finished"].is_i64(), "{v}");
@@ -1188,108 +726,53 @@ fn openapi_describes_what_the_api_sends() {
         }
     }
     // Its log from a byte on, and all of it as text.
-    let v = a.ok(
-        "get",
-        "/api/v1/jobs/{id}",
-        &format!("/api/v1/jobs/{sync}?from=0&max=100"),
-        None,
-        200,
-    );
+    let v = a.get(&format!("/api/v1/jobs/{sync}?from=0&max=100"));
     assert_eq!(v["log_from"], 0, "{v}");
-    let v = a.ok(
-        "get",
-        "/api/v1/jobs/{id}/log",
-        &format!("/api/v1/jobs/{sync}/log"),
-        None,
-        200,
-    );
-    assert!(
-        v.as_str()
-            .is_some_and(|t| t.contains("sync of mir started")),
-        "{v}"
-    );
-    let (st, v) = a.check(
-        "post",
-        "/api/v1/jobs/{id}/cancel",
-        a.req("post", &format!("/api/v1/jobs/{sync}/cancel")),
-    );
-    assert_eq!(st, 409, "not running any more: {v}");
-    let v = a.ok(
-        "get",
-        "/api/v1/repos/{repo}/jobs",
-        "/api/v1/repos/mir/jobs",
-        None,
-        200,
-    );
-    assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
-    let v = a.ok("get", "/api/v1/jobs", "/api/v1/jobs", None, 200);
-    assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
-    let v = a.ok(
-        "post",
-        "/api/v1/gc",
-        "/api/v1/gc",
-        Some(json!({"dry_run": true})),
-        200,
-    );
+    let v = a.get(&format!("/api/v1/jobs/{sync}/log"));
+    let started = v
+        .as_str()
+        .is_some_and(|t| t.contains("sync of mir started"));
+    assert!(started, "{v}");
+    let cancel = format!("/api/v1/jobs/{sync}/cancel");
+    a.ok("post", &cancel, None, 409);
+    assert_eq!(len(&a.get("/api/v1/repos/mir/jobs")), 1);
+    assert_eq!(len(&a.get("/api/v1/jobs")), 2);
+    let v = a.ok("post", "/api/v1/gc", Some(json!({"dry_run": true})), 200);
     assert_eq!(v["dry_run"], true);
-    let v = a.ok("get", "/api/v1/audit", "/api/v1/audit", None, 200);
-    assert!(v.as_array().unwrap().len() > 10, "{v}");
+    assert!(len(&a.get("/api/v1/audit")) > 10);
 
     // Errors are documented too.
-    let v = a.ok("get", repo, "/api/v1/repos/nothing", None, 404);
+    let v = a.ok("get", "/api/v1/repos/nothing", None, 404);
     assert!(v["error"].as_str().unwrap().contains("nothing"), "{v}");
-    let (st, _) = a.check("get", "/api/v1/users", a.anon("get", "/api/v1/users"));
-    assert_eq!(st, 401);
-    let v = a.ok(
-        "post",
-        "/api/v1/repos/{repo}/sync",
-        "/api/v1/repos/web/sync",
-        None,
-        400,
-    );
+    assert_eq!(a.check(a.anon("get", "/api/v1/users")).0, 401);
+    let v = a.ok("post", "/api/v1/repos/web/sync", None, 400);
     assert!(v["error"].is_string(), "{v}");
 
     // Rejected before the handler: plain text.
-    for (m, tmpl, path, body, want) in [
-        (
-            "delete",
-            "/api/v1/tokens/{id}",
-            "/api/v1/tokens/abc",
-            None,
-            400,
-        ),
-        (
-            "get",
-            "/api/v1/repos/{repo}/diff",
-            "/api/v1/repos/web/diff",
-            None,
-            400,
-        ),
-        ("post", repos, repos, Some(json!({"name": "c"})), 422),
+    for (m, path, body, want) in [
+        ("delete", "/api/v1/tokens/abc", None, 400),
+        ("get", "/api/v1/repos/web/diff", None, 400),
+        ("post", repos, Some(json!({"name": "c"})), 422),
         (
             "post",
-            repos,
             repos,
             Some(json!({"name": 1, "format": "deb"})),
             422,
         ),
     ] {
-        let v = a.ok(m, tmpl, path, body, want);
+        let v = a.ok(m, path, body, want);
         assert!(v.as_str().is_some_and(|t| !t.is_empty()), "{m} {path}: {v}");
     }
-    let (st, v) = a.check(
-        "post",
-        repos,
-        a.req("post", repos)
-            .header("content-type", "application/json")
-            .body("{"),
-    );
+    let r = a
+        .req("post", repos)
+        .header("content-type", "application/json");
+    let (st, v) = a.check(r.body("{"));
     assert_eq!(st, 400, "{v}");
-    let (st, v) = a.check("post", repos, a.req("post", repos).body("{}"));
+    let (st, v) = a.check(a.req("post", repos).body("{}"));
     assert_eq!(st, 415, "{v}");
 
-    a.ok("delete", repo, "/api/v1/repos/b", None, 204);
-    a.ok("delete", repo, "/api/v1/repos/mir?remove_tree=1", None, 204);
+    a.ok("delete", "/api/v1/repos/b", None, 204);
+    a.ok("delete", "/api/v1/repos/mir?remove_tree=1", None, 204);
     assert!(!mtree.exists());
 
     // Every route was called.
@@ -1311,42 +794,23 @@ fn openapi_describes_what_the_api_sends() {
     let mut bad = web.clone();
     bad.as_object_mut().unwrap().remove("name");
     assert!(validate(&doc, &schema, &bad, "").is_err(), "missing name");
-    let mut bad = web.clone();
-    bad["version"] = json!("one");
-    assert!(
-        validate(&doc, &schema, &bad, "").is_err(),
-        "version not a number"
-    );
-    let mut bad = web.clone();
-    bad["kind"] = json!("other");
-    assert!(
-        validate(&doc, &schema, &bad, "").is_err(),
-        "kind not a kind"
-    );
-    let mut bad = web.clone();
-    bad["role"] = json!("owner");
-    assert!(
-        validate(&doc, &schema, &bad, "").is_err(),
-        "role not a role"
-    );
+    for (field, value, why) in [
+        ("version", json!("one"), "version not a number"),
+        ("kind", json!("other"), "kind not a kind"),
+        ("role", json!("owner"), "role not a role"),
+    ] {
+        let mut bad = web.clone();
+        bad[field] = value;
+        assert!(validate(&doc, &schema, &bad, "").is_err(), "{why}");
+    }
     let list = json!({"type": "array", "items": schema});
-    assert!(
-        validate(&doc, &list, &json!([web, {}]), "").is_err(),
-        "an item"
-    );
+    let items = json!([web, {}]);
+    assert!(validate(&doc, &list, &items, "").is_err(), "an item");
     let reply = json!({"$ref": "#/components/schemas/PlanReply"});
-    assert!(
-        validate(&doc, &reply, &json!({"summary": "x"}), "").is_err(),
-        "neither"
-    );
+    let neither = json!({"summary": "x"});
+    assert!(validate(&doc, &reply, &neither, "").is_err(), "neither");
     let job = json!({"$ref": "#/components/schemas/JobDetail"});
-    let mut j = a.ok(
-        "get",
-        "/api/v1/jobs/{id}",
-        &format!("/api/v1/jobs/{import}"),
-        None,
-        200,
-    );
+    let mut j = a.get(&format!("/api/v1/jobs/{import}"));
     j.as_object_mut().unwrap().remove("log");
     assert!(validate(&doc, &job, &j, "").is_err(), "allOf: no log");
 }
@@ -1355,40 +819,22 @@ fn openapi_describes_what_the_api_sends() {
 #[test]
 fn download_counts() {
     let mut s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "f",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&["repo", "create", "other", "-f", "files"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--repos", "f,other", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
-    // No pooled connections: the server restarts on the same port.
-    let c = reqwest::blocking::Client::builder()
-        .pool_max_idle_per_host(0)
-        .build()
-        .unwrap();
+    s.mkrepo("f -f files -s visibility=public");
+    s.mkrepo("other -f files");
+    let tok = s.mktoken("ci --repos f,other --write");
     for (repo, path) in [
         ("f", "tool/1.2/tool.tar.gz"),
         ("f", "docs/readme.txt"),
         ("other", "secret.txt"),
     ] {
-        let r = c
-            .put(s.url(&format!("/{repo}/{path}")))
-            .basic_auth("token", Some(&tok))
-            .body("0123456789")
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201);
+        let at = s.url(&format!("/{repo}/{path}"));
+        assert_eq!(put_with(&at, ("token", &tok), "0123456789").0, 201);
     }
+    // No pooled connections: the server restarts on the same port.
+    let c = reqwest::blocking::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
     let port = s.serve_port;
     let get = |path: &str, h: &[(&str, &str)]| {
         let mut b = c.get(format!("http://127.0.0.1:{port}{path}"));
@@ -1397,10 +843,8 @@ fn download_counts() {
         }
         let r = b.send().unwrap();
         let st = r.status().as_u16();
-        let etag = r
-            .headers()
-            .get("etag")
-            .map(|v| v.to_str().unwrap().to_string());
+        let etag = r.headers().get("etag");
+        let etag = etag.map(|v| v.to_str().unwrap().to_string());
         let _ = r.bytes();
         (st, etag)
     };
@@ -1412,10 +856,8 @@ fn download_counts() {
     // If-Range no longer holds (the whole file again).
     assert_eq!(get(tool, &[]).0, 200);
     assert_eq!(get(tool, &[("range", "bytes=0-3")]).0, 206);
-    assert_eq!(
-        get(tool, &[("range", "bytes=4-"), ("if-range", "\"other\"")]).0,
-        200
-    );
+    let stale = [("range", "bytes=4-"), ("if-range", "\"other\"")];
+    assert_eq!(get(tool, &stale).0, 200);
     // Not counted: HEAD, 304, a resumed range, listings, refusals.
     assert_eq!(c.head(s.url(tool)).send().unwrap().status(), 200);
     assert_eq!(get(tool, &[("if-none-match", &etag)]).0, 304);
@@ -1426,36 +868,30 @@ fn download_counts() {
 
     let d = s.json(&["downloads", "f"]);
     assert_eq!(d["total"], 5, "{d}");
-    assert_eq!(d["packages"][0]["name"], "tool.tar.gz", "{d}");
-    assert_eq!(d["packages"][0]["version"], "1.2", "{d}");
-    assert_eq!(d["packages"][0]["n"], 4, "{d}");
+    let tool_row = &d["packages"][0];
+    let row = (&tool_row["name"], &tool_row["version"], &tool_row["n"]);
+    assert_eq!(
+        row,
+        (&json!("tool.tar.gz"), &json!("1.2"), &json!(4)),
+        "{d}"
+    );
     assert_eq!(d["packages"][1]["name"], "readme.txt", "{d}");
     assert_eq!(d["daily"].as_array().unwrap().len(), 30);
-    let one = s.json(&["downloads", "f", "--name", "readme.txt", "--days", "1"]);
+    let readme = ["downloads", "f", "--name", "readme.txt", "--days", "1"];
+    let one = s.json(&readme);
     assert_eq!(one["total"], 1, "{one}");
-    let out = s
-        .cli(&["downloads", "f", "--name", "readme.txt", "--days", "1"])
-        .unwrap();
+    let out = s.cli(&readme).unwrap();
     assert!(out.starts_with("1 download in 1 day\n"), "{out}");
     assert_eq!(s.json(&["downloads", "other"])["total"], 0);
     // Only who may read the repository sees its counts.
-    let reader = s
-        .cli(&["token", "create", "r", "--repos", "other"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let base = s.api.clone();
-    let api = |path: &str, t: &str| {
-        c.get(format!("{base}{path}"))
-            .bearer_auth(t)
-            .send()
-            .unwrap()
-            .status()
-            .as_u16()
+    let reader = s.mktoken("r --repos other");
+    let api = |path: &str| {
+        let r = c.get(format!("{}{path}", s.api)).bearer_auth(&reader);
+        r.send().unwrap().status().as_u16()
     };
-    assert_eq!(api("/api/v1/repos/other/downloads", &reader), 200);
-    assert!(api("/api/v1/repos/f/downloads?days=0", &reader) == 400);
-    assert_eq!(api("/api/v1/settings", &reader), 403);
+    assert_eq!(api("/api/v1/repos/other/downloads"), 200);
+    assert_eq!(api("/api/v1/repos/f/downloads?days=0"), 400);
+    assert_eq!(api("/api/v1/settings"), 403);
 
     // Counted a moment ago and not read yet: written when the server
     // stops.
@@ -1481,7 +917,7 @@ fn download_counts() {
     assert_eq!(get("/f/docs/readme.txt", &[]).0, 200);
     assert_eq!(s.json(&["downloads", "f"])["total"], 1);
     s.cli(&["repo", "delete", "f", "-y"]).unwrap();
-    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
+    s.mkrepo("f -f files");
     assert_eq!(s.json(&["downloads", "f"])["total"], 0);
 }
 
@@ -1490,55 +926,35 @@ fn download_counts() {
 #[test]
 fn status_badges_and_metrics() {
     let s = Server::start();
-    s.cli(&[
-        "repo",
-        "create",
-        "pub",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
-    s.cli(&["repo", "create", "priv", "-f", "files"]).unwrap();
-    let tok = s
-        .cli(&["token", "create", "ci", "--write"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let c = reqwest::blocking::Client::new();
+    s.mkrepo("pub -f files -s visibility=public");
+    s.mkrepo("priv -f files");
+    let tok = s.mktoken("ci --write");
     for (repo, path) in [
         ("pub", "tool/1.2/tool.tar.gz"),
         ("pub", "tool/1.10/tool.tar.gz"),
         ("pub", "tool/1.10-rc1/tool.tar.gz"),
         ("priv", "secret/2.0/secret.bin"),
     ] {
-        let r = c
-            .put(s.url(&format!("/{repo}/{path}")))
-            .basic_auth("token", Some(&tok))
-            .body("x")
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 201);
+        let at = s.url(&format!("/{repo}/{path}"));
+        assert_eq!(put_with(&at, ("token", &tok), "x").0, 201, "{path}");
     }
-    assert_eq!(
-        c.get(s.url("/pub/tool/1.2/tool.tar.gz"))
-            .send()
-            .unwrap()
-            .status(),
-        200
-    );
+    assert_eq!(get(&s.url("/pub/tool/1.2/tool.tar.gz"), None).0, 200);
 
     // Status: the version, packages, downloads; a package's latest by
     // the format's order (1.10 after 1.10-rc1 after 1.2).
     let st = s.json(&["status", "pub", "--package", "tool.tar.gz"]);
-    assert_eq!(st["version"]["seq"], 4, "{st}");
-    assert_eq!(st["packages"], 3, "{st}");
-    assert_eq!(st["downloads"], 1, "{st}");
-    assert_eq!(st["ok"], true, "{st}");
-    assert_eq!(st["sync"], Value::Null, "{st}");
-    assert_eq!(st["package"]["latest"], "1.10", "{st}");
-    assert_eq!(st["package"]["versions"], 3, "{st}");
+    for (field, want) in [
+        ("version/seq", json!(4)),
+        ("packages", json!(3)),
+        ("downloads", json!(1)),
+        ("ok", json!(true)),
+        ("sync", Value::Null),
+        ("package/latest", json!("1.10")),
+        ("package/versions", json!(3)),
+    ] {
+        let got = field.split('/').fold(&st, |v, k| &v[k]);
+        assert_eq!(got, &want, "{field}: {st}");
+    }
     let out = s.cli(&["status", "pub"]).unwrap();
     assert!(out.contains("3 packages, 1 download in 30 days"), "{out}");
     let out = s
@@ -1549,55 +965,42 @@ fn status_badges_and_metrics() {
     assert!(out.contains(&format!("3 versions, {dl}\n")), "{out}");
 
     // Badges of a public repository: anyone.
+    let c = reqwest::blocking::Client::new();
+    let badge_at = |path: &str| s.url(&format!("/.well-known/pkgpod/badges/{path}"));
     let badge = |path: &str| {
-        let r = c
-            .get(s.url(&format!("/.well-known/pkgpod/badges/{path}")))
-            .send()
-            .unwrap();
+        let r = c.get(badge_at(path)).send().unwrap();
         let st = r.status().as_u16();
-        let ct = r
-            .headers()
-            .get("content-type")
+        let ct = r.headers().get("content-type");
+        let ct = ct
             .map(|v| v.to_str().unwrap().to_string())
             .unwrap_or_default();
         (st, ct, r.text().unwrap())
     };
     let (st, ct, svg) = badge("pub/version.svg?package=tool.tar.gz");
-    assert_eq!(
-        (st, ct.as_str()),
-        (200, "image/svg+xml; charset=utf-8"),
-        "{svg}"
-    );
+    let svg_type = "image/svg+xml; charset=utf-8";
+    assert_eq!((st, ct.as_str()), (200, svg_type), "{svg}");
     assert!(svg.starts_with("<svg") && svg.contains(">1.10<"), "{svg}");
     assert!(badge("pub/status.svg").2.contains(">version 4<"));
     assert!(badge("pub/downloads.svg").2.contains(">1/month<"));
     assert!(badge("pub/packages.svg").2.contains(">3<"));
     // Asked again each time (a CDN in front keeps nothing), answered 304
     // while it is the same.
-    let r = c
-        .get(s.url("/.well-known/pkgpod/badges/pub/status.svg"))
-        .send()
-        .unwrap();
-    assert_eq!(r.headers()["cache-control"], "no-cache");
-    let etag = r.headers()["etag"].to_str().unwrap().to_string();
-    let r = c
-        .get(s.url("/.well-known/pkgpod/badges/pub/status.svg"))
-        .header("if-none-match", &etag)
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 304);
-    let r = c
-        .get(s.url("/.well-known/pkgpod/badges/pub/downloads.svg"))
-        .header("if-none-match", &etag)
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 200, "another badge, another tag");
+    let status = seen(c.get(badge_at("pub/status.svg")).send().unwrap());
+    assert_eq!(status.cache, "no-cache");
+    let again = |path: &str| {
+        let r = c.get(badge_at(path)).header("if-none-match", &status.etag);
+        r.send().unwrap().status().as_u16()
+    };
+    assert_eq!(again("pub/status.svg"), 304);
+    assert_eq!(
+        again("pub/downloads.svg"),
+        200,
+        "another badge, another tag"
+    );
     // What is put in is escaped.
     let (_, _, svg) = badge("pub/packages.svg?label=%3Cscript%3Ex");
-    assert!(
-        svg.contains("&lt;script&gt;x") && !svg.contains("<script"),
-        "{svg}"
-    );
+    let escaped = svg.contains("&lt;script&gt;x") && !svg.contains("<script");
+    assert!(escaped, "{svg}");
     assert_eq!(badge("pub/version.svg").0, 400);
     assert_eq!(badge("pub/nothing.svg").0, 404);
 
@@ -1609,50 +1012,35 @@ fn status_badges_and_metrics() {
     assert_eq!((st, body.as_str()), (404, none.as_str()));
     assert_eq!(badge(&format!("priv/status.svg?token={tok}")).0, 404);
     assert!(s.json(&["badge", "priv"])["token"].is_null());
-    let bt = s.json(&["badge", "priv", "--new"])["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let new_badge_token = || {
+        let v = s.json(&["badge", "priv", "--new"]);
+        v["token"].as_str().unwrap().to_string()
+    };
+    let bt = new_badge_token();
     let (st, _, svg) = badge(&format!("priv/version.svg?package=secret.bin&token={bt}"));
     assert_eq!(st, 200);
     assert!(svg.contains(">2.0<"), "{svg}");
     // The badge token opens nothing else.
-    for (who, pw) in [("token", bt.as_str()), ("admin", bt.as_str())] {
-        let r = c
-            .get(s.url("/priv/secret/2.0/secret.bin"))
-            .basic_auth(who, Some(pw))
-            .send()
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 401, "{who}");
+    for who in ["token", "admin"] {
+        let (st, _) = get(&s.url("/priv/secret/2.0/secret.bin"), Some((who, &bt)));
+        assert_eq!(st, 401, "{who}");
     }
-    let r = c
-        .get(format!("{}/api/v1/repos/priv/status", s.api))
-        .bearer_auth(&bt)
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 401);
+    let r = c.get(format!("{}/api/v1/repos/priv/status", s.api));
+    assert_eq!(r.bearer_auth(&bt).send().unwrap().status().as_u16(), 401);
     // A new one: the old one stops working; removed: none works.
-    let bt2 = s.json(&["badge", "priv", "--new"])["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let bt2 = new_badge_token();
     assert_ne!(bt, bt2);
     assert_eq!(badge(&format!("priv/status.svg?token={bt}")).0, 404);
     assert_eq!(badge(&format!("priv/status.svg?token={bt2}")).0, 200);
     s.cli(&["badge", "priv", "--remove"]).unwrap();
     assert_eq!(badge(&format!("priv/status.svg?token={bt2}")).0, 404);
     // Only a repository admin manages it.
-    let reader = s
-        .cli(&["token", "create", "r", "--repos", "priv"])
-        .unwrap()
-        .trim()
-        .to_string();
-    let r = c
-        .post(format!("{}/api/v1/repos/priv/badge-token", s.api))
-        .bearer_auth(&reader)
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 403);
+    let reader = s.mktoken("r --repos priv");
+    let r = c.post(format!("{}/api/v1/repos/priv/badge-token", s.api));
+    assert_eq!(
+        r.bearer_auth(&reader).send().unwrap().status().as_u16(),
+        403
+    );
 
     // /metrics: the repositories the caller may read.
     let metrics = |t: Option<&str>| {
@@ -1662,33 +1050,22 @@ fn status_badges_and_metrics() {
         }
         let r = b.send().unwrap();
         assert_eq!(r.status().as_u16(), 200);
-        assert!(
-            r.headers()["content-type"]
-                .to_str()
-                .unwrap()
-                .starts_with("text/plain; version=0.0.4")
-        );
+        let ct = r.headers()["content-type"].to_str().unwrap();
+        assert!(ct.starts_with("text/plain; version=0.0.4"), "{ct}");
         r.text().unwrap()
     };
     let anon = metrics(None);
-    assert!(
-        anon.contains("pkgpod_repository_packages{repo=\"pub\"} 3"),
-        "{anon}"
-    );
-    assert!(
-        anon.contains("pkgpod_downloads_total{repo=\"pub\"} 1"),
-        "{anon}"
-    );
-    assert!(
-        anon.contains("pkgpod_served_files_total{repo=\"pub\"} 1"),
-        "{anon}"
-    );
+    for line in [
+        "pkgpod_repository_packages{repo=\"pub\"} 3",
+        "pkgpod_downloads_total{repo=\"pub\"} 1",
+        "pkgpod_served_files_total{repo=\"pub\"} 1",
+    ] {
+        assert!(anon.contains(line), "{line}: {anon}");
+    }
     assert!(!anon.contains("priv"), "{anon}");
     let all = metrics(Some(&tok));
-    assert!(
-        all.contains("pkgpod_repository_version{repo=\"priv\"} 2"),
-        "{all}"
-    );
+    let line = "pkgpod_repository_version{repo=\"priv\"} 2";
+    assert!(all.contains(line), "{all}");
     // As Prometheus reads it.
     let imgs = images_here(&["prom/prometheus:v3.5.0"]);
     if let Some(img) = imgs.first() {
@@ -1707,75 +1084,38 @@ fn webhooks_and_trust_for_some_repositories() {
     use std::sync::atomic::AtomicU16;
     let s = Server::start();
     for r in ["a", "b", "c"] {
-        s.cli(&["repo", "create", r, "-f", "files"]).unwrap();
+        s.mkrepo(&format!("{r} -f files"));
     }
     let (url, got) = receiver(std::sync::Arc::new(AtomicU16::new(200)));
-    let (c, sid, csrf) = console_session(&s, "ops", "ops-password");
-    let post = |path: &str, form: &[(&str, &str)]| {
-        let r = c
-            .post(format!("{}{path}", s.api))
-            .header("cookie", format!("pkgpod_session={sid}"))
-            .header("x-csrf-token", &csrf)
-            .form(form)
-            .send()
-            .unwrap();
-        let refreshed = r.headers().contains_key("hx-refresh");
-        (refreshed, r.text().unwrap())
+    let console = Browser::admin(&s, "ops", "ops-password");
+    // A webhook posted from the console, with `ticked` repositories, as
+    // new only if `new`: whether the page is refreshed, and the answer.
+    let hook = |name: &str, to: &str, events: &str, ticked: &[&str], new: bool| {
+        let mut form = vec![("name", name), ("url", to), ("events", events)];
+        form.extend(ticked.iter().map(|r| ("repos", *r)));
+        if new {
+            form.push(("new", "1"));
+        }
+        console.post("/c/webhooks", &form)
     };
-    let page = |p: &str| {
-        c.get(format!("{}{p}", s.api))
-            .header("cookie", format!("pkgpod_session={sid}"))
-            .send()
-            .unwrap()
-            .text()
-            .unwrap()
-    };
-    let two = format!("{url}/two");
-    let (ok, t) = post(
-        "/c/webhooks",
-        &[
-            ("name", "two"),
-            ("url", &two),
-            ("events", "version"),
-            ("repos", "a"),
-            ("repos", "b"),
-        ],
-    );
+    let (two, every) = (format!("{url}/two"), format!("{url}/every"));
+    let (ok, t) = hook("two", &two, "version", &["a", "b"], false);
     assert!(ok, "{t}");
     // Nothing ticked is not every repository.
-    let (ok, t) = post(
-        "/c/webhooks",
-        &[("name", "none"), ("url", &two), ("events", "version")],
-    );
+    let (ok, t) = hook("none", &two, "version", &[], false);
     assert!(!ok && t.contains("tick the repositories"), "{t}");
-    let every = format!("{url}/every");
-    let (ok, _) = post(
-        "/c/webhooks",
-        &[
-            ("name", "every"),
-            ("url", &every),
-            ("events", "version"),
-            ("repos", "*"),
-        ],
-    );
-    assert!(ok);
-    let hooks = s.json(&["webhook", "list"]);
+    let (ok, t) = hook("every", &every, "version", &["*"], false);
+    assert!(ok, "{t}");
     let repos = |n: &str| {
-        hooks
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|h| h["name"] == n)
-            .unwrap()["repos"]
-            .clone()
+        let hooks = s.json(&["webhook", "list"]);
+        let hook = hooks.as_array().unwrap().iter().find(|h| h["name"] == n);
+        hook.unwrap()["repos"].clone()
     };
     assert_eq!(repos("two"), json!(["a", "b"]));
     assert_eq!(repos("every"), json!([]));
     // What happens to a and b is sent; c's is not.
-    let f = s.dir.path().join("x.txt");
-    std::fs::write(&f, "x").unwrap();
     for r in ["c", "a", "b"] {
-        s.cli(&["upload", r, f.to_str().unwrap()]).unwrap();
+        s.upload_text(r, "x.txt", "x");
     }
     let t0 = Instant::now();
     loop {
@@ -1783,11 +1123,11 @@ fn webhooks_and_trust_for_some_repositories() {
         // before the hooks were, is sent depends on whether the worker
         // looked in between.
         let n = |p: &str| {
-            got.lock()
-                .unwrap()
+            let got = got.lock().unwrap();
+            let to = got
                 .iter()
-                .filter(|g| g.0 == p && g.2.contains("\"version\":2"))
-                .count()
+                .filter(|g| g.0 == p && g.2.contains("\"version\":2"));
+            to.count()
         };
         if n("/every") >= 3 && n("/two") >= 2 {
             break;
@@ -1799,24 +1139,21 @@ fn webhooks_and_trust_for_some_repositories() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    let to_two: Vec<String> = got
+    let mut to_two: Vec<String> = got
         .lock()
         .unwrap()
         .iter()
         .filter(|g| g.0 == "/two")
         .map(|g| {
-            serde_json::from_str::<Value>(&g.2).unwrap()["repo"]
-                .as_str()
-                .unwrap()
-                .to_string()
+            let v: Value = serde_json::from_str(&g.2).unwrap();
+            v["repo"].as_str().unwrap().to_string()
         })
         .collect();
-    let mut seen = to_two.clone();
-    seen.sort();
-    seen.dedup();
-    assert_eq!(seen, ["a", "b"], "{to_two:?}");
+    to_two.sort();
+    to_two.dedup();
+    assert_eq!(to_two, ["a", "b"]);
     // The Server page fills the form from a name, ticks included.
-    let pubs = page("/admin/server/publishing");
+    let pubs = console.page("/admin/server/publishing");
     assert!(
         pubs.contains(r#"data-for="hook-name" data-value="two""#)
             && pubs.contains("&#34;repos&#34;:[&#34;a&#34;,&#34;b&#34;]"),
@@ -1824,97 +1161,54 @@ fn webhooks_and_trust_for_some_repositories() {
     );
     // A repository's page lists what is sent for it, and makes one for it
     // alone, new only.
-    let set = page("/r/a/settings");
-    assert!(
-        set.contains("<legend>Repository</legend>") && !set.contains("Who has access"),
-        "{set}"
-    );
-    let sa = page("/r/a/access");
+    let set = console.page("/r/a/settings");
+    let only = set.contains("<legend>Repository</legend>") && !set.contains("Who has access");
+    assert!(only, "{set}");
+    let sa = console.page("/r/a/access");
     assert!(
         sa.contains("<b>two</b>") && sa.contains("<b>every</b>"),
         "{sa}"
     );
-    let sc = page("/r/c/access");
+    let sc = console.page("/r/c/access");
     assert!(
         !sc.contains("<b>two</b>") && sc.contains("<b>every</b>"),
         "{sc}"
     );
-    let (ok, t) = post(
-        "/c/webhooks",
-        &[
-            ("name", "two"),
-            ("url", &two),
-            ("events", "version"),
-            ("repos", "c"),
-            ("new", "1"),
-        ],
-    );
+    let (ok, t) = hook("two", &two, "version", &["c"], true);
     assert!(!ok && t.contains("there is a webhook"), "{t}");
     assert_eq!(repos("two"), json!(["a", "b"]));
-    let (ok, _) = post(
-        "/c/webhooks",
-        &[
-            ("name", "c-only"),
-            ("url", &two),
-            ("events", "label"),
-            ("repos", "c"),
-            ("new", "1"),
-        ],
-    );
-    assert!(ok);
-    assert!(page("/r/c/access").contains("<b>c-only</b>"));
+    let (ok, t) = hook("c-only", &two, "label", &["c"], true);
+    assert!(ok, "{t}");
+    assert!(console.page("/r/c/access").contains("<b>c-only</b>"));
     // Trust rules: ticked repositories; none is refused.
     s.cli_in(&["user", "add", "ci", "--password-stdin"], "ci-password-1")
         .unwrap();
-    let (ok, t) = post(
-        "/c/trust",
-        &[
-            ("name", "pub"),
-            ("github", "o/r"),
-            ("user", "ci"),
-            ("repos", "a"),
-            ("repos", "b"),
-            ("minutes", "15"),
-        ],
-    );
+    let trust = |name: &str, ticked: &[&str]| {
+        let mut form = vec![("name", name), ("github", "o/r"), ("user", "ci")];
+        form.extend(ticked.iter().map(|r| ("repos", *r)));
+        form.push(("minutes", "15"));
+        console.post("/c/trust", &form)
+    };
+    let (ok, t) = trust("pub", &["a", "b"]);
     assert!(ok, "{t}");
-    let (ok, t) = post(
-        "/c/trust",
-        &[
-            ("name", "none"),
-            ("github", "o/r"),
-            ("user", "ci"),
-            ("minutes", "15"),
-        ],
-    );
+    let (ok, t) = trust("none", &[]);
     assert!(!ok && t.contains("tick the repositories"), "{t}");
     let rules = s.json(&["trust", "list"]);
     assert_eq!(rules[0]["repos"], json!(["a", "b"]), "{rules}");
-    assert!(page("/r/b/access").contains("<b>pub</b>"));
-    assert!(!page("/r/c/access").contains("<b>pub</b>"));
+    assert!(console.page("/r/b/access").contains("<b>pub</b>"));
+    assert!(!console.page("/r/c/access").contains("<b>pub</b>"));
     // A repository deleted: lists that name it are kept, and save again.
     s.cli(&["repo", "delete", "b", "-y"]).unwrap();
-    s.cli(&[
-        "webhook", "add", "two", &two, "--events", "version", "--repos", "a,b",
-    ])
-    .unwrap();
-    let (ok, t) = post(
-        "/c/trust",
-        &[
-            ("name", "pub"),
-            ("github", "o/r"),
-            ("user", "ci"),
-            ("repos", "a"),
-            ("repos", "b"),
-            ("minutes", "15"),
-        ],
-    );
+    let add = |repos: &str| {
+        let a = [
+            "webhook", "add", "two", &two, "--events", "version", "--repos", repos,
+        ];
+        s.cli(&a)
+    };
+    add("a,b").unwrap();
+    let (ok, t) = trust("pub", &["a", "b"]);
     assert!(ok, "{t}");
-    let e = s
-        .cli(&[
-            "webhook", "add", "two", &two, "--events", "version", "--repos", "a,zz",
-        ])
-        .unwrap_err();
+    let e = add("a,zz").unwrap_err();
     assert!(e.contains("no repository"), "{e}");
 }
 
@@ -1923,24 +1217,15 @@ fn webhooks_and_trust_for_some_repositories() {
 fn webhooks_send_what_happens() {
     use std::sync::atomic::{AtomicU16, Ordering};
     let s = Server::start();
-    s.cli(&["repo", "create", "f", "-f", "files"]).unwrap();
-    s.cli(&[
-        "repo",
-        "create",
-        "m",
-        "-f",
-        "files",
-        "-k",
-        "mirror",
-        "-s",
-        "source=http://127.0.0.1:1/x/",
-    ])
-    .unwrap();
+    s.mkrepo("f -f files");
+    s.mkrepo("m -f files -k mirror -s source=http://127.0.0.1:1/x/");
     let status = std::sync::Arc::new(AtomicU16::new(200));
     let (url, got) = receiver(status.clone());
-    let add = |args: &[&str], secret: &str| {
+    // A webhook added with the CLI's arguments, split at spaces, and a
+    // secret if not empty.
+    let add = |args: &str, secret: &str| {
         let mut a = vec!["webhook", "add"];
-        a.extend_from_slice(args);
+        a.extend(args.split_whitespace());
         if secret.is_empty() {
             s.cli(&a).unwrap()
         } else {
@@ -1949,106 +1234,63 @@ fn webhooks_send_what_happens() {
         }
     };
     let out = add(
-        &[
-            "all",
-            &format!("{url}/all"),
-            "--events",
-            "version,label,job",
-        ],
+        &format!("all {url}/all --events version,label,job"),
         "s3cret",
     );
     assert!(out.contains("(with a secret)"), "{out}");
     add(
-        &[
-            "fails",
-            &format!("{url}/fails"),
-            "--events",
-            "job-failed",
-            "--repos",
-            "m",
-        ],
+        &format!("fails {url}/fails --events job-failed --repos m"),
         "",
     );
+    let gh = format!("gh {url}/repos/o/r/dispatches --kind github");
+    add(&format!("{gh} --events version --repos f"), "ghtoken");
     add(
-        &[
-            "gh",
-            &format!("{url}/repos/o/r/dispatches"),
-            "--kind",
-            "github",
-            "--events",
-            "version",
-            "--repos",
-            "f",
-        ],
-        "ghtoken",
-    );
-    add(
-        &[
-            "chat",
-            &format!("{url}/slack"),
-            "--kind",
-            "slack",
-            "--events",
-            "job-failed",
-        ],
+        &format!("chat {url}/slack --kind slack --events job-failed"),
         "",
     );
-    let e = s
-        .cli(&["webhook", "add", "bad", "ftp://x", "--events", "version"])
-        .unwrap_err();
-    assert!(e.contains("http(s)"), "{e}");
-    let e = s
-        .cli(&["webhook", "add", "bad", "http://x", "--events", "nothing"])
-        .unwrap_err();
-    assert!(e.contains("event \"nothing\""), "{e}");
+    for (to, events, said) in [
+        ("ftp://x", "version", "http(s)"),
+        ("http://x", "nothing", "event \"nothing\""),
+    ] {
+        let e = s.cli(&["webhook", "add", "bad", to, "--events", events]);
+        let e = e.unwrap_err();
+        assert!(e.contains(said), "{e}");
+    }
 
     // Waits for a delivery to `path` carrying `what`.
     let wait = |path: &str, what: &str| {
         let t = Instant::now();
         loop {
-            if let Some(x) = got
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(p, _, b)| p == path && b.contains(what))
-            {
+            let all = got.lock().unwrap().clone();
+            if let Some(x) = all.iter().find(|(p, _, b)| p == path && b.contains(what)) {
                 return x.clone();
             }
             assert!(
                 t.elapsed() < Duration::from_secs(15),
-                "no {what} to {path}: {:?}",
-                got.lock().unwrap()
+                "no {what} to {path}: {all:?}"
             );
             std::thread::sleep(Duration::from_millis(100));
         }
     };
     let header = |h: &[(String, String)], k: &str| {
-        h.iter()
-            .find(|(n, _)| n == k)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default()
+        let v = h.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        v.unwrap_or_default()
     };
     s.cli(&["webhook", "ping", "all"]).unwrap();
     let (_, h, _) = wait("/all", "\"ping\"");
     assert_eq!(header(&h, "x-pkgpod-event"), "ping");
 
     // A new version: signed JSON, and a repository_dispatch.
-    let file = s.dir.path().join("a.txt");
-    std::fs::write(&file, "a").unwrap();
-    s.cli(&["upload", "f", file.to_str().unwrap()]).unwrap();
+    s.upload_text("f", "a.txt", "a");
     let (_, h, body) = wait("/all", "a.txt");
     let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        (v["repo"].as_str(), v["event"].as_str()),
-        (Some("f"), Some("version"))
-    );
+    let said = (v["repo"].as_str(), v["event"].as_str());
+    assert_eq!(said, (Some("f"), Some("version")));
     assert!(v["summary"].as_str().unwrap().contains("a.txt"), "{v}");
     let mac = pkgpod_server::ops::webhooks::hmac_sha256(b"s3cret", body.as_bytes());
     let hexmac: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(
-        header(&h, "x-pkgpod-signature-256"),
-        format!("sha256={hexmac}")
-    );
+    let signature = header(&h, "x-pkgpod-signature-256");
+    assert_eq!(signature, format!("sha256={hexmac}"));
     let (_, h, body) = wait("/repos/o/r/dispatches", "a.txt");
     assert!(body.contains("\"event_type\":\"pkgpod-version\""), "{body}");
     assert_eq!(header(&h, "authorization"), "Bearer ghtoken");
@@ -2068,69 +1310,45 @@ fn webhooks_send_what_happens() {
     // A receiver that fails: kept pending with its answer, then sent again.
     status.store(500, Ordering::Relaxed);
     let before = got.lock().unwrap().len();
-    s.cli(&["upload", "f", file.to_str().unwrap(), "-s", "path=b.txt"])
-        .unwrap();
-    let t = Instant::now();
-    let failed = loop {
-        let d = s.json(&["webhook", "deliveries", "all"]);
-        if let Some(x) = d
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["attempts"] == json!(1) && x["state"] == "pending")
-        {
-            break x.clone();
+    s.upload_text("f", "b.txt", "a");
+    // The delivery of `all` that `pick` finds, waited for.
+    let delivery = |pick: &dyn Fn(&Value) -> bool| {
+        let t = Instant::now();
+        loop {
+            let d = s.json(&["webhook", "deliveries", "all"]);
+            if let Some(x) = d.as_array().unwrap().iter().find(|x| pick(x)) {
+                return x.clone();
+            }
+            assert!(t.elapsed() < Duration::from_secs(15), "{d}");
+            std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(t.elapsed() < Duration::from_secs(15), "{d}");
-        std::thread::sleep(Duration::from_millis(100));
     };
+    let failed = delivery(&|x| x["attempts"] == json!(1) && x["state"] == "pending");
     assert!(got.lock().unwrap().len() > before);
     assert_eq!(failed["status"], json!(500), "{failed}");
-    assert!(
-        failed["error"].as_str().unwrap().contains("answered 500"),
-        "{failed}"
-    );
-    assert!(
-        failed["next_try"].as_i64().unwrap() > pkgpod_base_now() + 30,
-        "{failed}"
-    );
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("answered 500"), "{failed}");
+    let next = failed["next_try"].as_i64().unwrap();
+    assert!(next > pkgpod_base_now() + 30, "{failed}");
     status.store(200, Ordering::Relaxed);
     s.cli(&["webhook", "retry", "all", &failed["id"].to_string()])
         .unwrap();
-    let t = Instant::now();
-    loop {
-        let d = s.json(&["webhook", "deliveries", "all"]);
-        let x = d
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["id"] == failed["id"])
-            .unwrap()
-            .clone();
-        if x["state"] == "ok" {
-            assert_eq!(x["attempts"], json!(2));
-            break;
-        }
-        assert!(t.elapsed() < Duration::from_secs(15), "{x}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let sent = delivery(&|x| x["id"] == failed["id"] && x["state"] == "ok");
+    assert_eq!(sent["attempts"], json!(2), "{sent}");
     let list = s.cli(&["webhook", "list"]).unwrap();
-    assert!(
-        list.contains("all") && list.contains("gh") && list.contains("version ok"),
-        "{list}"
-    );
+    let listed = list.contains("all") && list.contains("gh") && list.contains("version ok");
+    assert!(listed, "{list}");
     // Server admins only; a removed hook sends nothing more.
     s.cli_in(
         &["user", "add", "u", "--password-stdin"],
         "u-password-12345",
     )
     .unwrap();
-    let r = reqwest::blocking::Client::new()
-        .get(format!("{}/api/v1/webhooks", s.api))
-        .basic_auth("u", Some("u-password-12345"))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 403);
+    let (st, _) = get(
+        &format!("{}/api/v1/webhooks", s.api),
+        Some(("u", "u-password-12345")),
+    );
+    assert_eq!(st, 403);
     s.cli(&["webhook", "remove", "gh"]).unwrap();
     assert!(!s.cli(&["webhook", "list"]).unwrap().contains("dispatches"));
 }
@@ -2142,125 +1360,63 @@ fn webhooks_send_what_happens() {
 #[test]
 fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
     let s = Server::start();
-    s.cli(&["repo", "create", "t", "-f", "files"]).unwrap();
+    s.mkrepo("t -f files");
     let f = s.dir.path().join("f.txt");
     std::fs::write(&f, "x").unwrap();
     let f = f.to_str().unwrap();
-    let e = s.cli(&["upload", "t", f, "-s", "pth=a/"]).unwrap_err();
-    assert!(
-        e.contains("no parameter \"pth\"") && e.contains("path, replace, link"),
-        "{e}"
-    );
-    let e = s
-        .cli(&["upload", "t", f, "-s", "path=a/", "-s", "replace=maybe"])
-        .unwrap_err();
-    assert!(e.contains("true or false"), "{e}");
-    s.cli(&["upload", "t", f, "-s", "path=a/"]).unwrap();
-    // The same over PUT.
-    let pw = std::fs::read_to_string(s.dir.path().join("data/admin-password")).unwrap();
-    let put = |q: &str| {
-        reqwest::blocking::Client::new()
-            .put(s.url(&format!("/t/b/f.txt{q}")))
-            .basic_auth("admin", Some(pw.trim()))
-            .body("y")
-            .send()
-            .unwrap()
+    // An upload of f.txt with the CLI's arguments, split at spaces.
+    let upload = |args: &str| {
+        let mut a = vec!["upload", "t", f];
+        a.extend(args.split_whitespace());
+        s.cli(&a)
     };
-    let r = put("?rplace=true");
-    assert_eq!(r.status().as_u16(), 400);
-    let body = r.text().unwrap();
+    let create = |args: &str| {
+        let mut a = vec!["repo", "create"];
+        a.extend(args.split_whitespace());
+        s.cli(&a)
+    };
+    let e = upload("-s pth=a/").unwrap_err();
+    let said = e.contains("no parameter \"pth\"") && e.contains("path, replace, link");
+    assert!(said, "{e}");
+    let e = upload("-s path=a/ -s replace=maybe").unwrap_err();
+    assert!(e.contains("true or false"), "{e}");
+    upload("-s path=a/").unwrap();
+    // The same over PUT.
+    let pw = admin_password(&s);
+    let admin = ("admin", pw.as_str());
+    let put = |path: &str| put_with(&s.url(&format!("/t/{path}")), admin, "y");
+    let (st, body) = put("b/f.txt?rplace=true");
+    assert_eq!(st, 400);
     assert!(body.contains("rplace"), "{body}");
-    assert_eq!(put("?replace=true").status().as_u16(), 201);
+    assert_eq!(put("b/f.txt?replace=true").0, 201);
     // mtime is an upload parameter too, from the CLI and over PUT.
-    s.cli(&["upload", "t", f, "-s", "path=m/", "-s", "mtime=1700000000"])
-        .unwrap();
-    let c = reqwest::blocking::Client::new();
-    let r = c
-        .put(s.url("/t/p/f.txt?mtime=1600000000"))
-        .basic_auth("admin", Some(pw.trim()))
-        .body("y")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
-    for (path, when) in [
-        ("/t/m/f.txt", "Tue, 14 Nov 2023 22:13:20 GMT"),
-        ("/t/p/f.txt", "Sun, 13 Sep 2020 12:26:40 GMT"),
-    ] {
-        let r = c
-            .get(s.url(path))
-            .basic_auth("admin", Some(pw.trim()))
-            .send()
-            .unwrap();
-        assert_eq!(r.headers()["last-modified"], when, "{path}");
-    }
+    upload("-s path=m/ -s mtime=1700000000").unwrap();
+    assert_eq!(put("p/f.txt?mtime=1600000000").0, 201);
+    let modified = |path: &str| {
+        let r = reqwest::blocking::Client::new().get(s.url(path));
+        let r = r.basic_auth(admin.0, Some(admin.1)).send().unwrap();
+        r.headers()["last-modified"].to_str().unwrap().to_string()
+    };
+    assert_eq!(modified("/t/m/f.txt"), "Tue, 14 Nov 2023 22:13:20 GMT");
+    assert_eq!(modified("/t/p/f.txt"), "Sun, 13 Sep 2020 12:26:40 GMT");
     // But not one after what an HTTP date can say: the file could not
     // be served.
-    let e = s
-        .cli(&[
-            "upload",
-            "t",
-            f,
-            "-s",
-            "path=y/",
-            "-s",
-            "mtime=253402300800",
-        ])
-        .unwrap_err();
+    let e = upload("-s path=y/ -s mtime=253402300800").unwrap_err();
     assert!(e.contains("9999"), "{e}");
-    let r = c
-        .put(s.url("/t/y/f.txt?mtime=9223372036854775807"))
-        .basic_auth("admin", Some(pw.trim()))
-        .body("y")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 400);
-    s.cli(&[
-        "upload",
-        "t",
-        f,
-        "-s",
-        "path=y/",
-        "-s",
-        "mtime=253402300799",
-    ])
-    .unwrap();
-    let r = c
-        .get(s.url("/t/y/f.txt"))
-        .basic_auth("admin", Some(pw.trim()))
-        .send()
-        .unwrap();
-    assert_eq!(
-        r.headers()["last-modified"],
-        "Fri, 31 Dec 9999 23:59:59 GMT"
-    );
+    assert_eq!(put("y/f.txt?mtime=9223372036854775807").0, 400);
+    upload("-s path=y/ -s mtime=253402300799").unwrap();
+    assert_eq!(modified("/t/y/f.txt"), "Fri, 31 Dec 9999 23:59:59 GMT");
     // Nor one that is not whole seconds, which is not taken as now:
     // the file's own time would be lost without a word.
     for m in ["abc", "1e3", "1700000000.5", "99999999999999999999"] {
-        let e = s
-            .cli(&[
-                "upload",
-                "t",
-                f,
-                "-s",
-                "path=z/",
-                "-s",
-                &format!("mtime={m}"),
-            ])
-            .unwrap_err();
+        let e = upload(&format!("-s path=z/ -s mtime={m}")).unwrap_err();
         assert!(e.contains("z/f.txt: mtime"), "{m}: {e}");
     }
-    let r = c
-        .put(s.url("/t/z/f.txt?mtime=1.5"))
-        .basic_auth("admin", Some(pw.trim()))
-        .body("y")
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 400);
-    let body = r.text().unwrap();
+    let (st, body) = put("z/f.txt?mtime=1.5");
+    assert_eq!(st, 400);
     assert!(body.contains("z/f.txt: mtime"), "{body}");
     // Empty is now.
-    s.cli(&["upload", "t", f, "-s", "path=z/", "-s", "mtime="])
-        .unwrap();
+    upload("-s path=z/ -s mtime=").unwrap();
     // And operations.
     let e = s
         .cli(&["op", "t", "move", "from=a", "too=c", "-y"])
@@ -2276,129 +1432,59 @@ fn misspelt_parameters_and_secrets_in_addresses_are_refused() {
         ("proxy", "upstream", "http:/u:secret@files.example.org/"),
         ("proxy", "upstream", "https://u:a/secret@files.example.org/"),
     ] {
-        let e = s
-            .cli(&[
-                "repo",
-                "create",
-                kind,
-                "-f",
-                "files",
-                "-k",
-                kind,
-                "-s",
-                &format!("{setting}={address}"),
-            ])
-            .unwrap_err();
-        assert!(
-            e.contains("no user or password") && !e.contains("secret"),
-            "{e}"
-        );
+        let e = create(&format!("{kind} -f files -k {kind} -s {setting}={address}"));
+        let e = e.unwrap_err();
+        let said = e.contains("no user or password") && !e.contains("secret");
+        assert!(said, "{address}: {e}");
     }
-    // A registry named by its host, with a :// further on.
-    let e = s
-        .cli(&[
-            "repo",
-            "create",
-            "proxy",
-            "-f",
-            "oci",
-            "-k",
-            "proxy",
-            "-s",
-            "upstream=u:secret@ghcr.io/x://y",
-        ])
-        .unwrap_err();
-    assert!(
-        e.contains("no user or password") && !e.contains("secret"),
-        "{e}"
-    );
-    // Whatever the source's scheme, also in a deb mirror, which checks
-    // no more of its source (a file:/// one is a server admin's).
-    for (format, address) in [
-        ("deb", "rsync://u:secret@files.example.org/m/"),
-        ("deb", "rsync://u:a/secret@files.example.org/m/"),
-        ("deb", "ftp://u:secret@files.example.org/x/"),
-        ("deb", "sftp://u:secret@files.example.org/"),
-        ("deb", "u:secret@files.example.org::m"),
-        ("deb", "//u:secret@files.example.org/x/"),
-        ("rpm", "u:secret@files.example.org::m"),
-        ("files", "rsync://u%3Asecret@files.example.org/m/"),
+    // A registry named by its host, with a :// further on; whatever the
+    // source's scheme, also in a deb mirror, which checks no more of its
+    // source (a file:/// one is a server admin's).
+    for (name, format, setting) in [
+        ("proxy", "oci", "upstream=u:secret@ghcr.io/x://y"),
+        (
+            "mirror",
+            "deb",
+            "source=rsync://u:secret@files.example.org/m/",
+        ),
+        (
+            "mirror",
+            "deb",
+            "source=rsync://u:a/secret@files.example.org/m/",
+        ),
+        (
+            "mirror",
+            "deb",
+            "source=ftp://u:secret@files.example.org/x/",
+        ),
+        ("mirror", "deb", "source=sftp://u:secret@files.example.org/"),
+        ("mirror", "deb", "source=u:secret@files.example.org::m"),
+        ("mirror", "deb", "source=//u:secret@files.example.org/x/"),
+        ("mirror", "rpm", "source=u:secret@files.example.org::m"),
+        (
+            "mirror",
+            "files",
+            "source=rsync://u%3Asecret@files.example.org/m/",
+        ),
     ] {
-        let e = s
-            .cli(&[
-                "repo",
-                "create",
-                "mirror",
-                "-f",
-                format,
-                "-k",
-                "mirror",
-                "-s",
-                &format!("source={address}"),
-            ])
-            .unwrap_err();
-        assert!(
-            e.contains("no user or password") && !e.contains("secret"),
-            "{address}: {e}"
-        );
+        let e = create(&format!("{name} -f {format} -k {name} -s {setting}"));
+        let e = e.unwrap_err();
+        let said = e.contains("no user or password") && !e.contains("secret");
+        assert!(said, "{setting}: {e}");
     }
     // A user name alone is no secret to rsync, which takes the password
     // from elsewhere.
-    for (name, format, address) in [
-        ("dm", "deb", "rsync://u@files.example.org/m/"),
-        ("fm", "files", "u@files.example.org::m/a@b/"),
-    ] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            format,
-            "-k",
-            "mirror",
-            "-s",
-            &format!("source={address}"),
-        ])
-        .unwrap();
-    }
+    s.mkrepo("dm -f deb -k mirror -s source=rsync://u@files.example.org/m/");
+    s.mkrepo("fm -f files -k mirror -s source=u@files.example.org::m/a@b/");
     // An upstream is not one of our addresses, where '@label' picks a
     // version: its path may have an @ segment (npm scopes, a directory
     // named @latest), and what is under it is fetched.
-    s.cli(&[
-        "repo",
-        "create",
-        "up",
-        "-f",
-        "files",
-        "-s",
-        "visibility=public",
-    ])
-    .unwrap();
+    s.mkrepo("up -f files -s visibility=public");
     s.cli(&["upload", "up", f, "-s", "path=d/@x/"]).unwrap();
-    for (name, format, upstream) in [
-        ("fp", "files", s.url("/up/d/@x/")),
-        ("np", "npm", "https://files.example.org/@scope/".to_string()),
-    ] {
-        s.cli(&[
-            "repo",
-            "create",
-            name,
-            "-f",
-            format,
-            "-k",
-            "proxy",
-            "-s",
-            &format!("upstream={upstream}"),
-        ])
-        .unwrap();
-    }
-    let r = c
-        .get(s.url("/fp/f.txt"))
-        .basic_auth("admin", Some(pw.trim()))
-        .send()
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(r.text().unwrap(), "x");
+    let fp = s.url("/up/d/@x/");
+    s.mkrepo(&format!("fp -f files -k proxy -s upstream={fp}"));
+    s.mkrepo("np -f npm -k proxy -s upstream=https://files.example.org/@scope/");
+    assert_eq!(get(&s.url("/fp/f.txt"), Some(admin)), (200, "x".into()));
     let e = s
         .cli(&["repo", "set", "fp", "urls=https://files.example.org/@x/"])
         .unwrap_err();
