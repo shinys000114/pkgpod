@@ -87,7 +87,7 @@ impl Drop for Held<'_> {
 impl Pool {
     /// A place, if fewer than `max` are held (0: no limit); none counts
     /// one refused.
-    fn take(&self, max: usize) -> Option<Held<'_>> {
+    pub(crate) fn take(&self, max: usize) -> Option<Held<'_>> {
         let mut n = self.now.load(Ordering::Acquire);
         loop {
             if max > 0 && n >= max {

@@ -395,11 +395,12 @@ fn health(url: &str, bearer: Option<&str>) -> (u16, String, Value) {
 }
 
 /// healthz and readyz on the management listener and every serving
-/// one, kept by no cache (credentials refused too): ok; a storage
-/// offline is degraded, told by name to a server admin alone; a
-/// serving listener that does not listen, first starting, then failed
-/// for its address held, makes the server not ready (503) until it is
-/// disabled. What the serving listeners' readyz found is kept a second.
+/// one, kept by no cache (a token refused too): ok; a storage offline
+/// is degraded, told by name to a server admin alone, on the
+/// management listener; a serving listener that does not listen, first
+/// starting, then failed for its address held, makes the server not
+/// ready (503) until it is disabled. What readyz found is kept a
+/// second, on every listener.
 #[test]
 fn health_both_listeners_say_whether_the_server_is_ready() {
     use serde_json::json;
@@ -430,21 +431,25 @@ fn health_both_listeners_say_whether_the_server_is_ready() {
     for url in [mgmt(&s, "readyz"), serving(&s, "readyz")] {
         let (st, _, v) = health(&url, None);
         assert_eq!((st, &v), (200, &degraded), "{url}");
-        let (st, cc, v) = health(&url, Some(&admin));
-        assert_eq!((st, cc.as_str()), (200, "no-store"), "{url}: {v}");
-        assert_eq!(v["reasons"], degraded["reasons"], "{v}");
-        let d = &v["details"][0];
-        assert_eq!(
-            (&d["reason"], &d["storage"]),
-            (&"storage_offline".into(), &"hdd".into())
-        );
-        assert!(d["error"].as_str().unwrap().contains("not mounted"), "{v}");
-        assert_eq!(v["requests"]["serving"]["limit"], 256, "{v}");
-        assert_eq!(v["requests"]["management"]["limit"], 64, "{v}");
     }
+    // The serving listeners tell a server admin no more.
+    let (st, _, v) = health(&serving(&s, "readyz"), Some(&admin));
+    assert_eq!((st, v), (200, degraded.clone()));
+    let (st, cc, v) = health(&mgmt(&s, "readyz"), Some(&admin));
+    assert_eq!((st, cc.as_str()), (200, "no-store"), "{v}");
+    assert_eq!(v["reasons"], degraded["reasons"], "{v}");
+    let d = &v["details"][0];
+    assert_eq!(
+        (&d["reason"], &d["storage"]),
+        (&"storage_offline".into(), &"hdd".into())
+    );
+    assert!(d["error"].as_str().unwrap().contains("not mounted"), "{v}");
+    assert_eq!(v["requests"]["serving"]["limit"], 256, "{v}");
+    assert_eq!(v["requests"]["management"]["limit"], 64, "{v}");
     let (st, cc, v) = health(&mgmt(&s, "readyz"), Some("hello"));
     assert_eq!((st, cc.as_str()), (401, "no-store"), "{v}");
     assert_eq!(v["code"], "unauthorized", "{v}");
+    assert_eq!(health(&serving(&s, "readyz"), Some("hello")).2, degraded);
 
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = held.local_addr().unwrap().to_string();
@@ -453,6 +458,13 @@ fn health_both_listeners_say_whether_the_server_is_ready() {
     let mut seen: Vec<String> = Vec::new();
     let v = loop {
         let (st, _, v) = health(&mgmt(&s, "readyz"), Some(&admin));
+        // Degraded as found up to a second before.
+        if st == 200 && seen.is_empty() {
+            assert_eq!(v["reasons"], degraded["reasons"], "{v}");
+            assert!(t.elapsed() < Duration::from_secs(5), "{v}");
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         assert_eq!(st, 503, "{v}");
         assert_eq!(v["status"], "unavailable", "{v}");
         assert_eq!(v["reasons"][1], "storage_offline", "{v}");
@@ -486,9 +498,58 @@ fn health_both_listeners_say_whether_the_server_is_ready() {
     assert_eq!(health(&serving(&s, "healthz"), None), alive);
 
     s.pkgpod(&format!("listener set extra {addr} --disabled"));
-    let (st, _, v) = health(&mgmt(&s, "readyz"), None);
+    let t = Instant::now();
+    let (st, v) = loop {
+        let (st, _, v) = health(&mgmt(&s, "readyz"), None);
+        if (st, &v) == (200, &degraded) || t.elapsed() > Duration::from_secs(5) {
+            break (st, v);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert_eq!((st, v), (200, degraded));
     drop(held);
+}
+
+/// readyz never checks a password, on either listener: Basic
+/// credentials are as none, a wrong password neither refused nor
+/// counted toward a lock (the user's password still logs in after two
+/// dozen), a right one telling no more; a server admin is told more on
+/// the management listener for a token or a console session alone.
+#[test]
+fn limit_readyz_never_checks_a_password() {
+    use serde_json::json;
+    let s = Server::start();
+    s.mkrepo("f -f files");
+    s.add_user("dev", &[("f", "read")]);
+    let mgmt = format!("{}/readyz", s.api);
+    let serving = s.url("/.well-known/pkgpod/readyz");
+    let ok = json!({"status": "ok", "reasons": []});
+    let basic = |url: &str, user: &str, pw: &str| {
+        let r = reqwest::blocking::Client::new()
+            .get(url)
+            .basic_auth(user, Some(pw))
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.json::<Value>().unwrap())
+    };
+    let pw = admin_password(&s);
+    for url in [&mgmt, &serving] {
+        for _ in 0..12 {
+            assert_eq!(basic(url, "dev", "not-the-password"), (200, ok.clone()));
+        }
+        assert_eq!(basic(url, "admin", &pw), (200, ok.clone()), "{url}");
+    }
+    let repo = format!("{}/api/v1/repos/f", s.api);
+    assert_eq!(get(&repo, Some(("dev", "dev-password"))).0, 200);
+
+    let admin = s.add_token("ready --admin");
+    assert_eq!(health(&serving, Some(&admin)).2, ok);
+    let (st, _, v) = health(&mgmt, Some(&admin));
+    assert_eq!((st, &v["details"]), (200, &json!([])), "{v}");
+    let c = Console::admin(&s, "boss");
+    let v: Value = c.get("/readyz").send().unwrap().json().unwrap();
+    assert_eq!(v["details"], json!([]), "{v}");
+    assert_eq!(v["requests"]["management"]["limit"], 64, "{v}");
 }
 
 /// The serving listeners take `max_requests` at once, an upload while

@@ -948,10 +948,12 @@ reading in readyz, doctor, `/metrics` and the console alike.
   taken (see [Serving](#serving)); `Busy`, the mark of a request taken
   past half its pool, whose refusal reads no body off.
 - `health.rs`: `/healthz` and `/readyz`, and the serving listeners'
-  `/.well-known/pkgpod/healthz` and `readyz`. It keeps nothing:
-  `health::ready` reads `App::stopping`, the listeners, the storages'
-  marks and the disks' last reading, off the async threads and five
-  seconds at most.
+  `/.well-known/pkgpod/healthz` and `readyz`. `health::ready` reads
+  `App::stopping`, the listeners, the storages' marks and the disks'
+  last reading, off the async threads and five seconds at most; what
+  it found is kept a second for every listener (`App::ready`). readyz
+  never checks a password: the serving listeners' reads no
+  credentials, and the management one's takes a token or a session.
 - `disk.rs`: `App::disk`, each filesystem as last read (`Disks`):
   as the server starts, every 30 seconds (`disk::watch`), at once after
   a 507 (`disk::answered`, a layer of both routers) and by whatever

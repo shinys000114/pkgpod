@@ -11,27 +11,33 @@
 //! healthz is 200 while the process answers. readyz is 503 while the
 //! server is not ready, and 200 otherwise, `ok`, or `degraded` while it
 //! serves all but some: why is one or more of [`REASONS`]. Anyone is
-//! told the state's word and the reasons' codes; a server admin also
-//! what each is about (a listener's, a storage's name, a disk's figures)
-//! and the requests in flight. What the serving listeners' readyz finds
-//! (a read of the database) is kept [`KEPT`] ([`Kept`]), as anyone may
-//! ask it at any rate; the management listener's is found each time.
-//! Credentials refused are answered `no-store` too.
+//! told the state's word and the reasons' codes; a server admin, on the
+//! management listener, also what each is about (a listener's, a
+//! storage's name, a disk's figures) and the requests in flight. readyz
+//! never checks a password (slow on purpose, and outside the limit it
+//! would fill the blocking threads): the serving listeners' readyz
+//! answers every caller alike, credentials or none, and the management
+//! one's takes a token or a console session, Basic credentials being
+//! as none.
+//! What readyz finds (a read of the database) is kept [`KEPT`]
+//! ([`Kept`]), on every listener, as anyone may ask it at any rate; the
+//! requests in flight are told as they are. A token refused is
+//! answered `no-store` too.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
+use crate::App;
 use crate::api::Who;
-use crate::auth::Caller;
 use crate::ops::{disk, limit, listeners};
-use crate::{App, Error};
 
 /// The health paths of the management listener.
 pub const MANAGEMENT_PATHS: [&str; 2] = ["/healthz", "/readyz"];
@@ -68,12 +74,12 @@ pub const REASONS: [(&str, bool); 8] = [
 /// How long readyz waits for its checks (a read of the database).
 const WAIT: Duration = Duration::from_secs(5);
 
-/// How long the serving listeners' readyz keeps what it found.
+/// How long readyz keeps what it found.
 pub const KEPT: Duration = Duration::from_secs(1);
 
-/// What the serving listeners' readyz last found ([`ready_now`]), and
-/// when: found again once it is [`KEPT`] old, by one request while the
-/// others wait for it.
+/// What readyz last found ([`ready_now`]), on any listener, and when:
+/// found again once it is [`KEPT`] old, by one request while the others
+/// wait for it.
 #[derive(Default)]
 pub struct Kept(tokio::sync::Mutex<Option<(Instant, Vec<Why>)>>);
 
@@ -201,9 +207,8 @@ async fn ready_now(app: &Arc<App>) -> Vec<Why> {
 }
 
 /// [`ready_now`] as found within [`KEPT`], kept in `app` ([`Kept`]):
-/// the serving listeners' readyz reads the database once a second at
-/// most, however often it is asked. The server stopping is told at
-/// once.
+/// readyz reads the database once a second at most, however often it
+/// is asked on any listener. The server stopping is told at once.
 async fn ready_kept(app: &Arc<App>) -> Vec<Why> {
     let mut why = {
         let mut kept = app.ready.0.lock().await;
@@ -279,20 +284,30 @@ pub async fn healthz() -> Response {
     alive()
 }
 
-/// `/readyz` on the management listener: a server admin (a token, a
-/// password, a console session) is told more; credentials refused are
-/// answered as the API refuses them, kept by no cache.
-pub async fn readyz(State(app): State<Arc<App>>, who: Result<Who, Error>) -> Response {
-    let c = match who {
+/// `/readyz` on the management listener: a server admin (a token, or a
+/// console session) is told more. No password is checked: Basic
+/// credentials are as none. A token refused is answered as the API
+/// refuses it, kept by no cache.
+pub async fn readyz(State(app): State<Arc<App>>, mut parts: Parts) -> Response {
+    let basic = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.as_bytes().get(..6))
+        .is_some_and(|v| v.eq_ignore_ascii_case(b"basic "));
+    if basic {
+        parts.headers.remove(header::AUTHORIZATION);
+    }
+    let c = match Who::from_request_parts(&mut parts, &app).await {
         Ok(Who(c)) => c,
         Err(e) => return unkept(e.into_response()),
     };
-    let why = ready_now(&app).await;
+    let why = ready_kept(&app).await;
     answer(&app, &why, c.is_admin())
 }
 
 /// The serving listeners' health paths ([`SERVING_PATHS`]), answered before
-/// anything else looks at the request; the rest goes on to `next`.
+/// anything else looks at the request, the same to every caller (no
+/// credentials are read); the rest goes on to `next`.
 pub async fn serving(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     let Some(i) = SERVING_PATHS.iter().position(|p| *p == req.uri().path()) else {
         return next.run(req).await;
@@ -306,37 +321,8 @@ pub async fn serving(State(app): State<Arc<App>>, req: Request, next: Next) -> R
     if i == 0 {
         return alive();
     }
-    let peer = crate::auth::lockout::peer_of(req.extensions());
-    let admin = match admin_of(&app, req.headers().clone(), peer).await {
-        Ok(a) => a,
-        Err(e @ Error::LoginLocked(_)) => return unkept(e.into_response()),
-        Err(_) => return unkept(crate::serving::deny(&Caller::anonymous())),
-    };
     let why = ready_kept(&app).await;
-    answer(&app, &why, admin)
-}
-
-/// Whether the caller of headers `h` from `peer`, on a serving
-/// listener, is a server admin; credentials refused as the serving
-/// listeners refuse them: logins locked as they are, else once a wrong
-/// password's wait is over.
-async fn admin_of(
-    app: &Arc<App>,
-    h: axum::http::HeaderMap,
-    peer: Option<std::net::IpAddr>,
-) -> Result<bool, Error> {
-    if !h.contains_key(header::AUTHORIZATION) {
-        return Ok(false);
-    }
-    let a = app.clone();
-    let c =
-        tokio::task::spawn_blocking(move || crate::serving::basic_caller(&a, &h, "serving", peer))
-            .await;
-    match c? {
-        Ok(c) => Ok(c.is_admin()),
-        Err(e @ Error::LoginFailed(_)) => Err(crate::auth::lockout::after_delay(e).await),
-        Err(e) => Err(e),
-    }
+    answer(&app, &why, false)
 }
 
 #[cfg(test)]
@@ -470,6 +456,8 @@ mod tests {
     /// On a serving listener, on every host: healthz and readyz before
     /// anything else, GET or HEAD alone; another path goes on. What
     /// readyz found is kept a second, but for the server stopping.
+    /// Credentials are not read (see
+    /// `limit_readyz_checks_no_password_on_either_listener`).
     #[tokio::test(flavor = "multi_thread")]
     async fn health_on_serving_listeners() {
         let (_d, app) = crate::serving::proxy::tests::app();
@@ -518,5 +506,147 @@ mod tests {
         assert_eq!(a.headers()[header::ALLOW], "GET, HEAD");
         let a = ask("GET", "/.well-known/pkgpod/readyz/").await.unwrap();
         assert_eq!(a.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// readyz's answer on the serving listeners (`/.well-known/...`)
+    /// or the management one (`/readyz`), sent `auth` and `cookie` if
+    /// given: its status and JSON.
+    async fn ask_ready(
+        app: &Arc<App>,
+        path: &str,
+        auth: Option<&str>,
+        cookie: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut req = axum::http::Request::builder()
+            .uri(path)
+            .header(header::HOST, "apt.example.org");
+        if let Some(a) = auth {
+            req = req.header(header::AUTHORIZATION, a);
+        }
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        let req = req.body(Body::empty()).unwrap();
+        let r = if path == "/readyz" {
+            crate::web::router(app.clone())
+        } else {
+            crate::serving::router(app.clone())
+        };
+        let a = r.oneshot(req).await.unwrap();
+        let st = a.status();
+        assert_eq!(a.headers()[header::CACHE_CONTROL], "no-store", "{path}");
+        let b = axum::body::to_bytes(a.into_body(), 1 << 16).await.unwrap();
+        (st, serde_json::from_slice(&b).unwrap())
+    }
+
+    /// readyz never checks a password: Basic credentials are as none on
+    /// both listeners, a wrong password neither refused nor counted
+    /// toward a lock, a right one telling no more; the serving
+    /// listeners answer every caller alike, and the management one
+    /// tells a server admin more for a token or a console session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limit_readyz_checks_no_password_on_either_listener() {
+        use base64::Engine;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        listeners::remove(&app.db, "default").unwrap();
+        let boss = app.auth.create_user("boss", "boss-password", true).unwrap();
+        let (token, _) = app
+            .auth
+            .create_token(
+                "boss",
+                "ready",
+                &[],
+                crate::auth::Role::Admin,
+                None,
+                crate::auth::TokenKind::User,
+            )
+            .unwrap();
+        let (sid, _) = app.auth.create_session(&boss).unwrap();
+        let basic = |pw: &str| {
+            let b = base64::engine::general_purpose::STANDARD.encode(format!("boss:{pw}"));
+            format!("Basic {b}")
+        };
+        let ok = json!({"status": "ok", "reasons": []});
+        let (wrong, right) = (basic("not-the-password"), basic("boss-password"));
+        let bearer = format!("Bearer {token}");
+        let cookie = format!("pkgpod_session={sid}");
+        for path in ["/readyz", "/.well-known/pkgpod/readyz"] {
+            for _ in 0..12 {
+                let a = ask_ready(&app, path, Some(&wrong), None).await;
+                assert_eq!(a, (StatusCode::OK, ok.clone()), "{path}");
+            }
+            let a = ask_ready(&app, path, Some(&right), None).await;
+            assert_eq!(a, (StatusCode::OK, ok.clone()), "{path}");
+        }
+        // None of them was a failed login: the password still logs in.
+        assert!(app.auth.login("boss", "boss-password", "api", "").is_ok());
+
+        let path = "/.well-known/pkgpod/readyz";
+        for auth in [bearer.as_str(), "Bearer hello", "hello"] {
+            let a = ask_ready(&app, path, Some(auth), Some(&cookie)).await;
+            assert_eq!(a, (StatusCode::OK, ok.clone()), "{auth}");
+        }
+        for (auth, cookie) in [(Some(bearer.as_str()), None), (None, Some(cookie.as_str()))] {
+            let (st, v) = ask_ready(&app, "/readyz", auth, cookie).await;
+            assert_eq!((st, &v["details"]), (StatusCode::OK, &json!([])), "{v}");
+            assert_eq!(v["requests"]["management"]["limit"], 64, "{v}");
+        }
+        // A Basic password is no session's either.
+        let (_, v) = ask_ready(&app, "/readyz", Some(&right), Some(&cookie)).await;
+        assert_eq!(v["details"], json!([]), "{v}");
+        let (st, v) = ask_ready(&app, "/readyz", Some("Bearer hello"), None).await;
+        assert_eq!(
+            (st, &v["code"]),
+            (StatusCode::UNAUTHORIZED, &json!("unauthorized"))
+        );
+    }
+
+    /// The management listener's readyz keeps what it found a second, as
+    /// the serving listeners' does (one finding for both), a server
+    /// admin's details too; the requests in flight are told as they
+    /// are, and the server stopping at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limit_readyz_on_the_management_listener_is_kept_a_second() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        app.auth.create_user("boss", "boss-password", true).unwrap();
+        let (token, _) = app
+            .auth
+            .create_token(
+                "boss",
+                "ready",
+                &[],
+                crate::auth::Role::Admin,
+                None,
+                crate::auth::TokenKind::User,
+            )
+            .unwrap();
+        let admin = format!("Bearer {token}");
+        let (st, v) = ask_ready(&app, "/readyz", Some(&admin), None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert_eq!(v["details"][0]["listener"], "default", "{v}");
+        // The default listener is not started here: removed, it is
+        // found so a second later, on either listener.
+        listeners::remove(&app.db, "default").unwrap();
+        app.ready.set_age(Duration::ZERO);
+        let (st, v) = ask_ready(&app, "/readyz", Some(&admin), None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert_eq!(v["details"][0]["listener"], "default", "{v}");
+        let (st, _) = ask_ready(&app, "/.well-known/pkgpod/readyz", None, None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        app.ready.set_age(KEPT);
+        let (st, v) = ask_ready(&app, "/readyz", Some(&admin), None).await;
+        assert_eq!((st, &v["details"]), (StatusCode::OK, &json!([])), "{v}");
+        let (st, _) = ask_ready(&app, "/.well-known/pkgpod/readyz", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        // The requests in flight as they are.
+        let held = app.limits.management.take(limit::MANAGEMENT).unwrap();
+        let (_, v) = ask_ready(&app, "/readyz", Some(&admin), None).await;
+        assert_eq!(v["requests"]["management"]["in_flight"], 1, "{v}");
+        drop(held);
+        app.stopping
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (st, v) = ask_ready(&app, "/readyz", None, None).await;
+        let stopping = json!({"status": "unavailable", "reasons": ["stopping"]});
+        assert_eq!((st, v), (StatusCode::SERVICE_UNAVAILABLE, stopping));
     }
 }

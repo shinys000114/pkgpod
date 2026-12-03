@@ -226,7 +226,7 @@ pub struct App {
     pub disk: ops::disk::Disks,
     /// The requests the listeners take at once ([`ops::limit`]).
     pub limits: ops::limit::Limits,
-    /// readyz's answer on the serving listeners, kept a second
+    /// What readyz found, on every listener, kept a second
     /// ([`ops::health`]).
     pub(crate) ready: ops::health::Kept,
     /// Whether the server is stopping ([`run`]): it is then not ready

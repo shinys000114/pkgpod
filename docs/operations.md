@@ -1460,16 +1460,19 @@ serves all but some, for `storage_offline` (a storage is offline: its
 repositories answer 503, the others serve) or `disk_warn` and
 `disk_refuse` (a disk past `disk_warn_percent` or
 `disk_refuse_percent`; see [Disk space](#disk-space)). `read_only` is
-kept for a maintenance mode, which nothing sets yet. A server admin
-(a token or password, or a console session on the management
-listener) is also told `details`, what each reason is about (the
-listener, the storage and why, the disk's figures), and `requests`,
-the requests in flight on each listener's limit; the refusal of
-credentials is `no-store` too. On the serving listeners, which
-anyone can reach, what readyz finds (a read of the database) is kept
-a second, however often it is asked; the server stopping is told at
-once. readyz says whether the server serves, not whether all is well:
-what is wrong is [doctor](#doctor)'s to say.
+kept for a maintenance mode, which nothing sets yet. On the
+management listener a server admin (a token, or a console session)
+is also told `details`, what each reason is about (the listener, the
+storage and why, the disk's figures), and `requests`, the requests in
+flight on each listener's limit; a token refused is answered 401,
+`no-store` too. readyz never checks a password, which is slow on
+purpose: Basic credentials are as none, and the serving listeners
+answer every caller alike. What readyz finds (a read of the
+database) is kept a second on every listener, however often it is
+asked (the details too; the requests in flight are told as they
+are); the server stopping is told at once. readyz says whether the
+server serves, not whether all is well: what is wrong is
+[doctor](#doctor)'s to say.
 
 As it starts, the server reads the storages' marks and the disks,
 recovers its jobs and starts the serving listeners, then opens the
@@ -1867,7 +1870,8 @@ clients that ask that much at once. The console and the API have their
 own limit, and stay open meanwhile.
 
 **readyz answers 503.** Its `reasons` say why, and a server admin is
-told `details` ([Health and readiness](#health-and-readiness)):
+told `details` on the management listener ([Health and
+readiness](#health-and-readiness)):
 `listener_starting` or `listener_failed`, `pkgpod listener list` (as
 above); `database`, the server's log (`pkgpod logs --level error`, or
 the journal).

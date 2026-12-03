@@ -661,7 +661,9 @@ Operations:
   every serving listener. readyz is 503 while a serving listener does
   not listen, the server stops or its database cannot be read, and 200
   `degraded` with reason codes for a storage offline or a full disk; a
-  server admin is told what each is about.
+  server admin (a token or a console session, never a password) is
+  told what each is about on the management listener. What readyz
+  finds is kept a second.
 - Requests at once: the serving listeners take `max_requests` (256; 0
   no limit), the management listener 64, counted until the answer's
   headers go out, a refused request's place given back before its
