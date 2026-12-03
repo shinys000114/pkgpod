@@ -137,9 +137,14 @@ pub struct Engine {
     pub(crate) format_order: Vec<&'static str>,
     signer: RwLock<Arc<dyn Signer>>,
     locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
-    /// Commits hold it shared, garbage collection exclusively, so GC never
-    /// sees a tree whose version row is not written yet.
+    /// Commits hold it shared; a garbage collection takes it exclusively
+    /// for each round of removals, marking the versions committed before
+    /// it got it, so no round removes what a commit names whose version
+    /// row is not written yet.
     pub(crate) gc_lock: RwLock<()>,
+    /// Held by a garbage collection that removes (not a dry run) from its
+    /// start to its end: one runs at a time, another waits for it.
+    pub(crate) collecting: Mutex<()>,
     /// Bumped by every change to repositories, versions or labels, so
     /// readers can cache what they looked up.
     generation: AtomicU64,
@@ -185,6 +190,7 @@ impl Engine {
             signer: RwLock::new(signer),
             locks: Mutex::new(HashMap::new()),
             gc_lock: RwLock::new(()),
+            collecting: Mutex::new(()),
             generation: AtomicU64::new(1),
             used: Mutex::new(crate::cache::Used::new()),
             seq: AtomicI64::new(seq),

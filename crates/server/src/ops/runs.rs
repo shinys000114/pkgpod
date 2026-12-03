@@ -166,9 +166,12 @@ fn keep(app: &App, task: Task, run: Run) {
 /// its run is kept ([`Task::Gc`]), however it went: one that went well
 /// with what it removed, logged and audited; one that failed (a broken
 /// version stops it before anything but versions retention let go is
-/// removed) with why, logged as an error and told to webhooks
+/// removed; an error after, mid-way) with why, logged as an error and
+/// told to webhooks
 /// (`server`); one that panicked so too, the panic then going on. A
-/// grace period too long is refused before it starts.
+/// grace period too long is refused before it starts. Another
+/// collection running, it waits for that one to end
+/// ([`pkgpod_engine::Engine::gc`]).
 pub fn gc(app: &App, actor: &str, grace: Duration, dry_run: bool) -> Result<GcReport> {
     if grace > pkgpod_engine::MAX_GRACE {
         return Err(Error::Invalid(format!(
@@ -214,7 +217,7 @@ pub fn gc(app: &App, actor: &str, grace: Duration, dry_run: bool) -> Result<GcRe
             Ok(r)
         }
         Ok(Err(e)) => {
-            tracing::error!("gc: failed, no tree object or blob removed: {e}");
+            tracing::error!("gc: failed: {e}");
             keep(app, Task::Gc, ended(Outcome::Failed, e.to_string()));
             tell_failed(app, &e.to_string());
             Err(e.into())

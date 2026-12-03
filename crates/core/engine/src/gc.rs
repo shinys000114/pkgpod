@@ -15,6 +15,10 @@
 //! without that lock: they are read again before each round of blobs,
 //! and a blob cached after that is kept by its time (stored, or touched
 //! when stored again, as it is fetched).
+//!
+//! One collection removes at a time: another (the daily one, one asked
+//! for) waits for it to end, then runs. A dry run, which removes
+//! nothing, does not wait.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLockWriteGuard;
@@ -76,7 +80,8 @@ impl Marks {
 }
 
 impl Engine {
-    /// Collects garbage; with `dry_run` only counts it.
+    /// Collects garbage, once any other collection that removes has
+    /// ended; with `dry_run` only counts it, at once.
     pub fn gc(&self, grace: Duration, dry_run: bool) -> Result<GcReport> {
         self.gc_with(grace, dry_run, &mut |_| {})
     }
@@ -96,6 +101,8 @@ impl Engine {
                 MAX_GRACE.as_secs() / 3600
             )));
         }
+        // Another collection that removes ends first.
+        let _one = (!dry_run).then(|| self.collecting.lock().unwrap_or_else(|e| e.into_inner()));
         // What is written, or stored again, after the collection starts
         // is younger than these.
         let cutoff = now() - grace.as_secs() as i64;

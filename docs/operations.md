@@ -988,7 +988,9 @@ storages' marks first: a storage offline (its disk not mounted) is
 skipped and named (`not checked: storage hdd (...) is offline: ...`),
 not every file of it missing, and is no problem of the check's.
 `pkgpod gc` is for server admins; the console's Server page has it
-too (Storage).
+too (Storage). One collection runs at a time: one asked for while
+another runs (the daily one, or another admin's) waits for it to end,
+then runs; a dry run does not wait. Commits go on meanwhile.
 
 The last garbage collection, daily or asked for (a dry run is none),
 and the last daily check of the audit log are kept, however they went:

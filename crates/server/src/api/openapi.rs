@@ -2250,7 +2250,7 @@ fn ops() -> Vec<Op> {
             .reply_as(200, "The log so far.", "text/plain", string()),
         op("post", "/api/v1/jobs/{id}/cancel", "job_cancel", "Stop a running job (write).")
             .empty(202, "Asked to stop (no body)."),
-        op("post", "/api/v1/gc", "gc", "Collect garbage {dry_run?, grace_hours?} (server admin).")
+        op("post", "/api/v1/gc", "gc", "Collect garbage {dry_run?, grace_hours?} (server admin). One collection runs at a time: asked for while another runs (the daily one), it waits for that one to end; a dry run does not wait.")
             .optional_body(sref("Gc"), "No body: collect, with 24 hours' grace.")
             .reply(200, "What was (or would be) removed.", sref("GcReport")),
         op("post", "/api/v1/cleanup", "cleanup_all", "Runs the daily cleanup now (server admin): ended jobs past jobs_days and their logs removed; the audit log's hash chain checked, and its rows past audit_days pruned once the chain is found whole; every repository with cleanup rules, applied unless more would go than its cleanup_max (then held).")

@@ -2521,6 +2521,50 @@ fn gc_a_cache_commit_during_the_sweep_keeps_its_blob() {
     assert_eq!(kept(&e, "px", "acme/1.0.0").0, Some(cached));
 }
 
+/// A collection asked for while another removes (the daily one and
+/// one asked for) waits for it to end, then runs; a dry run, which
+/// removes nothing, does not wait.
+#[test]
+fn gc_a_collection_waits_for_the_one_running() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    upload(&e, "r", "f/a_1", "one");
+    upload(&e, "r", "f/a_1", "two");
+    e.update_settings("r", &json!({"keep_versions": 0, "keep_days": 0}))
+        .unwrap();
+    gc_age(&e, &e.repo("r").unwrap().store());
+    let done = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let mut second = None;
+        e.gc_with(Duration::ZERO, false, &mut |_| {
+            if second.is_some() {
+                return;
+            }
+            second = Some(sc.spawn(|| {
+                let r = e.gc(Duration::ZERO, false);
+                done.store(true, Ordering::SeqCst);
+                r
+            }));
+            let dry = sc.spawn(|| e.gc(Duration::ZERO, true));
+            let t = std::time::Instant::now();
+            while !dry.is_finished() {
+                assert!(t.elapsed() < Duration::from_secs(20), "the dry run waits");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            dry.join().unwrap().unwrap();
+            // Time enough for it to run, were it not to wait.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!done.load(Ordering::SeqCst), "ran meanwhile");
+        })
+        .unwrap();
+        let second = second.expect("no round");
+        let rep = second.join().unwrap().unwrap();
+        assert_eq!((rep.objects, rep.blobs), (0, 0), "{rep:?}");
+    });
+    assert!(done.load(Ordering::SeqCst));
+}
+
 /// A plan applied between two rounds of a collection may name a file
 /// still there whose references (an OCI manifest's layers) an earlier
 /// round removed: refused, as one naming a removed file is, and nothing
