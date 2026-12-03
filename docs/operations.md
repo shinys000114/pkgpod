@@ -1130,10 +1130,14 @@ one of other bytes on that day. To see all that is still wrong, run
 marks in each storage's store (`find /srv/pkgpod/store -name
 '*.damaged'`).
 
-The scrub's run counts the files checked, those read through and their
-bytes, the problems, the files damaged or missing and how many of them
-versions name, the cache rows forgotten, the storages offline and
-those whose mark went, and the seconds it rested.
+The last scrub is kept as its run (`runs.scrub`): files checked,
+read through and their bytes, problems found (`found`) and those left
+after it settled what it could (`problems`: forgetting proxies' cache
+rows settles theirs), files damaged or missing and how many of them
+versions name, cache rows forgotten, storages offline and storages
+whose mark went, and seconds rested. `/metrics` gives a server admin
+how it went and the problems left ([Monitoring](#monitoring)), and
+`doctor` how many are left.
 
 ## Cleanup rules
 
@@ -1390,10 +1394,9 @@ What the server guards by itself is under [Disk space](#disk-space),
     `failed`); when one last went `ok` and last `failed`,
     `pkgpod_run_last_success_timestamp_seconds` and
     `pkgpod_run_last_failure_timestamp_seconds`; and what its last run
-    found, `pkgpod_run_problems` (a scrub's problems, those it settled
-    by forgetting a proxy's cache rows included, so its outcome says
-    whether any is left; see [Scrub](#scrub); a collection finds none,
-    it fails);
+    left wrong, `pkgpod_run_problems` (a scrub's problems left after it
+    settled what it could, such as a proxy's cache rows forgotten; see
+    [Scrub](#scrub); a collection finds none, it fails);
   - `pkgpod_audit_chain_broken` and
     `pkgpod_audit_chain_checked_timestamp_seconds` (once the daily run
     checked the audit log);
@@ -1456,9 +1459,12 @@ kept for a maintenance mode, which nothing sets yet. A server admin
 (a token or password, or a console session on the management
 listener) is also told `details`, what each reason is about (the
 listener, the storage and why, the disk's figures), and `requests`,
-the requests in flight on each listener's limit. readyz says whether
-the server serves, not whether all is well: what is wrong is
-[doctor](#doctor)'s to say.
+the requests in flight on each listener's limit; the refusal of
+credentials is `no-store` too. On the serving listeners, which
+anyone can reach, what readyz finds (a read of the database) is kept
+a second, however often it is asked; the server stopping is told at
+once. readyz says whether the server serves, not whether all is well:
+what is wrong is [doctor](#doctor)'s to say.
 
 As it starts, the server reads the storages' marks and the disks,
 recovers its jobs and starts the serving listeners, then opens the
@@ -1567,8 +1573,8 @@ checks:
 - each signing key: its secret key file there and closed to others,
   and its expiry (a failure once expired, a warning within 30 days);
 - the last garbage collection, scrub and audit check: a failure when
-  the last one failed or found problems, a warning when the last went
-  more than three days ago;
+  the last one failed or left problems (the scrub's: how many), a
+  warning when the last went more than three days ago;
 - settings rows going away, or that no setting of this build names,
   and `console_url` not set (a warning).
 

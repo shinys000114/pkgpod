@@ -499,7 +499,8 @@ pub(crate) mod tests {
 
     /// No new bytes go to a storage whose filesystem is refused, and
     /// none at all while the data directory's is; the refusal is a 507
-    /// in its own words, code disk_full.
+    /// in its own words, code disk_full, logged at warn (not as the
+    /// server's failure).
     #[test]
     fn disk_full_refuses_with_the_use_and_the_threshold() {
         let (d, app) = crate::serving::proxy::tests::app();
@@ -533,8 +534,21 @@ pub(crate) mod tests {
             assert_eq!(e.to_string(), words);
         }
 
-        // Answered as the API's errors are.
-        let r = axum::response::IntoResponse::into_response(app.disk.takes("big").unwrap_err());
+        // Answered as the API's errors are, its line at warn.
+        let w = crate::serving::proxy::tests::Warned::default();
+        let r = {
+            use tracing_subscriber::layer::SubscriberExt;
+            let sub = tracing_subscriber::registry().with(w.clone());
+            let _log = tracing::subscriber::set_default(sub);
+            axum::response::IntoResponse::into_response(app.disk.takes("big").unwrap_err())
+        };
+        let warned = w.0.lock().unwrap().clone();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].starts_with("answered 507 disk_full, id ")
+                && warned[0].ends_with(": the disk of the data directory is 100% full: the server takes no new bytes from 95%"),
+            "{warned:?}"
+        );
         assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let body = rt

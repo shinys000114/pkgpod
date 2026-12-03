@@ -2970,7 +2970,8 @@ pub(crate) async fn key_public(
 
 pub(crate) async fn storages(State(app): St, Who(c): Who) -> Result<Json<Value>> {
     app.require_admin(&c)?;
-    Ok(Json(json!(app.engine.storage_list()?)))
+    // The storages' rows are a query: off the async threads.
+    blocking(&app, |app| Ok(Json(json!(app.engine.storage_list()?)))).await
 }
 
 #[derive(Deserialize)]

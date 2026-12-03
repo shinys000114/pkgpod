@@ -842,7 +842,15 @@ fn last_runs(db: &Db, now: i64) -> Vec<Item> {
             };
             match r.outcome {
                 Outcome::Failed => Item::fail(id, format!("{at} · failed: {}", r.detail), check),
-                Outcome::Problems => Item::fail(id, format!("{at} · problems: {}", r.detail), check),
+                // How many are left, where the run counts them (the
+                // scrub's, after what it settled).
+                Outcome::Problems => {
+                    let left = match r.counts.get("problems") {
+                        Some(n) => format!("{n} problem(s) left"),
+                        None => "problems".to_string(),
+                    };
+                    Item::fail(id, format!("{at} · {left}: {}", r.detail), check)
+                }
                 Outcome::Ok if now - r.time > RUN_STALE => Item::warn(
                     id,
                     format!("{at} · none since"),
@@ -1460,19 +1468,26 @@ mod tests {
     }
 
     /// What is stored: a row no setting names, a failed collection, a
-    /// key without its secret key file.
+    /// scrub's problems left, a key without its secret key file.
     #[test]
     fn doctor_offline_reads_what_is_stored() {
         let (_d, app, cfg) = data();
         crate::auth::keys::set_setting(&app.db, "hello", Some("1")).unwrap();
-        let failed = runs::Run::new(
-            pkgpod_base::now(),
-            Duration::ZERO,
-            "pkgpod",
-            Outcome::Failed,
-            "a tree object is missing",
-        );
+        let run = |outcome, detail| {
+            runs::Run::new(
+                pkgpod_base::now(),
+                Duration::ZERO,
+                "pkgpod",
+                outcome,
+                detail,
+            )
+        };
+        let failed = run(Outcome::Failed, "a tree object is missing");
         runs::record(&app.db, Task::Gc, failed).unwrap();
+        let found = run(Outcome::Problems, "2 damaged or missing; 1 problems left")
+            .count("found", 2)
+            .count("problems", 1);
+        runs::record(&app.db, Task::Scrub, found).unwrap();
         app.keys
             .generate("acme", "acme <acme@example.invalid>", false)
             .unwrap();
@@ -1485,6 +1500,14 @@ mod tests {
         assert!(
             gc.said.ends_with(" · failed: a tree object is missing"),
             "{gc:?}"
+        );
+        let scrub = find(&items, "scrub", "");
+        assert_eq!(scrub.level, Level::Fail);
+        assert!(
+            scrub
+                .said
+                .ends_with(" · 1 problem(s) left: 2 damaged or missing; 1 problems left"),
+            "{scrub:?}"
         );
         let k = find(&items, "key", "acme");
         assert_eq!(k.level, Level::Ok);

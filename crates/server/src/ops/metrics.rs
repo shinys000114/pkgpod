@@ -451,7 +451,7 @@ fn tasks(o: &mut Out, app: &App) -> Result<()> {
     o.help(
         "pkgpod_run_problems",
         "gauge",
-        "Problems its last run found: a scrub's, those it settled (proxy cache rows forgotten) included, so its outcome says whether any is left; a collection finds none, it fails.",
+        "Problems its last run left: a scrub's, after it settled what it could (proxy cache rows forgotten); a collection finds none, it fails.",
     );
     for (t, r) in &kept {
         let n = r.counts.get("problems").copied().unwrap_or(0);
@@ -625,7 +625,9 @@ mod tests {
         let at = |t: i64, o: Outcome| runs::Run::new(t, Duration::from_secs(1), "admin", o, "");
         runs::record(&app.db, Task::Gc, at(100, Outcome::Ok)).unwrap();
         runs::record(&app.db, Task::Gc, at(200, Outcome::Failed)).unwrap();
-        let found = at(300, Outcome::Problems).count("problems", 3);
+        let found = at(300, Outcome::Problems)
+            .count("found", 5)
+            .count("problems", 3);
         runs::record(&app.db, Task::Scrub, found).unwrap();
         crate::auth::keys::set_setting(&app.db, "retired_setting", Some("1")).unwrap();
         crate::auth::keys::set_setting(&app.db, "jobs_days", Some("5")).unwrap();

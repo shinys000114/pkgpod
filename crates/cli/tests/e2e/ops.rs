@@ -395,10 +395,11 @@ fn health(url: &str, bearer: Option<&str>) -> (u16, String, Value) {
 }
 
 /// healthz and readyz on the management listener and every serving
-/// one, kept by no cache: ok; a storage offline is degraded, told by
-/// name to a server admin alone; a serving listener that does not
-/// listen, first starting, then failed for its address held, makes the
-/// server not ready (503) until it is disabled.
+/// one, kept by no cache (credentials refused too): ok; a storage
+/// offline is degraded, told by name to a server admin alone; a
+/// serving listener that does not listen, first starting, then failed
+/// for its address held, makes the server not ready (503) until it is
+/// disabled. What the serving listeners' readyz found is kept a second.
 #[test]
 fn health_both_listeners_say_whether_the_server_is_ready() {
     use serde_json::json;
@@ -441,6 +442,9 @@ fn health_both_listeners_say_whether_the_server_is_ready() {
         assert_eq!(v["requests"]["serving"]["limit"], 256, "{v}");
         assert_eq!(v["requests"]["management"]["limit"], 64, "{v}");
     }
+    let (st, cc, v) = health(&mgmt(&s, "readyz"), Some("hello"));
+    assert_eq!((st, cc.as_str()), (401, "no-store"), "{v}");
+    assert_eq!(v["code"], "unauthorized", "{v}");
 
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = held.local_addr().unwrap().to_string();
@@ -469,8 +473,15 @@ fn health_both_listeners_say_whether_the_server_is_ready() {
         (&"extra".into(), &addr.clone().into())
     );
     assert!(d["error"].as_str().unwrap().contains(&addr), "{v}");
-    let (st, _, v) = health(&serving(&s, "readyz"), None);
     let down = json!({"status": "unavailable", "reasons": ["listener_failed", "storage_offline"]});
+    let t = Instant::now();
+    let (st, v) = loop {
+        let (st, _, v) = health(&serving(&s, "readyz"), None);
+        if (st, &v) == (503, &down) || t.elapsed() > Duration::from_secs(5) {
+            break (st, v);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert_eq!((st, v), (503, down));
     assert_eq!(health(&serving(&s, "healthz"), None), alive);
 

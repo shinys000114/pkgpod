@@ -909,7 +909,9 @@ proxies' caches name is forgotten with them
 (`Engine::cache_forget_blob`): its rows, and its file. One a version
 names is never moved or removed, only told: log, an audit row on each
 repository naming it, the `server` webhook event, and its run
-(`runs.scrub`) kept `problems`. The check marks a blob it read
+(`runs.scrub`) kept `problems`, counting those `found` and those left
+after what it settled (`problems`, which `/metrics` and doctor read).
+The check marks a blob it read
 through and found damaged (`Store::mark_damaged`), so that the next
 write of its content (an upload, a proxy's fetch) replaces it; the
 registry's answer to whether it has a blob (`has_blob`) does not look

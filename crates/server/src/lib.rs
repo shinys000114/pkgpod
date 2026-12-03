@@ -146,7 +146,7 @@ impl Error {
     /// ([`Error::Full`]), else its status's ([`envelope::code_of`]).
     pub fn code(&self) -> &'static str {
         match self {
-            Error::Full { .. } => "disk_full",
+            Error::Full { .. } => envelope::DISK_FULL,
             _ => envelope::code_of(self.status()),
         }
     }
@@ -226,6 +226,9 @@ pub struct App {
     pub disk: ops::disk::Disks,
     /// The requests the listeners take at once ([`ops::limit`]).
     pub limits: ops::limit::Limits,
+    /// readyz's answer on the serving listeners, kept a second
+    /// ([`ops::health`]).
+    pub(crate) ready: ops::health::Kept,
     /// Whether the server is stopping ([`run`]): it is then not ready
     /// ([`ops::health`]).
     stopping: std::sync::atomic::AtomicBool,
@@ -369,6 +372,7 @@ impl App {
             oidc: oidc::Verifier::default(),
             disk: ops::disk::Disks::default(),
             limits,
+            ready: Default::default(),
             stopping: Default::default(),
             egress: RwLock::new((0, Arc::new(egress))),
             seal: Mutex::new(None),

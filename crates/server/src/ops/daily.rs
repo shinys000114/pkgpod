@@ -166,8 +166,9 @@ fn listed(items: &[String], sep: &str) -> String {
 /// event); one nothing names now (a version pruned meanwhile) left to
 /// the collection. Nothing is done on a storage whose directory holds
 /// its mark no more, found before or after the check (its disk gone:
-/// every blob would seem missing); that is told instead. The run is
-/// `problems` when anything is left wrong.
+/// every blob would seem missing); that is told instead. The run counts
+/// the problems `found` and those left after (`problems`), and is
+/// `problems` when any is left.
 fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
     let mut lost = rep.lost.clone();
     match app.engine.marks_lost() {
@@ -322,7 +323,8 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
         .count("blobs", rep.blobs as u64)
         .count("hashed", rep.hashed as u64)
         .count("bytes", rep.hashed_bytes)
-        .count("problems", rep.total as u64)
+        .count("found", rep.total as u64)
+        .count("problems", left as u64)
         .count("bad", rep.bad_total as u64)
         .count("versioned", versioned as u64)
         .count("forgotten", forgotten)
@@ -500,10 +502,12 @@ mod tests {
         assert_eq!(run.ok_time, ok.ok_time);
         let n = |k: &str| run.counts[k];
         assert_eq!(
-            (n("bad"), n("versioned"), n("forgotten"), n("problems")),
-            (2, 1, 2, 2),
+            (n("bad"), n("versioned"), n("forgotten")),
+            (2, 1, 2),
             "{run:?}"
         );
+        // Found 2, 1 settled (forgotten with the cache rows): 1 left.
+        assert_eq!((n("found"), n("problems")), (2, 1), "{run:?}");
         assert!(
             run.detail
                 .contains("1 problems left (blobs named by hello)"),

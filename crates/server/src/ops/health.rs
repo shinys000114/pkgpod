@@ -13,10 +13,13 @@
 //! serves all but some: why is one or more of [`REASONS`]. Anyone is
 //! told the state's word and the reasons' codes; a server admin also
 //! what each is about (a listener's, a storage's name, a disk's figures)
-//! and the requests in flight.
+//! and the requests in flight. What the serving listeners' readyz finds
+//! (a read of the database) is kept [`KEPT`] ([`Kept`]), as anyone may
+//! ask it at any rate; the management listener's is found each time.
+//! Credentials refused are answered `no-store` too.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Request, State};
@@ -64,6 +67,25 @@ pub const REASONS: [(&str, bool); 8] = [
 
 /// How long readyz waits for its checks (a read of the database).
 const WAIT: Duration = Duration::from_secs(5);
+
+/// How long the serving listeners' readyz keeps what it found.
+pub const KEPT: Duration = Duration::from_secs(1);
+
+/// What the serving listeners' readyz last found ([`ready_now`]), and
+/// when: found again once it is [`KEPT`] old, by one request while the
+/// others wait for it.
+#[derive(Default)]
+pub struct Kept(tokio::sync::Mutex<Option<(Instant, Vec<Why>)>>);
+
+impl Kept {
+    /// Tests: what is kept made `age` old.
+    #[cfg(test)]
+    pub(crate) fn set_age(&self, age: Duration) {
+        if let Some((at, _)) = &mut *self.0.try_lock().unwrap() {
+            *at = Instant::now() - age;
+        }
+    }
+}
 
 /// One reason the server is not ready, or degraded: its code (one of
 /// [`REASONS`]) and what a server admin is told of it.
@@ -178,6 +200,28 @@ async fn ready_now(app: &Arc<App>) -> Vec<Why> {
     why
 }
 
+/// [`ready_now`] as found within [`KEPT`], kept in `app` ([`Kept`]):
+/// the serving listeners' readyz reads the database once a second at
+/// most, however often it is asked. The server stopping is told at
+/// once.
+async fn ready_kept(app: &Arc<App>) -> Vec<Why> {
+    let mut why = {
+        let mut kept = app.ready.0.lock().await;
+        match &*kept {
+            Some((at, why)) if at.elapsed() < KEPT => why.clone(),
+            _ => {
+                let why = ready_now(app).await;
+                *kept = Some((Instant::now(), why.clone()));
+                why
+            }
+        }
+    };
+    if app.stopping() && why.first().is_none_or(|w| w.code != "stopping") {
+        why.insert(0, Why::new("stopping"));
+    }
+    why
+}
+
 /// readyz's answer of `why`: 503 if one of them makes the server not
 /// ready, else 200; `admin` is also told what each is about, and the
 /// requests in flight.
@@ -236,8 +280,13 @@ pub async fn healthz() -> Response {
 }
 
 /// `/readyz` on the management listener: a server admin (a token, a
-/// password, a console session) is told more.
-pub async fn readyz(State(app): State<Arc<App>>, Who(c): Who) -> Response {
+/// password, a console session) is told more; credentials refused are
+/// answered as the API refuses them, kept by no cache.
+pub async fn readyz(State(app): State<Arc<App>>, who: Result<Who, Error>) -> Response {
+    let c = match who {
+        Ok(Who(c)) => c,
+        Err(e) => return unkept(e.into_response()),
+    };
     let why = ready_now(&app).await;
     answer(&app, &why, c.is_admin())
 }
@@ -263,7 +312,7 @@ pub async fn serving(State(app): State<Arc<App>>, req: Request, next: Next) -> R
         Err(e @ Error::LoginLocked(_)) => return unkept(e.into_response()),
         Err(_) => return unkept(crate::serving::deny(&Caller::anonymous())),
     };
-    let why = ready_now(&app).await;
+    let why = ready_kept(&app).await;
     answer(&app, &why, admin)
 }
 
@@ -419,7 +468,8 @@ mod tests {
     }
 
     /// On a serving listener, on every host: healthz and readyz before
-    /// anything else, GET or HEAD alone; another path goes on.
+    /// anything else, GET or HEAD alone; another path goes on. What
+    /// readyz found is kept a second, but for the server stopping.
     #[tokio::test(flavor = "multi_thread")]
     async fn health_on_serving_listeners() {
         let (_d, app) = crate::serving::proxy::tests::app();
@@ -445,9 +495,24 @@ mod tests {
             v,
             json!({"status": "unavailable", "reasons": ["listener_starting"]})
         );
+        // What was found is kept a second: then found again.
         listeners::remove(&app.db, "default").unwrap();
+        app.ready.set_age(Duration::ZERO);
+        let a = ask("HEAD", "/.well-known/pkgpod/readyz").await.unwrap();
+        assert_eq!(a.status(), StatusCode::SERVICE_UNAVAILABLE);
+        app.ready.set_age(KEPT);
         let a = ask("HEAD", "/.well-known/pkgpod/readyz").await.unwrap();
         assert_eq!(a.status(), StatusCode::OK);
+        // The server stopping is told at once.
+        app.stopping
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let a = ask("GET", "/.well-known/pkgpod/readyz").await.unwrap();
+        assert_eq!(a.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let b = axum::body::to_bytes(a.into_body(), 1 << 16).await.unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v, json!({"status": "unavailable", "reasons": ["stopping"]}));
+        app.stopping
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let a = ask("PUT", "/.well-known/pkgpod/readyz").await.unwrap();
         assert_eq!(a.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(a.headers()[header::ALLOW], "GET, HEAD");

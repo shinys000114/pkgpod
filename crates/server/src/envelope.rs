@@ -6,9 +6,11 @@
 //! `error` says what went wrong in a sentence (the server's own
 //! failures in fixed words); `code` is a short word a script tells it
 //! by; `class` one of [`CLASSES`]; `id` this answer's, which the
-//! server's log line of it carries too (a 4xx at info, a 5xx at error),
-//! so that a user who gives the id gives the line; `field` the field of
-//! the request at fault, only where there is one.
+//! server's log line of it carries too (a 4xx at info, a 5xx at error,
+//! but new bytes refused for a disk too full, `disk_full`, at warn: the
+//! disk's state was logged as it came), so that a user who gives the
+//! id gives the line; `field` the field of the request at fault, only
+//! where there is one.
 //!
 //! Every [`crate::Error`] is answered so, on the serving listeners too
 //! (the server's own answers, as a tree's); what a format answers in its
@@ -43,6 +45,11 @@ pub fn class_of(status: StatusCode) -> &'static str {
     }
 }
 
+/// The code of new bytes refused, a disk past `disk_refuse_percent`
+/// ([`crate::Error::Full`]): the refusal works as it should, so it is
+/// logged at warn, not as the server's failure.
+pub const DISK_FULL: &str = "disk_full";
+
 /// The code of an error answered with `status` that says no more.
 pub fn code_of(status: StatusCode) -> &'static str {
     match status.as_u16() {
@@ -74,7 +81,9 @@ pub(crate) fn answer(
 ) -> Response {
     let id = pkgpod_base::random_hex(6);
     let line = one_line(logged);
-    if status.is_server_error() {
+    if code == DISK_FULL {
+        tracing::warn!("answered {} {code}, id {id}: {line}", status.as_u16());
+    } else if status.is_server_error() {
         tracing::error!("answered {} {code}, id {id}: {line}", status.as_u16());
     } else {
         tracing::info!("answered {} {code}, id {id}: {line}", status.as_u16());
