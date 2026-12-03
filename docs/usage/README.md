@@ -913,7 +913,9 @@ password clears the count. Tokens are never counted nor locked, so CI
 jobs and clients with tokens go on working. Failures are counted by
 client only where the server setting `trusted_proxies` is set: the
 client is then the address the request came from, or, from a proxy the
-setting lists, the one that proxy gives in `X-Forwarded-For`. Without
+setting lists, the one that proxy gives in `X-Forwarded-For`; an IPv6
+client is its /64 network (`2001:db8:1:2::/64`), as one host may take
+any address of it. Without
 it, they count for the user from every address at once, and one
 client's eleven wrong passwords lock the user out everywhere for 15
 minutes. Behind a reverse proxy (Caddy, nginx, a CDN) every request

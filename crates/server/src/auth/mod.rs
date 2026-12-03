@@ -726,7 +726,7 @@ impl Auth {
             Checked::Wrong { who, user } => (who, user),
         };
         self.login_failed(name, who, surface);
-        match self.counts.failed(&key, now) {
+        match self.counts.failed(&key, now, user) {
             (n, None) => Err(Refused::Wrong(lockout::delay(n))),
             (n, Some((until, started))) => {
                 if started {

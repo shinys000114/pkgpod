@@ -15,8 +15,14 @@
 //!
 //! The client address is the peer's; behind a proxy the server setting
 //! `trusted_proxies` lists, the one that proxy saw (`X-Forwarded-For`).
+//! An IPv6 client is its /64, which one host is commonly given whole.
 //! Without `trusted_proxies` it is none: a user's failures are counted
 //! and locked from every address at once.
+//!
+//! The counts held are bounded ([`MAX_COUNTS`]): past it, the idle go,
+//! then a quarter, names that are no user's first, oldest first, locks
+//! last. A guesser who floods new names takes out its own kind's
+//! counts, not an existing user's.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -46,7 +52,8 @@ const LOCKED_AFTER: u32 = 10;
 pub const LOCK_SECS: i64 = 15 * 60;
 /// A count with no failure for this long starts again.
 const IDLE_SECS: i64 = LOCK_SECS;
-/// The most counts held; past it, the idle go, then the oldest.
+/// The most counts held; past it, the idle go, then a quarter of them:
+/// names that are no user's first, then the oldest, locks last.
 const MAX_COUNTS: usize = 16384;
 /// The longest user name a count keeps: longer is no user's.
 const MAX_NAME: usize = 65;
@@ -217,7 +224,9 @@ fn hop(s: &str) -> Option<IpAddr> {
 /// The client address failed logins are counted by: none without
 /// `trusted` proxies; else the peer's, or, from a trusted proxy, the
 /// last hop of `X-Forwarded-For` that is not one (the first are the
-/// client's to write).
+/// client's to write). An IPv6 address is its /64 (`2001:db8::/64`):
+/// one host is commonly given a /64 whole, and would otherwise have as
+/// many counts as it takes addresses.
 pub fn client_addr(trusted: &Nets, peer: Option<IpAddr>, h: &HeaderMap) -> String {
     if trusted.is_empty() {
         return String::new();
@@ -242,7 +251,10 @@ pub fn client_addr(trusted: &Nets, peer: Option<IpAddr>, h: &HeaderMap) -> Strin
             }
         }
     }
-    ip.to_string()
+    match ip {
+        IpAddr::V6(_) => format!("{}/64", masked(ip, 64)),
+        IpAddr::V4(_) => ip.to_string(),
+    }
 }
 
 /// The client address of a request ([`client_addr`]), for a handler
@@ -280,6 +292,9 @@ struct Count {
     /// A `login_locks` row says the lock too (an existing user's,
     /// written): one gone says it was lifted.
     row: bool,
+    /// The name is an existing user's: its count goes after those of
+    /// names that are not when counts are many.
+    user: bool,
 }
 
 /// Failed logins counted, by key.
@@ -306,19 +321,25 @@ impl Counts {
         None
     }
 
-    /// Counts a failure of `key` at `now`: the failures in a row, and
-    /// the lock on it, if any, with whether this failure started it.
-    pub(crate) fn failed(&self, key: &Key, now: i64) -> (u32, Option<(i64, bool)>) {
+    /// Counts a failure of `key` at `now`, its name an existing user's
+    /// or not (`user`): the failures in a row, and the lock on it, if
+    /// any, with whether this failure started it.
+    pub(crate) fn failed(&self, key: &Key, now: i64, user: bool) -> (u32, Option<(i64, bool)>) {
         let mut m = self.map();
         if m.len() >= MAX_COUNTS && !m.contains_key(key) {
             m.retain(|_, c| c.until > now || c.last > now - IDLE_SECS);
             if m.len() >= MAX_COUNTS {
-                // The oldest quarter goes, locks last.
-                let mut ages: Vec<(bool, i64)> =
-                    m.values().map(|c| (c.until > now, c.last)).collect();
-                ages.sort_unstable();
-                let cut = ages[MAX_COUNTS / 4];
-                m.retain(|_, c| (c.until > now, c.last) >= cut);
+                // A quarter goes: names that are no user's first, then
+                // the oldest, locks last. As many go whatever their times
+                // (a flood within one second has them all alike).
+                let mut order: Vec<((bool, bool, i64), Key)> = m
+                    .iter()
+                    .map(|(k, c)| ((c.until > now, c.user, c.last), k.clone()))
+                    .collect();
+                order.sort_unstable();
+                for (_, k) in order.into_iter().take(MAX_COUNTS / 4) {
+                    m.remove(&k);
+                }
             }
         }
         let c = m.entry(key.clone()).or_insert(Count {
@@ -326,7 +347,9 @@ impl Counts {
             last: now,
             until: 0,
             row: false,
+            user,
         });
+        c.user = user;
         if (c.until != 0 && c.until <= now) || c.last <= now - IDLE_SECS {
             (c.failures, c.until, c.row) = (0, 0, false);
         }
@@ -435,7 +458,8 @@ mod tests {
         assert_eq!(at(lo, &xff(&["10.2.2.2"])), "10.2.2.2");
         // Words where an address goes: the proxy that passed them on.
         assert_eq!(at(lo, &xff(&["nonsense, 10.2.2.2"])), "10.2.2.2");
-        assert_eq!(at(lo, &xff(&["[2001:db8::5]:443"])), "2001:db8::5");
+        // An IPv6 client is its /64.
+        assert_eq!(at(lo, &xff(&["[2001:db8::5]:443"])), "2001:db8::/64");
         // From a peer not trusted, its own address, whatever it says.
         let peer = Some(ip("::ffff:192.0.2.4"));
         assert_eq!(at(peer, &xff(&["10.2.2.2"])), "192.0.2.4");
@@ -445,32 +469,59 @@ mod tests {
         assert_eq!(at(None, &h), "");
     }
 
+    /// An IPv6 client is counted by its /64: the addresses of one are
+    /// one client, another /64's another; IPv4 is counted as it is.
+    #[test]
+    fn login_lock_ipv6_clients_are_counted_by_their_64() {
+        let trusted = Nets::parse(["::1"]).unwrap();
+        let none = HeaderMap::new();
+        let at = |peer: &str| client_addr(&trusted, Some(ip(peer)), &none);
+        let one = at("2001:db8:1:2:aaaa::1");
+        assert_eq!(one, "2001:db8:1:2::/64");
+        assert_eq!(at("2001:db8:1:2:ffff:ffff:ffff:ffff"), one);
+        assert_eq!(at("2001:db8:1:3::1"), "2001:db8:1:3::/64");
+        assert_eq!(at("::ffff:192.0.2.4"), "192.0.2.4");
+        assert_eq!(at("192.0.2.5"), "192.0.2.5");
+        // Eleven wrong passwords from addresses of one /64 lock it.
+        let c = Counts::default();
+        let t = 1_000_000;
+        let mut last = (0, None);
+        for i in 0..11u32 {
+            let k = key("dev", &at(&format!("2001:db8:1:2::{i:x}")));
+            last = c.failed(&k, t, true);
+        }
+        assert_eq!(last, (11, Some((t + LOCK_SECS, true))));
+        let k = key("dev", &at("2001:db8:1:2:9999::1"));
+        assert!(c.held(&k, t).is_some());
+        assert!(c.held(&key("dev", &at("2001:db8:1:3::1")), t).is_none());
+    }
+
     #[test]
     fn login_lock_counts_lock_and_start_again() {
         let c = Counts::default();
         let k = key("dev", "");
         let t = 1_000_000;
         for n in 1..=10 {
-            assert_eq!(c.failed(&k, t), (n, None));
+            assert_eq!(c.failed(&k, t, true), (n, None));
         }
         assert_eq!(c.held(&k, t), None);
         let until = t + LOCK_SECS;
-        assert_eq!(c.failed(&k, t), (11, Some((until, true))));
-        assert_eq!(c.failed(&k, t + 1), (12, Some((until, false))));
+        assert_eq!(c.failed(&k, t, true), (11, Some((until, true))));
+        assert_eq!(c.failed(&k, t + 1, true), (12, Some((until, false))));
         assert_eq!(c.held(&k, t + 1), Some((until, false)));
         c.written(&k, until);
         assert_eq!(c.held(&k, until - 1), Some((until, true)));
         // Ended, the count starts again.
         assert_eq!(c.held(&k, until), None);
-        assert_eq!(c.failed(&k, until), (1, None));
+        assert_eq!(c.failed(&k, until, true), (1, None));
         // Idle as long, too; a success clears it.
-        assert_eq!(c.failed(&k, until + IDLE_SECS), (1, None));
+        assert_eq!(c.failed(&k, until + IDLE_SECS, true), (1, None));
         c.clear(&k);
-        assert_eq!(c.failed(&k, until + IDLE_SECS), (1, None));
+        assert_eq!(c.failed(&k, until + IDLE_SECS, true), (1, None));
         // Another address is another count; a user's go together.
         let other = key("dev", "192.0.2.1");
         for _ in 0..11 {
-            c.failed(&other, t);
+            c.failed(&other, t, true);
         }
         assert_eq!(c.clear_user("dev", t), ["192.0.2.1"]);
         assert_eq!(c.held(&other, t), None);
@@ -481,15 +532,48 @@ mod tests {
         let c = Counts::default();
         let t = 1_000_000;
         for i in 0..MAX_COUNTS {
-            c.failed(&key(&format!("u{i}"), ""), t + i as i64);
+            c.failed(&key(&format!("u{i}"), ""), t + i as i64, true);
         }
         let locked = key("u0", "");
         for _ in 0..11 {
-            c.failed(&locked, t);
+            c.failed(&locked, t, true);
         }
-        c.failed(&key("one-more", ""), t + 20);
+        c.failed(&key("one-more", ""), t + 20, true);
         let left = c.map().len();
         assert!(left <= MAX_COUNTS * 3 / 4 + 1, "{left}");
         assert!(c.held(&locked, t + 20).is_some(), "a lock stays");
+    }
+
+    /// Counts made at one second fill the memory too: a quarter goes
+    /// all the same, and it stays bounded.
+    #[test]
+    fn login_lock_counts_of_one_second_are_bounded() {
+        let c = Counts::default();
+        let t = 1_000_000;
+        for i in 0..MAX_COUNTS + MAX_COUNTS / 2 {
+            c.failed(&key(&format!("x{i}"), "192.0.2.1"), t, false);
+            assert!(c.map().len() <= MAX_COUNTS, "{i}");
+        }
+    }
+
+    /// A guesser stopped short of a user's lock floods the memory with
+    /// names that are no user's: those counts go, not the user's, which
+    /// locks at its next failures as if nothing came between.
+    #[test]
+    fn login_lock_counts_of_unknown_names_go_first() {
+        let c = Counts::default();
+        let t = 1_000_000;
+        let dev = key("dev", "192.0.2.1");
+        for n in 1..=9 {
+            assert_eq!(c.failed(&dev, t, true), (n, None));
+        }
+        for i in 0..2 * MAX_COUNTS {
+            let k = key(&format!("x{i}"), "192.0.2.1");
+            c.failed(&k, t + 1 + (i % 7) as i64, false);
+            assert!(c.map().len() <= MAX_COUNTS, "{i}");
+        }
+        assert_eq!(c.failed(&dev, t + 10, true), (10, None));
+        let until = t + 11 + LOCK_SECS;
+        assert_eq!(c.failed(&dev, t + 11, true), (11, Some((until, true))));
     }
 }

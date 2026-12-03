@@ -1378,12 +1378,15 @@ older shape fails its checksum. Log in again, or make it anew.
   never counted or locked, so a user's CI and clients with tokens go on
   working. The client address is the peer's, or behind a proxy that
   `trusted_proxies` lists the one it passes in `X-Forwarded-For` (see
-  Behind a reverse proxy); without that setting the count and the lock
-  are the user's from every address, and one client locks the user out
-  for everyone. A lock is in the audit log (`login lock`) and kept
-  across a restart; `pkgpod admin unlock <user>` on the server's
-  machine, or a server admin's `DELETE /api/v1/users/<user>/locks`,
-  lifts it.
+  Behind a reverse proxy), an IPv6 one by its /64 (one host is often
+  given a /64 whole); without that setting the count and the lock are
+  the user's from every address, and one client locks the user out for
+  everyone. The counts are kept in memory, at most 16384: past that,
+  those of names that are no user's go first, so a flood of made up
+  names does not wipe a user's count. A lock is in the audit log
+  (`login lock`) and kept across a restart; `pkgpod admin unlock
+  <user>` on the server's machine, or a server admin's `DELETE
+  /api/v1/users/<user>/locks`, lifts it.
 - A badge token shows an internal or private repository's badges and
   nothing else.
 - On the API and the serving listeners, writes a browser sends from
