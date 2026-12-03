@@ -656,8 +656,10 @@ Operations:
   member leaves it, unless `--release`) or one the group's `reserve`
   names never comes from a proxy member; its `block` names come from
   none, and its `release` names from a proxy again (a go group answers
-  the refused ones 403, so that go stops there); a proxy member is
-  asked only for what its `include` takes and its `exclude` leaves.
+  the refused ones 403, so that go stops there, but a path inside a
+  module a hosted member has 404, as go asks each prefix of a package's
+  path as a module); a proxy member is asked only for what its
+  `include` takes and its `exclude` leaves.
   Listings, pypi's project list and npm's and cargo's search show each
   name once, the first member's, less what the group blocks. Readers
   of a group read its members through it (a group is read as open as its

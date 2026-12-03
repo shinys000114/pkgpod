@@ -470,11 +470,13 @@ in its own crate (`src/rules.rs`), registered in its row with
   `pkgpod_proto::group::choose` (block, release, held or reserved, then
   hosted and mirror members before proxies); a format says only
   `held_keys`, the keys whose being held keeps a name from the proxies
-  (go's every shorter module path too), `refused`, its answer where the
-  rule refuses a name (go's 403, npm's JSON error; else a plain 404),
-  and `by_path`, whether its patterns are paths (files'). `groups()`
-  alone puts the format in the list a refusal of another format's
-  group names.
+  (go's every shorter module path too), `enclosing`, the directories of
+  the packages a name lies inside, where a hosted member's one makes a
+  kept name a 404 rather than a refusal (go's `<module>/@v` of every
+  shorter module path), `refused`, its answer where the rule refuses a
+  name (go's 403, npm's JSON error; else a plain 404), and `by_path`,
+  whether its patterns are paths (files'). `groups()` alone puts the
+  format in the list a refusal of another format's group names.
 - Proxies: `pkgpod_proto::rules::ProxyRules`. `classify` says what a
   path is (a file kept for good, or metadata asked for again after
   `metadata_minutes`; the package name for `include` and `exclude`;

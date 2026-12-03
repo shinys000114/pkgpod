@@ -214,12 +214,40 @@ fn has(app: &App, m: &Served, key: &str) -> bool {
             )
         });
     }
+    has_dir(app, m, key)
+}
+
+/// Whether hosted member `m`'s current version has directory `dir` in
+/// its state tree; where that cannot be read, it has not.
+fn has_dir(app: &App, m: &Served, dir: &str) -> bool {
     m.current.as_ref().is_some_and(|v| {
         matches!(
-            app.engine.objects().resolve(&v.root, key),
+            app.engine.objects().resolve(&v.root, dir),
             Ok(Some(pkgpod_engine::Entry::Dir { .. }))
         )
     })
+}
+
+/// Whether a hosted member of `ms` has one of `dirs`, the directories
+/// of the packages a name lies inside ([`GroupRules::enclosing`]).
+/// Where that cannot be read, none has: the name stays refused.
+async fn enclosed(app: &Arc<App>, ms: &[Served], dirs: Vec<String>) -> bool {
+    let hosted: Vec<Served> = ms
+        .iter()
+        .filter(|m| m.repo.kind == Kind::Hosted)
+        .cloned()
+        .collect();
+    if dirs.is_empty() || hosted.is_empty() {
+        return false;
+    }
+    let app2 = app.clone();
+    tokio::task::spawn_blocking(move || {
+        hosted
+            .iter()
+            .any(|m| dirs.iter().any(|d| has_dir(&app2, m, d)))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// The request again, for one member (reads have no body).
@@ -793,6 +821,16 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                         return member_failed(&g.name, &ms[i].repo.name, &exact, &why);
                     }
                     Step::Done(Choice::NotFound) => return not_found(),
+                    // Kept, but inside a package a hosted member has
+                    // (go's `<module>/sub`, which go asks as a module
+                    // on its way to `<module>`): not here, as a name no
+                    // member has, still asked of no proxy.
+                    Step::Done(kept @ Choice::Kept(_)) => {
+                        if enclosed(&app, &ms, rules.enclosing(&canon)).await {
+                            return not_found();
+                        }
+                        return refused(own, &g.name, &canon, kept);
+                    }
                     Step::Done(no) => return refused(own, &g.name, &canon, no),
                 }
             }
@@ -2854,7 +2892,9 @@ mod tests {
     /// stops a GOPROXY list where a 404 goes on to the next entry (or the
     /// source), npm's JSON error, plain text elsewhere; revalidated, its
     /// words the group's. A go module nested in one the group holds is
-    /// held, by any shorter module path of it.
+    /// held, by any shorter module path of it, and lies inside each
+    /// shorter module (a 404 where a hosted member has one); a name of
+    /// another format lies inside none.
     #[tokio::test]
     async fn choose_refusals_and_held_keys_by_format() {
         let kept = "g: hello: kept for this group's own members; not looked up upstream";
@@ -2916,6 +2956,18 @@ mod tests {
                 "example.com/!acme/hello/sub"
             ]
         );
+        assert_eq!(
+            go.enclosing("example.com/!acme/hello/sub"),
+            [
+                "example.com/@v",
+                "example.com/!acme/@v",
+                "example.com/!acme/hello/@v"
+            ]
+        );
+        for f in ["npm", "pypi", "cargo", "maven", "files"] {
+            let x = rules(f).unwrap();
+            assert!(x.enclosing("a/b").is_empty(), "{f}");
+        }
         for f in ["npm", "pypi", "cargo", "maven"] {
             let x = rules(f).unwrap();
             assert_eq!(x.held_keys("a/b"), ["a/b"], "{f}");

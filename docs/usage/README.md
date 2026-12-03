@@ -176,7 +176,10 @@ not the digest, that member's 404), and no proxy's upstream is asked
 for it. A go group answers it 403, so that go stops there rather than
 ask the next entry of a `GOPROXY` list (`,direct`, the source). A go
 module nested in one the group holds (`example.com/acme/tool/sub` of
-`example.com/acme/tool`) is held too.
+`example.com/acme/tool`) is held too, and where a hosted member has
+the module it lies in, the group answers it, held or reserved, 404 as
+a module it has not (still asking no proxy): go asks for each prefix
+of a package's path as a module, and stops at a 403.
 
 The group's settings say more of names, each compared by the key
 above:

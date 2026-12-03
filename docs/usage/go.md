@@ -189,6 +189,12 @@ rule); a module nested in one it holds is held too. The group answers
 those 403, `<group>: <module>: kept for this group's own members; not
 looked up upstream` (or `blocked in this group`), so that go stops
 there, rather than ask what a `GOPROXY` list names after the group.
+A path inside a module a hosted member has is not refused: go asks for
+each prefix of a package's path as a module (`example.com/acme/tool/sub`,
+then `example.com/acme/tool`, ...), and stops at a 403 though a shorter
+one is the module, so the group answers `example.com/acme/tool/sub` 404,
+held or reserved, and still asks no proxy for it. `go get
+example.com/acme/tool/sub@latest` then finds `example.com/acme/tool`.
 
 | Setting | Default | |
 |---------|---------|-|
@@ -205,17 +211,21 @@ go env -w GOPROXY=https://pkg.example.org/go-all/
 go env -w 'GONOSUMDB=example.com/team/*'
 ```
 
-The group is the one proxy: with nothing after it in `GOPROXY`, go
-fetches no module from proxy.golang.org or directly, so what the group
-does not have is not found. `GONOSUMDB` names your own modules'
-prefixes, which the public checksum database does not have; go checks
-every other module there. Do not put them in `GOPRIVATE` or
+The group is the one proxy: set `GOPROXY` to its address alone, with
+no `,direct` or other proxy after it. Then go fetches no module from
+proxy.golang.org or directly, so what the group does not have is not
+found; with `,direct`, each 404 sends go to the source as well, for a
+package path inside your own modules too. `GONOSUMDB` names your own
+modules' prefixes, which the public checksum database does not have; go
+checks every other module there. Do not put them in `GOPRIVATE` or
 `GONOPROXY` instead: go fetches those from their source, past the
 group. In CI, the same as environment variables:
 
 ```sh
 GOPROXY=https://pkg.example.org/go-all/ GONOSUMDB='example.com/team/*' go build ./...
-``` A group has no labels: a path with a
+```
+
+A group has no labels: a path with a
 segment starting with `@` before `@v` or `@latest` is a 404, and no
 member is asked for it. A token for the group reads its members
 through it. Uploads go to a member, or through the group to its deploy

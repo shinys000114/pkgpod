@@ -388,6 +388,17 @@ pub trait GroupRules: Send + Sync {
     fn held_keys(&self, canon: &str) -> Vec<String> {
         vec![canon.to_string()]
     }
+    /// The state-tree directories of the packages a name of key `canon`
+    /// lies inside, where the format's clients ask for such a name as a
+    /// package: where a hosted member has one of them, a name the group
+    /// keeps from its proxies (held or reserved) is one it has not (its
+    /// 404, still asked of no proxy), not a refusal. Go's `<module>/@v`
+    /// of every module path a segment shorter: go asks each prefix of a
+    /// package's path as a module, and stops at an answer other than
+    /// 404 or 410 though a shorter one is the module. None by default.
+    fn enclosing(&self, _canon: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// Whether what the group's policy reads of a request that names no
     /// package ([`GroupAsk::First`], a [`GroupAsk::Listing`]'s entries)
     /// is its path: files', whose patterns are path prefixes. Else such
@@ -400,7 +411,8 @@ pub trait GroupRules: Send + Sync {
     /// 404, as a name it has not; in the format's shape where it has
     /// one (npm's JSON error), with the status its clients stop at
     /// (go's 403: with 404 a GOPROXY list goes on to the next proxy,
-    /// or to the source, for a name the group keeps).
+    /// or to the source, for a name the group keeps; but see
+    /// [`GroupRules::enclosing`]).
     fn refused(&self, words: &str) -> Response {
         crate::reply::text(StatusCode::NOT_FOUND, format!("{words}\n"))
     }

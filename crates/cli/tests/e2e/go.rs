@@ -52,14 +52,29 @@ fn listed(home: &Path, app: &Path, proxy: &str, module: &str) -> String {
     }
 }
 
+/// The source of a Go package `pkg` whose `Hello` returns `body`.
+fn hello_go(pkg: &str, body: &str) -> String {
+    format!("package {pkg}\n\nfunc Hello() string {{ return {body:?} }}\n")
+}
+
 /// A module zip as `git archive` makes it, of a module with one package.
 pub(crate) fn go_module_zip(dir: &Path, module: &str, version: &str, body: &str) -> Vec<u8> {
+    let pkg = module.rsplit('/').next().unwrap().to_lowercase();
+    let file = format!("{pkg}.go");
+    module_zip_of(dir, module, version, &[(&file, &hello_go(&pkg, body))])
+}
+
+/// A module zip as `git archive` makes it, of a module with its go.mod
+/// and `files` (path in the module, content).
+fn module_zip_of(dir: &Path, module: &str, version: &str, files: &[(&str, &str)]) -> Vec<u8> {
     let d = dir.join(format!("{}-{version}", module.replace('/', "_")));
     std::fs::create_dir_all(&d).unwrap();
-    let pkg = module.rsplit('/').next().unwrap().to_lowercase();
     std::fs::write(d.join("go.mod"), format!("module {module}\n\ngo 1.21\n")).unwrap();
-    let code = format!("package {pkg}\n\nfunc Hello() string {{ return {body:?} }}\n");
-    std::fs::write(d.join(format!("{pkg}.go")), code).unwrap();
+    for (path, content) in files {
+        let p = d.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
     let git = |args: &[&str]| {
         let mut c = Command::new("git");
         c.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
@@ -379,11 +394,14 @@ fn go_modules_through_the_proxy() {
 
 /// A go group's policy refusals answer 403, so that go stops there
 /// rather than go on to the next GOPROXY entry (`,direct`, the source)
-/// for a module the group keeps or blocks: one nested in a module a
-/// hosted member holds, a reserved one, a blocked one. None asks the
-/// proxy's upstream; another module comes from it as before.
+/// for a module the group keeps or blocks: a reserved one, one a member
+/// that left it held, one nested in it, a blocked one (inside a hosted
+/// module too). A path inside a module a hosted member has, which go
+/// asks as a module on its way to that one, is a 404, held (nested in
+/// the module) or reserved alike. None asks the proxy's upstream;
+/// another module comes from it as before.
 #[test]
-fn choose_a_go_group_refuses_kept_and_blocked_modules_with_403() {
+fn go_group_answers_404_inside_a_hosted_module_and_403_to_kept_ones() {
     if !have("git") {
         return;
     }
@@ -397,34 +415,65 @@ fn choose_a_go_group_refuses_kept_and_blocked_modules_with_403() {
         &s,
         &[
             "gh -f go -s visibility=public",
+            "gold -f go -s visibility=public",
             &up,
-            "gg -f go -k group -s members=gh,gp -s visibility=public -s reserve=example.com/corp/* -s block=example.com/evil",
+            "gg -f go -k group -s members=gh,gold,gp -s visibility=public -s reserve=example.com/corp/* -s block=example.com/evil,example.com/acme/tool/bad",
         ],
     );
-    let w = token(&s, "w", "gh", true);
+    let w = token(&s, "w", "gh,gold", true);
     let src = s.dir.path().join("src");
-    let zip = go_module_zip(&src, "example.com/acme/tool", "v1.0.0", "tool");
-    answered(201, put_as(&s, "/gh/upload", &w, zip));
+    for (r, m) in [
+        ("gh", "example.com/acme/tool"),
+        ("gh", "example.com/corp/tool"),
+        ("gold", "example.com/acme/old"),
+    ] {
+        let zip = go_module_zip(&src.join(r), m, "v1.0.0", m);
+        answered(201, put_as(&s, &format!("/{r}/upload"), &w, zip));
+    }
+    // gold leaves; the group keeps the name it held.
+    cli_ok(&s, "repo set gg members=gh,gp");
     let get = |p: &str| get(&s.url(p), None);
     let kept = |m: &str| {
         let why = "kept for this group's own members; not looked up upstream";
         (403, format!("gg: {m}: {why}\n"))
     };
+    let blocked = |m: &str| (403, format!("gg: {m}: blocked in this group\n"));
     assert_eq!(
         get("/gg/example.com/acme/tool/@v/list"),
         (200, "v1.0.0\n".into())
     );
-    assert_eq!(
-        get("/gg/example.com/acme/tool/sub/@v/list"),
-        kept("example.com/acme/tool/sub")
-    );
+    for p in [
+        "example.com/acme/tool/sub/@v/list",
+        "example.com/acme/tool/sub/@latest",
+        "example.com/acme/tool/sub/@v/v1.0.0.info",
+        "example.com/acme/tool/sub/deeper/@v/list",
+        "example.com/corp/tool/sub/@v/list",
+    ] {
+        let (st, body) = get(&format!("/gg/{p}"));
+        assert_eq!(st, 404, "{p}: {body}");
+        assert!(!body.contains("gg:"), "{p}: {body}");
+    }
+    // Reserved, and only a directory of the hosted member's (its
+    // module example.com/corp/tool), no module of it.
     assert_eq!(
         get("/gg/example.com/corp/x/@latest"),
         kept("example.com/corp/x")
     );
     assert_eq!(
+        get("/gg/example.com/acme/old/@v/list"),
+        kept("example.com/acme/old")
+    );
+    assert_eq!(
+        get("/gg/example.com/acme/old/sub/@v/list"),
+        kept("example.com/acme/old/sub")
+    );
+    assert_eq!(
         get("/gg/example.com/evil/@v/list"),
-        (403, "gg: example.com/evil: blocked in this group\n".into())
+        blocked("example.com/evil")
+    );
+    assert_eq!(
+        get("/gg/example.com/acme/tool/bad/@v/list"),
+        blocked("example.com/acme/tool/bad")
     );
     assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
     assert_eq!(
@@ -432,4 +481,52 @@ fn choose_a_go_group_refuses_kept_and_blocked_modules_with_403() {
         (200, "v1.0.0\n".into())
     );
     assert_eq!(*log.lock().unwrap(), ["/example.com/hello/@v/list"]);
+}
+
+/// go itself, with the group alone in GOPROXY, gets a package inside a
+/// hosted member's module (`go get example.com/acme/tool/sub@latest`)
+/// and builds with it: the group's 404 for the package's path as a
+/// module sends go on to the module. The proxy member's upstream is
+/// asked nothing.
+#[test]
+fn go_group_gets_a_package_inside_a_hosted_module_with_go() {
+    if !have("go") || !have("git") {
+        return;
+    }
+    let s = Server::start();
+    let (port, log) = stub_upstream_log(0, Vec::new());
+    let up = format!("gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public");
+    repos(
+        &s,
+        &[
+            "gh -f go -s visibility=public",
+            &up,
+            "gg -f go -k group -s members=gh,gp -s visibility=public",
+        ],
+    );
+    let w = token(&s, "w", "gh", true);
+    let files = [
+        ("tool.go", hello_go("tool", "tool v1.0.0")),
+        ("sub/sub.go", hello_go("sub", "sub v1.0.0")),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
+    let src = s.dir.path().join("src");
+    let zip = module_zip_of(&src, "example.com/acme/tool", "v1.0.0", &files);
+    answered(201, put_as(&s, "/gh/upload", &w, zip));
+    let (home, app) = go_env(s.dir.path(), "gohome");
+    let main = "package main\n\nimport (\n\t\"fmt\"\n\t\"example.com/acme/tool/sub\"\n)\n\nfunc main() { fmt.Println(sub.Hello()) }\n";
+    std::fs::write(app.join("main.go"), main).unwrap();
+    let reg = s.url("/gg/");
+    let (ok, out) = go(
+        &home,
+        &app,
+        &reg,
+        &["get", "example.com/acme/tool/sub@latest"],
+    );
+    assert!(ok, "{out}");
+    let gomod = std::fs::read_to_string(app.join("go.mod")).unwrap();
+    assert!(gomod.contains("example.com/acme/tool v1.0.0"), "{gomod}");
+    let (ok, out) = go(&home, &app, &reg, &["run", "."]);
+    assert!(ok && out.contains("sub v1.0.0"), "{out}");
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
 }

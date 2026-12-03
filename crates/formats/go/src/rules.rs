@@ -124,9 +124,24 @@ impl GroupRules for Rules {
         (1..=segs.len()).map(|n| segs[..n].join("/")).collect()
     }
 
+    /// The version directory, `<module>/@v`, of every module path a
+    /// segment shorter: a path inside a module a hosted member has is
+    /// one of its packages, which go asks for as a module too
+    /// (`example.com/acme/tool/sub` of `example.com/acme/tool`), and
+    /// must be told that no such module is there (404) to go on to the
+    /// shorter one. A directory alone is no module: `example.com/acme`
+    /// is a directory wherever `example.com/acme/tool` is a module.
+    fn enclosing(&self, canon: &str) -> Vec<String> {
+        let segs: Vec<&str> = canon.split('/').collect();
+        (1..segs.len())
+            .map(|n| format!("{}/@v", segs[..n].join("/")))
+            .collect()
+    }
+
     /// 403: go goes on to the next entry of a GOPROXY list (`,direct`)
     /// on 404 and 410 alone, so a name the group keeps or blocks is not
-    /// looked up elsewhere.
+    /// looked up elsewhere (but a path inside a module a hosted member
+    /// has is a 404: see [`GroupRules::enclosing`]).
     fn refused(&self, words: &str) -> Response {
         pkgpod_proto::reply::text(StatusCode::FORBIDDEN, format!("{words}\n"))
     }
@@ -394,6 +409,24 @@ mod tests {
         for dir_url in [false, true] {
             assert_eq!(Rules.ask(&[], dir_url), GroupAsk::Note);
         }
+    }
+
+    /// A name a go group keeps lies inside the modules a segment shorter
+    /// (their version directories, in the tree's escaped form), never
+    /// inside itself; a one-segment path inside none.
+    #[test]
+    fn go_group_names_lie_inside_shorter_modules() {
+        assert_eq!(
+            Rules.enclosing("example.com/!acme/tool/sub"),
+            [
+                "example.com/@v",
+                "example.com/!acme/@v",
+                "example.com/!acme/tool/@v"
+            ]
+        );
+        assert_eq!(Rules.enclosing("example.com/hello"), ["example.com/@v"]);
+        assert!(Rules.enclosing("example.com").is_empty());
+        assert!(Rules.enclosing("").is_empty());
     }
 
     /// A group's note tells go where to read through it, and that the
