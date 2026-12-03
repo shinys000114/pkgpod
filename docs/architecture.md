@@ -11,25 +11,29 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
 - **`pkgpod`**: the binary. `pkgpod serve` runs the server; every other
   command is a client of the JSON API (`--url`, `--token`, `--json`),
   except `pkgpod admin ...`, which works on the database directly
-  (password, backup, restore, check).
+  (password, unlock, backup, restore, export, import, check).
 - **`pkgpod-server`**: everything that answers a request. The serving
   listeners (`serving/mod.rs`, `routes.rs`, `ops/listeners.rs`), the
   formats compiled in and what it asks of each (`registry.rs`), what
   it lends the formats' client protocols and which requests are theirs
-  (`protocols/`: `npm.rs`, `cargo.rs`, `oci/`, `nuget.rs`, ...), proxy
+  (`protocols/`: `npm.rs`, `cargo.rs`, `oci/`, `nuget.rs`, ...; the
+  one way a request's versions are written, its `Writer`, `write.rs`;
+  formats' own state, `kv.rs`), proxy
   and group repositories and host pages (`serving/proxy.rs`,
   `group.rs`, `hosts.rs`), the fetch coordinator, whose fetches are
   tasks of its own that a stopping server aborts (`fetch/`: `mod.rs`,
   `flight.rs`, `follow.rs`, and `backend.rs`, its side in the server),
   the management listener with the API (`api/mod.rs`, `openapi.rs`,
-  `secrets.rs`, `logins.rs`, `teams.rs`; its errors' envelope,
-  `envelope.rs`) and
+  `secrets.rs`, `logins.rs`, `teams.rs`, `labels.rs`, `storages.rs`,
+  `trust.rs`; its errors' envelope, `envelope.rs`) and
   the console (`console/`, askama templates, htmx), rights, login
   locks, trusted publishing, signing keys and proxies' sealed upstream
-  secrets (`auth/`: `mod.rs`, `lockout.rs`, `oidc.rs`, `keys.rs`,
-  `rsa_key.rs`, `usign_key.rs`, `seal.rs`), jobs (`jobs/`: `mod.rs`,
-  `import.rs`, `cron.rs`, `schedules.rs`), cleanup rules, backup and restore
-  (`jobs/cleanup.rs`, `backup.rs`), download counts, status and badges
+  secrets, the audit log's hash chain (`auth/`: `mod.rs`, `lockout.rs`,
+  `oidc.rs`, `keys.rs`, `rsa_key.rs`, `usign_key.rs`, `seal.rs`,
+  `audit.rs`), jobs (`jobs/`: `mod.rs`, `import.rs`, `republish.rs`,
+  `cron.rs`, `schedules.rs`), cleanup rules, backup and restore, dumps
+  (`jobs/cleanup.rs`, `backup.rs`, `dump/`), download counts, status
+  and badges
   (`serving/stats.rs`, `status.rs`, `badge.rs`), metrics, webhooks,
   the CLI it hands out, and the one `Egress` every fetch from elsewhere
   goes out by (proxies, mirrors, imports, webhooks, OIDC issuers), made
@@ -37,16 +41,20 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   data is opened and again when one is set (`ops/`; `App::egress`).
 - **`pkgpod-engine`**: repositories of any format, their versions as
   state trees, labels, rollback, promotion, retention, the catalog,
-  the proxy cache table, proxies' upstream secrets as the server
-  sealed them (`secrets.rs`), garbage collection and the consistency
-  check.
+  the names hosted repositories have held and what a group's members
+  may be, with its deploy member's guard (`group.rs`), storages' marks
+  (`storage.rs`), the proxy cache table, proxies' upstream secrets as
+  the server sealed them (`secrets.rs`), garbage collection and the
+  consistency check.
   It defines the `Format` trait and never looks inside a blob.
 - **`pkgpod-proto`**: what a format's client protocol is held to and
   given, whichever crate serves it: the rights rule (`gate.rs`), how
   long an answer may be kept (`cache.rs`), request and reply bodies
   and replies (`body.rs`, `reply.rs`), forms and queries (`form.rs`,
   `query.rs`), what it asks of the server (`host.rs`), what a
-  format says of its trees' files (`tree.rs`), and the port of the
+  format says of its trees' files (`tree.rs`), of its proxies and
+  groups (`rules.rs`), which member of a group answers a name
+  (`group.rs`, `choose`), and the port of the
   server's fetch coordinator: what a proxy asks for, what it is
   answered, and the upstream the coordinator asks (`fetch.rs`).
 - **`pkgpod-base`**: the SQLite database with per-component migrations
@@ -185,12 +193,14 @@ place; the release freezes it, and later steps are only appended.
   ones), `sessions`, `listeners`, `keys`, `settings` (server-wide, an
   admin's), `state` (the server's own markers), `audit` (with what
   each row's target is and a repository's id, which its Activity
-  selects by), `jobs` (of a repository by its id, dropped
-  with its row; an id never given again; with the job one runs again),
+  selects by, and its hash in the chain), `jobs` (of a repository by
+  its id, dropped with its row; an id never given again; with the job
+  one runs again),
   `format_state` (formats' own state of their repositories, by the
   repository's id: the database drops it with the repository's row;
   a row past its expiry is dropped when garbage is collected),
-  `downloads`, `badge_tokens`, `webhooks`, `webhook_deliveries`,
+  `downloads`, `badge_tokens`, `webhooks` (a template hook with its
+  body and content type), `webhook_deliveries`,
   `host_pages`.
 
 ## Repositories
@@ -590,25 +600,54 @@ there (`pkgpod_engine::read_members`). The engine checks a list
 wherever a group is made or its settings change
 (`Engine::check_group`, in `crates/core/engine/src/group.rs`): its
 format has groups; a member the change adds is there, of its format,
-not a group nor the group itself; and no proxy comes before a hosted
-or mirror member it did not come before already (refused, not
-reordered). `admin import` takes a dump's list as it is read
-(`Listed::Imported`): a member not there and the order are kept, the
-rest checked. Who may add which member is the API's
-(`group::check_members`), checked before what it is. For each
-package, the first member that has it answers alone: versions are not
-merged, so a public package of the same name further down never adds
-to or outranks yours. A proxy member whose upstream fails while it
-keeps nothing for the name ends the search with a 502, rather than let
-a later member answer for it. An OCI group reads what its proxy's
-answer says (`Said`): by tag, as above; by digest, a failing proxy
-and a member without it (a hosted one with the image too) go on to the
-next member, and the group answers 502 only when no member has it and
-a proxy failed. A group is read through: its readers
-read every member through it (a group is read as open as its least
-open member: `pkgpod_proto::gate::visibility`, which the server asks
-as `serving::visibility`), downloads count on the member, and writes are
-refused in the group's own words, which name no member.
+not a group nor the group itself; no proxy comes before a hosted or
+mirror member it did not come before already (refused, not
+reordered); and its deploy member, if any, is its first, hosted, of a
+format whose groups take one (`Format::deploys`). `admin import` takes
+a dump's list as it is read (`Listed::Imported`): a member not there
+and the order are kept, the rest checked. Who may add which member is
+the API's (`group::check_members`), checked before what it is.
+
+Which member answers a name is one rule, the same for every format and
+caller (`pkgpod_proto::group::choose`, a step the caller runs, asking
+the member it names and choosing again with its answer): a name the
+group's `block` matches answers nothing; its hosted and mirror members
+are asked in order, the first that has it answering alone; then a name
+the group holds or its `reserve` matches is answered by none, unless
+its `release` names it; then its proxies are asked in order, each for
+the names its `include` takes and its `exclude` leaves. Names and
+patterns are compared in the format's canonical key
+(`Format::name_key`; a request's name by `GroupRules::canon`), so any
+spelling a client takes for a package is the same. What a group holds
+is in the engine's `names` table: every key a hosted repository's
+catalog has had, written as a version is committed
+(`Engine::commit_locked`), and the rows of a member that left the
+group, copied under the group's id in the transaction that takes it
+out (`group::Leave::Keep`; none with `--release`); `Engine::held` asks
+for the group's and its hosted members' rows. Versions are not merged,
+so a public package of the same name further down never adds to or
+outranks yours. A proxy member whose upstream fails while it keeps
+nothing for the name ends the search with a 502, rather than let a
+later member answer for it. An OCI group reads what its proxy's answer
+says (`Said`): by tag, as above; by digest, a failing proxy and a
+member without it (a hosted one with the image too) go on to the next
+member, and the group answers 502 only when no member has it and a
+proxy failed. A group is read through: its readers read every member
+through it (a group is read as open as its least open member:
+`pkgpod_proto::gate::visibility`, which the server asks as
+`serving::visibility`), and downloads count on the member.
+
+A write to a group goes to its deploy member where it has one
+(`Engine::deploy_of`; `group::from_write`), at the member's own route,
+with the caller's own role on the member, and is written through the
+request's writer with the group as its `via`
+(`protocols/write.rs`, `pkgpod_engine::Via`): as the version is
+committed, the guard reads the group again and refuses a name new to
+the member that another hosted member has held or a proxy member keeps
+(not as a miss), unless the group reserves or releases it
+(`Error::Conflict`, which each format answers with the status its
+clients stop at). Without a deploy member a write is refused in the
+group's own words, which name no member.
 
 In `serving/group.rs`, a 5xx of the member that has the package is
 answered with that 502 too, and so is a member's 5xx for what names no
@@ -646,7 +685,11 @@ others are counted (`group::shown_members`).
 
 Jobs (`jobs/mod.rs`) run in the background, one at a time per
 repository, each on its own thread: mirror syncs (`sync`, by hand or by
-the mirror's `schedule`, a cron expression checked every minute) and
+the mirror's `schedule`, a cron expression checked every minute), the
+server's own republishes (`republish`, `jobs/republish.rs`: a deb
+repository's Release files before its `valid_days` lapse, and a
+repository whose signing key is not the one it was last signed with,
+checked at start, hourly and after a key changes) and
 imports (`import`, `jobs/import.rs`): an apt archive into a hosted deb
 repository, a tree (rsync, HTTP listings or a directory on the server)
 into a hosted files repository, chosen images of a registry into an OCI
@@ -670,8 +713,15 @@ than that: its end, from a character's start; `?from=` reads on from a
 byte, as `sync --wait` follows it, a piece of a longer line ending
 where a character does), and `GET /api/v1/jobs/<id>/log` all of it,
 streamed: an rsync log can be gigabytes. A stopping server cancels its
-jobs and waits up to 10 seconds for them; jobs still running when it
-stopped otherwise are marked failed on the next start.
+jobs and waits up to 10 seconds for them; they, and any it did not
+wait for, end `stopped` (`jobs::stopped`), and jobs still queued or
+running when a server was killed are marked so at the next start
+(`jobs::recover`). Then each stopped sync or republish that is still
+its repository's newest of its kind runs again as a new job by
+`server` whose `retry_of` names it (`jobs::requeue`); once three runs
+of its chain have started (`jobs::STARTS`), the stopped one is marked
+failed instead. An import is not run again (what it imports is not
+kept). Job ids are AUTOINCREMENT: never given again.
 
 Who may read a repository may read its jobs; anyone else is answered
 as for an id of no job (`no job N`, or 401 if anonymous), as ids are
@@ -682,8 +732,9 @@ a failed sync's summary and report hold the error, with the address it
 could not reach. To anyone else, the API's jobs, a mirror's status and
 the schedules give a sync's state and times, `jobs::HIDDEN` for its
 summary and a null report; `GET /api/v1/jobs/<id>` gives none of its
-log, `/log` answers 403, and the console's Sync tab, job page and log
-stream show none of it. What is stored is the same for everyone.
+log, `/log` answers 403 (401 to an anonymous caller), and the
+console's Sync tab, job page and log stream show none of it. What is
+stored is the same for everyone.
 Another job (an import, a republish) is shown whole to logged-in
 readers; to an anonymous one as a sync is to a reader, with
 `jobs::HIDDEN_ANONYMOUS` and `/log` answering 401. Who started a job
@@ -736,7 +787,10 @@ console, the API, the CLI and every client.
 
 Changes are written to the `audit` table; a write that changes
 nothing (a file already there, a tag already on its version) writes no
-row. Failed logins are counted
+row. Each row carries what its target is (`kind`), a repository's id
+and a hash chained to the row before (`auth/audit.rs`), written in the
+transaction that adds it; the chain shows rows changed by hand, and is
+no signature. Failed logins are counted
 in one row per user (unknown users share one, tokens another) and
 place for an hour, the count written now and then. A row or a count
 the database does not take (busy, disk full) is in the server's log
@@ -768,11 +822,19 @@ since a plan computed a moment ago may name them. The rest is removed;
 a plan applied later that names what was removed is refused as stale.
 Mirrors' received trees are not the collector's.
 
-The server runs the cleanup rules and then GC daily, the first time an
-hour after start, with a grace of a day. `pkgpod gc` (server admin,
-`--dry-run`, `--grace-hours`) runs it now.
+The server's daily run (`jobs::cleanup::daily`), the first time an
+hour after start, prunes ended jobs past `jobs_days`, checks the audit
+log's hash chain and, while it holds, prunes its rows past
+`audit_days` (`auth::audit::daily`), applies the cleanup rules, drops
+formats' state past its expiry (`protocols::kv::sweep`), and then runs
+GC with a grace of a day. `pkgpod cleanup` (`POST /api/v1/cleanup`)
+runs the jobs', the audit log's and the rules' part now, and `pkgpod
+gc` (server admin, `--dry-run`, `--grace-hours`) the GC and the sweep
+of expired state. A storage found offline is left alone by both.
 
 `pkgpod admin check` (`Engine::check`) reads every version of every
 versioned repository whole and checks that every blob it names is in
-the store with its size; `--deep` also hashes each blob. It lists
-problems and exits 1 if there are any.
+the store with its size; `--deep` also hashes each blob. It also
+checks the audit log's hash chain (`auth::audit::verify`), naming the
+first row that does not follow from the one before. It lists problems
+and exits 1 if there are any.

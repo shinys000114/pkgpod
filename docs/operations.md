@@ -125,7 +125,7 @@ What is in the database, and the commands that change it:
 | What | Command | Console |
 |---|---|---|
 | Serving listeners | `pkgpod listener list\|set\|delete` | Server |
-| Storages | `pkgpod storage list\|set\|delete` | Server |
+| Storages | `pkgpod storage list\|set\|adopt\|delete` (see [A storage offline](#a-storage-offline)) | Server |
 | Signing keys | `pkgpod key list\|generate\|import\|default\|public\|delete` | Server |
 | Download statistics kept | `pkgpod settings --downloads-days <n>` | Server |
 | Syncs at once per storage | `pkgpod settings --syncs-per-storage <n>` | Server, Storages |
@@ -807,7 +807,9 @@ the next try.
 ## Garbage collection and checks
 
 Every day (the first time an hour after the server starts) the server
-runs the repositories' cleanup rules, then a garbage collection: versions
+removes old jobs, checks the audit log's hash chain and removes its
+rows past `audit_days` ([The audit log](#the-audit-log)), runs the
+repositories' cleanup rules, then a garbage collection: versions
 that retention no longer keeps go, then the files nothing kept names.
 Retention, per hosted repository: `keep_versions` (50) versions besides
 the labelled ones and the current one, and those younger than
@@ -855,7 +857,8 @@ it back, until retention lets them go.
 pkgpod repo set ppa cleanup_keep_last=5
 pkgpod cleanup ppa               # the plan: what goes and why
 pkgpod cleanup ppa -y            # apply it
-pkgpod cleanup                   # the daily run, now (server admins)
+pkgpod cleanup                   # the daily run, now (server admins): old jobs,
+                                 #   the audit log checked and pruned, the rules
 ```
 
 Files repositories remove old build directories instead, a whole
@@ -952,7 +955,8 @@ moved and can be large: fewer days keep the data directory small.
 
 ```sh
 pkgpod settings --jobs-days 30   # 0: keep all
-pkgpod cleanup                   # the daily run now: cleanup rules and old jobs
+pkgpod cleanup                   # the daily run now: old jobs, the audit log
+                                 #   checked and pruned, cleanup rules
 ```
 
 When the server stops, it stops the running jobs and waits up to 10
@@ -1246,6 +1250,22 @@ name its files, so a client is told only "internal error" (500), or
 format's answer, a badge's or a console form's alike; the server's log
 has what failed, with its path. An API error's `id` is in its log line
 ([API errors](#api-errors)).
+
+**A login is answered 429.** More than ten wrong passwords in a row
+locked the user's password logins for 15 minutes: from that client
+where `trusted_proxies` is set, else from every address ([Behind a
+reverse proxy](#behind-a-reverse-proxy)). The answer's `Retry-After`
+says how long is left, and the log has `logins locked for 15 minutes:
+user "<user>" from <address>`. Tokens still work. `sudo -u pkgpod
+pkgpod admin unlock <user>` lifts it at once, the running server
+too.
+
+**A server admin's command says `server admins only` (403).** The
+token a plain `pkgpod login` saves writes at most, a server admin's
+too, and so does a repository admin's for its settings and grants: log
+in with `pkgpod login --admin`. A token from before a move to new data
+is refused (401): `admin import` takes no token in, and one of an
+older shape fails its checksum. Log in again, or make it anew.
 
 **More detail.** `PKGPOD_LOG=pkgpod=debug` in the unit's environment
 (`systemctl edit pkgpod`) logs more.
