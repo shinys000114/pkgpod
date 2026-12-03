@@ -395,7 +395,8 @@ end-to-end tests with its real client. See
 |---|---|
 | CLI commands and flags | `crates/cli/src/main.rs`, `cmd.rs`; the API client and saved login: `client.rs` |
 | The configuration file | `crates/server/src/config.rs` |
-| Starting, stopping, daily cleanup and GC | `crates/server/src/lib.rs` (`App::open`, `run`) |
+| Starting, stopping | `crates/server/src/lib.rs` (`App::open`, `run`) |
+| The daily run: cleanup and GC | `crates/server/src/ops/daily.rs` |
 | Which repository a request is for | `crates/server/src/routes.rs`; serving it: `serving/mod.rs` |
 | The formats compiled in, and what the server asks of each | `crates/server/src/registry.rs` |
 | The API and its description | `crates/server/src/api/` (`mod.rs`, `openapi.rs`; `trust.rs`, who may set where a repository fetches from; a proxy's upstream secrets: `secrets.rs`; login locks lifted: `logins.rs`; teams and their admins: `teams.rs`; labels' protection: `labels.rs`; storages adopted: `storages.rs`) |

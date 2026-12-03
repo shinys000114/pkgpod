@@ -829,12 +829,12 @@ since a plan computed a moment ago may name them. The rest is removed;
 a plan applied later that names what was removed is refused as stale.
 Mirrors' received trees are not the collector's.
 
-The server's daily run (`jobs::cleanup::daily`), the first time an
-hour after start, prunes ended jobs past `jobs_days`, checks the audit
-log's hash chain and, while it holds, prunes its rows past
-`audit_days` (`auth::audit::daily`), applies the cleanup rules, drops
-formats' state past its expiry (`protocols::kv::sweep`), and then runs
-GC with a grace of a day. `pkgpod cleanup` (`POST /api/v1/cleanup`)
+The server's daily run (`ops::daily`), the first time an hour after
+start, prunes ended jobs past `jobs_days`, checks the audit log's hash
+chain and, while it holds, prunes its rows past `audit_days`
+(`auth::audit::daily`), applies the cleanup rules (these three are
+`jobs::cleanup::daily`), drops formats' state past its expiry
+(`protocols::kv::sweep`), and then runs GC with a grace of a day. `pkgpod cleanup` (`POST /api/v1/cleanup`)
 runs the jobs', the audit log's and the rules' part now, and `pkgpod
 gc` (server admin, `--dry-run`, `--grace-hours`) the GC and the sweep
 of expired state. A storage found offline is left alone by both.

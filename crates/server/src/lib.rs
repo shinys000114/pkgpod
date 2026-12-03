@@ -33,7 +33,7 @@ use pkgpod_engine::{Engine, Kind, Leave, Plan, RepoInfo, Version};
 use crate::auth::keys::Keys;
 use crate::auth::{Auth, oidc};
 use crate::config::Config;
-use crate::jobs::{cleanup, resign};
+use crate::jobs::resign;
 use crate::ops::{listeners, webhooks};
 use crate::protocols::conan;
 use crate::serving::stats;
@@ -913,47 +913,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     let failed = auth::failed_writer(app.clone());
     let hooks = webhooks::worker(app.clone());
     let disks = ops::disk::watch(app.clone());
-    let gc = {
-        let app = app.clone();
-        tokio::spawn(async move {
-            // Daily, the first time an hour after start.
-            let mut every = tokio::time::interval_at(
-                tokio::time::Instant::now() + Duration::from_secs(3600),
-                Duration::from_secs(86400),
-            );
-            loop {
-                every.tick().await;
-                // Cleanup rules first: what they remove goes with the
-                // versions retention lets go.
-                let app2 = app.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    cleanup::daily(&app2);
-                    protocols::kv::sweep(&app2);
-                })
-                .await;
-                let e = app.engine.clone();
-                match tokio::task::spawn_blocking(move || e.gc(pkgpod_engine::GRACE, false)).await {
-                    Ok(Ok(r)) => {
-                        tracing::info!(
-                            "gc: {} versions, {} objects, {} blobs ({} bytes) removed",
-                            r.versions,
-                            r.objects,
-                            r.blobs,
-                            r.bytes
-                        );
-                        app.auth.audit(
-                            "pkgpod",
-                            "gc",
-                            "",
-                            &format!("daily: {} blobs, {} bytes", r.blobs, r.bytes),
-                        );
-                    }
-                    Ok(Err(e)) => tracing::error!("gc: {e}"),
-                    Err(e) => tracing::error!("gc: {e}"),
-                }
-            }
-        })
-    };
+    let daily = ops::daily::spawn(app.clone());
     let mgmt = web::router(app.clone());
     let addr = app.cfg.listen.clone();
     let tls = match (&app.cfg.tls_cert, &app.cfg.tls_key) {
@@ -994,7 +954,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     app.jobs.cancel_all();
     sched.abort();
     republish.abort();
-    gc.abort();
+    daily.abort();
     hooks.abort();
     disks.abort();
     // Meanwhile the jobs stop (a sync's rsync with it), up to JOBS_STOP:
