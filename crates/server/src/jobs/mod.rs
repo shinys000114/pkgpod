@@ -16,7 +16,7 @@ pub mod republish;
 pub mod resign;
 pub mod schedules;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,10 +41,10 @@ use crate::{App, Error, Names, Result};
 pub struct Jobs {
     /// The jobs running here, by their repositories' names.
     running: Mutex<HashMap<String, Running>>,
-    /// Syncs running per storage.
-    slots: Slots,
+    /// Syncs running per storage, and those waiting.
+    slots: Arc<Slots>,
     /// Republishes running per storage: [`REPUBLISHES_PER_STORAGE`].
-    republishes: Slots,
+    republishes: Arc<Slots>,
     /// The server is stopping: no job starts, and those running are
     /// cancelled and recorded as stopped by the server.
     stopping: AtomicBool,
@@ -814,79 +814,138 @@ pub fn syncs_per_storage(app: &App) -> i64 {
 /// check finds every repository due at once after a key changes.
 pub const REPUBLISHES_PER_STORAGE: i64 = 1;
 
-/// Jobs of a kind running per storage, and a wake-up for those that
-/// wait.
+/// Jobs of a kind running per storage, those waiting for a slot there
+/// in the order they asked ([`Slots::line_up`]), and a wake-up for
+/// them.
 #[derive(Default)]
 pub struct Slots {
-    taken: Mutex<HashMap<String, i64>>,
+    line: Mutex<Line>,
     freed: std::sync::Condvar,
 }
 
+/// Slots taken and tickets waiting, by storage.
+#[derive(Default)]
+struct Line {
+    taken: HashMap<String, i64>,
+    /// The tickets waiting, oldest first.
+    waiting: HashMap<String, VecDeque<u64>>,
+    /// The last ticket given.
+    last: u64,
+}
+
+impl Line {
+    /// Ticket `n` waits for a slot on `storage` no more.
+    fn leave(&mut self, storage: &str, n: u64) {
+        if let Some(l) = self.waiting.get_mut(storage) {
+            l.retain(|t| *t != n);
+            if l.is_empty() {
+                self.waiting.remove(storage);
+            }
+        }
+    }
+}
+
 impl Slots {
-    /// Waits for a slot on `storage`, `limit` of them (read each time:
-    /// a change applies to those waiting; 0: no limit); false if
-    /// cancelled while waiting.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A ticket for a slot on `storage`, after every one given before:
+    /// a freed slot goes to the oldest ticket waiting ([`Ticket::take`]).
+    fn line_up(self: &Arc<Self>, storage: &str) -> Ticket {
+        let mut l = self.lock();
+        l.last += 1;
+        let n = l.last;
+        l.waiting
+            .entry(storage.to_string())
+            .or_default()
+            .push_back(n);
+        Ticket {
+            slots: self.clone(),
+            storage: storage.to_string(),
+            n,
+            held: false,
+        }
+    }
+}
+
+/// A job's place in the line for a slot on its storage, then the slot
+/// it took. Dropped (a job that panics or is cancelled too), it gives
+/// up its place, or the slot back, and wakes those waiting.
+pub(crate) struct Ticket {
+    slots: Arc<Slots>,
+    storage: String,
+    n: u64,
+    held: bool,
+}
+
+impl Ticket {
+    /// Waits for a slot: the oldest tickets waiting take those free,
+    /// `limit` of them on the storage (read each time: a change applies
+    /// to those waiting; 0: no limit). `waiting` is called once if it
+    /// has to wait. False if cancelled while it waited: its place is
+    /// given up, and a slot freed meanwhile is not taken.
     fn take(
-        &self,
+        &mut self,
         limit: &dyn Fn() -> i64,
-        storage: &str,
         cancel: &AtomicBool,
         waiting: impl FnOnce(),
     ) -> bool {
         let mut waiting = Some(waiting);
-        let mut t = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = self.slots.clone();
+        let mut l = slots.lock();
         loop {
-            // Cancelled while it waited: a slot freed meanwhile is not
-            // taken.
             if cancel.load(Ordering::Relaxed) {
+                l.leave(&self.storage, self.n);
+                drop(l);
+                // Those after it may take a slot now.
+                slots.freed.notify_all();
                 return false;
             }
             let limit = limit();
-            let n = t.get(storage).copied().unwrap_or(0);
-            if limit == 0 || n < limit {
-                *t.entry(storage.to_string()).or_insert(0) += 1;
+            let taken = l.taken.get(&self.storage).copied().unwrap_or(0);
+            // How many wait before it.
+            let before = l
+                .waiting
+                .get(&self.storage)
+                .and_then(|w| w.iter().position(|t| *t == self.n))
+                .unwrap_or(0) as i64;
+            if limit == 0 || before < limit - taken {
+                l.leave(&self.storage, self.n);
+                *l.taken.entry(self.storage.clone()).or_insert(0) += 1;
+                self.held = true;
+                drop(l);
+                // The next may take one too (the limit was raised).
+                slots.freed.notify_all();
                 return true;
             }
             if let Some(w) = waiting.take() {
-                drop(t);
+                drop(l);
                 w();
-                t = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+                l = slots.lock();
                 continue;
             }
-            t = self
+            l = slots
                 .freed
-                .wait_timeout(t, std::time::Duration::from_secs(1))
+                .wait_timeout(l, std::time::Duration::from_secs(1))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
     }
-
-    /// A taken slot, given back when dropped (a job that panics too).
-    fn held<'a>(&'a self, storage: &str) -> Held<'a> {
-        Held {
-            slots: self,
-            storage: storage.to_string(),
-        }
-    }
-
-    fn give(&self, storage: &str) {
-        let mut t = self.taken.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = t.get_mut(storage) {
-            *n = (*n - 1).max(0);
-        }
-        drop(t);
-        self.freed.notify_all();
-    }
 }
 
-struct Held<'a> {
-    slots: &'a Slots,
-    storage: String,
-}
-
-impl Drop for Held<'_> {
+impl Drop for Ticket {
     fn drop(&mut self) {
-        self.slots.give(&self.storage);
+        let mut l = self.slots.lock();
+        if self.held {
+            if let Some(n) = l.taken.get_mut(&self.storage) {
+                *n = (*n - 1).max(0);
+            }
+        } else {
+            l.leave(&self.storage, self.n);
+        }
+        drop(l);
+        self.slots.freed.notify_all();
     }
 }
 
@@ -925,7 +984,14 @@ pub(crate) fn start_again(
     app.engine.writable(&r)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let asked = Arc::new(AtomicBool::new(false));
-    let id = {
+    // Syncs wait for a slot on their storage, and republishes for one
+    // of theirs.
+    let line = match kind {
+        "sync" => Some(&app.jobs.slots),
+        republish::KIND => Some(&app.jobs.republishes),
+        _ => None,
+    };
+    let (id, ticket) = {
         let mut running = app.jobs.running.lock().unwrap_or_else(|e| e.into_inner());
         if app.jobs.stopping.load(Ordering::Relaxed) {
             return Err(Error::Conflict("the server is stopping".into()));
@@ -958,7 +1024,9 @@ pub(crate) fn start_again(
                 repo: r.clone(),
             },
         );
-        id
+        // Its place in the line, as its id is given: the jobs waiting
+        // start in the order asked, not as their threads come to wait.
+        (id, line.map(|l| l.line_up(&r.storage)))
     };
     let app2 = app.clone();
     let actor2 = actor.to_string();
@@ -984,17 +1052,16 @@ pub(crate) fn start_again(
             // A job that panics ends failed, not running until the server
             // restarts.
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Syncs wait for a slot on their storage, and republishes
-                // for one of theirs.
-                let storage = r.storage.clone();
-                let slots: Option<(&Slots, &dyn Fn() -> i64)> = match kind2.as_str() {
-                    "sync" => Some((&app2.jobs.slots, &|| syncs_per_storage(&app2))),
-                    republish::KIND => Some((&app2.jobs.republishes, &|| REPUBLISHES_PER_STORAGE)),
-                    _ => None,
-                };
-                let mut held = None;
-                if let Some((slots, limit)) = slots {
-                    let took = slots.take(limit, &storage, &cancel, || {
+                // Its slot, held while it works (given up as it ends,
+                // however).
+                let mut ticket = ticket;
+                if let Some(t) = ticket.as_mut() {
+                    let storage = r.storage.clone();
+                    let limit: &dyn Fn() -> i64 = match kind2.as_str() {
+                        "sync" => &|| syncs_per_storage(&app2),
+                        _ => &|| REPUBLISHES_PER_STORAGE,
+                    };
+                    let took = t.take(limit, &cancel, || {
                         log(&match kind2.as_str() {
                             "sync" => format!(
                                 "waiting: {} syncs run on storage {storage} at once (syncs_per_storage)",
@@ -1023,10 +1090,9 @@ pub(crate) fn start_again(
                             params![now(), id],
                         )
                     });
-                    held = Some(slots.held(&storage));
                 }
                 let res = work(&app2, &r, &cancel, &log);
-                drop(held);
+                drop(ticket);
                 match res {
                     Ok((true, s, rep)) => ("ok", s, rep),
                     Ok((false, s, rep)) => ("failed", s, rep),
@@ -1880,14 +1946,14 @@ mod tests {
         let tree = m.tree_dir();
         // Syncs on m's storage wait for a slot: one started is still
         // there below.
-        for _ in 0..syncs_per_storage(&app) {
-            assert!(app.jobs.slots.take(
-                &|| syncs_per_storage(&app),
-                &m.storage,
-                &AtomicBool::new(false),
-                || {}
-            ));
-        }
+        let held: Vec<Ticket> = (0..syncs_per_storage(&app))
+            .map(|_| {
+                let mut t = app.jobs.slots.line_up(&m.storage);
+                let limit = || syncs_per_storage(&app);
+                assert!(t.take(&limit, &AtomicBool::new(false), || {}));
+                t
+            })
+            .collect();
         // m's delete, by hand: with the names held alone, no job of m
         // runs, and the scheduler starts m's sync meanwhile.
         let delete = app.names();
@@ -1906,9 +1972,7 @@ mod tests {
         let again = made(&app, "m", Kind::Hosted, json!({}));
         t.join().unwrap();
         let running = app.jobs.running("m");
-        for _ in 0..syncs_per_storage(&app) {
-            app.jobs.slots.give(&m.storage);
-        }
+        drop(held);
         all_ended(&app);
         assert_eq!(
             running, None,
@@ -2155,18 +2219,142 @@ mod tests {
 
     #[test]
     fn a_cancelled_waiter_takes_no_slot() {
-        let (_d, app) = app();
-        let slots = Slots::default();
-        let limit = || syncs_per_storage(&app);
-        assert!(!slots.take(&limit, "main", &AtomicBool::new(true), || {}));
-        assert_eq!(slots.taken.lock().unwrap().get("main"), None);
-        assert!(slots.take(&limit, "main", &AtomicBool::new(false), || {}));
+        let slots = Arc::new(Slots::default());
+        let limit = || 2;
+        let mut t = slots.line_up("main");
+        assert!(!t.take(&limit, &AtomicBool::new(true), || {}));
+        assert_eq!(slots.lock().taken.get("main"), None);
+        assert!(slots.lock().waiting.is_empty(), "its place given up");
+        let mut t = slots.line_up("main");
+        assert!(t.take(&limit, &AtomicBool::new(false), || {}));
+        drop(t);
+        assert_eq!(slots.lock().taken.get("main"), Some(&0));
+    }
+
+    /// What `slots` let waiters do: each of `names`, lined up on
+    /// storage main in turn, then waiting (it says so before the next
+    /// lines up), takes a slot as `limit` lets it, notes its name and
+    /// holds the slot until `go` says to give it back.
+    fn waiters(
+        slots: &Arc<Slots>,
+        names: &[&'static str],
+        limit: Arc<std::sync::atomic::AtomicI64>,
+        cancel: impl Fn(&str) -> Arc<AtomicBool>,
+    ) -> (
+        Arc<Mutex<Vec<&'static str>>>,
+        Vec<std::sync::mpsc::Sender<()>>,
+    ) {
+        let took = Arc::new(Mutex::new(Vec::new()));
+        let mut go = Vec::new();
+        for name in names.iter().copied() {
+            let (slots, took, limit, cancel) =
+                (slots.clone(), took.clone(), limit.clone(), cancel(name));
+            let (waits, waiting) = std::sync::mpsc::channel();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            go.push(tx);
+            std::thread::spawn(move || {
+                let mut t = slots.line_up("main");
+                let limit = || limit.load(Ordering::Relaxed);
+                let waits2 = waits.clone();
+                let ok = t.take(&limit, &cancel, move || waits2.send(()).unwrap());
+                if ok {
+                    took.lock().unwrap().push(name);
+                    let _ = waits.send(());
+                    let _ = rx.recv();
+                }
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        (took, go)
+    }
+
+    /// Waits until `took` has `n` names.
+    fn took_n(took: &Mutex<Vec<&'static str>>, n: usize) -> Vec<&'static str> {
+        let t = std::time::Instant::now();
+        loop {
+            let now = took.lock().unwrap().clone();
+            if now.len() >= n {
+                return now;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "{now:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A slot freed goes to the oldest ticket waiting on its storage,
+    /// not to whichever waiter wakes first; a ticket given up leaves
+    /// its place to the next, and a limit raised lets those next in
+    /// line take the slots it adds.
+    #[test]
+    fn sync_order_a_freed_slot_goes_to_the_oldest_waiter() {
+        let slots = Arc::new(Slots::default());
+        let limit = Arc::new(std::sync::atomic::AtomicI64::new(1));
+        let gone = Arc::new(AtomicBool::new(false));
+        let gone2 = gone.clone();
+        let cancel = move |n: &str| match n {
+            "c" => gone2.clone(),
+            _ => Arc::new(AtomicBool::new(false)),
+        };
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let (took, go) = waiters(&slots, &names, limit.clone(), cancel);
+        assert_eq!(took_n(&took, 1), ["a"]);
+        // b waits for a; c, cancelled, gives up its place.
+        gone.store(true, Ordering::Relaxed);
+        go[0].send(()).unwrap();
+        assert_eq!(took_n(&took, 2), ["a", "b"]);
+        go[1].send(()).unwrap();
+        assert_eq!(took_n(&took, 3), ["a", "b", "d"]);
+        // Two at once: e takes the slot added, and f still waits.
+        limit.store(2, Ordering::Relaxed);
+        assert_eq!(took_n(&took, 4), ["a", "b", "d", "e"]);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(took.lock().unwrap().len(), 4);
+        limit.store(3, Ordering::Relaxed);
+        assert_eq!(took_n(&took, 5), ["a", "b", "d", "e", "f"]);
+        drop(go);
+        let t = std::time::Instant::now();
+        while slots.lock().taken.get("main") != Some(&0) {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(slots.lock().waiting.is_empty());
+    }
+
+    /// A ticket lined up after others waits for them though a slot is
+    /// free as it asks: it does not pass those woken and on their way.
+    #[test]
+    fn sync_order_a_later_ticket_does_not_pass_one_waiting() {
+        let slots = Arc::new(Slots::default());
+        let limit = || 1;
+        let mut first = slots.line_up("main");
+        let mut second = slots.line_up("main");
+        let no = AtomicBool::new(false);
+        // The second cannot take the one free slot: the first is older.
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                let ok = second.take(&limit, &cancel, || tx.send(()).unwrap());
+                (ok, second)
+            });
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(first.take(&limit, &no, || panic!("the first waits")));
+            drop(first);
+            let (ok, second) = h.join().unwrap();
+            assert!(ok);
+            drop(second);
+        });
+        // Storages apart: one's line does not hold up another's.
+        let mut a = slots.line_up("main");
+        let mut b = slots.line_up("other");
+        assert!(b.take(&limit, &no, || panic!("other is free")));
+        assert!(a.take(&limit, &no, || panic!("main is free")));
     }
 
     /// Republishes run one at a time on a storage, as the server's check
-    /// starts every one due at once: the next waits, queued and not yet
-    /// started, and runs once the one before ends. Other jobs do not
-    /// wait for them.
+    /// starts every one due at once: the first asked runs, the next
+    /// waits, queued and not yet started, and runs once the one before
+    /// ends. Other jobs do not wait for them.
     #[test]
     fn jobs_republishes_run_one_at_a_time_on_a_storage() {
         let (_d, app) = app();
@@ -2203,17 +2391,14 @@ mod tests {
         let first = run("acme", republish::KIND);
         let second = run("hello", republish::KIND);
         let other = run("other", "test");
-        // Whichever took the slot first runs; the other waits.
+        // The first asked runs; the other waits, though its thread may
+        // come to wait first.
+        let (ran, waits) = (first, second);
         let t = std::time::Instant::now();
-        let (ran, waits) = loop {
-            match (state(first).0.as_str(), state(second).0.as_str()) {
-                ("queued", _) => break (second, first),
-                (_, "queued") => break (first, second),
-                _ => {}
-            }
-            assert!(t.elapsed() < Duration::from_secs(20), "both run");
+        while get(&app.db, waits).unwrap().state != "queued" {
+            assert!(t.elapsed() < Duration::from_secs(20), "the second runs");
             std::thread::sleep(Duration::from_millis(10));
-        };
+        }
         assert_eq!(state(ran), ("running".into(), true));
         assert_eq!(state(waits), ("queued".into(), false));
         assert_eq!(state(other), ("running".into(), true));

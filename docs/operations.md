@@ -1375,7 +1375,9 @@ shows it at the top of the Schedules page, where server admins pause
 and resume (`schedules_paused` in the server settings).
 
 At most `syncs_per_storage` syncs (default 2) run at once on one
-storage; others wait, queued, and their log says so. Mirrors on the
+storage; others wait, queued, and their log says so, and start in the
+order they were asked (a scheduled one as the schedule asked it): a
+slot freed goes to the one that has waited longest. Mirrors on the
 same disks slow one another: five syncs at once on one HDD array move
 less than two do. `pkgpod settings --syncs-per-storage 0` lifts the
 limit; a change applies to syncs already waiting. A queued sync can be

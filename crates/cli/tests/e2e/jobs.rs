@@ -2112,6 +2112,69 @@ fn syncs_wait_for_a_slot_on_their_storage() {
     assert!(e.contains("0 (no limit) to 64"), "{e}");
 }
 
+/// Syncs waiting for the one slot of their storage start in the order
+/// they were asked, not as their threads wake: the upstream is asked
+/// for one mirror's files after another's, in that order.
+#[test]
+fn sync_order_syncs_waiting_on_a_storage_run_in_the_order_asked() {
+    let s = Server::start();
+    let (up, asked) = slow_files_counted(Duration::from_millis(500));
+    for m in ["m1", "m2", "m3", "m4"] {
+        s.add_repo(&format!("{m} files mirror source={up}/{m}/"));
+    }
+    s.pkgpod("settings --syncs-per-storage 1");
+    let order = ["m3", "m1", "m4", "m2"];
+    let ids: Vec<i64> = order
+        .iter()
+        .map(|m| {
+            let out = s.pkgpod(&format!("sync {m}"));
+            out.split_whitespace().nth(1).unwrap().parse().unwrap()
+        })
+        .collect();
+    let t = Instant::now();
+    let jobs = loop {
+        let jobs = s.json(&["jobs"]);
+        let ended = ids.iter().all(|id| {
+            let j = jobs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|j| j["id"] == json!(id));
+            j.is_some_and(|j| !matches!(j["state"].as_str(), Some("queued" | "running")))
+        });
+        if ended {
+            break jobs;
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "{jobs}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let field = |id: i64, k: &str| {
+        let mut all = jobs.as_array().unwrap().iter();
+        all.find(|j| j["id"] == json!(id)).unwrap()[k].clone()
+    };
+    for id in &ids {
+        assert_eq!(field(*id, "state"), "ok", "{jobs}");
+    }
+    // One after another, in the order asked.
+    let mut ran: Vec<String> = Vec::new();
+    for p in asked.lock().unwrap().iter() {
+        let m = p
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        if ran.last() != Some(&m) {
+            ran.push(m);
+        }
+    }
+    assert_eq!(ran, order, "{:?}", asked.lock().unwrap());
+    for w in ids.windows(2) {
+        let (finished, started) = (field(w[0], "finished"), field(w[1], "started"));
+        assert!(started.as_i64() >= finished.as_i64(), "{jobs}");
+    }
+}
+
 #[test]
 fn files_mirror_and_import_over_http_listings() {
     let s = Server::start();

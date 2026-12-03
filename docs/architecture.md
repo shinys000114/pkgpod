@@ -734,7 +734,12 @@ repository. An import is one version. Its source is parsed once, as
 the import is asked for (`Use::Import` of the repository's format), and
 the job is given the typed address and the reach of who asked: a server
 admin's import may read a directory on the server and fetch from an
-internal network, anyone else's fetches at public reach.
+internal network, anyone else's fetches at public reach. A sync
+waits for a slot on its storage (`syncs_per_storage`) and a republish
+for one of its own (`jobs::Slots`): each draws a ticket as it is asked,
+with its id, and a slot freed goes to the oldest ticket waiting on that
+storage, so they start in the order asked; a cancel gives up its
+place, and a change of the limit applies to those waiting.
 
 A job is a row in `jobs` (state `running`, then `ok`, `failed`,
 `cancelled` or `stopped` by the server's stop, a summary, a JSON report,
