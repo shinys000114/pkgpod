@@ -184,8 +184,13 @@ pub fn list(db: &Db, repo: Option<i64>, limit: usize) -> Result<Vec<Job>> {
 /// Which jobs [`find`] lists; empty fields match all.
 #[derive(Debug, Default, Clone, serde::Deserialize)]
 pub struct Filter {
+    /// The repository's name, as a caller gives it.
     #[serde(default)]
     pub repo: Option<String>,
+    /// The repository of this id: that one, not another made again
+    /// under its name after its rights were checked.
+    #[serde(skip)]
+    pub repo_id: Option<i64>,
     /// sync, import
     #[serde(default)]
     pub kind: Option<String>,
@@ -223,6 +228,10 @@ fn find_query(f: &Filter, limit: usize) -> (String, Vec<rusqlite::types::Value>)
     if let Some(r) = some(&f.repo) {
         conds.push("r.name = ?");
         p.push(r.to_string().into());
+    }
+    if let Some(id) = f.repo_id {
+        conds.push("j.repo = ?");
+        p.push(id.into());
     }
     if let Some(k) = some(&f.kind) {
         conds.push("j.kind = ?");
@@ -1737,15 +1746,30 @@ mod tests {
             ..Filter::default()
         };
         assert_eq!(ids(blank), [5, 4, 3, 2, 1]);
+        // By id: that repository's, not another's of its name.
+        let by_id = Filter {
+            repo_id: Some(a.id),
+            before: Some(5),
+            ..Filter::default()
+        };
+        assert_eq!(ids(by_id.clone()), [3, 1]);
+        let other = Filter {
+            repo: s("acme"),
+            repo_id: Some(h.id),
+            ..Filter::default()
+        };
+        assert!(ids(other).is_empty());
         assert_eq!(list(&app.db, Some(h.id), 50).unwrap().len(), 2);
         assert_eq!(list(&app.db, None, 2).unwrap().len(), 2);
         // The active ones by their partial index, a repository's by its.
         let (q, p) = find_query(&active, 50);
         let how = plan(&app.db, &q, p);
         assert!(how.contains("jobs_active"), "{how}");
-        let (q, p) = find_query(&acme, 50);
-        let how = plan(&app.db, &q, p);
-        assert!(how.contains("jobs_repo"), "{how}");
+        for f in [&acme, &by_id] {
+            let (q, p) = find_query(f, 50);
+            let how = plan(&app.db, &q, p);
+            assert!(how.contains("jobs_repo"), "{how}");
+        }
     }
 
     /// Waits for every job to end.

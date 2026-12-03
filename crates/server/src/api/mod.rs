@@ -3185,8 +3185,10 @@ pub(crate) async fn repo_jobs(
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
         let r = app.repo_for(&c, &repo, Role::Read)?;
+        // The jobs of the repository checked, by its id: not those of
+        // one made again under its name meanwhile.
         let f = crate::jobs::Filter {
-            repo: Some(repo),
+            repo_id: Some(r.id),
             before: q.before,
             ..Default::default()
         };
@@ -3295,6 +3297,7 @@ pub(crate) async fn all_jobs(
         kind: q.kind,
         state: q.state,
         before: q.before,
+        ..Default::default()
     };
     blocking(&app, move |app| {
         let limit = q.limit.unwrap_or(200).clamp(1, 500);
