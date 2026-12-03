@@ -497,22 +497,32 @@ impl Objects {
         Ok(())
     }
 
-    /// Visits every tree object id and every blob digest reachable from
-    /// `root`, each object once per `seen` set.
+    /// Visits every tree object reachable from `root` (a large
+    /// directory's parts included) and every entry not a directory, each
+    /// object once per `seen` set, which gets their ids. A large
+    /// directory is visited part by part, so one that changed by a file
+    /// costs the parts new to `seen`, not all its entries again. Read
+    /// from the database, not through the cache: a collection walks every
+    /// version, which would fill it with what nobody asked for.
     pub fn reach(
         &self,
         root: &Digest,
         seen: &mut std::collections::HashSet<Digest>,
         blob: &mut dyn FnMut(&Entry),
     ) -> Result<()> {
-        if !seen.insert(*root) {
+        if !seen.insert(*root) || *root == empty() {
             return Ok(());
         }
-        // A large directory's parts are objects to keep too.
-        for p in self.parts(root)? {
-            seen.insert(p);
+        let data = self.data(root)?;
+        let bad = |e: serde_json::Error| Error::Corrupt(format!("tree object {root}: {e}"));
+        if is_shard(&data) {
+            let s: ShardObject = serde_json::from_slice(&data).map_err(bad)?;
+            for p in s.shard.parts.values() {
+                self.reach(p, seen, blob)?;
+            }
+            return Ok(());
         }
-        let t = self.get(root)?;
+        let t: Tree = serde_json::from_slice(&data).map_err(bad)?;
         for e in t.values() {
             match e {
                 Entry::Dir { id } => self.reach(id, seen, blob)?,
@@ -1122,6 +1132,58 @@ mod tests {
         // A cold reader still reads it all.
         let cold = Objects::new(o.db.clone());
         assert_eq!(cold.walk(&r, "").unwrap().len(), 1500);
+    }
+
+    /// A large directory changed by one file costs a collection its new
+    /// objects: the parts reached before are not read again (gone from
+    /// the database here, so reading one would fail), and only the new
+    /// part's entries are visited.
+    #[test]
+    fn gc_reach_reads_only_the_new_parts_of_a_changed_directory() {
+        let (_d, o) = objs();
+        let mut e = Edit::new(&o, empty());
+        for i in 0..2000 {
+            e.put(&format!("big/f{i}"), blob(&format!("{i}"))).unwrap();
+        }
+        let r1 = e.finish().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let mut visited = 0;
+        o.reach(&r1, &mut seen, &mut |_| visited += 1).unwrap();
+        assert_eq!(visited, 2000);
+        let Some(Entry::Dir { id: big1 }) = o.resolve(&r1, "big").unwrap() else {
+            panic!("no big");
+        };
+        let parts = o.parts(&big1).unwrap();
+        assert!(parts.len() > 100, "stored in parts");
+        assert_eq!(seen.len(), parts.len() + 2, "the root, big and its parts");
+
+        let mut e = Edit::new(&o, r1);
+        e.put("big/new", blob("n")).unwrap();
+        let r2 = e.finish().unwrap();
+        let Some(Entry::Dir { id: big2 }) = o.resolve(&r2, "big").unwrap() else {
+            panic!("no big");
+        };
+        let new: Vec<Digest> = o
+            .parts(&big2)
+            .unwrap()
+            .into_iter()
+            .filter(|p| !seen.contains(p))
+            .collect();
+        assert_eq!(new.len(), 1);
+        let in_new = o.get(&new[0]).unwrap().len();
+        assert!(in_new < 100);
+        o.db.write(|tx| {
+            for id in &seen {
+                tx.execute("DELETE FROM objects WHERE id = ?1", [id])?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+        let before = seen.len();
+        let mut visited = 0;
+        o.reach(&r2, &mut seen, &mut |_| visited += 1).unwrap();
+        assert_eq!(seen.len() - before, 3, "the root, big's top and one part");
+        assert_eq!(visited, in_new);
     }
 
     #[test]
