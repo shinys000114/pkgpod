@@ -617,6 +617,46 @@ impl Engine {
         })?)
     }
 
+    /// Forgets every row of the proxies on storage `storage` that names
+    /// blob `sha256`, found damaged or missing there by a check (a pin
+    /// goes with its row): the next request for one fetches it again.
+    /// With `remove` (no version names the blob), its file goes first: a
+    /// fetch keeps a file of the length it expects as it finds it, and
+    /// a row of it written meanwhile would name no file. The rows
+    /// forgotten: their repository and path.
+    pub fn cache_forget_blob(
+        &self,
+        storage: &str,
+        sha256: &Digest,
+        remove: bool,
+    ) -> Result<Vec<(String, String)>> {
+        self.storage_writable(storage)?;
+        if remove {
+            let at = self.storages()?.into_iter().find(|(n, _)| n == storage);
+            if let Some((_, path)) = at {
+                pkgpod_base::store::Store::new(path.join("store")).remove(sha256)?;
+            }
+        }
+        Ok(self.db().write(|tx| {
+            let rows: Vec<(i64, String, String)> = {
+                let mut st = tx.prepare(
+                    "SELECT c.repo, r.name, c.path FROM cache c JOIN repos r ON r.id = c.repo
+                     WHERE r.storage = ?1 AND r.kind = 'proxy' AND c.sha256 = ?2
+                     ORDER BY r.name, c.path",
+                )?;
+                st.query_map(params![storage, sha256], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut st = tx.prepare_cached("DELETE FROM cache WHERE repo = ?1 AND path = ?2")?;
+            for (repo, _, path) in &rows {
+                st.execute(params![repo, path])?;
+            }
+            Ok::<_, rusqlite::Error>(rows.into_iter().map(|(_, n, p)| (n, p)).collect())
+        })?)
+    }
+
     /// Every proxy's cached files: how many, and their bytes, by name.
     pub fn cache_counts(&self) -> Result<std::collections::HashMap<String, (u64, u64)>> {
         Ok(self.db().read(|c| {

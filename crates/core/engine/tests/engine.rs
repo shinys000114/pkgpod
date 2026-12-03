@@ -2508,3 +2508,198 @@ fn gc_a_cache_commit_during_the_sweep_keeps_its_blob() {
     assert!(store.has(&cached), "the cached blob went");
     assert_eq!(kept(&e, "px", "acme/1.0.0").0, Some(cached));
 }
+
+/// A cache row of proxy `px` at `path` naming blob `sha` of `size`.
+fn cached(e: &Engine, path: &str, sha: Digest, size: u64) {
+    let row = CacheRow {
+        path: path.into(),
+        kind: CacheKind::File,
+        sha256: Some(sha),
+        size,
+        content_type: String::new(),
+        etag: String::new(),
+        last_modified: String::new(),
+        fetched: 1,
+        used: 1,
+        pinned: true,
+        name: String::new(),
+        version: String::new(),
+    };
+    e.cache_put("px", &row).unwrap();
+}
+
+/// A day's share of the blobs' sha256: over its days, every first byte
+/// falls in one share exactly; 0 days reads none, 1 day all.
+#[test]
+fn scrub_share_reads_each_blob_once_over_its_days() {
+    use pkgpod_engine::check::Hash;
+    for days in [1u64, 2, 7, 30, 255, 256, 365] {
+        for b in 0..=255u8 {
+            let mut d = Digest::of(b"hello");
+            d.0[0] = b;
+            let n = (0..days as i64)
+                .filter(|day| Hash::of_day(1000 + day, days).takes(&d))
+                .count();
+            assert_eq!(n, 1, "{days} days, first byte {b}");
+        }
+    }
+    assert_eq!(Hash::of_day(20000, 0), Hash::None);
+    assert!(!Hash::None.takes(&Digest::of(b"hello")));
+    assert_eq!(Hash::of_day(20000, 1), Hash::All);
+    // A day and the same day of the next round: the same share.
+    assert_eq!(Hash::of_day(20000, 30), Hash::of_day(20030, 30));
+}
+
+/// A storage found offline is skipped and said so: its repositories
+/// are not checked, none of its blobs is missing.
+#[test]
+fn scrub_an_offline_storage_is_skipped_and_said() {
+    let (d, e) = engine();
+    let hdd = d.path().join("hdd");
+    e.set_storage("hdd", &hdd, false).unwrap();
+    hosted(&e, "hello");
+    hosted_on(&e, "acme", "hdd");
+    upload(&e, "hello", "f/hello_1", "hello 1.0.0");
+    upload(&e, "acme", "f/acme_1", "acme 1.0.0");
+    std::fs::rename(&hdd, d.path().join("hdd.away")).unwrap();
+    std::fs::create_dir(&hdd).unwrap();
+    // Not read yet: every blob of it missing.
+    let rep = e.check(false).unwrap();
+    assert!(!rep.ok() && rep.offline.is_empty(), "{rep:?}");
+    e.check_storages().unwrap();
+    let rep = e.check(true).unwrap();
+    assert!(rep.ok(), "{:?}", rep.problems);
+    assert_eq!(rep.repos, 1, "{rep:?}");
+    assert_eq!(rep.offline.len(), 1, "{rep:?}");
+    let off = &rep.offline[0];
+    assert_eq!((off.storage.as_str(), off.repos), ("hdd", 1));
+    assert!(off.why.contains("not mounted?"), "{off:?}");
+}
+
+/// A blob gone is found with what names it, reading no blob again:
+/// the proxy caches, the current version, the labelled ones and the 20
+/// newest others; the rest counted.
+#[test]
+fn scrub_a_bad_blob_names_every_version_and_label_that_uses_it() {
+    let (_d, e) = engine();
+    hosted(&e, "hello");
+    hosted(&e, "acme");
+    proxy(&e, "px");
+    upload(&e, "hello", "f/hello_1", "hello 1.0.0");
+    e.label("hello", "prod", None, "", false, "t").unwrap();
+    for i in 0..25 {
+        upload(&e, "hello", &format!("f/more_{i}"), &format!("more {i}"));
+    }
+    upload(&e, "acme", "g/hello_1", "hello 1.0.0");
+    let sha = Digest::of(b"hello 1.0.0");
+    cached(&e, "pkgs/hello.txt", sha, 11);
+    let store = e.repo("hello").unwrap().store();
+    std::fs::remove_file(store.path(&sha)).unwrap();
+    let rep = e.check(false).unwrap();
+    assert_eq!(rep.bad_total, 1, "{rep:?}");
+    let bad = &rep.bad[0];
+    assert_eq!((bad.storage.as_str(), bad.sha256), ("main", sha));
+    assert_eq!(bad.damage, pkgpod_engine::check::Damage::Missing);
+    assert!(bad.versioned());
+    let said: Vec<String> = bad.uses.iter().map(|u| u.said()).collect();
+    // acme 2 (current); hello 27 (current), 26..7, 2 (labels prod); px.
+    assert_eq!(said[0], "acme version 2 (current): g/hello_1", "{said:?}");
+    assert_eq!(said[1], "hello version 27 (current): f/hello_1", "{said:?}");
+    assert_eq!(said[2], "hello version 26: f/hello_1", "{said:?}");
+    assert_eq!(said[21], "hello version 7: f/hello_1", "{said:?}");
+    assert_eq!(said[22], "hello version 2 (labels prod): f/hello_1");
+    assert_eq!(said[23], "px cache: pkgs/hello.txt", "{said:?}");
+    assert_eq!(said.len(), 24, "{said:?}");
+    assert_eq!(bad.more, 4, "versions 6 to 3");
+    // The problem says where it was first found.
+    assert_eq!(rep.total, 1, "{:?}", rep.problems);
+    assert!(rep.problems[0].ends_with(&format!("blob {sha} is missing from the store")));
+}
+
+/// A check reads the blobs its share takes, at most at its rate, and
+/// rests while it is told to: a blob changed in place, of its size, is
+/// found by its day's share only.
+#[test]
+fn scrub_hashes_its_share_at_its_rate_and_rests_while_told() {
+    use pkgpod_engine::check::{Damage, Hash, Options, REST};
+    let (_d, e) = engine();
+    hosted(&e, "hello");
+    let body = "hello 1.0.0\n".repeat(200);
+    upload(&e, "hello", "f/hello_1", &body);
+    let sha = Digest::of(body.as_bytes());
+    let store = e.repo("hello").unwrap().store();
+    std::fs::write(store.path(&sha), body.to_uppercase()).unwrap();
+    let share = |part| Hash::Share { part, of: 256 };
+    let mine = u64::from(sha.0[0]);
+    let paused = std::cell::Cell::new(0);
+    let pause = || {
+        paused.set(paused.get() + 1);
+        paused.get() == 1
+    };
+    let opt = Options {
+        hash: share(mine),
+        rate: 4000,
+        pause: &pause,
+    };
+    let t = std::time::Instant::now();
+    let rep = e.check_with(&opt).unwrap();
+    let took = t.elapsed();
+    assert_eq!(rep.bad.len(), 1, "{rep:?}");
+    assert_eq!(rep.bad[0].damage, Damage::Sha256);
+    assert!(rep.hashed >= 1 && rep.hashed_bytes >= body.len() as u64);
+    assert!(rep.rested >= REST, "{rep:?}");
+    // 2400 bytes or more at 4000 a second, after the rest.
+    let at_rate = Duration::from_secs_f64(rep.hashed_bytes as f64 / 4000.0);
+    assert!(
+        took >= REST + at_rate - Duration::from_millis(50),
+        "{took:?}"
+    );
+    // Another share does not read it.
+    let other = Options {
+        hash: share((mine + 1) % 256),
+        ..Options::deep(false)
+    };
+    let rep = e.check_with(&other).unwrap();
+    assert!(rep.ok() && rep.bad.is_empty(), "{rep:?}");
+    assert!(e.check(false).unwrap().ok());
+}
+
+/// A cached blob changed in place is forgotten: its rows (a pin with
+/// them) and, as no version names it, its file, so that a fetch writes
+/// it again (a file of the length it expects is kept as it is). One a
+/// version names keeps its file.
+#[test]
+fn scrub_forgets_a_bad_cached_blob_so_a_fetch_writes_it_again() {
+    let (_d, e) = engine();
+    hosted(&e, "hello");
+    proxy(&e, "px");
+    let store = e.repo("px").unwrap().store();
+    let (sha, n) = store.put_bytes(b"hello 1.0.0").unwrap();
+    cached(&e, "pkgs/hello.txt", sha, n);
+    cached(&e, "pkgs/hello-again.txt", sha, n);
+    std::fs::write(store.path(&sha), "HELLO 1.0.0").unwrap();
+    // A fetch of it again keeps the damaged file.
+    store.put_bytes(b"hello 1.0.0").unwrap();
+    assert_eq!(store.read(&sha).unwrap(), b"HELLO 1.0.0");
+    let rep = e.check(true).unwrap();
+    let bad = &rep.bad[0];
+    assert!(!bad.versioned(), "{bad:?}");
+    let said: Vec<String> = bad.uses.iter().map(|u| u.said()).collect();
+    assert_eq!(said, ["px cache: pkgs/hello-again.txt, pkgs/hello.txt"]);
+    let gone = e.cache_forget_blob("main", &sha, true).unwrap();
+    let want = |p: &str| ("px".to_string(), p.to_string());
+    assert_eq!(gone, [want("pkgs/hello-again.txt"), want("pkgs/hello.txt")]);
+    assert!(e.cache_get("px", "pkgs/hello.txt").unwrap().is_none());
+    assert!(!store.has(&sha));
+    store.put_bytes(b"hello 1.0.0").unwrap();
+    assert_eq!(store.read(&sha).unwrap(), b"hello 1.0.0");
+    assert!(e.check(true).unwrap().ok());
+    // Named by a version too: the rows go, the file stays.
+    upload(&e, "hello", "f/hello_1", "hello 1.0.0");
+    cached(&e, "pkgs/hello.txt", sha, n);
+    std::fs::write(store.path(&sha), "HELLO 1.0.0").unwrap();
+    let rep = e.check(true).unwrap();
+    assert!(rep.bad[0].versioned(), "{rep:?}");
+    assert_eq!(e.cache_forget_blob("main", &sha, false).unwrap().len(), 1);
+    assert!(store.has(&sha));
+}

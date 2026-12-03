@@ -873,8 +873,13 @@ failed or not; the audit check keeps its own (`runs.audit`), and a
 scrub's is `runs.scrub`.
 
 `pkgpod admin check` (`Engine::check`) reads every version of every
-versioned repository whole and checks that every blob it names is in
-the store with its size; `--deep` also hashes each blob. It also
-checks the audit log's hash chain (`auth::audit::verify`), naming the
-first row that does not follow from the one before. It lists problems
-and exits 1 if there are any.
+versioned repository whole and checks that every blob it names, and
+every blob a proxy's cache names, is in the store with its size;
+`--deep` also hashes each blob. A storage found offline is skipped and
+named (`Engine::offline_storages`).
+A blob found damaged or missing is then looked for again without
+reading a blob (`check::Bad::uses`): every proxy cache and every
+version on its storage that names it, with its labels and paths, each
+tree object read once. It also checks the audit log's hash chain
+(`auth::audit::verify`), naming the first row that does not follow
+from the one before. It lists problems and exits 1 if there are any.
