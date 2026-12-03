@@ -106,6 +106,18 @@ impl Format for Toy {
     fn name_key(&self, name: &str) -> Option<String> {
         Some(name.to_ascii_lowercase())
     }
+    /// The blobs a file's metadata lists as `refs`, as an OCI
+    /// manifest's layers.
+    fn references(&self, entry: &Entry, _: &pkgpod_base::store::Store) -> Vec<Digest> {
+        let Entry::Blob { meta, .. } = entry else {
+            return Vec::new();
+        };
+        let refs = meta.get("refs").and_then(Value::as_array);
+        refs.into_iter()
+            .flatten()
+            .filter_map(|d| d.as_str()?.parse().ok())
+            .collect()
+    }
 }
 
 /// Another format, of hosted repositories that take nothing.
@@ -2507,6 +2519,49 @@ fn gc_a_cache_commit_during_the_sweep_keeps_its_blob() {
     assert!(fetched, "not listed for removal");
     assert!(store.has(&cached), "the cached blob went");
     assert_eq!(kept(&e, "px", "acme/1.0.0").0, Some(cached));
+}
+
+/// A plan applied between two rounds of a collection may name a file
+/// still there whose references (an OCI manifest's layers) an earlier
+/// round removed: refused, as one naming a removed file is, and nothing
+/// committed. A rollback to the version that had the manifest, its
+/// layer removed since.
+#[test]
+fn gc_a_change_whose_file_references_a_removed_blob_is_refused() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    let r = e.repo("r").unwrap();
+    let store = r.store();
+    let (layer, _) = store.put_bytes(b"hello layer").unwrap();
+    let (manifest, size) = store.put_bytes(b"hello manifest").unwrap();
+    let meta = json!({ "refs": [layer.to_string()] });
+    let pushed = e.change(&r, "t", |_, ed| {
+        ed.put("img/manifest", Entry::blob(manifest, size, meta))?;
+        Ok("push".into())
+    });
+    let pushed = pushed.unwrap().version.unwrap().seq;
+    e.change(&r, "t", |_, ed| {
+        ed.remove("img/manifest")?;
+        Ok("delete".into())
+    })
+    .unwrap();
+    let plan = e.plan_rollback("r", pushed, "t").unwrap();
+    let before = e.versions("r").unwrap().len();
+    // An earlier round's.
+    store.remove(&layer).unwrap();
+    let err = e.apply(&plan, "t").unwrap_err();
+    let Error::Conflict(m) = &err else {
+        panic!("{err:?}");
+    };
+    let want = format!(
+        "r: the change names blob {layer} (img/manifest references it), which garbage collection has removed since; compute the change again"
+    );
+    assert_eq!(m, &want);
+    assert_eq!(e.versions("r").unwrap().len(), before);
+    // There again (pushed again): the rollback goes in.
+    store.put_bytes(b"hello layer").unwrap();
+    e.apply(&plan, "t").unwrap();
+    assert_eq!(e.versions("r").unwrap().len(), before + 1);
 }
 
 /// A cache row of proxy `px` at `path` naming blob `sha` of `size`.

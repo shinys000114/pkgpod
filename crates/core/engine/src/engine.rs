@@ -851,14 +851,31 @@ impl Engine {
             return Ok(None);
         }
         let store = r.store();
+        let f = self.format(&r.format)?;
         // A plan computed before a garbage collection may name what it
         // has removed since (kept by no version, older than its grace
-        // period). Collections wait for this commit: what is there stays.
+        // period). Collections remove nothing while this commit runs:
+        // what is there stays.
         if let Some(what) = self.objects.missing(&prev_root, &root, &|d| store.has(d))? {
             return Err(Error::Conflict(format!(
                 "{}: the change names {what}, which garbage collection has removed since; compute the change again",
                 r.name
             )));
+        }
+        // And what its new files reference (an OCI manifest's layers):
+        // a collection removes in rounds, so a manifest still there may
+        // have lost its layers to an earlier round.
+        let changes = self.objects.diff(&prev_root, &root)?;
+        for c in &changes {
+            let Some(e @ Entry::Blob { .. }) = &c.new else {
+                continue;
+            };
+            if let Some(d) = f.references(e, &store).into_iter().find(|d| !store.has(d)) {
+                return Err(Error::Conflict(format!(
+                    "{}: the change names blob {d} ({} references it), which garbage collection has removed since; compute the change again",
+                    r.name, c.path
+                )));
+            }
         }
         let seq = cur.as_ref().map(|v| v.seq).unwrap_or(0) + 1;
         let created = now();
@@ -867,7 +884,6 @@ impl Engine {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let f = self.format(&r.format)?;
         let view = f.publish(&PublishCx {
             repo: r,
             store: &store,
@@ -885,7 +901,6 @@ impl Engine {
         {
             return Ok(None);
         }
-        let changes = self.objects.diff(&prev_root, &root)?;
         let guard = via.map(|v| self.guard_of(v, r)).transpose()?;
         let provenance = provenance.map(Value::to_string);
         let id = self.db.write(|tx| {
