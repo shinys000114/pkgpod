@@ -900,7 +900,8 @@ impl Auth {
         {
             return n.clone();
         }
-        let n = match keys::get_setting(&self.db, lockout::TRUSTED_PROXIES) {
+        let name = crate::ops::settings::TRUSTED_PROXIES.name;
+        let n = match keys::get_setting(&self.db, name) {
             Ok(v) => v
                 .map(|v| {
                     lockout::Nets::parse(v.split(',')).unwrap_or_else(|e| {
@@ -911,7 +912,7 @@ impl Auth {
                 .unwrap_or_default(),
             // Not kept: read again next time.
             Err(e) => {
-                tracing::warn!("{}: {e}", lockout::TRUSTED_PROXIES);
+                tracing::warn!("{name}: {e}");
                 return Arc::default();
             }
         };

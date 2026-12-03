@@ -1022,6 +1022,125 @@ fn a_test_server_does_not_take_another_programs_port_for_its_own() {
     assert!(e.contains("another program has that address"), "{e}");
 }
 
+/// `pkgpod settings` has a flag and a line for each setting the API
+/// sets, from the server's list of them: a new server's, then each set
+/// to a value not its default, shown so by the CLI and the API; and
+/// `admin export` then `admin import` into another data directory
+/// carries every setting a dump carries as it was (audit_days too).
+#[test]
+fn settings_the_cli_sets_each_and_a_dump_carries_it() {
+    use pkgpod_server::ops::settings::{LIST, api};
+    let s = Server::start();
+    let out = s.pkgpod("settings");
+    for line in [
+        "audit_days = 0",
+        "disk_warn_percent = 85",
+        "disk_refuse_percent = 95",
+        "max_requests = 256",
+        "scrub_days = 30",
+    ] {
+        assert!(out.contains(&format!("{line}\n")), "{out}");
+    }
+    // (name, as given, as shown)
+    let set = [
+        ("downloads_days", "400", "400"),
+        ("syncs_per_storage", "3", "3"),
+        ("jobs_days", "30", "30"),
+        ("audit_days", "400", "400"),
+        ("schedules_paused", "true", "true"),
+        (
+            "console_url",
+            "https://pkg.example.org/",
+            "https://pkg.example.org",
+        ),
+        ("ci_action", "acme/pkgpod@v1", "acme/pkgpod@v1"),
+        (
+            "upstream_allow",
+            "10.20.0.0/16, Mirror.LAN.",
+            "mirror.lan, 10.20.0.0/16",
+        ),
+        (
+            "egress_proxy",
+            "HTTP://Proxy.Example.org:3128",
+            "http://proxy.example.org:3128/",
+        ),
+        ("trusted_proxies", "192.0.2.7", "192.0.2.7"),
+        ("disk_warn_percent", "0", "0"),
+        ("disk_refuse_percent", "0", "0"),
+        ("max_requests", "1000", "1000"),
+        ("scrub_days", "7", "7"),
+    ];
+    let names: Vec<&str> = set.iter().map(|x| x.0).collect();
+    assert_eq!(names, api().map(|s| s.name).collect::<Vec<_>>());
+    let help = s.pkgpod("settings --help");
+    let mut args = vec!["settings".to_string()];
+    for (name, given, _) in set {
+        let flag = format!("--{}", name.replace('_', "-"));
+        assert!(help.contains(&format!("{flag} <")), "{flag}: {help}");
+        args.extend([flag, given.to_string()]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = s.cli(&args).unwrap();
+    let want: String = set
+        .iter()
+        .map(|(name, _, shown)| format!("{name} = {shown}\n"))
+        .collect();
+    assert_eq!(out, want);
+    let v = s.json(&["settings"]);
+    assert_eq!(v.as_object().unwrap().len(), set.len(), "{v}");
+    let shown = (
+        &v["audit_days"],
+        &v["upstream_allow"],
+        &v["schedules_paused"],
+    );
+    let want = (
+        &json!(400),
+        &json!(["mirror.lan", "10.20.0.0/16"]),
+        &json!(true),
+    );
+    assert_eq!(shown, want);
+
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", dump.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    let cfg = s.dir.path().join("other.toml");
+    let other = s.dir.path().join("other");
+    write_config(&cfg, &other, &format!("127.0.0.1:{}", free_port()), "");
+    let o = Command::new(env!("CARGO_BIN_EXE_pkgpod"))
+        .args(["admin", "-c"])
+        .arg(&cfg)
+        .arg("import")
+        .arg(&dump)
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(o.status.success() && !said.contains("warning"), "{said}");
+    let rows = |db: &Path| -> Vec<(String, String)> {
+        let c = rusqlite::Connection::open(db).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        let mut st = c
+            .prepare("SELECT name, value FROM settings ORDER BY name")
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let old = rows(&s.dir.path().join("data/pkgpod.db"));
+    for (name, _, _) in set {
+        assert!(old.iter().any(|(n, _)| n == name), "{name}: {old:?}");
+    }
+    let carried: Vec<(String, String)> = old
+        .into_iter()
+        .filter(|(n, _)| LIST.iter().any(|s| s.name == n && s.dump))
+        .collect();
+    assert_eq!(rows(&other.join("pkgpod.db")), carried);
+}
+
 /// The server's own markers are kept apart from the settings: each
 /// survives a restart (its value not made again), none is shown by the
 /// settings API or written in a dump, and none is a setting to set.

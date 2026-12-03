@@ -57,27 +57,17 @@ fn digest() -> Option<(String, u64)> {
     .clone()
 }
 
-/// The server setting: the console's and API's public address
-/// (https://pkg.example.org), used in what the server hands out instead
-/// of the address a request names.
-pub const CONSOLE_URL: &str = "console_url";
-/// The server setting: where the pkgpod GitHub action is
-/// (owner/repository@ref), for the CI examples.
-pub const CI_ACTION: &str = "ci_action";
-
-fn setting(app: &App, name: &str) -> Option<String> {
-    crate::auth::keys::get_setting(&app.db, name)
-        .ok()
-        .flatten()
-        .filter(|v| !v.is_empty())
-}
-
+/// The server setting `console_url`: the console's and API's public
+/// address (https://pkg.example.org), used in what the server hands out
+/// instead of the address a request names.
 pub fn console_url(app: &App) -> Option<String> {
-    setting(app, CONSOLE_URL)
+    crate::ops::settings::CONSOLE_URL.text(&app.db)
 }
 
+/// The server setting `ci_action`: where the pkgpod GitHub action is
+/// (owner/repository@ref), for the CI examples.
 pub fn ci_action(app: &App) -> Option<String> {
-    setting(app, CI_ACTION)
+    crate::ops::settings::CI_ACTION.text(&app.db)
 }
 
 /// A console address as set: http(s), a host, no path, query or user.

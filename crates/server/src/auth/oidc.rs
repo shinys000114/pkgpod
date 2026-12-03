@@ -1396,7 +1396,7 @@ mod tests {
             }
             r => panic!("{r:?}"),
         }
-        let url = crate::ops::cli_dl::CONSOLE_URL;
+        let url = crate::ops::settings::CONSOLE_URL.name;
         crate::auth::keys::set_setting(&app.db, url, Some("https://pkg.example.org")).unwrap();
         let r = put_rule(&app, none.clone()).unwrap();
         assert_eq!(r.audience, "https://pkg.example.org");

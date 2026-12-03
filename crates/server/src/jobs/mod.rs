@@ -277,19 +277,13 @@ pub fn log_path(app: &App, id: i64) -> PathBuf {
     app.cfg.data_dir.join("jobs").join(format!("{id}.log"))
 }
 
-/// The server setting: days ended jobs (and their logs) are kept.
-pub const DAYS_SETTING: &str = "jobs_days";
-const DAYS_DEFAULT: i64 = 90;
 /// Each repository's newest jobs are kept whatever their age.
 const KEEP_EACH: i64 = 10;
 
+/// Days ended jobs (and their logs) are kept: the server setting
+/// `jobs_days`.
 pub fn jobs_days(app: &App) -> i64 {
-    crate::auth::keys::get_setting(&app.db, DAYS_SETTING)
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DAYS_DEFAULT)
-        .max(0)
+    crate::ops::settings::JOBS_DAYS.count(&app.db)
 }
 
 /// Removes ended jobs older than `jobs_days` (0: none), with their logs,
@@ -805,19 +799,11 @@ fn sync_job(
     )
 }
 
-/// The server setting: how many syncs run at once on one storage.
-pub const SYNCS_SETTING: &str = "syncs_per_storage";
-const SYNCS_DEFAULT: i64 = 2;
-
-/// Syncs that may run at once on one storage (0: no limit). Mirrors on
-/// the same disks slow one another: more at once is not more done.
+/// Syncs that may run at once on one storage (the server setting
+/// `syncs_per_storage`; 0: no limit). Mirrors on the same disks slow
+/// one another: more at once is not more done.
 pub fn syncs_per_storage(app: &App) -> i64 {
-    crate::auth::keys::get_setting(&app.db, SYNCS_SETTING)
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(SYNCS_DEFAULT)
-        .max(0)
+    crate::ops::settings::SYNCS_PER_STORAGE.count(&app.db)
 }
 
 /// Republishes that run at once on one storage: each reads every
@@ -1622,15 +1608,11 @@ fn scheduled_sync(app: &Arc<App>, r: &RepoInfo) {
     }
 }
 
-/// The server setting: no scheduled sync starts while it is set (the
-/// mirrors keep their schedules; syncs asked for still run).
-pub const PAUSE_SETTING: &str = "schedules_paused";
-
+/// Whether no scheduled sync starts (the server setting
+/// `schedules_paused`; the mirrors keep their schedules, syncs asked
+/// for still run).
 pub fn schedules_paused(app: &App) -> bool {
-    crate::auth::keys::get_setting(&app.db, PAUSE_SETTING)
-        .ok()
-        .flatten()
-        .is_some_and(|v| v == "1")
+    crate::ops::settings::SCHEDULES_PAUSED.flag(&app.db)
 }
 
 /// When a mirror's schedule runs next (none while schedules are paused).
@@ -2459,7 +2441,7 @@ mod tests {
         assert!(lines.lock().unwrap().is_empty(), "{lines:?}");
 
         // Listed in upstream_allow: fetched, whoever set it.
-        let allow = crate::ops::egress::UPSTREAM_ALLOW;
+        let allow = crate::ops::settings::UPSTREAM_ALLOW.name;
         crate::auth::keys::set_setting(&app.db, allow, Some("127.0.0.1")).unwrap();
         app.egress_changed().unwrap();
         let (ok, summary, _) = run(&m).unwrap();

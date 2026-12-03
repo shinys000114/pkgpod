@@ -38,11 +38,6 @@ use axum::http::request::Parts;
 
 use crate::{App, Error, Result};
 
-/// The server setting: the reverse proxies whose `X-Forwarded-For` says
-/// who a client is, as networks and addresses; stored in their normal
-/// form, separated by `, `.
-pub const TRUSTED_PROXIES: &str = "trusted_proxies";
-
 /// Failures in a row from which the answer waits.
 const DELAYED_FROM: u32 = 3;
 /// The longest an answer waits, in seconds.
@@ -201,8 +196,10 @@ fn masked(ip: IpAddr, len: u8) -> IpAddr {
     }
 }
 
-/// `items` as `trusted_proxies` is stored: their normal form; None for
-/// no item (the setting is cleared).
+/// `items` as `trusted_proxies` is stored (the reverse proxies whose
+/// `X-Forwarded-For` says who a client is, as networks and addresses):
+/// their normal form, separated by `, `; None for no item (the setting
+/// is cleared).
 pub fn check_trusted<'a>(items: impl IntoIterator<Item = &'a str>) -> Result<Option<String>> {
     let n = Nets::parse(items)?;
     Ok((!n.is_empty()).then(|| n.to_string()))

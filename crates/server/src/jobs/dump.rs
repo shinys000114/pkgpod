@@ -507,7 +507,18 @@ pub fn export(
     // The server's rows.
     let mut server = Map::new();
     for (key, sql) in SERVER {
-        server.insert((*key).into(), Value::Array(rows(&c, sql)?));
+        let mut rows = rows(&c, sql)?;
+        if *key == "settings" {
+            // Those a dump carries; one this build does not know is
+            // written as it is, for the import to name.
+            rows.retain(|r| {
+                r["name"]
+                    .as_str()
+                    .and_then(crate::ops::settings::find)
+                    .is_none_or(|s| s.dump)
+            });
+        }
+        server.insert((*key).into(), Value::Array(rows));
     }
     if opt.tokens {
         server.insert("tokens".into(), Value::Array(rows(&c, TOKENS)?));

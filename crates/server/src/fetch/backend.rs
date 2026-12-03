@@ -532,7 +532,7 @@ mod tests {
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
         // Listed in upstream_allow: asked, whoever set it.
-        let allow = crate::ops::egress::UPSTREAM_ALLOW;
+        let allow = crate::ops::settings::UPSTREAM_ALLOW.name;
         crate::auth::keys::set_setting(&app.db, allow, Some("127.0.0.1")).unwrap();
         app.egress_changed().unwrap();
         assert_eq!(ask(&up, &url).await, Ok(StatusCode::OK));

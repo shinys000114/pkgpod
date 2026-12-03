@@ -136,7 +136,10 @@ What is in the database, and the commands that change it:
 | Tokens | `pkgpod token list\|create\|delete` | Account & tokens |
 | Repositories | `pkgpod repo create\|set\|show\|delete` | Repositories |
 
-`pkgpod repo formats` lists every format's settings with what they mean.
+`pkgpod settings` shows every server setting, and `pkgpod settings
+--help` says what each means, its default and its bounds (the API's
+description of `Settings` says the same). `pkgpod repo formats` lists
+every format's settings with what they mean.
 
 `pkgpod admin` (`password`, `unlock`, `backup`, `restore`, `export`,
 `import`, `check`) works on the database itself and reads the same
@@ -788,8 +791,9 @@ serves the data.
 
 Then it sets the storages, takes the keys in (each loaded with its
 passphrase, its fingerprint checked), then the server's rows in one
-transaction (`upstream_allow`, `egress_proxy` and `trusted_proxies`
-read again: a value this pkgpod refuses is left out, with a warning),
+transaction (each setting read again as this pkgpod reads it, as
+`pkgpod settings` would set it: a value it refuses is left out, and so
+is a setting it does not know, each with a warning),
 then each
 repository, whole or not at all, then the grants on them (one on a
 repository not taken in is left out, with a warning). The storage

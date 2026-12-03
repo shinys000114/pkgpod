@@ -3,6 +3,7 @@
 //! Mirrors' schedules.
 
 use super::*;
+use crate::ops::settings::{self, Change, Val};
 
 // ---- schedules ----
 
@@ -225,10 +226,8 @@ pub(crate) async fn schedules_pause(
     v: Viewer,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
-    let req = api::SettingsReq {
-        schedules_paused: Some(form_get(&form, "paused") == "true"),
-        ..Default::default()
-    };
+    let paused = Val::Flag(form_get(&form, "paused") == "true");
+    let req = Change(vec![(&settings::SCHEDULES_PAUSED, paused)]);
     match api::settings_patch(State(app), v.who(), Json(req)).await {
         Ok(_) => refresh(),
         Err(e) => err_part(e),
@@ -625,12 +624,16 @@ pub(crate) async fn settings_save_server(
         (Ok(d), Ok(n), Ok(j)) => (d, n, j),
         _ => return msg(false, "A whole number, please."),
     };
-    let req = api::SettingsReq {
-        downloads_days: days,
-        syncs_per_storage: syncs,
-        jobs_days: jobs,
-        ..Default::default()
-    };
+    let req = Change(
+        [
+            (&settings::DOWNLOADS_DAYS, days),
+            (&settings::SYNCS_PER_STORAGE, syncs),
+            (&settings::JOBS_DAYS, jobs),
+        ]
+        .into_iter()
+        .filter_map(|(s, v)| Some((s, Val::Count(v?))))
+        .collect(),
+    );
     match api::settings_patch(State(app), v.who(), Json(req)).await {
         Ok(Json(r)) => msg(
             true,
@@ -672,11 +675,15 @@ pub(crate) async fn settings_save_ci(
             .any(|(n, _)| n == k)
             .then(|| form_get(&form, k).to_string())
     };
-    let req = api::SettingsReq {
-        console_url: sent("console_url"),
-        ci_action: sent("ci_action"),
-        ..Default::default()
-    };
+    let req = Change(
+        [
+            (&settings::CONSOLE_URL, sent("console_url")),
+            (&settings::CI_ACTION, sent("ci_action")),
+        ]
+        .into_iter()
+        .filter_map(|(s, v)| Some((s, Val::Text(v?))))
+        .collect(),
+    );
     match api::settings_patch(State(app), v.who(), Json(req)).await {
         Ok(_) => refresh(),
         Err(e) => err_part(e),

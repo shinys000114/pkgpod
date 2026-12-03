@@ -21,6 +21,7 @@ use pkgpod_deb::sign::{PgpKey, Signer as _};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
+use crate::ops::settings::DEFAULT_KEY;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Serialize)]
@@ -213,7 +214,7 @@ impl Keys {
     }
 
     pub fn list(&self) -> Result<Vec<Key>> {
-        let def = get_setting(&self.db, "default_key")?;
+        let def = get_setting(&self.db, DEFAULT_KEY.name)?;
         let rows: Vec<(String, String, String)> = self.db.read(|c| {
             let mut st = c.prepare("SELECT name, fingerprint, uid FROM keys ORDER BY name")?;
             let v = st
@@ -287,8 +288,8 @@ impl Keys {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name);
-        if get_setting(&self.db, "default_key")?.is_none() {
-            set_setting(&self.db, "default_key", Some(name))?;
+        if get_setting(&self.db, DEFAULT_KEY.name)?.is_none() {
+            set_setting(&self.db, DEFAULT_KEY.name, Some(name))?;
         }
         self.get(name)
     }
@@ -328,22 +329,22 @@ impl Keys {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name);
-        if get_setting(&self.db, "default_key")?.as_deref() == Some(name) {
-            set_setting(&self.db, "default_key", None)?;
+        if get_setting(&self.db, DEFAULT_KEY.name)?.as_deref() == Some(name) {
+            set_setting(&self.db, DEFAULT_KEY.name, None)?;
         }
         Ok(())
     }
 
     pub fn set_default(&self, name: &str) -> Result<()> {
         self.get(name)?;
-        set_setting(&self.db, "default_key", Some(name))
+        set_setting(&self.db, DEFAULT_KEY.name, Some(name))
     }
 
     /// The key `name` (the default's when `None`), read once.
     fn signer(&self, name: Option<&str>) -> Result<Arc<PgpKey>> {
         let name = match name {
             Some(n) => n.to_string(),
-            None => get_setting(&self.db, "default_key")?.ok_or_else(|| {
+            None => get_setting(&self.db, DEFAULT_KEY.name)?.ok_or_else(|| {
                 Error::Invalid(
                     "no signing key: make one (pkgpod key generate) or import one".into(),
                 )

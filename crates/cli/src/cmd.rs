@@ -2269,91 +2269,13 @@ pub fn run(
                 None => println!("no badge token (make one with --new)"),
             });
         }
-        Cmd::Settings {
-            downloads_days,
-            syncs_per_storage,
-            jobs_days,
-            audit_days,
-            console_url,
-            ci_action,
-            upstream_allow,
-            egress_proxy,
-            trusted_proxies,
-        } => {
-            let v = if downloads_days.is_some()
-                || syncs_per_storage.is_some()
-                || jobs_days.is_some()
-                || audit_days.is_some()
-                || console_url.is_some()
-                || ci_action.is_some()
-                || upstream_allow.is_some()
-                || egress_proxy.is_some()
-                || trusted_proxies.is_some()
-            {
-                let mut b = serde_json::Map::new();
-                let items = |a: &str| -> Vec<String> {
-                    a.split(',')
-                        .map(str::trim)
-                        .filter(|i| !i.is_empty())
-                        .map(String::from)
-                        .collect()
-                };
-                if let Some(a) = upstream_allow {
-                    b.insert("upstream_allow".into(), json!(items(&a)));
-                }
-                if let Some(a) = trusted_proxies {
-                    b.insert("trusted_proxies".into(), json!(items(&a)));
-                }
-                if let Some(p) = egress_proxy {
-                    b.insert("egress_proxy".into(), json!(p));
-                }
-                if let Some(u) = console_url {
-                    b.insert("console_url".into(), json!(u));
-                }
-                if let Some(a) = ci_action {
-                    b.insert("ci_action".into(), json!(a));
-                }
-                if let Some(d) = downloads_days {
-                    b.insert("downloads_days".into(), json!(d));
-                }
-                if let Some(n) = syncs_per_storage {
-                    b.insert("syncs_per_storage".into(), json!(n));
-                }
-                if let Some(d) = jobs_days {
-                    b.insert("jobs_days".into(), json!(d));
-                }
-                if let Some(d) = audit_days {
-                    b.insert("audit_days".into(), json!(d));
-                }
-                c.send(Method::PATCH, "/api/v1/settings", &Value::Object(b))?
-            } else {
+        Cmd::Settings(a) => {
+            let v = if a.0.is_empty() {
                 c.get("/api/v1/settings")?
+            } else {
+                c.send(Method::PATCH, "/api/v1/settings", &a.body())?
             };
-            x.print(&v, |v| {
-                println!("downloads_days = {}", s(&v["downloads_days"]));
-                println!("syncs_per_storage = {}", s(&v["syncs_per_storage"]));
-                println!("jobs_days = {}", s(&v["jobs_days"]));
-                println!("audit_days = {}", s(&v["audit_days"]));
-                println!("schedules_paused = {}", v["schedules_paused"] == true);
-                println!("console_url = {}", v["console_url"].as_str().unwrap_or(""));
-                println!("ci_action = {}", v["ci_action"].as_str().unwrap_or(""));
-                let allow: Vec<&str> = v["upstream_allow"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                println!("upstream_allow = {}", allow.join(", "));
-                let proxy = v["egress_proxy"].as_str().unwrap_or("");
-                println!("egress_proxy = {proxy}");
-                let trusted: Vec<&str> = v["trusted_proxies"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                println!("trusted_proxies = {}", trusted.join(", "));
-            });
+            x.print(&v, crate::settings::print);
         }
         Cmd::Gc {
             dry_run,

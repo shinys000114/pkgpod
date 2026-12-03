@@ -25,9 +25,6 @@ use sha2::{Digest, Sha256};
 
 use crate::{App, Result};
 
-/// The server setting: days audit rows are kept (0, the default: all).
-pub const DAYS_SETTING: &str = "audit_days";
-
 /// The server's marker of where the chain starts once rows were pruned:
 /// "<id> <hash in hex>" of the last row pruned.
 const START: &str = "audit_start";
@@ -331,14 +328,9 @@ pub fn prune(db: &Db, days: i64, now: i64) -> Result<usize> {
     })?)
 }
 
-/// Days audit rows are kept ([`DAYS_SETTING`]; 0: all).
+/// Days audit rows are kept (the server setting `audit_days`; 0: all).
 pub fn days(app: &App) -> i64 {
-    crate::auth::keys::get_setting(&app.db, DAYS_SETTING)
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
-        .max(0)
+    crate::ops::settings::AUDIT_DAYS.count(&app.db)
 }
 
 /// The daily run's part, at `now`: the chain checked, its outcome kept
@@ -595,7 +587,8 @@ mod tests {
         app.auth.audit("admin", "settings", "", "a=1");
         app.auth.audit("admin", "settings", "", "a=2");
         app.auth.audit("admin", "settings", "", "a=3");
-        crate::auth::keys::set_setting(&app.db, DAYS_SETTING, Some("1")).unwrap();
+        let days = crate::ops::settings::AUDIT_DAYS.name;
+        crate::auth::keys::set_setting(&app.db, days, Some("1")).unwrap();
         let rows = |app: &App| -> i64 {
             app.db
                 .read(|c| c.query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0)))

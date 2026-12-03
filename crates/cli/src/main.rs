@@ -8,6 +8,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod client;
 mod cmd;
+mod settings;
 mod term;
 
 use std::path::PathBuf;
@@ -400,42 +401,7 @@ pub(crate) enum Cmd {
         remove: bool,
     },
     /// Show the server's settings, or change them (server admin).
-    Settings {
-        /// Days download counts are kept (0: none counted).
-        #[arg(long)]
-        downloads_days: Option<i64>,
-        /// Mirror syncs that run at once on one storage (0: no limit).
-        #[arg(long)]
-        syncs_per_storage: Option<i64>,
-        /// Days ended jobs and their logs are kept (0: all).
-        #[arg(long)]
-        jobs_days: Option<i64>,
-        /// Days audit rows are kept (0: all, the default).
-        #[arg(long)]
-        audit_days: Option<i64>,
-        /// The console's public address (https://pkg.example.org), named in
-        /// the CLI's install script and CI examples; "" clears it.
-        #[arg(long)]
-        console_url: Option<String>,
-        /// Where the pkgpod GitHub action is (owner/repository@ref); ""
-        /// clears it.
-        #[arg(long)]
-        ci_action: Option<String>,
-        /// Host names (mirror.lan, *.corp.example) and networks
-        /// (10.20.0.0/16, 10.20.0.5) every fetch from elsewhere may reach,
-        /// whoever set the address, comma-separated; "" clears it.
-        #[arg(long)]
-        upstream_allow: Option<String>,
-        /// The http(s) proxy every fetch from elsewhere goes through
-        /// (http://proxy.lan:3128); "" clears it.
-        #[arg(long)]
-        egress_proxy: Option<String>,
-        /// The reverse proxies whose X-Forwarded-For says who a client
-        /// is (127.0.0.1, 10.0.0.0/8), comma-separated: failed logins
-        /// are then counted and locked by client address; "" clears it.
-        #[arg(long)]
-        trusted_proxies: Option<String>,
-    },
+    Settings(settings::SettingsArgs),
     /// Collect garbage.
     Gc {
         /// Only count what would be removed.

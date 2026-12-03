@@ -76,6 +76,27 @@ fn object(desc: &str, props: Vec<(&str, Value)>, required: &[&str]) -> Value {
     o
 }
 
+/// The server's settings the API shows and sets, from their list.
+fn settings_schema() -> Value {
+    use crate::ops::settings::{Kind, api};
+    let props = api()
+        .map(|s| {
+            let (mut v, how) = match s.kind {
+                Kind::Count { default, max, .. } => (
+                    json!({"type": "integer", "minimum": 0, "maximum": max, "default": default}),
+                    "",
+                ),
+                Kind::Flag => (json!({"type": "boolean", "default": false}), ""),
+                Kind::Text(_) => (json!({"type": ["string", "null"]}), " \"\" clears it."),
+                Kind::Items(_) => (array(string()), " In their normal form; no item clears it."),
+            };
+            v["description"] = json!(format!("{}{how}", s.about));
+            (s.name, v)
+        })
+        .collect();
+    object("The server's settings.", props, &[])
+}
+
 fn schemas() -> Value {
     let role = || or_null(sref("Role"));
     let visibility = |desc: &str| json!({"type": "string", "enum": pkgpod_proto::Visibility::NAMES, "description": desc});
@@ -615,55 +636,7 @@ fn schemas() -> Value {
                 &["paths"],
             ),
         ),
-        (
-            "Settings",
-            object(
-                "The server's settings.",
-                vec![
-                    (
-                        "downloads_days",
-                        json!({"type": "integer", "minimum": 0, "maximum": 3650, "description": "Days download counts are kept (default 365); fewer removes the older ones, 0 counts nothing and removes them all."}),
-                    ),
-                    (
-                        "jobs_days",
-                        json!({"type": "integer", "minimum": 0, "maximum": 3650, "description": "Days ended jobs and their logs are kept (default 90; 0: all kept); each repository's newest ten stay whatever their age. Pruned daily."}),
-                    ),
-                    (
-                        "audit_days",
-                        json!({"type": "integer", "minimum": 0, "maximum": 3650, "description": "Days audit rows are kept (default 0: all kept). Pruned daily, once the daily check finds their hash chain whole; the newest row always stays, and the last one pruned is where the chain starts."}),
-                    ),
-                    (
-                        "syncs_per_storage",
-                        json!({"type": "integer", "minimum": 0, "maximum": 64, "description": "Mirror syncs that run at once on one storage (default 2; 0: no limit); others wait, queued."}),
-                    ),
-                    (
-                        "schedules_paused",
-                        json!({"type": "boolean", "description": "No scheduled sync starts (the mirrors keep their schedules; syncs asked for still run)."}),
-                    ),
-                    (
-                        "console_url",
-                        json!({"type": ["string", "null"], "description": "The console's and API's public address (https://pkg.example.org): named in the CLI's install script and download and in CI examples instead of the address a request names. Empty (\"\" to clear): as each request names it."}),
-                    ),
-                    (
-                        "ci_action",
-                        json!({"type": ["string", "null"], "description": "Where the pkgpod GitHub action is (owner/repository@ref), for the CI examples. \"\" clears it."}),
-                    ),
-                    (
-                        "upstream_allow",
-                        json!({"type": "array", "items": {"type": "string"}, "description": "Host names (mirror.lan), every name under one (*.corp.example), networks (10.20.0.0/16) and addresses (10.20.0.5) every fetch from elsewhere may reach, whoever set the address; a cloud metadata service's address only when it is listed itself. In their normal form; no item clears it."}),
-                    ),
-                    (
-                        "egress_proxy",
-                        json!({"type": ["string", "null"], "description": "The http(s) proxy every HTTP fetch from elsewhere goes through (http://proxy.lan:3128/): proxies', mirrors', imports', webhooks' and the OIDC issuers'; rsync does not. HTTP_PROXY, HTTPS_PROXY and ALL_PROXY in the server's environment are never used. The proxy resolves names, so the reach of a fetch is then checked by its host name only (a host written as an address by the address), which is weaker. \"\" clears it."}),
-                    ),
-                    (
-                        "trusted_proxies",
-                        json!({"type": "array", "items": {"type": "string"}, "description": "The reverse proxies (networks such as 10.0.0.0/8, addresses such as 127.0.0.1) whose X-Forwarded-For says who a client is: failed password logins are counted, and locked after ten, by user and client address. None: by user alone, so that one client's failures lock the user for every client. In their normal form; no item clears it."}),
-                    ),
-                ],
-                &[],
-            ),
-        ),
+        ("Settings", settings_schema()),
         (
             "Uploaded",
             object(
@@ -2399,6 +2372,34 @@ mod tests {
             }
             Value::Array(a) => a.iter().for_each(|v| refs(v, out)),
             _ => {}
+        }
+    }
+
+    /// The settings' schema is their list's: a property for each the
+    /// API sets, bounded as it is, and nothing else.
+    #[test]
+    fn settings_schema_is_the_list() {
+        use crate::ops::settings::{Kind, api};
+        let doc = document();
+        let props = doc["components"]["schemas"]["Settings"]["properties"]
+            .as_object()
+            .expect("properties");
+        let names: Vec<&str> = props.keys().map(String::as_str).collect();
+        let listed: Vec<&str> = api().map(|s| s.name).collect();
+        assert_eq!(names, listed);
+        for s in api() {
+            let p = &props[s.name];
+            assert!(
+                p["description"]
+                    .as_str()
+                    .is_some_and(|d| d.starts_with(s.about))
+            );
+            if let Kind::Count { default, max, .. } = s.kind {
+                assert_eq!(
+                    (&p["maximum"], &p["default"]),
+                    (&json!(max), &json!(default))
+                );
+            }
         }
     }
 

@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 
 use crate::auth::lockout::ClientAddr;
 use crate::auth::{Caller, Role, TokenKind};
+use crate::ops::settings;
 use crate::{App, Error, Result};
 
 type St = State<Arc<App>>;
@@ -989,21 +990,13 @@ fn unpinned(
     Ok(unpin.into_iter().filter(|p| !kept.contains(p)).collect())
 }
 
+/// The server's settings the API shows, each as this build reads it.
 fn settings_json(app: &App) -> Value {
-    // What fetches go out by now: the settings as read.
-    let egress = app.egress();
-    json!({
-        "downloads_days": crate::serving::stats::days_kept(app),
-        "syncs_per_storage": crate::jobs::syncs_per_storage(app),
-        "jobs_days": crate::jobs::jobs_days(app),
-        "audit_days": crate::auth::audit::days(app),
-        "schedules_paused": crate::jobs::schedules_paused(app),
-        "console_url": crate::ops::cli_dl::console_url(app),
-        "ci_action": crate::ops::cli_dl::ci_action(app),
-        "upstream_allow": egress.allow().items(),
-        "egress_proxy": egress.proxy().map(ToString::to_string),
-        "trusted_proxies": app.auth.trusted_proxies().items(),
-    })
+    Value::Object(
+        settings::api()
+            .map(|s| (s.name.to_string(), s.shown(&app.db)))
+            .collect(),
+    )
 }
 
 /// The mirrors' schedules the caller may read, and the syncs they start
@@ -1034,154 +1027,40 @@ fn at_field(field: &'static str) -> impl Fn(Error) -> Error {
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SettingsReq {
-    #[serde(default)]
-    pub(crate) downloads_days: Option<i64>,
-    #[serde(default)]
-    pub(crate) syncs_per_storage: Option<i64>,
-    #[serde(default)]
-    pub(crate) jobs_days: Option<i64>,
-    #[serde(default)]
-    pub(crate) audit_days: Option<i64>,
-    #[serde(default)]
-    pub(crate) schedules_paused: Option<bool>,
-    /// "" clears it.
-    #[serde(default)]
-    pub(crate) console_url: Option<String>,
-    /// "" clears it.
-    #[serde(default)]
-    pub(crate) ci_action: Option<String>,
-    /// No item clears it.
-    #[serde(default)]
-    pub(crate) upstream_allow: Option<Vec<String>>,
-    /// "" clears it.
-    #[serde(default)]
-    pub(crate) egress_proxy: Option<String>,
-    /// No item clears it.
-    #[serde(default)]
-    pub(crate) trusted_proxies: Option<Vec<String>>,
-}
-
+/// A change of the server's settings: those named are each checked,
+/// then all written in one transaction, each audited.
 pub(crate) async fn settings_patch(
     State(app): St,
     Who(c): Who,
-    Json(req): Json<SettingsReq>,
+    Json(req): Json<settings::Change>,
 ) -> Result<Json<Value>> {
     app.require_admin(&c)?;
     blocking(&app, move |app| {
         // Every field is checked before any is written: a call that fails
         // changes nothing.
-        let mut set: Vec<(&str, String, Option<String>)> = Vec::new();
-        if let Some(d) = req.downloads_days {
-            crate::serving::stats::check_days(d).map_err(at_field("downloads_days"))?;
-            set.push((
-                crate::serving::stats::SETTING,
-                format!("downloads_days={d}"),
-                Some(d.to_string()),
-            ));
-        }
-        if let Some(n) = req.syncs_per_storage {
-            if !(0..=64).contains(&n) {
-                return Err(Error::field(
-                    "syncs_per_storage",
-                    "syncs_per_storage: 0 (no limit) to 64",
-                ));
-            }
-            set.push((
-                crate::jobs::SYNCS_SETTING,
-                format!("syncs_per_storage={n}"),
-                Some(n.to_string()),
-            ));
-        }
-        if let Some(d) = req.jobs_days {
-            if !(0..=3650).contains(&d) {
-                return Err(Error::field("jobs_days", "jobs_days: 0 (keep all) to 3650"));
-            }
-            set.push((
-                crate::jobs::DAYS_SETTING,
-                format!("jobs_days={d}"),
-                Some(d.to_string()),
-            ));
-        }
-        if let Some(d) = req.audit_days {
-            if !(0..=3650).contains(&d) {
-                return Err(Error::field(
-                    "audit_days",
-                    "audit_days: 0 (keep all) to 3650",
-                ));
-            }
-            set.push((
-                crate::auth::audit::DAYS_SETTING,
-                format!("audit_days={d}"),
-                Some(d.to_string()),
-            ));
-        }
-        for (field, name, v, check) in [
-            (
-                "console_url",
-                crate::ops::cli_dl::CONSOLE_URL,
-                &req.console_url,
-                crate::ops::cli_dl::check_console_url as fn(&str) -> Result<String>,
-            ),
-            (
-                "ci_action",
-                crate::ops::cli_dl::CI_ACTION,
-                &req.ci_action,
-                crate::ops::cli_dl::check_ci_action,
-            ),
-            (
-                "egress_proxy",
-                crate::ops::egress::EGRESS_PROXY,
-                &req.egress_proxy,
-                crate::ops::egress::check_proxy,
-            ),
-        ] {
-            let Some(v) = v else { continue };
-            let v = if v.trim().is_empty() {
-                None
-            } else {
-                Some(check(v).map_err(at_field(field))?)
-            };
-            set.push((name, format!("{name}={}", v.as_deref().unwrap_or("")), v));
-        }
-        if let Some(items) = &req.upstream_allow {
-            let name = crate::ops::egress::UPSTREAM_ALLOW;
-            let v = crate::ops::egress::check_allow(items.iter().map(String::as_str))
-                .map_err(at_field("upstream_allow"))?;
-            set.push((name, format!("{name}={}", v.as_deref().unwrap_or("")), v));
-        }
-        if let Some(items) = &req.trusted_proxies {
-            let name = crate::auth::lockout::TRUSTED_PROXIES;
-            let v = crate::auth::lockout::check_trusted(items.iter().map(String::as_str))
-                .map_err(at_field("trusted_proxies"))?;
-            set.push((name, format!("{name}={}", v.as_deref().unwrap_or("")), v));
-        }
-        if let Some(p) = req.schedules_paused {
-            set.push((
-                crate::jobs::PAUSE_SETTING,
-                format!("schedules_paused={p}"),
-                p.then(|| "1".to_string()),
-            ));
+        let mut set = Vec::new();
+        for (s, v) in &req.0 {
+            set.push((*s, s.input(v).map_err(at_field(s.name))?));
         }
         let old_days = crate::serving::stats::days_kept(app);
         app.db.write(|tx| {
-            for (name, _, v) in &set {
-                crate::auth::keys::set_setting_in(tx, name, v.as_deref())?;
+            for (s, v) in &set {
+                crate::auth::keys::set_setting_in(tx, s.name, v.as_deref())?;
             }
             Ok::<_, rusqlite::Error>(())
         })?;
-        for (_, detail, _) in &set {
-            app.auth.audit(c.name(), "settings", "", detail);
+        for (s, v) in &set {
+            app.auth
+                .audit(c.name(), "settings", "", &s.detail(v.as_deref()));
         }
-        if req.upstream_allow.is_some() || req.egress_proxy.is_some() {
+        if req.sets(&settings::UPSTREAM_ALLOW) || req.sets(&settings::EGRESS_PROXY) {
             app.egress_changed()?;
         }
-        if req.trusted_proxies.is_some() {
+        if req.sets(&settings::TRUSTED_PROXIES) {
             app.auth.trusted_changed();
         }
-        if let Some(d) = req.downloads_days {
+        if req.sets(&settings::DOWNLOADS_DAYS) {
+            let d = crate::serving::stats::days_kept(app);
             crate::serving::stats::days_changed(app, old_days, d)?;
         }
         Ok(Json(settings_json(app)))

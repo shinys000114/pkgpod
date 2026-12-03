@@ -31,12 +31,6 @@ use crate::{App, Error, Result};
 /// How often the counts are written.
 pub const FLUSH: Duration = Duration::from_secs(5);
 
-/// Days the counts are kept unless the server setting says otherwise.
-pub const DEFAULT_DAYS: i64 = 365;
-
-/// The server setting that holds the days kept (0: nothing counted).
-pub const SETTING: &str = "downloads_days";
-
 /// The marker (in `state`) that holds the day counting began: since
 /// when the counts are whole.
 pub const SINCE: &str = "downloads_since";
@@ -384,24 +378,10 @@ pub fn trim(app: &App, keep: i64) -> Result<()> {
     Ok(())
 }
 
-/// Days the counts are kept (the server setting, else a year).
+/// Days the counts are kept (the server setting `downloads_days`; 0:
+/// nothing counted).
 pub fn days_kept(app: &App) -> i64 {
-    crate::auth::keys::get_setting(&app.db, SETTING)
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_DAYS)
-}
-
-/// Checks a value for the setting.
-pub fn check_days(v: i64) -> Result<()> {
-    if (0..=3650).contains(&v) {
-        Ok(())
-    } else {
-        Err(Error::Invalid(format!(
-            "{v}: downloads are kept 0 (not counted) to 3650 days"
-        )))
-    }
+    crate::ops::settings::DOWNLOADS_DAYS.count(&app.db)
 }
 
 /// Writes the counts every few seconds, until the server stops.

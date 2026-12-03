@@ -37,8 +37,6 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{FORMAT, copy_files, io};
-use crate::auth::lockout::TRUSTED_PROXIES;
-use crate::ops::egress::{EGRESS_PROXY, UPSTREAM_ALLOW};
 use crate::{App, Error, Result};
 
 #[derive(Debug, Clone, Default)]
@@ -84,20 +82,6 @@ pub struct ImportReport {
     pub problems: Vec<String>,
     pub warnings: Vec<String>,
 }
-
-/// Server settings taken in as they are.
-const SETTINGS: &[&str] = &[
-    "default_key",
-    crate::serving::stats::SETTING,
-    crate::jobs::SYNCS_SETTING,
-    crate::jobs::DAYS_SETTING,
-    crate::jobs::PAUSE_SETTING,
-    crate::ops::cli_dl::CONSOLE_URL,
-    crate::ops::cli_dl::CI_ACTION,
-    UPSTREAM_ALLOW,
-    EGRESS_PROXY,
-    TRUSTED_PROXIES,
-];
 
 fn bad(p: &Path, what: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("{}: {what}", p.display()))
@@ -399,32 +383,31 @@ pub fn import(
         }
         for s in rows(&server, "settings") {
             let name = text(s, "name")?;
-            let mut value = sql(s.get("value"));
-            // What fetches may reach, and which proxies' word on a
-            // client's address is taken, are read again, as this build
-            // reads them.
-            if [UPSTREAM_ALLOW, EGRESS_PROXY, TRUSTED_PROXIES].contains(&name) {
-                let v = s.get("value").and_then(Value::as_str).unwrap_or("");
-                let normal = match name {
-                    TRUSTED_PROXIES => crate::auth::lockout::check_trusted(v.split(',')),
-                    _ => crate::ops::egress::normal(name, v),
-                };
-                match normal {
-                    Ok(Some(v)) => value = rusqlite::types::Value::Text(v),
-                    Ok(None) => continue,
-                    Err(e) => {
-                        refused.push(format!("{e}; the setting is left out"));
-                        continue;
-                    }
-                }
-            }
-            if SETTINGS.contains(&name) {
-                tx.execute(
-                    "INSERT OR REPLACE INTO settings (name, value) VALUES (?1, ?2)",
-                    rusqlite::params![name, value],
-                )?;
-            } else {
+            let Some(setting) = crate::ops::settings::find(name) else {
                 unknown.push(name.to_string());
+                continue;
+            };
+            if !setting.dump {
+                // The new data's own, as an export leaves it out.
+                continue;
+            }
+            // Each read again, as this build reads it: what fetches may
+            // reach, which proxies' word on a client's address is taken,
+            // a count in its bounds.
+            let v = match s.get("value") {
+                Some(Value::String(v)) => v.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            match setting.read(&v) {
+                Ok(Some(v)) => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO settings (name, value) VALUES (?1, ?2)",
+                        rusqlite::params![name, v],
+                    )?;
+                }
+                Ok(None) => {}
+                Err(e) => refused.push(format!("{e}; the setting is left out")),
             }
         }
         if !opt.keep_listeners {
@@ -970,6 +953,7 @@ mod tests {
     use super::super::tests::{Seeded, json_file, lines, seed};
     use super::super::{Blobs, ExportOptions, export};
     use super::*;
+    use crate::ops::settings::{EGRESS_PROXY, TRUSTED_PROXIES, UPSTREAM_ALLOW};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -1243,6 +1227,86 @@ mod tests {
         assert!(e.to_string().contains("--storage inside=PATH"), "{e}");
     }
 
+    /// The settings' list ties the API and a dump: every setting the API
+    /// sets, set through it to a value not its default, is shown as set
+    /// and nothing else is; every one a dump carries (the default
+    /// signing key's too) is taken in as it was and shown so. A setting
+    /// added to the list needs its value here.
+    #[test]
+    fn settings_every_one_goes_through_the_api_and_a_dump() {
+        use crate::api::{Who, settings_get, settings_patch};
+        use crate::ops::settings::{Change, Kind, LIST, api};
+        use axum::Json;
+        use axum::extract::State;
+        let set = json!({
+            "downloads_days": 400,
+            "syncs_per_storage": 3,
+            "jobs_days": 30,
+            "audit_days": 400,
+            "schedules_paused": true,
+            "console_url": "https://pkg.example.org",
+            "ci_action": "acme/pkgpod@v1",
+            "upstream_allow": ["mirror.lan", "10.20.0.0/16"],
+            "egress_proxy": "http://proxy.example.org:3128/",
+            "trusted_proxies": ["192.0.2.7"],
+            "disk_warn_percent": 0,
+            "disk_refuse_percent": 0,
+            "max_requests": 1000,
+            "scrub_days": 7,
+        });
+        let mut named: Vec<&str> = set
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut listed: Vec<&str> = api().map(|s| s.name).collect();
+        named.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(named, listed);
+        for s in api() {
+            let v = &set[s.name];
+            let default = match s.kind {
+                Kind::Count { default, .. } => json!(default),
+                Kind::Flag => json!(false),
+                Kind::Text(_) => Value::Null,
+                Kind::Items(_) => json!([]),
+            };
+            assert_ne!(v, &default, "{}: its default", s.name);
+        }
+
+        let admin = |app: &App| {
+            let user = app.auth.users().unwrap().into_iter().find(|u| u.admin);
+            Who(crate::auth::Caller { user, scope: None })
+        };
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        old.keys
+            .generate("main", "Test <test@example.invalid>", false)
+            .unwrap();
+        // The import blocks on a runtime of its own.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let req = Change::of(set.clone()).unwrap();
+        let patch = settings_patch(State(old.clone()), admin(&old), Json(req));
+        let Json(v) = rt.block_on(patch).unwrap();
+        assert_eq!(v, set);
+
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &dump, &ImportOptions::default(), &mut |_| {}).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        let stored = |app: &App, name| crate::auth::keys::get_setting(&app.db, name).unwrap();
+        for s in LIST.iter().filter(|s| s.dump) {
+            let was = stored(&old, s.name);
+            assert!(was.is_some(), "{}: not set", s.name);
+            assert_eq!(stored(&new, s.name), was, "{}", s.name);
+        }
+        let get = settings_get(State(new.clone()), admin(&new));
+        let Json(v) = rt.block_on(get).unwrap();
+        assert_eq!(v, set);
+    }
+
     /// What fetches may reach, and the proxies trusted to say a login's
     /// address, come over read again by this build: a value it refuses
     /// is left out, and said in the setting's own words; one it reads
@@ -1253,9 +1317,9 @@ mod tests {
         let old = super::super::tests::app(d.path());
         let set = |n, v| crate::auth::keys::set_setting(&old.db, n, Some(v)).unwrap();
         // As a build that read them stored them.
-        set(UPSTREAM_ALLOW, "mirror.lan, 10.0.0.1/8");
-        set(EGRESS_PROXY, "HTTP://Proxy.Example.org:3128");
-        set(TRUSTED_PROXIES, " 192.0.2.7/32,, ::ffff:192.0.2.8 ");
+        set(UPSTREAM_ALLOW.name, "mirror.lan, 10.0.0.1/8");
+        set(EGRESS_PROXY.name, "HTTP://Proxy.Example.org:3128");
+        set(TRUSTED_PROXIES.name, " 192.0.2.7/32,, ::ffff:192.0.2.8 ");
         let dump = d.path().join("dump");
         export(&old, &dump, all(), &mut |_| {}).unwrap();
         let new = open(&d.path().join("new"));
@@ -1275,13 +1339,13 @@ mod tests {
             rep.warnings
         );
         let get = |n| crate::auth::keys::get_setting(&new.db, n).unwrap();
-        assert_eq!(get(UPSTREAM_ALLOW), None);
+        assert_eq!(get(UPSTREAM_ALLOW.name), None);
         assert_eq!(
-            get(EGRESS_PROXY).as_deref(),
+            get(EGRESS_PROXY.name).as_deref(),
             Some("http://proxy.example.org:3128/")
         );
         assert_eq!(
-            get(TRUSTED_PROXIES).as_deref(),
+            get(TRUSTED_PROXIES.name).as_deref(),
             Some("192.0.2.7, 192.0.2.8")
         );
         assert_eq!(
@@ -1289,7 +1353,7 @@ mod tests {
             ["192.0.2.7", "192.0.2.8"]
         );
         // One this build refuses.
-        set(TRUSTED_PROXIES, "192.0.2.7/24");
+        set(TRUSTED_PROXIES.name, "192.0.2.7/24");
         let dump = d.path().join("dump2");
         export(&old, &dump, all(), &mut |_| {}).unwrap();
         let new = open(&d.path().join("new2"));
@@ -1298,7 +1362,7 @@ mod tests {
                     the setting is left out";
         assert!(rep.warnings.iter().any(|w| w == said), "{:?}", rep.warnings);
         assert_eq!(
-            crate::auth::keys::get_setting(&new.db, TRUSTED_PROXIES).unwrap(),
+            crate::auth::keys::get_setting(&new.db, TRUSTED_PROXIES.name).unwrap(),
             None
         );
     }
