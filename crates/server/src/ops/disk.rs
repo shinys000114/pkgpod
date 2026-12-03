@@ -669,4 +669,45 @@ pub(crate) mod tests {
         }
         w.abort();
     }
+
+    /// A storage set or removed through the API has the disks read again
+    /// at once, on the blocking pool: not on the thread that runs the
+    /// handler (statvfs, the audit row and the webhook of a change).
+    #[tokio::test]
+    async fn disk_storage_set_and_delete_read_the_disks_off_the_async_thread() {
+        let (d, app) = crate::serving::proxy::tests::app();
+        let on = Arc::new(Mutex::new(Vec::new()));
+        let o = on.clone();
+        app.disk.set_reader(Arc::new(move |_: &Path| {
+            o.lock().unwrap().push(std::thread::current().id());
+            Ok(Stat {
+                id: 1,
+                blocks: 1000,
+                avail: 500,
+                frsize: 4096,
+            })
+        }));
+        let admin = || {
+            let user = app.auth.users().unwrap().into_iter().find(|u| u.admin);
+            crate::api::Who(crate::auth::Caller { user, scope: None })
+        };
+        let here = std::thread::current().id();
+        let read_off = || {
+            let read = std::mem::take(&mut *on.lock().unwrap());
+            !read.is_empty() && read.iter().all(|t| *t != here)
+        };
+        let req = crate::api::StorageReq {
+            path: d.path().join("hdd").to_string_lossy().into_owned(),
+            empty: false,
+        };
+        let name = || axum::extract::Path("hdd".to_string());
+        crate::api::storage_set(State(app.clone()), admin(), name(), axum::Json(req))
+            .await
+            .unwrap();
+        assert!(read_off(), "set");
+        crate::api::storage_delete(State(app.clone()), admin(), name())
+            .await
+            .unwrap();
+        assert!(read_off(), "delete");
+    }
 }

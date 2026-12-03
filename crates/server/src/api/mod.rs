@@ -2990,31 +2990,35 @@ pub(crate) async fn storage_set(
     Json(req): Json<StorageReq>,
 ) -> Result<StatusCode> {
     app.require_admin(&c)?;
-    let path = std::path::PathBuf::from(&req.path);
-    if path.is_absolute() {
-        // An empty mount point is refused before it is made or written.
-        app.engine.check_not_emptied(&name, &path, req.empty)?;
-        // The server (its user) must be able to keep files there.
-        let probe = path.join(format!(".pkgpod-probe-{}", std::process::id()));
-        std::fs::create_dir_all(&path)
-            .and_then(|_| std::fs::write(&probe, b""))
-            .and_then(|_| std::fs::remove_file(&probe))
-            .map_err(|e| {
-                Error::Invalid(format!(
-                    "{}: the server cannot write there: {e}",
-                    path.display()
-                ))
-            })?;
-        // Files that are not the storage's (another server's storage, a
-        // disk mounted at the wrong path) are not taken for its own.
-        app.engine.check_storage_dir(&name, &path)?;
-    }
-    app.engine.set_storage(&name, &path, req.empty)?;
-    app.engine.recheck_storage(&name)?;
-    app.auth.audit(c.name(), "storage", &name, &req.path);
-    // Its disk read at once.
-    app.disk.sample(&app);
-    Ok(StatusCode::NO_CONTENT)
+    // Files, the database and the disk's reading: on the blocking pool.
+    blocking(&app, move |app| {
+        let path = std::path::PathBuf::from(&req.path);
+        if path.is_absolute() {
+            // An empty mount point is refused before it is made or written.
+            app.engine.check_not_emptied(&name, &path, req.empty)?;
+            // The server (its user) must be able to keep files there.
+            let probe = path.join(format!(".pkgpod-probe-{}", std::process::id()));
+            std::fs::create_dir_all(&path)
+                .and_then(|_| std::fs::write(&probe, b""))
+                .and_then(|_| std::fs::remove_file(&probe))
+                .map_err(|e| {
+                    Error::Invalid(format!(
+                        "{}: the server cannot write there: {e}",
+                        path.display()
+                    ))
+                })?;
+            // Files that are not the storage's (another server's storage, a
+            // disk mounted at the wrong path) are not taken for its own.
+            app.engine.check_storage_dir(&name, &path)?;
+        }
+        app.engine.set_storage(&name, &path, req.empty)?;
+        app.engine.recheck_storage(&name)?;
+        app.auth.audit(c.name(), "storage", &name, &req.path);
+        // Its disk read at once.
+        app.disk.sample(app);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 pub(crate) async fn storage_delete(
@@ -3023,10 +3027,13 @@ pub(crate) async fn storage_delete(
     Path(name): Path<String>,
 ) -> Result<StatusCode> {
     app.require_admin(&c)?;
-    app.engine.remove_storage(&name)?;
-    app.auth.audit(c.name(), "storage delete", &name, "");
-    app.disk.sample(&app);
-    Ok(StatusCode::NO_CONTENT)
+    blocking(&app, move |app| {
+        app.engine.remove_storage(&name)?;
+        app.auth.audit(c.name(), "storage delete", &name, "");
+        app.disk.sample(app);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 #[derive(Deserialize, Default)]
