@@ -614,6 +614,9 @@ fn openapi_describes_what_the_api_sends() {
         "warnings",
     ];
     assert_eq!(sent, fields, "{cl}");
+    // Applied at once: what was done, as described.
+    let done = a.ok("post", "/api/v1/repos/web/cleanup?apply=1", None, 200);
+    assert_eq!(done["applied"], true, "{done}");
     let all = a.ok("post", "/api/v1/cleanup", None, 200);
     let what: Vec<&str> = all
         .as_array()

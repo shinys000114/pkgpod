@@ -79,6 +79,16 @@ fn object(desc: &str, props: Vec<(&str, Value)>, required: &[&str]) -> Value {
 fn schemas() -> Value {
     let role = || or_null(sref("Role"));
     let visibility = |desc: &str| json!({"type": "string", "enum": pkgpod_proto::Visibility::NAMES, "description": desc});
+    // A group's members, as a list (or, sent, text split at commas).
+    let members = |sent: bool| {
+        let desc = "A group's: the repositories of its format it reads, hosted and mirror ones before proxies, each kind in the list's order; for each package, the first that has it answers alone.";
+        match sent {
+            true => {
+                json!({"type": ["array", "string"], "items": {"type": "string"}, "description": desc})
+            }
+            false => json!({"type": "array", "items": {"type": "string"}, "description": desc}),
+        }
+    };
     let s = vec![
         (
             "Error",
@@ -207,7 +217,7 @@ fn schemas() -> Value {
                     ("storage", string()),
                     (
                         "settings",
-                        json!({"type": "object", "description": "Settings with defaults filled in; a group's members only those the caller may see (it is the group's admin, or may read the member), in order, and its deploy member (deploy) to every reader; a group's reserve, block and release only for its admins; a proxy's upstream and a mirror's source only for a caller who may write it.", "properties": {"visibility": visibility("Its own visibility, as set.")}}),
+                        json!({"type": "object", "description": "Settings with defaults filled in; a group's members only those the caller may see (it is the group's admin, or may read the member), in the list's order, and its deploy member (deploy) to every reader; a group's reserve, block and release only for its admins; a proxy's upstream and a mirror's source only for a caller who may write it.", "properties": {"visibility": visibility("Its own visibility, as set."), "members": members(false)}}),
                     ),
                     ("created", integer()),
                     (
@@ -1372,7 +1382,7 @@ fn schemas() -> Value {
                             "object",
                             "Settings (GET /api/v1/formats); missing ones take their defaults.",
                         );
-                        s["properties"] = json!({"visibility": visibility("Who may read it without a grant (default: private); a group no more open than any member it lists.")});
+                        s["properties"] = json!({"visibility": visibility("Who may read it without a grant (default: private); a group no more open than any member it lists."), "members": members(true)});
                         s
                     }),
                 ],
@@ -1386,7 +1396,7 @@ fn schemas() -> Value {
                 vec![
                     (
                         "settings",
-                        json!({"type": "object", "description": "Settings to change; others stay (default: none).", "properties": {"visibility": visibility("Who may read it without a grant; a group no more open than any member it lists.")}}),
+                        json!({"type": "object", "description": "Settings to change; others stay (default: none).", "properties": {"visibility": visibility("Who may read it without a grant; a group no more open than any member it lists."), "members": members(true)}}),
                     ),
                     (
                         "trust_address",
