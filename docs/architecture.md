@@ -11,7 +11,7 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
 - **`pkgpod`**: the binary. `pkgpod serve` runs the server; every other
   command is a client of the JSON API (`--url`, `--token`, `--json`),
   except `pkgpod admin ...`, which works on the database directly
-  (password, unlock, backup, restore, export, import, check).
+  (password, unlock, backup, restore, export, import, check, doctor).
 - **`pkgpod-server`**: everything that answers a request. The serving
   listeners (`serving/mod.rs`, `routes.rs`, `ops/listeners.rs`), the
   formats compiled in and what it asks of each (`registry.rs`), what
@@ -34,11 +34,13 @@ One binary, `pkgpod`, built from a Rust workspace (`crates/`: `core/` the base, 
   `cron.rs`, `schedules.rs`), cleanup rules, backup and restore, dumps
   (`jobs/cleanup.rs`, `backup.rs`, `dump/`), download counts, status
   and badges
-  (`serving/stats.rs`, `status.rs`, `badge.rs`), metrics, webhooks,
-  the CLI it hands out, and the one `Egress` every fetch from elsewhere
-  goes out by (proxies, mirrors, imports, webhooks, OIDC issuers), made
-  from the server settings `upstream_allow` and `egress_proxy` as the
-  data is opened and again when one is set (`ops/`; `App::egress`).
+  (`serving/stats.rs`, `status.rs`, `badge.rs`), and what runs the
+  server (`ops/`, see [Running the server](#running-the-server)): its
+  settings, the limit of requests at once, health and readiness, its
+  disks, the daily run and the runs it keeps, doctor, metrics,
+  webhooks, the CLI it hands out, and the one `Egress` every fetch
+  from elsewhere goes out by (proxies, mirrors, imports, webhooks,
+  OIDC issuers; `App::egress`).
 - **`pkgpod-engine`**: repositories of any format, their versions as
   state trees, labels, rollback, promotion, retention, the catalog,
   the names hosted repositories have held and what a group's members
@@ -906,4 +908,95 @@ names is never moved or removed, only told: log, an audit row on each
 repository naming it, the `server` webhook event, and its run
 (`runs.scrub`) kept `problems`. The check marks a blob it read
 through and found damaged (`Store::mark_damaged`), so that the next
-write of its content (an upload, a proxy's fetch) replaces it.
+write of its content (an upload, a proxy's fetch) replaces it; the
+registry's answer to whether it has a blob (`has_blob`) does not look
+at the mark, so a `docker push` sends a marked layer no more.
+
+## Running the server
+
+`ops/` holds what runs the server rather than a repository. Each of
+its modules owns one piece of state, on `App` or in the database, and
+the others only read it: a disk's figure or a run's outcome is the one
+reading in readyz, doctor, `/metrics` and the console alike.
+
+- `settings.rs`: the server settings in one list (`settings::LIST`),
+  each with its name, kind and default, its check, whether a dump
+  carries it and why it is going away. The settings API and `pkgpod
+  settings` (a flag each) are made from it, a dump's import reads each
+  value again by its check, and a `settings` row it does not name is
+  no setting of this build (`settings::deprecated`, which doctor and
+  `/metrics` tell).
+- `listeners.rs`: the serving listeners, rows of `listeners` that
+  `reconcile` starts, changes and stops, each binding on a task of its
+  own; `Running` says which listen and why one failed.
+- `limit.rs`: `App::limits`, the requests in flight, one pool for the
+  serving listeners (`max_requests`, read again each second) and one
+  for the management listener (64); the cut of a body that sends
+  nothing for 60 seconds; `App::busy`, more than half the serving pool
+  taken (see [Serving](#serving)).
+- `health.rs`: `/healthz` and `/readyz`, and the serving listeners'
+  `/.well-known/pkgpod/healthz` and `readyz`. It keeps nothing:
+  `health::ready` reads `App::stopping`, the listeners, the storages'
+  marks and the disks' last reading, off the async threads and five
+  seconds at most.
+- `disk.rs`: `App::disk`, each filesystem as last read (`Disks`):
+  as the server starts, every 30 seconds (`disk::watch`), at once after
+  a 507 (`disk::answered`, a layer of both routers) and by whatever
+  changes the thresholds or the storages (`Disks::sample`: the
+  settings API, `storage set`, `delete` and `adopt`). A reading gives
+  each storage its figure in the engine (`Engine::set_disks`, which
+  `GET /api/v1/storages` lists) and tells each change of a
+  filesystem's state once: a log line, an audit row and a `server`
+  event. `Disks::takes` is the guard: the paths that take new bytes
+  (`serve_repo` and the registry's push on the serving listeners,
+  `api::upload_to`, which the console's upload shares) and the start
+  of a sync or an import ask it before a body is read or a job made.
+- `daily.rs`: the daily run (`daily::spawn`) and the scrub's part
+  after the engine's check: what it forgets, what it tells (see
+  [Garbage collection and check](#garbage-collection-and-check)).
+- `runs.rs`: the last run of each of the server's tasks, a `state`
+  row each (`runs.gc`, `runs.scrub`, `runs.audit`), written by
+  `runs::gc` (every collection that removes, daily or asked for), by
+  the scrub and by the audit check (`auth::audit::daily`); a failed
+  collection is sent as a `server` event.
+- `webhooks.rs`: hooks, their deliveries and the worker that sends
+  them; `webhooks::server_event` queues the server's own alerts (disk,
+  scrub, gc) for hooks of every repository, each state of each once a
+  UTC day (the `state` row `webhooks.server`), and `webhooks::failing`
+  names the hooks whose last delivery failed.
+- `doctor.rs`: checks and nothing else, each finding with the command
+  that fixes it: `doctor::offline` for `pkgpod admin doctor` (the
+  configuration file and the data directory read by themselves, the
+  database read only, whether a server runs or not),
+  `doctor::running` for `GET /api/v1/doctor` (`api/doctor.rs`: the
+  running server's own state, and a `HEAD` to each upstream) and
+  `doctor::quick` for the console's Server overview. `pkgpod doctor`
+  (`crates/cli/src/doctor.rs`) adds what its own host sees and, for a
+  server admin, the API's report.
+- `metrics.rs`: `/metrics`, read from the others: a repository's
+  series for who may read it, the server's own for server admins.
+- `egress.rs`: `App::egress`, the one `Egress` every fetch from
+  elsewhere goes out by, made from `upstream_allow` and `egress_proxy`
+  as the data is opened and again when either is set.
+- `logs.rs`: the newest log events, in memory, for `pkgpod logs` and
+  the console; `cli_dl.rs`: the `pkgpod` binary and its install script
+  from the management listener; `notes.rs`: a files directory's
+  `.HEADER.md` and `.FOOTER.md`, rendered for its listing.
+
+`run()` (`lib.rs`) starts them in order: the data directory's lock;
+the storages' marks (`Engine::check_storages`); the disks' first
+reading; the jobs a stop left (`jobs::recover`, `jobs::requeue`); the
+serving listeners (`listeners::reconcile`); the background tasks (the
+scheduler, republishes, download counts, failed logins' rows,
+webhooks, `disk::watch`, `daily::spawn`); the management listener
+last. So readyz answers only once the marks, the disks and the jobs
+are read, and says `listener_starting` while a serving listener binds.
+A stop sets `App::stopping` first (readyz is then 503, `stopping`),
+then closes the listeners, which answer what is in flight for 30
+seconds at most, and stops the jobs and the tasks.
+
+On both routers the health paths are outside the limit: a layer in
+front of it answers them on the serving listeners, and the management
+listener's limit lets its two routes by. Then come the limit,
+`disk::answered` and the reading off of refused bodies, and then the
+routes.
