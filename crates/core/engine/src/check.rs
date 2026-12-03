@@ -16,6 +16,11 @@
 //! The server's daily scrub is this check, of a share of the blobs'
 //! sha256 a day, read at most [`Options::rate`] bytes a second and
 //! resting while [`Options::pause`] says the server is busy.
+//!
+//! A blob read through and found damaged (other bytes, or unreadable)
+//! is marked so in its store ([`Store::mark_damaged`]), which then
+//! replaces it on the next write of its content; one found whole loses
+//! a mark it had.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -704,7 +709,7 @@ impl Engine {
 
 /// What is wrong with blob `d` in `store`, if anything: there, of
 /// `size` when one is named, and of its sha256 when `opt` takes it
-/// (read at `pace`, counted in `rep`).
+/// (read at `pace`, counted in `rep`; marked damaged or not after).
 fn blob(
     store: &Store,
     d: &Digest,
@@ -730,12 +735,21 @@ fn blob(
         return None;
     }
     rep.hashed += 1;
-    match pace.hash(&path) {
+    let damage = match pace.hash(&path) {
         Ok((got, n)) => {
             rep.hashed_bytes += n;
             (got != *d).then_some(Damage::Sha256)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Damage::Missing),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Damage::Missing),
         Err(_) => Some(Damage::Unreadable),
-    }
+    };
+    // Marked, for the next write of its content to replace it (a file
+    // of its length is taken as there): an upload of the same file, a
+    // proxy's fetch. Found whole (a copy put back), unmarked. A store
+    // the check cannot write to (a backup's, read only) keeps no mark.
+    let _ = match damage {
+        Some(_) => store.mark_damaged(d),
+        None => store.unmark(d),
+    };
+    damage
 }

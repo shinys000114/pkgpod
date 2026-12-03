@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pkgpod_engine::check::{Bad, CheckReport, Damage, Hash, Options};
+use pkgpod_engine::check::{Bad, CheckReport, Hash, Options};
 
 use crate::App;
 use crate::jobs::cleanup;
@@ -127,16 +127,10 @@ fn keep(app: &App, run: Run) -> Run {
     }
 }
 
-/// What to do of a blob a version names, found so.
-fn advice(d: Damage) -> &'static str {
-    match d {
-        Damage::Missing | Damage::Size { .. } => "upload it again, or copy it back from a backup",
-        // A file of the length expected is kept as it is.
-        Damage::Sha256 | Damage::Unreadable => {
-            "copy it back from a backup (an upload of the same file keeps the damaged copy)"
-        }
-    }
-}
+/// What to do of a blob a version names, found damaged or missing: an
+/// upload of the same file replaces a damaged one, which the check
+/// marked so ([`pkgpod_base::store::Store::mark_damaged`]).
+const ADVICE: &str = "upload it again, or copy it back from a backup";
 
 /// What a bad blob is, in words: "blob <sha256> on storage main is
 /// missing from the store".
@@ -224,7 +218,7 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
             continue;
         }
         versioned += 1;
-        let advice = advice(b.damage);
+        let advice = ADVICE;
         if versioned <= LOGGED {
             let mut uses: Vec<String> = b
                 .uses
@@ -550,6 +544,40 @@ mod tests {
             summary.starts_with("scrub found 1 problem(s): "),
             "{summary}"
         );
+    }
+
+    /// A blob a version names, changed in place with its length kept, is
+    /// told by the scrub (upload it again) and marked damaged: the same
+    /// file uploaded again replaces it, though a file of its length is
+    /// there, and the next check and scrub find it whole.
+    #[test]
+    fn scrub_a_damaged_blob_is_replaced_by_an_upload_of_the_same_file() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        hello(&app);
+        crate::auth::keys::set_setting(&app.db, "scrub_days", Some("1")).unwrap();
+        let r = app.engine.repo("hello").unwrap();
+        let store = r.store();
+        let sha = pkgpod_base::Digest::of(b"hello 1.0.0");
+        std::fs::write(store.path(&sha), "HELLO 1.0.0").unwrap();
+        let run = scrub(&app);
+        assert_eq!(run.outcome, Outcome::Problems, "{run:?}");
+        let told = audited(&app, "hello", "scrub");
+        let said = format!("blob {sha} on storage main does not have that sha256; named by hello");
+        assert!(told[0].contains(&said), "{told:?}");
+        assert!(told[0].ends_with("; upload it again, or copy it back from a backup"));
+        assert!(store.damaged(&sha));
+        // As an upload of it stores it: the version is the same.
+        let again = app.engine.change(&r, "test", |cx, e| {
+            let (sha, size) = cx.store.put_bytes(b"hello 1.0.0")?;
+            e.put("hello.txt", Entry::blob(sha, size, json!({})))?;
+            Ok("hello.txt".into())
+        });
+        assert!(again.unwrap().version.is_none());
+        assert_eq!(store.read(&sha).unwrap(), b"hello 1.0.0");
+        assert!(!store.damaged(&sha));
+        let check = app.engine.check(true).unwrap();
+        assert!(check.ok(), "{:?}", check.problems);
+        assert_eq!(scrub(&app).outcome, Outcome::Ok);
     }
 
     /// A storage offline is skipped and said so in the scrub's run; with

@@ -6,6 +6,12 @@
 //! Blobs arrive through a temporary file in `<root>/tmp` (same file
 //! system), are hashed on the way in and renamed into place, so a blob
 //! is either complete or absent.
+//!
+//! A blob stored again is taken as there when a file of its length is:
+//! its bytes are not read again. One found damaged in place (a check
+//! that read it through) is marked so beside it, `<sha256>.damaged`
+//! ([`Store::mark_damaged`]): the next write of its content replaces it
+//! and drops the mark.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -64,6 +70,41 @@ impl Store {
         self.path(d).is_file()
     }
 
+    /// Where blob `d`'s mark of damage is, beside it.
+    fn mark_path(&self, d: &Digest) -> PathBuf {
+        let h = d.hex();
+        self.root.join(&h[..2]).join(format!("{h}.damaged"))
+    }
+
+    /// Marks blob `d` damaged: its bytes are not of its sha256, or could
+    /// not be read. The next write of its content replaces the file,
+    /// though one of its length is there, and drops the mark.
+    pub fn mark_damaged(&self, d: &Digest) -> Result<()> {
+        let p = self.mark_path(d);
+        fs::write(&p, b"").map_err(|e| Error::io(&p, e))
+    }
+
+    /// Whether blob `d` is marked damaged ([`Store::mark_damaged`]).
+    pub fn damaged(&self, d: &Digest) -> bool {
+        self.mark_path(d).exists()
+    }
+
+    /// Drops blob `d`'s mark of damage, if it has one: found whole (a
+    /// copy put back), or written again.
+    pub fn unmark(&self, d: &Digest) -> Result<()> {
+        let p = self.mark_path(d);
+        match fs::remove_file(&p) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io(&p, e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether blob `d` is there whole as far as the store tells without
+    /// reading it: a file of length `len` ([`whole`]) not marked damaged.
+    fn there(&self, d: &Digest, len: u64) -> bool {
+        whole(&self.path(d), len) && !self.damaged(d)
+    }
+
     /// Whether the store has `d`; if so, its time is set to now, so
     /// garbage collection's grace period covers it until it is named by a
     /// version (an old blob nothing names any more, found here and about
@@ -108,7 +149,7 @@ impl Store {
             )));
         }
         let to = self.path(&d);
-        if whole(&to, inc.len) {
+        if self.there(&d, inc.len) {
             touch(&to);
             return Ok((d, inc.len));
         }
@@ -124,12 +165,13 @@ impl Store {
             .map_err(|e| Error::io(inc.file.path(), e))?;
         inc.file.persist(&to).map_err(|e| Error::io(&to, e.error))?;
         sync_dir(dir);
+        self.unmark(&d)?;
         Ok((d, inc.len))
     }
 
     pub fn put_bytes(&self, data: &[u8]) -> Result<(Digest, u64)> {
         let d = Digest::of(data);
-        if whole(&self.path(&d), data.len() as u64) {
+        if self.there(&d, data.len() as u64) {
             touch(&self.path(&d));
             return Ok((d, data.len() as u64));
         }
@@ -169,7 +211,7 @@ impl Store {
         drop(f);
         let d = Digest(h.finalize().into());
         let to = self.path(&d);
-        if whole(&to, len) {
+        if self.there(&d, len) {
             touch(&to);
             let _ = fs::remove_file(src);
             return Ok((d, len));
@@ -197,6 +239,7 @@ impl Store {
             return Ok((d2, n));
         }
         sync_dir(dir);
+        self.unmark(&d)?;
         Ok((d, len))
     }
 
@@ -205,15 +248,17 @@ impl Store {
         fs::read(&p).map_err(|e| Error::io(&p, e))
     }
 
+    /// Removes blob `d`, and its mark of damage.
     pub fn remove(&self, d: &Digest) -> Result<()> {
         let p = self.path(d);
         match fs::remove_file(&p) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io(&p, e)),
-            _ => Ok(()),
+            _ => self.unmark(d),
         }
     }
 
-    /// Every blob in the store with its modification time.
+    /// Every blob in the store with its modification time (marks of
+    /// damage are none).
     pub fn list(&self) -> Result<Vec<(Digest, SystemTime)>> {
         let mut out = Vec::new();
         let rd = match fs::read_dir(&self.root) {
@@ -347,6 +392,60 @@ mod tests {
         s.put_owned(&src).unwrap();
         assert_eq!(s.read(&d).unwrap(), b"whole");
         assert!(!src.exists());
+    }
+
+    #[test]
+    fn a_blob_marked_damaged_is_replaced_when_stored_again() {
+        // Changed in place, its length kept: a file of its length is
+        // taken as there, until a check marks it damaged; then each way
+        // in writes it anew, and drops the mark.
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path().join("store"));
+        let (d, _) = s.put_bytes(b"whole").unwrap();
+        let damage = |s: &Store| fs::write(s.path(&d), b"WHOLE").unwrap();
+        damage(&s);
+        s.put_bytes(b"whole").unwrap();
+        assert_eq!(s.read(&d).unwrap(), b"WHOLE", "not read again");
+        let src = dir.path().join("staged");
+        type Put = Box<dyn Fn(&Store)>;
+        let staged = src.clone();
+        let ways: [(&str, Put); 3] = [
+            (
+                "bytes",
+                Box::new(|s| assert_eq!(s.put_bytes(b"whole").unwrap().1, 5)),
+            ),
+            (
+                "reader",
+                Box::new(|s| assert_eq!(s.put_reader(&b"whole"[..]).unwrap().1, 5)),
+            ),
+            (
+                "owned",
+                Box::new(move |s| {
+                    fs::write(&staged, b"whole").unwrap();
+                    s.put_owned(&staged).unwrap();
+                }),
+            ),
+        ];
+        for (way, put) in ways {
+            damage(&s);
+            s.mark_damaged(&d).unwrap();
+            assert!(s.damaged(&d), "{way}");
+            put(&s);
+            assert_eq!(s.read(&d).unwrap(), b"whole", "{way}");
+            assert!(!s.damaged(&d), "{way}");
+        }
+        assert!(!src.exists());
+        // The mark is no blob, and goes with its blob.
+        s.mark_damaged(&d).unwrap();
+        assert_eq!(s.list().unwrap().len(), 1);
+        s.remove(&d).unwrap();
+        assert!(!s.damaged(&d));
+        assert!(
+            fs::read_dir(s.path(&d).parent().unwrap())
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

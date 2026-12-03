@@ -506,7 +506,7 @@ fn blob_file(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 
 /// `admin check` names what each blob damaged or missing affects: the
 /// versions that name it, the current one and the labelled ones said
-/// so, and where in them.
+/// so, and where in them. An upload of the same file mends each.
 #[test]
 fn scrub_admin_check_names_what_a_bad_blob_affects() {
     let s = Server::start();
@@ -533,17 +533,20 @@ fn scrub_admin_check_names_what_a_bad_blob_affects() {
     );
     assert!(out.contains(&changed), "{out}");
     assert!(out.contains("2 problem(s) found"), "{out}");
-    // A file missing comes back uploaded again; one changed in place,
-    // copied back.
+    // Each comes back uploaded again: the one changed in place too,
+    // though a file of its length is there, as the check marked it
+    // damaged.
     s.upload_text("hello", "hello.txt", "hello 1.0.0");
     let (ok, out) = s.admin(&["check", "--deep"]);
     assert!(
         !ok && !out.contains(&gone) && out.contains(&changed),
         "{out}"
     );
-    std::fs::write(blob_file(&main, "acme 1.0.0"), "acme 1.0.0").unwrap();
+    s.upload_text("hello", "acme.txt", "acme 1.0.0");
     let (ok, out) = s.admin(&["check", "--deep"]);
     assert!(ok && out.ends_with("ok\n"), "{out}");
+    let damaged = blob_file(&main, "acme 1.0.0").with_extension("damaged");
+    assert!(!damaged.exists(), "its mark kept");
 }
 
 /// `admin check`, `export` and `backup` read the storages' marks first,

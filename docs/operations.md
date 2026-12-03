@@ -1036,10 +1036,13 @@ A file found damaged or missing:
   every version that names it (the current one, the labelled ones and
   the twenty newest others), its labels and paths; the scrub's run is
   `problems` and a `server` event goes to webhooks (once a day). Upload
-  a missing file again, or copy it back from a backup into
-  `store/<first two hex digits>/<sha256>` of its storage. A file of the
-  right length with other bytes is only replaced by a copy: an upload
-  of the same file keeps the damaged one. `pkgpod admin check` lists
+  the file again, or copy it back from a backup into
+  `store/<first two hex digits>/<sha256>` of its storage. A file found
+  with other bytes, or unreadable, is marked so beside it
+  (`<sha256>.damaged`): the next upload of the same file, or a proxy's
+  fetch of it, replaces it though it has the right length (one stored
+  again is otherwise taken as there unread) and drops the mark; `admin
+  check --deep` marks what it finds so too. `pkgpod admin check` lists
   them all.
 
 A file found missing that nothing names any more (a version pruned

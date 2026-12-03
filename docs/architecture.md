@@ -247,7 +247,11 @@ kind.
 **Blobs** are files in a storage's content store, named by their
 sha256 (`pkgpod_base::store::Store`). A blob arrives through a
 temporary file in `store/tmp`, is hashed on the way in and renamed into
-place, so it is either complete or absent. Blobs never change.
+place, so it is either complete or absent. Blobs never change. One
+stored again is taken as there, unread, where a file of its length is,
+unless a check that read it through found it damaged and marked it
+(`<sha256>.damaged` beside it): then it is written anew and the mark
+dropped.
 
 A hosted repository's content is a **state tree**
 (`pkgpod_engine::tree`): directories stored as content-addressed
@@ -897,8 +901,9 @@ storage's mark, read only (`check::Options::marks`,
 `Engine::marks_lost`): one whose mark went since the server started
 is skipped and told, and nothing is forgotten there. A bad blob only
 proxies' caches name is forgotten with them
-(`Engine::cache_forget_blob`): its rows, and its file first, since a
-store keeps a file of the length it expects as it finds it. One a
-version names is never moved or removed, only told: log, an audit row
-on each repository naming it, the `server` webhook event, and its run
-(`runs.scrub`) kept `problems`.
+(`Engine::cache_forget_blob`): its rows, and its file. One a version
+names is never moved or removed, only told: log, an audit row on each
+repository naming it, the `server` webhook event, and its run
+(`runs.scrub`) kept `problems`. The check marks a blob it read
+through and found damaged (`Store::mark_damaged`), so that the next
+write of its content (an upload, a proxy's fetch) replaces it.
