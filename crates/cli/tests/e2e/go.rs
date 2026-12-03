@@ -487,7 +487,8 @@ fn go_group_answers_404_inside_a_hosted_module_and_403_to_kept_ones() {
 /// hosted member's module (`go get example.com/acme/tool/sub@latest`)
 /// and builds with it: the group's 404 for the package's path as a
 /// module sends go on to the module. The proxy member's upstream is
-/// asked nothing.
+/// asked nothing of the module or inside it, only of the paths above
+/// it, which go asks as modules too and the hosted member has none of.
 #[test]
 fn go_group_gets_a_package_inside_a_hosted_module_with_go() {
     if !have("go") || !have("git") {
@@ -528,5 +529,60 @@ fn go_group_gets_a_package_inside_a_hosted_module_with_go() {
     assert!(gomod.contains("example.com/acme/tool v1.0.0"), "{gomod}");
     let (ok, out) = go(&home, &app, &reg, &["run", "."]);
     assert!(ok && out.contains("sub v1.0.0"), "{out}");
-    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+    let asked = log.lock().unwrap().clone();
+    let above = |p: &String| {
+        ["/example.com/@", "/example.com/acme/@"]
+            .iter()
+            .any(|a| p.starts_with(a))
+    };
+    assert!(asked.iter().all(above), "{asked:?}");
+}
+
+/// A hosted member has a module where it has the module's version
+/// directory, not where its tree has a directory on the way to one: a
+/// hosted module example.com/acme/tool/sub leaves its parent
+/// example.com/acme/tool, a public module, to the proxy member's
+/// upstream, and the nested one is still the hosted member's.
+#[test]
+fn go_group_gets_a_parent_module_of_a_hosted_one_from_the_proxy() {
+    if !have("git") {
+        return;
+    }
+    let s = Server::start();
+    let (port, log) = stub_upstream_log(
+        0,
+        vec![(
+            "/example.com/acme/tool/@v/list".into(),
+            b"v1.2.0\n".to_vec(),
+        )],
+    );
+    let up = format!("gp -f go -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public");
+    repos(
+        &s,
+        &[
+            "gh -f go -s visibility=public",
+            &up,
+            "gg -f go -k group -s members=gh,gp -s visibility=public",
+        ],
+    );
+    let w = token(&s, "w", "gh", true);
+    let src = s.dir.path().join("src");
+    let sub = "example.com/acme/tool/sub";
+    let zip = go_module_zip(&src, sub, "v1.0.0", sub);
+    answered(201, put_as(&s, "/gh/upload", &w, zip));
+    let get = |p: &str| get(&s.url(p), None);
+    assert_eq!(
+        get("/gg/example.com/acme/tool/@v/list"),
+        (200, "v1.2.0\n".into())
+    );
+    let asked = log.lock().unwrap().clone();
+    assert!(
+        asked.iter().all(|p| p == "/example.com/acme/tool/@v/list") && !asked.is_empty(),
+        "{asked:?}"
+    );
+    assert_eq!(
+        get("/gg/example.com/acme/tool/sub/@v/list"),
+        (200, "v1.0.0\n".into())
+    );
+    assert_eq!(*log.lock().unwrap(), asked, "the upstream asked of sub");
 }

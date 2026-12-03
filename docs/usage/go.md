@@ -195,6 +195,10 @@ then `example.com/acme/tool`, ...), and stops at a 403 though a shorter
 one is the module, so the group answers `example.com/acme/tool/sub` 404,
 held or reserved, and still asks no proxy for it. `go get
 example.com/acme/tool/sub@latest` then finds `example.com/acme/tool`.
+A hosted member has a module where it has the module's versions: a
+path above one (`example.com/acme` of `example.com/acme/tool`) is no
+module of it, and goes on to the proxies, so a public module whose
+path holds a hosted one comes from them.
 
 | Setting | Default | |
 |---------|---------|-|

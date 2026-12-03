@@ -138,6 +138,14 @@ impl GroupRules for Rules {
             .collect()
     }
 
+    /// A module is its version directory, `<module>/@v`: a hosted
+    /// member whose tree has `example.com/acme/tool/sub` has no module
+    /// `example.com/acme/tool`, which the group then takes from a later
+    /// member (a proxy's upstream).
+    fn name_file(&self, key: &str) -> Option<String> {
+        Some(format!("{}/@v", crate::escape(key)))
+    }
+
     /// 403: go goes on to the next entry of a GOPROXY list (`,direct`)
     /// on 404 and 410 alone, so a name the group keeps or blocks is not
     /// looked up elsewhere (but a path inside a module a hosted member

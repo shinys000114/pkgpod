@@ -428,10 +428,12 @@ pub trait GroupRules: Send + Sync {
     fn publish(&self, _group: &str, _base: &str) -> Option<String> {
         None
     }
-    /// The file whose being in a hosted member's tree says that it has
-    /// the package at state-tree directory `key`, where the directory
-    /// alone does not say it (maven's metadata: `com/acme` may be only
-    /// the way to `com.acme.tools:x`). `None`: the directory says it.
+    /// The file, or directory, whose being in a hosted member's tree
+    /// says that it has the package at state-tree directory `key`, where
+    /// the directory alone does not say it (maven's metadata: `com/acme`
+    /// may be only the way to `com.acme.tools:x`; go's `<module>/@v`:
+    /// `example.com/acme/tool` may be only the way to the module
+    /// `example.com/acme/tool/sub`). `None`: the directory says it.
     fn name_file(&self, _key: &str) -> Option<String> {
         None
     }

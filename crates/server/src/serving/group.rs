@@ -198,19 +198,22 @@ pub(crate) fn members_words(shown: &[String], hidden: usize) -> String {
     }
 }
 
-/// Whether a member has state-tree directory `key`.
+/// Whether a member has the package at state-tree directory `key`.
 fn has(app: &App, m: &Served, key: &str) -> bool {
     if m.repo.kind == Kind::Mirror {
         return m.repo.tree_dir().join(key).is_dir();
     }
-    // Where the directory alone does not say it, the file its format's
-    // rules name does (Maven's metadata: com/acme/tools may be only the
-    // way to com.acme.tools:x).
+    // Where the directory alone does not say it, the file or directory
+    // its format's rules name does (Maven's metadata: com/acme/tools may
+    // be only the way to com.acme.tools:x; go's <module>/@v: a module's
+    // path may be only the way to a module nested in it).
     if let Some(file) = rules(&m.repo.format).and_then(|x| x.name_file(key)) {
         return m.current.as_ref().is_some_and(|v| {
             matches!(
                 app.engine.objects().resolve(&v.served(), &file),
-                Ok(Some(pkgpod_engine::Entry::Blob { .. }))
+                Ok(Some(
+                    pkgpod_engine::Entry::Blob { .. } | pkgpod_engine::Entry::Dir { .. }
+                ))
             )
         });
     }
