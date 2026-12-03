@@ -82,6 +82,12 @@ pub struct Options<'a> {
     /// Asked before each blob and as one is read: while it says so, the
     /// check rests ([`REST`] at a time) before it goes on.
     pub pause: &'a dyn Fn() -> bool,
+    /// Whether each storage online is looked at for its mark too (read
+    /// only: what the engine found as it started stays): one without
+    /// it, its disk gone since, is skipped as one offline and listed in
+    /// [`CheckReport::lost`]. Not for an engine on copies of the
+    /// storages, which hold no mark (a backup's).
+    pub marks: bool,
 }
 
 /// A check that never rests.
@@ -95,6 +101,7 @@ impl Options<'_> {
             hash: if deep { Hash::All } else { Hash::None },
             rate: 0,
             pause: &NEVER,
+            marks: false,
         }
     }
 }
@@ -118,6 +125,9 @@ pub struct CheckReport {
     pub rested: Duration,
     /// The storages found offline, skipped.
     pub offline: Vec<Offline>,
+    /// The storages online whose directories hold their marks no more
+    /// ([`Options::marks`]), skipped too.
+    pub lost: Vec<Offline>,
     /// The first problems found (at most 200).
     pub problems: Vec<String>,
     /// How many problems there are.
@@ -382,7 +392,12 @@ impl Engine {
             }
         };
         rep.offline = self.offline_storages()?;
-        let offline: HashSet<String> = rep.offline.iter().map(|o| o.storage.clone()).collect();
+        if opt.marks {
+            rep.lost = self.marks_lost()?;
+        }
+        let offline: HashSet<String> = (rep.offline.iter().chain(&rep.lost))
+            .map(|o| o.storage.clone())
+            .collect();
         // Objects walked, by storage: a directory shared by repositories
         // on two storages is one object, but its blobs are in each.
         let mut seen: HashMap<String, HashSet<Digest>> = HashMap::new();
@@ -475,6 +490,38 @@ impl Engine {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        self.offline_of(off)
+    }
+
+    /// The storages online, as the engine found them as it started,
+    /// whose directories hold their marks no more (a disk gone since),
+    /// by name, with why; read only.
+    pub fn marks_lost(&self) -> Result<Vec<Offline>> {
+        let rows: Vec<(String, std::path::PathBuf, String)> = self.db().read(|c| {
+            let mut st = c.prepare("SELECT name, path, id FROM storages ORDER BY name")?;
+            st.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    std::path::PathBuf::from(r.get::<_, String>(1)?),
+                    r.get(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        let mut lost = BTreeMap::new();
+        for (name, path, id) in rows {
+            if self.offline(&name).is_some() {
+                continue;
+            }
+            if let Some(why) = crate::storage::problem(&path, &id) {
+                lost.insert(name, why);
+            }
+        }
+        self.offline_of(lost)
+    }
+
+    /// `off` (storage: why) as [`Offline`] entries.
+    fn offline_of(&self, off: BTreeMap<String, String>) -> Result<Vec<Offline>> {
         if off.is_empty() {
             return Ok(Vec::new());
         }

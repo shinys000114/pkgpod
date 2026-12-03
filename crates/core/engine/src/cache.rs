@@ -623,7 +623,9 @@ impl Engine {
     /// With `remove` (no version names the blob), its file goes first: a
     /// fetch keeps a file of the length it expects as it finds it, and
     /// a row of it written meanwhile would name no file. The rows
-    /// forgotten: their repository and path.
+    /// forgotten: their repository and path. Refused, nothing done, when
+    /// the storage is offline or its directory holds its mark no more
+    /// (its disk gone: every blob of it would seem missing).
     pub fn cache_forget_blob(
         &self,
         storage: &str,
@@ -631,6 +633,16 @@ impl Engine {
         remove: bool,
     ) -> Result<Vec<(String, String)>> {
         self.storage_writable(storage)?;
+        if let Some(lost) = self
+            .marks_lost()?
+            .into_iter()
+            .find(|o| o.storage == storage)
+        {
+            return Err(Error::Offline(format!(
+                "storage {storage}'s directory holds its mark no more: {}",
+                lost.why
+            )));
+        }
         if remove {
             let at = self.storages()?.into_iter().find(|(n, _)| n == storage);
             if let Some((_, path)) = at {

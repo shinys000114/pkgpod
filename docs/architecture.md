@@ -892,9 +892,13 @@ The scrub is the same check (`Engine::check_with`) of a share of the
 blobs' sha256 a day: those whose sha256's first byte falls in day
 `d mod scrub_days`'s share of the 256 (`check::Hash`), every blob's
 presence and size each day, reading at most 50 MiB/s and resting a
-second at a time while `App::busy` says so. A bad blob only proxies'
-caches name is forgotten with them (`Engine::cache_forget_blob`): its
-rows, and its file first, since a store keeps a file of the length it
-expects as it finds it. One a version names is never moved or removed,
-only told: log, audit rows on each repository naming it, the `server`
-webhook event, and its run (`runs.scrub`) kept `problems`.
+second at a time while `App::busy` says so. It also reads each online
+storage's mark, read only (`check::Options::marks`,
+`Engine::marks_lost`): one whose mark went since the server started
+is skipped and told, and nothing is forgotten there. A bad blob only
+proxies' caches name is forgotten with them
+(`Engine::cache_forget_blob`): its rows, and its file first, since a
+store keeps a file of the length it expects as it finds it. One a
+version names is never moved or removed, only told: log, an audit row
+on each repository naming it, the `server` webhook event, and its run
+(`runs.scrub`) kept `problems`.

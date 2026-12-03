@@ -86,6 +86,7 @@ pub fn scrub(app: &App) -> Run {
         hash,
         rate: SCRUB_RATE,
         pause: &busy,
+        marks: true,
     };
     let got =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.engine.check_with(&opt)));
@@ -148,21 +149,61 @@ fn blob_said(b: &Bad) -> String {
     )
 }
 
+/// Bad blobs a scrub logs an error line of each; the rest are counted.
+const LOGGED: usize = 20;
+
+/// What a repository's audit row of a scrub lists at most.
+const LISTED: usize = 3;
+
+/// `items`, the first [`LISTED`] of them, joined by `sep`, and how many
+/// more there are.
+fn listed(items: &[String], sep: &str) -> String {
+    let mut said = items[..items.len().min(LISTED)].join(sep);
+    if items.len() > LISTED {
+        said += &format!("{sep}and {} more", items.len() - LISTED);
+    }
+    said
+}
+
 /// Acts on what the scrub `rep` found and counts it into `run`: a bad
 /// blob only proxies' caches name forgotten, file and rows (logged, an
 /// audit row on each proxy); one a version names told (logged as an
 /// error, an audit row on each repository naming it, and a `server`
-/// event). The run is `problems` when anything is left wrong.
+/// event); one nothing names now (a version pruned meanwhile) left to
+/// the collection. Nothing is done on a storage whose directory holds
+/// its mark no more, found before or after the check (its disk gone:
+/// every blob would seem missing); that is told instead. The run is
+/// `problems` when anything is left wrong.
 fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
+    let mut lost = rep.lost.clone();
+    match app.engine.marks_lost() {
+        Ok(now) => {
+            for o in now {
+                if !lost.iter().any(|l| l.storage == o.storage) {
+                    lost.push(o);
+                }
+            }
+        }
+        Err(e) => tracing::warn!("scrub: the storages' marks not read again: {e}"),
+    }
+    let gone: BTreeSet<&str> = lost.iter().map(|o| o.storage.as_str()).collect();
     let mut forgotten = 0u64;
-    let mut fixed = 0usize;
-    let mut versioned = 0u64;
-    // The repositories whose versions name a bad blob.
-    let mut named: BTreeSet<&str> = BTreeSet::new();
+    // Bad blobs nothing is left to do of: forgotten, or named by nothing.
+    let mut settled = 0usize;
+    let mut versioned = 0usize;
+    // By repository: the cache rows forgotten there, the blobs told.
+    let mut cached: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut told: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for b in &rep.bad {
+        if gone.contains(b.storage.as_str()) {
+            continue;
+        }
+        if b.uses.is_empty() && b.more == 0 {
+            settled += 1;
+            continue;
+        }
         let said = blob_said(b);
-        let cached = b.uses.iter().any(|u| u.version.is_none());
-        if cached {
+        if b.uses.iter().any(|u| u.version.is_none()) {
             match app
                 .engine
                 .cache_forget_blob(&b.storage, &b.sha256, !b.versioned())
@@ -170,20 +211,10 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
                 Ok(rows) => {
                     forgotten += rows.len() as u64;
                     if !b.versioned() {
-                        fixed += 1;
+                        settled += 1;
                     }
-                    let mut by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-                    for (repo, path) in &rows {
-                        by.entry(repo).or_default().push(path);
-                    }
-                    for (repo, paths) in by {
-                        let detail = format!(
-                            "{said}: {} cache row(s) forgotten, fetched again when next asked: {}",
-                            paths.len(),
-                            paths.join(", ")
-                        );
-                        tracing::warn!("scrub: {repo}: {detail}");
-                        app.auth.audit(ACTOR, "scrub", repo, &detail);
+                    for (repo, path) in rows {
+                        cached.entry(repo).or_default().push(path);
                     }
                 }
                 Err(e) => tracing::warn!("scrub: {said}: its cache rows not forgotten: {e}"),
@@ -194,16 +225,18 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
         }
         versioned += 1;
         let advice = advice(b.damage);
-        let mut uses: Vec<String> = b
-            .uses
-            .iter()
-            .filter(|u| u.version.is_some())
-            .map(|u| u.said())
-            .collect();
-        if b.more > 0 {
-            uses.push(format!("{} more versions", b.more));
+        if versioned <= LOGGED {
+            let mut uses: Vec<String> = b
+                .uses
+                .iter()
+                .filter(|u| u.version.is_some())
+                .map(|u| u.said())
+                .collect();
+            if b.more > 0 {
+                uses.push(format!("{} more versions", b.more));
+            }
+            tracing::error!("scrub: {said}; named by {}; {advice}", uses.join("; "));
         }
-        tracing::error!("scrub: {said}; named by {}; {advice}", uses.join("; "));
         let repos: BTreeSet<&str> = b
             .uses
             .iter()
@@ -217,12 +250,45 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
                 .filter(|u| u.repo == repo && u.version.is_some())
                 .map(|u| u.said())
                 .collect();
-            let detail = format!("{said}; named by {}; {advice}", theirs.join("; "));
-            app.auth.audit(ACTOR, "scrub", repo, &detail);
-            named.insert(repo);
+            let it = format!("{said}; named by {}; {advice}", theirs.join("; "));
+            told.entry(repo.to_string()).or_default().push(it);
         }
     }
-    let left = rep.total.saturating_sub(fixed);
+    if versioned > LOGGED {
+        tracing::error!(
+            "scrub: and {} more blobs versions name damaged or missing",
+            versioned - LOGGED
+        );
+    }
+    // One audit row a repository a run.
+    for (repo, mut paths) in cached {
+        paths.sort();
+        let detail = format!(
+            "{} cache row(s) of blobs damaged or missing forgotten, fetched again when next asked: {}",
+            paths.len(),
+            listed(&paths, ", ")
+        );
+        tracing::warn!("scrub: {repo}: {detail}");
+        app.auth.audit(ACTOR, "scrub", &repo, &detail);
+    }
+    for (repo, blobs) in &told {
+        let detail = format!(
+            "{} blob(s) damaged or missing: {}",
+            blobs.len(),
+            listed(blobs, ". ")
+        );
+        app.auth.audit(ACTOR, "scrub", repo, &detail);
+    }
+    for o in &lost {
+        tracing::error!(
+            "scrub: storage {} ({}): its directory holds its mark no more ({}), not checked: {}",
+            o.storage,
+            o.path.display(),
+            o.why,
+            o.remedy
+        );
+    }
+    let left = rep.total.saturating_sub(settled) + lost.len();
     let mut detail = format!(
         "{} blobs checked, {} read through for their sha256 ({})",
         rep.blobs,
@@ -238,10 +304,16 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
     }
     if left > 0 {
         detail += &format!("; {left} problems left");
-        if !named.is_empty() {
-            let repos: Vec<&str> = named.into_iter().collect();
+        if !told.is_empty() {
+            let repos: Vec<&str> = told.keys().map(String::as_str).collect();
             detail += &format!(" (blobs named by {})", repos.join(", "));
         }
+    }
+    for o in &lost {
+        detail += &format!(
+            "; storage {} holds its mark no more ({}), not checked",
+            o.storage, o.why
+        );
     }
     for o in &rep.offline {
         detail += &format!("; storage {} offline ({}), not checked", o.storage, o.why);
@@ -258,9 +330,10 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
         .count("bytes", rep.hashed_bytes)
         .count("problems", rep.total as u64)
         .count("bad", rep.bad_total as u64)
-        .count("versioned", versioned)
+        .count("versioned", versioned as u64)
         .count("forgotten", forgotten)
         .count("offline", rep.offline.len() as u64)
+        .count("lost", lost.len() as u64)
         .count("rested", rep.rested.as_secs());
     if left > 0 {
         tracing::error!("scrub: {}", run.detail);
@@ -456,13 +529,14 @@ mod tests {
                 .is_none()
         );
         assert!(!store.has(&acme));
+        // One audit row a repository.
         let up = audited(&app, "up", "scrub");
-        assert_eq!(up.len(), 2, "{up:?}");
-        assert!(up.iter().any(|d| d.contains(&format!("blob {acme} on storage main does not have that sha256: 1 cache row(s) forgotten, fetched again when next asked: pkgs/acme.txt"))), "{up:?}");
+        let forgot = "2 cache row(s) of blobs damaged or missing forgotten, fetched again when next asked: pkgs/acme.txt, pkgs/hello.txt";
+        assert_eq!(up, [forgot], "{up:?}");
         // The version's: told.
         let told = audited(&app, "hello", "scrub");
         let want = format!(
-            "blob {hello} on storage main is missing from the store; named by hello version 2 (current; labels prod): hello.txt; upload it again, or copy it back from a backup"
+            "1 blob(s) damaged or missing: blob {hello} on storage main is missing from the store; named by hello version 2 (current; labels prod): hello.txt; upload it again, or copy it back from a backup"
         );
         assert_eq!(told, [want], "{told:?}");
         let sent = webhooks::deliveries(&app, "all", 10).unwrap();
@@ -507,5 +581,68 @@ mod tests {
             run.detail.ends_with("; storage hdd offline (its directory is empty, without its mark (not mounted?)), not checked"),
             "{run:?}"
         );
+    }
+
+    /// A storage's disk gone while the server runs (it found the storage
+    /// online as it started): the scrub does nothing there, a pinned
+    /// cache row of it kept, and tells that its directory holds its mark
+    /// no more rather than every blob missing.
+    #[test]
+    fn scrub_does_nothing_on_a_storage_whose_mark_is_gone() {
+        use pkgpod_engine::cache::{CacheKind, CacheRow};
+        let (d, app) = crate::serving::proxy::tests::app();
+        let hdd = d.path().join("hdd");
+        app.engine.set_storage("hdd", &hdd, false).unwrap();
+        let n = pkgpod_engine::NewRepo {
+            name: "up".into(),
+            format: "files".into(),
+            kind: pkgpod_engine::Kind::Proxy,
+            storage: Some("hdd".into()),
+            settings: json!({"upstream": "http://127.0.0.1:9/"}),
+        };
+        app.engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        let store = app.engine.repo("up").unwrap().store();
+        let (sha, size) = store.put_bytes(b"hello 1.0.0").unwrap();
+        let row = CacheRow {
+            path: "pkgs/hello.txt".into(),
+            kind: CacheKind::File,
+            sha256: Some(sha),
+            size,
+            content_type: String::new(),
+            etag: String::new(),
+            last_modified: String::new(),
+            fetched: 1,
+            used: 1,
+            pinned: false,
+            name: String::new(),
+            version: String::new(),
+        };
+        app.engine.cache_put("up", &row).unwrap();
+        let pin = ["pkgs/hello.txt".to_string()];
+        assert_eq!(app.engine.cache_pin("up", &pin, true).unwrap(), 1);
+        hook_all(&app);
+        std::fs::rename(&hdd, d.path().join("hdd.away")).unwrap();
+        std::fs::create_dir(&hdd).unwrap();
+        let run = scrub(&app);
+        assert_eq!(run.outcome, Outcome::Problems, "{run:?}");
+        assert_eq!((run.counts["lost"], run.counts["bad"]), (1, 0), "{run:?}");
+        let said = "; storage hdd holds its mark no more (its directory is empty, without its mark (not mounted?)), not checked";
+        assert!(run.detail.contains(said), "{run:?}");
+        let kept = app.engine.cache_get("up", "pkgs/hello.txt").unwrap();
+        assert!(kept.is_some_and(|r| r.pinned));
+        assert!(audited(&app, "up", "scrub").is_empty());
+        // Nor is a blob of it forgotten when asked.
+        let e = app.engine.cache_forget_blob("hdd", &sha, true).unwrap_err();
+        assert!(e.to_string().contains("holds its mark no more"), "{e}");
+        assert!(
+            app.engine
+                .cache_get("up", "pkgs/hello.txt")
+                .unwrap()
+                .is_some()
+        );
+        let sent = webhooks::deliveries(&app, "all", 10).unwrap();
+        assert_eq!(sent[0]["payload"]["subject"], "scrub", "{sent:?}");
     }
 }

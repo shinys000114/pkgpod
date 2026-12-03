@@ -2551,7 +2551,8 @@ fn scrub_share_reads_each_blob_once_over_its_days() {
 }
 
 /// A storage found offline is skipped and said so: its repositories
-/// are not checked, none of its blobs is missing.
+/// are not checked, none of its blobs is missing. One whose mark went
+/// since is found so when asked.
 #[test]
 fn scrub_an_offline_storage_is_skipped_and_said() {
     let (d, e) = engine();
@@ -2563,9 +2564,22 @@ fn scrub_an_offline_storage_is_skipped_and_said() {
     upload(&e, "acme", "f/acme_1", "acme 1.0.0");
     std::fs::rename(&hdd, d.path().join("hdd.away")).unwrap();
     std::fs::create_dir(&hdd).unwrap();
-    // Not read yet: every blob of it missing.
+    // Not read yet: every blob of it missing; unless the marks are
+    // looked at too, which finds it lost (and leaves it online).
     let rep = e.check(false).unwrap();
     assert!(!rep.ok() && rep.offline.is_empty(), "{rep:?}");
+    let marks = pkgpod_engine::check::Options {
+        marks: true,
+        ..pkgpod_engine::check::Options::deep(false)
+    };
+    let rep = e.check_with(&marks).unwrap();
+    assert!(rep.ok() && rep.offline.is_empty(), "{rep:?}");
+    assert_eq!(rep.lost.len(), 1, "{rep:?}");
+    assert_eq!(
+        (rep.lost[0].storage.as_str(), rep.lost[0].repos),
+        ("hdd", 1)
+    );
+    assert_eq!(e.offline("hdd"), None);
     e.check_storages().unwrap();
     let rep = e.check(true).unwrap();
     assert!(rep.ok(), "{:?}", rep.problems);
@@ -2640,6 +2654,7 @@ fn scrub_hashes_its_share_at_its_rate_and_rests_while_told() {
         hash: share(mine),
         rate: 4000,
         pause: &pause,
+        marks: false,
     };
     let t = std::time::Instant::now();
     let rep = e.check_with(&opt).unwrap();

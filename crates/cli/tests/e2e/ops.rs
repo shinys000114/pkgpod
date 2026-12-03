@@ -533,6 +533,17 @@ fn scrub_admin_check_names_what_a_bad_blob_affects() {
     );
     assert!(out.contains(&changed), "{out}");
     assert!(out.contains("2 problem(s) found"), "{out}");
+    // A file missing comes back uploaded again; one changed in place,
+    // copied back.
+    s.upload_text("hello", "hello.txt", "hello 1.0.0");
+    let (ok, out) = s.admin(&["check", "--deep"]);
+    assert!(
+        !ok && !out.contains(&gone) && out.contains(&changed),
+        "{out}"
+    );
+    std::fs::write(blob_file(&main, "acme 1.0.0"), "acme 1.0.0").unwrap();
+    let (ok, out) = s.admin(&["check", "--deep"]);
+    assert!(ok && out.ends_with("ok\n"), "{out}");
 }
 
 /// `admin check`, `export` and `backup` read the storages' marks first,
