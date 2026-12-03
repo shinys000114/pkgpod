@@ -35,11 +35,10 @@
 //! keys/ rsa/                the signing keys' files, as in the data directory
 //! storages.json             [{name, path}]
 //! repos/<name>/repo.json    format, kind, storage, settings, created,
-//!                           whether its address is trusted, its
-//!                           upstream generation, current version, its
-//!                           labels (protected or not), the origins and
-//!                           kinds of its upstream secrets (not their
-//!                           values)
+//!                           its upstream generation, current version,
+//!                           its labels (protected or not), the origins
+//!                           and kinds of its upstream secrets (not
+//!                           their values)
 //! repos/<name>/tree.jsonl   a line per entry of the current state tree
 //! repos/<name>/cache.jsonl  a proxy's cache, a line per row (with the
 //!                           fetch it came from: seq, gen)
@@ -423,7 +422,6 @@ struct Repo {
     settings: String,
     current: Option<i64>,
     created: i64,
-    addr_trusted: bool,
     upstream_gen: i64,
 }
 
@@ -571,8 +569,7 @@ pub fn export(
         .collect();
     let repos: Vec<Repo> = {
         let mut st = c.prepare(
-            "SELECT id, name, format, kind, storage, settings, current, created, addr_trusted,
-                    upstream_gen
+            "SELECT id, name, format, kind, storage, settings, current, created, upstream_gen
              FROM repos ORDER BY name",
         )?;
         st.query_map([], |r| {
@@ -585,8 +582,7 @@ pub fn export(
                 settings: r.get(5)?,
                 current: r.get(6)?,
                 created: r.get(7)?,
-                addr_trusted: r.get(8)?,
-                upstream_gen: r.get(9)?,
+                upstream_gen: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?
@@ -688,7 +684,6 @@ pub fn export(
                 "storage": r.storage,
                 "settings": settings,
                 "created": r.created,
-                "addr_trusted": r.addr_trusted,
                 "upstream_gen": r.upstream_gen,
                 "upstream_secrets": secrets,
                 "versions": versions,
@@ -1204,7 +1199,6 @@ pub(super) mod tests {
         let r = json_file(&to.join("repos/tree/repo.json"));
         assert_eq!(r["storage"], "slow");
         assert_eq!(r["settings"]["visibility"], "public");
-        assert_eq!(r["addr_trusted"], false);
         // The empty first version, then the three puts.
         assert_eq!(r["versions"], 4);
         assert_eq!(r["current"]["seq"], 4);
@@ -1242,10 +1236,13 @@ pub(super) mod tests {
         }
         assert_eq!(json!(e.finish().unwrap()), r["current"]["root"]);
 
-        // The proxy: whose address is trusted; its rows, a miss with no
-        // blob.
+        // The proxy: its rows, a miss with no blob. Not whether its
+        // address is trusted (a server admin set it here): every address
+        // an import takes in is, as a server admin's, who imports it.
         let p = json_file(&to.join("repos/prox/repo.json"));
-        assert_eq!(p["addr_trusted"], true);
+        for r in [&r, &p] {
+            assert!(r.get("addr_trusted").is_none(), "{r}");
+        }
         assert_eq!(p["upstream_gen"], 1);
         assert_eq!(r["upstream_gen"], 0);
         // Which upstream secrets it had, not what they are: no file of

@@ -825,10 +825,10 @@ files 0600). Rows are written by name, not by id:
   listeners, badge tokens, keys; API tokens with `--tokens`;
 - `keys/` and `rsa/`: the signing keys' files;
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
-  settings, its `visibility` among them, whether a server admin set its
-  address last, its upstream generation, current version, the labels
-  on it, protected or not, the origins and kinds of its upstream
-  secrets), `tree.jsonl`
+  settings, its `visibility` among them, its upstream generation,
+  current version, the labels on it, protected or not, the origins and
+  kinds of its upstream secrets; not whether its address is trusted:
+  every address an import takes in is), `tree.jsonl`
   (each entry of its current tree, with when it came in, which cleanup
   rules go by) and, for a proxy, `cache.jsonl` (each row with the fetch
   it came from);

@@ -1084,13 +1084,12 @@ mod tests {
             json_file(&one.join("repos/prox/repo.json")),
             json_file(&two.join("repos/prox/repo.json")),
         );
-        for k in ["settings", "addr_trusted", "upstream_gen"] {
+        for k in ["settings", "upstream_gen"] {
             assert_eq!(pa[k], pb[k], "prox {k}");
         }
-        assert_eq!(
-            (&pb["addr_trusted"], &pb["upstream_gen"]),
-            (&json!(true), &json!(1))
-        );
+        assert_eq!(pb["upstream_gen"], json!(1));
+        // Its address trusted, as every one an import takes in.
+        assert!(new.engine.addr_trusted(prox_id).unwrap());
         // The rows' fetches are as they were (the lines compared above),
         // and one sent now is later.
         let last = lines(&two.join("repos/prox/cache.jsonl"))
@@ -1538,8 +1537,9 @@ mod tests {
         assert!(slow.join("store").is_dir());
     }
 
-    /// Every address a dump takes in is a server admin's: trusted, as
-    /// set in the dump or not, and in its normal form (a webhook's too).
+    /// Every address a dump takes in is a server admin's: trusted,
+    /// whether the old server trusted it or not (a dump does not say),
+    /// and in its normal form (a webhook's too).
     /// The repositories fetching from an internal network that
     /// upstream_allow does not list are named.
     #[test]
