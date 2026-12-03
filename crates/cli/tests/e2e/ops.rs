@@ -175,24 +175,63 @@ fn hooks_server_a_failed_gc_is_told_once_a_day() {
     assert_eq!((server("all"), server("ver")), (1, 0));
 }
 
+/// What `method path` answers on `s`'s serving listener, sent with
+/// `fields` and no body, as cargo sends a yank (a DELETE, no framing)
+/// and an unyank (a PUT of `Content-Length: 0`): its status.
+fn bodiless(s: &Server, method: &str, path: &str, fields: &str) -> u16 {
+    use std::io::Write;
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
+    c.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: t\r\n{fields}Connection: close\r\n\r\n");
+    c.write_all(req.as_bytes()).unwrap();
+    let (head, _) = answer_on(&mut c).unwrap();
+    head.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
 /// From `disk_refuse_percent` on, no new bytes go in: the serving
 /// listener refuses a write that sends a body (a registry's push too,
 /// to a caller who may write), the API and the console an upload, and
-/// no sync or import starts, each a 507 in the same words, before any
-/// of the body is kept. Reads, deletes, labels, collections and logins
-/// (the console's) go on. The change is told (an audit row, the `server` event) and
-/// `storage list` shows it; below the threshold, uploads go in again.
-/// The threshold is 1% here: the test's temporary directory is on a
-/// disk at least that full.
+/// no sync or import starts, before any of the body is kept, in the
+/// same words: a 507, but the console's form, answered 200 as every
+/// one. Reads, deletes, yanks and unyanks (writes without a body),
+/// labels, collections and logins (the console's) go on. The change is
+/// told (an audit row, the `server` event) and `storage list` shows
+/// it; below the threshold, uploads go in again. The threshold is 1%
+/// here: the test's temporary directory is on a disk at least that
+/// full. The audit rows the server wrote as it started, of how full
+/// the disk itself was, are not looked at.
 #[test]
 fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
     use reqwest::Method;
     let s = Server::start();
+    let before = audited_rows(&s, "", "disk").len();
+    let disk_rows = |s: &Server| {
+        let rows = audited_rows(s, "", "disk");
+        rows[..rows.len() - before].to_vec()
+    };
     s.mkrepo("f -f files");
     s.upload_text("f", "a.txt", "hello 1.0.0");
     s.mkrepo("o -f oci");
     s.mkrepo("m -f files -k mirror -s source=rsync://127.0.0.1:9/m/");
-    let tok = s.mktoken("ci --repos f,o --write");
+    s.mkrepo("c -f cargo");
+    let tok = s.mktoken("ci --repos f,o,c --write");
+    let krate = s.dir.path().join("crate");
+    let manifest = "[package]\nname = \"hello\"\nversion = \"1.0.0\"\n";
+    crate::formats::write_files(&krate, &[("hello-1.0.0/Cargo.toml", manifest)]);
+    let meta = br#"{"name":"hello","vers":"1.0.0","deps":[]}"#;
+    let krate = crate::formats::tar_gz(&krate, &["hello-1.0.0"]);
+    let mut body = (meta.len() as u32).to_le_bytes().to_vec();
+    body.extend_from_slice(meta);
+    body.extend_from_slice(&(krate.len() as u32).to_le_bytes());
+    body.extend_from_slice(&krate);
+    let r = reqwest::blocking::Client::new()
+        .put(s.url("/c/api/v1/crates/new"))
+        .header("authorization", &tok)
+        .body(body)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{:?}", r.text());
     let hook = format!("http://127.0.0.1:{}/hook", dead_port());
     s.cli(&["webhook", "add", "alerts", &hook, "--events", "server"])
         .unwrap();
@@ -226,7 +265,7 @@ fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
     let told = format!(
         "disk of storage main and the data directory: {used}% used, at or past disk_refuse_percent (1%)"
     );
-    assert_eq!(audited_rows(&s, "", "disk"), std::slice::from_ref(&told));
+    assert_eq!(disk_rows(&s), std::slice::from_ref(&told));
     let d = s.json(&["webhook", "deliveries", "alerts"]);
     let p = &d[0]["payload"];
     let said = (&p["subject"], &p["state"], &p["summary"]);
@@ -289,6 +328,24 @@ fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
     // What adds no bytes goes on.
     let got = send_as(Method::GET, &s.url("/f/a.txt"), Who::Basic(&tok), "");
     assert_eq!((got.status, got.body.as_str()), (200, "hello 1.0.0"));
+    let auth = format!("Authorization: {tok}\r\n");
+    let yank = "/c/api/v1/crates/hello/1.0.0/yank";
+    assert_eq!(bodiless(&s, "DELETE", yank, &auth), 200);
+    let yanked = |s: &Server| {
+        let r = send_as(
+            Method::GET,
+            &s.url("/c/index/he/ll/hello"),
+            Who::Basic(&tok),
+            "",
+        );
+        let v: Value = serde_json::from_str(r.body.trim()).unwrap();
+        v["yanked"].clone()
+    };
+    assert_eq!(yanked(&s), true);
+    let unyank = "/c/api/v1/crates/hello/1.0.0/unyank";
+    let fields = format!("{auth}Content-Length: 0\r\n");
+    assert_eq!(bodiless(&s, "PUT", unyank, &fields), 200);
+    assert_eq!(yanked(&s), false);
     s.cli(&["label", "f", "first"]).unwrap();
     s.cli(&["rm", "f", "a.txt", "-y"]).unwrap();
     s.cli(&["gc"]).unwrap();
@@ -302,10 +359,12 @@ fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
     // Below the threshold (0: off): ok again, told; uploads go in, and
     // nothing of the refused ones was kept.
     s.cli(&["settings", "--disk-refuse-percent", "0"]).unwrap();
-    assert_eq!(main(&s)["state"], "ok");
-    let rows = audited_rows(&s, "", "disk");
+    let st = main(&s);
+    assert_eq!(st["state"], "ok");
+    // As read then: the disk may have filled or emptied a little.
+    let used = st["used"].as_u64().unwrap();
     let again = format!("disk of storage main and the data directory: {used}% used, ok again");
-    assert_eq!(rows, [again, told]);
+    assert_eq!(disk_rows(&s), [again, told]);
     let files = s.json(&["ls", "f"]);
     assert_eq!(
         files["entries"].as_array().map(Vec::len),

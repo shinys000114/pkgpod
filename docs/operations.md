@@ -652,10 +652,13 @@ anywhere. Refused:
   skipped, with a line in the log (`m: scheduled sync skipped: ...`).
 
 Each is answered 507, code `disk_full` (the API's envelope; plain text
-at a repository's address, the registry's error body under `/v2/`), in
-words that say how full and the threshold: `the disk of storage main
-is 96% full: the server takes no new bytes from 95%`. Everything else
-goes on: reads, deletes and yanks (a write without a body), labels,
+at a repository's address, the registry's error body under `/v2/`),
+but the console's upload, whose form is answered as every console
+form, 200 with the message in place; all in words that say how full
+and the threshold: `the disk of storage main is 96% full: the server
+takes no new bytes from 95%`. Everything else goes on: reads, deletes
+and yanks and unyanks (a write without a body: `cargo yank` and
+`cargo yank --undo` send none), labels,
 promotions, plans and rollbacks, garbage collection and the cleanup,
 logins, audit rows, a sync already running, and proxies, which still
 cache what they fetch (bound a proxy's cache with `max_mib`). Once
