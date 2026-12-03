@@ -792,7 +792,10 @@ passphrase it was imported with, if any, beside it in `<name>.pass`,
 so that the server can use it. The passphrase therefore protects
 nothing on the server's disk: protect the data directory and the
 backups. `key import` sends the secret key over the API; use it on the
-server's machine or over TLS.
+server's machine or over TLS. A key whose secret key file is gone, or
+does not read, fails what signs with it and a read of its public key as
+the server's own failure: 500 in fixed words, the log line naming the
+file and how to import it again (`pkgpod admin doctor` names it too).
 
 The RSA key (apk) and the usign key (ipk) are made on first use in
 `<data_dir>/rsa/` and are backed up with the data. To replace one, move
@@ -809,8 +812,9 @@ sudo -u pkgpod pkgpod admin backup /srv/backups/pkgpod-$(date +%F) --mirrors
 ```
 
 A backup is safe while the server runs, and refused while a storage is
-offline (a copy without its files would be restored as that storage,
-every file missing): it names the storage and what to do. It goes into
+offline, or its mark is gone since the server started (a copy without
+its files would be restored as that storage, every file missing): it
+names the storage and what to do. It goes into
 a directory that is not there or is empty (made with mode 0700), and
 holds:
 

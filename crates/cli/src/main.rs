@@ -699,29 +699,10 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
     ) {
         // The storages' marks first, as the server reads them as it
         // starts: an empty mount point is a storage offline, not every
-        // blob of it missing.
-        let read = app
-            .engine
+        // blob of it missing (and no backup or dump is made of it).
+        app.engine
             .check_storages()
-            .and_then(|_| app.engine.offline_storages());
-        let off =
-            read.map_err(|e| client::CliError::other(format!("reading the storages' marks: {e}")))?;
-        if !off.is_empty() && !matches!(cmd, AdminCmd::Check { .. }) {
-            // A copy without its files would be restored or imported
-            // as that storage, every file of it missing.
-            for o in &off {
-                eprintln!("{}", o.said());
-            }
-            let what = if matches!(cmd, AdminCmd::Backup { .. }) {
-                "backed up"
-            } else {
-                "exported"
-            };
-            return Err(client::CliError::other(format!(
-                "{} storage(s) offline: nothing {what}",
-                off.len()
-            )));
-        }
+            .map_err(|e| client::CliError::other(format!("reading the storages' marks: {e}")))?;
     }
     match cmd {
         AdminCmd::Password {

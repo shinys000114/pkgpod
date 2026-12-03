@@ -362,7 +362,7 @@ impl Keys {
         let data = std::fs::read(self.file(&name)).map_err(|_| {
             // Keys made before pkgpod kept its own were in <data_dir>/gnupg.
             let gnupg = self.dir.parent().unwrap_or(&self.dir).join("gnupg");
-            Error::Invalid(format!(
+            own_key(format!(
                 "key {name} ({}) has no secret key file: import it (gpg --homedir {} --export-secret-keys --armor {} | pkgpod key import {name} -)",
                 k.fingerprint,
                 gnupg.display(),
@@ -372,7 +372,7 @@ impl Keys {
         let pass = std::fs::read_to_string(self.pass_file(&name)).ok();
         let key = Arc::new(
             PgpKey::from_bytes(&data, pass.as_deref())
-                .map_err(|e| Error::Invalid(e.to_string()))?,
+                .map_err(|e| own_key(format!("key {name}: {e}")))?,
         );
         self.loaded
             .lock()
@@ -396,28 +396,24 @@ impl Keys {
     pub fn public_key(&self, name: Option<&str>) -> Result<Vec<u8>> {
         self.signer(name)?
             .armored_public()
-            .map_err(|e| Error::Invalid(e.to_string()))
+            .map_err(|e| own_key(e.to_string()))
     }
 }
 
 impl pkgpod_engine::Signer for Keys {
     fn clearsign(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
-        let s = self
-            .signer(key)
-            .map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
+        let s = self.signer(key).map_err(signer_failed)?;
         Ok(s.clearsign(data)?)
     }
     fn detach_sign(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
-        let s = self
-            .signer(key)
-            .map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
+        let s = self.signer(key).map_err(signer_failed)?;
         Ok(s.detach_sign(data)?)
     }
     fn key_id(&self, key: Option<&str>) -> Option<String> {
         self.signer(key).ok().map(|s| s.fingerprint())
     }
     fn public_key(&self, key: Option<&str>) -> pkgpod_engine::Result<Vec<u8>> {
-        Keys::public_key(self, key).map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))
+        Keys::public_key(self, key).map_err(signer_failed)
     }
     fn rsa_sign(&self, data: &[u8]) -> pkgpod_engine::Result<(String, Vec<u8>)> {
         let k = self.rsa_key().map_err(own_key_failed)?;
@@ -445,6 +441,26 @@ impl pkgpod_engine::Signer for Keys {
 /// it is answered ([`crate::Error::told`], [`pkgpod_proto::Failed`]).
 fn own_key_failed(e: Error) -> pkgpod_engine::Error {
     pkgpod_engine::Error::Base(pkgpod_base::Error::Invalid(e.to_string()))
+}
+
+/// A failure of an OpenPGP key the server keeps (its secret key file
+/// not there or not read, a passphrase that does not open it), in
+/// `said`: the server's, as [`own_key_failed`]; `said` names its file
+/// and how to import it again, for the log and the admin commands.
+fn own_key(said: String) -> Error {
+    Error::Engine(pkgpod_engine::Error::Base(pkgpod_base::Error::Invalid(
+        said,
+    )))
+}
+
+/// [`Keys::signer`]'s failure as the engine's: the server's own as it
+/// is ([`own_key`]), the caller's (no signing key, none of that name)
+/// a 400 in its words.
+fn signer_failed(e: Error) -> pkgpod_engine::Error {
+    match e {
+        Error::Engine(e) => e,
+        e => pkgpod_engine::Error::Invalid(e.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -479,6 +495,54 @@ mod tests {
             assert_eq!(e.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(e.told(), "internal error");
         }
+    }
+
+    /// An OpenPGP key whose secret key file is gone: a publish signed by
+    /// it, and a read of its public key, fail as the server's own
+    /// failure, a 500 in fixed words, its words (the data directory's
+    /// gnupg, how to import it) kept for the log. No signing key, or
+    /// none of the name asked for, is the caller's.
+    #[test]
+    fn own_key_a_secret_key_file_gone_is_the_servers() {
+        use pkgpod_engine::Signer as _;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let k = &app.keys;
+        let e = k.clearsign(None, b"hello").unwrap_err();
+        assert!(
+            e.is_client() && e.to_string().contains("no signing key"),
+            "{e}"
+        );
+        k.generate("main", "A <a@example.invalid>", false).unwrap();
+        std::fs::remove_file(k.secret_file("main")).unwrap();
+        let errs = [
+            k.clearsign(None, b"hello").unwrap_err(),
+            k.detach_sign(Some("main"), b"hello").unwrap_err(),
+            pkgpod_engine::Signer::public_key(&**k, None).unwrap_err(),
+        ];
+        let gnupg = k.dir().parent().unwrap().join("gnupg");
+        let gnupg = gnupg.display().to_string();
+        for e in errs {
+            assert!(!e.is_client(), "{e}");
+            assert!(e.to_string().contains(&gnupg), "logged whole: {e}");
+            let e = Error::Engine(e);
+            assert_eq!(e.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(e.told(), "internal error");
+        }
+        let e = k.public_key(Some("main")).unwrap_err();
+        assert_eq!(e.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(e.told(), "internal error");
+        assert!(
+            k.detach_sign(Some("nope"), b"hello")
+                .unwrap_err()
+                .is_client()
+        );
+        // A file that does not read as a key: the server's too.
+        std::fs::write(k.secret_file("main"), "hello").unwrap();
+        let e = k.clearsign(None, b"hello").unwrap_err();
+        assert!(
+            !e.is_client() && e.to_string().starts_with("key main: "),
+            "{e}"
+        );
     }
 
     /// The first use of the URL secret by several at once (each with

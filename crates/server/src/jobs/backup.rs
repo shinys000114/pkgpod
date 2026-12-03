@@ -121,9 +121,31 @@ fn engine_at(db: Arc<Db>, root: &Path) -> Result<pkgpod_engine::Engine> {
     )?)
 }
 
+/// Refused while a storage is offline as its mark was last read
+/// ([`pkgpod_engine::Engine::check_storages`], as the server starts or
+/// the admin command does), or whose mark is gone since (its disk
+/// unmounted while the server runs): a copy without its files would be
+/// restored or imported as that storage, every file of it missing.
+/// `what`: what is not done ("backed up").
+pub(crate) fn refuse_offline(app: &App, what: &str) -> Result<()> {
+    let mut off = app.engine.offline_storages()?;
+    off.extend(app.engine.marks_lost()?);
+    if off.is_empty() {
+        return Ok(());
+    }
+    let said: Vec<String> = off.iter().map(|o| o.said()).collect();
+    Err(pkgpod_engine::Error::Offline(format!(
+        "{} storage(s) offline: nothing {what}:\n{}",
+        off.len(),
+        said.join("\n")
+    ))
+    .into())
+}
+
 /// Writes a backup of `app`'s data into `to` (which must not exist or be
-/// empty).
+/// empty); refused while a storage is offline ([`refuse_offline`]).
 pub fn backup(app: &App, to: &Path, mirrors: bool, log: &mut dyn FnMut(&str)) -> Result<Report> {
+    refuse_offline(app, "backed up")?;
     let mut rep = Report::default();
     if to.exists()
         && std::fs::read_dir(to)
@@ -316,6 +338,56 @@ mod tests {
             .unwrap();
         assert_eq!(path, "storages/main");
         assert!(!to.join("pkgpod.db-wal").exists());
+    }
+
+    /// A backup and a dump are refused while a storage is offline as its
+    /// mark was read, or whose mark went since (its disk unmounted while
+    /// the server runs): nothing is written, and the refusal (a 503 over
+    /// the API) names the storage. Read again with its mark back, they
+    /// are made.
+    #[test]
+    fn scrub_backup_and_export_refuse_an_offline_storage() {
+        use crate::jobs::dump::{Blobs, ExportOptions, export};
+        let d = tempfile::tempdir().unwrap();
+        let app = App::open(crate::config::Config {
+            data_dir: d.path().join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        let hdd = d.path().join("hdd");
+        app.engine.set_storage("hdd", &hdd, false).unwrap();
+        let opt = ExportOptions {
+            blobs: Blobs::Link,
+            tokens: false,
+            downloads: false,
+            audit: false,
+            drop_protected_labels: false,
+        };
+        let refused = |n: &str| {
+            let to = d.path().join(format!("backup-{n}"));
+            let e = backup(&app, &to, false, &mut |_| {}).unwrap_err();
+            let said = e.to_string();
+            assert!(
+                said.starts_with("1 storage(s) offline: nothing backed up"),
+                "{said}"
+            );
+            assert!(said.contains("storage hdd ("), "{said}");
+            assert_eq!(e.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!to.exists(), "{n}");
+            let to = d.path().join(format!("dump-{n}"));
+            let e = export(&app, &to, opt, &mut |_| {}).unwrap_err();
+            assert!(e.to_string().contains("nothing exported"), "{e}");
+            assert!(!to.exists(), "{n}");
+        };
+        let (mark, away) = (hdd.join(pkgpod_engine::MARK), d.path().join("mark"));
+        std::fs::rename(&mark, &away).unwrap();
+        refused("lost");
+        app.engine.check_storages().unwrap();
+        std::fs::rename(&away, &mark).unwrap();
+        refused("offline");
+        app.engine.check_storages().unwrap();
+        backup(&app, &d.path().join("backup"), false, &mut |_| {}).unwrap();
+        export(&app, &d.path().join("dump"), opt, &mut |_| {}).unwrap();
     }
 
     /// The key upstream secrets are sealed with is in a backup (0600),

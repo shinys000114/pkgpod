@@ -1101,6 +1101,9 @@ mod tests {
             ]
         );
 
+        // Storage slow, taken over in place, adopted: else it is offline,
+        // and no dump is made.
+        new.engine.adopt_storage("slow").unwrap();
         let two = d.path().join("two");
         export(&new, &two, all(), &mut |_| {}).unwrap();
         let (a, b) = (
@@ -1240,6 +1243,9 @@ mod tests {
                 "application/json".to_string()
             )
         );
+        // Storage slow, taken over in place, adopted: else it is offline,
+        // and no dump is made.
+        new.engine.adopt_storage("slow").unwrap();
         let two = d.path().join("two");
         export(&new, &two, all(), &mut |_| {}).unwrap();
         let (a, b) = (

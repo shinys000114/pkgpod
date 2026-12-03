@@ -429,13 +429,15 @@ struct Repo {
 }
 
 /// Writes a dump of `app`'s data into `to`, which must not exist or be
-/// empty.
+/// empty; refused while a storage is offline
+/// ([`crate::jobs::backup::refuse_offline`]).
 pub fn export(
     app: &App,
     to: &Path,
     opt: ExportOptions,
     log: &mut dyn FnMut(&str),
 ) -> Result<ExportReport> {
+    crate::jobs::backup::refuse_offline(app, "exported")?;
     let mut rep = ExportReport::default();
     if to.exists()
         && std::fs::read_dir(to)
