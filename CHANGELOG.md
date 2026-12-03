@@ -739,5 +739,23 @@ ends the search for a tag with its 502; for a digest, the next member
 is asked, and the group answers 502 only when no member has it and a
 proxy failed.
 
-Before 0.1.0 is tagged, to decide: whether `/api/v1` is under the same
-promise as the data, or may still change.
+Before 0.1.0 is tagged, to decide:
+
+- whether `/api/v1` is under the same promise as the data, or may
+  still change;
+- whether a group's readers may tell the names it keeps from others:
+  one it blocks, and one it holds or reserves that no hosted or mirror
+  member has, are answered in words of their own (`blocked in this
+  group`, `kept for this group's own members`), not as a name no
+  member has, so any reader can find them out by asking, though the
+  patterns are shown to the group's admins alone;
+- whether a proxy's `include` and `exclude` stay shown to every reader
+  of the proxy, or, as its `upstream`, only to those who may write it;
+- whether a maven pattern in path form (`com/acme/x`) is refused:
+  `reserve`, `block`, `release`, `include` and `exclude` compare
+  `groupId:artifactId` (`com.acme:x`), so it matches nothing, and is
+  taken without a word;
+- whether a maven group's `reserve` is to keep a groupId's own
+  `maven-metadata.xml` (`com/acme/maven-metadata.xml`, where plugin
+  prefixes are listed) from its proxies: that file is read as the
+  artifact `com:acme`, so `com.acme:*` does not keep it.
