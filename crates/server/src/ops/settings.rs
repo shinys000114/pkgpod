@@ -212,6 +212,15 @@ pub static SCRUB_DAYS: Setting = Setting {
     about: "Days the daily scrub takes to read every blob through, a slice of them each day, checking its sha256 (default 30; 0: off). Every blob's presence and size are checked each day.",
 };
 
+pub static STORAGE_CACHE: Setting = Setting {
+    name: "storage_cache",
+    kind: Kind::Items(crate::ops::cache::check),
+    api: true,
+    dump: true,
+    deprecated: None,
+    about: "A read cache of a storage on a faster disk, one item per storage: <storage>=<directory>:<GiB> (hdd=/var/cache/pkgpod:500). The directory is to be there, the server's to write, on another filesystem than the storage's; the cache stays under its GiB and leaves 5% of that filesystem free. None: no cache.",
+};
+
 pub static DEFAULT_KEY: Setting = Setting {
     name: "default_key",
     kind: Kind::Text(as_is),
@@ -237,6 +246,7 @@ pub static LIST: &[&Setting] = &[
     &DISK_REFUSE_PERCENT,
     &MAX_REQUESTS,
     &SCRUB_DAYS,
+    &STORAGE_CACHE,
     &DEFAULT_KEY,
 ];
 

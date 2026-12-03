@@ -1070,6 +1070,11 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
         ("disk_refuse_percent", "0", "0"),
         ("max_requests", "1000", "1000"),
         ("scrub_days", "7", "7"),
+        (
+            "storage_cache",
+            "main=/srv/cache//acme/:5",
+            "main=/srv/cache/acme:5",
+        ),
     ];
     let names: Vec<&str> = set.iter().map(|x| x.0).collect();
     assert_eq!(names, api().map(|s| s.name).collect::<Vec<_>>());

@@ -49,7 +49,7 @@ use pkgpod_engine::tree::Entry;
 use pkgpod_engine::{Kind, Upload};
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::services::ServeDir;
 
 use pkgpod_proto::Visibility;
 use pkgpod_proto::cache::{self, Class};
@@ -1826,10 +1826,9 @@ async fn serve_tagged(
             req.headers_mut().remove(header::RANGE);
         }
     }
-    let mut r = match ServeFile::new(file).oneshot(req).await {
-        Ok(r) => r.map(Body::new),
-        Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
-    };
+    // From its storage's read cache when that holds it (the answer is
+    // the same: the validators and the type are set below).
+    let mut r = crate::ops::cache::serve_file(file, req).await;
     if r.status() == StatusCode::NOT_FOUND {
         // A tree names it, but the store has no such file: lost (a disk
         // missing, a damaged store), not a path that never was; and not
@@ -1913,12 +1912,19 @@ async fn serve_mirror(
         return status(StatusCode::NOT_FOUND);
     }
     let (tree2, full2) = (tree.clone(), full.clone());
-    let ok = tokio::task::spawn_blocking(move || inside(&tree2, &full2).is_some())
-        .await
-        .unwrap_or(false);
-    if !ok {
+    // Where it is, its links resolved, and what it is: a file its
+    // storage's read cache may hold.
+    let found = tokio::task::spawn_blocking(move || {
+        let real = inside(&tree2, &full2)?;
+        let meta = std::fs::metadata(&real).ok();
+        Some((real, meta))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((real, meta)) = found else {
         return status(StatusCode::NOT_FOUND);
-    }
+    };
     if full.is_dir() {
         if !raw_path.ends_with('/') {
             return Redirect::permanent(&format!("{raw_path}/")).into_response();
@@ -2002,7 +2008,19 @@ async fn serve_mirror(
             req.headers_mut().remove(header::RANGE);
         }
     }
-    let mut r = match ServeDir::with_backend(tree, MirrorFs)
+    // A file its storage's read cache holds is read from its copy, the
+    // storage file's metadata given (its ETag, Last-Modified, length).
+    let get = req.method() == Method::GET;
+    let swap = meta.and_then(|meta| {
+        let read = crate::ops::cache::tree(&real, &meta)?;
+        Some(Arc::new(Swap {
+            path: full.clone(),
+            meta,
+            read,
+            used: std::sync::atomic::AtomicBool::new(false),
+        }))
+    });
+    let mut r = match ServeDir::with_backend(tree, MirrorFs(swap.clone()))
         .with_buf_chunk_size(256 << 10)
         .append_index_html_on_directories(false)
         .oneshot(req)
@@ -2011,6 +2029,11 @@ async fn serve_mirror(
         Ok(r) => r.map(Body::new),
         Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
     };
+    if let Some(s) = &swap {
+        let from_copy = s.used.load(std::sync::atomic::Ordering::Relaxed);
+        s.read
+            .answered(get, r.status(), from_copy, Some(s.meta.len()));
+    }
     // A 304 too, as serve_tagged's: a cache takes its Cache-Control in
     // place of what it kept.
     if r.status().is_success() || r.status() == StatusCode::NOT_MODIFIED {
@@ -2036,12 +2059,29 @@ async fn serve_mirror(
 /// what an HTTP date can say. rsync keeps an upstream's times, from
 /// before 1970 too, and ServeDir's Last-Modified panics on one out of
 /// that range (the connection dropped, on every GET and HEAD of it).
+/// The file a read cache may hold is opened from its copy when there is
+/// one ([`Swap`]).
 #[derive(Clone)]
-struct MirrorFs;
+struct MirrorFs(Option<Arc<Swap>>);
+
+/// The file asked for, at `path`, as its storage's read cache has it:
+/// opened from its copy (of the same size; another is dropped) with the
+/// storage file's metadata, `used` then. Each byte read from the copy
+/// is counted; a copy that does not read is dropped.
+struct Swap {
+    path: PathBuf,
+    meta: std::fs::Metadata,
+    read: crate::ops::cache::Read,
+    used: std::sync::atomic::AtomicBool,
+}
 
 struct MirrorMeta(std::fs::Metadata);
 
-struct MirrorFile(tokio::fs::File);
+struct MirrorFile {
+    file: tokio::fs::File,
+    /// The storage file's, for a copy.
+    from: Option<Arc<Swap>>,
+}
 
 /// `t` from 1970 to the end of the year 9999; to the nanosecond within,
 /// as ServeDir's ETag has it.
@@ -2071,7 +2111,16 @@ impl tokio::io::AsyncRead for MirrorFile {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let p = std::pin::Pin::new(&mut self.file).poll_read(cx, buf);
+        if let Some(s) = &self.from {
+            match &p {
+                std::task::Poll::Ready(Ok(())) => s.read.served(buf.filled().len() - before),
+                std::task::Poll::Ready(Err(_)) => s.read.failed(),
+                std::task::Poll::Pending => {}
+            }
+        }
+        p
     }
 }
 
@@ -2080,14 +2129,14 @@ impl tokio::io::AsyncSeek for MirrorFile {
         mut self: std::pin::Pin<&mut Self>,
         position: std::io::SeekFrom,
     ) -> std::io::Result<()> {
-        std::pin::Pin::new(&mut self.0).start_seek(position)
+        std::pin::Pin::new(&mut self.file).start_seek(position)
     }
 
     fn poll_complete(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<u64>> {
-        std::pin::Pin::new(&mut self.0).poll_complete(cx)
+        std::pin::Pin::new(&mut self.file).poll_complete(cx)
     }
 }
 
@@ -2099,7 +2148,12 @@ impl tower_http::services::fs::File for MirrorFile {
     type MetadataFuture<'a> = MetaFuture<'a>;
 
     fn metadata(&self) -> MetaFuture<'_> {
-        Box::pin(async move { self.0.metadata().await.map(MirrorMeta) })
+        Box::pin(async move {
+            match &self.from {
+                Some(s) => Ok(MirrorMeta(s.meta.clone())),
+                None => self.file.metadata().await.map(MirrorMeta),
+            }
+        })
     }
 }
 
@@ -2111,7 +2165,29 @@ impl tower_http::services::fs::Backend for MirrorFs {
     type MetadataFuture = MetaFuture<'static>;
 
     fn open(&self, path: PathBuf) -> Self::OpenFuture {
-        Box::pin(async move { tokio::fs::File::open(path).await.map(MirrorFile) })
+        let swap = self.0.clone().filter(|s| s.path == path);
+        Box::pin(async move {
+            if let Some(s) = swap
+                && let Some(copy) = s.read.hit()
+            {
+                let opened = match tokio::fs::File::open(copy).await {
+                    Ok(f) => f.metadata().await.map(|m| (f, m)),
+                    Err(e) => Err(e),
+                };
+                match opened {
+                    Ok((file, m)) if m.len() == s.meta.len() => {
+                        s.used.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(MirrorFile {
+                            file,
+                            from: Some(s),
+                        });
+                    }
+                    _ => s.read.failed(),
+                }
+            }
+            let file = tokio::fs::File::open(path).await?;
+            Ok(MirrorFile { file, from: None })
+        })
     }
 
     fn metadata(&self, path: PathBuf) -> MetaFuture<'static> {

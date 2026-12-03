@@ -2,11 +2,12 @@
 
 //! Running the server: its settings, listeners, how many requests they
 //! take at once, whether it is up and ready, how full its disks are,
-//! its daily run and the last runs of its collections and checks,
+//! the read caches of its storages, its daily run and the last runs of its collections and checks,
 //! recent log, metrics, outgoing webhooks, what fetches from elsewhere
 //! go out by, the CLI it hands out, Markdown notes, and what is wrong
 //! with it (doctor).
 
+pub mod cache;
 pub mod cli_dl;
 pub mod daily;
 pub mod disk;

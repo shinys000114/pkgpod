@@ -16,11 +16,11 @@
 //!   files the server cannot write).
 //! - `GET /api/v1/doctor` ([`running`], server admins): the same of the
 //!   running server, and what only it knows: its listeners' errors,
-//!   storages offline since it started or whose mark went since, jobs
-//!   running long, whether proxies' and mirrors' upstreams answer (a
-//!   `HEAD` each, [`UPSTREAM_WAIT`] at most; warnings only), password
-//!   logins through a proxy `trusted_proxies` does not list, and failing
-//!   webhooks.
+//!   storages offline since it started or whose mark went since, the
+//!   storages' read caches (used, or why not), jobs running long,
+//!   whether proxies' and mirrors' upstreams answer (a `HEAD` each,
+//!   [`UPSTREAM_WAIT`] at most; warnings only), password logins through
+//!   a proxy `trusted_proxies` does not list, and failing webhooks.
 //! - the console's Server overview ([`quick`]): the disks, the storages
 //!   offline, the last runs and the clock, read without a request out.
 //!
@@ -1170,6 +1170,7 @@ fn here(app: &App) -> Vec<Item> {
         )),
     }
     out.extend(storages_running(app));
+    out.extend(crate::ops::cache::doctor(app));
     out.extend(disks(&app.disk.reading()));
     match listeners::list(&app.db) {
         Ok(all) => {

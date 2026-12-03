@@ -1406,6 +1406,7 @@ mod tests {
             "disk_refuse_percent": 0,
             "max_requests": 1000,
             "scrub_days": 7,
+            "storage_cache": ["main=/srv/cache/acme:5"],
         });
         let mut named: Vec<&str> = set
             .as_object()

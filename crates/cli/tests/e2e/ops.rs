@@ -1463,3 +1463,254 @@ fn health_a_listener_not_listening_leaves_the_others_ready() {
     }
     drop(held);
 }
+
+/// A directory for a read cache on another filesystem than the test's
+/// storages: a tmpfs at /dev/shm. None where there is none (a failure
+/// with PKGPOD_REQUIRE_TOOLS=1).
+fn cache_dir(near: &std::path::Path) -> Option<tempfile::TempDir> {
+    use std::os::unix::fs::MetadataExt;
+    let d = tempfile::Builder::new()
+        .prefix("pkgpod-cache-")
+        .tempdir_in("/dev/shm")
+        .ok();
+    let dev = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    match d {
+        Some(d) if dev(d.path()) != dev(near) => Some(d),
+        _ => {
+            pkgpod_deb::testutil::missing_tool("a tmpfs at /dev/shm");
+            None
+        }
+    }
+}
+
+/// The admin's `/metrics`' value of `series` (its name and labels), if
+/// it has one.
+fn metric(s: &Server, series: &str) -> Option<u64> {
+    let pw = admin_password(s);
+    let (st, m) = get(&format!("{}/metrics", s.api), Some(("admin", pw.as_str())));
+    assert_eq!(st, 200, "{m}");
+    m.lines()
+        .find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+}
+
+/// Waits until `done`, fifteen seconds at most.
+fn until(what: &str, done: impl Fn() -> bool) {
+    let t = std::time::Instant::now();
+    while !done() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(15),
+            "{what}: not in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// An answer as a client sees it: its status, every header but Date,
+/// and its body.
+type Seen = (u16, Vec<(String, String)>, Vec<u8>);
+
+fn seen_of(r: reqwest::blocking::Response) -> Seen {
+    let st = r.status().as_u16();
+    let mut h: Vec<(String, String)> = r
+        .headers()
+        .iter()
+        .filter(|(k, _)| *k != "date")
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    h.sort();
+    (st, h, r.bytes().unwrap().to_vec())
+}
+
+/// A way of asking: its name, its method and its headers.
+type Ask<'a> = (&'a str, reqwest::Method, Vec<(&'a str, &'a str)>);
+
+/// Every way of asking for each of `paths`: GET and HEAD, ranges, the
+/// validators of the GET's answer (If-None-Match, If-Modified-Since,
+/// If-Range of the same and of another), by path.
+fn every_answer(s: &Server, paths: &[&str]) -> Vec<(String, Seen)> {
+    use reqwest::Method as M;
+    let c = reqwest::blocking::Client::new();
+    let mut out = Vec::new();
+    for p in paths {
+        let url = s.url(p);
+        let first = c.get(&url).send().unwrap();
+        let h = |n: &str| first.headers()[n].to_str().unwrap().to_string();
+        let (etag, lm) = (h("etag"), h("last-modified"));
+        out.push((format!("GET {p}"), seen_of(first)));
+        let range = ("range", "bytes=2-6");
+        let asks: Vec<Ask> = vec![
+            ("HEAD", M::HEAD, vec![]),
+            ("range", M::GET, vec![range]),
+            ("tail", M::GET, vec![("range", "bytes=-3")]),
+            ("inm", M::GET, vec![("if-none-match", &etag)]),
+            ("ims", M::GET, vec![("if-modified-since", &lm)]),
+            ("if-range", M::GET, vec![range, ("if-range", &etag)]),
+            (
+                "if-range another",
+                M::GET,
+                vec![range, ("if-range", "\"x\"")],
+            ),
+        ];
+        for (what, m, hs) in asks {
+            let mut r = c.request(m, &url);
+            for (k, v) in hs {
+                r = r.header(k, v);
+            }
+            out.push((format!("{what} {p}"), seen_of(r.send().unwrap())));
+        }
+    }
+    out
+}
+
+/// A storage's read cache on another disk: a hosted files repository's
+/// files and a mirror's received tree, both on the storage, are copied
+/// in (a small file on its first read, a larger one on its second) and
+/// then answered from their copies exactly as from the storage, every
+/// way of asking; a mirror file a sync changes is never answered from
+/// the old copy; a copy gone is dropped and the storage answers; what
+/// the cache holds is read again as the server starts. Its counts are in
+/// /metrics, its state in doctor.
+#[test]
+fn cache_answers_files_and_mirror_trees_alike_from_its_copies() {
+    let mut s = Server::start();
+    let Some(cdir) = cache_dir(s.dir.path()) else {
+        return;
+    };
+    let hdd = s.dir.path().join("hdd");
+    s.pkgpod(&format!("storage set hdd {}", hdd.display()));
+    s.mkrepo("h -f files --storage hdd -s visibility=public");
+    upload_text(&s, "h", "hello.txt", "hello 1.0.0\n");
+    let big: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let file = s.dir.path().join("big.bin");
+    std::fs::write(&file, &big).unwrap();
+    s.cli(&["upload", "h", file.to_str().unwrap(), "-s", "path=big.bin"])
+        .unwrap();
+    let source = s.url("/h/");
+    s.mkrepo(&format!(
+        "m -f files -k mirror --storage hdd -s source={source} -s visibility=public"
+    ));
+    let out = s.cli(&["sync", "m", "--wait"]).unwrap();
+    assert!(out.contains("2 file(s) transferred"), "{out}");
+    let paths = ["/h/hello.txt", "/h/big.bin", "/m/hello.txt", "/m/big.bin"];
+    let before = every_answer(&s, &paths);
+
+    let up = "pkgpod_storage_cache_up{storage=\"hdd\"}";
+    let entries = "pkgpod_storage_cache_entries{storage=\"hdd\"}";
+    let hits = "pkgpod_storage_cache_hits_total{storage=\"hdd\"}";
+    let served = "pkgpod_storage_cache_served_bytes_total{storage=\"hdd\"}";
+    assert_eq!(metric(&s, up), None);
+    s.pkgpod(&format!(
+        "settings --storage-cache hdd={}:1",
+        cdir.path().display()
+    ));
+    until("the cache used", || metric(&s, up) == Some(1));
+    // Small files at once, the larger on their second read.
+    for p in paths {
+        let (st, _) = get(&s.url(p), None);
+        assert_eq!(st, 200, "{p}");
+    }
+    until("the small files copied", || metric(&s, entries) == Some(2));
+    for p in paths {
+        get(&s.url(p), None);
+    }
+    until("every file copied", || metric(&s, entries) == Some(4));
+    let files = |sub: &str| tree_files(&cdir.path().join(sub)).len();
+    assert_eq!((files("blobs"), files("tree"), files("tmp")), (2, 2, 0));
+    let hit = metric(&s, hits).unwrap();
+    let after = every_answer(&s, &paths);
+    for ((what, a), (_, b)) in before.iter().zip(&after) {
+        assert_eq!(a, b, "{what}");
+    }
+    // Each path: a GET, two ranges and an If-Range of the same, and one
+    // of another (the whole file).
+    assert_eq!(metric(&s, hits).unwrap(), hit + 4 * 5);
+    assert!(metric(&s, served).unwrap() > 2 * big.len() as u64);
+
+    // A sync's change of a file: its new bytes, never the old copy's
+    // (copied in as the new file's, small).
+    let tree = hdd.join("trees/m");
+    std::fs::write(tree.join("hello.txt"), "hello 1.0.1, longer\n").unwrap();
+    assert_eq!(get(&s.url("/m/hello.txt"), None).1, "hello 1.0.1, longer\n");
+    until("the new file copied", || metric(&s, entries) == Some(5));
+
+    // The copies gone: one read is dropped as it fails to open, and the
+    // storage answers it (a large file is not copied in again on that
+    // read).
+    for b in tree_files(&cdir.path().join("blobs")) {
+        std::fs::remove_file(b.0).unwrap();
+    }
+    let r = reqwest::blocking::get(s.url("/h/big.bin")).unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r.bytes().unwrap() == big, "the storage's bytes");
+    assert_eq!(metric(&s, entries), Some(4));
+
+    // Read again as the server starts: a hit at once.
+    let held = tree_files(cdir.path()).len() as u64;
+    s.restart();
+    until("the cache used again", || metric(&s, up) == Some(1));
+    assert_eq!(metric(&s, entries), Some(held));
+    assert_eq!(get(&s.url("/m/big.bin"), None).0, 200);
+    assert_eq!(metric(&s, hits), Some(1));
+    let (_, v) = doctor(&s, false, &[], true);
+    let c = item(&v, "cache", "hdd");
+    assert_eq!(c["level"], "ok", "{v:#}");
+    let said = c["said"].as_str().unwrap();
+    let want = format!("{}: ", cdir.path().display());
+    assert!(
+        said.starts_with(&want) && said.contains("100% of 1 reads"),
+        "{said}"
+    );
+}
+
+/// `storage_cache` is checked as it is set; a cache the server cannot
+/// use (its directory not there, on the storage's own filesystem, its
+/// storage not there) is a warning of doctor's saying why, and its
+/// storage is read as ever.
+#[test]
+fn cache_setting_is_checked_and_doctor_tells_why_one_is_not_used() {
+    let s = Server::start();
+    let e = cli_fails(&s, "settings --storage-cache main=cache:5");
+    assert!(
+        e.contains("storage_cache: \"main=cache:5\": the directory is to be an absolute path"),
+        "{e}"
+    );
+    let e = cli_fails(&s, "settings --storage-cache main=/srv/a:5,acme=/srv/a/b:5");
+    assert!(e.contains("share their files"), "{e}");
+    let (_, v) = doctor(&s, false, &[], true);
+    assert_eq!(
+        item(&v, "cache", "")["said"],
+        "none (storage_cache is not set)"
+    );
+
+    let inside = s.dir.path().join("data/cache");
+    std::fs::create_dir(&inside).unwrap();
+    s.pkgpod(&format!(
+        "settings --storage-cache main={}:5,acme=/srv/none:5",
+        inside.display()
+    ));
+    // The warning doctor gives of storage `of`'s cache, if any.
+    let why = |of: &str| {
+        let (_, v) = doctor(&s, false, &[], true);
+        let items = v["items"].as_array().unwrap();
+        let i = items.iter().find(|i| i["id"] == "cache" && i["of"] == of)?;
+        assert_eq!(i["level"], "warn", "{v:#}");
+        i["said"].as_str().map(String::from)
+    };
+    until("the setting read", || {
+        why("acme").as_deref() == Some("not used: there is no storage acme")
+    });
+    assert_eq!(
+        why("main").unwrap(),
+        format!(
+            "not used: {} is on the storage's own filesystem: it would read the same disk",
+            inside.display()
+        )
+    );
+    s.mkrepo("h -f files -s visibility=public");
+    upload_text(&s, "h", "hello.txt", "hello 1.0.0\n");
+    assert_eq!(
+        get(&s.url("/h/hello.txt"), None),
+        (200, "hello 1.0.0\n".into())
+    );
+    assert!(tree_files(&inside).is_empty());
+}

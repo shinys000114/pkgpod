@@ -3,8 +3,9 @@
 //! `/metrics` on the management listener, in Prometheus' text format.
 //! Each repository's series are there for callers who may read it
 //! (anonymous: the public ones), as everywhere else; the server's own
-//! (its storages and disks, requests, collections and checks, settings,
-//! webhooks, the process and its cgroup) for server admins alone.
+//! (its storages, their read caches and disks, requests, collections
+//! and checks, settings, webhooks, the process and its cgroup) for
+//! server admins alone.
 //! Counters count since the process started (`pkgpod_start_time_seconds`
 //! says when); the rest are gauges.
 
@@ -20,7 +21,7 @@ use pkgpod_engine::Kind;
 use crate::api::Who;
 use crate::ops::disk::{DiskState, Fs, Reading};
 use crate::ops::runs::{Outcome, Task};
-use crate::ops::{limit, runs, settings, webhooks};
+use crate::ops::{cache, limit, runs, settings, webhooks};
 use crate::{App, Result};
 
 fn label(v: &str) -> String {
@@ -256,10 +257,11 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
 const CGROUP: &str = "/sys/fs/cgroup";
 
 /// The server's own series, but for the process's: its disks as last
-/// read, its requests, its last collection and scrub, its settings rows
-/// going away and its failing webhooks.
+/// read, its storages' read caches, its requests, its last collection
+/// and scrub, its settings rows going away and its failing webhooks.
 fn server(o: &mut Out, app: &App) -> Result<()> {
     disks(o, &app.disk.reading());
+    storage_cache(o, &app.read_cache.report());
     requests(o, app);
     tasks(o, app)?;
     config(o, app)?;
@@ -333,6 +335,73 @@ fn disks(o: &mut Out, r: &Reading) {
         for st in [DiskState::Ok, DiskState::Warn, DiskState::Refuse] {
             let labels = [a, b, ("state", state_name(st))];
             o.line("pkgpod_disk_state", &labels, u8::from(f.state == st));
+        }
+    }
+}
+
+/// A series of each storage's read cache: its name, its type, its help
+/// and its value.
+type OfCache = (
+    &'static str,
+    &'static str,
+    &'static str,
+    fn(&cache::Report) -> String,
+);
+
+/// Each storage's read cache that `storage_cache` names
+/// ([`crate::ops::cache`]), none when it names none.
+fn storage_cache(o: &mut Out, all: &[cache::Report]) {
+    if all.is_empty() {
+        return;
+    }
+    let families: [OfCache; 7] = [
+        (
+            "pkgpod_storage_cache_up",
+            "gauge",
+            "1 while a storage's read cache is used: its directory checked, what it holds read, its storage online.",
+            |r| u8::from(r.state == cache::Shown::Serving).to_string(),
+        ),
+        (
+            "pkgpod_storage_cache_limit_bytes",
+            "gauge",
+            "Its size, as storage_cache gives it.",
+            |r| r.cap.to_string(),
+        ),
+        (
+            "pkgpod_storage_cache_size_bytes",
+            "gauge",
+            "The bytes it holds.",
+            |r| r.bytes.to_string(),
+        ),
+        (
+            "pkgpod_storage_cache_entries",
+            "gauge",
+            "The files it holds.",
+            |r| r.entries.to_string(),
+        ),
+        (
+            "pkgpod_storage_cache_hits_total",
+            "counter",
+            "GETs of the storage's files answered from it.",
+            |r| r.hits.to_string(),
+        ),
+        (
+            "pkgpod_storage_cache_misses_total",
+            "counter",
+            "GETs of the storage's files answered from the storage while it was used.",
+            |r| r.misses.to_string(),
+        ),
+        (
+            "pkgpod_storage_cache_served_bytes_total",
+            "counter",
+            "The bytes read from it to answer.",
+            |r| r.served.to_string(),
+        ),
+    ];
+    for (name, kind, help, value) in families {
+        o.help(name, kind, help);
+        for r in all {
+            o.line(name, &[("storage", &r.storage)], value(r));
         }
     }
 }

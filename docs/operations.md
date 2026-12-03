@@ -817,6 +817,70 @@ storage to start empty again, without its files, is set again with
 storage's:
 two servers sharing one storage collect each other's blobs.
 
+### Read cache
+
+A storage on slow disks (a pool of HDDs) can have a read cache on a
+faster one (an SSD): the files read often are copied there and read
+from there. One item per storage, `<storage>=<directory>:<GiB>`:
+
+```sh
+install -d -o pkgpod -g pkgpod -m 0700 /var/cache/pkgpod
+pkgpod settings --storage-cache hdd=/var/cache/pkgpod:500
+pkgpod settings --storage-cache ""    # no cache
+```
+
+The directory is to be there, the server's to write and on another
+filesystem than the storage's (one on the same disk would read the same
+disk); the server makes `blobs/`, `tree/` and `tmp/` in it, closed to
+others (private repositories' files are copied there too). A storage
+named once, each its own directory. The server reads the setting and
+the storages again every 2 seconds: a cache named, changed or taken
+out is used, or not, from then on, without a restart.
+
+What it copies:
+
+- the storage's blobs: the files of hosted repositories' versions
+  (a files repository's images among them) and of proxies' caches,
+  and an OCI registry's layers. A blob is named by its sha256, so its
+  copy is good as long as anything names it, and it is checked against
+  its sha256 as it is copied;
+- the files of mirrors' received trees, by their path, size and
+  modification time: a sync that changes a file changes what its copy
+  is known by, so the old copy is never served for the new file (it
+  goes when it is the least used).
+
+A file is copied on its second read (a GET) within 10 minutes, at once
+when it is smaller than 1 MiB, and never when it is larger than a
+tenth of the cache. The copy is made in the background, after the read
+that asked for it (which the storage answered, as every read before),
+two at a time for the whole server, one per file, at most 256 waiting
+(past that a read asks for none). A copy lands in `tmp/` and is
+renamed into place once whole, checked (a blob by its sha256, a tree
+file by its size and time before and after the copy) and synced.
+
+A read of a file the cache holds is answered from its copy exactly as
+from the storage: the same ETag and Last-Modified (a tree file's are
+the storage file's), ranges, `HEAD`, `If-None-Match`,
+`If-Modified-Since` and `If-Range`. A copy that does not open is
+dropped and the storage answers; one that fails while it is read is
+dropped (that answer is cut, as a storage's failing disk would cut
+it).
+
+The cache stays under its size and leaves 5% of its filesystem free
+(besides its size: other files there may grow), dropping the least
+recently used copies first, before a copy and every 2 seconds. What it
+holds is kept in memory and read from the directory again as the
+server starts, the oldest file first: a read the cache answers writes
+nothing. Leftovers of copies a stop cut are removed then. A storage
+offline or removed has its cache not used (its copies stay); a cache
+taken out of the setting keeps its directory as it is: remove it by
+hand.
+
+`/metrics` has each cache's figures (`pkgpod_storage_cache_*`, see
+[Metrics](#metrics)) and doctor says whether each is used, or why not
+(a warning: its storage is read as ever), with its size and its share
+of reads answered.
+
 ## Signing keys
 
 pkgpod keeps its OpenPGP keys itself (no gpg). Debian, RPM, Arch and
@@ -1468,6 +1532,14 @@ What the server guards by itself is under [Disk space](#disk-space),
   the process started);
 - to server admins, the server's own:
   - `pkgpod_storage_offline{storage}`;
+  - each storage's [read cache](#read-cache) that `storage_cache`
+    names, labelled `{storage}`: `pkgpod_storage_cache_up` (1 while it
+    is used), `pkgpod_storage_cache_limit_bytes` (its size),
+    `pkgpod_storage_cache_size_bytes`, `pkgpod_storage_cache_entries`,
+    and the counters `pkgpod_storage_cache_hits_total` and
+    `pkgpod_storage_cache_misses_total` (GETs of the storage's files
+    answered from it, and from the storage while it was used) and
+    `pkgpod_storage_cache_served_bytes_total`;
   - each filesystem that holds online storages or the data directory,
     as last read ([Disk space](#disk-space)), labelled
     `{storages,data_dir}` (the storages' names, comma-separated, and
@@ -1526,8 +1598,9 @@ scrape_configs:
 Worth an alert: `pkgpod_disk_state{state="warn"}` or `"refuse"` at 1,
 `pkgpod_storage_offline` at 1, `pkgpod_run_outcome{outcome="ok"}` at 0
 or `pkgpod_run_last_success_timestamp_seconds` more than two days old,
-`pkgpod_audit_chain_broken` at 1, `pkgpod_mirror_sync_ok` at 0, and a
-rising `pkgpod_requests_rejected_total`.
+`pkgpod_audit_chain_broken` at 1, `pkgpod_mirror_sync_ok` at 0,
+`pkgpod_storage_cache_up` at 0, and a rising
+`pkgpod_requests_rejected_total`.
 
 ### Health and readiness
 
@@ -1709,6 +1782,10 @@ it knows:
 - storages offline since it started, and one online whose mark is gone
   since (a disk unmounted under it: what is written goes to the mount
   point);
+- each storage's [read cache](#read-cache): used (its directory, how
+  much it holds and its share of reads), or why not (a warning: the
+  directory not there, on the storage's own filesystem, not writable,
+  its storage not there or offline);
 - jobs running for more than six hours;
 - each proxy's upstream and each mirror's http(s) source asked a `HEAD`
   as their fetches would ask it, five seconds at most: one not reached

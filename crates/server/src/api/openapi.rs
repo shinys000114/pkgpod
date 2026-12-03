@@ -193,7 +193,7 @@ fn schemas() -> Value {
                                 (
                                     "id",
                                     text(
-                                        "What was checked: data_dir, database, schema, integrity, storage, disk, listener, tls, key, open_files, admin_password, clock, gc, scrub, audit, jobs, upstream, webhooks, settings, console_url, trusted_proxies.",
+                                        "What was checked: data_dir, database, schema, integrity, storage, cache, disk, listener, tls, key, open_files, admin_password, clock, gc, scrub, audit, jobs, upstream, webhooks, settings, console_url, trusted_proxies.",
                                     ),
                                 ),
                                 (

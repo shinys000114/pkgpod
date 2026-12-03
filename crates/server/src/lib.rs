@@ -227,6 +227,8 @@ pub struct App {
     pub disk: ops::disk::Disks,
     /// The requests the listeners take at once ([`ops::limit`]).
     pub limits: ops::limit::Limits,
+    /// The storages' read caches on a faster disk ([`ops::cache`]).
+    pub read_cache: ops::cache::ReadCache,
     /// What readyz found, on every listener, kept a second
     /// ([`ops::health`]).
     pub(crate) ready: ops::health::Kept,
@@ -373,6 +375,7 @@ impl App {
             oidc: oidc::Verifier::default(),
             disk: ops::disk::Disks::default(),
             limits,
+            read_cache: Default::default(),
             ready: Default::default(),
             stopping: Default::default(),
             egress: RwLock::new((0, Arc::new(egress))),
@@ -940,6 +943,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     let failed = auth::failed_writer(app.clone());
     let hooks = webhooks::worker(app.clone());
     let disks = ops::disk::watch(app.clone());
+    let caches = ops::cache::watch(app.clone());
     let daily = ops::daily::spawn(app.clone());
     let mgmt = web::router(app.clone());
     let addr = app.cfg.listen.clone();
@@ -988,6 +992,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     daily.abort();
     hooks.abort();
     disks.abort();
+    caches.abort();
     // Meanwhile the jobs stop (a sync's rsync with it), up to JOBS_STOP:
     // a job left running dies with the process, its rsync orphaned.
     let (drained, ()) = tokio::join!(
