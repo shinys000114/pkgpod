@@ -821,3 +821,155 @@ fn doctor_cli_asks_a_server_admin_s_server_too() {
         assert!(page.contains(&format!("{label}</span>")), "{label}: {page}");
     }
 }
+
+/// `/metrics` gives a server admin the server's own series, and no one
+/// else: each disk's size, room and state, the requests each listener's
+/// limit holds and refused, the last collection, the settings rows this
+/// build does not know, the failing webhooks and the process; as
+/// Prometheus reads it. The warn threshold is 1% here: the test's
+/// temporary directory is on a disk at least that full.
+#[test]
+fn metrics_server_admin_sees_the_server_itself() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    s.mkrepo("f -f files -s visibility=public");
+    s.upload_text("f", "a.txt", "hello 1.0.0");
+    let pw = admin_password(&s);
+    let metrics = |auth: Option<(&str, &str)>| {
+        let (st, m) = get(&format!("{}/metrics", s.api), auth);
+        assert_eq!(st, 200, "{m}");
+        m
+    };
+    let admin = || metrics(Some(("admin", pw.as_str())));
+    let has = |m: &str, line: &str| m.lines().any(|l| l == line);
+    let value = |m: &str, series: &str| -> Option<f64> {
+        let v = m
+            .lines()
+            .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '));
+        v.map(|v| v.parse().unwrap())
+    };
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !done() {
+            assert!(t.elapsed() < Duration::from_secs(15), "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let main = "storages=\"main\",data_dir=\"true\"";
+    let state = |st: &str| format!("pkgpod_disk_state{{{main},state=\"{st}\"}}");
+
+    let m = admin();
+    for line in [
+        format!("{} 1", state("ok")),
+        "pkgpod_config_deprecated{reason=\"unknown_setting\"} 0".into(),
+        "pkgpod_webhooks_failing 0".into(),
+        "pkgpod_requests_limit{listener=\"serving\"} 256".into(),
+        "pkgpod_requests_rejected_total{listener=\"serving\"} 0".into(),
+    ] {
+        assert!(has(&m, &line), "{line}:\n{m}");
+    }
+    let size = value(&m, &format!("pkgpod_disk_size_bytes{{{main}}}"));
+    assert!(size.is_some_and(|v| v > 0.0), "{m}");
+    for name in [
+        "process_resident_memory_bytes",
+        "process_open_fds",
+        "process_threads",
+    ] {
+        assert!(value(&m, name).is_some_and(|v| v > 0.0), "{name}:\n{m}");
+    }
+    let runs = |m: &str| m.lines().any(|l| l.starts_with("pkgpod_run_"));
+    assert!(!runs(&m), "no run kept yet:\n{m}");
+
+    // A disk past its warn threshold, told to a hook that fails.
+    let hook = format!("http://127.0.0.1:{}/hook", dead_port());
+    s.cli(&["webhook", "add", "alerts", &hook, "--events", "server"])
+        .unwrap();
+    s.pkgpod("settings --disk-warn-percent 1");
+    wait_for("the hook failing", &|| {
+        has(&admin(), "pkgpod_webhooks_failing 1")
+    });
+    let m = admin();
+    assert!(has(&m, &format!("{} 1", state("warn"))), "{m}");
+    assert!(has(&m, &format!("{} 0", state("ok"))), "{m}");
+
+    // The last collection; a settings row of another build.
+    s.pkgpod("gc");
+    sql(
+        &s,
+        "INSERT INTO settings (name, value) VALUES ('retired_setting', '1')",
+    );
+    let m = admin();
+    let ok_time = run_of(&s, "gc")["ok_time"].as_f64();
+    let series = "pkgpod_run_last_success_timestamp_seconds{task=\"gc\"}";
+    assert_eq!(value(&m, series), ok_time, "{m}");
+    for line in [
+        "pkgpod_run_outcome{task=\"gc\",outcome=\"ok\"} 1",
+        "pkgpod_run_problems{task=\"gc\"} 0",
+        "pkgpod_config_deprecated{reason=\"unknown_setting\"} 1",
+    ] {
+        assert!(has(&m, line), "{line}:\n{m}");
+    }
+
+    // An upload held in flight, its client sending part of its body,
+    // with a limit of one: the next request is refused.
+    let tok = s.add_token("metrics --admin");
+    s.pkgpod("settings --max-requests 1");
+    let mut up = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
+    let head = format!(
+        "PUT /f/held.txt HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {tok}\r\n\
+         Content-Length: 100\r\n\r\nhello"
+    );
+    up.write_all(head.as_bytes()).unwrap();
+    let in_flight = "pkgpod_requests_in_flight{listener=\"serving\"} 1";
+    wait_for("the upload in flight", &|| has(&admin(), in_flight));
+    // max_requests is read again within a second.
+    wait_for("a request refused", &|| {
+        reqwest::blocking::get(s.url("/f/a.txt")).unwrap().status() == 503
+    });
+    let m = admin();
+    for line in [
+        in_flight,
+        "pkgpod_requests_limit{listener=\"serving\"} 1",
+        "pkgpod_requests_rejected_total{listener=\"serving\"} 1",
+        "pkgpod_requests_rejected_total{listener=\"management\"} 0",
+    ] {
+        assert!(has(&m, line), "{line}:\n{m}");
+    }
+    drop(up);
+
+    // No one else: an anonymous caller, a user's token.
+    let reader = s.mktoken("ci --repos f");
+    let theirs = {
+        let r = reqwest::blocking::Client::new()
+            .get(format!("{}/metrics", s.api))
+            .bearer_auth(&reader)
+            .send()
+            .unwrap();
+        r.text().unwrap()
+    };
+    for other in [metrics(None), theirs] {
+        assert!(other.contains("pkgpod_repository_info"), "{other}");
+        for p in [
+            "pkgpod_disk_",
+            "pkgpod_requests_",
+            "pkgpod_run_",
+            "pkgpod_config_",
+            "pkgpod_webhooks_",
+            "process_",
+            "pkgpod_cgroup_",
+        ] {
+            assert!(!other.contains(p), "{p}:\n{other}");
+        }
+    }
+
+    // As Prometheus reads it.
+    let imgs = images_here(&["prom/prometheus:v3.5.0"]);
+    if let Some(img) = imgs.first() {
+        let dir = s.dir.path().join("prom");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.txt"), admin()).unwrap();
+        let (ok, out) = docker_sh_in(img, Some(&dir), "promtool check metrics < m.txt");
+        assert!(ok, "{out}");
+    }
+}

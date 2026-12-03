@@ -306,8 +306,9 @@ repositories are swamped; an API path past it is answered in the
 envelope, code `unavailable`. The health paths are outside both. A
 change of `max_requests` holds within a second. The server logs a
 warning at most once a minute while it refuses requests, with how
-many; `/readyz` tells a server admin the requests in flight, the
-limits and how many were refused since the start.
+many; `/readyz` and `/metrics` (`pkgpod_requests_rejected_total`,
+see [Monitoring](#monitoring)) tell a server admin the requests in
+flight, the limits and how many were refused since the start.
 
 On every listener, a request's body whose client sends nothing for 60
 seconds is cut (the upload fails), so that a stalled upload does
@@ -1035,7 +1036,9 @@ meanwhile) is left to the next garbage collection.
 The last scrub is kept as its run (`runs.scrub`): files checked,
 read through and their bytes, problems, files damaged or missing and
 how many of them versions name, cache rows forgotten, storages
-offline and storages whose mark went, and seconds rested.
+offline and storages whose mark went, and seconds rested. `/metrics`
+gives a server admin how it went and its problems
+([Monitoring](#monitoring)).
 
 ## Cleanup rules
 
@@ -1246,16 +1249,53 @@ repository id and hash) and keep the copies elsewhere.
 - `pkgpod_jobs_stopped` and `pkgpod_jobs_retried` (a repository's jobs
   kept that the server stopped under, and that ran one again);
 - `pkgpod_proxy_cache_bytes`;
-- to server admins, `pkgpod_storage_offline{storage}`,
-  `pkgpod_audit_chain_broken` and
-  `pkgpod_audit_chain_checked_timestamp_seconds` (once the daily run
-  checked the audit log);
 - `pkgpod_served_files_total`, `pkgpod_downloads_total` (counters since
-  the process started).
+  the process started);
+- to server admins, the server's own:
+  - `pkgpod_storage_offline{storage}`;
+  - each filesystem that holds online storages or the data directory,
+    as last read ([Disk space](#disk-space)), labelled
+    `{storages,data_dir}` (the storages' names, comma-separated, and
+    `true` or `false`): `pkgpod_disk_size_bytes`,
+    `pkgpod_disk_free_bytes` (free to the server),
+    `pkgpod_disk_used_ratio` (the whole percent the thresholds compare,
+    as a ratio) and `pkgpod_disk_state{state}` (1 for `ok`, `warn` or
+    `refuse`);
+  - for each `listener` (`serving`, the limit the serving listeners
+    share, and `management`; see [Requests at
+    once](#requests-at-once)): `pkgpod_requests_in_flight`,
+    `pkgpod_requests_limit` (0: none) and the counter
+    `pkgpod_requests_rejected_total` (answered 503 at once);
+  - for each `task` (`gc`, `scrub`) once a run is kept: when its last
+    run ended, however it went, `pkgpod_run_last_timestamp_seconds`;
+    how, `pkgpod_run_outcome{outcome}` (1 for `ok`, `problems` or
+    `failed`); when one last went `ok` and last `failed`,
+    `pkgpod_run_last_success_timestamp_seconds` and
+    `pkgpod_run_last_failure_timestamp_seconds`; and what its last run
+    found, `pkgpod_run_problems` (a scrub's problems, those it settled
+    by forgetting a proxy's cache rows included, so its outcome says
+    whether any is left; see [Scrub](#scrub); a collection finds none,
+    it fails);
+  - `pkgpod_audit_chain_broken` and
+    `pkgpod_audit_chain_checked_timestamp_seconds` (once the daily run
+    checked the audit log);
+  - `pkgpod_config_deprecated{reason}`: settings rows going away,
+    `unknown_setting` (a row this build does not know: another build's,
+    not read) and `deprecated_setting` (a setting set that a later
+    build drops);
+  - `pkgpod_webhooks_failing`: active webhooks whose last delivery
+    tried did not go;
+  - `process_resident_memory_bytes`, `process_open_fds`,
+    `process_max_fds`, `process_threads`, and the server's cgroup's
+    memory from its `memory.stat` (cgroup v2 only):
+    `pkgpod_cgroup_memory_anon_bytes` (the server's heap and its
+    children's, rsync's) and `pkgpod_cgroup_memory_file_bytes` (the page
+    cache charged to it).
 
 A repository's series are there for callers who may read it: anonymous
-callers see the public ones, every user the internal ones too. Scrape
-with a token of a user who may read the rest:
+callers see the public ones, every user the internal ones too; the
+server's own only a server admin. Scrape with a token of a user who may
+read the rest (a server admin's for the server's own):
 
 ```yaml
 scrape_configs:
