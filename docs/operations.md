@@ -138,9 +138,10 @@ What is in the database, and the commands that change it:
 
 `pkgpod repo formats` lists every format's settings with what they mean.
 
-`pkgpod admin` (`password`, `backup`, `restore`, `check`) works on the
-database itself and reads the same configuration file (`-c`). Run it as
-the server's user, so that what it writes stays the server's:
+`pkgpod admin` (`password`, `unlock`, `backup`, `restore`, `export`,
+`import`, `check`) works on the database itself and reads the same
+configuration file (`-c`). Run it as the server's user, so that what
+it writes stays the server's:
 
 ```sh
 sudo -u pkgpod pkgpod admin check
@@ -396,6 +397,26 @@ own. With Cloudflare:
   jobs cannot answer them.
 - What it serves from its cache does not reach pkgpod and is not
   counted as a download.
+- Every request comes to Caddy from Cloudflare's addresses. For failed
+  logins to be counted by client, list Cloudflare's networks (published
+  at `https://www.cloudflare.com/ips/`) in `trusted_proxies` beside
+  Caddy's address, and have Caddy pass on the `X-Forwarded-For` that
+  Cloudflare sends: Caddy keeps an incoming one only from the networks
+  its own `trusted_proxies` server option lists, and otherwise sends
+  Cloudflare's address alone, which pkgpod would then take for every
+  client's.
+
+  ```
+  {
+  	servers {
+  		trusted_proxies static <Cloudflare's networks>
+  	}
+  }
+  ```
+
+  ```sh
+  pkgpod settings --trusted-proxies '127.0.0.1, <Cloudflare's networks>'
+  ```
 
 ## Fetches from elsewhere
 

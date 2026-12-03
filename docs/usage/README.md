@@ -849,6 +849,14 @@ server admin's write token writes and reads, as anyone's does. A token
 of role admin is made with your password or `pkgpod login --admin`'s
 token.
 
+`pkgpod login` asks for your password and saves a **login token**:
+one that writes at most, or with `--admin` one of role admin, as the
+commands of an admin (of the server or of a repository) need. Either
+lasts 90 days (`pkgpod token list` shows it, of kind `login`); log in
+again then. A token makes no login token: only a password does. The
+token a plain `pkgpod login` saves does no admin's work: an admin logs
+in with `--admin` ([The CLI](#the-cli)).
+
 ```sh
 pkgpod token create apt --repos ppa                    # read ppa only
 pkgpod token create ci --repos ppa,files --write       # upload to those two
@@ -881,11 +889,26 @@ my tokens"); set by a server admin (`pkgpod user set <user>
 <user>`), it deletes them unless `--keep-tokens`, as for a password
 that may have leaked.
 
-More than ten wrong passwords in a row lock a user's password logins
-from that client for 15 minutes (429; the answers wait from the third
-wrong one), the right password too; tokens are not locked. A server
-admin lifts a lock with `pkgpod admin unlock <user>` on the server's
-machine (see the operations guide, Security notes).
+Password logins (the console's, and a password sent with Basic to the
+API or a serving listener) slow down and lock after failures: from the
+third wrong one in a row the answer waits a second, doubling up to 8;
+after more than ten, the user's password logins from that client are
+locked for 15 minutes, answered 429 with `Retry-After`, the right
+password too. A name that is no user's is answered the same. A right
+password clears the count. Tokens are never counted nor locked, so CI
+jobs and clients with tokens go on working. Failures are counted by
+client only where the server setting `trusted_proxies` is set: the
+client is then the address the request came from, or, from a proxy the
+setting lists, the one that proxy gives in `X-Forwarded-For`. Without
+it, they count for the user from every address at once, and one
+client's eleven wrong passwords lock the user out everywhere for 15
+minutes. Behind a reverse proxy (Caddy, nginx, a CDN) every request
+comes from the proxy: list it there ([Behind a reverse
+proxy](../operations.md#behind-a-reverse-proxy)). A lock is in the
+audit log (`login lock`) and kept
+across a restart; a server admin lifts it with `pkgpod admin unlock
+<user>` on the server's machine (or `DELETE
+/api/v1/users/<user>/locks`).
 
 ## Trusted publishing (CI)
 

@@ -710,9 +710,16 @@ console, the API, the CLI and every client.
   least open of its own and every member it lists, one not there
   counting as private (`pkgpod_proto::gate::visibility`, which the
   server asks as `serving::visibility`; `Auth::role` takes it).
-- A token (`pkgpod_` and 40 hex digits; stored hashed) acts for its
-  user, limited to the repositories it names (all if none) and to
-  reading unless it may write; it may expire.
+- A token (`pkgpod_`, 30 random base62 characters and their CRC32 in
+  6 more, checked before the database is read: `auth::well_formed`;
+  stored hashed) acts for its user, limited to the repositories it
+  names (all if none) and to its role (`read`, `write` or `admin`), a
+  ceiling: on each repository it does the least of its role and its
+  user's (`Auth::role`), and only a server admin's of role admin naming
+  no repository acts as a server admin. Its kind says how it was made:
+  `user` (`token create`), `login` (`pkgpod login`, 90 days, made only
+  with a password) or `trust` (a trust rule's, `tokens.rule`, deleted
+  with the rule). It may expire.
 - Console sessions are cookies (stored hashed); changes need the
   session's CSRF token. Over https (TLS, or `X-Forwarded-Proto`) the
   cookie is `__Host-pkgpod_session` (Secure, Path=/, no Domain), over
