@@ -1390,12 +1390,20 @@ mod tests {
             .unwrap();
     }
 
+    /// The events `scan` finds, with its cursor saved after them as a
+    /// round does ([`fan_out`]), so the next call finds only newer ones.
+    fn seen(app: &App) -> Vec<Event> {
+        let (events, cursor) = scan(app).unwrap();
+        fan_out(app, &events, cursor.as_ref()).unwrap();
+        events
+    }
+
     /// The labels set that `scan` finds, by name.
     fn labels_set(app: &App) -> Vec<String> {
-        let events = scan(app).unwrap();
-        let labels = events.iter().filter(|e| e.0 == "label");
+        let events = seen(app);
+        let labels = events.iter().filter(|e| e.kind == "label");
         labels
-            .map(|e| e.2["label"].as_str().unwrap().into())
+            .map(|e| e.payload["label"].as_str().unwrap().into())
             .collect()
     }
 
@@ -1405,7 +1413,7 @@ mod tests {
     #[test]
     fn webhooks_a_label_set_again_after_it_was_taken_off_is_sent() {
         let (_d, app) = crate::serving::proxy::tests::app();
-        assert!(scan(&app).unwrap().is_empty());
+        assert!(seen(&app).is_empty());
         hosted(&app, "acme");
         app.engine
             .label("acme", "rel", None, "", false, "test")
@@ -1428,23 +1436,23 @@ mod tests {
     #[test]
     fn webhooks_versions_after_a_deleted_repositorys_are_sent() {
         let (_d, app) = crate::serving::proxy::tests::app();
-        assert!(scan(&app).unwrap().is_empty());
+        assert!(seen(&app).is_empty());
         hosted(&app, "old");
         put(&app, "old", "a.txt");
         app.engine
             .label("old", "rel", None, "", false, "test")
             .unwrap();
-        let ev = scan(&app).unwrap();
+        let ev = seen(&app);
         assert_eq!(ev.len(), 3, "{ev:?}");
         app.engine.delete_repo("old").unwrap();
         hosted(&app, "new");
         app.engine
             .label("new", "rel", None, "", false, "test")
             .unwrap();
-        let events = scan(&app).unwrap();
+        let events = seen(&app);
         let said: Vec<(&str, &str)> = events
             .iter()
-            .map(|e| (e.0.as_str(), e.1.as_deref().unwrap()))
+            .map(|e| (e.kind.as_str(), e.repo.as_str()))
             .collect();
         assert_eq!(said, [("version", "new"), ("label", "new")]);
     }
