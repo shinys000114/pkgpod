@@ -534,6 +534,12 @@ empty directory (or one not there yet) and writes the storage's mark
 into it; it refuses one that holds other files and not this storage's
 mark (409, `holds files and no mark of storage <name>`): another
 server's storage, a disk mounted at the wrong path, someone's files.
+For a storage that holds repositories it also refuses an empty
+directory or one not there, its own path or another (409, `... is not
+there or empty (its disk not mounted?)`), and makes nothing: that is
+a disk not mounted, and its mark would bring the storage online
+without its files. `--empty` takes it anyway (API: `"empty": true`),
+and the repositories start without their files.
 `storage delete` refuses a storage that holds repositories; `main`
 cannot be removed. The console's Server page, Storage, counts what
 each repository takes (Storage use).
@@ -579,8 +585,9 @@ pkgpod storage adopt <name>
 which writes the storage's mark there, in place of none or of another's
 (it says whose), and brings it online at once. It refuses a directory
 that is not there or empty, a disk not mounted: mount it first (a
-storage to start empty again is set again: `pkgpod storage set <name>
-<path>` marks an empty directory). Adopt only what is this storage's:
+storage to start empty again, without its files, is set again with
+`pkgpod storage set <name> <path> --empty`). Adopt only what is this
+storage's:
 two servers sharing one storage collect each other's blobs.
 
 ## Signing keys

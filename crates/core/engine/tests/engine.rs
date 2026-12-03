@@ -538,7 +538,7 @@ fn create_repo_of_a_mirror_whose_tree_cannot_be_made_is_not_there() {
     let (d, e) = engine();
     let ro = d.path().join("ro");
     // Marked as it is set, then read-only.
-    e.set_storage("ro", &ro).unwrap();
+    e.set_storage("ro", &ro, false).unwrap();
     std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
     let err = e
         .create_repo(
@@ -701,7 +701,7 @@ fn gc_keeps_a_subtree_shared_across_storages() {
     // The same directory in repositories on two storages is one tree
     // object; each storage still keeps its own copy of the blobs in it.
     let (d, e) = engine();
-    e.set_storage("hdd", &d.path().join("hdd")).unwrap();
+    e.set_storage("hdd", &d.path().join("hdd"), false).unwrap();
     hosted(&e, "a");
     hosted_on(&e, "b", "hdd");
     upload(&e, "a", "f/x_1", "shared");
@@ -740,7 +740,7 @@ fn storage_f27_set_marks_an_empty_directory() {
     let mark = |dir: &std::path::Path| std::fs::read_to_string(dir.join(MARK)).unwrap();
     assert!(mark(&d.path().join("main")).contains(&format!("\nid {}\n", id("main"))));
     let hdd = d.path().join("hdd");
-    e.set_storage("hdd", &hdd).unwrap();
+    e.set_storage("hdd", &hdd, false).unwrap();
     assert!(mark(&hdd).contains(&format!("\nid {}\n", id("hdd"))));
     assert!(e.check_storages().unwrap().is_empty());
     let other = d.path().join("other");
@@ -758,7 +758,7 @@ fn storage_f27_set_marks_an_empty_directory() {
     e.check_storage_dir("hdd", &d.path().join("not-there"))
         .unwrap();
     // Moved: the same id, its mark left as it is.
-    e.set_storage("hdd", &other).unwrap();
+    e.set_storage("hdd", &other, false).unwrap();
     assert!(mark(&other).contains(&format!("\nid {}\n", id("hdd"))));
 }
 
@@ -770,7 +770,7 @@ fn storage_f27_set_marks_an_empty_directory() {
 fn storage_f27_an_offline_storage_is_not_written() {
     let (d, e) = engine();
     let hdd = d.path().join("hdd");
-    e.set_storage("hdd", &hdd).unwrap();
+    e.set_storage("hdd", &hdd, false).unwrap();
     hosted(&e, "hello");
     hosted_on(&e, "acme", "hdd");
     upload(&e, "acme", "f/x_1", "kept");
@@ -828,6 +828,45 @@ fn storage_f27_an_offline_storage_is_not_written() {
     assert!(matches!(e.adopt_storage("hdd"), Err(Error::Invalid(_))));
 }
 
+/// A storage that holds repositories is not set on an empty directory,
+/// or one not there (its disk not mounted), its own path or another:
+/// that would bring it online without its files. Only when told to
+/// start it empty. One that holds none is set there as ever.
+#[test]
+fn storage_f27_set_refuses_an_empty_directory_unless_told() {
+    let (d, e) = engine();
+    let hdd = d.path().join("hdd");
+    e.set_storage("hdd", &hdd, false).unwrap();
+    hosted_on(&e, "acme", "hdd");
+    upload(&e, "acme", "f/x_1", "kept");
+    // Not mounted: the mount point is empty, and the storage offline.
+    std::fs::rename(&hdd, d.path().join("hdd.away")).unwrap();
+    std::fs::create_dir(&hdd).unwrap();
+    assert_eq!(e.check_storages().unwrap().len(), 1);
+    let elsewhere = d.path().join("elsewhere");
+    for dir in [&hdd, &elsewhere] {
+        let err = e.set_storage("hdd", dir, false).unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err}");
+        assert!(err.to_string().contains("not mounted?"), "{err}");
+        assert!(!dir.join(MARK).exists(), "{}", dir.display());
+    }
+    let path = |name: &str| {
+        let all = e.storage_list().unwrap();
+        all.into_iter().find(|s| s.name == name).unwrap().path
+    };
+    assert_eq!(path("hdd"), hdd);
+    assert!(e.offline("hdd").is_some());
+    // Told to: marked, and online without its files.
+    e.set_storage("hdd", &hdd, true).unwrap();
+    assert!(hdd.join(MARK).is_file());
+    assert_eq!(e.recheck_storage("hdd").unwrap(), None);
+    // A storage that holds no repository: as ever.
+    e.set_storage("spare", &d.path().join("spare"), false)
+        .unwrap();
+    e.set_storage("spare", &elsewhere, false).unwrap();
+    assert!(elsewhere.join(MARK).is_file());
+}
+
 #[test]
 fn storages_naming_one_directory() {
     let (d, e) = engine();
@@ -836,24 +875,25 @@ fn storages_naming_one_directory() {
     // The same directory under another name, also through a link or
     // with a trailing slash, is refused.
     assert!(matches!(
-        e.set_storage("again", &main),
+        e.set_storage("again", &main, false),
         Err(Error::Conflict(_))
     ));
     std::os::unix::fs::symlink(&main, d.path().join("link")).unwrap();
     assert!(matches!(
-        e.set_storage("link", &d.path().join("link")),
+        e.set_storage("link", &d.path().join("link"), false),
         Err(Error::Conflict(_))
     ));
     let mut slash = main.clone().into_os_string();
     slash.push("/");
     assert!(matches!(
-        e.set_storage("slash", std::path::Path::new(&slash)),
+        e.set_storage("slash", std::path::Path::new(&slash), false),
         Err(Error::Conflict(_))
     ));
     // One that becomes the same directory later (a mount, a link made
     // afterwards): GC still keeps what the other storage's
     // repositories name.
-    e.set_storage("later", &d.path().join("later")).unwrap();
+    e.set_storage("later", &d.path().join("later"), false)
+        .unwrap();
     std::fs::remove_dir_all(d.path().join("later")).unwrap();
     std::os::unix::fs::symlink(&main, d.path().join("later")).unwrap();
     hosted(&e, "r");

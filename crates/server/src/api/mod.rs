@@ -3055,6 +3055,10 @@ pub(crate) async fn storages(State(app): St, Who(c): Who) -> Result<Json<Value>>
 #[serde(deny_unknown_fields)]
 pub(crate) struct StorageReq {
     pub(crate) path: String,
+    /// Mark an empty directory (or one not there) for a storage that
+    /// holds repositories: they start without their files.
+    #[serde(default)]
+    pub(crate) empty: bool,
 }
 
 pub(crate) async fn storage_set(
@@ -3066,6 +3070,8 @@ pub(crate) async fn storage_set(
     app.require_admin(&c)?;
     let path = std::path::PathBuf::from(&req.path);
     if path.is_absolute() {
+        // An empty mount point is refused before it is made or written.
+        app.engine.check_not_emptied(&name, &path, req.empty)?;
         // The server (its user) must be able to keep files there.
         let probe = path.join(format!(".pkgpod-probe-{}", std::process::id()));
         std::fs::create_dir_all(&path)
@@ -3081,7 +3087,7 @@ pub(crate) async fn storage_set(
         // disk mounted at the wrong path) are not taken for its own.
         app.engine.check_storage_dir(&name, &path)?;
     }
-    app.engine.set_storage(&name, &path)?;
+    app.engine.set_storage(&name, &path, req.empty)?;
     app.engine.recheck_storage(&name)?;
     app.auth.audit(c.name(), "storage", &name, &req.path);
     Ok(StatusCode::NO_CONTENT)

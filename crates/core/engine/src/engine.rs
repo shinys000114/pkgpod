@@ -283,7 +283,11 @@ impl Engine {
         })
     }
 
-    pub fn set_storage(&self, name: &str, path: &Path) -> Result<()> {
+    /// Adds storage `name` in directory `path`, or moves it there. A
+    /// directory not there or empty is marked as the storage's: for a
+    /// storage that holds repositories only when `empty` says to start
+    /// it so ([`Engine::check_not_emptied`]).
+    pub fn set_storage(&self, name: &str, path: &Path, empty: bool) -> Result<()> {
         check_name("storage", name)?;
         if !path.is_absolute() {
             return Err(Error::Invalid(format!(
@@ -291,6 +295,7 @@ impl Engine {
                 path.display()
             )));
         }
+        self.check_not_emptied(name, path, empty)?;
         // Two storages in one directory would each collect the other's
         // blobs as garbage.
         for (other, p) in self.storages()? {

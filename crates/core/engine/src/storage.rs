@@ -11,7 +11,8 @@
 //!
 //! The mark is written where nothing else is: by [`Engine::set_storage`]
 //! into a directory that is not there or empty (a new data directory's
-//! `main` among them), and by an adoption or a restore whatever is
+//! `main` among them; for a storage that holds repositories only when
+//! told to start it empty), and by an adoption or a restore whatever is
 //! there.
 
 use std::io::Write;
@@ -250,6 +251,35 @@ impl Engine {
         )))
     }
 
+    /// Refused when storage `name` holds repositories and `dir` is not
+    /// there or empty, unless `empty` says to start it so: that is a
+    /// disk not mounted, whose mark would bring the storage online
+    /// without its files (writes going to the disk under it, versions
+    /// naming blobs it does not have). A directory that cannot be read
+    /// is left to the checks after.
+    pub fn check_not_emptied(&self, name: &str, dir: &Path, empty: bool) -> Result<()> {
+        if empty || !self::empty(dir).unwrap_or(false) {
+            return Ok(());
+        }
+        let repos: i64 = self.db().read(|c| {
+            c.query_row(
+                "SELECT count(*) FROM repos WHERE storage = ?1",
+                [name],
+                |r| r.get(0),
+            )
+        })?;
+        if repos == 0 {
+            return Ok(());
+        }
+        Err(Error::Conflict(format!(
+            "storage {name} holds {repos} repositories and {} is not there or empty \
+             (its disk not mounted?): mount it, or move the storage's files there with its \
+             mark; to start the storage empty, without its files, set it with empty \
+             (pkgpod storage set --empty)",
+            dir.display()
+        )))
+    }
+
     /// Writes storage `name`'s mark into `dir` if the directory is not
     /// there or empty (made then); leaves any other alone.
     pub(crate) fn mark_if_empty(&self, name: &str, dir: &Path) -> Result<()> {
@@ -264,15 +294,15 @@ impl Engine {
     /// its mark there, in place of none or of another storage's (whose
     /// id is returned), and brings it online. The directory must hold
     /// files: one not there or empty is a disk not mounted, mounted
-    /// first (a storage started empty again is set, not adopted).
+    /// first (a storage started empty again is set with `empty`, not
+    /// adopted).
     pub fn adopt_storage(&self, name: &str) -> Result<Option<String>> {
         let (path, id) = self.storage_row(name)?;
         let was = read_mark(&path).map_err(|e| io_at(&path, e))?;
         if was.as_deref() != Some(id.as_str()) {
             if empty(&path).map_err(|e| io_at(&path, e))? {
                 return Err(Error::Invalid(format!(
-                    "storage {name}: its directory is not there or empty: mount its disk \
-                     (to start it empty, storage set it)"
+                    "storage {name}: its directory is not there or empty: mount its disk"
                 )));
             }
             write_mark(&path, name, &id)?;

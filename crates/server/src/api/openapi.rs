@@ -1707,7 +1707,17 @@ fn schemas() -> Value {
         ),
         (
             "StorageSet",
-            object("", vec![("path", string())], &["path"]),
+            object(
+                "",
+                vec![
+                    ("path", string()),
+                    (
+                        "empty",
+                        json!({"type": "boolean", "description": "Take a directory that is empty or not there for a storage that holds repositories: they start without their files. Without it that is refused (409), as a disk not mounted."}),
+                    ),
+                ],
+                &["path"],
+            ),
         ),
         (
             "Import",

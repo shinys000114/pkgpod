@@ -1464,14 +1464,14 @@ mod tests {
     fn served_sees_a_storage_moved_at_once() {
         let (d, app) = crate::serving::proxy::tests::app();
         let hdd = d.path().join("hdd");
-        app.engine.set_storage("hdd", &hdd).unwrap();
+        app.engine.set_storage("hdd", &hdd, false).unwrap();
         let mut n = new("hello", Kind::Hosted, json!({}));
         n.storage = Some("hdd".into());
         app.create_repo(n, "test").unwrap();
         assert_eq!(app.served("hello").unwrap().repo.storage_path, hdd);
         let moved = d.path().join("moved");
         std::fs::rename(&hdd, &moved).unwrap();
-        app.engine.set_storage("hdd", &moved).unwrap();
+        app.engine.set_storage("hdd", &moved, false).unwrap();
         assert_eq!(app.served("hello").unwrap().repo.storage_path, moved);
     }
 

@@ -486,7 +486,15 @@ pub enum StorageCmd {
     List,
     /// Add a storage, or change its directory (an empty one, or one
     /// with the storage's mark).
-    Set { name: String, path: String },
+    Set {
+        name: String,
+        path: String,
+        /// Take an empty directory (or one not there) for a storage that
+        /// holds repositories: they start without their files. Without
+        /// it that is refused, as a disk not mounted.
+        #[arg(long)]
+        empty: bool,
+    },
     /// Take the files in a storage's directory for its own: write its
     /// mark there, and bring it online.
     Adopt { name: String },
@@ -1910,11 +1918,11 @@ pub fn run(
                     table(rows);
                 });
             }
-            StorageCmd::Set { name, path } => {
+            StorageCmd::Set { name, path, empty } => {
                 c.send(
                     Method::PUT,
                     &format!("/api/v1/storages/{}", enc(&name)),
-                    &json!({"path": path}),
+                    &json!({"path": path, "empty": empty}),
                 )?;
             }
             StorageCmd::Delete { name } => {

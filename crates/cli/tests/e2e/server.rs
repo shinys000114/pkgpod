@@ -1138,7 +1138,9 @@ fn storage_of(s: &Server, name: &str) -> serde_json::Value {
 
 /// A storage's directory holds its mark, with its id: a new data
 /// directory's main, and a storage set on an empty directory. One that
-/// holds other files and no mark of the storage's is refused.
+/// holds other files and no mark of the storage's is refused, and so
+/// is an empty one for a storage that holds repositories (a disk not
+/// mounted) unless it is to start empty.
 #[test]
 fn storage_f27_set_marks_an_empty_directory_and_refuses_files() {
     let s = Server::start();
@@ -1167,6 +1169,17 @@ fn storage_f27_set_marks_an_empty_directory_and_refuses_files() {
     std::fs::copy(hdd.join(".pkgpod-storage"), other.join(".pkgpod-storage")).unwrap();
     s.pkgpod(&format!("storage set hdd {}", other.display()));
     assert_eq!(storage_of(&s, "hdd")["path"], other.display().to_string());
+    // Holding a repository: neither made nor marked, unless told.
+    s.pkgpod("repo create f -f files --storage hdd");
+    let empty = s.dir.path().join("empty");
+    let set = format!("storage set hdd {}", empty.display());
+    let e = s.try_pkgpod(&set).unwrap_err();
+    assert!(e.contains("not mounted?") && e.contains("--empty"), "{e}");
+    assert!(!empty.exists());
+    assert_eq!(storage_of(&s, "hdd")["path"], other.display().to_string());
+    s.pkgpod(&format!("{set} --empty"));
+    assert_eq!(storage_of(&s, "hdd")["path"], empty.display().to_string());
+    assert!(mark(&empty).contains(&format!("\nid {id}\n")));
 }
 
 /// The server started while a storage's disk is not mounted (its mount

@@ -287,7 +287,8 @@ pub fn import(
                 p
             }
         };
-        app.engine.set_storage(name, &path)?;
+        // A new storage of the new data: no repository holds it yet.
+        app.engine.set_storage(name, &path, false)?;
     }
     log("storages set");
 
@@ -1233,7 +1234,7 @@ mod tests {
         // A storage that was inside the old data directory must be
         // given its place.
         old.engine
-            .set_storage("inside", &d.path().join("data/inside"))
+            .set_storage("inside", &d.path().join("data/inside"), false)
             .unwrap();
         let dump2 = d.path().join("dump2");
         export(&old, &dump2, all(), &mut |_| {}).unwrap();

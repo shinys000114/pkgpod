@@ -547,6 +547,7 @@ pub(crate) async fn storage_set(
 ) -> Response {
     let req = api::StorageReq {
         path: form_get(&form, "path").trim().to_string(),
+        empty: false,
     };
     match api::storage_set(
         State(app),

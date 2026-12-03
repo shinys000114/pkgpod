@@ -882,7 +882,7 @@ pub(super) mod tests {
         // reach, a key.
         let slow = d.join("slow");
         std::fs::create_dir_all(&slow).unwrap();
-        app.engine.set_storage("slow", &slow).unwrap();
+        app.engine.set_storage("slow", &slow, false).unwrap();
         app.auth
             .create_user("alice", "a long password", false)
             .unwrap();

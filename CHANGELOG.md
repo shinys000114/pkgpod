@@ -565,7 +565,9 @@ Operations:
   repository's newest ten kept.
 - Storages: each directory holds its storage's mark
   (`.pkgpod-storage`, its name and id), written by `storage set` into
-  an empty directory (one holding other files is refused, 409). A
+  an empty directory (one holding other files is refused, 409, and an
+  empty one for a storage that holds repositories, a disk not mounted,
+  unless `--empty` says to start it so). A
   storage whose directory lacks its mark as the server starts (a disk
   not mounted, another server's storage) is offline: its repositories,
   and groups listing one, answer 503, nothing is written or collected
