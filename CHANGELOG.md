@@ -34,7 +34,13 @@ scripts see (each is described below):
   longer comes from a proxy member.
 - Each storage holds its mark, `.pkgpod-storage`: one without it (a
   storage an import took over in place) is offline, its repositories
-  answering 503, until `pkgpod storage adopt <name>`.
+  answering 503, until `pkgpod storage adopt <name>`; meanwhile `admin
+  backup` and `admin export` are refused.
+- Two limits are on by default: a disk at or past 95% full takes no
+  new bytes (uploads and publishes are answered 507, syncs and imports
+  do not start; `disk_refuse_percent`), and the serving listeners take
+  256 requests at once (`max_requests`), answering one more 503 with
+  `Retry-After: 1`. 0 turns either off.
 - A job the server stopped under is `stopped`, not `cancelled`, and a
   sync or republish so stopped runs again at the next start.
 - `pkgpod login --oidc` and the action ask the CI for a token for the
@@ -506,7 +512,13 @@ Operations:
 - `pkgpod admin check [--deep]` checks that every version reads whole
   and every blob it names is stored (and, deep, has its hash), and that
   the audit log's hash chain holds; it gives the total when there are
-  more problems than it lists.
+  more problems than it lists. Each blob damaged or missing is named
+  with what it affects: the versions that name it (the current one,
+  the labelled ones, the newest others), where in them, and the
+  proxies' caches. Like the server, it reads the storages' marks
+  first, and skips and names a storage offline rather than finding its
+  every blob missing; `admin backup` and `admin export` are refused
+  while one is.
 - The audit log: each row has what its target is, a repository's id
   and a hash chained to the row before, so a row changed or removed by
   hand shows (the daily run checks it, `/metrics` has
@@ -531,7 +543,12 @@ Operations:
   out with a warning), each repository whole or not at all (blobs from
   the dump or `--blobs-from` stores), each tree reported the same as
   exported or not; trust rules and tokens are made again, as it
-  prints.
+  prints. A dump carries the package names each repository has held
+  (`names.jsonl`), so that a group still keeps them from its proxies
+  after the import; one an older build made has none, and is taken
+  in as before. The import ends by naming each storage the server will
+  find offline (one taken over in place holds the old server's mark),
+  with `pkgpod storage adopt <name>`.
 - `pkgpod serve` holds a lock on `<data_dir>/pkgpod.lock` (its pid in
   it): a second server on the same data directory is refused. At start
   it removes what a stopped or killed server left half done (import
@@ -582,16 +599,58 @@ Operations:
   directory is read as the server starts, every 30 seconds, after a
   507 and when the disk settings or storages change; it is `ok`,
   `warn` or `refuse` by `disk_warn_percent` (85) and
-  `disk_refuse_percent` (95), 0 turning either off. The storage list
-  gives each storage's `used`, `free` and `state`, the console's
-  overview one figure per filesystem (the data directory's too), and
-  a refusal for a full disk is a 507 of code `disk_full`.
-- The last garbage collection (daily or `pkgpod gc`, not a dry run)
-  and the last daily check of the audit log are kept, failed or not:
-  when, how long, `ok`, `problems` (a broken chain) or `failed`, what
-  each counted, and when one last went well and last failed. A
+  `disk_refuse_percent` (95), 0 turning either off. At `refuse` no new
+  bytes go to that disk, refused before the body is read with a 507 of
+  code `disk_full` that says how full and the threshold: uploads,
+  publishes and registry pushes to the repositories there (to every
+  repository while the data directory's is), and the start of a sync
+  or an import (a scheduled sync is skipped). Reads, deletes and
+  yanks, labels, promotions, collections, logins, a running sync and
+  proxies' caching go on. The storage list gives each storage's
+  `used`, `free` and `state`, and the console's overview one figure
+  per filesystem (the data directory's too).
+- The last garbage collection (daily or `pkgpod gc`, not a dry run),
+  the last scrub and the last check of the audit log are kept, failed
+  or not: when, how long, `ok`, `problems` (a broken chain, files
+  damaged or missing) or `failed`, what each counted, and when one last
+  went well and last failed. A
   collection a broken version stops is no longer only a log line: the
   console's overview marks the last one failed, with why.
+- Garbage collection lets commits go on: it marks what stays without
+  the lock commits take, and removes in short rounds, marking first
+  what was committed meanwhile; a large directory changed in one file
+  is marked by its new parts only. One collection runs at a time:
+  another (the daily one, another admin's) waits for it, a dry run
+  does not. A change whose new files reference blobs a collection
+  removed (an image's layers) is refused as stale.
+- A daily scrub, after the garbage collection: every blob a version or
+  a proxy's cache names is checked to be there with its size, and a
+  share of them read through for its sha256, so that every one is read
+  in `scrub_days` days (30; 0 hashes none), at most 50 MiB/s and
+  resting while the server is busy; a storage offline, or one whose
+  mark went since the start, is skipped and said. A blob damaged or
+  missing that only proxies' caches name is forgotten and fetched
+  again when next asked; one a version names is never moved or
+  removed, but told with every version, label and path that names it
+  (an error in the log, an audit row on each repository, the `server`
+  event, its run kept `problems`). A blob read through and found
+  damaged is marked so, and the next write of the same content (an
+  upload, a proxy's fetch) replaces it though it has the right length.
+- Doctor says what is wrong, each finding `ok`, `warn` or `fail` with
+  the command that fixes it, and fixes nothing: `pkgpod admin doctor`
+  on the server's host, the server stopped or running (the
+  configuration file, the data directory's owner and modes, the
+  database, its schema and `quick_check`, the storages' marks, the
+  disks, signing keys and their expiry, TLS files, the listeners'
+  addresses, the limit of open files, the kernel's clock, the last
+  runs, the settings); `pkgpod doctor` from any host (the server
+  reached and its certificate, the CLI's and the server's versions,
+  the token's expiry, the clocks' difference) and, to a server admin,
+  `GET /api/v1/doctor`, the running server's own (its listeners,
+  storages, long jobs, upstreams, logins through a proxy
+  `trusted_proxies` does not list, failing webhooks). A failure exits
+  1, a warning only with `--strict`; `--json` prints the report. The
+  console's Server overview shows its quick checks.
 - Webhook event `server`, for webhooks of every repository: the
   server's own alerts (a disk past a threshold or below them again, a
   scrub's problems, a failed garbage collection), each state once a
@@ -730,8 +789,14 @@ Operations:
     when the upstream has not answered in 5 s, as metadata is; a file
     not kept yet is passed to the client while it is stored.
 - `/metrics` on the management listener for Prometheus: repositories
-  (those the caller may read), versions, packages, mirrors' syncs,
-  files served and downloads since start.
+  (those the caller may read), versions, packages, whether each is
+  offline, mirrors' syncs, files served and downloads since start; to
+  server admins the server's own: storages offline, each disk's size,
+  free bytes, use and state, the requests in flight, refused and the
+  limits, the last collection's and scrub's outcome, times and
+  problems, the audit chain, settings rows going away, failing
+  webhooks, and the process's memory, files and threads with its
+  cgroup's memory.
 - A release has the .deb files, the source package, static binaries
   for x86_64 and aarch64, `checksums.txt` and `THIRD-PARTY-NOTICES`
   (the licences of the crates the binary links, also in
