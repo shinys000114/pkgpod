@@ -2115,7 +2115,7 @@ fn ops() -> Vec<Op> {
             .empty(204, "Removed."),
         op("get", "/api/v1/webhooks", "webhooks", "Outgoing webhooks, each with its last delivery (server admin).")
             .reply(200, "The webhooks.", array(sref("Webhook"))),
-        op("post", "/api/v1/webhooks", "webhook_put", "Add a webhook, or change the one of the same name (server admin); a secret left out is kept.")
+        op("post", "/api/v1/webhooks", "webhook_put", "Add a webhook, or change the one of the same name (server admin); a secret left out is kept, but not for another origin or kind (400, field secret: give it again, \"\" for none). Deliveries queued before its URL or kind changed fail.")
             .body("Webhook")
             .reply(201, "The webhook.", sref("Webhook")),
         op("delete", "/api/v1/webhooks/{name}", "webhook_delete", "Remove a webhook and its deliveries (server admin).")

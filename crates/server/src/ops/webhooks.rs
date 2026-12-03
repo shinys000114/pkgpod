@@ -237,25 +237,37 @@ pub fn put_hook(app: &App, mut h: Hook) -> Result<Hook> {
             .repo(r)
             .map_err(|_| Error::NotFound(format!("no repository {r:?}")))?;
     }
-    let kept: Option<String> = app.db.read(|c| {
-        c.query_row(
-            "SELECT secret FROM webhooks WHERE name = ?1",
-            [&h.name],
-            |r| r.get(0),
-        )
-        .optional()
-    })?;
-    let secret = match (&h.secret, kept) {
-        (Some(s), _) => s.trim().to_string(),
-        (None, Some(k)) => k,
-        (None, None) => String::new(),
-    };
-    if h.kind == "github" && secret.is_empty() {
-        return Err(Error::Invalid(
-            "a github webhook's secret is a token that may dispatch to the repository".into(),
-        ));
-    }
+    // The hook as it was, changed, and its deliveries not sent yet
+    // settled, in one write.
     app.db.write(|tx| {
+        let was: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT url, kind, secret FROM webhooks WHERE name = ?1",
+                [&h.name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let secret = match (&h.secret, &was) {
+            (Some(s), _) => s.trim().to_string(),
+            // The secret kept goes nowhere else: not to another origin
+            // (a token sent as Bearer), nor as another kind's.
+            (None, Some((url, kind, k)))
+                if !k.is_empty() && (*kind != h.kind || origin(url) != origin(&h.url)) =>
+            {
+                return Err(Error::field(
+                    "secret",
+                    "sent to another origin or as another kind, the webhook needs its secret \
+                     given again (\"\" for none): the one kept is not sent elsewhere",
+                ));
+            }
+            (None, Some((_, _, k))) => k.clone(),
+            (None, None) => String::new(),
+        };
+        if h.kind == "github" && secret.is_empty() {
+            return Err(Error::Invalid(
+                "a github webhook's secret is a token that may dispatch to the repository".into(),
+            ));
+        }
         tx.execute(
             "INSERT INTO webhooks (name, url, kind, secret, events, repos, active, template,
                content_type, created)
@@ -274,12 +286,31 @@ pub fn put_hook(app: &App, mut h: Hook) -> Result<Hook> {
                 h.content_type,
                 pkgpod_base::now()
             ],
-        )
+        )?;
+        // Queued for where it went: not sent to where it goes now.
+        if was.is_some_and(|(url, kind, _)| url != h.url || kind != h.kind) {
+            tx.execute(
+                "UPDATE webhook_deliveries SET state = 'failed', next_try = NULL, done = ?1,
+                   error = ?2
+                 WHERE state = 'pending' AND hook = (SELECT id FROM webhooks WHERE name = ?3)",
+                params![pkgpod_base::now(), NOT_SENT, h.name],
+            )?;
+        }
+        Ok::<_, Error>(())
     })?;
     hooks(app)?
         .into_iter()
         .find(|x| x.name == h.name)
         .ok_or_else(|| Error::Invalid("webhook vanished".into()))
+}
+
+/// Why a delivery queued before its hook's URL or kind changed is not
+/// sent.
+const NOT_SENT: &str = "not sent: the webhook's URL or kind changed after it was queued";
+
+/// The origin of hook URL `url`, as kept (None: none is read from it).
+fn origin(url: &str) -> Option<pkgpod_base::addr::Origin> {
+    webhook_url(url).ok().map(|a| a.origin())
 }
 
 /// A template hook's body and content type as they are kept: a body
@@ -1035,10 +1066,12 @@ async fn deliver(app: &Arc<App>) -> Result<usize> {
         let app2 = app.clone();
         crate::api::blocking(app, move |_| {
             app2.db.write(|tx| {
+                // Not pending again once failed meanwhile (its hook
+                // changed): it would go where the hook goes now.
                 tx.execute(
                     "UPDATE webhook_deliveries SET state = ?1, attempts = ?2, status = ?3, error = ?4,
                        next_try = ?5, done = CASE WHEN ?1 = 'pending' THEN NULL ELSE ?6 END
-                     WHERE id = ?7",
+                     WHERE id = ?7 AND (state = 'pending' OR ?1 != 'pending')",
                     params![state, tries, status, error, next, now, id],
                 )
             })?;
@@ -1295,6 +1328,70 @@ mod tests {
             .map(|e| (e.0.as_str(), e.1.as_deref().unwrap()))
             .collect();
         assert_eq!(said, [("version", "new"), ("label", "new")]);
+    }
+
+    /// A hook changed to send elsewhere, to another origin or as another
+    /// kind, needs its secret given again (or none): the one kept is not
+    /// sent there. What was queued for it before it goes elsewhere is
+    /// not sent; a change of anything else keeps both.
+    #[test]
+    fn hooks_sent_elsewhere_need_their_secret_again() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let save = |url: &str, kind: &str, secret: Option<&str>| {
+            let mut h = hook("h", kind, &["version"]);
+            h.url = url.into();
+            h.secret = secret.map(String::from);
+            if kind == "template" {
+                h.template = "{{event}}".into();
+            }
+            put_hook(&app, h)
+        };
+        let pending = || -> Vec<(String, String)> {
+            deliveries(&app, "h", 10)
+                .unwrap()
+                .iter()
+                .map(|d| {
+                    let s = |k: &str| d[k].as_str().unwrap_or("").to_string();
+                    (s("state"), s("error"))
+                })
+                .collect()
+        };
+        let h = save("http://127.0.0.1:9/hook", "json", Some("s3cret")).unwrap();
+        assert!(h.has_secret);
+        ping(&app, "h").unwrap();
+        // Its events: the same receiver, its secret and what is queued kept.
+        let mut more = hook("h", "json", &["version", "label"]);
+        more.url = "http://127.0.0.1:9/hook".into();
+        assert!(put_hook(&app, more).unwrap().has_secret);
+        assert_eq!(pending(), [("pending".into(), String::new())]);
+        // Another path of the same origin: its secret kept, what was
+        // queued not sent there.
+        let h = save("http://127.0.0.1:9/other", "json", None).unwrap();
+        assert!(h.has_secret);
+        assert_eq!(pending(), [("failed".into(), NOT_SENT.into())]);
+        ping(&app, "h").unwrap();
+        for (url, kind) in [
+            ("http://127.0.0.1:10/other", "json"),
+            ("https://127.0.0.1:9/other", "json"),
+            ("http://127.0.0.1:9/other", "template"),
+        ] {
+            let e = save(url, kind, None).unwrap_err();
+            assert!(
+                matches!(&e, Error::Field { field, .. } if field == "secret"),
+                "{url} {kind}: {e:?}"
+            );
+        }
+        let kept = hooks(&app).unwrap();
+        assert_eq!(kept[0].url, "http://127.0.0.1:9/other");
+        assert_eq!(pending()[0], ("pending".into(), String::new()));
+        // Given again, or none.
+        let h = save("http://127.0.0.1:10/other", "json", Some("other")).unwrap();
+        assert!(h.has_secret);
+        assert_eq!(pending()[0], ("failed".into(), NOT_SENT.into()));
+        let h = save("http://127.0.0.1:9/other", "template", Some("")).unwrap();
+        assert!(!h.has_secret);
+        // With none kept, nothing to keep from elsewhere.
+        assert!(save("http://127.0.0.1:11/x", "json", None).is_ok());
     }
 
     /// A template hook is saved with a template whose placeholders are

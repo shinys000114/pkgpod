@@ -1066,6 +1066,13 @@ pkgpod webhook deliveries audit           # pkgpod webhook retry audit <id>
 pkgpod webhook remove audit
 ```
 
+`webhook add` with the name of one changes it. A secret is kept
+unless one is given, but not for another origin (scheme, host, port)
+or another kind: such a change needs the secret given again
+(`--secret-stdin`, empty for none). Deliveries queued before its URL or
+kind changed are not sent where it goes now: they fail, and
+`webhook retry` sends one there.
+
 | Event | When |
 | --- | --- |
 | `version` | A repository has a new version: an upload, an operation, a promotion, a rollback, a cleanup. |
