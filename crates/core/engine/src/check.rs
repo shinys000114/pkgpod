@@ -17,10 +17,17 @@
 //! sha256 a day, read at most [`Options::rate`] bytes a second and
 //! resting while [`Options::pause`] says the server is busy.
 //!
-//! A blob read through and found damaged (other bytes, or unreadable)
-//! is marked so in its store ([`Store::mark_damaged`]), which then
-//! replaces it on the next write of its content; one found whole loses
-//! a mark it had.
+//! A blob found of other bytes, or of another size than named, is
+//! marked so in its store ([`Store::mark_damaged`]), which then
+//! replaces it on the next write of its content; one read through and
+//! found whole loses a mark it had. A blob marked is damaged to every
+//! check, read through or not ([`Damage::Marked`]), until then. One that
+//! could not be read, tried twice, is told ([`Damage::Unreadable`]) and
+//! nothing more: a read error may pass (a disk's moment, too many files
+//! open), and its bytes may be whole.
+//!
+//! A version that retention let go while the check ran, its trees
+//! removed by a collection, is skipped, as the collection does.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -193,7 +200,10 @@ pub enum Damage {
     Size { has: u64, expected: u64 },
     /// There, its bytes not of that sha256.
     Sha256,
-    /// There, and could not be read through.
+    /// There, marked damaged by a check before ([`Store::mark_damaged`]),
+    /// not read through by this one.
+    Marked,
+    /// There, and could not be read (twice): told, not marked.
     Unreadable,
 }
 
@@ -204,6 +214,7 @@ impl Damage {
             Damage::Missing => "is missing from the store".into(),
             Damage::Size { has, expected } => format!("has {has} bytes, {expected} expected"),
             Damage::Sha256 => "does not have that sha256".into(),
+            Damage::Marked => "is marked damaged by an earlier check".into(),
             Damage::Unreadable => "could not be read".into(),
         }
     }
@@ -424,8 +435,9 @@ impl Engine {
                     }
                     rep.blobs += 1;
                     pace.rest();
-                    if let Some(damage) = blob(&store, &d, Some(size), opt, &mut pace, &mut rep) {
-                        let said = damage.said();
+                    if let Some((damage, said)) =
+                        blob(&store, &d, Some(size), opt, &mut pace, &mut rep)
+                    {
                         note(&mut rep, format!("{}: cached blob {d} {said}", r.name));
                         found(&mut rep, &r.storage, d, damage);
                     }
@@ -442,8 +454,7 @@ impl Engine {
             if versions.is_empty() {
                 note(&mut rep, format!("{}: no versions", r.name));
             }
-            for v in &versions {
-                rep.versions += 1;
+            'versions: for v in &versions {
                 for (what, root) in [("state", Some(v.root)), ("served", v.view)] {
                     let Some(root) = root else {
                         continue;
@@ -457,11 +468,19 @@ impl Engine {
                             }
                         }
                     });
-                    if let Err(e) = res {
-                        note(
+                    match res {
+                        // Retention let it go since it was listed, and a
+                        // collection removed its trees (and maybe the
+                        // blobs only it named): no problem, and no more
+                        // of it looked at.
+                        Err(crate::Error::Corrupt(_)) if !self.version_there(v.id)? => {
+                            continue 'versions;
+                        }
+                        Err(e) => note(
                             &mut rep,
                             format!("{} version {} ({what} tree): {e}", r.name, v.seq),
-                        );
+                        ),
+                        Ok(()) => {}
                     }
                     for (d, size) in blobs {
                         if !checked.insert((r.storage.clone(), d)) {
@@ -469,8 +488,9 @@ impl Engine {
                         }
                         rep.blobs += 1;
                         pace.rest();
-                        if let Some(damage) = blob(&store, &d, size, opt, &mut pace, &mut rep) {
-                            let said = damage.said();
+                        if let Some((damage, said)) =
+                            blob(&store, &d, size, opt, &mut pace, &mut rep)
+                        {
                             note(
                                 &mut rep,
                                 format!("{} version {}: blob {d} {said}", r.name, v.seq),
@@ -479,6 +499,7 @@ impl Engine {
                         }
                     }
                 }
+                rep.versions += 1;
             }
         }
         rep.objects = seen.into_values().flatten().collect::<HashSet<_>>().len();
@@ -707,9 +728,13 @@ impl Engine {
     }
 }
 
-/// What is wrong with blob `d` in `store`, if anything: there, of
-/// `size` when one is named, and of its sha256 when `opt` takes it
-/// (read at `pace`, counted in `rep`; marked damaged or not after).
+/// What is wrong with blob `d` in `store`, if anything, and that in
+/// words: there, of `size` when one is named, not marked damaged by a
+/// check before, and of its sha256 when `opt` takes it (read at `pace`,
+/// counted in `rep`). Another size or other bytes are marked damaged,
+/// bytes read whole of the sha256 lose a mark; a read that fails is
+/// tried once more ([`twice`]), then told, and nothing else done: an
+/// error is no sign of other bytes.
 fn blob(
     store: &Store,
     d: &Digest,
@@ -717,39 +742,92 @@ fn blob(
     opt: &Options,
     pace: &mut Pace,
     rep: &mut CheckReport,
-) -> Option<Damage> {
-    let path = store.path(d);
-    let md = match std::fs::metadata(&path) {
-        Ok(m) if m.is_file() => m,
-        _ => return Some(Damage::Missing),
+) -> Option<(Damage, String)> {
+    let said = |damage: Damage| Some((damage, damage.said()));
+    let unread = |e: std::io::Error| {
+        Some((
+            Damage::Unreadable,
+            format!("{}: {e}", Damage::Unreadable.said()),
+        ))
     };
+    let path = store.path(d);
+    let md = match twice(|| std::fs::metadata(&path)) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return said(Damage::Missing),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return said(Damage::Missing),
+        Err(e) => return unread(e),
+    };
+    // Marked, for the next write of its content to replace it (a file
+    // of its length is taken as there; one marked is not, to a copy or
+    // a push either): an upload of the same file, a proxy's fetch. A
+    // store the check cannot write to (a backup's, read only) keeps no
+    // mark.
     if let Some(s) = size
         && md.len() != s
     {
-        return Some(Damage::Size {
+        let _ = store.mark_damaged(d);
+        return said(Damage::Size {
             has: md.len(),
             expected: s,
         });
     }
     if !opt.hash.takes(d) {
-        return None;
+        return if store.damaged(d) {
+            said(Damage::Marked)
+        } else {
+            None
+        };
     }
     rep.hashed += 1;
-    let damage = match pace.hash(&path) {
+    let damage = match twice(|| pace.hash(&path)) {
         Ok((got, n)) => {
             rep.hashed_bytes += n;
             (got != *d).then_some(Damage::Sha256)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Damage::Missing),
-        Err(_) => Some(Damage::Unreadable),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return said(Damage::Missing),
+        Err(e) => return unread(e),
     };
-    // Marked, for the next write of its content to replace it (a file
-    // of its length is taken as there): an upload of the same file, a
-    // proxy's fetch. Found whole (a copy put back), unmarked. A store
-    // the check cannot write to (a backup's, read only) keeps no mark.
+    // Found whole (a copy put back): unmarked.
     let _ = match damage {
         Some(_) => store.mark_damaged(d),
         None => store.unmark(d),
     };
-    damage
+    damage.and_then(said)
+}
+
+/// `read`, and once more when it fails other than as not found: a
+/// read error may pass (a disk's moment, too many files open).
+fn twice<T>(mut read: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    match read() {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => read(),
+        r => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::*;
+
+    /// A read that fails is tried once more, one not found is not.
+    #[test]
+    fn scrub_a_failed_read_is_tried_once_more() {
+        let tries = |fails: usize, kind: ErrorKind| {
+            let mut n = 0;
+            let got = twice(|| {
+                n += 1;
+                if n <= fails {
+                    Err(Error::from(kind))
+                } else {
+                    Ok(n)
+                }
+            });
+            (got.map_err(|e| e.kind()), n)
+        };
+        assert_eq!(tries(0, ErrorKind::Other), (Ok(1), 1));
+        assert_eq!(tries(1, ErrorKind::Other), (Ok(2), 2));
+        assert_eq!(tries(2, ErrorKind::Other), (Err(ErrorKind::Other), 2));
+        assert_eq!(tries(1, ErrorKind::NotFound), (Err(ErrorKind::NotFound), 1));
+    }
 }

@@ -731,7 +731,9 @@ fn blob_file(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 
 /// `admin check` names what each blob damaged or missing affects: the
 /// versions that name it, the current one and the labelled ones said
-/// so, and where in them. An upload of the same file mends each.
+/// so, and where in them; one a deep check marked damaged, a check that
+/// reads no file names too. An upload of the same file mends each; a
+/// copy put back by hand, once a deep check reads it.
 #[test]
 fn scrub_admin_check_names_what_a_bad_blob_affects() {
     let s = Server::start();
@@ -758,6 +760,12 @@ fn scrub_admin_check_names_what_a_bad_blob_affects() {
     );
     assert!(out.contains(&changed), "{out}");
     assert!(out.contains("2 problem(s) found"), "{out}");
+    let marked = format!(
+        "blob {} on storage main is marked damaged by an earlier check, named by:\n  hello version 3 (current): acme.txt\n",
+        h("acme 1.0.0")
+    );
+    let (ok, out) = s.admin(&["check"]);
+    assert!(!ok && out.contains(&gone) && out.contains(&marked), "{out}");
     // Each comes back uploaded again: the one changed in place too,
     // though a file of its length is there, as the check marked it
     // damaged.
@@ -772,6 +780,19 @@ fn scrub_admin_check_names_what_a_bad_blob_affects() {
     assert!(ok && out.ends_with("ok\n"), "{out}");
     let damaged = blob_file(&main, "acme 1.0.0").with_extension("damaged");
     assert!(!damaged.exists(), "its mark kept");
+    // Changed again and found, then put back by hand: marked, and so
+    // damaged to a check, until one reads it through.
+    let file = blob_file(&main, "acme 1.0.0");
+    std::fs::write(&file, "ACME 1.0.0").unwrap();
+    assert!(!s.admin(&["check", "--deep"]).0);
+    std::fs::write(&file, "acme 1.0.0").unwrap();
+    let (ok, out) = s.admin(&["check"]);
+    assert!(!ok && out.contains(&marked), "{out}");
+    let (ok, out) = s.admin(&["check", "--deep"]);
+    assert!(ok && out.ends_with("ok\n"), "{out}");
+    assert!(!damaged.exists(), "its mark kept");
+    let (ok, out) = s.admin(&["check"]);
+    assert!(ok && out.ends_with("ok\n"), "{out}");
 }
 
 /// `admin check`, `export` and `backup` read the storages' marks first,

@@ -303,7 +303,7 @@ impl Engine {
 
     /// Whether version `id` is still there: retention lets versions go
     /// while a collection runs.
-    fn version_there(&self, id: i64) -> Result<bool> {
+    pub(crate) fn version_there(&self, id: i64) -> Result<bool> {
         Ok(self
             .db()
             .read(|c| {

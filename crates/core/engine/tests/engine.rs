@@ -2770,7 +2770,8 @@ fn scrub_a_bad_blob_names_every_version_and_label_that_uses_it() {
 
 /// A check reads the blobs its share takes, at most at its rate, and
 /// rests while it is told to: a blob changed in place, of its size, is
-/// found by its day's share only.
+/// found by its day's share only, which marks it damaged; marked, it is
+/// damaged to every check, read through or not.
 #[test]
 fn scrub_hashes_its_share_at_its_rate_and_rests_while_told() {
     use pkgpod_engine::check::{Damage, Hash, Options, REST};
@@ -2783,6 +2784,14 @@ fn scrub_hashes_its_share_at_its_rate_and_rests_while_told() {
     std::fs::write(store.path(&sha), body.to_uppercase()).unwrap();
     let share = |part| Hash::Share { part, of: 256 };
     let mine = u64::from(sha.0[0]);
+    // Another share does not read it, nor find it.
+    let other = Options {
+        hash: share((mine + 1) % 256),
+        ..Options::deep(false)
+    };
+    let rep = e.check_with(&other).unwrap();
+    assert!(rep.ok() && rep.bad.is_empty(), "{rep:?}");
+    assert!(e.check(false).unwrap().ok());
     let paused = std::cell::Cell::new(0);
     let pause = || {
         paused.set(paused.get() + 1);
@@ -2807,20 +2816,32 @@ fn scrub_hashes_its_share_at_its_rate_and_rests_while_told() {
         took >= REST + at_rate - Duration::from_millis(50),
         "{took:?}"
     );
-    // Another share does not read it.
-    let other = Options {
-        hash: share((mine + 1) % 256),
-        ..Options::deep(false)
-    };
-    let rep = e.check_with(&other).unwrap();
-    assert!(rep.ok() && rep.bad.is_empty(), "{rep:?}");
+    assert!(store.damaged(&sha));
+    // Marked: found by the other share, and a check reading none.
+    for rep in [e.check_with(&other).unwrap(), e.check(false).unwrap()] {
+        assert_eq!(rep.hashed, 0, "{rep:?}");
+        assert_eq!(rep.bad.len(), 1, "{rep:?}");
+        assert_eq!(rep.bad[0].damage, Damage::Marked);
+        assert_eq!(
+            rep.bad[0].uses[0].said(),
+            "hello version 2 (current): f/hello_1"
+        );
+        let said = format!("hello version 2: blob {sha} is marked damaged by an earlier check");
+        assert_eq!(rep.problems, [said]);
+    }
+    // Put back whole, it stays marked until a check reads it through.
+    std::fs::write(store.path(&sha), &body).unwrap();
+    assert_eq!(e.check(false).unwrap().bad[0].damage, Damage::Marked);
+    assert!(e.check(true).unwrap().ok());
+    assert!(!store.damaged(&sha));
     assert!(e.check(false).unwrap().ok());
 }
 
 /// A cached blob changed in place is forgotten: its rows (a pin with
-/// them) and, as no version names it, its file, so that a fetch writes
-/// it again (a file of the length it expects is kept as it is). One a
-/// version names keeps its file.
+/// them); its file, marked damaged by the check, stays for the
+/// collection, and a fetch writes it again (a file of the length it
+/// expects is otherwise kept as it is). One a version names keeps its
+/// file too.
 #[test]
 fn scrub_forgets_a_bad_cached_blob_so_a_fetch_writes_it_again() {
     let (_d, e) = engine();
@@ -2839,20 +2860,125 @@ fn scrub_forgets_a_bad_cached_blob_so_a_fetch_writes_it_again() {
     assert!(!bad.versioned(), "{bad:?}");
     let said: Vec<String> = bad.uses.iter().map(|u| u.said()).collect();
     assert_eq!(said, ["px cache: pkgs/hello-again.txt, pkgs/hello.txt"]);
-    let gone = e.cache_forget_blob("main", &sha, true).unwrap();
+    let gone = e.cache_forget_blob("main", &sha).unwrap();
     let want = |p: &str| ("px".to_string(), p.to_string());
     assert_eq!(gone, [want("pkgs/hello-again.txt"), want("pkgs/hello.txt")]);
     assert!(e.cache_get("px", "pkgs/hello.txt").unwrap().is_none());
-    assert!(!store.has(&sha));
+    assert!(store.damaged(&sha) && store.has(&sha));
+    assert!(e.check(true).unwrap().ok(), "named by nothing");
     store.put_bytes(b"hello 1.0.0").unwrap();
     assert_eq!(store.read(&sha).unwrap(), b"hello 1.0.0");
-    assert!(e.check(true).unwrap().ok());
+    assert!(!store.damaged(&sha));
     // Named by a version too: the rows go, the file stays.
     upload(&e, "hello", "f/hello_1", "hello 1.0.0");
     cached(&e, "pkgs/hello.txt", sha, n);
     std::fs::write(store.path(&sha), "HELLO 1.0.0").unwrap();
     let rep = e.check(true).unwrap();
     assert!(rep.bad[0].versioned(), "{rep:?}");
-    assert_eq!(e.cache_forget_blob("main", &sha, false).unwrap().len(), 1);
+    assert_eq!(e.cache_forget_blob("main", &sha).unwrap().len(), 1);
     assert!(store.has(&sha));
+}
+
+/// A cached blob found damaged that only the cache names, uploaded to
+/// a hosted repository before its rows are forgotten: the upload writes
+/// it anew (it is marked), and forgetting the rows leaves the file the
+/// new version names.
+#[test]
+fn scrub_forgetting_a_cached_blob_keeps_an_upload_of_it_meanwhile() {
+    let (_d, e) = engine();
+    hosted(&e, "hello");
+    proxy(&e, "px");
+    let store = e.repo("px").unwrap().store();
+    let (sha, n) = store.put_bytes(b"hello 1.0.0").unwrap();
+    cached(&e, "pkgs/hello.txt", sha, n);
+    std::fs::write(store.path(&sha), "HELLO 1.0.0").unwrap();
+    let rep = e.check(true).unwrap();
+    assert!(!rep.bad[0].versioned(), "{rep:?}");
+    upload(&e, "hello", "f/hello_1", "hello 1.0.0");
+    assert_eq!(e.cache_forget_blob("main", &sha).unwrap().len(), 1);
+    assert_eq!(store.read(&sha).unwrap(), b"hello 1.0.0");
+    assert!(e.check(true).unwrap().ok());
+}
+
+/// A blob of another size than its version names is marked damaged
+/// with it, as one of other bytes is: no copy takes it as there.
+#[test]
+fn scrub_a_blob_of_another_size_is_marked_damaged() {
+    use pkgpod_engine::check::Damage;
+    let (_d, e) = engine();
+    hosted(&e, "hello");
+    upload(&e, "hello", "f/hello_1", "hello 1.0.0");
+    let sha = Digest::of(b"hello 1.0.0");
+    let store = e.repo("hello").unwrap().store();
+    std::fs::write(store.path(&sha), "hello").unwrap();
+    let rep = e.check(false).unwrap();
+    let damage = Damage::Size {
+        has: 5,
+        expected: 11,
+    };
+    assert_eq!(rep.bad[0].damage, damage, "{rep:?}");
+    assert!(store.damaged(&sha) && !store.keep(&sha));
+    upload(&e, "hello", "f/hello_1", "hello 1.0.0");
+    assert!(!store.damaged(&sha));
+    assert!(e.check(true).unwrap().ok());
+}
+
+/// A blob that cannot be read (a link to itself: no read goes through)
+/// is told, not marked: a read error is no sign of other bytes.
+#[test]
+fn scrub_a_blob_that_cannot_be_read_is_told_not_marked() {
+    use pkgpod_engine::check::Damage;
+    let (_d, e) = engine();
+    proxy(&e, "px");
+    let store = e.repo("px").unwrap().store();
+    let (sha, n) = store.put_bytes(b"hello 1.0.0").unwrap();
+    cached(&e, "pkgs/hello.txt", sha, n);
+    let file = store.path(&sha);
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+    for deep in [false, true] {
+        let rep = e.check(deep).unwrap();
+        assert_eq!(rep.bad.len(), 1, "{rep:?}");
+        assert_eq!(rep.bad[0].damage, Damage::Unreadable);
+        let p = &rep.problems[0];
+        let said = format!("px: cached blob {sha} could not be read: ");
+        assert!(p.starts_with(&said), "{p}");
+        assert!(!store.damaged(&sha));
+    }
+}
+
+/// A version that retention lets go while a check runs, and a
+/// collection removes the trees of, is skipped, as the collection
+/// skips it: not a version that does not read.
+#[test]
+fn scrub_a_version_a_collection_removes_meanwhile_is_no_problem() {
+    use pkgpod_engine::check::Options;
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    upload(&e, "r", "f/a_1", "one");
+    upload(&e, "r", "f/a_1", "two");
+    upload(&e, "r", "f/a_1", "three");
+    e.update_settings("r", &json!({"keep_versions": 0, "keep_days": 0}))
+        .unwrap();
+    let store = e.repo("r").unwrap().store();
+    // Asked before the current version's blob is checked, the newest
+    // first: the collection then lets the others go, their trees too.
+    let collected = std::cell::Cell::new(false);
+    let pause = || {
+        if !collected.replace(true) {
+            gc_age(&e, &store);
+            let gc = e.gc(Duration::ZERO, false).unwrap();
+            assert!(gc.versions >= 2, "{gc:?}");
+        }
+        false
+    };
+    let opt = Options {
+        pause: &pause,
+        ..Options::deep(true)
+    };
+    let rep = e.check_with(&opt).unwrap();
+    assert!(collected.get());
+    assert!(rep.ok(), "{:?}", rep.problems);
+    // Of the four listed, the two whose trees went are not counted.
+    assert!(rep.versions < 4, "{rep:?}");
 }

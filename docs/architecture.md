@@ -251,9 +251,10 @@ sha256 (`pkgpod_base::store::Store`). A blob arrives through a
 temporary file in `store/tmp`, is hashed on the way in and renamed into
 place, so it is either complete or absent. Blobs never change. One
 stored again is taken as there, unread, where a file of its length is,
-unless a check that read it through found it damaged and marked it
-(`<sha256>.damaged` beside it): then it is written anew and the mark
-dropped. A blob marked so is not there to what would copy or fetch it
+unless a check found it damaged (other bytes, read through, or another
+length) and marked it (`<sha256>.damaged` beside it): then it is
+written anew and the mark dropped, and every check until then takes it
+as damaged. A blob marked so is not there to what would copy or fetch it
 in (`Store::keep`: a promotion to another storage copies the good one
 over it), nor to the registry, which answers a HEAD of it 404 so that
 a push sends it again.
@@ -913,16 +914,23 @@ storage's mark, read only (`check::Options::marks`,
 `Engine::marks_lost`): one whose mark went since the server started
 is skipped and told, and nothing is forgotten there. A bad blob only
 proxies' caches name is forgotten with them
-(`Engine::cache_forget_blob`): its rows, and its file. One a version
+(`Engine::cache_forget_blob`): its rows; its file, marked, is left to
+the garbage collection, as an upload of the same content may have put
+a good one in its place meanwhile. One a version
 names is never moved or removed, only told: log, an audit row on each
 repository naming it, the `server` webhook event, and its run
 (`runs.scrub`) kept `problems`, counting those `found` and those left
 after what it settled (`problems`, which `/metrics` and doctor read).
-The check marks a blob it read
-through and found damaged (`Store::mark_damaged`), so that the next
-write of its content (an upload, a proxy's fetch) replaces it; the
-registry's answer to whether it has a blob (`has_blob`) does not look
-at the mark, so a `docker push` sends a marked layer no more.
+The check marks a blob of another length, or read through and found of
+other bytes (`Store::mark_damaged`), so that the next write of its
+content (an upload, a proxy's fetch) replaces it; every check after
+takes a marked blob as damaged (`check::Damage::Marked`) until one
+reads it through whole, and the registry's answer to whether it has a
+blob (`has_blob`) takes it as not there, so a `docker push` sends it
+again. A read that fails is tried once more, then told
+(`Damage::Unreadable`) and nothing more: not marked, not forgotten. A
+version that retention let go during the check, its trees removed by a
+collection, is skipped as the collection skips it.
 
 ## Running the server
 

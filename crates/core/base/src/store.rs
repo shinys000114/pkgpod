@@ -9,9 +9,10 @@
 //!
 //! A blob stored again is taken as there when a file of its length is:
 //! its bytes are not read again. One found damaged in place (a check
-//! that read it through) is marked so beside it, `<sha256>.damaged`
-//! ([`Store::mark_damaged`]): the next write of its content replaces it
-//! and drops the mark.
+//! that read it through and found other bytes, or found it of another
+//! length) is marked so beside it, `<sha256>.damaged`
+//! ([`Store::mark_damaged`]): every check after takes it as damaged,
+//! and the next write of its content replaces it and drops the mark.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -76,9 +77,9 @@ impl Store {
         self.root.join(&h[..2]).join(format!("{h}.damaged"))
     }
 
-    /// Marks blob `d` damaged: its bytes are not of its sha256, or could
-    /// not be read. The next write of its content replaces the file,
-    /// though one of its length is there, and drops the mark.
+    /// Marks blob `d` damaged: its bytes are not of its sha256, or not
+    /// of the length named. The next write of its content replaces the
+    /// file, though one of its length is there, and drops the mark.
     pub fn mark_damaged(&self, d: &Digest) -> Result<()> {
         let p = self.mark_path(d);
         fs::write(&p, b"").map_err(|e| Error::io(&p, e))

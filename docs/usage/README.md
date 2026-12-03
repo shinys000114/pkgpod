@@ -1136,7 +1136,7 @@ Gotify) hears of trouble without a Prometheus. Its `subject` and
 | `subject` | `state` | When |
 | --- | --- | --- |
 | `disk` | `warn`, `refuse`, `clear` | A filesystem the server writes to reached `disk_warn_percent` or `disk_refuse_percent`, or is below both again; `of` names what is on it (`storage main and the data directory`). |
-| `scrub` | `problems` | The daily scrub found files that versions name damaged or missing, or a version that cannot be read whole; `summary` says how many and which repositories (`pkgpod admin check` lists them). Files that only proxies' caches name are fetched again, not told. |
+| `scrub` | `problems` | The daily scrub found files that versions name damaged or missing, or a version that cannot be read whole; `summary` says how many and which repositories (`pkgpod admin check` lists the files missing, of another size or marked damaged; `--deep` reads every file again, those that could not be read too). Files that only proxies' caches name are fetched again, not told. |
 | `gc` | `failed` | A garbage collection, daily or asked for, did not run to its end. A version that cannot be read whole stops it before it removes anything but what retention let go; a failure after (a database or disk error) leaves what it had not reached to the next collection. |
 
 Each state of each (of each filesystem, for a disk) is sent once a day

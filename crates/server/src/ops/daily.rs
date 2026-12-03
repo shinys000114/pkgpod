@@ -14,18 +14,20 @@
 //! them (`scrub_days` days read every blob through; 0: none) is read at
 //! most [`SCRUB_RATE`] bytes a second, resting while the server is busy
 //! ([`App::busy`]). A blob found damaged or missing that only proxies'
-//! caches name is forgotten, its file with its rows, and fetched again
-//! when next asked; one a version names is never moved or removed, but
-//! told: an error logged with every repository, version and label that
-//! names it, an audit row on each of those repositories, the scrub's
-//! run kept `problems`, and a `server` event to webhooks, with what to
-//! do (upload it again, or copy it back from a backup).
+//! caches name is forgotten, its rows (its file, marked damaged, left
+//! to the garbage collection), and fetched again when next asked; one a
+//! version names is never moved or removed, but told: an error logged
+//! with every repository, version and label that names it, an audit
+//! row on each of those repositories, the scrub's run kept `problems`,
+//! and a `server` event to webhooks, with what to do (upload it again,
+//! or copy it back from a backup). One that could not be read is told
+//! the same way, with what to look at, and nothing is done of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pkgpod_engine::check::{Bad, CheckReport, Hash, Options};
+use pkgpod_engine::check::{Bad, CheckReport, Damage, Hash, Options};
 
 use crate::App;
 use crate::jobs::cleanup;
@@ -132,6 +134,12 @@ fn keep(app: &App, run: Run) -> Run {
 /// marked so ([`pkgpod_base::store::Store::mark_damaged`]).
 const ADVICE: &str = "upload it again, or copy it back from a backup";
 
+/// What to do of a blob that could not be read: nothing was done of
+/// it, unmarked, as a read error may pass (an upload of the same file
+/// would take it as there).
+const UNREAD_ADVICE: &str =
+    "not acted on: look at its disk, then read it again with pkgpod admin check --deep";
+
 /// What a bad blob is, in words: "blob <sha256> on storage main is
 /// missing from the store".
 fn blob_said(b: &Bad) -> String {
@@ -160,15 +168,17 @@ fn listed(items: &[String], sep: &str) -> String {
 }
 
 /// Acts on what the scrub `rep` found and counts it into `run`: a bad
-/// blob only proxies' caches name forgotten, file and rows (logged, an
-/// audit row on each proxy); one a version names told (logged as an
-/// error, an audit row on each repository naming it, and a `server`
-/// event); one nothing names now (a version pruned meanwhile) left to
-/// the collection. Nothing is done on a storage whose directory holds
-/// its mark no more, found before or after the check (its disk gone:
-/// every blob would seem missing); that is told instead. The run counts
-/// the problems `found` and those left after (`problems`), and is
-/// `problems` when any is left.
+/// blob only proxies' caches name forgotten, its rows (logged, an
+/// audit row on each proxy; its file left to the collection); one a
+/// version names told (logged as an error, an audit row on each
+/// repository naming it, and a `server` event); one nothing names now
+/// (a version pruned meanwhile) left to the collection. One that could
+/// not be read is told (logged as an error; an audit row on each
+/// repository whose versions name it), not forgotten. Nothing is done
+/// on a storage whose directory holds its mark no more, found before or
+/// after the check (its disk gone: every blob would seem missing); that
+/// is told instead. The run counts the problems `found` and those left
+/// after (`problems`), and is `problems` when any is left.
 fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
     let mut lost = rep.lost.clone();
     match app.engine.marks_lost() {
@@ -186,6 +196,7 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
     // Bad blobs nothing is left to do of: forgotten, or named by nothing.
     let mut settled = 0usize;
     let mut versioned = 0usize;
+    let mut unread = 0usize;
     // By repository: the cache rows forgotten there, the blobs told.
     let mut cached: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut told: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -198,11 +209,19 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
             continue;
         }
         let said = blob_said(b);
-        if b.uses.iter().any(|u| u.version.is_none()) {
-            match app
-                .engine
-                .cache_forget_blob(&b.storage, &b.sha256, !b.versioned())
-            {
+        // A read that failed is no sign of other bytes: told only.
+        if b.damage == Damage::Unreadable {
+            unread += 1;
+            if !b.versioned() {
+                let uses: Vec<String> = b.uses.iter().map(|u| u.said()).collect();
+                tracing::error!(
+                    "scrub: {said}; named by {}; {UNREAD_ADVICE}",
+                    uses.join("; ")
+                );
+                continue;
+            }
+        } else if b.uses.iter().any(|u| u.version.is_none()) {
+            match app.engine.cache_forget_blob(&b.storage, &b.sha256) {
                 Ok(rows) => {
                     forgotten += rows.len() as u64;
                     if !b.versioned() {
@@ -219,7 +238,11 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
             continue;
         }
         versioned += 1;
-        let advice = ADVICE;
+        let advice = if b.damage == Damage::Unreadable {
+            UNREAD_ADVICE
+        } else {
+            ADVICE
+        };
         if versioned <= LOGGED {
             let mut uses: Vec<String> = b
                 .uses
@@ -293,6 +316,9 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
     if rep.bad_total > 0 {
         detail += &format!("; {} damaged or missing", rep.bad_total);
     }
+    if unread > 0 {
+        detail += &format!("; {unread} could not be read, not acted on");
+    }
     if forgotten > 0 {
         detail +=
             &format!("; {forgotten} proxy cache rows forgotten, fetched again when next asked");
@@ -327,6 +353,7 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
         .count("problems", left as u64)
         .count("bad", rep.bad_total as u64)
         .count("versioned", versioned as u64)
+        .count("unreadable", unread as u64)
         .count("forgotten", forgotten)
         .count("offline", rep.offline.len() as u64)
         .count("lost", lost.len() as u64)
@@ -334,7 +361,7 @@ fn found(app: &App, rep: &CheckReport, mut run: Run) -> Run {
     if left > 0 {
         tracing::error!("scrub: {}", run.detail);
         let summary = format!(
-            "scrub found {left} problem(s): {}; pkgpod admin check lists them",
+            "scrub found {left} problem(s): {}; pkgpod admin check lists the files missing or marked damaged, --deep reads every file again",
             run.detail
         );
         if let Err(e) = webhooks::server_event(app, webhooks::Alert::Scrub, &summary) {
@@ -526,7 +553,10 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(!store.has(&acme));
+        // Its file left, marked, to the collection: a fetch writes it anew.
+        assert!(store.damaged(&acme));
+        store.put_bytes(b"acme 1.0.0").unwrap();
+        assert_eq!(store.read(&acme).unwrap(), b"acme 1.0.0");
         // One audit row a repository.
         let up = audited(&app, "up", "scrub");
         let forgot = "2 cache row(s) of blobs damaged or missing forgotten, fetched again when next asked: pkgs/acme.txt, pkgs/hello.txt";
@@ -548,6 +578,79 @@ mod tests {
             summary.starts_with("scrub found 1 problem(s): "),
             "{summary}"
         );
+        let then = "; pkgpod admin check lists the files missing or marked damaged, --deep reads every file again";
+        assert!(summary.ends_with(then), "{summary}");
+    }
+
+    /// A blob a check marked damaged is told by every scrub, whether it
+    /// reads its share that day or not, until it is mended; a cached one
+    /// that could not be read is told, and nothing done of it: its rows
+    /// and file kept, unmarked.
+    #[test]
+    fn scrub_tells_a_marked_blob_daily_and_leaves_one_it_could_not_read() {
+        use pkgpod_engine::cache::{CacheKind, CacheRow};
+        let (_d, app) = crate::serving::proxy::tests::app();
+        hello(&app);
+        crate::serving::proxy::tests::proxy_repo(&app, "up", "files", "http://127.0.0.1:9/");
+        let sha = pkgpod_base::Digest::of(b"hello 1.0.0");
+        let store = app.engine.repo("hello").unwrap().store();
+        std::fs::write(store.path(&sha), "HELLO 1.0.0").unwrap();
+        assert!(!app.engine.check(true).unwrap().ok());
+        assert!(store.damaged(&sha));
+        // Not read through today: told all the same.
+        crate::auth::keys::set_setting(&app.db, "scrub_days", Some("0")).unwrap();
+        let run = scrub(&app);
+        assert_eq!(run.outcome, Outcome::Problems, "{run:?}");
+        let n = |run: &Run, k: &str| run.counts[k];
+        assert_eq!((n(&run, "hashed"), n(&run, "problems")), (0, 1), "{run:?}");
+        let told = audited(&app, "hello", "scrub");
+        let said = format!(
+            "1 blob(s) damaged or missing: blob {sha} on storage main is marked damaged by an earlier check; named by hello version 2 (current): hello.txt; upload it again, or copy it back from a backup"
+        );
+        assert_eq!(told, [said], "{told:?}");
+
+        let up = app.engine.repo("up").unwrap().store();
+        let (acme, size) = up.put_bytes(b"acme 1.0.0").unwrap();
+        let row = CacheRow {
+            path: "pkgs/acme.txt".into(),
+            kind: CacheKind::File,
+            sha256: Some(acme),
+            size,
+            content_type: String::new(),
+            etag: String::new(),
+            last_modified: String::new(),
+            fetched: 1,
+            used: 1,
+            pinned: false,
+            name: String::new(),
+            version: String::new(),
+        };
+        app.engine.cache_put("up", &row).unwrap();
+        let pin = ["pkgs/acme.txt".to_string()];
+        assert_eq!(app.engine.cache_pin("up", &pin, true).unwrap(), 1);
+        // A link to itself: no read of it goes through.
+        let file = up.path(&acme);
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&file, &file).unwrap();
+        let run = scrub(&app);
+        assert_eq!(run.outcome, Outcome::Problems, "{run:?}");
+        assert_eq!(
+            (
+                n(&run, "unreadable"),
+                n(&run, "forgotten"),
+                n(&run, "problems")
+            ),
+            (1, 0, 2),
+            "{run:?}"
+        );
+        assert!(
+            run.detail.contains("; 1 could not be read, not acted on"),
+            "{run:?}"
+        );
+        let kept = app.engine.cache_get("up", "pkgs/acme.txt").unwrap();
+        assert!(kept.is_some_and(|r| r.pinned));
+        assert!(std::fs::symlink_metadata(&file).is_ok() && !up.damaged(&acme));
+        assert!(audited(&app, "up", "scrub").is_empty());
     }
 
     /// A blob a version names, changed in place with its length kept, is
@@ -666,7 +769,7 @@ mod tests {
         assert!(kept.is_some_and(|r| r.pinned));
         assert!(audited(&app, "up", "scrub").is_empty());
         // Nor is a blob of it forgotten when asked.
-        let e = app.engine.cache_forget_blob("hdd", &sha, true).unwrap_err();
+        let e = app.engine.cache_forget_blob("hdd", &sha).unwrap_err();
         assert!(e.to_string().contains("holds its mark no more"), "{e}");
         assert!(
             app.engine

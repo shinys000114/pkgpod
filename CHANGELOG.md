@@ -635,9 +635,12 @@ Operations:
   again when next asked; one a version names is never moved or
   removed, but told with every version, label and path that names it
   (an error in the log, an audit row on each repository, the `server`
-  event, its run kept `problems`). A blob read through and found
-  damaged is marked so, and the next write of the same content (an
-  upload, a proxy's fetch) replaces it though it has the right length.
+  event, its run kept `problems`). A blob found of other bytes or of
+  another size is marked so, and told by every check and scrub after
+  until the next write of the same content (an upload, a proxy's
+  fetch) replaces it though it has the right length, or a deep check
+  reads it whole. A blob that could not be read, tried twice, is told
+  and nothing more is done of it.
 - Doctor says what is wrong, each finding `ok`, `warn` or `fail` with
   the command that fixes it, and fixes nothing: `pkgpod admin doctor`
   on the server's host, the server stopped or running (the

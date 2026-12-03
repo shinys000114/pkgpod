@@ -620,9 +620,11 @@ impl Engine {
     /// Forgets every row of the proxies on storage `storage` that names
     /// blob `sha256`, found damaged or missing there by a check (a pin
     /// goes with its row): the next request for one fetches it again.
-    /// With `remove` (no version names the blob), its file goes first: a
-    /// fetch keeps a file of the length it expects as it finds it, and
-    /// a row of it written meanwhile would name no file. The rows
+    /// Its file stays: the check marked it damaged, or it is of another
+    /// size, so the fetch writes it anew; the next garbage collection
+    /// removes it unless a version names it by then (an upload of the
+    /// same file, which writes it anew too). Removed here, it could be
+    /// the good one such an upload just put in its place. The rows
     /// forgotten: their repository and path. Refused, nothing done, when
     /// the storage is offline or its directory holds its mark no more
     /// (its disk gone: every blob of it would seem missing).
@@ -630,7 +632,6 @@ impl Engine {
         &self,
         storage: &str,
         sha256: &Digest,
-        remove: bool,
     ) -> Result<Vec<(String, String)>> {
         self.storage_writable(storage)?;
         if let Some(lost) = self
@@ -642,12 +643,6 @@ impl Engine {
                 "storage {storage}'s directory holds its mark no more: {}",
                 lost.why
             )));
-        }
-        if remove {
-            let at = self.storages()?.into_iter().find(|(n, _)| n == storage);
-            if let Some((_, path)) = at {
-                pkgpod_base::store::Store::new(path.join("store")).remove(sha256)?;
-            }
         }
         Ok(self.db().write(|tx| {
             let rows: Vec<(i64, String, String)> = {

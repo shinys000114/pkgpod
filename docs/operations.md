@@ -1055,7 +1055,9 @@ problems. It checks the files proxies' caches name too, and names each
 file damaged or missing with what it affects: the versions that name it
 (the current one and the labelled ones said so) and where in them, and
 the proxies' caches. Without `--deep` it reads no file through: it
-finds those missing or of another size, not those of other bytes. Like
+finds those missing or of another size, and those a check or the
+[scrub](#scrub) before it marked damaged (`is marked damaged by an
+earlier check`), not others of other bytes. Like
 the server as it starts, it reads the storages' marks first: a storage
 offline (its disk not mounted) is skipped and named (`not checked:
 storage hdd (...) is offline: ...`), not every file of it missing, and
@@ -1090,7 +1092,7 @@ every day, after the garbage collection, it checks the stores of the
 storages online.
 
 - Every file a version or a proxy's cache names must be there, of its
-  size.
+  size, and not marked damaged by a check before.
 - A share of them is read through for its sha256, by the sha256's
   first byte, so that in `scrub_days` days (default 30, at most 365;
   `pkgpod settings --scrub-days <n>`) every file is read once: 1 reads
@@ -1104,12 +1106,16 @@ storages online.
   it runs) is skipped and told as a problem, and nothing is done there:
   every file of it would seem missing.
 
-A file found damaged (other bytes, or unreadable) or missing:
+A file found damaged (other bytes, another size, or marked so before)
+or missing:
 
 - that only proxies' caches name: its rows are forgotten (a pin goes
-  with them) and the file removed; the next request fetches it again
-  from the upstream. Logged as a warning, with an audit row on each
-  proxy (one a run, the first three paths). Nothing is left to do.
+  with them); the next request fetches it again from the upstream,
+  which writes the file anew. The file, marked damaged, is left to the
+  next garbage collection (removed at once, it could be the good copy
+  an upload of the same file put in its place meanwhile). Logged as a
+  warning, with an audit row on each proxy (one a run, the first three
+  paths). Nothing is left to do.
 - that a version names: never moved or removed, but told. An error in
   the log (for the first twenty files), and an audit row on each
   repository (one a run, the first three files), name the file and
@@ -1120,32 +1126,45 @@ A file found damaged (other bytes, or unreadable) or missing:
 - that nothing names any more (a version pruned meanwhile): left to
   the next garbage collection.
 
+A file that could not be read (an I/O error, read twice) is told in
+the same way, "could not be read: why", and nothing is done of it: it
+is not marked, and its cache rows are kept. A read error may pass (a
+disk's moment, too many files open) and says nothing of the bytes.
+Look at the disk (`dmesg`, SMART), then read it again with `pkgpod
+admin check --deep`. A version that retention let go while the scrub
+ran, and a garbage collection removed the trees of, is skipped, not
+told as one that does not read.
+
 A file a version names is mended by giving its storage the file's
 bytes again: upload the file again, or copy it back from a backup into
 `store/<first two hex digits>/<sha256>` of its storage. A file found
-with other bytes, or unreadable, is marked so beside it
-(`<sha256>.damaged`; `admin check --deep` marks what it finds so too):
-the next write of its content (an upload of the same file, a proxy's
-fetch of it) replaces it though it has the right length (one stored
-again is otherwise taken as there, unread) and drops the mark; so does
-a promotion to a repository on another storage, copying the good one
-over it, and a copy put back loses it when a check next reads it
-through. An image's layer marked so is not there to the registry (a
-HEAD or GET of it answers `BLOB_UNKNOWN`), so `docker push` sends it
-again.
+with other bytes, or of another size, is marked so beside it
+(`<sha256>.damaged`; `admin check` marks what it finds so too): the
+next write of its content (an upload of the same file, a proxy's fetch
+of it) replaces it though it has the right length (one stored again is
+otherwise taken as there, unread) and drops the mark; so does a
+promotion to a repository on another storage, copying the good one
+over it. A copy put back by hand keeps the mark until a check reads it
+through: after copying it back, run `pkgpod admin check --deep`, which
+reads it and drops the mark, or remove the `<sha256>.damaged` beside
+it. Until then every check and scrub tells it damaged, and an image's
+layer marked so is not there to the registry (a HEAD or GET of it
+answers `BLOB_UNKNOWN`, so `docker push` sends it again).
 
-The scrub reads a file through once in `scrub_days` days, and tells
-one of other bytes on that day. To see all that is still wrong, run
-`pkgpod admin check --deep`, which reads every file, or look for the
-marks in each storage's store (`find /srv/pkgpod/store -name
-'*.damaged'`).
+The scrub reads a file through once in `scrub_days` days, and finds
+one of other bytes on that day; marked, it is told every day after
+until it is mended. To see all that is still wrong, run `pkgpod admin
+check`, which lists the files missing, of another size or marked
+damaged, or `--deep`, which reads every file, or look for the marks in
+each storage's store (`find /srv/pkgpod/store -name '*.damaged'`).
 
 The last scrub is kept as its run (`runs.scrub`): files checked,
 read through and their bytes, problems found (`found`) and those left
 after it settled what it could (`problems`: forgetting proxies' cache
 rows settles theirs), files damaged or missing and how many of them
-versions name, cache rows forgotten, storages offline and storages
-whose mark went, and seconds rested. `/metrics` gives a server admin
+versions name, those that could not be read (`unreadable`), cache rows
+forgotten, storages offline and storages whose mark went, and seconds
+rested. `/metrics` gives a server admin
 how it went and the problems left ([Monitoring](#monitoring)), and
 `doctor` how many are left.
 
