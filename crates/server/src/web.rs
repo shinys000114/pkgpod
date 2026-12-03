@@ -35,5 +35,10 @@ pub fn router(app: Arc<App>) -> Router {
         // A refused request's body read off first, as on the serving
         // listeners: a CLI upload with bad credentials gets its 401.
         .layer(axum::middleware::from_fn(crate::serving::drain_refused))
+        // A 507, whoever answered it: the disks read again at once.
+        .layer(axum::middleware::map_response_with_state(
+            app.clone(),
+            crate::ops::disk::answered,
+        ))
         .with_state(app)
 }

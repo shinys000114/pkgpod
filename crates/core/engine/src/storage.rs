@@ -34,6 +34,35 @@ pub struct Storage {
     pub id: String,
     /// Why it is offline, when the server found it so.
     pub offline: Option<String>,
+    /// The percent of its filesystem used, as the server last read it
+    /// ([`Engine::set_disks`]); None when not read (offline, its
+    /// directory not readable, or not yet).
+    pub used: Option<u8>,
+    /// The bytes free there to the server.
+    pub free: Option<u64>,
+    /// How full that is, by the server's thresholds.
+    pub state: Option<DiskState>,
+}
+
+/// How full a filesystem is, by the server's thresholds: under both,
+/// at or past the one it warns from, at or past the one it takes no
+/// new bytes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskState {
+    Ok,
+    Warn,
+    Refuse,
+}
+
+/// What the server last read of a storage's filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disk {
+    /// Percent used: 1 - f_bavail/f_blocks, rounded down.
+    pub used: u8,
+    /// Bytes free to the server (f_bavail).
+    pub free: u64,
+    pub state: DiskState,
 }
 
 fn io_at(p: &Path, e: std::io::Error) -> Error {
@@ -128,19 +157,44 @@ impl Engine {
             .ok_or_else(|| Error::NotFound(format!("no storage {name}")))
     }
 
-    /// Every storage, with whether it is offline.
+    /// Every storage, with whether it is offline and what the server
+    /// last read of its filesystem.
     pub fn storage_list(&self) -> Result<Vec<Storage>> {
         let off = self.offline.read().unwrap_or_else(|e| e.into_inner());
+        let disks = self.disks.read().unwrap_or_else(|e| e.into_inner());
         Ok(self
             .storage_rows()?
             .into_iter()
-            .map(|(name, path, id)| Storage {
-                offline: off.get(&name).cloned(),
-                name,
-                path,
-                id,
+            .map(|(name, path, id)| {
+                let d = disks.get(&name);
+                Storage {
+                    offline: off.get(&name).cloned(),
+                    used: d.map(|d| d.used),
+                    free: d.map(|d| d.free),
+                    state: d.map(|d| d.state),
+                    name,
+                    path,
+                    id,
+                }
             })
             .collect())
+    }
+
+    /// What the server read of each storage's filesystem, by storage
+    /// name, in place of what it read before: a storage not named was
+    /// not read. Not a change of the repositories: nothing cached of
+    /// them is dropped.
+    pub fn set_disks(&self, disks: std::collections::BTreeMap<String, Disk>) {
+        *self.disks.write().unwrap_or_else(|e| e.into_inner()) = disks;
+    }
+
+    /// What the server last read of storage `name`'s filesystem.
+    pub fn disk(&self, name: &str) -> Option<Disk> {
+        self.disks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .copied()
     }
 
     /// Looks at every storage's mark, as the server starts: a storage
@@ -157,6 +211,9 @@ impl Engine {
                     path,
                     id,
                     offline: Some(why),
+                    used: None,
+                    free: None,
+                    state: None,
                 });
             }
         }

@@ -78,6 +78,12 @@ pub enum Error {
     /// fixed words, never in the panic's.
     #[error("a task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+    /// New bytes refused: the disk of `what` (a storage, or the data
+    /// directory) is `used` percent full, at or past `limit`
+    /// (`disk_refuse_percent`, [`ops::disk`]). A 507, code `disk_full`,
+    /// told in these words, which name no path.
+    #[error("the disk of {what} is {used}% full: the server takes no new bytes from {limit}%")]
+    Full { what: String, used: u8, limit: u8 },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -101,6 +107,7 @@ impl Error {
             Error::Engine(e) if e.full() => StatusCode::INSUFFICIENT_STORAGE,
             Error::Base(e) if e.full() => StatusCode::INSUFFICIENT_STORAGE,
             Error::Db(e) if pkgpod_base::db_full(e) => StatusCode::INSUFFICIENT_STORAGE,
+            Error::Full { .. } => StatusCode::INSUFFICIENT_STORAGE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -108,12 +115,14 @@ impl Error {
     /// What a client is told of it. The server's own failures (a 5xx)
     /// may name its files (an I/O error's path), so they are told in
     /// fixed words ([`pkgpod_proto::Failed`]) and logged where they are
-    /// answered; a store's says what failed and names no path. The
-    /// client's are told in their own words.
+    /// answered; a store's says what failed and names no path, and a
+    /// disk too full how full and the threshold. The client's are told
+    /// in their own words.
     pub fn told(&self) -> String {
         let st = self.status();
         match self {
             Error::Store(e) => e.to_string(),
+            Error::Full { .. } => self.to_string(),
             Error::Engine(pkgpod_engine::Error::Offline(_)) => api::storages::OFFLINE.to_string(),
             _ if st.is_server_error() => pkgpod_proto::Failed {
                 full: st == StatusCode::INSUFFICIENT_STORAGE,
@@ -133,10 +142,13 @@ impl Error {
         }
     }
 
-    /// The word a client tells it by: its status's
-    /// ([`envelope::code_of`]).
+    /// The word a client tells it by: `disk_full` for a disk too full
+    /// ([`Error::Full`]), else its status's ([`envelope::code_of`]).
     pub fn code(&self) -> &'static str {
-        envelope::code_of(self.status())
+        match self {
+            Error::Full { .. } => "disk_full",
+            _ => envelope::code_of(self.status()),
+        }
     }
 }
 
@@ -210,6 +222,8 @@ pub struct App {
     pub stats: stats::Stats,
     /// Trusted publishing: issuers' keys, tokens exchanged.
     pub oidc: oidc::Verifier,
+    /// How full the disks it writes to are ([`ops::disk`]).
+    pub disk: ops::disk::Disks,
     /// What fetches from elsewhere go out by, and its generation
     /// ([`App::egress_now`]).
     egress: RwLock<(u64, Arc<pkgpod_net::Egress>)>,
@@ -347,6 +361,7 @@ impl App {
             resigner: resign::Resigner::default(),
             stats: stats::Stats::default(),
             oidc: oidc::Verifier::default(),
+            disk: ops::disk::Disks::default(),
             egress: RwLock::new((0, Arc::new(egress))),
             seal: Mutex::new(None),
             started: pkgpod_base::now(),
@@ -871,6 +886,8 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
             pkgpod_engine::Engine::storage_remedy(&s.name, why)
         );
     }
+    // How full the disks are, before anything is served; then every 30s.
+    app.disk.sample(&app);
     // Only the running server owns jobs: admin commands open the same
     // database while a server runs.
     jobs::recover(&app.db).map_err(|e| e.to_string())?;
@@ -895,6 +912,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     let counts = stats::writer(app.clone());
     let failed = auth::failed_writer(app.clone());
     let hooks = webhooks::worker(app.clone());
+    let disks = ops::disk::watch(app.clone());
     let gc = {
         let app = app.clone();
         tokio::spawn(async move {
@@ -978,6 +996,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     republish.abort();
     gc.abort();
     hooks.abort();
+    disks.abort();
     // Meanwhile the jobs stop (a sync's rsync with it), up to JOBS_STOP:
     // a job left running dies with the process, its rsync orphaned.
     let (drained, ()) = tokio::join!(

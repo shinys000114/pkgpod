@@ -131,6 +131,7 @@ What is in the database, and the commands that change it:
 | Syncs at once per storage | `pkgpod settings --syncs-per-storage <n>` | Server, Storages |
 | Jobs and logs kept | `pkgpod settings --jobs-days <n>` | Server, Garbage collection |
 | Audit rows kept | `pkgpod settings --audit-days <n>` (see [The audit log](#the-audit-log)) | - |
+| How full a disk may get | `pkgpod settings --disk-warn-percent <n> --disk-refuse-percent <n>` (see [Disk space](#disk-space)) | - |
 | What fetches from elsewhere may reach, the proxy they go through | `pkgpod settings --upstream-allow <list> --egress-proxy <url>` (see [Fetches from elsewhere](#fetches-from-elsewhere)) | - |
 | Users, teams, rights | `pkgpod user`, `pkgpod team`, `pkgpod grant` | Users & teams; a repository's members |
 | Tokens | `pkgpod token list\|create\|delete` | Account & tokens |
@@ -179,10 +180,13 @@ or content type that does not parse, a method the path does not take):
   quota is full), "the repository's storage is offline: try again
   later" (503), and for an upload's body it could not keep, "the
   server could not store the upload" (500) or "the server has no room
-  for the upload" (507) (see Troubleshooting).
+  for the upload" (507) (see Troubleshooting). A disk past
+  `disk_refuse_percent` is told how full it is and the threshold
+  (507, code `disk_full`; see [Disk space](#disk-space)).
 - `code`: a short word to tell the error by (`not_found`, `conflict`,
   `unknown_field`, `missing_field`, `invalid_value`, `invalid_json`,
-  `unauthorized`, `forbidden`, `internal`, ...).
+  `unauthorized`, `forbidden`, `internal`, `storage_full` for a write
+  that found its disk full, `disk_full`, ...).
 - `class`: `validation` (fix the request), `auth` (credentials or
   rights), `rate` (too many requests), `transient` (the server's
   failure, which may pass: ask again later) or `permanent` (asking
@@ -561,6 +565,35 @@ Changing a storage's path does not move its files. To move one: stop the
 server, move the directory with its mark, start the server and run
 `pkgpod storage set <name> <new path>` (its repositories answer 503
 until then).
+
+### Disk space
+
+The server reads how full each filesystem it writes to is: those of
+the online storages and the data directory's (the database, keys, job
+logs), each once however many of them it holds (statvfs's `f_fsid`).
+It reads them as it starts, every 30 seconds, at once (at most once a
+second) after it answers 507, and when the disk settings or the
+storages change. Used is `1 - f_bavail/f_blocks` in whole percent,
+rounded down, so the blocks a filesystem keeps for root count as used
+(`df` shows a little less). A storage offline is not read: its
+directory is not its disk.
+
+A filesystem is `ok`, `warn` (used at or past `disk_warn_percent`,
+default 85) or `refuse` (at or past `disk_refuse_percent`, default
+95); 0 turns either off:
+
+```sh
+pkgpod settings --disk-warn-percent 80 --disk-refuse-percent 95
+```
+
+`pkgpod storage list --json` (the API's `GET /api/v1/storages`) gives
+each storage's `used`, `free` (bytes free to the server) and `state`
+(null for one not read), the console's Server overview one figure per
+filesystem, marked from `warn` on, and the log a line each time a
+filesystem's state changes (a warning, an error at `refuse`). New
+bytes refused for a full disk are answered 507, code `disk_full`, in
+words that say how full and the threshold: `the disk of storage main
+is 96% full: the server takes no new bytes from 95%`.
 
 ### A storage offline
 

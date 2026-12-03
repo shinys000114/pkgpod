@@ -39,6 +39,8 @@ pub(crate) async fn storage_adopt(
         };
         app.auth.audit(c.name(), "storage adopt", &name, &detail);
         tracing::warn!("storage {name}: adopted by {} {detail}", c.name());
+        // Online now: its disk read at once.
+        app.disk.sample(app);
         Ok(Json(json!({"name": name, "replaced": replaced})))
     })
     .await

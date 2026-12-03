@@ -1063,6 +1063,10 @@ pub(crate) async fn settings_patch(
             let d = crate::serving::stats::days_kept(app);
             crate::serving::stats::days_changed(app, old_days, d)?;
         }
+        // The disks' states by the new thresholds, at once.
+        if req.sets(&settings::DISK_WARN_PERCENT) || req.sets(&settings::DISK_REFUSE_PERCENT) {
+            app.disk.sample(app);
+        }
         Ok(Json(settings_json(app)))
     })
     .await
@@ -2986,6 +2990,8 @@ pub(crate) async fn storage_set(
     app.engine.set_storage(&name, &path, req.empty)?;
     app.engine.recheck_storage(&name)?;
     app.auth.audit(c.name(), "storage", &name, &req.path);
+    // Its disk read at once.
+    app.disk.sample(&app);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2997,6 +3003,7 @@ pub(crate) async fn storage_delete(
     app.require_admin(&c)?;
     app.engine.remove_storage(&name)?;
     app.auth.audit(c.name(), "storage delete", &name, "");
+    app.disk.sample(&app);
     Ok(StatusCode::NO_CONTENT)
 }
 

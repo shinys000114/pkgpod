@@ -74,34 +74,26 @@ impl Server {
 
     /// [`Server::start`] with the serving listener on `sport`.
     pub(crate) fn start_serving_on(sport: u16) -> Server {
-        let s = Server::start_new(sport);
-        s.cli(&["settings", "--upstream-allow", TEST_ALLOW])
-            .unwrap();
-        s
+        Server::start_new(sport, &[], true)
     }
 
     /// A server as a new one is: nothing in `upstream_allow`, so what a
     /// fetch reaches is decided by who set the address alone.
     pub(crate) fn start_without_allow() -> Server {
-        Server::start_new(free_port())
+        Server::start_new(free_port(), &[], false)
     }
 
     /// [`Server::start`], the server run with `env` set in its
     /// environment besides the test's.
     pub(crate) fn start_with_env(env: &[(&str, &str)]) -> Server {
-        let s = Server::start_new_in(free_port(), env);
-        s.cli(&["settings", "--upstream-allow", TEST_ALLOW])
-            .unwrap();
-        s
+        Server::start_new(free_port(), env, true)
     }
 
-    /// A new server, logged in to, its serving listener on `sport`.
-    fn start_new(sport: u16) -> Server {
-        Server::start_new_in(sport, &[])
-    }
-
-    /// [`Server::start_new`], with `env` set in the server's environment.
-    fn start_new_in(sport: u16, env: &[(&str, &str)]) -> Server {
+    /// A new server, logged in to, its serving listener on `sport`, run
+    /// with `env` set in its environment; `upstream_allow` is
+    /// [`TEST_ALLOW`] if `allow`. Its disk thresholds are off (0): how
+    /// full the machine's disks are is no test's.
+    fn start_new(sport: u16, env: &[(&str, &str)], allow: bool) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let mport = free_port();
         let cfg = dir.path().join("pkgpod.toml");
@@ -136,6 +128,17 @@ impl Server {
             pw.trim(),
         )
         .unwrap();
+        let mut set = vec![
+            "settings",
+            "--disk-warn-percent",
+            "0",
+            "--disk-refuse-percent",
+            "0",
+        ];
+        if allow {
+            set.extend(["--upstream-allow", TEST_ALLOW]);
+        }
+        s.cli(&set).unwrap();
         s.cli(&["listener", "set", "default", &format!("127.0.0.1:{sport}")])
             .unwrap();
         s.wait_listening(sport, Some("default"));

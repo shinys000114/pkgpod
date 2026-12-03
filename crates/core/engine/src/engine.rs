@@ -149,6 +149,9 @@ pub struct Engine {
     pub(crate) seq: AtomicI64,
     /// Storages found offline, and why ([`Engine::check_storages`]).
     pub(crate) offline: RwLock<BTreeMap<String, String>>,
+    /// What the server last read of each storage's filesystem
+    /// ([`Engine::set_disks`]).
+    pub(crate) disks: RwLock<BTreeMap<String, crate::storage::Disk>>,
 }
 
 const REPO_COLS: &str =
@@ -186,6 +189,7 @@ impl Engine {
             used: Mutex::new(crate::cache::Used::new()),
             seq: AtomicI64::new(seq),
             offline: RwLock::new(BTreeMap::new()),
+            disks: RwLock::new(BTreeMap::new()),
         };
         // A new data directory's storage, marked as it is made.
         if made == 1 {

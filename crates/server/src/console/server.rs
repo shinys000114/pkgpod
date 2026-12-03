@@ -26,13 +26,9 @@ pub struct Glance {
 }
 
 /// The server at a glance: listeners, keys, free space (one figure per
-/// filesystem), the last garbage collection, jobs and what was logged.
-pub(crate) fn server_glance(
-    app: &App,
-    listeners: &[ListenerRow],
-    keys: &[KeyRow],
-    storages: &[(String, String)],
-) -> Vec<Glance> {
+/// filesystem, as last read), the last garbage collection, jobs and
+/// what was logged.
+pub(crate) fn server_glance(app: &App, listeners: &[ListenerRow], keys: &[KeyRow]) -> Vec<Glance> {
     let mut g = Vec::new();
     let mut add = |label: String, value: String, state: &'static str, href: &'static str| {
         g.push(Glance {
@@ -78,31 +74,21 @@ pub(crate) fn server_glance(
         },
         "/admin/server/keys",
     );
-    // Storages on one filesystem share their free space: one figure.
-    let mut fs: Vec<(u64, Vec<&str>, u64, u64)> = Vec::new();
-    for (n, p) in storages {
-        if let Ok(st) = rustix::fs::statvfs(std::path::Path::new(p)) {
-            let (free, size) = (st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize);
-            match fs.iter_mut().find(|f| f.0 == st.f_fsid) {
-                Some(f) => f.1.push(n),
-                None => fs.push((st.f_fsid, vec![n], free, size)),
-            }
-        }
-    }
-    for (_, names, free, size) in fs {
-        let low = size > 0 && free * 10 < size;
+    // Storages on one filesystem, and the data directory, share their
+    // free space: one figure, bad from disk_warn_percent on.
+    for f in app.disk.reading().fs {
         add(
+            format!("Free in {}", f.names()),
             format!(
-                "Free in storage{} {}",
-                if names.len() > 1 { "s" } else { "" },
-                names.join(", ")
+                "{} of {}, {}% used",
+                crate::serving::human(f.free),
+                crate::serving::human(f.size),
+                f.used
             ),
-            format!(
-                "{} of {}",
-                crate::serving::human(free),
-                crate::serving::human(size)
-            ),
-            if low { "bad" } else { "ok" },
+            match f.state {
+                crate::ops::disk::DiskState::Ok => "ok",
+                _ => "bad",
+            },
             "/admin/server/storage",
         );
     }
@@ -745,7 +731,7 @@ pub(crate) async fn server_tab_page(
     } else {
         Vec::new()
     };
-    let glance = server_glance(&app, &listeners, &keys, &storages);
+    let glance = server_glance(&app, &listeners, &keys);
     let publishing = tab == "publishing";
     let trust = if publishing {
         trust_rows(&app, &v.caller, None)?

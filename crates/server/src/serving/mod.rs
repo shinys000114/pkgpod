@@ -66,6 +66,11 @@ pub fn router(app: Arc<App>) -> Router {
         // Whoever refused a request, the format or the registry too:
         // what is left of its body is read off first.
         .layer(axum::middleware::from_fn(drain_refused))
+        // A 507, whoever answered it: the disks read again at once.
+        .layer(axum::middleware::map_response_with_state(
+            app.clone(),
+            crate::ops::disk::answered,
+        ))
         .with_state(app)
 }
 

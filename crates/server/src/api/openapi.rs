@@ -1242,8 +1242,25 @@ fn schemas() -> Value {
                             "Why it is offline (its directory did not hold its mark as the server started); null: online.",
                         ),
                     ),
+                    (
+                        "used",
+                        json!({"type": ["integer", "null"], "minimum": 0, "maximum": 100,
+                               "description": "The percent of its filesystem used (1 - f_bavail/f_blocks, rounded down), as the server last read it: every 30 seconds, at once after a 507 and when the disk settings or the storages change. Null: not read (offline, its directory not readable)."}),
+                    ),
+                    (
+                        "free",
+                        nullable(
+                            "integer",
+                            "The bytes free there to the server, as last read.",
+                        ),
+                    ),
+                    (
+                        "state",
+                        json!({"type": ["string", "null"], "enum": ["ok", "warn", "refuse", null],
+                               "description": "How full that is: warn at or past disk_warn_percent, refuse at or past disk_refuse_percent (0 turns either off)."}),
+                    ),
                 ],
-                &["name", "path", "id", "offline"],
+                &["name", "path", "id", "offline", "used", "free", "state"],
             ),
         ),
         (

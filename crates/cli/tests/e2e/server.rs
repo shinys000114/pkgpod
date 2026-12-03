@@ -1032,10 +1032,11 @@ fn settings_the_cli_sets_each_and_a_dump_carries_it() {
     use pkgpod_server::ops::settings::{LIST, api};
     let s = Server::start();
     let out = s.pkgpod("settings");
+    // The disk thresholds as a test server has them: off.
     for line in [
         "audit_days = 0",
-        "disk_warn_percent = 85",
-        "disk_refuse_percent = 95",
+        "disk_warn_percent = 0",
+        "disk_refuse_percent = 0",
         "max_requests = 256",
         "scrub_days = 30",
     ] {
@@ -1396,6 +1397,62 @@ fn storage_f27_a_storage_not_mounted_is_offline_alone() {
     s.pkgpod("repo set all members=f,acme");
     assert_eq!(code(&s, "/all/hello.txt"), 200);
     assert_eq!(storage_of(&s, "hdd")["offline"], json!(null));
+}
+
+/// A test server's disk thresholds are off: each online storage is
+/// listed with its filesystem's use, room and state, ok. A threshold
+/// set takes at once (warn and refuse from 1%; at 100% only a full
+/// disk is past it), a storage set is read at once, one offline is not
+/// read, and the console has one figure per filesystem.
+#[test]
+fn disk_readings_are_listed_with_each_storage() {
+    let mut s = Server::start();
+    let v = s.json(&["settings"]);
+    let off = (&v["disk_warn_percent"], &v["disk_refuse_percent"]);
+    assert_eq!(off, (&json!(0), &json!(0)), "{v}");
+    let main = storage_of(&s, "main");
+    assert!(main["used"].as_u64().is_some_and(|u| u <= 100), "{main}");
+    assert!(main["free"].as_u64().is_some(), "{main}");
+    assert_eq!(main["state"], "ok", "{main}");
+    // (used, state) of main as the thresholds just set read it.
+    let set = |warn: u64, refuse: u64| {
+        s.pkgpod(&format!(
+            "settings --disk-warn-percent {warn} --disk-refuse-percent {refuse}"
+        ));
+        let m = storage_of(&s, "main");
+        let used = m["used"].as_u64().unwrap();
+        (used, m["state"].as_str().unwrap().to_string())
+    };
+    let (used, state) = set(1, 0);
+    assert_eq!(state, if used >= 1 { "warn" } else { "ok" });
+    let (used, state) = set(1, 1);
+    assert_eq!(state, if used >= 1 { "refuse" } else { "ok" });
+    let (used, state) = set(100, 100);
+    assert_eq!(state, if used >= 100 { "refuse" } else { "ok" });
+
+    let hdd = s.dir.path().join("hdd");
+    s.pkgpod(&format!("storage set hdd {}", hdd.display()));
+    let h = storage_of(&s, "hdd");
+    assert!(h["used"].as_u64().is_some() && h["state"] == "ok", "{h}");
+    let con = ConsoleUser::login(&s, "admin", &admin_password(&s));
+    let page = con.page("/admin/server");
+    let one = "Free in storages hdd, main and the data directory";
+    assert!(page.contains(one), "{page}");
+
+    // Not mounted: offline, not read.
+    let away = s.dir.path().join("hdd.away");
+    std::fs::rename(&hdd, &away).unwrap();
+    std::fs::create_dir(&hdd).unwrap();
+    s.restart();
+    let h = storage_of(&s, "hdd");
+    let none = (&h["used"], &h["free"], &h["state"]);
+    assert_eq!(none, (&json!(null), &json!(null), &json!(null)), "{h}");
+    assert_eq!(storage_of(&s, "main")["state"], "ok");
+    // A new session: the old one's connection went with the server.
+    let con = ConsoleUser::login(&s, "admin", &admin_password(&s));
+    let page = con.page("/admin/server");
+    let alone = "Free in storage main and the data directory";
+    assert!(page.contains(alone), "{page}");
 }
 
 /// B15: every audit row is chained to the one before by its hash.

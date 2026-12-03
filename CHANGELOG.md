@@ -578,6 +578,14 @@ Operations:
   there, and `storage list`, a status and `/metrics` say so, while the
   other storages serve. `pkgpod storage adopt <name>` takes files that
   are the storage's for its own.
+- Disk space: each filesystem holding an online storage or the data
+  directory is read as the server starts, every 30 seconds, after a
+  507 and when the disk settings or storages change; it is `ok`,
+  `warn` or `refuse` by `disk_warn_percent` (85) and
+  `disk_refuse_percent` (95), 0 turning either off. The storage list
+  gives each storage's `used`, `free` and `state`, the console's
+  overview one figure per filesystem (the data directory's too), and
+  a refusal for a full disk is a 507 of code `disk_full`.
 - Republishing on the server's own (a job of kind `republish`): a deb
   repository with `valid_days` in the last day of its validity, and a
   repository whose signing key is no longer the one it was signed with
