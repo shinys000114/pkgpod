@@ -1361,3 +1361,46 @@ fn audit_chain_check_names_a_changed_row() {
     let hashed = |r: &serde_json::Value| r["hash"].as_str().is_some_and(|h| h.len() == 64);
     assert!(rows.iter().all(hashed), "{text}");
 }
+
+/// The server's RSA key (apk) and usign key (ipk) that it cannot read
+/// (a directory where their files go): an upload or a new repository
+/// that needs one is answered 500 in fixed words, which name nothing of
+/// the data directory, never a 400 that names it.
+#[test]
+fn tokens_unread_server_keys_answer_500_in_fixed_words() {
+    let mut s = Server::start();
+    s.add_repo("alp apk");
+    s.add_repo("ipks ipk");
+    let data = s.dir.path().join("data");
+    for f in ["server.rsa", "server.usign"] {
+        let f = data.join("rsa").join(f);
+        std::fs::remove_file(&f).unwrap();
+        std::fs::create_dir_all(&f).unwrap();
+    }
+    s.restart();
+    let apk = pkgpod_apk::testutil::make_apk("hello", "1.0-r0", "x86_64", ("usr/bin/hello", b"hi"));
+    let control = "Package: hello\nVersion: 1.0.0-1\nArchitecture: all\nDescription: hello\n";
+    let ipk = pkgpod_ipk::make_ipk(control, &[("./usr/share/hello/msg", b"hello")]);
+    let at = data.display().to_string();
+    for (file, body, repo, flags) in [
+        ("hello-1.0-r0.apk", apk, "alp", ""),
+        ("hello_1.0.0-1_all.ipk", ipk, "ipks", "-s feed=main"),
+    ] {
+        let path = s.dir.path().join(file);
+        std::fs::write(&path, body).unwrap();
+        let e = s
+            .try_pkgpod(&format!("upload {repo} {} {flags}", path.display()))
+            .map(|_| String::new())
+            .unwrap_err();
+        assert!(e.contains("internal error"), "{file}: {e}");
+        assert!(!e.contains(&at) && !e.contains("rsa/"), "{file}: {e}");
+    }
+    for format in ["apk", "ipk"] {
+        let e = s
+            .try_pkgpod(&format!("repo create new-{format} -f {format}"))
+            .map(|_| String::new())
+            .unwrap_err();
+        assert!(e.contains("internal error"), "{format}: {e}");
+        assert!(!e.contains(&at) && !e.contains("rsa/"), "{format}: {e}");
+    }
+}

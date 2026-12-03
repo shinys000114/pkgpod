@@ -408,37 +408,66 @@ impl pkgpod_engine::Signer for Keys {
         Keys::public_key(self, key).map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))
     }
     fn rsa_sign(&self, data: &[u8]) -> pkgpod_engine::Result<(String, Vec<u8>)> {
-        let k = self
-            .rsa_key()
-            .map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
-        let sig = k
-            .sign(data)
-            .map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
+        let k = self.rsa_key().map_err(own_key_failed)?;
+        let sig = k.sign(data).map_err(own_key_failed)?;
         Ok((k.name.clone(), sig))
     }
     fn rsa_public_key(&self) -> pkgpod_engine::Result<(String, Vec<u8>)> {
-        let k = self
-            .rsa_key()
-            .map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
+        let k = self.rsa_key().map_err(own_key_failed)?;
         Ok((k.name.clone(), k.public_pem.clone().into_bytes()))
     }
     fn usign_sign(&self, data: &[u8]) -> pkgpod_engine::Result<(String, Vec<u8>)> {
-        let k = self
-            .usign_key()
-            .map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
+        let k = self.usign_key().map_err(own_key_failed)?;
         Ok((k.id(), k.sign(data)))
     }
     fn usign_public_key(&self) -> pkgpod_engine::Result<(String, Vec<u8>)> {
-        let k = self
-            .usign_key()
-            .map_err(|e| pkgpod_engine::Error::Invalid(e.to_string()))?;
+        let k = self.usign_key().map_err(own_key_failed)?;
         Ok((k.id(), k.public_file()))
     }
+}
+
+/// A failure of the server's own RSA or usign key (read, made on first
+/// use, or signing): the server's, not the client's who asked for what
+/// needs it, so it is answered 500 in fixed words, never in its own,
+/// which may name a file of the data directory: they are logged where
+/// it is answered ([`crate::Error::told`], [`pkgpod_proto::Failed`]).
+fn own_key_failed(e: Error) -> pkgpod_engine::Error {
+    pkgpod_engine::Error::Base(pkgpod_base::Error::Invalid(e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server's RSA and usign keys unread (a directory where their
+    /// files go): what needs them fails as the server's own failure, a
+    /// 500 in fixed words, its words (with the path) kept for the log.
+    #[test]
+    fn own_key_failures_are_the_servers() {
+        use pkgpod_engine::Signer as _;
+        let d = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&d.path().join("pkgpod.db")).unwrap());
+        let rsa = d.path().join("rsa");
+        for f in ["server.rsa", "server.usign"] {
+            std::fs::create_dir_all(rsa.join(f)).unwrap();
+        }
+        let k = Keys::new(db, d.path(), &rsa);
+        let errs = [
+            k.rsa_sign(b"hello").unwrap_err(),
+            k.rsa_public_key().unwrap_err(),
+            k.usign_sign(b"hello").unwrap_err(),
+            k.usign_public_key().unwrap_err(),
+        ];
+        let at = rsa.display().to_string();
+        for e in errs {
+            assert!(!e.is_client(), "{e}");
+            assert!(e.to_string().contains(&at), "logged whole: {e}");
+            assert!(pkgpod_proto::Failed::of(&e).is_some(), "{e}");
+            let e = Error::Engine(e);
+            assert_eq!(e.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(e.told(), "internal error");
+        }
+    }
 
     /// The first use of the URL secret by several at once (each with
     /// keys of its own, as two processes on one data directory) makes
