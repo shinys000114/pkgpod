@@ -460,6 +460,33 @@ enum AdminCmd {
     /// counts of failed logins: more than ten wrong passwords in a row
     /// lock its password logins for 15 minutes.
     Unlock { user: String },
+    /// Make a token for a user there is, the server running or not, for
+    /// an operator who has the host but not the user's password (after
+    /// an import): printed once on stdout, made as the API makes the
+    /// user's own, its audit row's actor `host`. It writes at most; with
+    /// --admin, of a server admin only, it is of role admin.
+    ///
+    /// sudo -u pkgpod pkgpod admin token --user admin --admin --expires 1
+    Token {
+        /// The user it acts for.
+        #[arg(long)]
+        user: String,
+        /// Of role admin (a server admin's only): without --repos it
+        /// acts as a server admin.
+        #[arg(long)]
+        admin: bool,
+        /// Only for these repositories, each whole or as REPO:PREFIX/
+        /// (it reads REPO and writes it, a files repository, only under
+        /// its prefixes).
+        #[arg(long, value_delimiter = ',')]
+        repos: Vec<String>,
+        /// Days until it stops working, 1 to 36500 (default: never).
+        #[arg(long, value_name = "DAYS")]
+        expires: Option<i64>,
+        /// Its name in the token list.
+        #[arg(long, default_value = "host")]
+        name: String,
+    },
     /// Back up the data into an empty directory: the database, the
     /// signing keys, the content stores (hard links on the same
     /// filesystem), with --mirrors the mirrors' trees. Safe while the
@@ -698,8 +725,9 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
     {
         return import(cfg, from, blobs_from, storages, *keep_listeners);
     }
-    if matches!(cmd, AdminCmd::Export { .. }) && !cfg.db_path().is_file() {
-        // Opening would make a new, empty data directory to export.
+    if matches!(cmd, AdminCmd::Export { .. } | AdminCmd::Token { .. }) && !cfg.db_path().is_file() {
+        // Opening would make a new, empty data directory to export, or
+        // with no user to make a token for.
         return Err(client::CliError::other(format!(
             "no pkgpod data in {}",
             cfg.data_dir.display()
@@ -743,6 +771,29 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                 app.auth.create_user(&user, &pw, true).map_err(err)?;
                 println!("admin {user} created");
             }
+        }
+        AdminCmd::Token {
+            user,
+            admin,
+            repos,
+            expires,
+            name,
+        } => {
+            let (token, info) = app
+                .host_token(&user, admin, repos, expires, &name)
+                .map_err(err)?;
+            // The token alone on stdout, for a file or a variable.
+            let reach = match info.repos.join(",") {
+                r if r.is_empty() => "every repository".to_string(),
+                r => r,
+            };
+            eprintln!(
+                "token {} ({}) of {user}, role {}, for {reach}: shown once",
+                info.id,
+                info.name,
+                info.role.as_str()
+            );
+            println!("{token}");
         }
         AdminCmd::Unlock { user } => {
             let n = app.auth.unlock(&user).map_err(err)?;

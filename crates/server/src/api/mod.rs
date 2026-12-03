@@ -2510,6 +2510,46 @@ impl App {
         self.auth.audit(actor, "token create", &u.name, &req.name);
         Ok((token, info))
     }
+
+    /// A token for user `user` made on the server's host (`pkgpod admin
+    /// token`), by whoever runs the server's commands there: as the
+    /// user would make it with its password ([`App::make_token`]), of
+    /// role admin with `admin`, which only a server admin's may be, else
+    /// write at most; `repos` and `expires_days` as the API takes them.
+    /// Its audit row's actor is `host`. Returns it (shown once) and its
+    /// record.
+    pub fn host_token(
+        &self,
+        user: &str,
+        admin: bool,
+        repos: Vec<String>,
+        expires_days: Option<i64>,
+        name: &str,
+    ) -> Result<(String, crate::auth::TokenInfo)> {
+        let u = self.auth.user(user)?;
+        if u.disabled {
+            return Err(Error::Invalid(format!(
+                "{user} is disabled: its tokens would not work (pkgpod user set {user} --disabled false)"
+            )));
+        }
+        if admin && !u.admin {
+            return Err(Error::Forbidden(format!(
+                "{user} is no server admin: --admin makes a server admin's token only"
+            )));
+        }
+        let c = Caller {
+            user: Some(u),
+            scope: None,
+        };
+        let req = TokenReq {
+            name: name.to_string(),
+            repos,
+            role: if admin { Role::Admin } else { Role::Write },
+            expires_days,
+            login: false,
+        };
+        self.make_token(&c, "host", req)
+    }
 }
 
 // ---- host pages ----

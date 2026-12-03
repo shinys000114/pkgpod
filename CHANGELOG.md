@@ -554,6 +554,12 @@ Operations:
 - `pkgpod admin backup <dir>` and `pkgpod admin restore <dir>`: the
   database, signing keys, job logs and content stores (mirrors' trees
   with `--mirrors`), while the server runs.
+- `pkgpod admin token --user <user> [--admin] [--repos ...] [--expires
+  <days>] [--name ...]`: a token for a user there is, made on the host
+  with the server stopped or running, as the API makes the user's own
+  (it writes at most; `--admin` is of role admin, a server admin's
+  only), printed alone on stdout, its audit row by `host`: an admin
+  token after an import without the admin's password.
 - `pkgpod admin export <dir>`: a portable dump, rows by name rather
   than by id (users, rights, pages, settings, listeners, keys, each
   repository's settings and current tree, proxies' caches), for data

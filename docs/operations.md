@@ -144,8 +144,8 @@ What is in the database, and the commands that change it:
 description of `Settings` says the same). `pkgpod repo formats` lists
 every format's settings with what they mean.
 
-`pkgpod admin` (`password`, `unlock`, `backup`, `restore`, `export`,
-`import`, `check`, `doctor`) works on the database itself and reads the
+`pkgpod admin` (`password`, `unlock`, `token`, `backup`, `restore`,
+`export`, `import`, `check`, `doctor`) works on the database itself and reads the
 same configuration file (`-c`). Run it as the server's user, so that
 what it writes stays the server's:
 
@@ -164,6 +164,24 @@ repository admin's changes its repositories' settings and grants);
 either lasts 90 days. `pkgpod admin password <user>` sets a password
 on the database and deletes the user's tokens unless `--keep-tokens`;
 `pkgpod admin unlock <user>` lifts its login locks (see Security notes).
+
+`pkgpod admin token --user <user>` makes a token for a user there is,
+the server stopped or running, for whoever has the host but not the
+user's password (after an import, say), and prints it alone on stdout,
+once:
+
+```sh
+sudo -u pkgpod pkgpod admin token --user admin --admin --expires 1 > admin.token
+PKGPOD_TOKEN=$(cat admin.token) pkgpod doctor
+```
+
+It is made as the user would make it with the API: it writes at most,
+or with `--admin` (a server admin's only) is of role admin, a server
+admin's without `--repos`; `--repos` (entries as `token create` takes
+them, `<repo>:<prefix>/` too), `--expires <days>` (1 to 36500; left
+out, never) and `--name` (default `host`) as there. Its audit row,
+`token create`, names `host` as who made it. It needs the data
+directory; it makes none.
 
 ### API errors
 
@@ -1732,9 +1750,14 @@ at the end:
    storages still to adopt, or `listener_failed` for a serving
    listener that could not listen (`pkgpod listener list` says why).
    A 503 is the database: see the server's log.
-4. Log in as a server admin: `pkgpod login -u <user> --admin` (an
-   import takes no token in; the old server's users log in with their
-   passwords).
+4. Act as a server admin: an import takes no token in, so make one on
+   the host for a server admin there is, short-lived, and use it for
+   the steps below (or log in with the user's password: `pkgpod login
+   -u <user> --admin`; the old server's users log in with theirs):
+
+   ```sh
+   export PKGPOD_TOKEN=$(sudo -u pkgpod pkgpod admin token --user <user> --admin --expires 1)
+   ```
 5. Adopt each storage taken over in place: `pkgpod storage adopt
    <name>`. readyz is then `ok`, or `degraded` for a disk past a
    threshold.
@@ -2000,7 +2023,8 @@ token a plain `pkgpod login` saves writes at most, a server admin's
 too, and so does a repository admin's for its settings and grants: log
 in with `pkgpod login --admin`. A token from before a move to new data
 is refused (401): `admin import` takes no token in, and one of an
-older shape fails its checksum. Log in again, or make it anew.
+older shape fails its checksum. Log in again, or make it anew (on the
+host without the password: `pkgpod admin token`).
 
 **More detail.** `PKGPOD_LOG=pkgpod=debug` in the unit's environment
 (`systemctl edit pkgpod`) logs more.

@@ -3619,3 +3619,122 @@ fn token_prefix_entries_are_kept_and_narrowed_only() {
         json!(["storage:monthly/", "storage:status/", "debs:pool/"])
     );
 }
+
+/// `pkgpod admin token <args>` on `s`'s data: the token it prints (its
+/// stdout, one line) and what it says on stderr, or why it failed.
+fn admin_token(s: &Server, args: &[&str]) -> Result<(String, String), String> {
+    let o = Command::new(env!("CARGO_BIN_EXE_pkgpod"))
+        .arg("admin")
+        .arg("-c")
+        .arg(s.dir.path().join("pkgpod.toml"))
+        .arg("token")
+        .args(args)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    if !o.status.success() {
+        return Err(err);
+    }
+    Ok((String::from_utf8(o.stdout).unwrap(), err))
+}
+
+/// On the server's host, the server stopped or running, `pkgpod admin
+/// token` makes a token for a user there is, printed alone on stdout:
+/// of role admin with --admin, a server admin's (it acts as one), and
+/// otherwise one that writes at most, as its user may; its audit row's
+/// actor is `host`. No user, a user who is no server admin with
+/// --admin, a repository not there and days out of range are refused,
+/// and no data directory is made where there is none.
+#[test]
+fn admin_token_makes_a_user_s_token_on_the_host() {
+    let mut s = Server::start();
+    s.add_repo("storage files");
+    s.add_user("dev", &[("storage", "write")]);
+    // The server stopped, as after an import, before anyone logs in.
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let (out, said) = admin_token(&s, &["--user", "admin", "--admin"]).unwrap();
+    let root = out.trim_end_matches('\n');
+    assert!(!root.contains('\n') && root.starts_with("pkgpod_"), "{out}");
+    assert_eq!(root.len(), "pkgpod_".len() + 36, "{out}");
+    assert!(
+        said.contains("role admin") && said.contains("shown once"),
+        "{said}"
+    );
+    s.restart();
+    let get = |path: &str, tok: &str| call(&s, Method::GET, path, As::Token(tok), Value::Null);
+    assert_eq!(get("/api/v1/users", root).0, 200);
+    assert_eq!(get("/api/v1/status", root).1["admin"], true);
+    let (_, rows, _) = get("/api/v1/audit", root);
+    let made = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["action"] == "token create" && r["target"] == "admin")
+        .unwrap();
+    assert_eq!(
+        (&made["actor"], &made["detail"]),
+        (&json!("host"), &json!("host"))
+    );
+
+    // The server running: a user's own, writing at most, limited as asked.
+    let args = [
+        "--user",
+        "dev",
+        "--repos",
+        "storage:monthly/",
+        "--expires",
+        "1",
+        "--name",
+        "images",
+    ];
+    let (out, _) = admin_token(&s, &args).unwrap();
+    let dev = out.trim();
+    assert_eq!(get("/api/v1/users", dev).0, 403);
+    let at = |path: &str| s.url(&format!("/storage/{path}"));
+    assert_eq!(put_with(&at("monthly/a.img"), ("token", dev), "a").0, 201);
+    assert_eq!(put_with(&at("top.img"), ("token", dev), "t").0, 403);
+    let all = s.json(&["token", "list", "--all"]);
+    let t = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "images")
+        .unwrap();
+    assert_eq!((&t["user"], &t["role"]), (&json!("dev"), &json!("write")));
+    assert_eq!(t["repos"], json!(["storage:monthly/"]));
+    let left = t["expires"].as_i64().unwrap() - pkgpod_base_now();
+    assert!((86000..=86400).contains(&left), "{left}");
+    let (out, _) = admin_token(&s, &["--user", "dev"]).unwrap();
+    assert_eq!(put_with(&at("top.img"), ("token", out.trim()), "t").0, 201);
+
+    for (args, why) in [
+        (&["--user", "nobody"][..], "no user nobody"),
+        (&["--user", "dev", "--admin"], "dev is no server admin"),
+        (&["--user", "dev", "--repos", "nope"], "no repository nope"),
+        (
+            &["--user", "dev", "--expires", "0"],
+            "expires_days 0: 1 to 36500",
+        ),
+        (
+            &["--user", "dev", "--repos", "storage:"],
+            "a path prefix after ':'",
+        ),
+    ] {
+        let e = admin_token(&s, args).unwrap_err();
+        assert!(e.contains(why), "{args:?}: {e}");
+    }
+    // No data: nothing made, the user told.
+    let cfg = s.dir.path().join("empty.toml");
+    let empty = s.dir.path().join("empty");
+    std::fs::write(&cfg, format!("data_dir = \"{}\"\n", empty.display())).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pkgpod"))
+        .args(["admin", "-c"])
+        .arg(&cfg)
+        .args(["token", "--user", "admin"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no pkgpod data in"));
+    assert!(!empty.exists());
+}
