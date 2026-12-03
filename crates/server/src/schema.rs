@@ -240,8 +240,10 @@ CREATE TABLE webhooks (
     content_type TEXT NOT NULL DEFAULT '',
     created INTEGER NOT NULL
 );
+-- A delivery's id is never given again (a removed hook's last one's
+-- neither): receivers take each `X-Pkgpod-Delivery` once.
 CREATE TABLE webhook_deliveries (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     hook INTEGER NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
     event TEXT NOT NULL,
     payload TEXT NOT NULL,
@@ -495,6 +497,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count("SELECT max(id) FROM jobs"), 2, "job 1's id again");
+    }
+
+    /// A webhook delivery's id is never given again: not the last one's
+    /// of a hook removed (its deliveries with it), which a receiver may
+    /// have taken.
+    #[test]
+    fn webhook_delivery_ids_are_not_given_again() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("s.db")).unwrap();
+        super::migrate(&db).unwrap();
+        let run = |q: &str| db.write(|tx| tx.execute_batch(q));
+        let hook = |name: &str| {
+            run(&format!(
+                "INSERT INTO webhooks (name, url, kind, secret, events, repos, active, created)
+                   VALUES ('{name}', 'https://hooks.example.invalid/', 'json', '', '*', '*', 1, 1);
+                 INSERT INTO webhook_deliveries (hook, event, payload, state, attempts, created)
+                   VALUES (last_insert_rowid(), 'ping', '{{}}', 'pending', 0, 1);"
+            ))
+            .unwrap();
+            db.read(|c| c.query_row("SELECT max(id) FROM webhook_deliveries", [], |r| r.get(0)))
+                .unwrap()
+        };
+        let first: i64 = hook("hello");
+        run("DELETE FROM webhooks WHERE name = 'hello'").unwrap();
+        let n: i64 = db
+            .read(|c| c.query_row("SELECT count(*) FROM webhook_deliveries", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(n, 0, "gone with its hook");
+        assert!(hook("acme") > first, "delivery {first}'s id again");
     }
 
     #[test]
