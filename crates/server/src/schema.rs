@@ -228,7 +228,7 @@ CREATE TABLE badge_tokens (
 -- hook sends `template` with what happened put in its placeholders,
 -- as `content_type`; both are '' for the other kinds.
 CREATE TABLE webhooks (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     url TEXT NOT NULL,
     kind TEXT NOT NULL,
