@@ -1184,18 +1184,23 @@ sent at (each attempt its own). The signature of a `json` or `template`
 webhook with a secret covers that time and the body, joined by a dot,
 so a receiver that checks both can refuse a delivery someone recorded
 and sends again later. In Python, with the secret given to
-`--secret-stdin`:
+`--secret-stdin` (as the server keeps it: blanks and a line's end at
+either end left off):
 
 ```python
-import hashlib, hmac, time
+import hashlib, hmac, re, time
 
 def verified(secret: bytes, headers, body: bytes) -> bool:
     sent = headers.get("X-Pkgpod-Timestamp", "")
-    if not sent.isdigit() or abs(time.time() - int(sent)) > 300:
+    if not re.fullmatch(r"[0-9]{1,12}", sent):
+        return False  # Unix seconds: ASCII digits only
+    if abs(time.time() - int(sent)) > 300:
         return False  # not sent in the last 5 minutes
     mac = hmac.new(secret, sent.encode() + b"." + body, hashlib.sha256)
     want = "sha256=" + mac.hexdigest()
-    return hmac.compare_digest(want, headers.get("X-Pkgpod-Signature-256", ""))
+    got = headers.get("X-Pkgpod-Signature-256", "")
+    # compare_digest raises on text that is not ASCII: refuse it first.
+    return got.isascii() and hmac.compare_digest(want, got)
 ```
 
 Take the body as the bytes received, before any JSON parsing; a
