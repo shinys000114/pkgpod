@@ -1061,7 +1061,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "events",
-                        json!({"type": "array", "items": {"type": "string", "enum": ["version", "label", "job", "job-failed", "upstream"]}, "description": "upstream: a proxy's source (its upstream or a fallback) that its fallbacks rule began to rest (state failing; once an hour at most for each proxy), or that answers again after (recovered); the event names the repository and the origin."}),
+                        json!({"type": "array", "items": {"type": "string", "enum": ["version", "label", "job", "job-failed", "upstream", "server"]}, "description": "upstream: a proxy's source (its upstream or a fallback) that its fallbacks rule began to rest (state failing; once an hour at most for each proxy), or that answers again after (recovered); the event names the repository and the origin. server: the server's own alerts, of no repository (subject disk: state warn, refuse or clear, of what is on the filesystem; scrub: problems; gc: failed), each state once a UTC day at most; a webhook of some repositories cannot take it (400, field repos)."}),
                     ),
                     ("repos", strings()),
                     ("active", boolean()),

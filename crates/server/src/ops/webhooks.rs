@@ -7,10 +7,13 @@
 //! Events: `version` (a new version of a repository: an upload, an
 //! operation, a promotion, a rollback, a cleanup), `label` (a label set),
 //! `job` (a sync or import that ended; `job-failed` for those that did
-//! not end well only) and `upstream` (a proxy's source, its upstream or
+//! not end well only), `upstream` (a proxy's source, its upstream or
 //! a fallback, that began to fail, `failing`, as its `fallbacks` rule
-//! rests it; and one that answers again after, `recovered`). A hook
-//! takes some of them, for all repositories or some.
+//! rests it; and one that answers again after, `recovered`) and
+//! `server` (the server's own alerts: a disk past a threshold or below
+//! them again, a scrub's problems, a failed garbage collection;
+//! [`server_event`]). A hook takes some of them, for all repositories
+//! or some; `server` only a hook of every repository.
 //!
 //! A hook's kind says how a delivery is sent:
 //!
@@ -36,16 +39,18 @@
 //!
 //! Events are found by watching the database (versions and labels past
 //! the last id sent, ids no row is given again; ended jobs), so none is
-//! missed whatever made it, and as the fetch
-//! coordinator tells them (a proxy's sources: one `failing` an hour at
-//! most for each proxy, another held until the hour is over and sent
-//! then, as of when it began, if the source still fails, and a
-//! `recovered` only after a `failing` sent, to the hooks it went to).
-//! Each becomes a delivery per hook that was there when it happened
-//! (from the second the hook was made on), tried at once and again after
-//! 1, 5, 30 minutes and 2 hours when it fails; deliveries are kept 30
-//! days. A round's deliveries are written with where the watch stands
-//! after them: the events of a round that failed are read again.
+//! missed whatever made it, as the fetch coordinator tells them (a
+//! proxy's sources: one `failing` an hour at most for each proxy,
+//! another held until the hour is over and sent then, as of when it
+//! began, if the source still fails, and a `recovered` only after a
+//! `failing` sent, to the hooks it went to), and as the server tells
+//! its alerts (each state of each thing once a UTC day at most, queued
+//! at once). Each becomes a delivery per hook that was there when it
+//! happened (from the second the hook was made on), tried at once and
+//! again after 1, 5, 30 minutes and 2 hours when it fails; deliveries
+//! are kept 30 days. A round's deliveries are written with where the
+//! watch stands after them: the events of a round that failed are read
+//! again.
 
 use std::collections::{HashMap, hash_map};
 use std::sync::Arc;
@@ -61,7 +66,14 @@ use sha2::Digest as _;
 use crate::fetch::SourceChange;
 use crate::{App, Error, Result};
 
-pub const EVENTS: &[&str] = &["version", "label", "job", "job-failed", "upstream"];
+pub const EVENTS: &[&str] = &[
+    "version",
+    "label",
+    "job",
+    "job-failed",
+    "upstream",
+    "server",
+];
 pub const KINDS: &[&str] = &["json", "github", "slack", "template"];
 /// What a template may hold, each as `{{name}}`.
 pub const PLACEHOLDERS: &[&str] = &[
@@ -217,6 +229,13 @@ pub fn put_hook(app: &App, mut h: Hook) -> Result<Hook> {
             "event {e:?}: {}",
             EVENTS.join(", ")
         )));
+    }
+    if !h.repos.is_empty() && h.events.iter().any(|e| e == "server") {
+        return Err(Error::field(
+            "repos",
+            "event server is the server's, of no repository: a webhook of every repository \
+             takes it, one of some repositories does not",
+        ));
     }
     check_template(&mut h)?;
     // Names it already had stay, a repository deleted since included
@@ -449,10 +468,11 @@ fn render(t: &str, json: bool, event: &str, p: &Value, console: Option<&str>) ->
 
 /// What placeholder `name` is for a delivery of `event`: the delivery's
 /// event (`job-failed` for a job that failed), the repository (none
-/// for a ping), the version number (a version's, a label's), what
-/// happened in a few words (never empty), who did it, when (RFC 3339,
-/// UTC), the repository's page in the console (the console where it is
-/// not a repository's; none where `console_url` is not set).
+/// for a ping or the server's own), the version number (a version's, a
+/// label's), what happened in a few words (never empty), who did it,
+/// when (RFC 3339, UTC), the repository's page in the console (the
+/// console where it is not a repository's; none where `console_url` is
+/// not set).
 fn fill(name: &str, event: &str, p: &Value, console: Option<&str>) -> String {
     let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
     match name {
@@ -543,6 +563,141 @@ fn queue_in(
         params![hook, event, payload.to_string(), pkgpod_base::now()],
     )?;
     Ok(tx.last_insert_rowid())
+}
+
+/// The active hooks whose last delivery tried did not go: failed for
+/// good, or to be tried again (one never tried, as a delivery its
+/// hook's change left unsent, says nothing of the receiver), by name.
+/// How many hooks fail is how many it names.
+pub fn failing(app: &App) -> Result<Vec<String>> {
+    Ok(app.db.read(|c| {
+        let mut st = c.prepare(
+            "SELECT h.name FROM webhooks h
+             WHERE h.active = 1
+               AND (SELECT d.state FROM webhook_deliveries d
+                    WHERE d.hook = h.id AND d.attempts > 0
+                    ORDER BY d.id DESC LIMIT 1) IN ('failed', 'pending')
+             ORDER BY h.name",
+        )?;
+        st.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    })?)
+}
+
+// ---- the server's own ----
+
+/// What a `server` event tells of ([`server_event`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alert<'a> {
+    /// A filesystem's state changed: `of` is what is on it
+    /// ([`crate::ops::disk::Fs::names`]); its state `warn`, `refuse`,
+    /// or `clear` (ok again).
+    Disk {
+        of: &'a str,
+        state: crate::ops::disk::DiskState,
+    },
+    /// A scrub found blobs damaged or missing: `problems`.
+    Scrub,
+    /// A garbage collection failed: `failed`.
+    Gc,
+}
+
+impl Alert<'_> {
+    /// What it is of: `disk`, `scrub`, `gc`.
+    pub fn subject(&self) -> &'static str {
+        match self {
+            Alert::Disk { .. } => "disk",
+            Alert::Scrub => "scrub",
+            Alert::Gc => "gc",
+        }
+    }
+
+    /// The state it tells.
+    pub fn state(&self) -> &'static str {
+        use crate::ops::disk::DiskState;
+        match self {
+            Alert::Disk { state, .. } => match state {
+                DiskState::Ok => "clear",
+                DiskState::Warn => "warn",
+                DiskState::Refuse => "refuse",
+            },
+            Alert::Scrub => "problems",
+            Alert::Gc => "failed",
+        }
+    }
+
+    /// What it is told once a day by: its subject, what (a disk's
+    /// filesystem), and its state.
+    fn key(&self) -> String {
+        match self {
+            Alert::Disk { of, .. } => format!("disk {of}: {}", self.state()),
+            _ => format!("{}: {}", self.subject(), self.state()),
+        }
+    }
+}
+
+/// The marker (in `state`) of the alerts told today: each one's key
+/// ([`Alert::key`]) and the UTC day (Unix days) it was told.
+const TOLD: &str = "webhooks.server";
+
+/// Tells `alert` to the active hooks of every repository that take
+/// `server` (a hook of some repositories never does), `summary` saying
+/// what happened in a few words; each state of each thing once a UTC
+/// day at most, the same told again that day sent to none. Queued at
+/// once, sent with the watch's next round. How many hooks it was queued
+/// for.
+pub fn server_event(app: &App, alert: Alert, summary: &str) -> Result<usize> {
+    server_event_at(app, alert, summary, pkgpod_base::now())
+}
+
+/// [`server_event`], at `now`.
+fn server_event_at(app: &App, alert: Alert, summary: &str, now: i64) -> Result<usize> {
+    let key = alert.key();
+    let day = now.div_euclid(86400);
+    let mut payload = json!({"event": "server", "subject": alert.subject(),
+        "state": alert.state(), "summary": summary, "time": now});
+    if let Alert::Disk { of, .. } = alert {
+        payload["of"] = json!(of);
+    }
+    app.db.write(|tx| {
+        let mut told: HashMap<String, i64> = tx
+            .query_row("SELECT value FROM state WHERE name = ?1", [TOLD], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if told.get(&key) == Some(&day) {
+            return Ok(0);
+        }
+        // Hooks made by now, of every repository, that take it.
+        let hooks: Vec<(i64, Vec<String>, Vec<String>)> = {
+            let mut st = tx.prepare(
+                "SELECT id, events, repos FROM webhooks WHERE active = 1 AND created <= ?1",
+            )?;
+            st.query_map([now], |r| {
+                Ok((
+                    r.get(0)?,
+                    serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
+                    serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut n = 0;
+        for (id, events, repos) in hooks {
+            if repos.is_empty() && events.iter().any(|e| e == "server") {
+                queue_in(tx, id, "server", &payload)?;
+                n += 1;
+            }
+        }
+        // Today's only: a day gone tells again.
+        told.retain(|_, d| *d == day);
+        told.insert(key, day);
+        let kept = serde_json::to_string(&told).expect("json");
+        crate::auth::keys::set_state_in(tx, TOLD, Some(&kept))?;
+        Ok::<_, Error>(n)
+    })
 }
 
 /// A ping to one hook, delivered with the next round.
@@ -1017,6 +1172,8 @@ fn summary(p: &Value) -> String {
         "job" => format!("{} {}: {}", s("kind"), s("state"), s("summary")),
         "ping" => format!("pkgpod webhook {}: ping", s("hook")),
         "upstream" => format!("upstream {}: {}", s("origin"), s("state")),
+        "server" if !s("summary").is_empty() => s("summary"),
+        "server" => format!("pkgpod: {} {}", s("subject"), s("state")),
         e => format!("pkgpod: {e}"),
     }
 }
@@ -1343,6 +1500,118 @@ mod tests {
         app.engine
             .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
             .unwrap();
+    }
+
+    /// The server's alerts go to the active hooks of every repository
+    /// that take `server`, each state of each thing once a UTC day; a
+    /// hook of some repositories cannot take them.
+    #[test]
+    fn hooks_server_go_to_hooks_of_every_repository_once_a_day() {
+        use crate::ops::disk::DiskState;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        hosted(&app, "hello");
+        put_hook(&app, hook("all", "json", &["server", "version"])).unwrap();
+        put_hook(&app, hook("ver", "json", &["version"])).unwrap();
+        let mut off = hook("off", "json", &["server"]);
+        off.active = false;
+        put_hook(&app, off).unwrap();
+        let mut some = hook("some", "json", &["server"]);
+        some.repos = vec!["hello".into()];
+        let e = put_hook(&app, some).unwrap_err();
+        assert!(e.to_string().contains("every repository"), "{e}");
+        assert!(matches!(e, Error::Field { ref field, .. } if field == "repos"));
+        let now = pkgpod_base::now();
+        let day = now - now.rem_euclid(86400) + 86400;
+        let sent = |name: &str| -> Vec<Value> {
+            let mut v = deliveries(&app, name, 50).unwrap();
+            v.retain(|d| d["event"] == "server");
+            v
+        };
+        let gc = "garbage collection failed: hello";
+        assert_eq!(server_event_at(&app, Alert::Gc, gc, now).unwrap(), 1);
+        let got = sent("all");
+        assert_eq!(got.len(), 1, "{got:?}");
+        let p = &got[0]["payload"];
+        let said = (&p["subject"], &p["state"], &p["summary"], &p["time"]);
+        assert_eq!(
+            said,
+            (&json!("gc"), &json!("failed"), &json!(gc), &json!(now))
+        );
+        assert!(p.get("repo").is_none(), "{p}");
+        assert!(sent("ver").is_empty() && sent("off").is_empty());
+        // The same state again that day: told to none.
+        assert_eq!(server_event_at(&app, Alert::Gc, gc, now + 1).unwrap(), 0);
+        // Another state, or another filesystem's: told.
+        let warn = |of| Alert::Disk {
+            of,
+            state: DiskState::Warn,
+        };
+        let main = "storage main and the data directory";
+        assert_eq!(server_event_at(&app, warn(main), "86%", now).unwrap(), 1);
+        assert_eq!(
+            server_event_at(&app, warn("storage big"), "90%", now).unwrap(),
+            1
+        );
+        let clear = Alert::Disk {
+            of: main,
+            state: DiskState::Ok,
+        };
+        assert_eq!(server_event_at(&app, clear, "50%", now).unwrap(), 1);
+        assert_eq!(server_event_at(&app, warn(main), "86%", now).unwrap(), 0);
+        let got = sent("all");
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(got[0]["payload"]["state"], "clear", "{got:?}");
+        assert_eq!(got[0]["payload"]["of"], main, "{got:?}");
+        // The next UTC day, told again.
+        assert_eq!(server_event_at(&app, Alert::Gc, gc, day).unwrap(), 1);
+        assert_eq!(
+            server_event_at(&app, Alert::Scrub, "1 blob", day).unwrap(),
+            1
+        );
+        // A chat line and a template say what happened.
+        let p = &sent("all")[0]["payload"];
+        assert_eq!(text(p), "1 blob");
+        let t = "{{event}}|{{repo}}|{{summary}}|{{actor}}|{{url}}";
+        let console = Some("https://pkg.example.org");
+        let filled = render(t, false, "server", p, console);
+        assert_eq!(filled, "server||1 blob||https://pkg.example.org");
+    }
+
+    /// A hook fails while the last delivery tried to it did not go
+    /// (failed, or to be tried again); one never tried says nothing,
+    /// and an inactive hook is none.
+    #[test]
+    fn hooks_server_failing_are_those_whose_last_try_failed() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        // Each hook, whether active, and its deliveries, oldest first:
+        // (state, attempts).
+        type Sent<'a> = &'a [(&'a str, i64)];
+        let hooks: [(&str, bool, Sent); 6] = [
+            ("again", true, &[("failed", 5), ("ok", 1)]),
+            ("retried", true, &[("ok", 1), ("pending", 1)]),
+            ("unsent", true, &[("ok", 1), ("failed", 0)]),
+            ("gone", true, &[("ok", 1), ("failed", 5), ("pending", 0)]),
+            ("off", false, &[("failed", 5)]),
+            ("quiet", true, &[]),
+        ];
+        for (name, active, sent) in hooks {
+            let mut h = hook(name, "json", &["version"]);
+            h.active = active;
+            put_hook(&app, h).unwrap();
+            let id = hook_id(&app, name).unwrap();
+            for (state, attempts) in sent {
+                let d = queue(&app, id, "version", &json!({})).unwrap();
+                app.db
+                    .write(|tx| {
+                        tx.execute(
+                            "UPDATE webhook_deliveries SET state = ?1, attempts = ?2 WHERE id = ?3",
+                            params![state, attempts, d],
+                        )
+                    })
+                    .unwrap();
+            }
+        }
+        assert_eq!(failing(&app).unwrap(), ["gone", "retried"]);
     }
 
     /// A hook takes what happened from the second it was made on: a

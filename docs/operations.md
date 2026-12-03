@@ -905,9 +905,11 @@ counted (versions, tree objects, blobs and bytes removed; audit rows
 read, the first broken one, rows pruned), who ran it, and when one
 last went well and last failed. A version that cannot be read whole
 (a tree object gone) stops a collection before it removes any file:
-it is kept `failed` with why, logged as an error, and the console's
-Server overview shows the last collection marked failed until one
-goes well. `pkgpod admin check` names what is broken.
+it is kept `failed` with why, logged as an error, sent to the
+webhooks that take `server` (once a day at most; see
+[Webhooks](usage/README.md#webhooks)), and the console's Server
+overview shows the last collection marked failed until one goes
+well. `pkgpod admin check` names what is broken.
 
 A proxy's cache is kept until it is evicted, by hand or for its size
 limit (`max_mib`): `pkgpod cache <repo>` lists it; `pin`, `unpin`,

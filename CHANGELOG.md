@@ -592,6 +592,11 @@ Operations:
   each counted, and when one last went well and last failed. A
   collection a broken version stops is no longer only a log line: the
   console's overview marks the last one failed, with why.
+- Webhook event `server`, for webhooks of every repository: the
+  server's own alerts (a disk past a threshold or below them again, a
+  scrub's problems, a failed garbage collection), each state once a
+  UTC day at most, so a chat or push hook hears of them without
+  Prometheus.
 - Republishing on the server's own (a job of kind `republish`): a deb
   repository with `valid_days` in the last day of its validity, and a
   repository whose signing key is no longer the one it was signed with

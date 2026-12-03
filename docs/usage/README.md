@@ -1091,6 +1091,7 @@ kind changed are not sent where it goes now: they fail, and
 | `job` | A sync or import ended, well or not. |
 | `job-failed` | Only one that did not end well. |
 | `upstream` | A proxy's source, its upstream or a fallback, began to fail (`failing`), or answers again after (`recovered`). |
+| `server` | The server's own alerts, of no repository: a disk at or past a threshold or below them again, a scrub that found damaged or missing files, a garbage collection that failed. For webhooks of every repository only. |
 
 | Kind | Sends |
 | --- | --- |
@@ -1102,9 +1103,11 @@ kind changed are not sent where it goes now: they fail, and
 The event's fields: `event`, `repo`, `time`, and for a version
 `format`, `version`, `summary`, `actor`; for a label `label`,
 `version`; for a job `job`, `kind`, `state`, `summary`; for an upstream
-`origin` (`https://host[:port]`) and `state`, nothing of the file asked.
-Events other than `upstream` are taken from what the server records, so
-none is missed whatever caused it. A webhook is sent what happens from
+`origin` (`https://host[:port]`) and `state`, nothing of the file asked;
+for a `server` event no `repo`, but `subject`, `state` and `summary`
+(below).
+Events other than `upstream` and `server` are taken from what the
+server records, so none is missed whatever caused it. A webhook is sent what happens from
 the second it is made on, never what happened before, however late the
 server reads it. A delivery that fails is tried again after 1, 5 and 30
 minutes and 2 hours, and deliveries are kept 30 days.
@@ -1123,16 +1126,32 @@ the webhooks its `failing` was sent to, so a receiver sees them in
 pairs. What the server tells is held in memory: one that restarts
 forgets a source that was failing.
 
+`server` tells of the server itself, so that a chat or push hook (ntfy,
+Gotify) hears of trouble without a Prometheus. Its `subject` and
+`state`:
+
+| `subject` | `state` | When |
+| --- | --- | --- |
+| `disk` | `warn`, `refuse`, `clear` | A filesystem the server writes to reached `disk_warn_percent` or `disk_refuse_percent`, or is below both again; `of` names what is on it (`storage main and the data directory`). |
+| `scrub` | `problems` | A scrub found files damaged or missing. |
+| `gc` | `failed` | A garbage collection, daily or asked for, did not run to its end (a version that cannot be read whole): nothing was removed but what retention let go. |
+
+Each state of each (of each filesystem, for a disk) is sent once a day
+(UTC) at most: told again that day, however often, it is sent to none;
+the next day it is sent again. A webhook made after the event is not
+sent it, and a webhook of some repositories (`--repos`) cannot take
+`server` (400).
+
 A `template` webhook sends the body it is given, with these
 placeholders filled in:
 
 | Placeholder | Filled with |
 | --- | --- |
-| `{{event}}` | The event: `version`, `label`, `job`, `job-failed`, `upstream`, or `ping` for `webhook ping`. |
-| `{{repo}}` | The repository; empty for a ping. |
+| `{{event}}` | The event: `version`, `label`, `job`, `job-failed`, `upstream`, `server`, or `ping` for `webhook ping`. |
+| `{{repo}}` | The repository; empty for a ping and a `server` event. |
 | `{{version}}` | A version's or a label's version number; else empty. |
-| `{{summary}}` | What happened, in a few words: a version's summary, `label rel-1 on version 3`, `sync failed: <why>`, `upstream https://host: failing`, `pkgpod webhook <name>: ping`. |
-| `{{actor}}` | Who did it; empty for an upstream and a ping. |
+| `{{summary}}` | What happened, in a few words: a version's summary, `label rel-1 on version 3`, `sync failed: <why>`, `upstream https://host: failing`, `garbage collection failed: <why>`, `pkgpod webhook <name>: ping`. |
+| `{{actor}}` | Who did it; empty for an upstream, a `server` event and a ping. |
 | `{{time}}` | When, in RFC 3339 UTC: `2026-12-03T10:00:00Z`. |
 | `{{url}}` | The repository's page in the console, `<console_url>/r/<repo>`; empty when the server setting `console_url` is not set. |
 

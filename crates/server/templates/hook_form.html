@@ -18,6 +18,7 @@
       <label class="check-line"><input type="checkbox" name="events" value="job"> <span>job: a sync or import that ended</span></label>
       <label class="check-line"><input type="checkbox" name="events" value="job-failed"> <span>job-failed: only those that did not end well</span></label>
       <label class="check-line"><input type="checkbox" name="events" value="upstream"> <span>upstream: a proxy's upstream or fallback failing, or answering again</span></label>
+      {% if fixed_repo.is_empty() %}<label class="check-line"><input type="checkbox" name="events" value="server"> <span>server: a disk filling, a failed garbage collection, a scrub's problems (every repository only)</span></label>{% endif %}
     </fieldset>
     <label class="check field"><span class="check-line"><input type="checkbox" name="disabled"> <span>Disabled</span></span><small>Kept, but nothing sent.</small></label>
     {% if fixed_repo.is_empty() %}

@@ -16,6 +16,7 @@ use pkgpod_engine::GcReport;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
+use crate::ops::webhooks;
 use crate::{App, Error, Result};
 
 /// What runs are recorded of.
@@ -165,9 +166,9 @@ fn keep(app: &App, task: Task, run: Run) {
 /// its run is kept ([`Task::Gc`]), however it went: one that went well
 /// with what it removed, logged and audited; one that failed (a broken
 /// version stops it before anything but versions retention let go is
-/// removed) with why, logged as an error; one that panicked so too, the
-/// panic then going on. A grace period too long is refused before it
-/// starts.
+/// removed) with why, logged as an error and told to webhooks
+/// (`server`); one that panicked so too, the panic then going on. A
+/// grace period too long is refused before it starts.
 pub fn gc(app: &App, actor: &str, grace: Duration, dry_run: bool) -> Result<GcReport> {
     if grace > pkgpod_engine::MAX_GRACE {
         return Err(Error::Invalid(format!(
@@ -215,6 +216,7 @@ pub fn gc(app: &App, actor: &str, grace: Duration, dry_run: bool) -> Result<GcRe
         Ok(Err(e)) => {
             tracing::error!("gc: failed, no tree object or blob removed: {e}");
             keep(app, Task::Gc, ended(Outcome::Failed, e.to_string()));
+            tell_failed(app, &e.to_string());
             Err(e.into())
         }
         Err(p) => {
@@ -229,8 +231,18 @@ pub fn gc(app: &App, actor: &str, grace: Duration, dry_run: bool) -> Result<GcRe
                 Task::Gc,
                 ended(Outcome::Failed, format!("panicked: {why}")),
             );
+            tell_failed(app, &format!("panicked: {why}"));
             std::panic::resume_unwind(p)
         }
+    }
+}
+
+/// A failed collection told to the webhooks that take `server`, once a
+/// day ([`webhooks::server_event`]).
+fn tell_failed(app: &App, why: &str) {
+    let said = format!("garbage collection failed: {why}");
+    if let Err(e) = webhooks::server_event(app, webhooks::Alert::Gc, &said) {
+        tracing::warn!("gc: its failure not told to webhooks: {e}");
     }
 }
 

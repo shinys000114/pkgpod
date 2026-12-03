@@ -115,3 +115,62 @@ fn runs_audit_check_kept() {
     assert_eq!(found["counts"]["broken"], 1, "{found}");
     assert_eq!(found["ok_time"], ok["time"], "{found}");
 }
+
+/// A failed garbage collection is told as event `server` to the
+/// webhooks of every repository that take it, once a day: failing again
+/// that day tells nothing more. A webhook of some repositories cannot
+/// take it.
+#[test]
+fn hooks_server_a_failed_gc_is_told_once_a_day() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU16;
+    use std::time::{Duration, Instant};
+    let mut s = Server::start();
+    s.mkrepo("f -f files");
+    s.upload_text("f", "a.txt", "hello 1.0.0");
+    let (url, got) = receiver(Arc::new(AtomicU16::new(200)));
+    let all = format!("{url}/all");
+    s.cli(&["webhook", "add", "all", &all, "--events", "server"])
+        .unwrap();
+    let ver = format!("{url}/ver");
+    s.cli(&["webhook", "add", "ver", &ver, "--events", "version"])
+        .unwrap();
+    let e = s
+        .cli(&[
+            "webhook", "add", "some", &all, "--events", "server", "--repos", "f",
+        ])
+        .unwrap_err();
+    assert!(e.contains("every repository"), "{e}");
+
+    take_objects(&s);
+    s.restart();
+    s.cli(&["gc"]).unwrap_err();
+    s.cli(&["gc"]).unwrap_err();
+    let t = Instant::now();
+    let (h, body) = loop {
+        let seen = got.lock().unwrap().clone();
+        if let Some((_, h, b)) = seen.iter().find(|(p, _, _)| p == "/all") {
+            break (h.clone(), b.clone());
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "{seen:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let event = h.iter().find(|(k, _)| k == "x-pkgpod-event");
+    assert_eq!(event.map(|(_, v)| v.as_str()), Some("server"), "{h:?}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let said = (
+        v["event"].as_str(),
+        v["subject"].as_str(),
+        v["state"].as_str(),
+    );
+    assert_eq!(said, (Some("server"), Some("gc"), Some("failed")), "{v}");
+    let summary = v["summary"].as_str().unwrap();
+    assert!(summary.starts_with("garbage collection failed: "), "{v}");
+    // Queued as the collection failed: the second, that day, to none.
+    let server = |hook: &str| {
+        let d = s.json(&["webhook", "deliveries", hook]);
+        let d = d.as_array().unwrap().clone();
+        d.into_iter().filter(|x| x["event"] == "server").count()
+    };
+    assert_eq!((server("all"), server("ver")), (1, 0));
+}

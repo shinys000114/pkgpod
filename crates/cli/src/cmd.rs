@@ -345,7 +345,9 @@ pub enum WebhookCmd {
         #[arg(long, value_name = "TYPE")]
         content_type: Option<String>,
         /// version, label, job, job-failed, upstream (a proxy's source
-        /// failing, or answering again).
+        /// failing, or answering again), server (a disk filling, a
+        /// failed garbage collection, a scrub's problems; not with
+        /// --repos).
         #[arg(long, value_delimiter = ',', required = true)]
         events: Vec<String>,
         /// Only these repositories (default: all).
