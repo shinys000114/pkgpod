@@ -597,6 +597,17 @@ Operations:
   scrub's problems, a failed garbage collection), each state once a
   UTC day at most, so a chat or push hook hears of them without
   Prometheus.
+- Health and readiness without a login: `/healthz` and `/readyz` on the
+  management listener, `/.well-known/pkgpod/healthz` and `readyz` on
+  every serving listener. readyz is 503 while a serving listener does
+  not listen, the server stops or its database cannot be read, and 200
+  `degraded` with reason codes for a storage offline or a full disk; a
+  server admin is told what each is about.
+- Requests at once: the serving listeners take `max_requests` (256; 0
+  no limit), the management listener 64, counted until the answer's
+  headers go out; one more is answered 503 with `Retry-After: 1` at
+  once (code `unavailable` on the API). A request body whose client
+  sends nothing for 60 seconds is cut.
 - Republishing on the server's own (a job of kind `republish`): a deb
   repository with `valid_days` in the last day of its validity, and a
   repository whose signing key is no longer the one it was signed with

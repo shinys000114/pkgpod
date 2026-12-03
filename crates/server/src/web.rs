@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The management listener: the API, the console and its assets.
+//! The management listener: the API, the console and its assets, and
+//! whether the server is up and ready.
 
 use std::sync::Arc;
 
@@ -10,6 +11,9 @@ use crate::App;
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        // Whether the server is up and ready: outside the limit below.
+        .route("/healthz", axum::routing::get(crate::ops::health::healthz))
+        .route("/readyz", axum::routing::get(crate::ops::health::readyz))
         .merge(crate::api::router())
         .merge(crate::api::secrets::router())
         .merge(crate::api::teams::router())
@@ -39,6 +43,12 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(axum::middleware::map_response_with_state(
             app.clone(),
             crate::ops::disk::answered,
+        ))
+        // Its own limit of requests at once, first; a body whose client
+        // sends nothing cut.
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            crate::ops::limit::management,
         ))
         .with_state(app)
 }

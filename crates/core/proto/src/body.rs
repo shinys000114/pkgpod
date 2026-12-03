@@ -146,6 +146,72 @@ impl Drop for Lending {
     }
 }
 
+/// A wait, made each time a body cut when idle ([`cut_idle`]) has
+/// nothing: the body is cut once it is over.
+pub type Wait = Box<dyn FnMut() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// `body` (its size and end as `body`'s), cut in error `why` when its
+/// source sends nothing while a wait `wait` makes passes. A wait starts
+/// when the body is read and has nothing ready, and ends with the next
+/// bytes: a reader that takes a while between reads is not its source
+/// sending nothing.
+pub fn cut_idle(body: Body, wait: Wait, why: &'static str) -> Body {
+    Idle {
+        body,
+        wait,
+        waiting: None,
+        why,
+        cut: false,
+    }
+    .boxed_unsync()
+}
+
+/// A body cut when idle ([`cut_idle`]).
+struct Idle {
+    body: Body,
+    wait: Wait,
+    waiting: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    why: &'static str,
+    cut: bool,
+}
+
+impl http_body::Body for Idle {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        if this.cut {
+            return Poll::Ready(Some(Err(this.why.into())));
+        }
+        match Pin::new(&mut this.body).poll_frame(cx) {
+            Poll::Pending => {}
+            ready => {
+                this.waiting = None;
+                return ready;
+            }
+        }
+        let waiting = this.waiting.get_or_insert_with(&mut this.wait);
+        if waiting.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        this.waiting = None;
+        this.cut = true;
+        Poll::Ready(Some(Err(this.why.into())))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        !self.cut && self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 /// The chunks `s` gives, as a body (its length not known); an error of
 /// `s` ends it in that error.
 pub fn from_stream<S, D, E>(s: S) -> Body
@@ -220,5 +286,58 @@ mod tests {
         assert!(b.is_end_stream());
         drop(b);
         assert!(lent.left().is_some_and(|l| l.body.is_end_stream()));
+    }
+
+    /// A body cut when idle is the body while its source sends: no wait
+    /// begins while bytes are ready. Once nothing comes, a wait begins,
+    /// and the body is cut in its words when it is over; the bytes that
+    /// came first stay read.
+    #[test]
+    fn limit_a_body_is_cut_when_its_source_sends_nothing() {
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let waits = Arc::new(AtomicUsize::new(0));
+        let over = Arc::new(AtomicBool::new(false));
+        let wait = || -> Wait {
+            let (waits, over) = (waits.clone(), over.clone());
+            Box::new(move || {
+                waits.fetch_add(1, Ordering::Relaxed);
+                let over = over.clone();
+                Box::pin(futures_util::future::poll_fn(move |_| {
+                    if over.load(Ordering::Relaxed) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }))
+            })
+        };
+        let rt = |f| futures_util::FutureExt::now_or_never(f).expect("ready");
+        let b = cut_idle(full("abcd"), wait(), "idle");
+        assert_eq!(b.size_hint().exact(), Some(4));
+        assert_eq!(rt(to_bytes(b, 4)).unwrap(), "abcd");
+        assert!(cut_idle(empty(), wait(), "idle").is_end_stream());
+        assert_eq!(waits.load(Ordering::Relaxed), 0);
+
+        // "ab", then nothing: a wait, then the cut.
+        let parts = futures_util::stream::iter(["ab"])
+            .map(Ok::<_, BoxError>)
+            .chain(futures_util::stream::pending());
+        let mut s = cut_idle(from_stream(parts), wait(), "idle").into_data_stream();
+        assert_eq!(
+            futures_util::FutureExt::now_or_never(s.next())
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            "ab"
+        );
+        assert!(futures_util::FutureExt::now_or_never(s.next()).is_none());
+        assert_eq!(waits.load(Ordering::Relaxed), 1);
+        over.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            let e = futures_util::FutureExt::now_or_never(s.next()).unwrap();
+            assert_eq!(e.unwrap().unwrap_err().to_string(), "idle");
+        }
+        assert_eq!(waits.load(Ordering::Relaxed), 1);
     }
 }

@@ -224,6 +224,11 @@ pub struct App {
     pub oidc: oidc::Verifier,
     /// How full the disks it writes to are ([`ops::disk`]).
     pub disk: ops::disk::Disks,
+    /// The requests the listeners take at once ([`ops::limit`]).
+    pub limits: ops::limit::Limits,
+    /// Whether the server is stopping ([`run`]): it is then not ready
+    /// ([`ops::health`]).
+    stopping: std::sync::atomic::AtomicBool,
     /// What fetches from elsewhere go out by, and its generation
     /// ([`App::egress_now`]).
     egress: RwLock<(u64, Arc<pkgpod_net::Egress>)>,
@@ -344,6 +349,7 @@ impl App {
         listeners::ensure_default(&db)?;
         let egress = crate::ops::egress::load(&db)?;
         let last_seq = engine.cache_last_seq()?;
+        let limits = ops::limit::Limits::new(&db);
         Ok(Arc::new_cyclic(|me| App {
             cfg,
             db,
@@ -362,6 +368,8 @@ impl App {
             stats: stats::Stats::default(),
             oidc: oidc::Verifier::default(),
             disk: ops::disk::Disks::default(),
+            limits,
+            stopping: Default::default(),
             egress: RwLock::new((0, Arc::new(egress))),
             seal: Mutex::new(None),
             started: pkgpod_base::now(),
@@ -407,11 +415,18 @@ impl App {
         Ok(())
     }
 
-    /// Whether the serving listeners are busy: what runs in the
-    /// background and may wait (a scrub) rests while they are. Never
-    /// yet: nothing counts the requests in flight.
+    /// Whether the serving listeners are busy, using more than half
+    /// their limit of requests at once (`max_requests`; never without
+    /// one): what runs in the background and may wait (a scrub) rests
+    /// while they are.
     pub fn busy(&self) -> bool {
-        false
+        self.limits.busy()
+    }
+
+    /// Whether the server is stopping: told SIGINT or SIGTERM, it
+    /// answers the requests in flight and takes no more ([`run`]).
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The cache, of the engine's generation now.
@@ -950,6 +965,10 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
         }
         _ = shutdown_signal() => {}
     }
+    // Not ready from now on: readyz says so while the requests in flight
+    // are answered.
+    app.stopping
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     // Every listener at once: no new connections, idle ones closed, the
     // requests in flight (a large download, say) answered, up to DRAIN.
     tracing::info!(

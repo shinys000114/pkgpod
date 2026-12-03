@@ -348,13 +348,27 @@ has bound its address (it tries for a few seconds), and running only
 then. A new database has one, `default`, on 127.0.0.1:8080, for a
 reverse proxy in front. The **management listener** (`listen` in the
 configuration, 127.0.0.1:8090 by default) serves the API at
-`/api/v1`, the console and `/metrics`, and no repository.
+`/api/v1`, the console, `/metrics`, `/healthz` and `/readyz`, and no
+repository.
+
+Before anything else looks at a request on a serving listener, the
+health paths `/.well-known/pkgpod/healthz` and `readyz` are answered,
+on any host (`ops::health`); then the request takes a place in the
+serving listeners' one pool of `max_requests` (`ops::limit`), held
+until its answer's headers go out, or is answered 503 at once
+(`Retry-After: 1`). The management listener has a pool of its own (64),
+which its health paths are outside of. On both, a request body whose
+client sends nothing for 60 seconds is cut
+(`pkgpod_proto::body::cut_idle`). `App::busy` is true while more than
+half the serving pool is taken: what may wait (a scrub) rests.
 
 A request on a serving listener (`serving::handle`):
 
 ```text
 request (Host, path)
   │
+  ├─ /.well-known/pkgpod/healthz|readyz   answered first (ops::health)
+  ├─ a place among max_requests, else 503 (ops::limit)
   ├─ caller: Authorization header (Basic user:password or user:token,
   │          Bearer or Token <token>, a bare token) or anonymous
   ├─ at any host's root:

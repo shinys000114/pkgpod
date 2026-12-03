@@ -2281,7 +2281,7 @@ pub fn document() -> Value {
             "title": "pkgpod",
             "version": pkgpod_base::version(),
             "license": {"name": "GNU Affero General Public License v3.0 only", "identifier": env!("CARGO_PKG_LICENSE")},
-            "description": "The management API. Changes to a repository's tree are plans: without ?apply=1 a call returns what it would do and a plan id; POST /api/v1/plans/{id}/apply applies it if the repository has not changed meanwhile. The console's session cookie works too; changes then need the X-CSRF-Token header."
+            "description": "The management API. Changes to a repository's tree are plans: without ?apply=1 a call returns what it would do and a plan id; POST /api/v1/plans/{id}/apply applies it if the repository has not changed meanwhile. The console's session cookie works too; changes then need the X-CSRF-Token header. Outside /api/v1 and without a login, GET /healthz says the server answers and GET /readyz whether it is ready (503 while not: a serving listener not listening, the server stopping, its database not read; 200 ok, or degraded with the reasons' codes)."
         },
         "components": {
             "securitySchemes": {
@@ -2290,7 +2290,7 @@ pub fn document() -> Value {
             },
             "responses": {
                 "Error": {
-                    "description": "An error: 400 bad input, 401 authentication required (with WWW-Authenticate), 403 not allowed, 404 not found (or not visible to the caller), 405 a method the path does not take (with Allow), 409 conflict, 413 a body too large, 415 a body that is not JSON, 422 a JSON body of the wrong shape (an unknown or missing field), 500 server error, 507 no room. Every one is the Error envelope.",
+                    "description": "An error: 400 bad input, 401 authentication required (with WWW-Authenticate), 403 not allowed, 404 not found (or not visible to the caller), 405 a method the path does not take (with Allow), 409 conflict, 413 a body too large, 415 a body that is not JSON, 422 a JSON body of the wrong shape (an unknown or missing field), 500 server error, 503 unavailable (code unavailable: the server is busy, past its limit of requests at once, with Retry-After: 1, or a repository's storage is offline), 507 no room. Every one is the Error envelope.",
                     "content": {
                         "application/json": {"schema": sref("Error")}
                     }

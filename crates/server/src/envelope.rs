@@ -79,6 +79,21 @@ pub(crate) fn answer(
     } else {
         tracing::info!("answered {} {code}, id {id}: {line}", status.as_u16());
     }
+    made(status, code, error, field, &id)
+}
+
+/// [`answer`] for a request shed under load (a 503 past the limit of
+/// requests at once, [`crate::ops::limit`]): its line logged at debug,
+/// as a flood of them would bury the rest of the log; the limit says
+/// how many it shed instead.
+pub(crate) fn shed(status: StatusCode, code: &str, error: &str) -> Response {
+    let id = pkgpod_base::random_hex(6);
+    tracing::debug!("answered {} {code}, id {id}: {error}", status.as_u16());
+    made(status, code, error, None, &id)
+}
+
+/// The envelope of id `id` ([`answer`]), not logged.
+fn made(status: StatusCode, code: &str, error: &str, field: Option<&str>, id: &str) -> Response {
     let mut body = json!({
         "error": error,
         "code": code,

@@ -71,6 +71,18 @@ pub fn router(app: Arc<App>) -> Router {
             app.clone(),
             crate::ops::disk::answered,
         ))
+        // The limit of requests at once, before anything else looks at
+        // one; a body whose client sends nothing cut.
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            crate::ops::limit::serving,
+        ))
+        // Whether the server is up and ready, on every host, outside the
+        // limit.
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            crate::ops::health::serving,
+        ))
         .with_state(app)
 }
 

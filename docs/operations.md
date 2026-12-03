@@ -132,6 +132,7 @@ What is in the database, and the commands that change it:
 | Jobs and logs kept | `pkgpod settings --jobs-days <n>` | Server, Garbage collection |
 | Audit rows kept | `pkgpod settings --audit-days <n>` (see [The audit log](#the-audit-log)) | - |
 | How full a disk may get | `pkgpod settings --disk-warn-percent <n> --disk-refuse-percent <n>` (see [Disk space](#disk-space)) | - |
+| Requests served at once | `pkgpod settings --max-requests <n>` (see [Requests at once](#requests-at-once)) | - |
 | What fetches from elsewhere may reach, the proxy they go through | `pkgpod settings --upstream-allow <list> --egress-proxy <url>` (see [Fetches from elsewhere](#fetches-from-elsewhere)) | - |
 | Users, teams, rights | `pkgpod user`, `pkgpod team`, `pkgpod grant` | Users & teams; a repository's members |
 | Tokens | `pkgpod token list\|create\|delete` | Account & tokens |
@@ -186,7 +187,9 @@ or content type that does not parse, a method the path does not take):
 - `code`: a short word to tell the error by (`not_found`, `conflict`,
   `unknown_field`, `missing_field`, `invalid_value`, `invalid_json`,
   `unauthorized`, `forbidden`, `internal`, `storage_full` for a write
-  that found its disk full, `disk_full`, ...).
+  that found its disk full, `disk_full`, `unavailable` for a 503: the
+  server busy, past its [requests at once](#requests-at-once), with
+  `Retry-After: 1`, or a storage offline, ...).
 - `class`: `validation` (fix the request), `auth` (credentials or
   rights), `rate` (too many requests), `transient` (the server's
   failure, which may pass: ask again later) or `permanent` (asking
@@ -234,8 +237,9 @@ sudo -u pkgpod pkgpod admin password admin
 ## Listeners and addresses
 
 The **management listener** (`listen` in the configuration file) serves
-the console, the API and `/metrics`. It serves no repository. Changing it
-needs a restart.
+the console, the API, `/metrics`, `/healthz` and `/readyz` (see
+[Health and readiness](#health-and-readiness)). It serves no
+repository. Changing it needs a restart.
 
 **Serving listeners** serve the repositories. They are in the database
 and are started, changed and stopped while the server runs:
@@ -272,14 +276,42 @@ pkgpod repo set ppa urls=https://apt.example.org/ppa/,https://ppa.example.org/
 - The root of a host lists the repositories there that the reader may
   read: those with an address on the host, else those without one.
 - OCI registries (`/v2/`), Terraform's service discovery
-  (`/.well-known/terraform.json`) and the badges
-  (`/.well-known/pkgpod/badges/`) are at the root of a host.
+  (`/.well-known/terraform.json`), the badges
+  (`/.well-known/pkgpod/badges/`) and the health paths
+  (`/.well-known/pkgpod/healthz` and `readyz`) are at the root of a
+  host.
 - A repository's first address is the one the console's How to use and
   the badges card show; registries (npm, Cargo, ...) give their clients
   URLs under the address the request matched.
 
 The addresses are what clients use: the reverse proxy's, when there is
 one.
+
+### Requests at once
+
+The serving listeners take at most `max_requests` requests at once
+between them (default 256; 0: no limit):
+
+```sh
+pkgpod settings --max-requests 512
+```
+
+A request counts from its arrival until its answer's headers go out:
+an upload while its body is read, a download not while its body is
+sent. One past the limit is answered at once, 503 with `Retry-After:
+1` and none of its body read (apt, pip, cargo and docker ask again).
+The management listener has a limit of its own, 64, so that the
+console, the API and `/metrics` stay open while the repositories
+are swamped; an API path past it is answered in the envelope, code
+`unavailable`. The health paths are outside both. A change of
+`max_requests` holds within a second. The server logs a warning at
+most once a minute while it refuses requests, with how many;
+`/readyz` tells a server admin the requests in flight, the limits and
+how many were refused since the start.
+
+On every listener, a request's body whose client sends nothing for 60
+seconds is cut (the upload fails), so that a stalled upload does
+not hold its connection and its place for ever.
 
 ## Behind a reverse proxy
 
@@ -1174,6 +1206,38 @@ scrape_configs:
     static_configs:
       - targets: ["127.0.0.1:8090"]
 ```
+
+### Health and readiness
+
+Without a login, outside the [limit of requests at
+once](#requests-at-once) and kept by no cache (`no-store`):
+
+- `/healthz` on the management listener, `/.well-known/pkgpod/healthz`
+  on every serving listener (any host): 200 `{"status": "ok"}` while
+  the process answers;
+- `/readyz`, `/.well-known/pkgpod/readyz`: whether the server is ready
+  to serve, `{"status": ..., "reasons": [...]}`.
+
+readyz is 503, `unavailable`, while the server is not ready, with one
+or more of these reasons: `listener_starting` (an enabled serving
+listener does not listen yet), `listener_failed` (one could not),
+`stopping` (the server answers the requests in flight before it
+stops), `database` (its database cannot be read, or the check took
+over five seconds). It is 200 otherwise: `ok`, or `degraded` while it
+serves all but some, for `storage_offline` (a storage is offline: its
+repositories answer 503, the others serve) or `disk_warn` and
+`disk_refuse` (a disk past `disk_warn_percent` or
+`disk_refuse_percent`; see [Disk space](#disk-space)). `read_only` is
+kept for a maintenance mode, which nothing sets yet. A server admin
+(a token or password, or a console session on the management
+listener) is also told `details`, what each reason is about (the
+listener, the storage and why, the disk's figures), and `requests`,
+the requests in flight on each listener's limit.
+
+A probe waits with `curl -fsS http://127.0.0.1:8090/readyz`, and a
+reverse proxy checks a serving listener with
+`/.well-known/pkgpod/readyz`: a storage or a disk that is degraded
+keeps the server in, as the rest of it serves.
 
 The status API, on the management listener:
 

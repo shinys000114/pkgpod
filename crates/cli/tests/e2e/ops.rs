@@ -318,3 +318,182 @@ fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
         .unwrap();
     reg.blob("o/hello", b"hello layer");
 }
+
+/// What health path `url` answers, `bearer`'s token sent if there is
+/// one: the status, Cache-Control and the JSON.
+fn health(url: &str, bearer: Option<&str>) -> (u16, String, Value) {
+    let mut r = reqwest::blocking::Client::new().get(url);
+    if let Some(t) = bearer {
+        r = r.bearer_auth(t);
+    }
+    let r = r.send().unwrap();
+    let cc = r
+        .headers()
+        .get("cache-control")
+        .map(|v| v.to_str().unwrap());
+    let cc = cc.unwrap_or("").to_string();
+    (r.status().as_u16(), cc, r.json().unwrap())
+}
+
+/// healthz and readyz on the management listener and every serving
+/// one, kept by no cache: ok; a storage offline is degraded, told by
+/// name to a server admin alone; a serving listener that does not
+/// listen, first starting, then failed for its address held, makes the
+/// server not ready (503) until it is disabled.
+#[test]
+fn health_both_listeners_say_whether_the_server_is_ready() {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let mut s = Server::start();
+    let mgmt = |s: &Server, p: &str| format!("{}/{p}", s.api);
+    let serving = |s: &Server, p: &str| s.url(&format!("/.well-known/pkgpod/{p}"));
+    let alive = (200, "no-store".to_string(), json!({"status": "ok"}));
+    let ok = (
+        200,
+        "no-store".to_string(),
+        json!({"status": "ok", "reasons": []}),
+    );
+    for url in [mgmt(&s, "healthz"), serving(&s, "healthz")] {
+        assert_eq!(health(&url, None), alive, "{url}");
+    }
+    for url in [mgmt(&s, "readyz"), serving(&s, "readyz")] {
+        assert_eq!(health(&url, None), ok, "{url}");
+    }
+
+    let hdd = s.dir.path().join("hdd");
+    s.pkgpod(&format!("storage set hdd {}", hdd.display()));
+    std::fs::rename(&hdd, s.dir.path().join("hdd.away")).unwrap();
+    std::fs::create_dir(&hdd).unwrap();
+    s.restart();
+    let admin = s.add_token("health --admin");
+    let degraded = json!({"status": "degraded", "reasons": ["storage_offline"]});
+    for url in [mgmt(&s, "readyz"), serving(&s, "readyz")] {
+        let (st, _, v) = health(&url, None);
+        assert_eq!((st, &v), (200, &degraded), "{url}");
+        let (st, cc, v) = health(&url, Some(&admin));
+        assert_eq!((st, cc.as_str()), (200, "no-store"), "{url}: {v}");
+        assert_eq!(v["reasons"], degraded["reasons"], "{v}");
+        let d = &v["details"][0];
+        assert_eq!(
+            (&d["reason"], &d["storage"]),
+            (&"storage_offline".into(), &"hdd".into())
+        );
+        assert!(d["error"].as_str().unwrap().contains("not mounted"), "{v}");
+        assert_eq!(v["requests"]["serving"]["limit"], 256, "{v}");
+        assert_eq!(v["requests"]["management"]["limit"], 64, "{v}");
+    }
+
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = held.local_addr().unwrap().to_string();
+    s.pkgpod(&format!("listener set extra {addr}"));
+    let t = Instant::now();
+    let mut seen: Vec<String> = Vec::new();
+    let v = loop {
+        let (st, _, v) = health(&mgmt(&s, "readyz"), Some(&admin));
+        assert_eq!(st, 503, "{v}");
+        assert_eq!(v["status"], "unavailable", "{v}");
+        assert_eq!(v["reasons"][1], "storage_offline", "{v}");
+        let code = v["reasons"][0].as_str().unwrap().to_string();
+        if seen.last() != Some(&code) {
+            seen.push(code.clone());
+        }
+        if code == "listener_failed" {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "{v}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(seen, ["listener_starting", "listener_failed"]);
+    let d = &v["details"][0];
+    assert_eq!(
+        (&d["listener"], &d["addr"]),
+        (&"extra".into(), &addr.clone().into())
+    );
+    assert!(d["error"].as_str().unwrap().contains(&addr), "{v}");
+    let (st, _, v) = health(&serving(&s, "readyz"), None);
+    let down = json!({"status": "unavailable", "reasons": ["listener_failed", "storage_offline"]});
+    assert_eq!((st, v), (503, down));
+    assert_eq!(health(&serving(&s, "healthz"), None), alive);
+
+    s.pkgpod(&format!("listener set extra {addr} --disabled"));
+    let (st, _, v) = health(&mgmt(&s, "readyz"), None);
+    assert_eq!((st, v), (200, degraded));
+    drop(held);
+}
+
+/// The serving listeners take `max_requests` at once, an upload while
+/// its body is read: one more is answered 503 at once, with
+/// Retry-After: 1, while the health paths and the management listener
+/// go on; a place is free again once its request ends, and 0 is no
+/// limit.
+#[test]
+fn limit_serving_requests_past_max_requests_are_refused_at_once() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    s.mkrepo("f -f files -s visibility=public");
+    s.upload_text("f", "a.txt", "hello 1.0.0");
+    let admin = s.add_token("limit --admin");
+    let readyz = format!("{}/readyz", s.api);
+    let serving = |v: &Value, k: &str| v["requests"]["serving"][k].as_u64().unwrap();
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !done() {
+            assert!(t.elapsed() < Duration::from_secs(15), "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // An upload whose client sends part of its body, then waits.
+    let hold = || {
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", s.serve_port)).unwrap();
+        let head = format!(
+            "PUT /f/held.txt HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {admin}\r\n\
+             Content-Length: 100\r\n\r\nhello"
+        );
+        c.write_all(head.as_bytes()).unwrap();
+        wait_for("the upload in flight", &|| {
+            serving(&health(&readyz, Some(&admin)).2, "in_flight") == 1
+        });
+        c
+    };
+    let file = || reqwest::blocking::get(s.url("/f/a.txt")).unwrap();
+
+    s.pkgpod("settings --max-requests 1");
+    let up = hold();
+    // max_requests is read again within a second.
+    let t = Instant::now();
+    let r = loop {
+        let r = file();
+        if r.status() == 503 {
+            break r;
+        }
+        assert_eq!(r.status(), 200);
+        assert!(t.elapsed() < Duration::from_secs(10), "never refused");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(r.headers()["retry-after"], "1");
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    let said = r.text().unwrap();
+    assert_eq!(said, "the server is busy: try again in a second\n");
+    assert_eq!(get(&s.url("/.well-known/pkgpod/readyz"), None).0, 200);
+    assert_eq!(get(&s.url("/.well-known/pkgpod/healthz"), None).0, 200);
+    assert!(s.pkgpod("settings").contains("max_requests"));
+    let v = health(&readyz, Some(&admin)).2;
+    assert_eq!(serving(&v, "limit"), 1, "{v}");
+    assert!(serving(&v, "refused") >= 1, "{v}");
+
+    // Its client gone, the upload ends and its place is free.
+    drop(up);
+    wait_for("a place again", &|| file().status() == 200);
+
+    s.pkgpod("settings --max-requests 0");
+    let up = hold();
+    // Past the second it takes to be read again, nothing is refused.
+    std::thread::sleep(Duration::from_millis(1500));
+    for _ in 0..3 {
+        assert_eq!(file().status(), 200);
+    }
+    let v = health(&readyz, Some(&admin)).2;
+    assert_eq!(serving(&v, "limit"), 0, "{v}");
+    drop(up);
+}
