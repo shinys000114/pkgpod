@@ -6,6 +6,11 @@
 //! repositories, each whole or not at all, groups after their members,
 //! then the grants on them (a repository's by its id here).
 //!
+//! A repository holds again the names its tree has, as its commit of
+//! the tree goes in, then those the dump says it held (`names.jsonl`,
+//! none in a dump an older build made), each from when the old server
+//! first held it.
+//!
 //! The blobs a repository's tree names are put in its storage before
 //! the tree: kept when the store has them whole, else taken from the
 //! dump's `blobs/` or the stores given, hard-linked or else copied (and
@@ -932,7 +937,47 @@ fn import_repo(
         }
         Kind::Group => warnings.extend(group_read(app, &info)),
     }
+    held_names(app, &info, &dir.join("names.jsonl"))?;
     Ok(out)
+}
+
+/// Takes in the names repository `r` has held, the lines of `p` (none
+/// if it is not there): each as the old server held it, from when it
+/// first did; one its tree's commit holds again keeps the earlier time.
+fn held_names(app: &App, r: &pkgpod_engine::RepoInfo, p: &Path) -> Result<()> {
+    let mut rows = Vec::new();
+    for l in read_lines(p)? {
+        let name = l.get("name").and_then(Value::as_str).unwrap_or("");
+        let first = l.get("first").and_then(Value::as_i64);
+        let origin = l.get("origin").and_then(Value::as_str).unwrap_or("");
+        match first {
+            Some(first) if !name.is_empty() => {
+                rows.push((name.to_string(), first, origin.to_string()))
+            }
+            _ => {
+                return Err(bad(
+                    p,
+                    format!(
+                        "a line without a name or when it was first held: {}",
+                        Value::Object(l)
+                    ),
+                ));
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    app.db.write(|tx| {
+        let mut st = tx.prepare_cached(
+            "INSERT INTO names (repo, name, first, origin) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(repo, name) DO UPDATE SET first = min(first, excluded.first)",
+        )?;
+        for (name, first, origin) in &rows {
+            st.execute(rusqlite::params![r.id, name, first, origin])?;
+        }
+        Ok::<_, Error>(())
+    })
 }
 
 /// What the import says of group `g` taken in, where it is read other
@@ -1844,13 +1889,15 @@ mod tests {
         assert!(new.engine.repo("gn").is_err() && new.engine.repo("gg").is_err());
     }
 
-    /// An import holds, in each hosted repository it takes in, every
-    /// package name its tree has, as a publish of it would, by its
-    /// format's key: a dump keeps no names, so one a repository held
-    /// before and no longer has, and the names a group kept of a member
-    /// that left it, are lost.
+    /// The names each repository has held come back as the old server
+    /// held them, from when it first did (`names.jsonl`): a name a
+    /// hosted repository held and no longer has, and one a group kept of
+    /// a member that left it, as well as each its tree has, which the
+    /// tree's commit holds again. A dump an older build made, without
+    /// the file, holds again the names of each hosted tree alone, from
+    /// the import on.
     #[test]
-    fn choose_an_import_holds_the_names_of_each_hosted_tree() {
+    fn dump_names_an_import_holds_the_names_the_old_server_held() {
         let d = tempfile::tempdir().unwrap();
         let old = super::super::tests::app(d.path());
         let make = |name: &str, kind, settings: Value| {
@@ -1896,24 +1943,102 @@ mod tests {
         old.engine
             .update_settings("g", &json!({"members": ["py"]}))
             .unwrap();
+        // Held well before the import, so that a time it gives is told
+        // from the old server's.
+        old.db
+            .write(|tx| tx.execute("UPDATE names SET first = first - 1000", []))
+            .unwrap();
+        let rows = |app: &App, repo: &str| -> Vec<(String, i64, String)> {
+            app.db
+                .read(|c| {
+                    let mut st = c.prepare(
+                        "SELECT n.name, n.first, n.origin FROM names n
+                         JOIN repos r ON r.id = n.repo WHERE r.name = ?1 ORDER BY n.name",
+                    )?;
+                    st.query_map([repo], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+        };
+        let repos = ["py", "py2", "g"];
+        let was = repos.map(|r| rows(&old, r));
+        let named = |v: &[(String, i64, String)]| -> Vec<(String, String)> {
+            v.iter().map(|(n, _, o)| (n.clone(), o.clone())).collect()
+        };
+        let pair = |n: &str, o: &str| (n.to_string(), o.to_string());
+        assert_eq!(named(&was[0]), [pair("gone", ""), pair("hello-world", "")]);
+        assert_eq!(named(&was[2]), [pair("acme", "py2")]);
+        let dump = d.path().join("dump");
+        let rep = export(&old, &dump, all(), &mut |_| {}).unwrap();
+        assert_eq!(rep.names, 4);
+        let l = lines(&dump.join("repos/g/names.jsonl"));
+        assert_eq!(
+            Value::Array(l.into_iter().map(Value::Object).collect()),
+            json!([{"name": "acme", "first": was[2][0].1, "origin": "py2"}])
+        );
+        assert_eq!(json_file(&dump.join("DUMP.json"))["counts"]["names"], 4);
+
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(repos.map(|r| rows(&new, r)), was);
         let ids = |app: &App, r: &[&str]| -> Vec<i64> {
             r.iter().map(|r| app.engine.repo(r).unwrap().id).collect()
         };
         let held =
             |app: &App, r: &[&str], k: &str| app.engine.held(&ids(app, r), &[k.into()]).unwrap();
-        assert!(held(&old, &["py"], "gone") && held(&old, &["g"], "acme"));
+        assert!(held(&new, &["py"], "gone"), "gone before the export");
+        assert!(held(&new, &["g"], "acme"), "the group's");
+
+        // A dump an older build made: no names but the trees'.
+        for r in repos {
+            std::fs::remove_file(dump.join("repos").join(r).join("names.jsonl")).unwrap();
+        }
+        let bare = open(&d.path().join("bare"));
+        let rep = import(&bare, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(held(&bare, &["py"], "hello-world"));
+        assert!(held(&bare, &["py2"], "acme"));
+        assert!(!held(&bare, &["py"], "gone"), "gone before the export");
+        assert!(!held(&bare, &["g"], "acme"), "the group's");
+        let now = rows(&bare, "py");
+        assert_eq!(named(&now), [pair("hello-world", "")]);
+        assert!(now[0].1 > was[0][1].1, "{now:?} {was:?}");
+    }
+
+    /// A line of names.jsonl without a name or its time leaves its
+    /// repository out, named, as any line of the dump it cannot read.
+    #[test]
+    fn dump_names_a_name_without_its_time_leaves_the_repository_out() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
         let dump = d.path().join("dump");
         export(&old, &dump, all(), &mut |_| {}).unwrap();
-        let new = open(&d.path().join("new"));
+        std::fs::write(
+            dump.join("repos/tree/names.jsonl"),
+            "{\"name\": \"hello\"}\n",
+        )
+        .unwrap();
         let opt = ImportOptions {
             blobs_from: vec![d.path().join("data/storages/main/store")],
             ..Default::default()
         };
+        let new = open(&d.path().join("new"));
         let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
-        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
-        assert!(held(&new, &["py"], "hello-world"));
-        assert!(held(&new, &["py2"], "acme"));
-        assert!(!held(&new, &["py"], "gone"), "gone before the export");
-        assert!(!held(&new, &["g"], "acme"), "the group's");
+        assert_eq!(rep.failed.len(), 1, "{:?}", rep.failed);
+        assert_eq!(rep.failed[0].0, "tree");
+        assert!(
+            rep.failed[0]
+                .1
+                .ends_with("a line without a name or when it was first held: {\"name\":\"hello\"}"),
+            "{:?}",
+            rep.failed
+        );
+        assert!(new.engine.repo("tree").is_err());
     }
 }

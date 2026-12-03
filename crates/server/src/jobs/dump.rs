@@ -7,15 +7,15 @@
 //! Rows are written by name, not by id: the server's people, rights,
 //! pages, settings and listeners, its signing keys' files, each hosted
 //! repository's current state tree (a line per entry, with when its
-//! catalog row came in), each proxy's cache rows. Not in a dump, on
-//! purpose: sessions, jobs and their logs, formats' state of their
-//! repositories (as OCI's uploads), webhook deliveries, publish tokens,
-//! proxies' upstream secrets (given again after an import), versions
-//! before the current one and the labels on them (a protected one only
-//! when asked: the export is refused otherwise), the OIDC tokens
-//! exchanged, login locks, the server's own markers, the names
-//! repositories have held; tokens, downloads and the audit log only
-//! when asked.
+//! catalog row came in), each proxy's cache rows, the names each
+//! repository has held. Not in a dump, on purpose: sessions, jobs and
+//! their logs, formats' state of their repositories (as OCI's uploads),
+//! webhook deliveries, publish tokens, proxies' upstream secrets (given
+//! again after an import), versions before the current one and the
+//! labels on them (a protected one only when asked: the export is
+//! refused otherwise), the OIDC tokens exchanged, login locks, the
+//! server's own markers; tokens, downloads and the audit log only when
+//! asked.
 //! A mirror's received tree stays where it is: a repository of the same
 //! name on the same storage serves it again.
 //!
@@ -42,6 +42,9 @@
 //! repos/<name>/tree.jsonl   a line per entry of the current state tree
 //! repos/<name>/cache.jsonl  a proxy's cache, a line per row (with the
 //!                           fetch it came from: seq, gen)
+//! repos/<name>/names.jsonl  the names it has held, when any: name (its
+//!                           format's key), first (when), origin (a
+//!                           group's: the member that held it)
 //! downloads.jsonl           with --downloads
 //! audit.jsonl               with --audit (kept, not imported): each row
 //!                           with its kind, repository id and hash
@@ -119,6 +122,8 @@ pub struct ExportReport {
     /// Lines of the hosted repositories' trees.
     pub entries: u64,
     pub cache_rows: u64,
+    /// Names the repositories have held.
+    pub names: u64,
     /// Blobs named (once per storage), and their bytes.
     pub blobs: u64,
     pub bytes: u64,
@@ -320,6 +325,7 @@ pub const CARRIED: &[&str] = &[
     "objects",
     "catalog",
     "cache",
+    "names",
 ];
 pub const LEFT_OUT: &[&str] = &[
     "schema",
@@ -333,9 +339,6 @@ pub const LEFT_OUT: &[&str] = &[
     // The server's own markers: the new data makes its own.
     "state",
     "upstream_secrets",
-    // The names hosted repositories have held, which their groups keep
-    // from proxies: not carried yet.
-    "names",
     // SQLite's last ids given (of repositories, versions, labels, jobs,
     // webhook deliveries); a new database gives its own.
     "sqlite_sequence",
@@ -749,11 +752,30 @@ pub fn export(
             )?;
             rep.cache_rows += l.finish()?;
         }
+        // The names it has held (a hosted repository's, and those a
+        // group kept of members that left it), which keep a group's
+        // proxies from them: written when it holds any.
+        let mut l: Option<Lines> = None;
+        each(
+            &c,
+            "SELECT name, first, origin FROM names WHERE repo = ?1 ORDER BY name",
+            [r.id],
+            &mut |m| {
+                let l = match &mut l {
+                    Some(l) => l,
+                    None => l.insert(Lines::create(dir.join("names.jsonl"))?),
+                };
+                l.push(&m)
+            },
+        )?;
+        if let Some(l) = l {
+            rep.names += l.finish()?;
+        }
         rep.repos += 1;
     }
     log(&format!(
-        "{} repositories written ({} tree entries, {} cache rows)",
-        rep.repos, rep.entries, rep.cache_rows
+        "{} repositories written ({} tree entries, {} cache rows, {} names held)",
+        rep.repos, rep.entries, rep.cache_rows, rep.names
     ));
     drop(c);
     drop(objs);
@@ -842,6 +864,7 @@ pub fn export(
                 "tokens": tokens,
                 "entries": rep.entries,
                 "cache_rows": rep.cache_rows,
+                "names": rep.names,
                 "blobs": rep.blobs,
                 "bytes": rep.bytes,
             },

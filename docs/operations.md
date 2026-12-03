@@ -830,8 +830,11 @@ files 0600). Rows are written by name, not by id:
   kinds of its upstream secrets; not whether its address is trusted:
   every address an import takes in is), `tree.jsonl`
   (each entry of its current tree, with when it came in, which cleanup
-  rules go by) and, for a proxy, `cache.jsonl` (each row with the fetch
-  it came from);
+  rules go by), for a proxy, `cache.jsonl` (each row with the fetch
+  it came from) and, when it holds any, `names.jsonl`: the package
+  names it has held, which keep a group's proxies from them (each by
+  its format's key, with when it was first held; a group's, those it
+  kept of members that left it, with the member's name);
 - with `--downloads` and `--audit`, the download counts and the audit
   log (each row with its id, kind, repository id and hash: see [The
   audit log](#the-audit-log)); `DUMP.json`, written last, says what
@@ -847,12 +850,7 @@ with, and the server's own markers (that it made its default
 listener, that someone logged in to the console, the day it began
 counting downloads, how far its webhooks have read): the new data
 makes its own, and the download counts taken in are whole from the
-first day they hold. Nor are the package names repositories have held,
-which keep a group's proxies from them: a hosted repository taken in
-holds again the names its tree has, and a name it held before the
-export and no longer had, and those a group kept of a member that left
-it, are lost (reserve the ones that matter with the group's
-`reserve`). A mirror's received tree stays in its storage.
+first day they hold. A mirror's received tree stays in its storage.
 
 A protected label on a version before the current one would be lost
 too: the export refuses it, before it writes anything, and names each
@@ -923,8 +921,15 @@ when its storage has them, else taken from the dump's `blobs/` or the
 `--blobs-from` stores, hard-linked where they can be, otherwise copied
 and hashed. Its tree becomes one new version (its summary says which
 version it was), with the times its files came in; the labels on it
-come along, a protected one protected. The import prints, per repository, whether its tree is the
-one exported, then runs the check `admin check` runs. What it does not
+come along, a protected one protected. Each repository holds again
+the names the old server held, from when it first held them: those of
+`names.jsonl`, and those its tree has. A dump an older build made has
+no `names.jsonl`: a hosted repository taken from it holds the names
+its tree has, from the import on, and a name it held before and no
+longer had, and those a group kept of a member that left it, are lost
+(reserve the ones that matter with the group's `reserve`). The import
+prints, per repository, whether its tree is the one exported, then
+runs the check `admin check` runs. What it does not
 take in is printed to make again: trust rules, API tokens, and each
 proxy's upstream secret as the `pkgpod repo secret ... set` command
 that sets it.

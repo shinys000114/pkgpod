@@ -2892,6 +2892,106 @@ fn export_then_import_elsewhere() {
     apt_ok(&a, &["download", "kept"]);
 }
 
+/// Every names row of the data in `data_dir`: (repository, name, first,
+/// origin), by repository and name.
+fn names_rows(data_dir: &Path) -> Vec<(String, String, i64, String)> {
+    let c = rusqlite::Connection::open(data_dir.join("pkgpod.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    let mut st = c
+        .prepare(
+            "SELECT r.name, n.name, n.first, n.origin FROM names n
+             JOIN repos r ON r.id = n.repo ORDER BY r.name, n.name",
+        )
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The names each repository has held go over in a dump, as the old
+/// server held them and from when: a name a hosted repository held and
+/// no longer has, and one a group kept of a member that left it. The
+/// storage taken over where it is the import names, offline until it is
+/// adopted, with the command that adopts it.
+#[test]
+fn dump_names_go_over_with_their_times() {
+    let mut s = Server::start();
+    let hdd = s.dir.path().join("hdd");
+    std::fs::create_dir_all(&hdd).unwrap();
+    s.pkgpod(&format!("storage set hdd {}", hdd.display()));
+    cli_each(
+        &s,
+        "repo create js1 -f npm --storage hdd
+         repo create js2 -f npm
+         repo create g -f npm -k group -s members=js1,js2",
+    );
+    let w = cli_token(&s, "w --repos js1,js2 --write");
+    for (repo, name) in [("js1", "hello"), ("js2", "@acme/tools")] {
+        let tgz = format!("{name} 1.0.0").into_bytes();
+        let doc = json!({
+            "name": name,
+            "versions": {"1.0.0": {"name": name, "version": "1.0.0"}},
+            "dist-tags": {"latest": "1.0.0"},
+            "_attachments": {"p-1.0.0.tgz": {"data": b64(&tgz), "length": tgz.len()}},
+        });
+        let url = s.url(&format!("/{repo}/{}", name.replace('/', "%2f")));
+        let r = reqwest::blocking::Client::new()
+            .put(url)
+            .bearer_auth(&w)
+            .json(&doc)
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201, "{name}: {}", r.text().unwrap());
+    }
+    cli_ok(&s, "rm js1 hello -y");
+    cli_ok(&s, "repo set g members=js1");
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    // Held well before the import, so that a time it gives is told from
+    // the old server's.
+    let old = s.dir.path().join("data");
+    sql(&s, "UPDATE names SET first = first - 1000");
+    let was = names_rows(&old);
+    let held: Vec<(&str, &str, &str)> = was
+        .iter()
+        .map(|(r, n, _, o)| (r.as_str(), n.as_str(), o.as_str()))
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ("g", "@acme/tools", "js2"),
+            ("js1", "hello", ""),
+            ("js2", "@acme/tools", "")
+        ]
+    );
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", dump.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    assert!(out.contains(", 3 names held)"), "{out}");
+
+    let (cfg2, d2, _) = elsewhere(&s, "taken");
+    let old_main = old.join("storages/main/store");
+    let (ok, out) = admin_of(
+        &cfg2,
+        &[
+            "import",
+            dump.to_str().unwrap(),
+            "--blobs-from",
+            old_main.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "{out}");
+    assert_eq!(names_rows(&d2), was);
+    let said = format!(
+        "\nstorage hdd ({}) is offline: its directory holds another storage's mark; \
+         if the files are this storage's, adopt them (pkgpod storage adopt hdd); \
+         else set it where its files are\n",
+        hdd.display()
+    );
+    assert!(out.contains(&said), "{out}");
+}
+
 /// A proxy's upstream generation goes up when a change of its settings
 /// changes its upstream, and only then; a dump carries it, and each
 /// cache row with the fetch it came from.
