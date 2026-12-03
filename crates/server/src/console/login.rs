@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use axum::extract::FromRequest;
+
 use crate::auth::lockout::{ClientAddr, Refused};
 
 use super::*;
@@ -86,11 +88,15 @@ pub(crate) struct LoginForm {
     pub(crate) csrf: String,
 }
 
+/// A login with the form's user and password. The form is read before
+/// anyone is known: whole within ten seconds and no larger than 16 KiB
+/// ([`crate::ops::limit::small_body`]), else its page says so, 408 or
+/// 413.
 pub(crate) async fn login(
     State(app): St,
     ClientAddr(addr): ClientAddr,
     h: HeaderMap,
-    Form(f): Form<LoginForm>,
+    req: Request,
 ) -> Response {
     let again = |e: &str| {
         let csrf = pkgpod_base::random_hex(16);
@@ -105,6 +111,23 @@ pub(crate) async fn login(
             cookie_header(LOGIN_CSRF, &csrf, 600, secure(&app, &h)),
         );
         r
+    };
+    let form = |st: StatusCode, _: &str| {
+        again(match st {
+            StatusCode::REQUEST_TIMEOUT => {
+                "The login form was not sent within 10 seconds; try again."
+            }
+            StatusCode::PAYLOAD_TOO_LARGE => "The login form is too large.",
+            _ => "The login form could not be read; try again.",
+        })
+    };
+    let req = match crate::ops::limit::small_body(req, crate::ops::limit::LOGIN_BODY, form).await {
+        Ok(req) => req,
+        Err(r) => return *r,
+    };
+    let f = match Form::<LoginForm>::from_request(req, &()).await {
+        Ok(Form(f)) => f,
+        Err(e) => return e.into_response(),
     };
     if api::cookie(&h, LOGIN_CSRF).as_deref() != Some(f.csrf.as_str()) {
         return again("The login form expired; try again.");

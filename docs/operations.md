@@ -187,7 +187,8 @@ or content type that does not parse, a method the path does not take):
   (507, code `disk_full`; see [Disk space](#disk-space)).
 - `code`: a short word to tell the error by (`not_found`, `conflict`,
   `unknown_field`, `missing_field`, `invalid_value`, `invalid_json`,
-  `unauthorized`, `forbidden`, `internal`, `storage_full` for a write
+  `unauthorized`, `forbidden`, `timeout` for a body not sent whole in
+  time (408), `internal`, `storage_full` for a write
   that found its disk full, `disk_full`, `unavailable` for a 503: the
   server busy, past its [requests at once](#requests-at-once), with
   `Retry-After: 1`, or a storage offline, ...).
@@ -322,6 +323,11 @@ were refused since the start.
 On every listener, a request's body whose client sends nothing for 60
 seconds is cut (the upload fails), so that a stalled upload does
 not hold its connection and its place for ever.
+A body read before anyone is known, the console's login form (at most
+16 KiB) or an OIDC token's exchange (64 KiB), must come whole within
+10 seconds or is answered 408 (413 if larger), and a change sent to
+the API without credentials is refused 401 before its body is read,
+so that a client dribbling a body holds a place for seconds at most.
 
 `pkgpod` itself asks again after a 503 with `Retry-After`, up to three
 times and 30 seconds in all; a wait longer than what is left of them

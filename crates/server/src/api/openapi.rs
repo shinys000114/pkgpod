@@ -2160,7 +2160,7 @@ fn ops() -> Vec<Op> {
             .reply(201, "The rule.", sref("TrustRule")),
         op("delete", "/api/v1/trust/{name}", "trust_delete", "Remove a trust rule: server admins any; a repository's admins one without a user for repositories they admin.")
             .empty(204, "Removed."),
-        op("post", "/api/v1/oidc/token", "oidc_token", "A CI job's OIDC token for a short-lived pkgpod token, as a trust rule allows; no other credential. Each token is taken once (remembered until it expires, a restart between or not); one that would live more than an hour more is refused.")
+        op("post", "/api/v1/oidc/token", "oidc_token", "A CI job's OIDC token for a short-lived pkgpod token, as a trust rule allows; no other credential. Each token is taken once (remembered until it expires, a restart between or not); one that would live more than an hour more is refused. Its body, read before anyone is known, is at most 64 KiB (413) and comes whole within 10 seconds (408).")
             .body("OidcExchange")
             .reply(200, "The token.", sref("OidcToken")),
         op("get", "/api/v1/cli", "cli_info", "The pkgpod command this server hands out (its own build): version, platform, SHA-256, where to get it; no credentials needed.")
@@ -2344,7 +2344,7 @@ pub fn document() -> Value {
             },
             "responses": {
                 "Error": {
-                    "description": "An error: 400 bad input, 401 authentication required (with WWW-Authenticate), 403 not allowed, 404 not found (or not visible to the caller), 405 a method the path does not take (with Allow), 409 conflict, 413 a body too large, 415 a body that is not JSON, 422 a JSON body of the wrong shape (an unknown or missing field), 500 server error, 503 unavailable (code unavailable: the server is busy, past its limit of requests at once, with Retry-After: 1, or a repository's storage is offline), 507 no room. Every one is the Error envelope.",
+                    "description": "An error: 400 bad input, 401 authentication required (with WWW-Authenticate; a change without credentials before its body is read), 403 not allowed, 404 not found (or not visible to the caller), 405 a method the path does not take (with Allow), 408 a body read before the caller is known not sent whole within 10 seconds (code timeout), 409 conflict, 413 a body too large, 415 a body that is not JSON, 422 a JSON body of the wrong shape (an unknown or missing field), 500 server error, 503 unavailable (code unavailable: the server is busy, past its limit of requests at once, with Retry-After: 1, or a repository's storage is offline), 507 no room. Every one is the Error envelope.",
                     "content": {
                         "application/json": {"schema": sref("Error")}
                     }

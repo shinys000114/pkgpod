@@ -22,6 +22,14 @@
 //! begins, and a stalled upload would hold its connection (and its
 //! place in the limit) for ever.
 //!
+//! A body read before its caller is known, the console's login form or
+//! an OIDC token's exchange, must come whole within [`ANONYMOUS_TIME`]
+//! and be no larger than its most ([`LOGIN_BODY`], [`TOKEN_BODY`]): else
+//! it is answered 408 or 413 ([`small_body`]). A client that sends a
+//! byte now and then, never idle for [`IDLE`], so holds its place for
+//! seconds, not for ever. An API change by no caller is refused before
+//! its body is read ([`crate::api::Who`]).
+//!
 //! [`App::busy`] is true while the serving listeners use more than half
 //! their limit: what may wait (a scrub) rests meanwhile.
 
@@ -47,6 +55,24 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// What a body cut for [`IDLE`] fails with.
 const IDLE_CUT: &str = "the client sent nothing of the request's body for 60 seconds";
+
+/// How long a body read before its caller is known may take to come
+/// whole ([`small_body`]): a form or a token sent by a program or a
+/// browser takes a fraction of a second, a slow link a few.
+pub const ANONYMOUS_TIME: Duration = Duration::from_secs(10);
+
+/// What a body that did not come whole in [`ANONYMOUS_TIME`] is told.
+const SLOW: &str = "the request's body did not come whole within 10 seconds";
+
+/// The most of a console login form ([`small_body`]): a user's name, a
+/// password and the form's token, a few hundred bytes, with room to
+/// spare.
+pub const LOGIN_BODY: usize = 16 << 10;
+
+/// The most of an OIDC token's exchange ([`small_body`]): a CI's token
+/// (a JWT of one to a few kilobytes, more with many claims) and a
+/// rule's name.
+pub const TOKEN_BODY: usize = 64 << 10;
 
 /// What a request past the limit is told.
 pub const BUSY: &str = "the server is busy: try again in a second";
@@ -270,6 +296,62 @@ fn cut_idle(req: Request) -> Request {
     let wait: pkgpod_proto::body::Wait = Box::new(|| Box::pin(tokio::time::sleep(IDLE)));
     let body = pkgpod_proto::body::cut_idle(pkgpod_proto::body::boxed(body), wait, IDLE_CUT);
     Request::from_parts(parts, Body::new(body))
+}
+
+/// `req` with its body read whole, if it is no larger than `max` and
+/// comes whole within [`ANONYMOUS_TIME`]: a body read before its caller
+/// is known, which a client sending a byte now and then would otherwise
+/// keep in its place in the limit as long as it likes. Else the answer
+/// `told` makes of a status and its words: 413 (at once if its length
+/// says so), 408 (over HTTP/1 saying the connection closes: what is
+/// left of the body is not read off), or 400 for a body that failed as
+/// it came (its client gone).
+pub async fn small_body(
+    req: Request,
+    max: usize,
+    told: impl FnOnce(StatusCode, &str) -> Response,
+) -> Result<Request, Box<Response>> {
+    use futures_util::StreamExt;
+    let http1 = req.version() < Version::HTTP_2;
+    let (parts, body) = req.into_parts();
+    let large = || {
+        let words = format!("the request's body is larger than {} KiB", max >> 10);
+        (StatusCode::PAYLOAD_TOO_LARGE, words)
+    };
+    let got = if body.size_hint().lower() > max as u64 {
+        Err(large())
+    } else {
+        let read = async {
+            let mut got = Vec::new();
+            let mut chunks = body.into_data_stream();
+            while let Some(chunk) = chunks.next().await {
+                let Ok(chunk) = chunk else {
+                    let words = "the request's body could not be read".to_string();
+                    return Err((StatusCode::BAD_REQUEST, words));
+                };
+                if got.len() + chunk.len() > max {
+                    return Err(large());
+                }
+                got.extend_from_slice(&chunk);
+            }
+            Ok(got)
+        };
+        tokio::time::timeout(ANONYMOUS_TIME, read)
+            .await
+            .unwrap_or_else(|_| Err((StatusCode::REQUEST_TIMEOUT, SLOW.to_string())))
+    };
+    match got {
+        Ok(b) => Ok(Request::from_parts(parts, Body::from(b))),
+        Err((st, words)) => {
+            let mut r = told(st, &words);
+            *r.status_mut() = st;
+            if st == StatusCode::REQUEST_TIMEOUT && http1 {
+                r.headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            Err(Box::new(r))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -582,10 +664,11 @@ pub(crate) mod tests {
     }
 
     /// On the management listener too, a refused request gives its place
-    /// back before its body is read off: more refused API uploads that
-    /// send their bodies slowly than its limit leave every place free,
-    /// and the console's refusal of an upload, a 200 part, is read off
-    /// alike.
+    /// back before its body is read off: more refused API uploads and
+    /// changes without credentials (a JSON body, refused before it is
+    /// read) that send their bodies slowly than its limit leave every
+    /// place free, and the console's refusal of an upload, a 200 part, is
+    /// read off alike.
     #[tokio::test(flavor = "multi_thread")]
     async fn limit_management_refused_bodies_are_read_off_outside_it() {
         use std::sync::atomic::AtomicBool;
@@ -611,12 +694,17 @@ pub(crate) mod tests {
                     .header(header::COOKIE, format!("pkgpod_session={sid}"))
                     .header("x-csrf-token", csrf.as_str());
             }
+            if path == "/api/v1/repos" {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+            }
             tokio::spawn(r.clone().oneshot(req.body(body).unwrap()))
         };
         let mut sent = Vec::new();
         for i in 0..MANAGEMENT + 6 {
             let (path, session, want) = if i == MANAGEMENT {
                 ("/c/r/f/upload", true, StatusCode::OK)
+            } else if i % 2 == 1 {
+                ("/api/v1/repos", false, StatusCode::UNAUTHORIZED)
             } else {
                 (
                     "/api/v1/repos/f/upload?filename=b.bin",
@@ -642,5 +730,138 @@ pub(crate) mod tests {
             assert_eq!(a.status(), want, "{path}");
             assert_eq!(a.headers()[header::CONNECTION], "close", "{path}");
         }
+    }
+
+    const FORM: &str = "application/x-www-form-urlencoded";
+    const JSON: &str = "application/json";
+
+    /// A POST of `body` to `path` on the management listener `r`, of
+    /// content type `ty`, with `cookie` if there is one.
+    async fn post_to(
+        r: &Router,
+        path: &str,
+        ty: &str,
+        cookie: Option<&str>,
+        body: Body,
+    ) -> Response {
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::CONTENT_TYPE, ty);
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        r.clone().oneshot(req.body(body).unwrap()).await.unwrap()
+    }
+
+    /// An answer's status and body, as text.
+    async fn told(a: Response) -> (StatusCode, String) {
+        let st = a.status();
+        let b = axum::body::to_bytes(a.into_body(), 1 << 20).await.unwrap();
+        (st, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    /// A body read before its caller is known (a login form, an OIDC
+    /// token's exchange) that its client dribbles, a byte every five
+    /// seconds, never idle for a minute, holds its place for ten seconds
+    /// at most: then it is answered 408, saying the connection closes,
+    /// the login form's on its page and the exchange's in the envelope,
+    /// and its place is free again.
+    #[tokio::test(start_paused = true)]
+    async fn limit_slow_anonymous_bodies_are_cut_after_ten_seconds() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let r = crate::web::router(app.clone());
+        let dribbled = |path: &'static str, ty: &'static str| {
+            let s = futures_util::stream::unfold((), |_| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Some((Ok::<_, std::io::Error>("a"), ()))
+            });
+            let r = r.clone();
+            let a = tokio::spawn(
+                async move { post_to(&r, path, ty, None, Body::from_stream(s)).await },
+            );
+            (path, a)
+        };
+        let t = tokio::time::Instant::now();
+        let sent: Vec<_> = (0..MANAGEMENT)
+            .map(|i| match i % 2 {
+                0 => dribbled("/login", FORM),
+                _ => dribbled("/api/v1/oidc/token", JSON),
+            })
+            .collect();
+        // Until then, each holds its place.
+        in_flight(&app.limits.management, MANAGEMENT).await;
+        let (st, _) = answer(&r, "GET", "/api/v1/repos").await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        for (path, a) in sent {
+            let a = a.await.unwrap();
+            assert_eq!(a.headers()[header::CONNECTION], "close", "{path}");
+            let (st, text) = told(a).await;
+            assert_eq!(st, StatusCode::REQUEST_TIMEOUT, "{path}");
+            if path == "/login" {
+                let said = "The login form was not sent within 10 seconds; try again.";
+                assert!(text.contains(said), "{text}");
+            } else {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(v["code"], "timeout", "{v}");
+                assert_eq!(v["error"], SLOW, "{v}");
+            }
+        }
+        let took = t.elapsed();
+        assert!(took >= ANONYMOUS_TIME && took < IDLE, "{took:?}");
+        assert_eq!(app.limits.management.in_flight(), 0);
+        assert_eq!(answer(&r, "GET", "/api/v1/repos").await.0, StatusCode::OK);
+    }
+
+    /// A body read before its caller is known that is larger than its
+    /// most is refused 413, at once by its length or as it comes; one
+    /// within it is read as before: a login logs in, an exchange goes on
+    /// to its token, and a field it does not know is still refused in
+    /// the envelope.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limit_slow_small_bodies_past_their_most_are_refused() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        app.auth.create_user("dev", "dev-password", false).unwrap();
+        let r = crate::web::router(app.clone());
+        let large = Body::from(vec![b'a'; LOGIN_BODY + 1]);
+        let (st, text) = told(post_to(&r, "/login", FORM, None, large).await).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(text.contains("The login form is too large."), "{text}");
+        let chunks = (0..9).map(|_| Ok::<_, std::io::Error>(vec![b' '; 8 << 10]));
+        let large = Body::from_stream(futures_util::stream::iter(chunks));
+        let a = post_to(&r, "/api/v1/oidc/token", JSON, None, large).await;
+        let (st, text) = told(a).await;
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(v["code"], "too_large", "{v}");
+        assert_eq!(
+            v["error"], "the request's body is larger than 64 KiB",
+            "{v}"
+        );
+
+        let form = Body::from("user=dev&password=dev-password&csrf=abc");
+        let a = post_to(&r, "/login", FORM, Some("pkgpod_login=abc"), form).await;
+        assert_eq!(a.status(), StatusCode::SEE_OTHER);
+        let cookies: Vec<_> = a.headers().get_all(header::SET_COOKIE).iter().collect();
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.as_bytes().starts_with(b"pkgpod_session=")),
+            "{cookies:?}"
+        );
+        let body = Body::from(r#"{"token": "not-a-jwt", "rule": "ci"}"#);
+        let (st, text) = told(post_to(&r, "/api/v1/oidc/token", JSON, None, body).await).await;
+        assert!(
+            st.is_client_error() && st != StatusCode::REQUEST_TIMEOUT,
+            "{st} {text}"
+        );
+        assert_ne!(st, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+        let body = Body::from(r#"{"token": "not-a-jwt", "bogus": 1}"#);
+        let (st, text) = told(post_to(&r, "/api/v1/oidc/token", JSON, None, body).await).await;
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (st, &v["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &"unknown_field".into())
+        );
     }
 }

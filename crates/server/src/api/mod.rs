@@ -46,7 +46,8 @@ use crate::{App, Error, Result};
 
 type St = State<Arc<App>>;
 
-/// The caller of an API request.
+/// The caller of an API request: anonymous (no credentials) only to a
+/// GET or a HEAD, a change without them refused at once (401).
 pub struct Who(pub Caller);
 
 /// The console session's cookie over plain http.
@@ -134,6 +135,13 @@ impl FromRequestParts<Arc<App>> for Who {
                 user: Some(user),
                 scope: None,
             }));
+        }
+        // A caller without credentials may change nothing (the OIDC
+        // token's exchange asks for none): refused before its body is
+        // read, which then holds no place in the limit of requests at
+        // once (crate::ops::limit).
+        if !matches!(p.method, Method::GET | Method::HEAD) {
+            return Err(Error::Unauthorized);
         }
         Ok(Who(Caller::anonymous()))
     }
@@ -2683,11 +2691,25 @@ pub(crate) struct OidcReq {
 }
 
 /// A CI's OIDC token for a short-lived pkgpod token: no other
-/// credential; the token is the proof.
-pub(crate) async fn oidc_token(State(app): St, Json(req): Json<OidcReq>) -> Result<Json<Value>> {
-    Ok(Json(
-        crate::auth::oidc::exchange(&app, &req.token, req.rule.as_deref()).await?,
-    ))
+/// credential; the token is the proof. Its body is read before anyone
+/// is known: whole within ten seconds and no larger than 64 KiB
+/// ([`crate::ops::limit::small_body`]), else 408 or 413.
+pub(crate) async fn oidc_token(State(app): St, req: Request) -> Response {
+    let told = |st: StatusCode, words: &str| {
+        crate::envelope::answer(st, crate::envelope::code_of(st), words, None, words)
+    };
+    let req = match crate::ops::limit::small_body(req, crate::ops::limit::TOKEN_BODY, told).await {
+        Ok(req) => req,
+        Err(r) => return *r,
+    };
+    let req = match Json::<OidcReq>::from_request(req, &()).await {
+        Ok(Json(req)) => req,
+        Err(e) => return e.into_response(),
+    };
+    match crate::auth::oidc::exchange(&app, &req.token, req.rule.as_deref()).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 pub(crate) async fn token_delete(

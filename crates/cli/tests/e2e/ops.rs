@@ -723,6 +723,149 @@ fn limit_refused_slow_bodies_hold_no_place() {
     drop(held);
 }
 
+/// A login form and an OIDC token's exchange, read before anyone is
+/// known, whose clients dribble them (a byte every two seconds, never
+/// idle long enough to be cut for it) hold their places for ten seconds
+/// at most: then they are answered 408, the form on its page, the
+/// exchange in the envelope, and the places are free. A change sent to
+/// the API without credentials holds none while its body comes: it is
+/// refused 401 before it is read. Larger bodies than their most are
+/// refused 413; a login and an exchange go on as before.
+#[test]
+fn limit_slow_login_and_token_bodies_are_cut() {
+    use serde_json::json;
+    use std::io::{ErrorKind, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    s.mkrepo("f -f files");
+    let admin = s.add_token("limit --admin");
+    let readyz = format!("{}/readyz", s.api);
+    let api: u16 = s.api.rsplit(':').next().unwrap().parse().unwrap();
+    let in_flight =
+        || health(&readyz, Some(&admin)).2["requests"]["management"]["in_flight"].clone();
+    let wait_for = |n: u64| {
+        let t = Instant::now();
+        while in_flight() != n {
+            assert!(
+                t.elapsed() < Duration::from_secs(15),
+                "{} not {n}",
+                in_flight()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let head_of = |request: &str, ty: &str| {
+        format!(
+            "{request} HTTP/1.1\r\nHost: t\r\nContent-Type: {ty}\r\nContent-Length: 100\r\n\r\nu"
+        )
+    };
+    const FORM: &str = "application/x-www-form-urlencoded";
+    const JSON: &str = "application/json";
+
+    // A change to the API without credentials, its body stalled.
+    let mut change = TcpStream::connect(("127.0.0.1", api)).unwrap();
+    change
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    change
+        .write_all(head_of("POST /api/v1/repos", JSON).as_bytes())
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+
+    let dribble = |request: &'static str, ty: &'static str| {
+        let head = head_of(request, ty);
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let mut c = TcpStream::connect(("127.0.0.1", api)).unwrap();
+            c.write_all(head.as_bytes()).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut b = [0u8; 1];
+            // A byte every two seconds, until the answer comes.
+            loop {
+                match c.peek(&mut b) {
+                    Ok(_) => break,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        let _ = c.write_all(b"u");
+                    }
+                    Err(e) => panic!("{request}: {e}"),
+                }
+                assert!(
+                    t.elapsed() < Duration::from_secs(50),
+                    "{request}: no answer"
+                );
+            }
+            c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let (head, body) = answer_on(&mut c).expect("an answer");
+            (request, head.to_ascii_lowercase(), body, t.elapsed())
+        })
+    };
+    let sent = [
+        dribble("POST /login", FORM),
+        dribble("POST /api/v1/oidc/token", JSON),
+        dribble("POST /login", FORM),
+        dribble("POST /api/v1/oidc/token", JSON),
+    ];
+    // The four hold their places, the change none.
+    wait_for(4);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(in_flight(), 4);
+    for h in sent {
+        let (request, head, body, took) = h.join().unwrap();
+        assert!(head.starts_with("http/1.1 408 "), "{request}: {head}");
+        assert!(head.contains("connection: close"), "{request}: {head}");
+        assert!(took >= Duration::from_secs(9), "{request}: {took:?}");
+        let text = String::from_utf8_lossy(&body);
+        if request == "POST /login" {
+            let said = "The login form was not sent within 10 seconds; try again.";
+            assert!(text.contains(said), "{text}");
+        } else {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["code"], "timeout", "{v}");
+        }
+    }
+    wait_for(0);
+    let (head, body) = answer_on(&mut change).expect("an answer");
+    let head = head.to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 401 "), "{head}");
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "unauthorized", "{v}");
+
+    // Larger than their most.
+    let c = reqwest::blocking::Client::new();
+    let r = c
+        .post(format!("{}/login", s.api))
+        .form(&[("user", "a".repeat(17 << 10))])
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    assert!(r.text().unwrap().contains("The login form is too large."));
+    let r = c
+        .post(format!("{}/api/v1/oidc/token", s.api))
+        .json(&json!({ "token": "a".repeat(65 << 10) }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    assert_eq!(r.json::<Value>().unwrap()["code"], "too_large");
+
+    // A login and an exchange as before.
+    let console = Console::admin(&s, "boss");
+    assert_eq!(console.get("/").send().unwrap().status(), 200);
+    let (issuer, iss) = fake_issuer(json!({"repository": "org/app"}));
+    s.pkgpod(&format!(
+        "trust add ci --issuer {issuer} --claim repository=org/app --audience pkgpod --repos f"
+    ));
+    let claims = json!({"aud": "pkgpod", "repository": "org/app", "jti": "limit-1"});
+    let r = c
+        .post(format!("{}/api/v1/oidc/token", s.api))
+        .json(&json!({ "token": iss.token(claims) }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().unwrap();
+    assert!(v["token"].as_str().is_some_and(|t| !t.is_empty()), "{v}");
+}
+
 /// The store file of `body` in storage `dir`'s store.
 fn blob_file(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     let h = pkgpod_deb::hash::hash_bytes(body.as_bytes()).sha256;

@@ -952,9 +952,12 @@ reading in readyz, doctor, `/metrics` and the console alike.
 - `limit.rs`: `App::limits`, the requests in flight, one pool for the
   serving listeners (`max_requests`, read again each second) and one
   for the management listener (64); the cut of a body that sends
-  nothing for 60 seconds; `App::busy`, more than half the serving pool
-  taken (see [Serving](#serving)); `Busy`, the mark of a request taken
-  past half its pool, whose refusal reads no body off.
+  nothing for 60 seconds; `small_body`, a body read before its caller
+  is known (the console's login form, an OIDC token's exchange), whole
+  within 10 seconds and no larger than its most, else 408 or 413;
+  `App::busy`, more than half the serving pool taken (see
+  [Serving](#serving)); `Busy`, the mark of a request taken past half
+  its pool, whose refusal reads no body off.
 - `health.rs`: `/healthz` and `/readyz`, and the serving listeners'
   `/.well-known/pkgpod/healthz` and `readyz`. `health::ready` reads
   `App::stopping`, the listeners, the storages' marks and the disks'
