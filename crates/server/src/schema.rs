@@ -273,6 +273,15 @@ pub fn migrate(db: &Db) -> pkgpod_base::Result<()> {
     db.migrate("server", STEPS)
 }
 
+/// The steps of the server's and the engine's tables the database of
+/// connection `c` is still to be given (none when it is this build's),
+/// refused when another build's schema made it: what [`migrate`] would
+/// find, read without writing ([`pkgpod_base::db::steps_left`]).
+pub fn steps_left(c: &rusqlite::Connection) -> pkgpod_base::Result<usize> {
+    let engine = pkgpod_base::db::steps_left(c, "engine", pkgpod_engine::schema::STEPS)?;
+    Ok(engine + pkgpod_base::db::steps_left(c, "server", STEPS)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::STEPS;

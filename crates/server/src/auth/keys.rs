@@ -381,6 +381,17 @@ impl Keys {
         Ok(key)
     }
 
+    /// The file key `name`'s secret key is kept in.
+    pub fn secret_file(&self, name: &str) -> PathBuf {
+        self.file(name)
+    }
+
+    /// When key `name` stops signing (Unix seconds; None: never), as its
+    /// secret key file says.
+    pub fn expires(&self, name: &str) -> Result<Option<i64>> {
+        Ok(self.signer(Some(name))?.expires())
+    }
+
     /// The public key, armored (what clients put in their keyring).
     pub fn public_key(&self, name: Option<&str>) -> Result<Vec<u8>> {
         self.signer(name)?

@@ -1301,7 +1301,8 @@ keeps the server in, as the rest of it serves.
 The status API, on the management listener:
 
 - `GET /api/v1/status`: the version and who the caller is (anonymous
-  callers too): for checking that the server answers;
+  callers too), and when the token sent stops working (`expires`): for
+  checking that the server answers;
 - `GET /api/v1/repos/<repo>/status` (`?package=<name>`): the current
   version, packages, downloads in 30 days and, for a mirror, its syncs;
   `ok` is false when a mirror's last sync failed. `pkgpod status <repo>
@@ -1333,9 +1334,98 @@ per request: turn on the access log of the reverse proxy in front
 (Caddy keeps none without a `log` directive).
 
 The Server page's Overview lists recent changes (who did what), with
-counts at a glance (jobs running and failed, errors and warnings logged
-since the start); `GET /api/v1/audit` gives the last 500 changes
-(server admins).
+counts at a glance (listeners, signing keys, jobs running and failed,
+errors and warnings logged since the start) and doctor's quick checks:
+the free space of each disk as last read, the storages offline, the
+last garbage collection, scrub and audit check, and whether the
+kernel's clock is synchronized, each in red when broken, in amber when
+it is to be looked at, with what fixes it on hovering it.
+`GET /api/v1/audit` gives the last 500 changes (server admins).
+
+### Doctor
+
+Doctor says what is wrong and, for each finding, the command or step
+that fixes it. It fixes nothing. A finding is `ok`, `warn` (works, but
+not as it should) or `fail` (broken). The command exits 1 on a failure
+and 0 when there are only warnings; with `--strict`, warnings exit 1
+too. `--json` prints the report: `status` (the worst level) and
+`items`, each with `id` (what was checked), `of` (which one, where
+there are several), `level`, `said` and `remedy`.
+
+`pkgpod admin doctor` runs on the server's host, as the data
+directory's owner (`sudo -u pkgpod pkgpod admin doctor`; `-c` names
+the configuration file). The server may be stopped or running. It
+checks:
+
+- the configuration file reads;
+- the data directory: there, the user's, writable, closed to others. As
+  another user (root) it stops here: a database opened as root would
+  leave files the server cannot write;
+- whether a server runs on it (the pid in `pkgpod.lock`, read without
+  taking the lock), and the limit of open files: the running server's,
+  else this command's, under 65536 a warning
+  (`LimitNOFILE=65536` in the unit);
+- whether the kernel's clock is synchronized (adjtimex), and whether
+  the first start's `admin-password` file is still there;
+- the database: it opens read-only, its schema is this build's (the
+  digests match; another build's is moved with `admin export` and
+  `admin import`), and SQLite's `quick_check`;
+- each storage's mark, as a start now would find it, with
+  [what to do](#a-storage-offline) of one offline (`pkgpod storage adopt`
+  where the files are its own);
+- each disk, by `disk_warn_percent` and `disk_refuse_percent`. On a
+  pool (mergerfs) that is the pool's figure: one full branch under it
+  is not seen;
+- the listeners' addresses: none taking another's port, and, while the
+  server is stopped, each tried (one in use by another program fails;
+  below 1024 it is not tried, the unit gives the right to bind it);
+- the TLS files of the management listener and of each serving
+  listener load as a certificate and its key (their expiry is not
+  read), the key closed to others;
+- each signing key: its secret key file there and closed to others,
+  and its expiry (a failure once expired, a warning within 30 days);
+- the last garbage collection, scrub and audit check: a failure when
+  the last one failed or found problems, a warning when none went well
+  for three days;
+- settings rows going away, or that no setting of this build names,
+  and `console_url` not set (a warning).
+
+`pkgpod doctor` runs on any host, against the server `--url` (or the
+saved login) names:
+
+- the server answers, and over https its certificate is trusted here
+  (plain http to another host is a warning: passwords and tokens cross
+  the network as they are);
+- the CLI's version and the server's (a hand build, 0.0.0, is not
+  compared: a warning);
+- the token's expiry (a warning within 7 days; a token refused fails,
+  and the rest is checked without it);
+- the two clocks' difference, from the server's `Date`: past 30 seconds
+  either way a warning, as one-time codes and tokens' times are read by
+  the server's clock. Keep both synchronized with NTP
+  (`timedatectl set-ntp true`, or chrony).
+
+To a server admin it adds `GET /api/v1/doctor`, the running server's
+checks: the same of its host and data (but the configuration file and
+whether its addresses are free), and what only it knows:
+
+- each serving listener listening, or why it is not;
+- storages offline since it started, and one online whose mark is gone
+  since (a disk unmounted under it: what is written goes to the mount
+  point);
+- jobs running for more than six hours;
+- each proxy's upstream and each mirror's http(s) source asked a `HEAD`
+  as their fetches would ask it, five seconds at most: one not reached
+  is a warning;
+- a password login that came with `X-Forwarded-For` from a peer
+  `trusted_proxies` does not list (or with it unset), since the server
+  started: failed logins are then counted by the proxy's address, or
+  by user alone. Set the proxy in `trusted_proxies`;
+- webhooks whose last delivery failed.
+
+Before a reverse proxy is given the server (a move, an upgrade), both
+are to say no failure: `admin doctor` after an import or restore,
+`doctor` once the server is up.
 
 ## Download statistics
 

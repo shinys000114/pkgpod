@@ -26,7 +26,7 @@ pub use engine::{CatalogRow, Engine, Found, NewRepo, Outcome, Plan, Trust, Versi
 pub use format::{Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload};
 pub use gc::{GRACE, GcReport, MAX_GRACE};
 pub use group::{Leave, Left, Listed, Via, read_members};
-pub use storage::{Disk, DiskState, MARK, Storage};
+pub use storage::{Disk, DiskState, MARK, Storage, problem as storage_problem};
 pub use tree::{Change, Edit, Entry, Objects};
 
 use serde::{Deserialize, Serialize};

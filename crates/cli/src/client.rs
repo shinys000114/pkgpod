@@ -217,6 +217,31 @@ impl Client {
         self.finish(self.sent(|| Ok(self.req(Method::GET, path)))?)
     }
 
+    /// [`Client::get`], with the answer's `Date` header (the server's
+    /// clock), if it has one.
+    pub fn get_dated(&self, path: &str) -> Result<(Value, Option<String>), CliError> {
+        let r = self.sent(|| Ok(self.req(Method::GET, path)))?;
+        let date = r.as_ref().ok().and_then(|r| {
+            let d = r.headers().get(reqwest::header::DATE)?;
+            d.to_str().ok().map(String::from)
+        });
+        Ok((self.finish(r)?, date))
+    }
+
+    /// Whether a token or a password is sent.
+    pub fn has_auth(&self) -> bool {
+        self.auth.is_some()
+    }
+
+    /// The same client, sending no token or password.
+    pub fn anonymous(&self) -> Client {
+        Client {
+            base: self.base.clone(),
+            auth: None,
+            http: self.http.clone(),
+        }
+    }
+
     /// A list, and whether the server had more than it sent (it cut the
     /// list at its limit).
     pub fn get_list(&self, path: &str) -> Result<(Value, bool), CliError> {

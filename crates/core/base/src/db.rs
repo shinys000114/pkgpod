@@ -80,6 +80,70 @@ fn configure(c: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// How many of `steps` the database at `path` (connection `c`) has of
+/// `component`, None when it has none: refused when it was made by a
+/// pkgpod whose steps are not these (another baseline, a newer build).
+/// Only reads.
+fn applied(c: &Connection, path: &Path, component: &str, steps: &[&str]) -> Result<Option<usize>> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(i64, String)> = c
+        .query_row(
+            "SELECT applied, digest FROM schema WHERE component = ?1",
+            [component],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((applied, digest)) = row else {
+        return Ok(None);
+    };
+    let n = applied - FIRST + 1;
+    if n < 1 {
+        return Err(Error::Invalid(format!(
+            "{}: {OTHER_SCHEMA}",
+            path.display()
+        )));
+    }
+    if n as usize > steps.len() {
+        return Err(Error::Invalid(format!(
+            "the database has {n} migrations of {component}, this pkgpod knows {}: it was made by a newer pkgpod",
+            steps.len()
+        )));
+    }
+    if digest != digest_of(&steps[..n as usize]) {
+        return Err(Error::Invalid(format!(
+            "{}: {OTHER_SCHEMA}",
+            path.display()
+        )));
+    }
+    Ok(Some(n as usize))
+}
+
+/// How many of `steps` of `component` the database of connection `c`
+/// (a read-only one will do) is still to be given, as [`Db::migrate`]
+/// would: refused as it would refuse it, and when the database has
+/// none of the component's steps (not a pkgpod database, or one never
+/// opened). Only reads.
+pub fn steps_left(c: &Connection, component: &str, steps: &[&str]) -> Result<usize> {
+    let path = PathBuf::from(c.path().unwrap_or_default());
+    check_kind(c, &path)?;
+    let tables: i64 = c.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema'",
+        [],
+        |r| r.get(0),
+    )?;
+    let found = match tables {
+        0 => None,
+        _ => applied(c, &path, component, steps)?,
+    };
+    match found {
+        Some(n) => Ok(steps.len() - n),
+        None => Err(Error::Invalid(format!(
+            "{}: holds no tables of pkgpod's {component}",
+            path.display()
+        ))),
+    }
+}
+
 impl Db {
     /// Opens (creating it if needed) the database at `path`.
     pub fn open(path: &Path) -> Result<Db> {
@@ -115,40 +179,8 @@ impl Db {
     /// after checking that those applied are these (by their digest). A
     /// migration is never changed once released; new ones are appended.
     pub fn migrate(&self, component: &str, steps: &[&str]) -> Result<()> {
-        use rusqlite::OptionalExtension;
         self.write(|tx| {
-            let row: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT applied, digest FROM schema WHERE component = ?1",
-                    [component],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let done = match row {
-                None => 0,
-                Some((applied, digest)) => {
-                    let n = applied - FIRST + 1;
-                    if n < 1 {
-                        return Err(Error::Invalid(format!(
-                            "{}: {OTHER_SCHEMA}",
-                            self.path.display()
-                        )));
-                    }
-                    if n as usize > steps.len() {
-                        return Err(Error::Invalid(format!(
-                            "the database has {n} migrations of {component}, this pkgpod knows {}: it was made by a newer pkgpod",
-                            steps.len()
-                        )));
-                    }
-                    if digest != digest_of(&steps[..n as usize]) {
-                        return Err(Error::Invalid(format!(
-                            "{}: {OTHER_SCHEMA}",
-                            self.path.display()
-                        )));
-                    }
-                    n as usize
-                }
-            };
+            let done = applied(tx, &self.path, component, steps)?.unwrap_or(0);
             for s in &steps[done..] {
                 tx.execute_batch(s)?;
             }
@@ -157,11 +189,7 @@ impl Db {
                     "INSERT INTO schema (component, applied, digest) VALUES (?1, ?2, ?3)
                      ON CONFLICT(component) DO UPDATE SET applied = excluded.applied,
                        digest = excluded.digest",
-                    rusqlite::params![
-                        component,
-                        FIRST + steps.len() as i64 - 1,
-                        digest_of(steps)
-                    ],
+                    rusqlite::params![component, FIRST + steps.len() as i64 - 1, digest_of(steps)],
                 )?;
             }
             Ok(())
@@ -264,6 +292,28 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
         assert!(db.migrate("t", &steps[..1]).is_err());
+    }
+
+    /// What a database still lacks, read without writing to it: the
+    /// steps not applied yet; another baseline's, or none of the
+    /// component's, refused.
+    #[test]
+    fn steps_left_are_read_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.db");
+        let steps = ["CREATE TABLE a (x INTEGER)", "INSERT INTO a VALUES (1)"];
+        Db::open(&p).unwrap().migrate("t", &steps[..1]).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let c = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(steps_left(&c, "t", &steps).unwrap(), 1);
+        assert_eq!(steps_left(&c, "t", &steps[..1]).unwrap(), 0);
+        let e = steps_left(&c, "t", &["CREATE TABLE b (y INTEGER)"]).unwrap_err();
+        assert!(e.to_string().contains("another database schema"), "{e}");
+        let e = steps_left(&c, "u", &steps).unwrap_err();
+        assert!(e.to_string().contains("no tables of pkgpod's u"), "{e}");
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        let other = Connection::open(dir.path().join("other.db")).unwrap();
+        assert!(steps_left(&other, "t", &steps).is_err());
     }
 
     /// A database whose steps were others under the same count (a

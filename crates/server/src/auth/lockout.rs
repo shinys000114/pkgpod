@@ -256,17 +256,49 @@ pub fn client_addr(trusted: &Nets, peer: Option<IpAddr>, h: &HeaderMap) -> Strin
     }
 }
 
-/// The client address of a request ([`client_addr`]), for a handler
-/// that checks a password.
+/// A request that came with `X-Forwarded-For` from a peer the setting
+/// `trusted_proxies` does not list (none listed when it is unset): its
+/// header was not taken, so the client address of a login through a
+/// reverse proxy was the proxy's, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forwarded {
+    /// The peer (none where no listener gave one).
+    pub peer: Option<IpAddr>,
+    /// When (Unix seconds).
+    pub time: i64,
+}
+
+/// The client address of a request with a password ([`client_addr`]) to
+/// `app`; one whose `X-Forwarded-For` was not taken is kept as the last
+/// such ([`forwarded`]).
+pub fn client_of(app: &App, peer: Option<IpAddr>, h: &HeaderMap) -> String {
+    let trusted = app.auth.trusted_proxies();
+    if h.contains_key("x-forwarded-for") && !peer.is_some_and(|p| trusted.holds(p)) {
+        let seen = Forwarded {
+            peer: peer.map(|p| p.to_canonical()),
+            time: pkgpod_base::now(),
+        };
+        *app.auth.counts.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen);
+    }
+    client_addr(&trusted, peer, h)
+}
+
+/// The last request with a password whose `X-Forwarded-For` was not
+/// taken ([`client_of`]), since the server started.
+pub fn forwarded(app: &App) -> Option<Forwarded> {
+    *app.auth.counts.1.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The client address of a request ([`client_of`]), for a handler that
+/// checks a password.
 pub struct ClientAddr(pub String);
 
 impl FromRequestParts<Arc<App>> for ClientAddr {
     type Rejection = Infallible;
 
     async fn from_request_parts(p: &mut Parts, app: &Arc<App>) -> Result<Self, Infallible> {
-        let trusted = app.auth.trusted_proxies();
-        Ok(ClientAddr(client_addr(
-            &trusted,
+        Ok(ClientAddr(client_of(
+            app,
             peer_of(&p.extensions),
             &p.headers,
         )))
@@ -296,9 +328,10 @@ struct Count {
     user: bool,
 }
 
-/// Failed logins counted, by key.
+/// Failed logins counted, by key; and the last request whose
+/// `X-Forwarded-For` was not taken ([`client_of`]).
 #[derive(Default)]
-pub(crate) struct Counts(Mutex<HashMap<Key, Count>>);
+pub(crate) struct Counts(Mutex<HashMap<Key, Count>>, Mutex<Option<Forwarded>>);
 
 impl Counts {
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Count>> {

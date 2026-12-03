@@ -889,6 +889,8 @@ fn openapi_describes_what_the_api_sends() {
     let v = a.ok("post", "/api/v1/gc", Some(json!({"dry_run": true})), 200);
     assert_eq!(v["dry_run"], true);
     assert!(len(&a.get("/api/v1/audit")) > 10);
+    let v = a.get("/api/v1/doctor");
+    assert!(len(&v["items"]) > 10, "{v}");
 
     // Errors are documented too.
     let v = a.ok("get", "/api/v1/repos/nothing", None, 404);

@@ -598,3 +598,226 @@ fn scrub_admin_commands_read_the_storage_marks_first() {
     let (ok, out) = s.admin(&["export", to.to_str().unwrap()]);
     assert!(ok, "{out}");
 }
+
+/// `pkgpod [--url ...] doctor` (`admin`: `pkgpod admin doctor -c` the
+/// server's configuration) with `--json` and `extra`, run as the test's
+/// admin (none: `XDG_CONFIG_HOME` without a login): whether it exited 0,
+/// and its report.
+fn doctor(s: &Server, admin: bool, extra: &[&str], logged_in: bool) -> (bool, Value) {
+    let mut c = s.cmd();
+    c.arg("--json");
+    if admin {
+        c.args(["admin", "doctor", "-c"])
+            .arg(s.dir.path().join("pkgpod.toml"));
+    } else {
+        c.arg("doctor");
+    }
+    if !logged_in {
+        c.env("XDG_CONFIG_HOME", s.dir.path().join("nobody"));
+    }
+    let out = c.args(extra).output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    (out.status.success(), v)
+}
+
+/// The item of `id` (of `of`, when given) in report `v`.
+fn item<'a>(v: &'a Value, id: &str, of: &str) -> &'a Value {
+    let items = v["items"].as_array().unwrap();
+    items
+        .iter()
+        .find(|i| i["id"] == id && (of.is_empty() || i["of"] == of))
+        .unwrap_or_else(|| panic!("no {id} {of} in {v:#}"))
+}
+
+/// `pkgpod admin doctor` on the server's host, the server running and
+/// then stopped: each finding with what fixes it, and nothing fixed; a
+/// failure exits 1, warnings alone 0 (1 with --strict). A storage whose
+/// mark is gone fails as a start would find it.
+#[test]
+fn doctor_admin_on_the_host_running_or_stopped() {
+    let mut s = Server::start();
+    s.mkrepo("f -f files");
+    s.upload_text("f", "a.txt", "hello 1.0.0");
+    let (ok, v) = doctor(&s, true, &[], true);
+    assert!(ok, "{v:#}");
+    assert_ne!(v["status"], "fail", "{v:#}");
+    let running = item(&v, "server", "")["said"].as_str().unwrap();
+    assert!(
+        running.starts_with(&format!("running (pid {})", s.child.id())),
+        "{v:#}"
+    );
+    for (id, of) in [
+        ("database", ""),
+        ("schema", ""),
+        ("integrity", ""),
+        ("storage", "main"),
+    ] {
+        assert_eq!(item(&v, id, of)["level"], "ok", "{id}: {v:#}");
+    }
+    // Its addresses are the server's: not tried.
+    let addr = format!("127.0.0.1:{}", s.serve_port);
+    assert_eq!(item(&v, "listener", "default")["said"], addr.as_str());
+    // The first start's password is still there.
+    assert_eq!(item(&v, "admin_password", "")["level"], "warn");
+    let (ok, _) = doctor(&s, true, &["--strict"], true);
+    assert!(!ok);
+
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let (ok, v) = doctor(&s, true, &[], true);
+    assert!(ok, "{v:#}");
+    assert_eq!(item(&v, "server", "")["said"], "not running");
+    let free = format!("{addr}: free");
+    assert_eq!(
+        item(&v, "listener", "default")["said"],
+        free.as_str(),
+        "{v:#}"
+    );
+
+    let mark = s.dir.path().join("data/storages/main/.pkgpod-storage");
+    std::fs::remove_file(&mark).unwrap();
+    let (ok, v) = doctor(&s, true, &[], true);
+    assert!(!ok);
+    assert_eq!(v["status"], "fail");
+    let main = item(&v, "storage", "main");
+    assert_eq!(main["level"], "fail", "{v:#}");
+    let said = main["said"].as_str().unwrap();
+    assert!(said.contains("holds files and no mark"), "{main}");
+    let fix = main["remedy"].as_str().unwrap();
+    assert!(fix.contains("pkgpod storage adopt main"), "{main}");
+    assert!(!mark.exists(), "doctor fixes nothing");
+    // In words: each finding, and the fix under it.
+    let out = s
+        .cmd()
+        .args(["admin", "doctor", "-c"])
+        .arg(s.dir.path().join("pkgpod.toml"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("FAIL  storage main: offline: its directory holds files and no mark"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("      fix: {fix}")), "{text}");
+    assert_eq!(out.status.code(), Some(1));
+}
+
+/// `pkgpod doctor`: from any host, the server reached, the versions (a
+/// hand build's not compared), the token and the clocks; to a server
+/// admin, the running server's own checks too: a login through a proxy
+/// it does not trust, a settings row it does not know, an upstream that
+/// does not answer, a storage whose mark went since it started. The
+/// API's checks are a server admin's.
+#[test]
+fn doctor_cli_asks_a_server_admin_s_server_too() {
+    let s = Server::start();
+    let (ok, v) = doctor(&s, false, &[], true);
+    assert!(ok, "{v:#}");
+    assert_eq!(item(&v, "reach", "")["level"], "ok", "{v:#}");
+    let version = item(&v, "version", "");
+    assert!(
+        version["said"]
+            .as_str()
+            .unwrap()
+            .starts_with("a hand build (0.0.0)"),
+        "{version}"
+    );
+    assert_eq!(item(&v, "token", "")["level"], "ok", "{v:#}");
+    assert_eq!(item(&v, "clock_skew", "")["level"], "ok", "{v:#}");
+    for id in [
+        "schema",
+        "integrity",
+        "webhooks",
+        "upstream",
+        "trusted_proxies",
+    ] {
+        assert_eq!(item(&v, id, "")["level"], "ok", "{id}: {v:#}");
+    }
+    assert_eq!(item(&v, "storage", "main")["level"], "ok", "{v:#}");
+
+    // A password login through a proxy, with X-Forwarded-For.
+    let r = reqwest::blocking::Client::new()
+        .get(format!("{}/api/v1/status", s.api))
+        .basic_auth("admin", Some(admin_password(&s)))
+        .header("x-forwarded-for", "192.0.2.7")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    sql(
+        &s,
+        "INSERT INTO settings (name, value) VALUES ('hello', '1')",
+    );
+    s.mkrepo(&format!(
+        "p -f files -k proxy -s upstream=http://127.0.0.1:{}/",
+        dead_port()
+    ));
+    let (ok, v) = doctor(&s, false, &[], true);
+    assert!(ok, "warnings only: {v:#}");
+    let t = item(&v, "trusted_proxies", "");
+    assert_eq!(t["level"], "warn", "{v:#}");
+    assert_eq!(
+        t["remedy"],
+        "pkgpod settings --trusted-proxies '127.0.0.1' (if that is your reverse proxy)"
+    );
+    assert_eq!(item(&v, "settings", "hello")["level"], "warn", "{v:#}");
+    let up = item(&v, "upstream", "p");
+    assert_eq!(up["level"], "warn", "{v:#}");
+    assert!(
+        up["said"].as_str().unwrap().contains(": not reached: "),
+        "{up}"
+    );
+    let (ok, _) = doctor(&s, false, &["--strict"], true);
+    assert!(!ok);
+
+    let mark = s.dir.path().join("data/storages/main/.pkgpod-storage");
+    let kept = std::fs::read(&mark).unwrap();
+    std::fs::remove_file(&mark).unwrap();
+    let (ok, v) = doctor(&s, false, &[], true);
+    assert!(!ok);
+    let main = item(&v, "storage", "main");
+    assert_eq!(main["level"], "fail", "{v:#}");
+    assert!(
+        main["said"]
+            .as_str()
+            .unwrap()
+            .starts_with("online since the start, but now"),
+        "{main}"
+    );
+    std::fs::write(&mark, kept).unwrap();
+
+    // Not logged in: the client's checks alone.
+    let (ok, v) = doctor(&s, false, &[], false);
+    assert!(ok, "{v:#}");
+    assert_eq!(
+        item(&v, "token", "")["said"],
+        "none sent (not logged in: pkgpod login)"
+    );
+    assert!(
+        !v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "schema"),
+        "{v:#}"
+    );
+    assert_eq!(get(&format!("{}/api/v1/doctor", s.api), None).0, 401);
+    add_users(&s, &["bob"]);
+    let bob = get(
+        &format!("{}/api/v1/doctor", s.api),
+        Some(("bob", "bob-password")),
+    );
+    assert_eq!(bob.0, 403, "{}", bob.1);
+
+    // The console's overview has doctor's quick checks.
+    let page = ConsoleUser::login(&s, "admin", &admin_password(&s)).page("/admin/server");
+    for label in [
+        "Free in storage main and the data directory",
+        "Storages",
+        "Last scrub",
+        "Last audit check",
+        "Clock",
+    ] {
+        assert!(page.contains(&format!("{label}</span>")), "{label}: {page}");
+    }
+}

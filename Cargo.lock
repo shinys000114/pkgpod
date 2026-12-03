@@ -2768,6 +2768,7 @@ dependencies = [
  "httpdate",
  "hyper-util",
  "jiff",
+ "libc",
  "p256",
  "pkgpod-apk",
  "pkgpod-arch",

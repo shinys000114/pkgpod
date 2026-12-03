@@ -8,7 +8,8 @@
 
 use pkgpod_base::db::Db;
 
-const STEPS: &[&str] = &["
+/// The engine's steps, in order ([`migrate`]).
+pub const STEPS: &[&str] = &["
 -- `id` is the storage's own, made with its row and kept when its path
 -- changes: the mark the server writes into the storage's directory
 -- holds it, so a directory that is not this storage's is told apart.

@@ -180,35 +180,10 @@ impl Disks {
             count(&settings::DISK_REFUSE_PERCENT),
         );
         let read = self.read.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut paths: Vec<(Option<String>, PathBuf)> = vec![(None, app.cfg.data_dir.clone())];
-        for (name, path) in storages {
-            if app.engine.offline(&name).is_none() {
-                paths.push((Some(name), path));
-            }
-        }
-        let mut fs: Vec<Fs> = Vec::new();
-        for (name, path) in paths {
-            let st = match read(&path) {
-                Ok(st) if st.blocks > 0 => st,
-                Ok(_) => continue,
-                Err(e) => {
-                    tracing::debug!("disks: {}: {e}", path.display());
-                    continue;
-                }
-            };
-            let i = match fs.iter().position(|f| f.id == st.id) {
-                Some(i) => i,
-                None => {
-                    fs.push(Fs::of(st, warn, refuse));
-                    fs.len() - 1
-                }
-            };
-            match name {
-                Some(n) => fs[i].storages.push(n),
-                None => fs[i].data_dir = true,
-            }
-        }
-        let now = Reading { warn, refuse, fs };
+        let online = storages
+            .into_iter()
+            .filter(|(name, _)| app.engine.offline(name).is_none());
+        let now = measure(&*read, &app.cfg.data_dir, online, warn, refuse);
         let mut each = BTreeMap::new();
         for f in &now.fs {
             for s in &f.storages {
@@ -278,6 +253,45 @@ impl Disks {
     pub(crate) fn set_reader(&self, read: Reader) {
         *self.read.write().unwrap_or_else(|e| e.into_inner()) = read;
     }
+}
+
+/// Reads the filesystems of the data directory `data_dir` and of the
+/// `storages` given (name, directory: those online) with `read`, by
+/// thresholds `warn` and `refuse` (0: off): paths of one filesystem
+/// share one reading, the data directory's first. A path that cannot
+/// be read is left out. Only reads: neither kept nor told.
+pub fn measure(
+    read: &(dyn Fn(&Path) -> std::io::Result<Stat> + Send + Sync),
+    data_dir: &Path,
+    storages: impl IntoIterator<Item = (String, PathBuf)>,
+    warn: u8,
+    refuse: u8,
+) -> Reading {
+    let mut paths: Vec<(Option<String>, PathBuf)> = vec![(None, data_dir.to_path_buf())];
+    paths.extend(storages.into_iter().map(|(n, p)| (Some(n), p)));
+    let mut fs: Vec<Fs> = Vec::new();
+    for (name, path) in paths {
+        let st = match read(&path) {
+            Ok(st) if st.blocks > 0 => st,
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::debug!("disks: {}: {e}", path.display());
+                continue;
+            }
+        };
+        let i = match fs.iter().position(|f| f.id == st.id) {
+            Some(i) => i,
+            None => {
+                fs.push(Fs::of(st, warn, refuse));
+                fs.len() - 1
+            }
+        };
+        match name {
+            Some(n) => fs[i].storages.push(n),
+            None => fs[i].data_dir = true,
+        }
+    }
+    Reading { warn, refuse, fs }
 }
 
 /// Each filesystem whose state is not what it was (one not read before

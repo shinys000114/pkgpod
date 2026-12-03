@@ -131,7 +131,7 @@ pub fn basic_caller(
                 .map(|(u, p)| (u.to_string(), p.to_string()))
         })
         .ok_or(Error::Unauthorized)?;
-    let addr = crate::auth::lockout::client_addr(&app.auth.trusted_proxies(), peer, h);
+    let addr = crate::auth::lockout::client_of(app, peer, h);
     Ok(app.auth.login(&user, &pw, surface, &addr)?)
 }
 

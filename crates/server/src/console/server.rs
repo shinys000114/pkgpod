@@ -20,14 +20,18 @@ pub struct UsageRow {
 pub struct Glance {
     pub label: String,
     pub value: String,
-    /// ok, bad, run, or nothing.
+    /// ok, warn, bad, run, or nothing.
     pub state: &'static str,
     pub href: &'static str,
+    /// What fixes it (doctor's), shown on hovering it.
+    pub remedy: String,
 }
 
-/// The server at a glance: listeners, keys, free space (one figure per
-/// filesystem, as last read), the last garbage collection (bad where it
-/// failed), jobs and what was logged.
+/// The server at a glance: listeners, keys, doctor's quick checks
+/// ([`crate::ops::doctor::quick`]: free space, one figure per filesystem
+/// as last read; storages offline; the last garbage collection, scrub
+/// and audit check, bad where one failed or found problems; the clock),
+/// jobs and what was logged.
 pub(crate) fn server_glance(app: &App, listeners: &[ListenerRow], keys: &[KeyRow]) -> Vec<Glance> {
     let mut g = Vec::new();
     let mut add = |label: String, value: String, state: &'static str, href: &'static str| {
@@ -36,6 +40,7 @@ pub(crate) fn server_glance(app: &App, listeners: &[ListenerRow], keys: &[KeyRow
             value,
             state,
             href,
+            remedy: String::new(),
         })
     };
     let up = listeners.iter().filter(|l| l.ok).count();
@@ -73,41 +78,6 @@ pub(crate) fn server_glance(app: &App, listeners: &[ListenerRow], keys: &[KeyRow
             "ok"
         },
         "/admin/server/keys",
-    );
-    // Storages on one filesystem, and the data directory, share their
-    // free space: one figure, bad from disk_warn_percent on.
-    for f in app.disk.reading().fs {
-        add(
-            format!("Free in {}", f.names()),
-            format!(
-                "{} of {}, {}% used",
-                crate::serving::human(f.free),
-                crate::serving::human(f.size),
-                f.used
-            ),
-            match f.state {
-                crate::ops::disk::DiskState::Ok => "ok",
-                _ => "bad",
-            },
-            "/admin/server/storage",
-        );
-    }
-    // The last one, daily or asked for, failed or not.
-    let gc = crate::ops::runs::last(&app.db, crate::ops::runs::Task::Gc)
-        .ok()
-        .flatten();
-    let failed = gc
-        .as_ref()
-        .is_some_and(|r| r.outcome == crate::ops::runs::Outcome::Failed);
-    add(
-        "Last garbage collection".to_string(),
-        match &gc {
-            Some(r) if failed => format!("{} · failed: {}", when(Some(r.time)), r.detail),
-            Some(r) => format!("{} · {}", when(Some(r.time)), r.detail),
-            None => "not yet (daily, from an hour after start)".to_string(),
-        },
-        if failed { "bad" } else { "" },
-        "/admin/server/storage",
     );
     let day_ago = pkgpod_base::now() - 86400;
     let find = |state: &str| {
@@ -165,6 +135,37 @@ pub(crate) fn server_glance(app: &App, listeners: &[ListenerRow], keys: &[KeyRow
         },
         "/admin/server/logs?level=warn",
     );
+    // Doctor's quick checks, after the listeners and keys: each
+    // filesystem (storages on one, and the data directory, share it),
+    // the storages offline, the last runs, the clock; what fixes one,
+    // on hovering it.
+    let mut checks = Vec::new();
+    for i in crate::ops::doctor::quick(app) {
+        let (label, href) = match i.id.as_str() {
+            "disk" => (format!("Free in {}", i.of), "/admin/server/storage"),
+            "storage" if i.of.is_empty() => ("Storages".to_string(), "/admin/server/storage"),
+            "storage" => (format!("Storage {}", i.of), "/admin/server/storage"),
+            "gc" => (
+                "Last garbage collection".to_string(),
+                "/admin/server/storage",
+            ),
+            "scrub" => ("Last scrub".to_string(), "/admin/server/storage"),
+            "audit" => ("Last audit check".to_string(), "/admin/server"),
+            _ => ("Clock".to_string(), "/admin/server"),
+        };
+        checks.push(Glance {
+            label,
+            value: i.said,
+            state: match i.level {
+                crate::ops::doctor::Level::Ok => "ok",
+                crate::ops::doctor::Level::Warn => "warn",
+                crate::ops::doctor::Level::Fail => "bad",
+            },
+            href,
+            remedy: i.remedy.unwrap_or_default(),
+        });
+    }
+    g.splice(2..2, checks);
     g
 }
 

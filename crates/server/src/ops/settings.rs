@@ -249,6 +249,28 @@ pub fn find(name: &str) -> Option<&'static Setting> {
     LIST.iter().copied().find(|s| s.name == name)
 }
 
+/// Why a settings row no setting of this build names is told of.
+pub const UNKNOWN: &str = "unknown_setting";
+
+/// The settings rows stored that are going away, or that no setting of
+/// this build names (another build's): each one's name and why, the
+/// setting's [`Setting::deprecated`] or [`UNKNOWN`], by name. What
+/// doctor warns of, and the metric of deprecated settings counts.
+pub fn deprecated(db: &Db) -> Result<Vec<(String, &'static str)>> {
+    let names: Vec<String> = db.read(|c| {
+        let mut st = c.prepare("SELECT name FROM settings ORDER BY name")?;
+        st.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    })?;
+    Ok(names
+        .into_iter()
+        .filter_map(|n| match find(&n) {
+            Some(s) => s.deprecated.map(|why| (n, why)),
+            None => Some((n, UNKNOWN)),
+        })
+        .collect())
+}
+
 /// The settings the API shows and sets.
 pub fn api() -> impl Iterator<Item = &'static Setting> {
     LIST.iter().copied().filter(|s| s.api)
@@ -480,6 +502,19 @@ mod tests {
         assert_eq!(api_names(), api().map(|s| s.name).collect::<Vec<_>>());
         assert!(!DEFAULT_KEY.api && DEFAULT_KEY.dump);
         assert!(find("console_logged_in").is_none());
+    }
+
+    /// A row no setting of this build names is told of, by name; the
+    /// settings it has are not.
+    #[test]
+    fn settings_deprecated_names_the_unknown() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("pkgpod.db")).unwrap();
+        crate::schema::migrate(&db).unwrap();
+        crate::auth::keys::set_setting(&db, JOBS_DAYS.name, Some("5")).unwrap();
+        assert_eq!(deprecated(&db).unwrap(), []);
+        crate::auth::keys::set_setting(&db, "hello", Some("1")).unwrap();
+        assert_eq!(deprecated(&db).unwrap(), [("hello".to_string(), UNKNOWN)]);
     }
 
     /// The new operations settings, with their defaults: 0 turns each

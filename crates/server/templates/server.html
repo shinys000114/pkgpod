@@ -5,7 +5,7 @@
 {% include "server_tabs.html" %}
 <div id="server-result"></div>
 {% if tab == "overview" %}
-<div class="stats glance">{% for g in glance %}<a class="stat" href="{{ g.href }}"><span class="k">{{ g.label }}</span><span class="v{% if !g.state.is_empty() %} st-{{ g.state }}{% endif %}">{{ g.value }}</span></a>{% endfor %}</div>
+<div class="stats glance">{% for g in glance %}<a class="stat" href="{{ g.href }}"{% if !g.remedy.is_empty() %} title="{{ g.remedy }}"{% endif %}><span class="k">{{ g.label }}</span><span class="v{% if !g.state.is_empty() %} st-{{ g.state }}{% endif %}">{{ g.value }}</span></a>{% endfor %}</div>
 <div class="card">
   <div class="card-head"><h2>Recent changes</h2><span class="hint">who changed what, the newest twenty (<code>GET /api/v1/audit</code> has 500)</span></div>
   <div class="table-wrap"><table class="changes"><thead><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr></thead><tbody>

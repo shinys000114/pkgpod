@@ -14,6 +14,7 @@
 //! /api/v1/plans/<id>/apply` applies it if the repository has not
 //! changed meanwhile.
 
+pub mod doctor;
 pub(crate) mod labels;
 pub mod logins;
 pub mod openapi;
@@ -635,6 +636,9 @@ pub(crate) async fn status(Who(c): Who) -> Json<Value> {
         // Who logged in: a user, or a trust rule's token (trust:<rule>).
         "user": (!c.is_anonymous()).then(|| c.name()),
         "admin": c.is_admin(),
+        // When the token sent stops working (none: it does not, or no
+        // token was sent).
+        "expires": c.scope.as_ref().and_then(|s| s.expires),
     }))
 }
 

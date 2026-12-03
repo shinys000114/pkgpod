@@ -165,8 +165,60 @@ fn schemas() -> Value {
                         ),
                     ),
                     ("admin", boolean()),
+                    (
+                        "expires",
+                        nullable(
+                            "integer",
+                            "When the token sent stops working (Unix seconds); null: it does not, or none was sent.",
+                        ),
+                    ),
                 ],
-                &["pkgpod", "user", "admin"],
+                &["pkgpod", "user", "admin", "expires"],
+            ),
+        ),
+        (
+            "Doctor",
+            object(
+                "What doctor found: pkgpod doctor and pkgpod admin doctor print the same items (--json: this).",
+                vec![
+                    (
+                        "status",
+                        json!({"type": "string", "enum": ["ok", "warn", "fail"], "description": "The worst level of the items: fail exits 1, warn 0 (1 with --strict)."}),
+                    ),
+                    (
+                        "items",
+                        array(object(
+                            "One finding.",
+                            vec![
+                                (
+                                    "id",
+                                    text(
+                                        "What was checked: data_dir, database, schema, integrity, storage, disk, listener, tls, key, open_files, admin_password, clock, gc, scrub, audit, jobs, upstream, webhooks, settings, console_url, trusted_proxies.",
+                                    ),
+                                ),
+                                (
+                                    "of",
+                                    text(
+                                        "Which of them, where there are several (a storage, what a disk holds, a listener, a key, a repository, a job); left out for one of the whole server.",
+                                    ),
+                                ),
+                                (
+                                    "level",
+                                    json!({"type": "string", "enum": ["ok", "warn", "fail"]}),
+                                ),
+                                ("said", text("What was found, in words.")),
+                                (
+                                    "remedy",
+                                    text(
+                                        "The command, or step, that fixes it; left out when nothing is to be done.",
+                                    ),
+                                ),
+                            ],
+                            &["id", "level", "said"],
+                        )),
+                    ),
+                ],
+                &["status", "items"],
             ),
         ),
         (
@@ -2205,6 +2257,8 @@ fn ops() -> Vec<Op> {
             .reply(200, "What happened to each: the job logs ((job logs)), the audit log ((audit log)), then each repository.", array(object("A repository's cleanup, or the job logs' or the audit log's.", vec![("repo", text("The repository; (job logs) or (audit log).")), ("state", text("applied, held, nothing, skipped or failed")), ("detail", string())], &["repo", "state", "detail"]))),
         op("get", "/api/v1/audit", "audit", "Recent changes (server admin).")
             .reply(200, "At most 500, newest first.", array(sref("AuditEntry"))),
+        op("get", "/api/v1/doctor", "doctor", "What is wrong with the running server, each finding with what fixes it; nothing is fixed (server admin). The host and its data as pkgpod admin doctor reads them (the data directory, the database's schema and quick_check, the storages' marks, the disks, the signing keys and their expiry, the TLS files, the limit of open files, the admin-password file, the kernel's clock, the last runs, the settings), and what only the running server knows: its listeners' errors, jobs running long, whether proxies' and mirrors' upstreams answer a HEAD within 5 seconds (warnings only), password logins through a proxy trusted_proxies does not list, failing webhooks.")
+            .reply(200, "The findings.", sref("Doctor")),
     ]
 }
 
@@ -2320,6 +2374,7 @@ mod tests {
             include_str!("mod.rs"),
             include_str!("secrets.rs"),
             include_str!("teams.rs"),
+            include_str!("doctor.rs"),
         ] {
             routes_of(src, &mut out);
         }

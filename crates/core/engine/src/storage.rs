@@ -110,8 +110,9 @@ fn empty(dir: &Path) -> std::io::Result<bool> {
 }
 
 /// Why the storage of id `id` in `dir` is not to be used, if it is not
-/// (in words that name no path).
-pub(crate) fn problem(dir: &Path, id: &str) -> Option<String> {
+/// (in words that name no path). Only reads: what the server would
+/// find of it, were it started now.
+pub fn problem(dir: &Path, id: &str) -> Option<String> {
     match read_mark(dir) {
         Ok(Some(m)) if m == id => None,
         Ok(Some(_)) => Some("its directory holds another storage's mark".into()),

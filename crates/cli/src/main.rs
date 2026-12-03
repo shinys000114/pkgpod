@@ -8,6 +8,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod client;
 mod cmd;
+mod doctor;
 mod settings;
 mod term;
 
@@ -402,6 +403,14 @@ pub(crate) enum Cmd {
     },
     /// Show the server's settings, or change them (server admin).
     Settings(settings::SettingsArgs),
+    /// What is wrong, each finding with the command that fixes it;
+    /// nothing is fixed. From any host: the server reached (and its
+    /// TLS), the CLI's and the server's versions, the token's expiry, the
+    /// clocks' difference; to a server admin, the running server's own
+    /// checks too (GET /api/v1/doctor). Exits 1 on a failure, 0 with
+    /// warnings only. On the server's host, pkgpod admin doctor reads
+    /// the data itself.
+    Doctor(DoctorArgs),
     /// Collect garbage.
     Gc {
         /// Only count what would be removed.
@@ -411,6 +420,13 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 24)]
         grace_hours: u64,
     },
+}
+
+#[derive(Args)]
+pub(crate) struct DoctorArgs {
+    /// Exit 1 on warnings too.
+    #[arg(long)]
+    strict: bool,
 }
 
 #[derive(Subcommand)]
@@ -509,6 +525,17 @@ enum AdminCmd {
         #[arg(long)]
         deep: bool,
     },
+    /// What is wrong, each finding with the command that fixes it;
+    /// nothing is fixed. The server stopped or running: the
+    /// configuration file, the data directory (owner, modes), the
+    /// database (it opens, its schema is this build's, quick_check), the
+    /// storages' marks, the disks, the signing keys and their expiry,
+    /// the TLS files, the listeners' addresses (tried while the server
+    /// is stopped), the limit of open files, the admin-password file,
+    /// the kernel's clock, the last collections and checks, the
+    /// settings. Run as the data directory's owner. Exits 1 on a
+    /// failure, 0 with warnings only.
+    Doctor(DoctorArgs),
 }
 
 fn main() -> ExitCode {
@@ -525,6 +552,12 @@ fn main() -> ExitCode {
     }
     let r = match cli.cmd {
         Cmd::Serve(a) => serve(&a),
+        // Before the configuration is read and the data opened: what
+        // does not read is a finding, and nothing is made.
+        Cmd::Admin {
+            server,
+            cmd: AdminCmd::Doctor(d),
+        } => doctor::admin(&server.config, cli.json, d.strict),
         Cmd::Admin { server, cmd } => admin(&server, cmd),
         cmd => cmd::run(cli.url, cli.token, cli.json, cmd),
     };
@@ -732,7 +765,9 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             show(&rep);
             println!("backed up into {}", to.display());
         }
-        AdminCmd::Restore { .. } | AdminCmd::Import { .. } => unreachable!("handled above"),
+        AdminCmd::Restore { .. } | AdminCmd::Import { .. } | AdminCmd::Doctor(_) => {
+            unreachable!("handled above")
+        }
         AdminCmd::Export {
             to,
             blobs,

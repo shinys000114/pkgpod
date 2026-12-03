@@ -810,6 +810,7 @@ pub fn run(
                 }
             });
         }
+        Cmd::Doctor(d) => crate::doctor::client(c, json, d.strict)?,
         Cmd::Status { repo: None, .. } => {
             let v = c.get("/api/v1/status")?;
             x.print(&v, |v| {

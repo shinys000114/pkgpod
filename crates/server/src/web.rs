@@ -17,6 +17,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::api::router())
         .merge(crate::api::secrets::router())
         .merge(crate::api::teams::router())
+        .merge(crate::api::doctor::router())
         .route("/metrics", axum::routing::get(crate::ops::metrics::metrics))
         // The pkgpod command, from the server (its own build and version).
         .route(

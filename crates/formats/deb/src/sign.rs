@@ -112,6 +112,41 @@ impl PgpKey {
             .unwrap_or_default()
     }
 
+    /// When the key stops signing (Unix seconds): the earlier of the
+    /// primary key's expiry and its signing subkey's, each its creation
+    /// plus the key expiration time of its newest self-signature; None
+    /// when neither expires.
+    pub fn expires(&self) -> Option<i64> {
+        // The newest signature's: a later one (an expiry extended)
+        // replaces the earlier.
+        let newest = |sigs: &mut dyn Iterator<Item = &pgp::packet::Signature>| {
+            sigs.max_by_key(|s| s.created().map_or(0, |t| t.as_secs()))
+                .and_then(|s| s.key_expiration_time())
+        };
+        let at = |created: Timestamp, d: Option<pgp::types::Duration>| {
+            d.map(|d| d.as_secs())
+                .filter(|d| *d > 0)
+                .map(|d| i64::from(created.as_secs()) + i64::from(d))
+        };
+        let details = &self.key.details;
+        let mut own = details
+            .users
+            .iter()
+            .flat_map(|u| &u.signatures)
+            .chain(&details.direct_signatures);
+        let primary = at(self.key.primary_key.created_at(), newest(&mut own));
+        let sub = self
+            .key
+            .secret_subkeys
+            .iter()
+            .find(|s| s.signatures.iter().any(|x| x.key_flags().sign()))
+            .and_then(|s| at(s.key.created_at(), newest(&mut s.signatures.iter())));
+        match (primary, sub) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// The key that signs: a signing subkey where there is one (as gpg
     /// picks), else the primary key.
     // rpgp takes a key chosen at run time as Box<&dyn SigningKey>.
@@ -206,5 +241,37 @@ mod tests {
         let again = PgpKey::from_bytes(k.armored_secret().unwrap().as_bytes(), None).unwrap();
         assert_eq!(again.fingerprint(), k.fingerprint());
         assert!(PgpKey::from_bytes(b"not a key", None).is_err());
+        // Made here: no expiry.
+        assert_eq!(k.expires(), None);
+    }
+
+    /// A key gpg made to expire in a day: its expiry, read from its
+    /// self-signature (the primary's, its signing subkey's).
+    #[test]
+    fn expiry_of_a_key_gpg_made() {
+        if !crate::testutil::have("gpg") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let gpg = |args: &[&str]| {
+            std::process::Command::new("gpg")
+                .env("GNUPGHOME", home.path())
+                .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let uid = "acme <acme@example.invalid>";
+        let made = gpg(&["--quick-gen-key", uid, "ed25519", "sign", "1d"]);
+        assert!(made.status.success(), "{made:?}");
+        let out = gpg(&["--armor", "--export-secret-keys", uid]);
+        let _ = std::process::Command::new("gpgconf")
+            .env("GNUPGHOME", home.path())
+            .args(["--kill", "gpg-agent"])
+            .output();
+        let k = PgpKey::from_bytes(&out.stdout, None).unwrap();
+        let now = Timestamp::now().as_secs() as i64;
+        let left = k.expires().unwrap() - now;
+        assert!((86400 - 120..=86400).contains(&left), "{left}");
     }
 }

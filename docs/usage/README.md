@@ -1451,6 +1451,11 @@ repositories; without it the token writes at most. Either lasts 90 days
 A login token is made only with your password (the API's `login`
 field, which a token may not send).
 `pkgpod status` shows the server's version and who you are.
+`pkgpod doctor` says what is wrong between you and the server (it
+answers, its TLS, the CLI's version and the server's, your token's
+expiry, the two clocks' difference) and, to a server admin, what is
+wrong with the server, each finding with the command that fixes it
+([Doctor](../operations.md#doctor)).
 
 | Command | What |
 | --- | --- |
@@ -1472,7 +1477,8 @@ field, which a token may not send).
 | `cleanup [repo]`, `cache`, `downloads`, `badge`, `status` | Cleanup rules, a proxy's cache, statistics, badges. |
 | `user`, `team`, `grant`, `token` | People and rights. |
 | `key`, `listener`, `storage`, `settings`, `gc` | Server administration (server admins). |
-| `admin password`, `admin unlock`, `admin backup`, `admin restore`, `admin check` | Work on the database directly, without the server's API (on the server, `-c` its configuration). |
+| `doctor` | What is wrong, with what fixes each; nothing is fixed (`--strict`: warnings exit 1 too). |
+| `admin password`, `admin unlock`, `admin backup`, `admin restore`, `admin check`, `admin doctor` | Work on the database directly, without the server's API (on the server, `-c` its configuration). |
 
 ## Formats
 
