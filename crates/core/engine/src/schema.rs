@@ -124,8 +124,8 @@ CREATE INDEX cache_name ON cache(repo, name);
 -- again; `name` is the download name, `meta` the entry's metadata.
 -- Kept apart from the repository's versions (retention does not take
 -- them), they keep their blobs from garbage collection; a path's oldest
--- go as its rule says, at each commit and in the daily run. Written
--- by the engine as versions are committed.
+-- go as its rule says, at each commit and in the daily run, and one is
+-- deleted by hand. Written by the engine as versions are committed.
 CREATE TABLE file_history (
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     path TEXT NOT NULL,
@@ -139,6 +139,14 @@ CREATE TABLE file_history (
 ) WITHOUT ROWID;
 -- A version found by its download name (an old dated address).
 CREATE INDEX file_history_name ON file_history(repo, name);
+-- The highest number a path's versions had, where its newest was
+-- deleted by hand: the next one numbers on from it.
+CREATE TABLE file_history_seq (
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (repo, path)
+) WITHOUT ROWID;
 -- Every name (a format's normal key of it) a hosted repository has
 -- held, from its first commit of it on; kept when the package goes.
 -- A group's rows (`repo` the group) are those of a hosted member that

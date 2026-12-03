@@ -1608,6 +1608,109 @@ fn history_uploads_of_one_content_under_a_new_name_add_a_version() {
     assert!(disposition(&h).contains("x-1.txt"), "{h:?}");
 }
 
+/// One version of a file is deleted by its number (S3's
+/// DeleteObjectVersion), by the API and `pkgpod history --rm`: a
+/// writer's, with an audit row; its addresses answer 404 after. The
+/// file there now is not deleted so (409) until it is removed; a
+/// number deleted is not given again; what is not a version's number,
+/// or names none, is refused.
+#[test]
+fn history_delete_takes_one_version_never_the_current_file() {
+    let s = Server::start();
+    s.add_repo("storage files visibility=public file_history=monthly/=0");
+    let dir = s.dir.path().join("up");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (m, body) in [
+        ("20261001", "one"),
+        ("20261101", "two"),
+        ("20261201", "three"),
+    ] {
+        let f = dir.join(format!("hello-{m}.img"));
+        std::fs::write(&f, body).unwrap();
+        s.cli(&[
+            "upload",
+            "storage",
+            f.to_str().unwrap(),
+            "-s",
+            "path=monthly/acme/hello.img",
+        ])
+        .unwrap();
+    }
+    let path = "monthly/acme/hello.img";
+    let seqs = || -> Vec<i64> {
+        let h = s.json(&["history", "storage", path]);
+        h["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["seq"].as_i64().unwrap())
+            .collect()
+    };
+    let rm = |n: &str| s.cli(&["history", "storage", path, "--rm", n]);
+    let e = rm("3").unwrap_err();
+    assert!(e.contains("remove or replace the file first"), "{e}");
+    let out = rm("2").unwrap();
+    assert!(
+        out.contains(&format!(
+            "deleted version 2 of {path} (hello-20261101.img, sha256 {})",
+            sha("two")
+        )),
+        "{out}"
+    );
+    assert_eq!(seqs(), [3, 1]);
+    let get = |p: &str| {
+        let url = s.url(&format!("/storage/monthly/acme/{p}"));
+        fetch(reqwest::Method::GET, &url, &[]).0
+    };
+    for gone in [
+        "hello.img?version=2",
+        "hello-20261101.img",
+        "hello.img?version=20261101",
+    ] {
+        assert_eq!(get(gone), 404, "{gone}");
+    }
+    assert_eq!(get("hello-20261001.img"), 200);
+    let rows = audited_rows(&s, "storage", "file version delete");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("hello-20261101.img"), "{rows:?}");
+    for (n, says) in [("2", "keeps no version 2"), ("9", "keeps no version 9")] {
+        let e = rm(n).unwrap_err();
+        assert!(e.contains(says), "{n}: {e}");
+    }
+
+    // By the API: a reader may not; a number it must be.
+    let api = |q: &str| format!("{}/api/v1/repos/storage/history?path={path}{q}", s.api);
+    let reader = s.mktoken("reader --repos storage");
+    let r = send_as(
+        reqwest::Method::DELETE,
+        &api("&version=1"),
+        Who::Bearer(&reader),
+        "",
+    );
+    assert_eq!(r.status, 403, "{}", r.body);
+    let writer = s.mktoken("ci --repos storage --write");
+    for q in ["&version=x", "&version=0", ""] {
+        let r = send_as(reqwest::Method::DELETE, &api(q), Who::Bearer(&writer), "");
+        assert_eq!(r.status, 400, "{q}: {}", r.body);
+    }
+    assert_eq!(seqs(), [3, 1]);
+
+    // Removed, the file's newest version may go; its number is not
+    // given again.
+    s.cli(&["rm", "storage", path, "-y"]).unwrap();
+    rm("3").unwrap();
+    assert_eq!(seqs(), [1]);
+    let (st, out) = put_with(
+        &s.url(&format!("/storage/{path}")),
+        ("token", &writer),
+        "four",
+    );
+    assert_eq!(st, 201, "{out}");
+    assert_eq!(seqs(), [4, 1]);
+    assert_eq!(get("hello.img?version=4"), 200);
+    assert_eq!(get("hello.img?version=3"), 404);
+}
+
 /// An upload's content_type, cache_control and meta.<key> parameters
 /// stay with the file and each of its versions: served as its
 /// Content-Type, Cache-Control (on a 304 too, made private where the

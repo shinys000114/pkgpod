@@ -342,6 +342,10 @@ pub const LEFT_OUT: &[&str] = &[
     "publish_tokens",
     "oidc_seen",
     "login_locks",
+    // The highest numbers of file versions deleted by hand where they
+    // were their path's newest: an import numbers on from the rows it
+    // carries.
+    "file_history_seq",
     // The server's own markers: the new data makes its own.
     "state",
     "upstream_secrets",

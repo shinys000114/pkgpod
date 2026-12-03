@@ -850,6 +850,40 @@ fn history_versions_are_contents_with_names() {
     );
 }
 
+/// One version is deleted by its number, never the file there now, and
+/// its number is not given again.
+#[test]
+fn history_versions_are_deleted_by_number() {
+    let (_d, e, d, n) = named_versions();
+    let named = |name: &str| Entry::blob(d, n, json!({"mtime": 1, "name": name}));
+    put_at(&e, "m/a.img", named("a-20260803.img"));
+    put_at(&e, "m/a.img", named("a-20260901.img"));
+    let r = e.repo("h").unwrap();
+    let err = e.delete_file_version(&r, "m/a.img", 2).unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err}");
+    assert!(matches!(
+        e.delete_file_version(&r, "m/a.img", 7),
+        Err(Error::NotFound(_))
+    ));
+    let v = e.delete_file_version(&r, "m/a.img", 1).unwrap();
+    assert_eq!(v.name, "a-20260803.img");
+    assert_eq!(
+        names_of(&e, "m/a.img"),
+        named_rows(&[(2, "a-20260901.img", true)])
+    );
+    assert!(e.file_alias(&r, "m", "a-20260803.img").unwrap().is_none());
+    // Removed, its newest goes too; the next is numbered on.
+    let p = e.plan_remove("h", &["m/a.img".into()], "t").unwrap();
+    e.apply(&p, "t").unwrap();
+    e.delete_file_version(&r, "m/a.img", 2).unwrap();
+    assert!(names_of(&e, "m/a.img").is_empty());
+    put_at(&e, "m/a.img", named("a-20261001.img"));
+    assert_eq!(
+        names_of(&e, "m/a.img"),
+        named_rows(&[(3, "a-20261001.img", true)])
+    );
+}
+
 /// A protected label is neither moved (forced or not) nor removed, and
 /// its version stays whatever retention says; unprotected, it moves
 /// again, and a move keeps it unprotected.

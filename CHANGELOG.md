@@ -93,7 +93,9 @@ Formats:
   `Content-Disposition`), listed by `pkgpod history` and the API,
   kept apart from the repository's versions and carried by dumps;
   a version is a content and its download name (the same content
-  uploaded under a new dated name is one);
+  uploaded under a new dated name is one); one that is not the
+  current file is deleted by its number, as S3's DeleteObjectVersion
+  (`pkgpod history --rm`, the API's `DELETE .../history`);
   `<path>.sha256` and a directory's `SHA256SUMS` where no file is;
   `fold-dates` makes a tree of dated files versions of one file each.
   An upload may give a file metadata as S3 keeps an object's

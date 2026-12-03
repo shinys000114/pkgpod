@@ -18,7 +18,9 @@
 //! its new dated name) is a version of its own, which its name finds.
 //! A version is found by its number (`seq`, from 1 for each path, never
 //! given again), by a date (YYYYMMDD) in its download name or of when
-//! it came in, and by its download name in its file's directory.
+//! it came in, and by its download name in its file's directory. One
+//! that is not the path's file now may be deleted
+//! ([`Engine::delete_file_version`], S3's DeleteObjectVersion).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -331,6 +333,8 @@ pub(crate) fn record(
         "SELECT seq, sha256, name FROM file_history WHERE repo = ?1 AND path = ?2
          ORDER BY seq DESC LIMIT 1",
     )?;
+    let mut top =
+        tx.prepare_cached("SELECT seq FROM file_history_seq WHERE repo = ?1 AND path = ?2")?;
     let mut ins = tx.prepare_cached(
         "INSERT INTO file_history (repo, path, seq, sha256, size, added, name, meta)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -342,9 +346,14 @@ pub(crate) fn record(
                 Ok((x.get(0)?, x.get(1)?, x.get(2)?))
             })
             .optional()?;
+        // Numbers on from the highest it had, a deleted newest one's too.
+        let gone: i64 = top
+            .query_row(params![r.id, path], |x| x.get(0))
+            .optional()?
+            .unwrap_or(0);
         let (mut next, mut last) = match last {
-            Some((seq, sha, name)) => (seq + 1, Some((sha, name))),
-            None => (1, None),
+            Some((seq, sha, name)) => (seq.max(gone) + 1, Some((sha, name))),
+            None => (gone + 1, None),
         };
         let ex = named.get(path).map(Vec::as_slice).unwrap_or_default();
         let mut put = |e: &Entry, added: i64, last: &mut Option<Ident>| -> Result<()> {
@@ -513,6 +522,46 @@ impl Engine {
         Ok(all.into_iter().find(|x| x.seq == seq))
     }
 
+    /// Deletes version `seq` of the file at `path` in repository `r`, as
+    /// S3 deletes an object's version: not the path's file now, which is
+    /// removed or replaced first ([`Error::Conflict`]). Its number is not
+    /// given again; its blob is left to garbage collection. Under the
+    /// repository's lock, so no commit comes between the check and the
+    /// delete. The version it deleted.
+    pub fn delete_file_version(&self, r: &RepoInfo, path: &str, seq: i64) -> Result<FileVersion> {
+        let path = path.trim_matches('/');
+        self.while_there(r, || {
+            let all = self.file_history(r, path)?;
+            let Some(v) = all.iter().find(|v| v.seq == seq).cloned() else {
+                return Err(Error::NotFound(format!(
+                    "{} keeps no version {seq} of {path}",
+                    r.name
+                )));
+            };
+            if v.current {
+                return Err(Error::Conflict(format!(
+                    "version {seq} is the file at {path} now: remove or replace the file first"
+                )));
+            }
+            let newest = all.first().is_some_and(|x| x.seq == seq);
+            self.db().write(|tx| {
+                tx.execute(
+                    "DELETE FROM file_history WHERE repo = ?1 AND path = ?2 AND seq = ?3",
+                    params![r.id, path, seq],
+                )?;
+                if newest {
+                    tx.execute(
+                        "INSERT INTO file_history_seq (repo, path, seq) VALUES (?1, ?2, ?3)
+                         ON CONFLICT (repo, path) DO UPDATE SET seq = max(seq, excluded.seq)",
+                        params![r.id, path, seq],
+                    )?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })?;
+            Ok(v)
+        })?
+    }
+
     /// The newest version of a file of directory `dir` (of repository
     /// `r`) whose download name is `name`: an address of it beside its
     /// file (an old dated name).
@@ -572,6 +621,7 @@ impl Engine {
         let r = self.repo(repo)?;
         self.db().write(|tx| {
             tx.execute("DELETE FROM file_history WHERE repo = ?1", [r.id])?;
+            tx.execute("DELETE FROM file_history_seq WHERE repo = ?1", [r.id])?;
             let mut ins = tx.prepare_cached(
                 "INSERT INTO file_history (repo, path, seq, sha256, size, added, name, meta)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

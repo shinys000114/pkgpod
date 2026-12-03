@@ -3534,6 +3534,51 @@ fn token_prefix_operations_and_removals_change_only_paths_under_them() {
     );
 }
 
+/// A token that writes only under some paths folds dated files there
+/// (fold-dates of its directory), and is refused one whose changes
+/// reach elsewhere (another directory, the whole tree); it deletes a
+/// file's version only under them too.
+#[test]
+fn token_prefix_fold_dates_and_version_deletes_only_under_its_prefixes() {
+    let (s, tok) = token_prefix_server();
+    cli_ok(&s, "repo set storage file_history=monthly/=0,other/=0");
+    for dir in ["monthly/acme", "other"] {
+        for m in ["20261101", "20261201"] {
+            s.upload_text("storage", &format!("{dir}/hello-{m}.img"), m);
+        }
+    }
+    let with = |args: &[&str]| tokens_with(&s, &tok, args);
+    for args in [
+        &["op", "storage", "fold-dates", "path=other", "-y"][..],
+        &["op", "storage", "fold-dates", "-y"],
+    ] {
+        let e = with(args).unwrap_err();
+        assert!(e.contains(TOKEN_PREFIX_SAID), "{args:?}: {e}");
+    }
+    with(&["op", "storage", "fold-dates", "path=monthly", "-y"]).unwrap();
+    let (st, body) = get(
+        &s.url("/storage/monthly/acme/hello.img"),
+        Some(("token", &tok)),
+    );
+    assert_eq!((st, body.as_str()), (200, "20261201"));
+    // The rest as it was, folded by the admin.
+    let (st, _) = get(&s.url("/storage/other/hello.img"), Some(("token", &tok)));
+    assert_eq!(st, 404);
+    cli_ok(&s, "op storage fold-dates path=other -y");
+
+    // A version: under its prefixes alone.
+    with(&["history", "storage", "monthly/acme/hello.img", "--rm", "1"]).unwrap();
+    let e = with(&["history", "storage", "other/hello.img", "--rm", "1"]).unwrap_err();
+    assert!(e.contains(TOKEN_PREFIX_SAID), "{e}");
+    let n = |p: &str| {
+        s.json(&["history", "storage", p])["versions"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!((n("monthly/acme/hello.img"), n("other/hello.img")), (1, 2));
+}
+
 /// A token's prefix entries are kept as `repo:prefix/` (blanks and
 /// slashes evened out) and refused where they name no path or no
 /// repository the user may read; such a token makes tokens of its

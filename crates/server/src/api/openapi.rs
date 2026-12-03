@@ -2029,6 +2029,10 @@ fn ops() -> Vec<Op> {
         op("get", "/api/v1/repos/{repo}/history", "history", "The versions of a file of a hosted files repository, newest first (its path's file_history rule keeps them); a removed file's too, none current, while they are kept.")
             .query_required("path", "The file.")
             .reply(200, "Its versions; empty for a file that keeps none.", object("", vec![("path", string()), ("versions", array(sref("FileVersion")))], &["path", "versions"])),
+        op("delete", "/api/v1/repos/{repo}/history", "history_delete", "Delete one version of a file (S3's DeleteObjectVersion; write role, a token that writes only under some paths under them): not the file at the path now (409: remove or replace it first). Its number is not given again; its blob is left to garbage collection.")
+            .query_required("path", "The file.")
+            .query_required("version", "The version's number.")
+            .reply(200, "The version deleted.", object("", vec![("path", string()), ("deleted", sref("FileVersion"))], &["path", "deleted"])),
         op("get", "/api/v1/repos/{repo}/packages", "packages", "Packages of the current version ?q=; the header x-pkgpod-more: true says there were more than the limit.")
             .query("q", string(), "Name to look for; empty: all.")
             .query("limit", integer(), "At most this many (default 500, at most 5000).")

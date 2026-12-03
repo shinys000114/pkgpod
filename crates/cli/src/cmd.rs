@@ -1015,7 +1015,36 @@ pub fn run(
                 table(rows);
             });
         }
-        Cmd::History { repo, path } => {
+        Cmd::History {
+            repo,
+            path,
+            rm: Some(n),
+        } => {
+            let v = c.send(
+                Method::DELETE,
+                &format!(
+                    "/api/v1/repos/{}/history?path={}&version={n}",
+                    enc(&repo),
+                    enc(&path)
+                ),
+                &Value::Null,
+            )?;
+            x.print(&v, |v| {
+                let d = &v["deleted"];
+                println!(
+                    "deleted version {} of {} ({}, sha256 {})",
+                    s(&d["seq"]),
+                    s(&v["path"]),
+                    s(&d["name"]),
+                    s(&d["sha256"])
+                );
+            });
+        }
+        Cmd::History {
+            repo,
+            path,
+            rm: None,
+        } => {
             let v = c.get(&format!(
                 "/api/v1/repos/{}/history?path={}",
                 enc(&repo),

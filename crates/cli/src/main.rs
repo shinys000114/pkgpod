@@ -149,8 +149,15 @@ pub(crate) enum Cmd {
     /// Versions of a repository.
     Versions { repo: String },
     /// The versions a files repository keeps of a file (where a
-    /// file_history rule matches its path), newest first.
-    History { repo: String, path: String },
+    /// file_history rule matches its path), newest first; or delete one.
+    History {
+        repo: String,
+        path: String,
+        /// Delete version N (its number), not the file there now: S3's
+        /// DeleteObjectVersion. Its blob goes at the next gc.
+        #[arg(long, value_name = "N")]
+        rm: Option<u64>,
+    },
     /// What changed between two versions (to: the current one).
     Diff {
         repo: String,

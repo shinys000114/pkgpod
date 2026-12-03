@@ -952,6 +952,13 @@ fn openapi_describes_what_the_api_sends() {
     let v = a.get("/api/v1/repos/fh/history?path=m/x.txt");
     assert_eq!(len(&v["versions"]), 2, "{v}");
     assert_eq!(v["versions"][0]["current"], true, "{v}");
+    let v = a.ok(
+        "delete",
+        "/api/v1/repos/fh/history?path=m/x.txt&version=1",
+        None,
+        200,
+    );
+    assert_eq!(v["deleted"]["seq"], 1, "{v}");
     a.ok("delete", "/api/v1/repos/fh", None, 204);
 
     a.ok("delete", "/api/v1/repos/b", None, 204);

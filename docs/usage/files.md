@@ -262,6 +262,22 @@ curl -fOJ https://pkg.example.org/storage/monthly/acme/hello.img.xz?version=2026
 The API's `GET /api/v1/repos/<repo>/history?path=<path>` lists them:
 `seq`, `date`, `name`, `sha256`, `size`, `added`, `meta`, `current`.
 
+One version is deleted by its number, as S3's DeleteObjectVersion
+deletes an object's (a writer's; a token that writes only under some
+paths, under them), with an audit row (`file version delete`):
+
+```sh
+pkgpod history storage monthly/acme/hello.img.xz --rm 3
+```
+
+The API's `DELETE /api/v1/repos/<repo>/history?path=<path>&version=<n>`
+does the same and answers the version it deleted. The current file is
+not deleted so (409): remove it (`pkgpod rm`) or upload another first.
+The version's addresses answer 404 from then on, its number is not
+given again (an import numbers on from the versions its dump
+carries), and its file goes at the next garbage collection unless the
+tree or another version holds it.
+
 A removed file (`pkgpod rm`) keeps its versions until they are pruned:
 it is no longer in the directory listing, but `pkgpod history` and the
 API list them (none current), and `?version=`, `?versions` and the
