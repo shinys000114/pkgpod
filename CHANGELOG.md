@@ -94,6 +94,11 @@ Formats:
   kept apart from the repository's versions and carried by dumps;
   `<path>.sha256` and a directory's `SHA256SUMS` where no file is;
   `fold-dates` makes a tree of dated files versions of one file each.
+  An upload may give a file metadata as S3 keeps an object's
+  (`content_type`, `cache_control`, `meta.<key>`), kept with it and
+  its versions, served as `Content-Type`, `Cache-Control` and
+  `X-Pkgpod-Meta-<key>`, shown by the listings, `pkgpod ls`, `pkgpod
+  history` and the API.
   FTP is neither served nor followed: the clients that still speak it
   reach the same trees over HTTP.
 - **OCI images**: a registry (distribution spec: uploads, mounts,

@@ -11,7 +11,8 @@ tree into a hosted repository as one version.
 See [Using pkgpod](README.md) for what is common to every format.
 
 Files are served with their modification time (`Last-Modified`), ETags
-and ranges, so downloads can be resumed. A file's search entry is its
+and ranges, so downloads can be resumed, and with the metadata their
+uploads gave them ([Metadata](#metadata)). A file's search entry is its
 name, with the version its directory gives (`tools/v1/tool.tar.gz`:
 `v1`).
 
@@ -64,6 +65,9 @@ A file goes to a path. Upload parameters:
 | `replace` | false | Replace a file at the same path with other content. |
 | `mtime` | now | The file's modification time, unix seconds: at most 253402300799, the end of the year 9999 (the last an HTTP date can say). |
 | `name` | the path's | Its download name, when not its path's own (`hello-20261201.img` for `hello.img`): what a browser saves it as (`Content-Disposition`), and an address of it in its directory ([File versions](#file-versions)). One file name. The CLI gives the uploaded file's own name when it uploads to a `path` of another name. |
+| `content_type` | by its name | Its `Content-Type` ([Metadata](#metadata)). |
+| `cache_control` | the server's | Its `Cache-Control` ([Metadata](#metadata)). |
+| `meta.<key>` | none | Metadata of its own, served as `X-Pkgpod-Meta-<key>` ([Metadata](#metadata)). |
 
 ```sh
 pkgpod upload tools tool-1.0.tar.gz -s path=tool/1.0/
@@ -79,11 +83,50 @@ curl -u token:<token> -T tool-1.0.tar.gz https://pkg.example.org/tools/tool/1.0/
 curl -u token:<token> -T tool-1.0.tar.gz 'https://pkg.example.org/tools/tool/1.0/tool-1.0.tar.gz?replace=1'
 ```
 
-The same content again changes nothing (and makes no version); other
+The same content again changes nothing (and makes no version), its
+metadata neither; other
 content at a path that has a file is refused (409) unless `replace`,
 the `overwrite` setting or a `file_history` rule allows it. A file is never put over a
 directory, nor under a file; a `?path=` that differs from the URL is
 refused.
+
+### Metadata
+
+An upload may say more of a file, as S3 keeps an object's metadata;
+the file keeps it, and so does each of its versions (a version is
+served with its own):
+
+- `content_type`: its `Content-Type`, served as given: a media type
+  with its parameters (`application/x-xz`, `text/plain; charset=utf-8`).
+  Without it, the type its name says.
+- `cache_control`: its `Cache-Control`, on its answers and their 304s:
+  `max-age`, `s-maxage`, `stale-while-revalidate`, `stale-if-error`
+  with seconds, and `no-cache`, `no-store`, `no-transform`,
+  `must-revalidate`, `proxy-revalidate`, `must-understand`,
+  `immutable`. `public` and `private` are refused: the repository's
+  visibility says who may keep its files (a private repository's
+  answers are `private, ...`). Without it, the server's (`no-cache`).
+- `meta.<key>=<value>`: up to 16 values of its own, 2048 bytes
+  together, each served as `X-Pkgpod-Meta-<key>`: a key of letters,
+  digits and `-` (taken in lower case, as header names are), a value
+  of printable ASCII (at most 256 characters). An empty one says
+  nothing.
+
+```sh
+pkgpod upload storage hello-20261201.img.xz -s path=monthly/acme/hello.img.xz \
+  -s content_type=application/x-xz -s meta.board=acme-1 -s meta.os=noble
+curl -u token:<token> -T hello.txt \
+  'https://pkg.example.org/tools/docs/hello.txt?content_type=text/plain;%20charset=utf-8&cache_control=max-age=3600'
+curl -I https://pkg.example.org/storage/monthly/acme/hello.img.xz   # X-Pkgpod-Meta-Board: acme-1
+```
+
+What does not make such a header is refused (400): the upload
+changes nothing. The directory listing shows a file's type and own values
+beside its name; `pkgpod ls`, `pkgpod history`, the versions' page and
+the API (an entry's or a version's `meta`: `content_type`,
+`cache_control`, and `meta` with its own keys) show all of it. An
+upload of the same content keeps the file as it is: new metadata comes
+with new content.
 
 ## Links
 
@@ -152,7 +195,7 @@ How a version is reached, at the repository's address:
 | `<path>?version=<n>` | Version `n`. |
 | `<path>?version=<YYYYMMDD>` | The newest version whose download name holds that date (8 digits between separators), else the newest that came in that day (UTC). |
 | `<dir>/<download name>` | Where no file has that path: the file of the directory, or the newest version of one, with that download name. Old dated links (`monthly/acme/hello-20261101.img.xz`) keep working. |
-| `<path>?versions` | A page of the versions: number, name, date, size, when it came in, sha256. The directory listing links it beside each file with more than one version (`3 versions`). |
+| `<path>?versions` | A page of the versions: number, name, date, size, when it came in, metadata, sha256. The directory listing links it beside each file with more than one version (`3 versions`). |
 | `<path>.sha256` | Where no file has that path: `<sha256>  <download name>` of the file, of a version (`?version=`) or of an address above. |
 | `<dir>/SHA256SUMS` | Where no file has that path: a line `<sha256>  <name>` for each file of the directory, by its name there. |
 

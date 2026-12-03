@@ -554,6 +554,21 @@ fn download_name(repo: &Value, params: &[String], fname: &str) -> Option<String>
     (!target.is_empty() && target != fname).then(|| fname.to_string())
 }
 
+/// A files entry's metadata (`meta`) as the upload parameters that gave
+/// it: `content_type=... cache_control=... meta.<key>=...`.
+fn meta_text(meta: &Value) -> String {
+    let mut out = Vec::new();
+    for k in ["content_type", "cache_control"] {
+        if let Some(v) = meta[k].as_str() {
+            out.push(format!("{k}={v}"));
+        }
+    }
+    for (k, v) in meta["meta"].as_object().into_iter().flatten() {
+        out.push(format!("meta.{k}={}", s(v)));
+    }
+    out.join(" ")
+}
+
 fn when(t: Option<i64>) -> String {
     t.and_then(|t| jiff::Timestamp::from_second(t).ok())
         .map(|t| {
@@ -945,7 +960,7 @@ pub fn run(
                     let name = s(&e["name"]);
                     rows.push(match e["type"].as_str() {
                         Some("dir") => vec![format!("{name}/"), String::new()],
-                        Some("file") => vec![name, s(&e["size"])],
+                        Some("file") => vec![name, s(&e["size"]), meta_text(&e["meta"])],
                         Some("value") => vec![name, e["value"].to_string()],
                         _ => vec![name, s(&e["target"])],
                     });
@@ -967,6 +982,7 @@ pub fn run(
                     "SIZE".into(),
                     "ADDED".into(),
                     "SHA256".into(),
+                    "METADATA".into(),
                 ]];
                 for e in v["versions"].as_array().into_iter().flatten() {
                     let mut seq = s(&e["seq"]);
@@ -980,6 +996,7 @@ pub fn run(
                         s(&e["size"]),
                         when(e["added"].as_i64()),
                         s(&e["sha256"]),
+                        meta_text(&e["meta"]),
                     ]);
                 }
                 if rows.len() == 1 {

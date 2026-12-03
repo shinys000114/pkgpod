@@ -6,9 +6,11 @@
 //! rsync or HTTP listings and are served where they are received.
 //!
 //! The state tree is the file tree: `<path>` -> blob, with the file's
-//! modification time (`mtime`, unix seconds) and its download name
-//! (`name`, where it was given one) as metadata. There is no separate
-//! served tree. Paths the `file_history` rules match keep their files'
+//! modification time (`mtime`, unix seconds), its download name
+//! (`name`, where it was given one) and what an upload said of it as S3
+//! keeps an object's metadata (`content_type`, `cache_control`, and
+//! `meta`, its own keys) as metadata. There is no separate served
+//! tree. Paths the `file_history` rules match keep their files'
 //! versions ([`pkgpod_engine::history`]).
 
 use std::collections::BTreeMap;
@@ -346,7 +348,21 @@ impl Format for Files {
                 "",
                 "Its download name, when not its path's (hello-20261201.img for hello.img): what a browser saves it as, and an address of it in its directory.",
             ),
+            Field::text(
+                "content_type",
+                "",
+                "Its Content-Type, served as given (application/x-xz); empty: by its name.",
+            ),
+            Field::text(
+                "cache_control",
+                "",
+                "Its Cache-Control, served as given (max-age=3600, no-cache, immutable); empty: the server's.",
+            ),
         ]
+    }
+
+    fn upload_prefixes(&self) -> &'static [&'static str] {
+        &[META]
     }
 
     fn form_hints(&self, objects: &pkgpod_engine::Objects, root: &Digest) -> FormHints {
@@ -382,6 +398,7 @@ impl Format for Files {
         let t = Self::target(up, p)?;
         let mtime = mtime_of(&t, p)?;
         let name = download_name(&t, p)?;
+        let object = object_meta(&t, p)?;
         // Where its versions are kept, the file it replaces is one.
         let kept = Rules::of(cx.repo).keep(&t).is_some();
         match e.get(&t)? {
@@ -433,6 +450,9 @@ impl Format for Files {
         let mut meta = json!({"mtime": mtime});
         if let Some(n) = name {
             meta["name"] = json!(n);
+        }
+        if let Value::Object(m) = &mut meta {
+            m.extend(object);
         }
         e.put(&t, Entry::blob(up.sha256, up.size, meta))?;
         let to_link = str_of(p, "link");
@@ -517,6 +537,221 @@ fn download_name(t: &str, p: &Value) -> Result<Option<String>> {
     }
     check_path(n).map_err(|e| Error::Invalid(format!("{t}: name: {e}")))?;
     Ok(Some(n.to_string()))
+}
+
+/// The prefix of the upload parameters that give a file metadata of
+/// its own (`meta.board=acme`), kept as its entry's `meta`.
+pub const META: &str = "meta.";
+
+/// The most keys of its own a file's metadata has, and the most bytes
+/// its keys and values take together: as S3 keeps an object's user
+/// metadata, a few small values, each sent with every answer.
+pub const META_KEYS: usize = 16;
+pub const META_BYTES: usize = 2048;
+
+/// The longest a key and a value of a file's own metadata may be.
+const META_KEY_LEN: usize = 64;
+const META_VALUE_LEN: usize = 256;
+
+/// The longest a Content-Type or a Cache-Control an upload gives may be.
+const HEADER_LEN: usize = 255;
+
+/// The Cache-Control directives a file may be given: what a client or a
+/// cache may do with it. `public` and `private` are not among them:
+/// who may keep it is said by its repository's visibility.
+const CACHE_FLAGS: [&str; 7] = [
+    "no-cache",
+    "no-store",
+    "no-transform",
+    "must-revalidate",
+    "proxy-revalidate",
+    "must-understand",
+    "immutable",
+];
+const CACHE_SECONDS: [&str; 4] = [
+    "max-age",
+    "s-maxage",
+    "stale-while-revalidate",
+    "stale-if-error",
+];
+
+/// Whether `s` is an HTTP token (RFC 9110, 5.6.2).
+fn token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Whether `s` is a quoted string of printable ASCII, without quotes or
+/// backslashes inside.
+fn quoted(s: &str) -> bool {
+    s.len() >= 2
+        && s.starts_with('"')
+        && s.ends_with('"')
+        && s[1..s.len() - 1]
+            .bytes()
+            .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+}
+
+/// What an upload of `t` says of the file as S3 keeps an object's
+/// metadata, as its entry keeps it: `content_type` (a media type, with
+/// its parameters), `cache_control` (directives of [`CACHE_FLAGS`] and
+/// [`CACHE_SECONDS`], in their normal form) and `meta`, the keys of its
+/// own (`meta.<key>` parameters: letters, digits and `-`, taken in lower
+/// case as header names are, with values of printable ASCII). Empty
+/// values say nothing; what does not read is refused, saying why.
+pub fn object_meta(t: &str, p: &Value) -> Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    let ct = str_of(p, "content_type").trim();
+    if !ct.is_empty() {
+        out.insert("content_type".into(), json!(content_type(t, ct)?));
+    }
+    let cc = str_of(p, "cache_control").trim();
+    if !cc.is_empty()
+        && let Some(cc) = cache_control(t, cc)?
+    {
+        out.insert("cache_control".into(), json!(cc));
+    }
+    let own = own_meta(t, p)?;
+    if !own.is_empty() {
+        out.insert("meta".into(), Value::Object(own));
+    }
+    Ok(out)
+}
+
+/// `v`, a Content-Type: `type/subtype`, then `; name=value` parameters
+/// (a token or a quoted string each).
+fn content_type(t: &str, v: &str) -> Result<String> {
+    let bad = |why: &str| Err(Error::Invalid(format!("{t}: content_type {v:?}: {why}")));
+    if v.len() > HEADER_LEN {
+        return bad("longer than 255 bytes");
+    }
+    let mut parts = v.split(';');
+    match parts.next().unwrap_or("").trim().split_once('/') {
+        Some((a, b)) if token(a) && token(b) => {}
+        _ => return bad("a media type is type/subtype (application/x-xz)"),
+    }
+    for param in parts {
+        let ok = param
+            .trim()
+            .split_once('=')
+            .is_some_and(|(k, x)| token(k) && (token(x) || quoted(x)));
+        if !ok {
+            return bad("a parameter is name=value (charset=utf-8)");
+        }
+    }
+    Ok(v.to_string())
+}
+
+/// `v`, a Cache-Control: its directives in their normal form (lower
+/// case, `, ` between them); none if it names none.
+fn cache_control(t: &str, v: &str) -> Result<Option<String>> {
+    let bad = |why: String| Err(Error::Invalid(format!("{t}: cache_control {v:?}: {why}")));
+    if v.len() > HEADER_LEN {
+        return bad("longer than 255 bytes".into());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for d in v.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+        let (name, secs) = match d.split_once('=') {
+            Some((a, b)) => (a.trim().to_ascii_lowercase(), Some(b.trim())),
+            None => (d.to_ascii_lowercase(), None),
+        };
+        let d = match secs {
+            None if CACHE_FLAGS.contains(&name.as_str()) => name,
+            Some(n)
+                if CACHE_SECONDS.contains(&name.as_str())
+                    && (1..=10).contains(&n.len())
+                    && n.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                format!("{name}={n}")
+            }
+            _ if name == "public" || name == "private" => {
+                return bad(format!(
+                    "{name} is not a file's to say: its repository's visibility says who may keep it"
+                ));
+            }
+            _ => {
+                return bad(format!(
+                    "{d:?}: the directives are {}, and {} with seconds",
+                    CACHE_FLAGS.join(", "),
+                    CACHE_SECONDS.map(|s| format!("{s}=")).join(", ")
+                ));
+            }
+        };
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    Ok((!out.is_empty()).then(|| out.join(", ")))
+}
+
+/// The `meta.<key>` parameters of an upload of `t`: the file's own
+/// metadata, at most [`META_KEYS`] keys in [`META_BYTES`].
+fn own_meta(t: &str, p: &Value) -> Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    let Some(params) = p.as_object() else {
+        return Ok(out);
+    };
+    let mut bytes = 0;
+    for (k, v) in params {
+        let Some(key) = k.strip_prefix(META) else {
+            continue;
+        };
+        let bad = |why: &str| Err(Error::Invalid(format!("{t}: {k}: {why}")));
+        let v = match v {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => return bad("a value is text"),
+        };
+        if key.is_empty()
+            || key.len() > META_KEY_LEN
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return bad("a key is 1 to 64 letters, digits and -");
+        }
+        if v.len() > META_VALUE_LEN || !v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            return bad("a value is at most 256 printable ASCII characters");
+        }
+        if v.is_empty() {
+            continue;
+        }
+        let key = key.to_ascii_lowercase();
+        if out.contains_key(&key) {
+            return bad("given twice (a key is taken in lower case)");
+        }
+        bytes += key.len() + v.len();
+        out.insert(key, Value::String(v));
+    }
+    if out.len() > META_KEYS || bytes > META_BYTES {
+        return Err(Error::Invalid(format!(
+            "{t}: at most {META_KEYS} meta.<key> values of {META_BYTES} bytes together"
+        )));
+    }
+    Ok(out)
+}
+
+/// The upload parameters that gave a file its metadata `meta` (its
+/// entry's, or a version's): `content_type`, `cache_control` and
+/// `meta.<key>`, as they are shown.
+pub fn meta_params(meta: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for k in ["content_type", "cache_control"] {
+        if let Some(v) = meta.get(k).and_then(Value::as_str) {
+            out.push((k.to_string(), v.to_string()));
+        }
+    }
+    for (k, v) in meta
+        .get("meta")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(v) = v.as_str() {
+            out.push((format!("{META}{k}"), v.to_string()));
+        }
+    }
+    out
 }
 
 /// How many skipped groups a fold's summary names at most.
@@ -846,6 +1081,89 @@ mod tests {
         drop(e);
         drop(objs);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What an upload says of a file as S3 keeps an object's metadata
+    /// is checked and kept in its normal form; what would not make a
+    /// header, or would say who may keep it, is refused.
+    #[test]
+    fn meta_of_an_upload_is_checked_and_kept() {
+        let m = |p: Value| object_meta("d/hello.img", &p);
+        assert_eq!(
+            Value::Object(
+                m(json!({
+                    "path": "d/hello.img",
+                    "content_type": " application/x-xz ",
+                    "cache_control": "Max-Age=3600 , immutable,,max-age=3600",
+                    "meta.board": " acme-1 ",
+                    "meta.OS": "noble",
+                    "meta.empty": "",
+                }))
+                .unwrap()
+            ),
+            json!({
+                "content_type": "application/x-xz",
+                "cache_control": "max-age=3600, immutable",
+                "meta": {"board": "acme-1", "os": "noble"},
+            })
+        );
+        assert!(
+            m(json!({"content_type": "", "cache_control": " "}))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            m(json!({"content_type": "text/plain; charset=utf-8; x=\"a b\""})).unwrap()["content_type"],
+            "text/plain; charset=utf-8; x=\"a b\""
+        );
+        for (k, v) in [
+            ("content_type", "xz"),
+            ("content_type", "text/"),
+            ("content_type", "text/plain; charset"),
+            ("content_type", "text/plain; charset = utf-8"),
+            ("content_type", "text/pl ain"),
+            ("content_type", "text/plain\r\nx-a: b"),
+            ("cache_control", "public, max-age=60"),
+            ("cache_control", "private"),
+            ("cache_control", "max-age=soon"),
+            ("cache_control", "max-age"),
+            ("cache_control", "no-cache=\"x\""),
+            ("cache_control", "x-mine"),
+            ("meta.", "x"),
+            ("meta.a_b", "x"),
+            ("meta.a b", "x"),
+            ("meta.board", "caf\u{e9}"),
+            ("meta.board", "a\nb"),
+        ] {
+            let e = m(json!({ k: v })).unwrap_err().to_string();
+            assert!(e.starts_with("d/hello.img: "), "{k}={v:?}: {e}");
+        }
+        let long = "a".repeat(257);
+        assert!(m(json!({ "meta.a": long })).is_err());
+        assert!(m(json!({"meta.A": "1", "meta.a": "2"})).is_err());
+        let many: serde_json::Map<String, Value> = (0..=META_KEYS)
+            .map(|i| (format!("meta.k{i}"), json!("v")))
+            .collect();
+        assert!(m(Value::Object(many)).is_err());
+        let big: serde_json::Map<String, Value> = (0..9)
+            .map(|i| (format!("meta.k{i}"), json!("v".repeat(250))))
+            .collect();
+        assert!(m(Value::Object(big)).is_err());
+        assert_eq!(
+            meta_params(&json!({
+                "mtime": 1,
+                "name": "hello-20261201.img",
+                "content_type": "application/x-xz",
+                "cache_control": "no-cache",
+                "meta": {"board": "acme-1"},
+            })),
+            [
+                ("content_type".to_string(), "application/x-xz".to_string()),
+                ("cache_control".into(), "no-cache".into()),
+                ("meta.board".into(), "acme-1".into()),
+            ]
+        );
+        assert_eq!(Files.upload_prefixes(), [META]);
     }
 
     #[test]

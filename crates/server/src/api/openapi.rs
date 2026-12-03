@@ -538,7 +538,7 @@ fn schemas() -> Value {
                     (
                         "meta",
                         any(
-                            "What the format keeps with the file (a .deb's control data); may be null.",
+                            "What the format keeps with the file (a .deb's control data; files: mtime, name, content_type, cache_control, meta); may be null.",
                         ),
                     ),
                     ("target", string()),
@@ -594,7 +594,12 @@ fn schemas() -> Value {
                     ("sha256", string()),
                     ("size", integer()),
                     ("added", text_int("When it came in, unix seconds.")),
-                    ("meta", any("The entry's metadata (mtime, name).")),
+                    (
+                        "meta",
+                        any(
+                            "The entry's metadata (mtime, name, content_type, cache_control, meta: its own keys).",
+                        ),
+                    ),
                     ("current", text_bool("Whether it is the path's file now.")),
                 ],
                 &[
@@ -2083,6 +2088,10 @@ fn ops() -> Vec<Op> {
             .query("path", string(), "files: where the file goes: a directory ending in / (the file keeps its name) or its whole path.")
             .query("mtime", string(), "files: the file's modification time, unix seconds; default: now.")
             .query("link", string(), "files: also point the link at this path to the upload: to the directory path names, else to the file.")
+            .query("name", string(), "files: its download name, where not its path's own (Content-Disposition, and an address of it in its directory).")
+            .query("content_type", string(), "files: its Content-Type, served as given; empty: by its name.")
+            .query("cache_control", string(), "files: its Cache-Control, served as given (max-age, s-maxage, stale-while-revalidate, stale-if-error with seconds; no-cache, no-store, no-transform, must-revalidate, proxy-revalidate, must-understand, immutable); empty: the server's.")
+            .query("meta.<key>", string(), "files: metadata of its own, served as X-Pkgpod-Meta-<key>: a key of letters, digits and - (in lower case), a value of printable ASCII; at most 16, 2048 bytes together.")
             .map(|mut o| {
                 o.v["requestBody"] = json!({
                     "required": true,

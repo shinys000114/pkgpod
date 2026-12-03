@@ -1219,17 +1219,23 @@ impl Engine {
     }
 
     /// Checks a client's upload parameters to repository `r`, as its
-    /// caller found it: the format's upload fields and the file's name.
-    /// (Its own protocols pass it others.)
+    /// caller found it: the format's upload fields and the file's name
+    /// (its own protocols pass it others); those under its
+    /// [`Format::upload_prefixes`] are the format's to check.
     pub fn check_upload(&self, r: &RepoInfo, params: &Value) -> Result<()> {
         let r = self.still(r)?;
         let f = self.format(&r.format)?;
         let (_, root) = self.current_root(&r)?;
+        let prefixes = f.upload_prefixes();
+        let mut params = params.clone();
+        if let Value::Object(m) = &mut params {
+            m.retain(|k, _| !prefixes.iter().any(|p| k.starts_with(p)));
+        }
         settings::check_params(
             "an upload",
             &f.upload_fields(&self.objects, &root),
             &["filename"],
-            params,
+            &params,
         )
     }
 

@@ -233,6 +233,12 @@ pub trait Format: Send + Sync {
         let _ = (objects, root);
         vec![]
     }
+    /// Prefixes of the upload parameters a format names freely, which
+    /// no field lists (files: `meta.` for a file's own metadata); the
+    /// format checks them itself.
+    fn upload_prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// What the console's forms of a repository whose current state is
     /// `root` offer: existing names to pick, values to fill in.
     fn form_hints(&self, objects: &Objects, root: &Digest) -> FormHints {

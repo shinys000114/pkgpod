@@ -13,7 +13,10 @@
 //!   `SHA256SUMS`, where no file is: its files' sums, by their names in
 //!   it;
 //! - a file served with a download name of its own, and every version,
-//!   says it as `Content-Disposition: attachment`.
+//!   says it as `Content-Disposition: attachment`;
+//! - a file, and every version, is served with the metadata its upload
+//!   gave it ([`pkgpod_files::object_meta`]): its Content-Type,
+//!   Cache-Control and `X-Pkgpod-Meta-<key>` headers.
 //!
 //! A file at the path always comes first: these answer only what the
 //! tree does not hold.
@@ -23,7 +26,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_base::Digest;
 use pkgpod_engine::history::name_of;
@@ -272,18 +275,77 @@ async fn serve_version(app: &Arc<App>, r: &RepoInfo, fv: &FileVersion, req: Requ
     )
     .await;
     disposition(&mut resp, &fv.name);
+    object_headers(&mut resp, &fv.meta);
     resp
 }
 
-/// The download name of the file at `rel` (`meta` its entry's) as its
-/// answer's Content-Disposition, where it has one of its own.
-pub(crate) fn named_file(resp: &mut Response, rel: &str, meta: &Value) {
+/// What the entry of the file at `rel` (`meta`, its metadata) says of
+/// its answer: its download name as Content-Disposition, where it has
+/// one of its own, and its [`object_headers`].
+pub(crate) fn file_headers(resp: &mut Response, rel: &str, meta: &Value) {
     if let Some(n) = meta.get("name").and_then(Value::as_str)
         && !n.is_empty()
         && Some(n) != rel.rsplit('/').next()
     {
         disposition(resp, n);
     }
+    object_headers(resp, meta);
+}
+
+/// The prefix of the headers that say a file's own metadata.
+pub(crate) const META_HEADER: &str = "x-pkgpod-meta-";
+
+/// The metadata an upload gave a file (`meta`, its entry's) on its
+/// answer: its Content-Type and its `X-Pkgpod-Meta-<key>` headers on a
+/// 2xx, its Cache-Control on a 304 too (a cache takes the 304's in
+/// place of what it kept).
+fn object_headers(resp: &mut Response, meta: &Value) {
+    let st = resp.status();
+    if !st.is_success() && st != StatusCode::NOT_MODIFIED {
+        return;
+    }
+    let text = |k: &str| {
+        meta.get(k)
+            .and_then(Value::as_str)
+            .and_then(|v| HeaderValue::from_str(v).ok())
+    };
+    let h = resp.headers_mut();
+    if let Some(v) = text("cache_control") {
+        h.insert(header::CACHE_CONTROL, v);
+    }
+    if !st.is_success() {
+        return;
+    }
+    if let Some(v) = text("content_type") {
+        h.insert(header::CONTENT_TYPE, v);
+    }
+    for (k, v) in meta
+        .get("meta")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if let (Ok(n), Some(Ok(v))) = (
+            HeaderName::from_bytes(format!("{META_HEADER}{k}").as_bytes()),
+            v.as_str().map(HeaderValue::from_str),
+        ) {
+            h.insert(n, v);
+        }
+    }
+}
+
+/// A file's metadata as a listing shows it: its Content-Type and its
+/// own keys (`board=acme`).
+pub(crate) fn meta_line(meta: &Value) -> String {
+    pkgpod_files::meta_params(meta)
+        .into_iter()
+        .filter(|(k, _)| k != "cache_control")
+        .map(|(k, v)| match k.strip_prefix(pkgpod_files::META) {
+            Some(k) => format!("{k}={v}"),
+            None => v,
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// `Content-Disposition: attachment` with `name`, on a file's answer:
@@ -343,30 +405,72 @@ fn text(body: String, head: bool) -> Response {
     r
 }
 
-/// How many versions each file of directory `dir` of `r` has, by its
-/// name there (those with more than one): the listing's links.
-pub(crate) async fn counts(app: &Arc<App>, r: &RepoInfo, dir: &str) -> BTreeMap<String, i64> {
+/// What a directory's listing says of a file beside its name.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Note {
+    /// How many versions it has (linked where more than one).
+    pub(crate) versions: i64,
+    /// Its metadata ([`meta_line`]).
+    pub(crate) meta: String,
+}
+
+/// What the listing of directory `dir` (`t`) of `r` says beside its
+/// files' names, by their names: how many versions each has, and its
+/// metadata.
+pub(crate) async fn notes(
+    app: &Arc<App>,
+    r: &RepoInfo,
+    dir: &str,
+    t: &pkgpod_engine::tree::Tree,
+) -> BTreeMap<String, Note> {
     let (r2, d2) = (r.clone(), dir.to_string());
-    off(app, move |app| app.engine.history_counts(&r2, &d2))
+    let counts = off(app, move |app| app.engine.history_counts(&r2, &d2))
         .await
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut out: BTreeMap<String, Note> = counts
+        .into_iter()
+        .map(|(n, versions)| {
+            let note = Note {
+                versions,
+                ..Note::default()
+            };
+            (n, note)
+        })
+        .collect();
+    for (n, e) in t.iter() {
+        if let Entry::Blob { meta, .. } = e {
+            let line = meta_line(meta);
+            if !line.is_empty() {
+                out.entry(n.clone()).or_default().meta = line;
+            }
+        }
+    }
+    out
 }
 
 /// The page of the versions of the file at `rel`, newest first: each
 /// linked by its number, with its download name, date, size, when it
-/// came in and its sha256.
+/// came in, its metadata (as the upload parameters that gave it) and
+/// its sha256.
 fn versions_page(rel: &str, all: &[FileVersion], head: bool) -> Response {
     let file = rel.rsplit('/').next().unwrap_or(rel);
     let mut rows = String::new();
     for v in all {
         rows.push_str(&format!(
-            "<tr><td class=\"num\"><a href=\"?version={seq}\">{seq}</a></td><td><a href=\"?version={seq}\">{name}</a>{now}</td><td>{date}</td><td class=\"num\">{size}</td><td>{added}</td><td><code>{sha}</code></td></tr>\n",
+            "<tr><td class=\"num\"><a href=\"?version={seq}\">{seq}</a></td><td><a href=\"?version={seq}\">{name}</a>{now}</td><td>{date}</td><td class=\"num\">{size}</td><td>{added}</td><td>{meta}</td><td><code>{sha}</code></td></tr>\n",
             seq = v.seq,
             name = html(&v.name),
             now = if v.current { " <em>(current)</em>" } else { "" },
             date = html(&v.date),
             size = human(v.size),
             added = pkgpod_engine::history::day_of(v.added),
+            meta = html(
+                &pkgpod_files::meta_params(&v.meta)
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
             sha = v.sha256.hex(),
         ));
     }
@@ -386,7 +490,7 @@ a {{ color:var(--link); text-decoration:none; }} em, .meta {{ color:var(--muted)
 code {{ font:12px ui-monospace,SFMono-Regular,Menlo,monospace; overflow-wrap:anywhere; }}
 </style></head>
 <body><h1>{title}</h1><div class="meta">{n} version{s}, newest first · <a href="./">the directory</a></div>
-<table><thead><tr><th class="num">Version</th><th>Name</th><th>Date</th><th class="num">Size</th><th>Added</th><th>SHA-256</th></tr></thead>
+<table><thead><tr><th class="num">Version</th><th>Name</th><th>Date</th><th class="num">Size</th><th>Added</th><th>Metadata</th><th>SHA-256</th></tr></thead>
 <tbody>
 {rows}</tbody></table></body></html>
 "#,
@@ -441,7 +545,54 @@ mod tests {
         disposition(&mut r, "x");
         assert!(r.headers().get(header::CONTENT_DISPOSITION).is_none());
         let mut r = StatusCode::OK.into_response();
-        named_file(&mut r, "d/x.img", &serde_json::json!({"name": "x.img"}));
+        file_headers(&mut r, "d/x.img", &serde_json::json!({"name": "x.img"}));
         assert!(r.headers().get(header::CONTENT_DISPOSITION).is_none());
+    }
+
+    /// A file's metadata goes on its answers: all of it on a 2xx, its
+    /// Cache-Control alone on a 304, none on an error.
+    #[test]
+    fn meta_goes_on_a_file_s_answers() {
+        let meta = serde_json::json!({
+            "mtime": 1,
+            "content_type": "application/x-xz",
+            "cache_control": "max-age=60",
+            "meta": {"board": "acme-1", "os": "noble"},
+        });
+        let answer = |st: StatusCode| {
+            let mut r = st.into_response();
+            r.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            file_headers(&mut r, "d/hello.img.xz", &meta);
+            let h = r.headers().clone();
+            let get = |k: &str| h.get(k).map(|v| v.to_str().unwrap().to_string());
+            (
+                get("content-type"),
+                get("cache-control"),
+                get("x-pkgpod-meta-board"),
+                get("x-pkgpod-meta-os"),
+            )
+        };
+        let all = (
+            Some("application/x-xz".to_string()),
+            Some("max-age=60".to_string()),
+            Some("acme-1".to_string()),
+            Some("noble".to_string()),
+        );
+        assert_eq!(answer(StatusCode::OK), all);
+        assert_eq!(answer(StatusCode::PARTIAL_CONTENT), all);
+        assert_eq!(
+            answer(StatusCode::NOT_MODIFIED),
+            (None, Some("max-age=60".into()), None, None)
+        );
+        assert_eq!(
+            answer(StatusCode::INTERNAL_SERVER_ERROR),
+            (None, Some("no-cache".into()), None, None)
+        );
+        assert_eq!(
+            meta_line(&meta),
+            "application/x-xz · board=acme-1 · os=noble"
+        );
+        assert_eq!(meta_line(&serde_json::json!({"mtime": 1})), "");
     }
 }

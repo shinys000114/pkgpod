@@ -110,7 +110,8 @@ pub(crate) enum Cmd {
         /// Upload parameters (deb: dists=a,b component=main replace=true;
         /// path=README.md puts a file beside dists/ instead; files:
         /// path=dir/name, the file's own name its download name
-        /// where it differs, or name=...).
+        /// where it differs, or name=...; content_type=...,
+        /// cache_control=..., meta.<key>=... served with it).
         #[arg(long = "set", short = 's', value_name = "KEY=VALUE")]
         params: Vec<String>,
     },

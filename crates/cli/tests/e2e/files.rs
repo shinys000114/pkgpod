@@ -1427,3 +1427,169 @@ fn history_fold_dates_turns_dated_files_into_versions() {
     assert_eq!(get("hello-20261001.img").2, "image 20261001");
     assert_eq!(get("hello.img?version=4").2, "image 20270101");
 }
+
+/// An upload's content_type, cache_control and meta.<key> parameters
+/// stay with the file and each of its versions: served as its
+/// Content-Type, Cache-Control (on a 304 too, made private where the
+/// repository is) and X-Pkgpod-Meta-<key>, shown by the listing, the
+/// versions' page, the API, `pkgpod ls` and `pkgpod history`. What would
+/// not make a header, or says who may keep the file, is refused; the
+/// same content again changes nothing, its metadata neither.
+#[test]
+fn meta_uploads_keep_type_cache_and_keys_served_listed_and_versioned() {
+    let s = Server::start();
+    s.add_repo("storage files visibility=public file_history=monthly/=3");
+    let f = s.dir.path().join("hello-20261201.img.xz");
+    std::fs::write(&f, "image 20261201").unwrap();
+    let upload = |extra: &[&str]| {
+        let mut a = vec![
+            "upload",
+            "storage",
+            f.to_str().unwrap(),
+            "-s",
+            "path=monthly/acme/hello.img.xz",
+        ];
+        for x in extra {
+            a.extend(["-s", x]);
+        }
+        s.cli(&a)
+    };
+    upload(&[
+        "content_type=application/x-xz",
+        "cache_control=max-age=60",
+        "meta.board=acme-1",
+        "meta.OS=noble",
+    ])
+    .unwrap();
+    let url = s.url("/storage/monthly/acme/hello.img.xz");
+    let header = |h: &reqwest::header::HeaderMap, k: &str| {
+        h.get(k)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    let served = |h: &reqwest::header::HeaderMap| {
+        [
+            "content-type",
+            "cache-control",
+            "x-pkgpod-meta-board",
+            "x-pkgpod-meta-os",
+        ]
+        .map(|k| header(h, k))
+    };
+    let first = ["application/x-xz", "max-age=60", "acme-1", "noble"].map(String::from);
+    for (m, h) in [
+        (reqwest::Method::GET, vec![]),
+        (reqwest::Method::HEAD, vec![]),
+        (reqwest::Method::GET, vec![("range", "bytes=6-")]),
+    ] {
+        let (st, hs, _) = fetch(m.clone(), &url, &h);
+        assert!(matches!(st, 200 | 206), "{m} {h:?}: {st}");
+        assert_eq!(served(&hs), first, "{m} {h:?}");
+    }
+    let etag = format!("\"{}\"", sha("image 20261201"));
+    let (st, hs, _) = fetch(reqwest::Method::GET, &url, &[("if-none-match", &etag)]);
+    assert_eq!(st, 304);
+    assert_eq!(header(&hs, "cache-control"), "max-age=60");
+    assert_eq!(header(&hs, "x-pkgpod-meta-board"), "");
+
+    // Bad metadata is refused, and changes nothing.
+    for bad in [
+        "content_type=xz",
+        "cache_control=public, max-age=60",
+        "cache_control=x-mine",
+        "meta.a_b=1",
+        "meta.board=a\u{7f}b",
+    ] {
+        let e = upload(&[bad]).unwrap_err();
+        assert!(e.contains("monthly/acme/hello.img.xz"), "{bad}: {e}");
+    }
+    // The same content again, with other metadata: unchanged.
+    let out = upload(&["content_type=text/plain"]).unwrap();
+    assert!(out.contains("unchanged"), "{out}");
+    assert_eq!(served(&fetch(reqwest::Method::GET, &url, &[]).1), first);
+
+    // A PUT of new content with its own: the version before keeps its.
+    let tok = s.mktoken("ci --repos storage --write");
+    let (st, body) = put_with(
+        &format!("{url}?content_type=text/plain;%20charset=utf-8&meta.board=acme-2"),
+        ("token", &tok),
+        "image 20270101",
+    );
+    assert_eq!(st, 201, "{body}");
+    let (_, hs, body) = fetch(reqwest::Method::GET, &url, &[]);
+    assert_eq!(body, "image 20270101");
+    assert_eq!(
+        served(&hs),
+        ["text/plain; charset=utf-8", "no-cache", "acme-2", ""].map(String::from)
+    );
+    let (_, hs, body) = fetch(reqwest::Method::GET, &format!("{url}?version=1"), &[]);
+    assert_eq!(body, "image 20261201");
+    assert_eq!(served(&hs), first);
+    let (_, hs, _) = fetch(
+        reqwest::Method::GET,
+        &s.url("/storage/monthly/acme/hello-20261201.img.xz"),
+        &[],
+    );
+    assert_eq!(served(&hs), first);
+
+    // Shown: the listing, the versions' page, the API, ls and history.
+    let (_, _, list) = fetch(reqwest::Method::GET, &s.url("/storage/monthly/acme/"), &[]);
+    assert!(
+        list.contains("<span class=\"tag\">text/plain; charset=utf-8 · board=acme-2</span>"),
+        "{list}"
+    );
+    let (_, _, page) = fetch(reqwest::Method::GET, &format!("{url}?versions"), &[]);
+    assert!(
+        page.contains(
+            "content_type=application/x-xz cache_control=max-age=60 meta.board=acme-1 meta.os=noble"
+        ),
+        "{page}"
+    );
+    let tree = s.json(&["ls", "storage", "monthly/acme"]);
+    assert_eq!(
+        tree["entries"][0]["meta"]["meta"],
+        json!({"board": "acme-2"}),
+        "{tree}"
+    );
+    let out = s.cli(&["ls", "storage", "monthly/acme"]).unwrap();
+    assert!(
+        out.contains("content_type=text/plain; charset=utf-8 meta.board=acme-2"),
+        "{out}"
+    );
+    let h = s.json(&["history", "storage", "monthly/acme/hello.img.xz"]);
+    assert_eq!(
+        h["versions"][1]["meta"]["content_type"], "application/x-xz",
+        "{h}"
+    );
+    assert_eq!(h["versions"][1]["meta"]["meta"]["os"], "noble", "{h}");
+    let out = s
+        .cli(&["history", "storage", "monthly/acme/hello.img.xz"])
+        .unwrap();
+    assert!(out.contains("meta.os=noble"), "{out}");
+
+    // In a private repository, its Cache-Control is kept from shared
+    // caches.
+    s.add_repo("hidden files");
+    let (st, body) = put_with(
+        &s.url("/hidden/hello.txt?cache_control=max-age=60,immutable"),
+        ("token", &s.mktoken("ci2 --repos hidden --write")),
+        "hello",
+    );
+    assert_eq!(st, 201, "{body}");
+    let r = send_as(
+        reqwest::Method::GET,
+        &s.url("/hidden/hello.txt"),
+        Who::Bearer(&tok_for(&s, "hidden")),
+        "",
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.h("cache-control").as_deref(),
+        Some("private, max-age=60, immutable")
+    );
+}
+
+/// A token that reads `repo`.
+fn tok_for(s: &Server, repo: &str) -> String {
+    s.mktoken(&format!("reader-{repo} --repos {repo}"))
+}

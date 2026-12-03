@@ -1445,13 +1445,13 @@ async fn get(
                 })
                 .collect();
             let notes = tree_notes(&s.repo, &t).await;
-            // Files with versions link their page.
-            let counts = if files {
-                history::counts(app, &s.repo, &rel_s).await
+            // Files with versions link their page; their metadata.
+            let files_notes = if files {
+                history::notes(app, &s.repo, &rel_s, &t).await
             } else {
                 Default::default()
             };
-            listing_counted(raw_path, entries, &query, head, &notes, None, &counts)
+            listing_counted(raw_path, entries, &query, head, &notes, None, &files_notes)
         }
         Entry::Blob { sha256, meta, .. } => {
             let mtime = meta.get("mtime").and_then(Value::as_i64);
@@ -1470,7 +1470,7 @@ async fn get(
             let class = tree_class(&s.repo.format, &rel_s, true);
             let mut r = serve_tagged(&file, &etag, &rel_s, mtime, class, req).await;
             if files {
-                history::named_file(&mut r, &rel_s, &meta);
+                history::file_headers(&mut r, &rel_s, &meta);
             }
             app.stats
                 .file(app, counts, &r, &s.repo, &rel_s, Some(&sha256));
@@ -2408,8 +2408,8 @@ pub(crate) fn listing(
     listing_counted(path, entries, query, head, notes, incomplete, &none)
 }
 
-/// [`listing`], a file of `versions` (by its name, how many versions it
-/// has) linked to its versions' page.
+/// [`listing`], what `files` says of a file (by its name) beside it: a
+/// link to its versions' page, its metadata.
 pub(crate) fn listing_counted(
     path: &str,
     mut entries: Vec<ListEntry>,
@@ -2417,7 +2417,7 @@ pub(crate) fn listing_counted(
     head: bool,
     notes: &crate::ops::notes::Notes,
     incomplete: Option<&str>,
-    versions: &std::collections::BTreeMap<String, i64>,
+    files: &std::collections::BTreeMap<String, history::Note>,
 ) -> Response {
     entries.retain(|e| e.dir || !notes.shown(&e.name));
     let q = |k: &str| {
@@ -2433,7 +2433,7 @@ pub(crate) fn listing_counted(
         },
         q("order") == Some("desc"),
     );
-    let page = listing_html_counted(path, entries, sort, notes, incomplete, versions);
+    let page = listing_html_counted(path, entries, sort, notes, incomplete, files);
     let len = page.len();
     let mut r = (
         [
@@ -2549,7 +2549,7 @@ fn listing_html_counted(
     (key, desc): (&str, bool),
     notes: &crate::ops::notes::Notes,
     incomplete: Option<&str>,
-    versions: &std::collections::BTreeMap<String, i64>,
+    file_notes: &std::collections::BTreeMap<String, history::Note>,
 ) -> String {
     #[cfg(test)]
     LISTINGS_MADE.with(|n| n.set(n.get() + 1));
@@ -2596,13 +2596,19 @@ fn listing_html_counted(
             .and_then(|m| jiff::Timestamp::try_from(m).ok())
             .map(|t| t.strftime("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default();
-        let kept = match versions.get(&e.name) {
-            Some(n) if !e.dir => format!(
-                " <a class=\"ver\" href=\"{}\">{n} versions</a>",
-                html(&history::versions_href(&e.name))
-            ),
-            _ => String::new(),
-        };
+        let mut kept = String::new();
+        if let Some(n) = file_notes.get(&e.name).filter(|_| !e.dir) {
+            if n.versions > 1 {
+                kept.push_str(&format!(
+                    " <a class=\"ver\" href=\"{}\">{} versions</a>",
+                    html(&history::versions_href(&e.name)),
+                    n.versions
+                ));
+            }
+            if !n.meta.is_empty() {
+                kept.push_str(&format!(" <span class=\"tag\">{}</span>", html(&n.meta)));
+            }
+        }
         rows.push_str(&format!(
             "<tr><td><a href=\"{}\">{}{}</a>{kept}</td><td class=\"num\">{}</td><td>{}</td></tr>\n",
             html(&href),
@@ -2636,6 +2642,7 @@ th, td {{ text-align:left; padding:.45rem .6rem; border-bottom:1px solid var(--l
 .list td a {{ color:var(--link); text-decoration:none; overflow-wrap:anywhere; }} .list td a:hover {{ text-decoration:underline; }}
 .num {{ text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }}
 .list td a.ver {{ color:var(--muted); font-size:12px; margin-left:.4rem; white-space:nowrap; }}
+.list td .tag {{ color:var(--muted); font-size:12px; margin-left:.4rem; overflow-wrap:anywhere; }}
 .list td:last-child {{ white-space:nowrap; color:var(--muted); font-variant-numeric:tabular-nums; }}
 @media (max-width:640px) {{ .list td:last-child, .list th:last-child {{ display:none; }} header, main {{ padding-left:1rem; padding-right:1rem; }} }}
 .note {{ max-width:56rem; overflow-wrap:anywhere; }}
