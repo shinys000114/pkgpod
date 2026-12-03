@@ -884,8 +884,12 @@ authentication (user name `token`; your own user name and `__token__`
 work too) or as `Authorization: Bearer <token>`. The
 console's How to use tab makes a token for one repository and puts it
 in the commands it shows. A token cannot make a token that may do more
-than itself. A token of role admin follows its user: made a server
-admin, the user's admin tokens act as one; no longer one, they do not.
+than itself. A user made a server admin loses its tokens of role admin
+that name no repository, in the same change (the audit row and `pkgpod
+user set` say how many): made as a repository admin's, they would act
+as a server admin's, which nobody chose. The user makes a new one with
+`pkgpod login --admin`. A user no longer a server admin keeps its
+tokens, which then do what it may.
 
 A password change ends the user's console sessions. Changed by the
 user (`pkgpod user passwd`, the console's Account page), it keeps the

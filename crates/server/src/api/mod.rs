@@ -2265,10 +2265,25 @@ pub(crate) async fn user_patch(
         if let Some(p) = &req.password {
             gone = app.auth.set_password(&user, p, !req.keep_tokens)?;
         }
-        let u = app.auth.set_flags(&user, req.admin, req.disabled)?;
-        app.auth
-            .audit(c.name(), "user change", &user, &tokens_gone(gone));
-        Ok(Json(json!(u)))
+        // Made a server admin: its admin tokens that name no repository
+        // go ([`crate::auth::Auth::set_flags`]).
+        let (u, admin_gone) = app.auth.set_flags(&user, req.admin, req.disabled)?;
+        let mut detail = tokens_gone(gone);
+        if admin_gone > 0 {
+            let s = if admin_gone == 1 { "" } else { "s" };
+            let made = format!(
+                "made a server admin: {admin_gone} admin token{s} naming no repository deleted"
+            );
+            detail = if detail.is_empty() {
+                made
+            } else {
+                format!("{detail}; {made}")
+            };
+        }
+        app.auth.audit(c.name(), "user change", &user, &detail);
+        let mut v = json!(u);
+        v["tokens_deleted"] = json!(gone + admin_gone);
+        Ok(Json(v))
     })
     .await
 }

@@ -1883,6 +1883,55 @@ fn tokens_repo_admin_token_changes_its_user_s_repository() {
     }
 }
 
+/// A user made a server admin loses its tokens of role admin that name
+/// no repository (made as a repository admin's, they would act as a
+/// server admin's): `user set --admin true` says how many went, as the
+/// API's reply and the audit row do; its other tokens stay. A new
+/// `login --admin` acts as a server admin. Made one again, nothing
+/// goes; made one after being none, the admin tokens of then go.
+#[test]
+fn tokens_admin_ones_go_when_their_user_is_made_a_server_admin() {
+    let s = tokens_repo_admin_server();
+    let login = tokens_login(&s, "dev", &["--admin"]).unwrap();
+    let made = admin_token_of(&s, "dev", "dev-password");
+    let dev = As::User("dev", "dev-password");
+    let body = json!({"name": "p", "repos": ["ppa"], "role": "admin"});
+    let (st, v, _) = call(&s, Method::POST, "/api/v1/tokens", dev, body);
+    assert_eq!(st, 201, "{v}");
+    let scoped = v["token"].as_str().unwrap().to_string();
+    let write = token_of(&s, "dev", "dev-password");
+    let out = cli_ok(&s, "user set dev --admin true");
+    let said = "2 admin token(s) of dev deleted: made before it was a server admin";
+    assert!(out.contains(said), "{out}");
+    assert!(out.contains("pkgpod login --admin"), "{out}");
+    assert!(!tokens_work(&s, &login) && !tokens_work(&s, &made));
+    assert!(tokens_work(&s, &scoped) && tokens_work(&s, &write));
+    let rows = audited_rows(&s, "dev", "user change");
+    let row = "made a server admin: 2 admin tokens naming no repository deleted";
+    assert_eq!(rows, [row]);
+    // A new one is a server admin's.
+    let again = tokens_login(&s, "dev", &["--admin"]).unwrap();
+    let users = |t: &str| call(&s, Method::GET, "/api/v1/users", As::Token(t), Value::Null).0;
+    assert_eq!(users(&again), 200);
+    // Made one again: nothing goes. No longer one, then one again: the
+    // admin token of then goes, the API's reply says how many.
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
+    let patch = |admin_flag: bool| {
+        let body = json!({ "admin": admin_flag });
+        let (st, v, _) = call(&s, Method::PATCH, "/api/v1/users/dev", admin, body);
+        assert_eq!(st, 200, "{v}");
+        (v["admin"].clone(), v["tokens_deleted"].clone())
+    };
+    assert_eq!(patch(true), (json!(true), json!(0)));
+    assert_eq!(users(&again), 200);
+    assert_eq!(patch(false), (json!(false), json!(0)));
+    assert_eq!(users(&again), 403);
+    assert_eq!(patch(true), (json!(true), json!(1)));
+    assert!(!tokens_work(&s, &again));
+    assert!(tokens_work(&s, &scoped) && tokens_work(&s, &write));
+}
+
 /// A token of role admin of a user who is no server admin gives what
 /// the user holds and nothing more: refused at a server admin's calls
 /// (users, server settings, storages, a grant on `*`, a new repository,

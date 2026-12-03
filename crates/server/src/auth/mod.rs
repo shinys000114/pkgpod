@@ -598,19 +598,29 @@ impl Auth {
     }
 
     /// Changes the admin and disabled flags; the last enabled admin stays.
+    /// A user made a server admin loses its tokens of role admin that
+    /// name no repository, in the same transaction: made as a
+    /// repository admin's, they would act as a server admin's from now
+    /// on, which nobody chose ([`Caller::is_admin`]); the user makes a
+    /// new one (`pkgpod login --admin`). The user as changed, and how
+    /// many tokens went.
     pub fn set_flags(
         &self,
         name: &str,
         admin: Option<bool>,
         disabled: Option<bool>,
-    ) -> Result<User> {
+    ) -> Result<(User, usize)> {
         let u = self.user(name)?;
         let admin = admin.unwrap_or(u.admin);
         let disabled = disabled.unwrap_or(u.disabled);
         if u.admin && !u.disabled && (!admin || disabled) {
             self.keep_an_admin(&u)?;
         }
-        self.db.write(|tx| {
+        let gone = self.db.write(|tx| {
+            // Read again here: a promotion is counted once.
+            let was: bool = tx.query_row("SELECT admin FROM users WHERE id = ?1", [u.id], |r| {
+                r.get(0)
+            })?;
             tx.execute(
                 "UPDATE users SET admin = ?1, disabled = ?2 WHERE id = ?3",
                 params![admin, disabled, u.id],
@@ -618,9 +628,15 @@ impl Auth {
             if disabled {
                 tx.execute("DELETE FROM sessions WHERE user = ?1", [u.id])?;
             }
-            Ok::<_, rusqlite::Error>(())
+            if admin && !was {
+                return tx.execute(
+                    "DELETE FROM tokens WHERE user = ?1 AND role = 'admin' AND repos = '[]'",
+                    [u.id],
+                );
+            }
+            Ok::<_, rusqlite::Error>(0)
         })?;
-        self.user(name)
+        Ok((self.user(name)?, gone))
     }
 
     fn keep_an_admin(&self, u: &User) -> Result<()> {
@@ -2431,6 +2447,45 @@ mod tests {
             })
             .unwrap();
         assert!(well_formed(&p), "{p}");
+    }
+
+    /// A user made a server admin loses its tokens of role admin that
+    /// name no repository, of every kind, and keeps the others; made one
+    /// again, or no longer one, nothing goes.
+    #[test]
+    fn tokens_admin_naming_no_repository_go_with_a_promotion() {
+        let (_d, a) = auth();
+        a.create_user("root", "password1", true).unwrap();
+        a.create_user("dev", "password2", false).unwrap();
+        repo(&a, "ppa");
+        let mk = |name: &str, repos: &[String], role: Role, kind: TokenKind| {
+            a.create_token("dev", name, repos, role, None, kind)
+                .unwrap()
+                .0
+        };
+        let ppa = vec!["ppa".to_string()];
+        let gone = [
+            mk("a", &[], Role::Admin, TokenKind::User),
+            mk("l", &[], Role::Admin, TokenKind::Login),
+        ];
+        let kept = [
+            mk("p", &ppa, Role::Admin, TokenKind::User),
+            mk("w", &[], Role::Write, TokenKind::Login),
+            mk("r", &[], Role::Read, TokenKind::User),
+        ];
+        let (u, n) = a.set_flags("dev", Some(true), None).unwrap();
+        assert!(u.admin);
+        assert_eq!(n, 2);
+        assert!(gone.iter().all(|t| a.token(t).is_none()));
+        assert!(kept.iter().all(|t| a.token(t).is_some()));
+        // One made now is a server admin's, and stays.
+        let now = mk("b", &[], Role::Admin, TokenKind::User);
+        assert!(a.token(&now).unwrap().is_admin());
+        assert_eq!(a.set_flags("dev", Some(true), None).unwrap().1, 0);
+        assert_eq!(a.set_flags("dev", None, Some(false)).unwrap().1, 0);
+        assert_eq!(a.set_flags("dev", Some(false), None).unwrap().1, 0);
+        assert!(!a.token(&now).unwrap().is_admin());
+        assert!(a.token(&now).is_some());
     }
 
     #[test]

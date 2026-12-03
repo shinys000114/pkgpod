@@ -703,6 +703,25 @@ fn schemas() -> Value {
             ),
         ),
         (
+            "UserChanged",
+            object(
+                "",
+                vec![
+                    ("name", string()),
+                    ("admin", boolean()),
+                    ("disabled", boolean()),
+                    ("created", integer()),
+                    (
+                        "tokens_deleted",
+                        text_int(
+                            "How many of the user's tokens the change deleted: all of them with a new password (unless keep_tokens); made a server admin, those of role admin that name no repository.",
+                        ),
+                    ),
+                ],
+                &["name", "admin", "disabled", "created", "tokens_deleted"],
+            ),
+        ),
+        (
             "Me",
             object(
                 "",
@@ -2060,9 +2079,9 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/users", "user_create", "Create {name, password, admin?} (server admin).")
             .body("UserCreate")
             .reply(201, "The new user.", sref("User")),
-        op("patch", "/api/v1/users/{user}", "user_patch", "Change {password?, admin?, disabled?, keep_tokens?} (server admin). A new password ends the user's console sessions and deletes its tokens unless keep_tokens.")
+        op("patch", "/api/v1/users/{user}", "user_patch", "Change {password?, admin?, disabled?, keep_tokens?} (server admin). A new password ends the user's console sessions and deletes its tokens unless keep_tokens. A user made a server admin loses its tokens of role admin that name no repository (made as a repository admin's, they would act as a server admin's): it makes a new one (pkgpod login --admin).")
             .body("UserPatch")
-            .reply(200, "The user as changed.", sref("User")),
+            .reply(200, "The user as changed, and how many of its tokens went.", sref("UserChanged")),
         op("delete", "/api/v1/users/{user}", "user_delete", "Delete a user (server admin).")
             .empty(204, "Deleted."),
         op("delete", "/api/v1/users/{user}/locks", "user_unlock", "Lift the user's login locks, from every address, and clear its counts of failed logins (server admin). Password logins are locked for 15 minutes after more than ten failures in a row (429 with Retry-After).")

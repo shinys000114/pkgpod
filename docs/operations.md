@@ -1339,9 +1339,13 @@ older shape fails its checksum. Log in again, or make it anew.
   of its role and its user's: a repository's admin changes its settings
   and grants with a token of role admin, not with one that writes, and
   only a server admin's of role admin naming no repository acts as a
-  server admin. Such a token follows its user: made a server admin, a
-  user's admin tokens act as one; no longer one, they do not. It is
-  printed once. Give CI and clients tokens limited to what they need:
+  server admin. Made a server admin, a user loses its tokens of role
+  admin that name no repository (made as a repository admin's, they
+  would act as a server admin's, which nobody chose): `pkgpod user set
+  --admin true` says how many went, and the user makes a new one
+  (`pkgpod login --admin`). No longer a server admin, its tokens stay
+  and act as it now may. A token is printed once. Give CI and clients
+  tokens limited to what they need:
 
   ```sh
   pkgpod token create ci-ppa --repos ppa --write --expires-days 90
