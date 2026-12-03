@@ -204,7 +204,10 @@ fn bare(status: StatusCode, headers: HeaderMap, path: &str) -> UpResponse {
 }
 
 /// A registry's answer as the coordinator reads it: a manifest's media
-/// type without its parameters.
+/// type without its parameters. Where its body is cut off, the error
+/// says where it was answered from (the origin after the redirects
+/// followed, a blob's CDN; no path, which may be signed) and what came
+/// under the error (a reset, a timeout).
 fn answer(resp: reqwest::Response, path: &str) -> UpResponse {
     let status = resp.status();
     let mut headers = resp.headers().clone();
@@ -214,9 +217,12 @@ fn answer(resp: reqwest::Response, path: &str) -> UpResponse {
     {
         headers.insert(header::CONTENT_TYPE, v);
     }
+    let from = resp.url().origin().ascii_serialization();
     let body = resp
         .bytes_stream()
-        .map(|c| c.map_err(|e| UpError::Cut(e.to_string())))
+        .map(move |c| {
+            c.map_err(|e| UpError::Cut(format!("from {from}: {}", crate::fetch::words(e))))
+        })
         .boxed();
     UpResponse {
         status,

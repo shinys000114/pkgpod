@@ -365,11 +365,13 @@ async fn fly(inner: &Arc<Inner>, flight: &Flight, ask: &Ask) -> End {
         if next {
             inner.rest(key, name, origin_of(name, from), &f);
         }
-        failed.push((name, kind, why));
         if !(next || name.is_some()) || i + 1 == sources.len() {
+            failed.push((name, kind, why));
             break;
         }
-        flight.retry(f);
+        // Its followers are told which source failed them.
+        flight.retry(Fault::Upstream(kind, of_source(name, &why)));
+        failed.push((name, kind, why));
     }
     // The upstream's kind of failure, where it was asked.
     let kind = failed

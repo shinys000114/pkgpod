@@ -189,6 +189,13 @@ pub trait Host: pkgpod_proto::host::Host {
     /// operator, once a while for each proxy and kind: its client is
     /// told only that it could not be asked.
     fn upstream_failed(&self, repo: &str, kind: Failure, why: &str);
+    /// Logs that proxy `repo`'s answer of a blob it sent as it came
+    /// from its upstream ended before its end, as `why` says (which
+    /// names the upstream, and may name its address): each time, as
+    /// its client is cut off with no word of why; one whose client left
+    /// (`left`) less loudly, once a while for each proxy, as any caller
+    /// can leave as often as it likes.
+    fn answer_cut(&self, repo: &str, why: &str, left: bool);
     /// Proxy `repo`'s upstream as it is now: the generation of it, what
     /// asks it (its registry, as the proxy is logged in there), and its
     /// fallbacks' registries, in order, which a blob or a manifest by

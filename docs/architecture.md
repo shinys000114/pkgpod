@@ -603,12 +603,18 @@ registry's port): a manifest by tag is a document, kept with the
 manifest at its digest in one commit; a manifest by digest and a blob
 are files, checked against their digest as they arrive; a blob not
 kept is streamed to its requests, and a HEAD of one is asked upstream
-as a HEAD and kept nowhere. Its upstream is the coordinator's
-`From::Via` port (`protocols/oci/upstream.rs`): pkgpod-mirror's async
-registry client on an Egress client at the reach of who set the
-address, logged in with the proxy's upstream secret, one for each
-proxy as its upstream generation, secret and the Egress's settings
-are, so a Bearer token (kept by realm and scope, for the 256 image
+as a HEAD and kept nowhere. A blob's answer streamed so that ends
+before its end (its fetch failed, what came could not be read, its
+length not reached) is logged as a warning each time, as its client
+is told nothing: the proxy, the path and its upstream, how far it came
+and why, with where the bytes came from after the redirects (an
+origin, never a CDN's signed path); one whose client left, as info,
+once a minute for each proxy (`Host::answer_cut`). Its upstream is the
+coordinator's `From::Via` port (`protocols/oci/upstream.rs`):
+pkgpod-mirror's async registry client on an Egress client at the
+reach of who set the address, logged in with the proxy's upstream
+secret, one for each proxy as its upstream generation, secret and the
+Egress's settings are, so a Bearer token (kept by realm and scope, for the 256 image
 names asked last) never goes to another upstream. A Basic secret goes to a token realm only of the registry's
 own registrable domain (`pkgpod_mirror::oci::realm_takes_credentials`,
 by the public suffix list compiled in, crate `psl`), never from https

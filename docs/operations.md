@@ -2070,6 +2070,19 @@ allowed (`ignore_missing`) and the mirror syncs again. With the CLI,
 `pkgpod repo set <mirror> ignore_missing=<path>,<path>` sets the whole
 list: name the files allowed before too.
 
+**A pull through an OCI proxy fails with EOF.** A blob the proxy does
+not keep yet is sent to the client as it comes from the upstream. When
+the upstream's answer breaks off (or the blob turns out not of its
+digest), the client's answer is cut too, nothing is kept, and the next
+pull fetches it again; the server logs a warning, `<proxy>: GET
+<image>/blobs/<digest> from <upstream>: the answer ended after N of M
+bytes: <why>`, where `why` names where the bytes came from (a
+registry's CDN, after its redirect) and the error. `... the client left
+after N of M bytes` (info, at most one a minute for each proxy) is the
+client, or a proxy between it and the server (Caddy, Cloudflare),
+closing the connection: look there. With neither line, the server
+sent that answer whole.
+
 **Badges do not load.** The badges card shows the images from the
 repository's first address, or, without one, from the host the console
 was reached at with the first serving listener's port. When that does

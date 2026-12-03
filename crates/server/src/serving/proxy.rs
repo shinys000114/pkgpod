@@ -299,15 +299,18 @@ pub(crate) fn once_a_while(marks: &Mutex<HashMap<String, i64>>, name: &str, now:
 /// Of one kind of failure of one proxy: until when the next is not
 /// logged, and how many were not since the last that was.
 #[derive(Default)]
-struct Told {
+pub(crate) struct Told {
     until: i64,
     untold: u64,
 }
 
+/// What kinds of lines of which proxies were logged a moment ago.
+pub(crate) type Marks = Mutex<HashMap<(String, Failure), Told>>;
+
 /// What kinds of failure of which proxies were logged a moment ago
 /// (see [`log_failed`]).
-fn failing() -> &'static Mutex<HashMap<(String, Failure), Told>> {
-    static F: OnceLock<Mutex<HashMap<(String, Failure), Told>>> = OnceLock::new();
+fn failing() -> &'static Marks {
+    static F: OnceLock<Marks> = OnceLock::new();
     F.get_or_init(Default::default)
 }
 
@@ -317,12 +320,7 @@ fn failing() -> &'static Mutex<HashMap<(String, Failure), Told>> {
 /// period counted from the one logged: one not logged does not put the
 /// next off, so a failure that goes on is told again each period, and
 /// one of another kind at once.
-fn tell(
-    marks: &Mutex<HashMap<(String, Failure), Told>>,
-    repo: &str,
-    kind: Failure,
-    now: i64,
-) -> Option<u64> {
+pub(crate) fn tell(marks: &Marks, repo: &str, kind: Failure, now: i64) -> Option<u64> {
     let mut m = marks.lock().unwrap_or_else(|e| e.into_inner());
     // Over, and nothing left to tell: as if never logged. A count not
     // told yet stays, for the next line of its kind.

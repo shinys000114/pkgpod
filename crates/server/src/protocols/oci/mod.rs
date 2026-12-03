@@ -621,6 +621,277 @@ mod tests {
         got
     }
 
+    /// The server's log lines of every level, as [`Warned`] keeps its
+    /// warnings: each line's level and words.
+    ///
+    /// [`Warned`]: crate::serving::proxy::tests::Warned
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl Logged {
+        /// Keeps the lines logged on this thread while the guard lives.
+        fn on(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt;
+            // Its subscriber kept for good, as Warned's is.
+            let _ = crate::serving::proxy::tests::Warned::default();
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        /// The lines that start with `prefix`.
+        fn of(&self, prefix: &str) -> Vec<(tracing::Level, String)> {
+            let all = self.0.lock().unwrap();
+            all.iter()
+                .filter(|l| l.1.starts_with(prefix))
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+            }
+            let mut m = Message(String::new());
+            e.record(&mut m);
+            self.0.lock().unwrap().push((*e.metadata().level(), m.0));
+        }
+    }
+
+    /// A stand-in registry whose blobs of image `x/app` `blob` answers,
+    /// its whole reply from the status line on; nothing else is there.
+    fn blob_stub(blob: impl Fn(&mut std::net::TcpStream) + Send + Sync + 'static) -> String {
+        use crate::serving::proxy::tests::{reply, stub};
+        let up = stub(move |_, path, c| {
+            if path.starts_with("/v2/x/app/blobs/") {
+                blob(c);
+            } else {
+                reply(c, "404 Not Found", b"");
+            }
+        });
+        format!("{up}x")
+    }
+
+    /// What a client of proxy `r` reads of a GET of `/v2/<r>/<rest>`:
+    /// the status, the length the answer says, the bytes it had, and
+    /// whether the body ended in an error.
+    async fn read_all(
+        app: &Arc<crate::App>,
+        r: &RepoInfo,
+        rest: &str,
+    ) -> (u16, Option<String>, Vec<u8>, bool) {
+        use futures_util::StreamExt;
+        let resp = send(app, r, http::Method::GET, rest).await;
+        let st = resp.status().as_u16();
+        let len = resp
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .map(|v| v.to_str().unwrap().to_string());
+        let mut body = axum::body::Body::new(resp.into_body()).into_data_stream();
+        let mut got = Vec::new();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while let Some(c) = body.next().await {
+                match c {
+                    Ok(c) => got.extend_from_slice(&c),
+                    Err(_) => return true,
+                }
+            }
+            false
+        });
+        let broke = read.await.expect("the body ends");
+        (st, len, got, broke)
+    }
+
+    /// A layer of 256 KiB, and its digest.
+    fn layer() -> (Vec<u8>, String) {
+        let layer: Vec<u8> = (0..(256u32 << 10)).map(|i| (i % 251) as u8).collect();
+        let d = digest(&layer);
+        (layer, d)
+    }
+
+    /// A blob its upstream cuts off (the connection closed short of the
+    /// length it said) cuts its client's answer off before its end, and
+    /// the server's log says so each time: the proxy, what was asked of
+    /// which upstream, how far it came, and why, with where the bytes
+    /// came from. Nothing is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oci_fetch_a_blob_its_upstream_cuts_off_is_logged() {
+        use crate::serving::proxy::tests::app;
+        use std::io::Write;
+        let log = Logged::default();
+        let _on = log.on();
+        let (_d, app) = app();
+        let (body, d) = layer();
+        let n = body.len();
+        let up = blob_stub(move |c| {
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = c.write_all(&body[..n / 2]);
+        });
+        let r = oci_proxy(&app, "ocut", &up);
+        let p = format!("app/blobs/{d}");
+        let (st, len, got, broke) = read_all(&app, &r, &p).await;
+        assert_eq!((st, len), (200, Some(n.to_string())));
+        assert!(
+            broke && got.len() <= n / 2,
+            "{} bytes, cut: {broke}",
+            got.len()
+        );
+        let lines = log.of("ocut: ");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let (level, line) = &lines[0];
+        assert_eq!(*level, tracing::Level::WARN);
+        let origin = up.trim_end_matches("/x");
+        let want = format!(
+            "ocut: GET {p} from {up}: the answer ended after {} of {n} bytes: {p}: from {origin}: ",
+            got.len()
+        );
+        assert!(line.starts_with(&want), "{line}");
+        assert_eq!(kept(&app, &r, &p).await, None);
+    }
+
+    /// A blob sent chunked, with no length, and cut off before its last
+    /// chunk: its client's answer, of no length either, ends in an
+    /// error, and the log says how far it came.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oci_fetch_a_chunked_blob_cut_off_is_logged() {
+        use crate::serving::proxy::tests::app;
+        use std::io::Write;
+        let log = Logged::default();
+        let _on = log.on();
+        let (_d, app) = app();
+        let (body, d) = layer();
+        let up = blob_stub(move |c| {
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            for piece in body[..body.len() / 2].chunks(32 << 10) {
+                let _ = write!(c, "{:x}\r\n", piece.len());
+                let _ = c.write_all(piece);
+                let _ = write!(c, "\r\n");
+            }
+        });
+        let r = oci_proxy(&app, "ochunk", &up);
+        let p = format!("app/blobs/{d}");
+        let (st, len, got, broke) = read_all(&app, &r, &p).await;
+        assert_eq!((st, len), (200, None));
+        assert!(broke, "{} bytes", got.len());
+        let lines = log.of("ochunk: ");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let want = format!(
+            "ochunk: GET {p} from {up}: the answer ended after {} bytes: {p}: ",
+            got.len()
+        );
+        assert_eq!(lines[0].0, tracing::Level::WARN);
+        assert!(lines[0].1.starts_with(&want), "{}", lines[0].1);
+        assert_eq!(kept(&app, &r, &p).await, None);
+    }
+
+    /// A registry that sends its blobs from a CDN (a redirect to another
+    /// origin), slowly and chunked with no length: the client has the
+    /// whole blob, of no length said, and nothing is logged; it is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oci_fetch_a_blob_from_a_slow_chunked_cdn_is_whole() {
+        use crate::serving::proxy::tests::{app, reply, stub};
+        use std::io::Write;
+        let log = Logged::default();
+        let _on = log.on();
+        let (_d, app) = app();
+        let (body, d) = layer();
+        let cdn = stub(move |_, path, c| {
+            if path != "/cdn/blob" {
+                return reply(c, "404 Not Found", b"");
+            }
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            for piece in body.chunks(16 << 10) {
+                let _ = write!(c, "{:x}\r\n", piece.len());
+                let _ = c.write_all(piece);
+                let _ = write!(c, "\r\n");
+                let _ = c.flush();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            let _ = write!(c, "0\r\n\r\n");
+        });
+        let up = blob_stub(move |c| {
+            let to = format!("307 Temporary Redirect\r\nLocation: {cdn}cdn/blob");
+            reply(c, &to, b"");
+        });
+        let r = oci_proxy(&app, "ocdn", &up);
+        let p = format!("app/blobs/{d}");
+        let (whole, _) = layer();
+        let (st, len, got, broke) = read_all(&app, &r, &p).await;
+        assert_eq!((st, len, broke), (200, None, false));
+        assert!(got == whole, "{} bytes", got.len());
+        assert_eq!(log.of("ocdn: "), []);
+        assert_eq!(kept(&app, &r, &p).await, Some(d));
+    }
+
+    /// A client that leaves before the end of a blob it is sent as it
+    /// comes is logged too (not as a warning: it is the client's doing,
+    /// or of what is between it and the server), with how far it came;
+    /// the fetch goes on, and the blob is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oci_fetch_a_client_that_leaves_a_blob_is_logged() {
+        use crate::serving::proxy::tests::app;
+        use futures_util::StreamExt;
+        use std::io::Write;
+        let log = Logged::default();
+        let _on = log.on();
+        let (_d, app) = app();
+        let body: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
+        let (n, d) = (body.len(), digest(&body));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let up = blob_stub(move |c| {
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = c.write_all(&body[..n / 2]);
+            let _ = c.flush();
+            let _ = wait
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20));
+            let _ = c.write_all(&body[n / 2..]);
+        });
+        let r = oci_proxy(&app, "oleft", &up);
+        let p = format!("app/blobs/{d}");
+        let resp = send(&app, &r, http::Method::GET, &p).await;
+        let mut b = axum::body::Body::new(resp.into_body()).into_data_stream();
+        let mut got = 0;
+        while got < n / 4 {
+            let c = tokio::time::timeout(std::time::Duration::from_secs(10), b.next())
+                .await
+                .expect("the first half")
+                .unwrap()
+                .unwrap();
+            got += c.len();
+        }
+        drop(b);
+        let lines = log.of("oleft: ");
+        let want = format!("oleft: GET {p} from {up}: the client left after {got} of {n} bytes");
+        assert_eq!(lines, [(tracing::Level::INFO, want)]);
+        go.send(()).unwrap();
+        let t = std::time::Instant::now();
+        while kept(&app, &r, &p).await.is_none() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "not kept");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(log.of("oleft: ").len(), 1);
+    }
+
     /// A proxy's upstream client, its tokens with it, is one for the
     /// proxy and its upstream as it is: asked again, the same; for
     /// another proxy, or once the upstream changed (its generation) or

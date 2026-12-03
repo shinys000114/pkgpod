@@ -153,13 +153,106 @@ fn one_range(h: &http::HeaderMap, len: u64) -> Option<(u64, u64)> {
     (start <= end).then_some((start, end))
 }
 
-/// Blob `d` as it arrives from the proxy's upstream (`f`), kept as it
-/// is sent, as request headers `h` ask for it: whole, or the one range
-/// they name once its bytes are in; its length, if the upstream said
-/// it, its ETag as the blob kept is served with (a client that has it
-/// asks again with it), and its bytes (a HEAD's none). A fetch that
-/// fails ends the body before its end.
-fn streamed(f: fetch::Follower, d: &Digest, head: bool, h: &http::HeaderMap) -> Response {
+/// A blob's bytes as they are sent to its client while they come from
+/// the upstream, which tell the server's log where the answer ends
+/// before its end ([`Host::answer_cut`]): an error (its fetch failed,
+/// or what came could not be read here), an end short of the length
+/// said, or its client gone (the body dropped before its end; one
+/// dropped once all its length is sent is whole, as the server need
+/// not ask a body of a known length for its end).
+struct Watched<S> {
+    body: S,
+    app: Arc<dyn Host>,
+    repo: String,
+    /// What was asked, and of which upstream.
+    what: String,
+    sent: u64,
+    /// The length the answer says, if it says one.
+    len: Option<u64>,
+    over: bool,
+}
+
+impl<S> Watched<S> {
+    /// It ends here, before its end: `why`, or its client left (none).
+    fn cut(&mut self, why: Option<&str>) {
+        self.over = true;
+        let at = match self.len {
+            Some(n) => format!("{} of {n} bytes", self.sent),
+            None => format!("{} bytes", self.sent),
+        };
+        let (line, left) = match why {
+            Some(w) => (
+                format!("{}: the answer ended after {at}: {w}", self.what),
+                false,
+            ),
+            None => (format!("{}: the client left after {at}", self.what), true),
+        };
+        self.app.answer_cut(&self.repo, &line, left);
+    }
+}
+
+/// Why a blob's bytes stopped coming, of `e`, the error its stream
+/// ended with: how its fetch failed, where it says.
+fn why_cut(e: &std::io::Error) -> String {
+    match fetch::Broken::of(e) {
+        Some(fetch::Fault::Upstream(_, why)) => why.clone(),
+        Some(fetch::Fault::Here(f)) => format!("the server: {f} (logged where it failed)"),
+        None => format!("reading what came: {e}"),
+    }
+}
+
+impl<S, B> futures_util::Stream for Watched<S>
+where
+    S: futures_util::Stream<Item = std::io::Result<B>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    type Item = std::io::Result<B>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let me = self.get_mut();
+        if me.over {
+            return std::task::Poll::Ready(None);
+        }
+        let next = std::task::ready!(me.body.poll_next_unpin(cx));
+        match &next {
+            Some(Ok(b)) => me.sent += b.as_ref().len() as u64,
+            Some(Err(e)) => me.cut(Some(&why_cut(e))),
+            None if me.len.is_some_and(|n| me.sent < n) => {
+                me.cut(Some("its fetch ended short of it"));
+            }
+            None => me.over = true,
+        }
+        std::task::Poll::Ready(next)
+    }
+}
+
+impl<S> Drop for Watched<S> {
+    fn drop(&mut self) {
+        if !self.over && self.len != Some(self.sent) {
+            self.cut(None);
+        }
+    }
+}
+
+/// Blob `d` of proxy `r` (at `path`) as it arrives from the proxy's
+/// upstream (`f`), kept as it is sent, as request headers `h` ask for
+/// it: whole, or the one range they name once its bytes are in; its
+/// length, if the upstream said it, its ETag as the blob kept is served
+/// with (a client that has it asks again with it), and its bytes (a
+/// HEAD's none). A fetch that fails ends the body before its end, and
+/// any end before it is logged ([`Watched`]).
+fn streamed(
+    app: &Arc<dyn Host>,
+    r: &RepoInfo,
+    path: &str,
+    f: fetch::Follower,
+    d: &Digest,
+    head: bool,
+    h: &http::HeaderMap,
+) -> Response {
     let range = f.len.and_then(|n| one_range(h, n).map(|r| (r, n)));
     let st = match range {
         Some(_) => StatusCode::PARTIAL_CONTENT,
@@ -168,25 +261,45 @@ fn streamed(f: fetch::Follower, d: &Digest, head: bool, h: &http::HeaderMap) -> 
     let mut resp = reply(st);
     set(&mut resp, "ETag", &format!("\"{}\"", d.hex()));
     set(&mut resp, "Accept-Ranges", "bytes");
-    let body = match range {
+    let up = r
+        .settings
+        .get("upstream")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (body, len, what) = match range {
         Some(((start, end), n)) => {
             set(
                 &mut resp,
                 "Content-Range",
                 &format!("bytes {start}-{end}/{n}"),
             );
-            set(&mut resp, "Content-Length", &(end - start + 1).to_string());
-            (!head).then(|| f.range(start, Some(end)))
+            let len = end - start + 1;
+            set(&mut resp, "Content-Length", &len.to_string());
+            let what = format!("GET {path} (bytes {start}-{end}) from {up}");
+            ((!head).then(|| f.range(start, Some(end))), Some(len), what)
         }
         None => {
             if let Some(n) = f.len {
                 set(&mut resp, "Content-Length", &n.to_string());
             }
-            (!head).then(|| f.body())
+            let len = f.len;
+            (
+                (!head).then(|| f.body()),
+                len,
+                format!("GET {path} from {up}"),
+            )
         }
     };
     if let Some(b) = body {
-        *resp.body_mut() = body::from_stream(b);
+        *resp.body_mut() = body::from_stream(Watched {
+            body: b,
+            app: app.clone(),
+            repo: r.name.clone(),
+            what,
+            sent: 0,
+            len,
+            over: false,
+        });
     }
     blob_reply(resp, d)
 }
@@ -394,7 +507,10 @@ pub(super) async fn proxy(
                     let resp = app.serve_blob(r.store().path(&digest), digest, again).await;
                     (Said::Answer, blob_reply(resp, &digest))
                 }
-                fetch::Answer::Stream(f) => (Said::Answer, streamed(f, &digest, head, &headers)),
+                fetch::Answer::Stream(f) => {
+                    let resp = streamed(app, r, &path, f, &digest, head, &headers);
+                    (Said::Answer, resp)
+                }
                 fetch::Answer::Missing => {
                     let e = oci_err(
                         StatusCode::NOT_FOUND,

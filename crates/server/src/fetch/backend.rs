@@ -344,7 +344,7 @@ fn client_of(
 
 /// `e` and what it says came under it, without the URL (the caller
 /// names it).
-fn words(e: reqwest::Error) -> String {
+pub(crate) fn words(e: reqwest::Error) -> String {
     let e = e.without_url();
     let mut s = e.to_string();
     let mut under = std::error::Error::source(&e);
