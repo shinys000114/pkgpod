@@ -1457,6 +1457,24 @@ mod tests {
         *app.cache_read.lock().unwrap() = None;
     }
 
+    /// A storage moved (its files and mark taken to another directory,
+    /// `storage set` there) is served from there at once: what the
+    /// cache kept of its repositories, the old path, goes.
+    #[test]
+    fn served_sees_a_storage_moved_at_once() {
+        let (d, app) = crate::serving::proxy::tests::app();
+        let hdd = d.path().join("hdd");
+        app.engine.set_storage("hdd", &hdd).unwrap();
+        let mut n = new("hello", Kind::Hosted, json!({}));
+        n.storage = Some("hdd".into());
+        app.create_repo(n, "test").unwrap();
+        assert_eq!(app.served("hello").unwrap().repo.storage_path, hdd);
+        let moved = d.path().join("moved");
+        std::fs::rename(&hdd, &moved).unwrap();
+        app.engine.set_storage("hdd", &moved).unwrap();
+        assert_eq!(app.served("hello").unwrap().repo.storage_path, moved);
+    }
+
     /// A create of a name whose delete is under way (its repository is
     /// gone, nothing kept by its name dropped yet) waits for that delete:
     /// it then drops what the delete could not, here all of it.

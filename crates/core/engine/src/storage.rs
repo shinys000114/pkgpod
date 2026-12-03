@@ -169,11 +169,14 @@ impl Engine {
     pub fn recheck_storage(&self, name: &str) -> Result<Option<String>> {
         let (path, id) = self.storage_row(name)?;
         let why = problem(&path, &id);
-        let mut off = self.offline.write().unwrap_or_else(|e| e.into_inner());
-        match &why {
-            Some(w) => off.insert(name.to_string(), w.clone()),
-            None => off.remove(name),
-        };
+        {
+            let mut off = self.offline.write().unwrap_or_else(|e| e.into_inner());
+            match &why {
+                Some(w) => off.insert(name.to_string(), w.clone()),
+                None => off.remove(name),
+            };
+        }
+        self.bump();
         Ok(why)
     }
 

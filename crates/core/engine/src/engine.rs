@@ -194,12 +194,13 @@ impl Engine {
         Ok(e)
     }
 
-    /// Changes whenever a repository, version or label changes.
+    /// Changes whenever a repository, version or label changes, or a
+    /// storage's directory (or whether it is offline).
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
-    fn bump(&self) {
+    pub(crate) fn bump(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -307,6 +308,8 @@ impl Engine {
                 params![name, path.to_string_lossy()],
             )
         })?;
+        // Its repositories are read again, with the new path.
+        self.bump();
         // A directory with files and no mark of this storage's is left
         // as it is: offline at the next start, until it is adopted.
         self.mark_if_empty(name, path)
