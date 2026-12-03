@@ -1404,3 +1404,25 @@ fn tokens_unread_server_keys_answer_500_in_fixed_words() {
         assert!(!e.contains(&at) && !e.contains("rsa/"), "{format}: {e}");
     }
 }
+
+/// Rows removed from the end of the audit log leave its chain whole:
+/// once a daily run has checked them, `admin check` finds them gone.
+#[test]
+fn tokens_audit_rows_removed_from_the_end_are_found() {
+    let s = Server::start();
+    s.add_repo("hello files");
+    upload_text(&s, "hello", "hello.txt", "hello");
+    s.pkgpod("cleanup");
+    let (ok, out) = s.admin(&["check"]);
+    assert!(ok, "{out}");
+    sql(
+        &s,
+        "DELETE FROM audit WHERE id >= (SELECT CAST(substr(value, 1, instr(value, ' ') - 1)
+                                        AS INTEGER) FROM state WHERE name = 'audit_seen')",
+    );
+    let (ok, out) = s.admin(&["check"]);
+    assert!(
+        !ok && out.contains("problem: audit row ") && out.contains("is gone"),
+        "{out}"
+    );
+}

@@ -1026,12 +1026,16 @@ Each row's hash is chained to the row before it: the sha256 of that
 row's hash and this row's fields (id, time, actor, action, kind,
 target, repository id, detail), written in the transaction that adds
 the row. A row changed afterwards, or one removed from between
-others, no longer follows from the row before it. `pkgpod admin check`
-checks the whole chain and names the first row that does not hold
-(and exits 1); the daily run checks it too, logs a break as an error,
-and prunes nothing while the chain is broken; `/metrics` gives server
-admins `pkgpod_audit_chain_broken` (1 when the last check found a
-break) and `pkgpod_audit_chain_checked_timestamp_seconds`. A prune
+others, no longer follows from the row before it. Rows removed from
+the end leave the chain whole: the daily run keeps the newest row it
+found whole (its id and hash, in the server's own state), and a later
+check finds that row gone, or another in its place, unless it was
+pruned since. `pkgpod admin check` checks the whole chain and names
+the first row that does not hold (and exits 1); the daily run checks
+it too, logs a break as an error, and prunes nothing while the chain
+is broken; `/metrics` gives server admins `pkgpod_audit_chain_broken`
+(1 when the last check found a break) and
+`pkgpod_audit_chain_checked_timestamp_seconds`. A prune
 keeps the last removed row's id and hash as where the chain starts,
 so the rows kept still check; the first row ever follows 32 zero
 bytes. A failed-login row counts its hour's failures as they come, so
