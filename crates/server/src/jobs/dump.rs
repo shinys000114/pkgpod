@@ -790,13 +790,20 @@ pub fn export(
     order.sort_by(|a, b| (&a.1.repo, &a.1.path, a.0).cmp(&(&b.1.repo, &b.1.path, b.0)));
     let mut put: HashSet<Digest> = HashSet::new();
     for ((_, d), n) in order {
-        let src = Store::new(&n.store).path(d);
+        let store = Store::new(&n.store);
+        let src = store.path(d);
         let problem = match std::fs::metadata(&src) {
             Ok(m) if !m.is_file() => Some("not a file".to_string()),
             Ok(m) if n.size.is_some_and(|s| s != m.len()) => Some(format!(
                 "{} bytes, not {}",
                 m.len(),
                 n.size.unwrap_or_default()
+            )),
+            // Its bytes not its sha256's, as a check found: none to
+            // carry, nor to link into the dump as good.
+            Ok(_) if store.damaged(d) => Some(format!(
+                "marked damaged by a check ({}.damaged beside it): upload it again, or copy it back from a backup and run pkgpod admin check --deep",
+                d.hex()
             )),
             Ok(m) => {
                 rep.blobs += 1;
@@ -1387,5 +1394,57 @@ pub(super) mod tests {
         assert!(!to.join("downloads.jsonl").exists());
         // A second export into the same, now full, directory: refused.
         assert!(export(&app, &to, opt, &mut |_| {}).is_err());
+    }
+
+    /// A blob a check marked damaged is not carried as good: listed
+    /// missing, with why, and neither linked nor copied into the dump.
+    #[test]
+    fn scrub_an_export_lists_a_blob_marked_damaged_as_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let app = app(d.path());
+        let n = pkgpod_engine::NewRepo {
+            name: "tree".into(),
+            format: "files".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        let r = app.engine.create_repo(n, "test").unwrap();
+        app.engine
+            .change(&r, "test", |cx, e| {
+                for body in ["hello 1.0.0", "acme 1.0.0"] {
+                    let (sha, size) = cx.store.put_bytes(body.as_bytes())?;
+                    e.put(body, Entry::blob(sha, size, Value::Null))?;
+                }
+                Ok("two".into())
+            })
+            .unwrap();
+        let store = r.store();
+        let sha = Digest::of(b"hello 1.0.0");
+        std::fs::write(store.path(&sha), b"HELLO 1.0.0").unwrap();
+        store.mark_damaged(&sha).unwrap();
+        for (blobs, dir) in [(Blobs::Link, "link"), (Blobs::Copy, "copy")] {
+            let to = d.path().join(dir);
+            let opt = ExportOptions {
+                blobs,
+                tokens: false,
+                downloads: false,
+                audit: false,
+                drop_protected_labels: false,
+            };
+            let rep = export(&app, &to, opt, &mut |_| {}).unwrap();
+            assert_eq!((rep.blobs, rep.linked + rep.copied), (1, 1), "{dir}");
+            assert_eq!(rep.missing.len(), 1, "{dir}: {:?}", rep.missing);
+            let m = &rep.missing[0];
+            assert_eq!(
+                (m.path.as_str(), m.sha256.clone()),
+                ("hello 1.0.0", sha.hex())
+            );
+            assert!(m.problem.starts_with("marked damaged by a check"), "{m:?}");
+            let dumped = Store::new(to.join("blobs"));
+            assert!(!dumped.has(&sha) && dumped.has(&Digest::of(b"acme 1.0.0")));
+            let dump = json_file(&to.join("DUMP.json"));
+            assert_eq!(dump["missing"][0]["sha256"], sha.hex());
+        }
     }
 }

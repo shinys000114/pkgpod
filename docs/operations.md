@@ -923,8 +923,10 @@ version comes along, protected.
 `--blobs none` (the default) writes no blob: they stay in the stores.
 `--blobs link` hard-links them in (refused across filesystems, never a
 silent copy) and `--blobs copy` copies them. Either way every blob the
-dump names is checked to be in its storage, whole; the missing ones are
-listed in `DUMP.json` and the export exits 1.
+dump names is checked to be in its storage, whole; the missing ones,
+and those a check or the [scrub](#scrub) marked damaged (`marked
+damaged by a check`: neither linked nor copied), are listed in
+`DUMP.json` and the export exits 1.
 
 A dump goes into a new data directory, with no database yet and no
 server on it (the import holds the server's lock):
@@ -984,9 +986,11 @@ storage as the server will find it, with the command
 storage's mark; if the files are this storage's, adopt them (pkgpod
 storage adopt <name>); else set it where its files are`); it checks
 what it took in there all the same. A hosted repository's blobs are kept
-when its storage has them, else taken from the dump's `blobs/` or the
-`--blobs-from` stores, hard-linked where they can be, otherwise copied
-and hashed. Its tree becomes one new version (its summary says which
+when its storage has them whole and not marked damaged, else taken
+from the dump's `blobs/` or the `--blobs-from` stores (a copy marked
+damaged there is passed by), hard-linked where they can be, otherwise
+copied and hashed; one its storage has cut short or marked damaged is
+written over with the good copy, and its mark dropped. Its tree becomes one new version (its summary says which
 version it was), with the times its files came in; the labels on it
 come along, a protected one protected. Each repository holds again
 the names the old server held, from when it first held them: those of

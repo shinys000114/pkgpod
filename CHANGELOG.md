@@ -534,14 +534,16 @@ Operations:
   repository's settings and current tree, proxies' caches), for data
   that has to cross a change of the database schema. Its blobs stay in
   the stores or are hard-linked or copied in (`--blobs`); blobs it
-  names that are missing are listed, and it exits 1. A protected label
+  names that are missing or marked damaged by a check are listed, not
+  carried, and it exits 1. A protected label
   on a version before the current one stops it, unless
   `--drop-protected-labels` leaves the label out. `pkgpod admin
   import <dir>` takes one into a new data directory: keys checked by
   fingerprint, the server's rows at once (every server setting read
   again as this build reads it, one it refuses or does not know left
   out with a warning), each repository whole or not at all (blobs from
-  the dump or `--blobs-from` stores; its `"public": true` or `false`
+  the dump or `--blobs-from` stores, one its storage has marked damaged
+  written over with a good copy; its `"public": true` or `false`
   of a development build taken as `visibility` `public` or `private`,
   with a warning), each tree reported the same as
   exported or not; trust rules and tokens are made again, as it

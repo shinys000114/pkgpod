@@ -12,9 +12,10 @@
 //! first held it.
 //!
 //! The blobs a repository's tree names are put in its storage before
-//! the tree: kept when the store has them whole, else taken from the
-//! dump's `blobs/` or the stores given, hard-linked or else copied (and
-//! hashed on the way). Trust rules, API tokens and proxies' upstream
+//! the tree: kept when the store has them whole (and not marked damaged
+//! by a check), else taken from the dump's `blobs/` or the stores
+//! given, hard-linked or else copied (and hashed on the way); one there
+//! cut short or marked is written over with the copy. Trust rules, API tokens and proxies' upstream
 //! secrets are not taken in: they are made again, and the import says
 //! what to make.
 //!
@@ -664,8 +665,10 @@ fn secrets_to_set(name: &str, r: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Puts blob `d` in `store`: there already (whole), or from the first
-/// of `sources` that has it.
+/// Puts blob `d` in `store`: there already (whole, and not marked
+/// damaged by a check), or from the first of `sources` that has it so.
+/// One there but cut short, or marked, is written anew from that copy
+/// (its sha256 checked), which drops the mark.
 fn place(
     store: &Store,
     sources: &[Store],
@@ -674,24 +677,28 @@ fn place(
     path: &str,
     out: &mut RepoReport,
 ) -> Result<()> {
-    let whole = |p: &Path| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && size.is_none_or(|s| s == m.len()))
+    let whole = |s: &Store| {
+        std::fs::metadata(s.path(d)).is_ok_and(|m| m.is_file() && size.is_none_or(|n| n == m.len()))
+            && !s.damaged(d)
     };
     let dst = store.path(d);
-    if whole(&dst) {
+    if whole(store) {
         // Its time is now: a collection's grace covers it until the new
         // version names it.
         store.keep(d);
         out.present += 1;
         return Ok(());
     }
-    if dst.exists() {
-        return Err(bad(&dst, "there, but not whole"));
-    }
+    let there = dst.exists();
     for s in sources {
-        let src = s.path(d);
-        if !whole(&src) {
+        if !whole(s) {
             continue;
+        }
+        let src = s.path(d);
+        if there {
+            store.put_copy(&src, d)?;
+            out.copied += 1;
+            return Ok(());
         }
         let dir = dst.parent().expect("blob path has a parent");
         std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
@@ -706,8 +713,15 @@ fn place(
         }
         return Ok(());
     }
+    let here = if !there {
+        "not in its store"
+    } else if store.damaged(d) {
+        "marked damaged by a check in its store"
+    } else {
+        "not whole in its store"
+    };
     Err(Error::Invalid(format!(
-        "blob {d} of {path} is not in its store, in the dump or in the stores given (--blobs-from)"
+        "blob {d} of {path} is {here}, and not in the dump or in the stores given (--blobs-from)"
     )))
 }
 
@@ -1665,6 +1679,50 @@ mod tests {
         assert_eq!((prox.cache_rows, prox.cache_skipped), (1, 1));
         assert!(rep.problems.is_empty(), "{:?}", rep.problems);
         assert!(slow.join("store").is_dir());
+    }
+
+    /// A blob of a storage taken over in place that a check marked
+    /// damaged is not taken as there: the import writes a good copy over
+    /// it (from the dump here), its mark dropped. A copy marked damaged
+    /// is no good copy: with no other, the repository is left out.
+    #[test]
+    fn scrub_an_import_replaces_a_blob_marked_damaged() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        let Seeded { slow, .. } = seed(&old, d.path());
+        let dump = d.path().join("dump");
+        let opt = ExportOptions {
+            blobs: Blobs::Copy,
+            ..all()
+        };
+        export(&old, &dump, opt, &mut |_| {}).unwrap();
+        let store = Store::new(slow.join("store"));
+        let sha = Digest::of(b"hello");
+        std::fs::write(store.path(&sha), b"HELLO").unwrap();
+        store.mark_damaged(&sha).unwrap();
+        let dumped = Store::new(dump.join("blobs"));
+        dumped.mark_damaged(&sha).unwrap();
+        let opt = ImportOptions {
+            blobs_from: vec![slow.join("store")],
+            ..Default::default()
+        };
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        let said = format!(
+            "blob {sha} of a/b/c.txt is marked damaged by a check in its store, and not in the dump or in the stores given (--blobs-from)"
+        );
+        assert_eq!(rep.failed, [("tree".to_string(), said)]);
+        assert_eq!(store.read(&sha).unwrap(), b"HELLO");
+
+        dumped.unmark(&sha).unwrap();
+        let new = open(&d.path().join("new2"));
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+        let tree = rep.repos.iter().find(|r| r.name == "tree").unwrap();
+        assert_eq!(tree.copied, 1, "{tree:?}");
+        assert_eq!(store.read(&sha).unwrap(), b"hello");
+        assert!(!store.damaged(&sha));
     }
 
     /// A storage taken over in place holds the old server's mark: the
