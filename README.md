@@ -88,6 +88,13 @@ Status: in development, nothing released.
   hook has a secret), a GitHub `repository_dispatch`, a Slack line or
   a body of your own (Discord, Mattermost, ntfy), with a delivery log
   and retries.
+- Running it: the server keeps its disks from filling (uploads refused,
+  507, from `disk_refuse_percent`, 95% by default) and sheds load past
+  `max_requests` requests at once (503), reads its stores through a
+  share a day to find damaged files, answers `/healthz` and `/readyz`
+  for systemd and reverse proxies, and says what is wrong and what
+  fixes each (`pkgpod doctor`, `pkgpod admin doctor`); alerts go to
+  webhooks and `/metrics`.
 - Download statistics by package, version and day (`pkgpod downloads
   <repo>`), kept a year unless set otherwise; a status API, SVG badges
   for READMEs (`/.well-known/pkgpod/badges/<repo>/status.svg`; private
@@ -161,7 +168,8 @@ newer one has written.
 - [Using repositories](docs/usage/README.md): the console, the API and
   the CLI, and a page for every format.
 - [Operations](docs/operations.md): installing, configuration,
-  listeners, storages, keys, backups, upgrades, monitoring.
+  listeners, storages and disk space, keys, backups, upgrades, health
+  checks, doctor, monitoring.
 - [Architecture](docs/architecture.md): the crates, the data, how a
   change and a request are handled.
 - [Format plugins](docs/format-plugins.md): adding a repository format.

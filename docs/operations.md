@@ -133,6 +133,7 @@ What is in the database, and the commands that change it:
 | Audit rows kept | `pkgpod settings --audit-days <n>` (see [The audit log](#the-audit-log)) | - |
 | How full a disk may get | `pkgpod settings --disk-warn-percent <n> --disk-refuse-percent <n>` (see [Disk space](#disk-space)) | - |
 | Requests served at once | `pkgpod settings --max-requests <n>` (see [Requests at once](#requests-at-once)) | - |
+| Days the scrub takes to read every file | `pkgpod settings --scrub-days <n>` (see [Scrub](#scrub)) | - |
 | What fetches from elsewhere may reach, the proxy they go through | `pkgpod settings --upstream-allow <list> --egress-proxy <url>` (see [Fetches from elsewhere](#fetches-from-elsewhere)) | - |
 | Users, teams, rights | `pkgpod user`, `pkgpod team`, `pkgpod grant` | Users & teams; a repository's members |
 | Tokens | `pkgpod token list\|create\|delete` | Account & tokens |
@@ -144,9 +145,9 @@ description of `Settings` says the same). `pkgpod repo formats` lists
 every format's settings with what they mean.
 
 `pkgpod admin` (`password`, `unlock`, `backup`, `restore`, `export`,
-`import`, `check`) works on the database itself and reads the same
-configuration file (`-c`). Run it as the server's user, so that what
-it writes stays the server's:
+`import`, `check`, `doctor`) works on the database itself and reads the
+same configuration file (`-c`). Run it as the server's user, so that
+what it writes stays the server's:
 
 ```sh
 sudo -u pkgpod pkgpod admin check
@@ -303,12 +304,15 @@ sent. One past the limit is answered at once, 503 with `Retry-After:
 ask again). The management listener has a limit of its own, 64, so
 that the console, the API and `/metrics` stay open while the
 repositories are swamped; an API path past it is answered in the
-envelope, code `unavailable`. The health paths are outside both. A
-change of `max_requests` holds within a second. The server logs a
-warning at most once a minute while it refuses requests, with how
-many; `/readyz` and `/metrics` (`pkgpod_requests_rejected_total`,
-see [Monitoring](#monitoring)) tell a server admin the requests in
-flight, the limits and how many were refused since the start.
+envelope, code `unavailable`. The health paths are outside both
+([Health and readiness](#health-and-readiness)). A change of
+`max_requests` holds within a second. While the serving listeners use
+more than half of it, the server counts as busy: the
+[scrub](#scrub) rests meanwhile. The server logs a warning at most
+once a minute while it refuses requests, with how many; `/readyz` and
+`/metrics` (`pkgpod_requests_rejected_total`, see
+[Monitoring](#monitoring)) tell a server admin the requests in flight,
+the limits and how many were refused since the start.
 
 On every listener, a request's body whose client sends nothing for 60
 seconds is cut (the upload fails), so that a stalled upload does
@@ -351,6 +355,10 @@ repository itself.
   is answered 502.
 - A job's log in the console streams (Server-Sent Events,
   `/jobs/<id>/stream`): do not buffer the console's responses.
+- To take the server out while it starts or stops, have the proxy
+  check `/.well-known/pkgpod/readyz` on a serving listener (and
+  `/healthz` on the management listener): see [Health and
+  readiness](#health-and-readiness), which has Caddy's.
 
 Caddy (it passes `Host`, and sets `X-Forwarded-Proto` and
 `X-Forwarded-For` by default, has no limit on bodies and flushes event
@@ -605,15 +613,18 @@ until then).
 
 ### Disk space
 
-The server reads how full each filesystem it writes to is: those of
-the online storages and the data directory's (the database, keys, job
-logs), each once however many of them it holds (statvfs's `f_fsid`).
-It reads them as it starts, every 30 seconds, at once (at most once a
-second) after it answers 507, and when the disk settings or the
-storages change. Used is `1 - f_bavail/f_blocks` in whole percent,
-rounded down, so the blocks a filesystem keeps for root count as used
-(`df` shows a little less). A storage offline is not read: its
-directory is not its disk.
+The server keeps its disks from filling up: it reads how full each
+one it writes to is, warns from one threshold, and from a second takes
+no new bytes there while everything else goes on.
+
+It reads each filesystem that holds an online storage, and the data
+directory's (the database, keys, job logs), once however many of them
+it holds (statvfs's `f_fsid`): as it starts, every 30 seconds, at once
+(at most once a second) after it answers 507, and when the disk
+settings or the storages change. Used is `1 - f_bavail/f_blocks` in
+whole percent, rounded down, so the blocks a filesystem keeps for root
+count as used (`df` shows a little less). A storage offline is not
+read: its directory is not its disk.
 
 A filesystem is `ok`, `warn` (used at or past `disk_warn_percent`,
 default 85) or `refuse` (at or past `disk_refuse_percent`, default
@@ -623,48 +634,82 @@ default 85) or `refuse` (at or past `disk_refuse_percent`, default
 pkgpod settings --disk-warn-percent 80 --disk-refuse-percent 95
 ```
 
-`pkgpod storage list` shows each storage's use, free bytes and state
-(`-` for one not read; `--json`, as the API's `GET /api/v1/storages`,
-gives `used`, `free` (bytes free to the server) and `state`, null
-there), the console's Server overview one figure per filesystem,
-marked from `warn` on. Each time a filesystem's state changes (and as
-the server starts, for one found past a threshold), the server tells
-it once: a line in the log (a warning, an error at `refuse`), an audit
-row of the server (`disk`, by `server`: `disk of storage main and the
-data directory: 96% used, at or past disk_refuse_percent (95%)`, or
-`... ok again`) and the webhook event `server` (subject `disk`, see
-[Webhooks](usage/README.md#webhooks)).
-
 While a filesystem is in `refuse`, no new bytes go to it, refused
-before the request's body is read: those of a storage there go to no
-repository on it, and while the data directory's is, none go
-anywhere. Refused:
+before the request's body is read:
 
 - a write to a repository's address that sends a body (an upload, a
   publish: `twine`, `npm publish`, `cargo publish`, a `PUT` of a file,
   npm's dist-tag and deprecation changes too), and a registry's push
   (`POST`, `PUT`, `PATCH` under `/v2/`) by a caller who may write the
   repository (another is answered as ever);
-- `pkgpod upload` (`POST /api/v1/repos/{repo}/upload`) and the console's
-  upload;
-- the start of a sync or an import, asked for (`pkgpod sync`,
-  `pkgpod import`) or by the server after a stop; a scheduled sync is
-  skipped, with a line in the log (`m: scheduled sync skipped: ...`).
+- `pkgpod upload` (`POST /api/v1/repos/{repo}/upload`) and the
+  console's upload;
+- the start of a sync or an import, asked for (`pkgpod sync`, `pkgpod
+  import`) or by the server after a stop; a scheduled sync is skipped,
+  with a line in the log (`m: scheduled sync skipped: ...`).
 
 Each is answered 507, code `disk_full` (the API's envelope; plain text
 at a repository's address, the registry's error body under `/v2/`),
 but the console's upload, whose form is answered as every console
 form, 200 with the message in place; all in words that say how full
 and the threshold: `the disk of storage main is 96% full: the server
-takes no new bytes from 95%`. Everything else goes on: reads, deletes
-and yanks and unyanks (a write without a body: `cargo yank` and
-`cargo yank --undo` send none), labels,
-promotions, plans and rollbacks, garbage collection and the cleanup,
-logins, audit rows, a sync already running, and proxies, which still
-cache what they fetch (bound a proxy's cache with `max_mib`). Once
-files are removed or collected and the disk is below the threshold,
-the next reading (30 seconds at most) takes bytes again; a change of
-either setting reads at once.
+takes no new bytes from 95%`. So CI publishes and uploads fail until
+there is room.
+
+Everything else goes on: reads, deletes and yanks and unyanks (a write
+without a body: `cargo yank` and `cargo yank --undo` send none),
+labels, promotions, plans and rollbacks, garbage collection and the
+cleanup, logins, audit rows, a sync already running, and proxies,
+which still cache what they fetch: bound a proxy's cache with
+`max_mib`, as nothing else does. To make room, let versions go sooner
+(`keep_versions`, `keep_days`, [cleanup rules](#cleanup-rules)), evict
+from proxies' caches (`pkgpod cache <repo> evict <path>...`) or delete
+what is not needed, then collect it (`pkgpod gc`, see [Garbage
+collection and checks](#garbage-collection-and-checks)). Once the disk
+is below the threshold, the next reading (30 seconds at most) takes
+bytes again; a change of either setting reads at once.
+
+A storage's filesystem in `refuse` stops new bytes to the repositories
+on the storages it holds; the others take them as ever. The data
+directory's stops them to every repository, whatever its storage, and
+every sync and import: the database is there, and grows with each
+version. Keep the data directory on a filesystem that other programs
+do not fill (on the root filesystem, a full `/var/log` stops every
+upload), and give what grows (mirrors, proxies' caches, large hosted
+repositories) storages of their own (`pkgpod storage set`, see
+[Storages](#storages)). What goes on in `refuse` still writes to the
+data directory (the database, job logs), in the room the threshold
+leaves.
+
+A storage on a pool of disks (mergerfs) is read as the pool: statvfs
+gives the sums of its branches. One branch may be full while the pool
+is at 60%: the write of a file mergerfs put there fails once the
+branch is full, and the server answers it 507 in its fixed words
+("insufficient storage", or for an upload "the server has no room for
+the upload"), not `disk_full`, as the thresholds see the pool. Have
+mergerfs keep new files off a branch short of room with `minfreespace`
+(more than the largest file one write brings: an upload takes up to
+8 GiB, an image's layer up to 16 GiB), and move a file whose write
+finds its branch full to another with `moveonenospc`. Watch each
+branch's own use outside pkgpod (`df` of each branch, or a node
+exporter): the server's readings, `admin doctor`'s and `/metrics`' are
+the pool's.
+
+`pkgpod storage list` shows each storage's use, free bytes and state
+(`-` for one not read; `--json`, as the API's `GET /api/v1/storages`,
+gives `used`, `free` (bytes free to the server) and `state`, null
+there), and the console's Server overview one figure per filesystem,
+marked from `warn` on. `/readyz` is `degraded` while one is past a
+threshold, doctor warns at `warn` and fails at `refuse`, and
+`/metrics` has each filesystem's figures ([Monitoring](#monitoring)).
+Each time a filesystem's state changes (and as the server starts, for
+one found past a threshold), the server tells it once: a line in the
+log (a warning, an error at `refuse`), an audit row of the server
+(`disk`, by `server`: `disk of storage main and the data directory:
+96% used, at or past disk_refuse_percent (95%)`, or `... ok again`)
+and the webhook event `server` (subject `disk`, each state once a day
+at most; see [Webhooks](usage/README.md#webhooks)). A disk at the edge
+of a threshold is told each time it crosses it, the webhook aside.
 
 ### A storage offline
 
@@ -690,8 +735,10 @@ ever. Until the storage is back:
   without its mark (not mounted?)`), a repository's status has
   `"offline": true` (and `ok` false), `/metrics` has
   `pkgpod_repository_offline` and, for server admins,
-  `pkgpod_storage_offline`, and the log has an error line at start
-  naming the storage, its directory and why.
+  `pkgpod_storage_offline`, `/readyz` is `degraded`
+  (`storage_offline`), doctor fails it with what to do, and the log
+  has an error line at start naming the storage, its directory and
+  why.
 
 A disk that was not mounted: mount it, then restart the server. Files
 that are the storage's but have no mark of its own (a storage taken
@@ -880,8 +927,12 @@ mv /var/lib/pkgpod /var/lib/pkgpod.old
 install -d -o pkgpod -g pkgpod -m 0750 /var/lib/pkgpod
 sudo -u pkgpod pkgpod admin import /srv/backups/dump \
     --blobs-from /var/lib/pkgpod.old/storages/main/store
+sudo -u pkgpod pkgpod admin doctor
 systemctl start pkgpod
 ```
+
+and check the new server before clients are sent to it (the [Cutover
+checklist](#cutover-checklist)).
 
 It first reads every address of the dump again, as this pkgpod reads
 addresses: each repository's address settings (a mirror's `source`, a
@@ -902,8 +953,7 @@ Then it sets the storages, takes the keys in (each loaded with its
 passphrase, its fingerprint checked), then the server's rows in one
 transaction (each setting read again as this pkgpod reads it, as
 `pkgpod settings` would set it: a value it refuses is left out, and so
-is a setting it does not know, each with a warning),
-then each
+is a setting it does not know, each with a warning), then each
 repository, whole or not at all, then the grants on them (one on a
 repository not taken in is left out, with a warning). The storage
 `main` is the new data directory's; the others keep the dump's paths
@@ -932,26 +982,25 @@ its tree has, from the import on, and a name it held before and no
 longer had, and those a group kept of a member that left it, are lost
 (reserve the ones that matter with the group's `reserve`). The import
 prints, per repository, whether its tree is the one exported, then
-runs the check `admin check` runs. What it does not
-take in is printed to make again: trust rules, API tokens, and each
-proxy's upstream secret as the `pkgpod repo secret ... set` command
-that sets it.
+runs the check `admin check` runs. What it does not take in is
+printed to make again: trust rules, as the `pkgpod trust add` commands
+that make them, how many API tokens to make anew, and each proxy's
+upstream secret as the `pkgpod repo secret ... set` command that sets
+it.
 
 The dump's listeners replace the new data's (`--keep-listeners` keeps
 the new one, on 127.0.0.1:8080). The first admin the new data made is
-replaced by the old server's users, and `admin-password` removed. Trust
-rules and API tokens are not taken in: the import prints the `pkgpod
-trust add` commands that make the rules again, and how many tokens to
-make anew. A repository that cannot be taken in (a setting other than
-an address this pkgpod refuses, a blob in none of the places) is left
-out whole and named, and
-the import exits 1; edit `repos/<name>/repo.json` or give the store, and
-import again into a new data directory.
+replaced by the old server's users, and `admin-password` removed. A
+repository that cannot be taken in (a setting other than an address
+this pkgpod refuses, a blob in none of the places) is left out whole
+and named, and the import exits 1; edit `repos/<name>/repo.json` or
+give the store, and import again into a new data directory.
 
-Keep the old data directory until the new server is checked: its
-stores still hold the blobs of versions the dump left out, and a
-storage taken over in place is collected by the new server like any
-other (blobs no version names, after a day). So do not serve data an
+Keep the old data directory until the new server is checked (the
+[Cutover checklist](#cutover-checklist)): its stores still hold the
+blobs of versions the dump left out, and a storage taken over in place
+is collected by the new server like any other (blobs no version names,
+after a day). So do not serve data an
 import left repositories out of when they were on such a storage: their
 blobs there would go. Fix the cause and import again into a new data
 directory first. An import that stops on an error (a key whose
@@ -966,7 +1015,7 @@ removes old jobs, checks the audit log's hash chain and removes its
 rows past `audit_days` ([The audit log](#the-audit-log)), runs the
 repositories' cleanup rules, then a garbage collection: versions
 that retention no longer keeps go, then the files nothing kept names;
-then a scrub ([Scrub](#scrub)).
+then a [scrub](#scrub).
 Retention, per hosted repository: `keep_versions` (50) versions besides
 the labelled ones and the current one, and those younger than
 `keep_days` (30). Files younger than a day stay, as a plan shown but not
@@ -982,32 +1031,38 @@ sudo -u pkgpod pkgpod admin check          # every version readable, every file 
 sudo -u pkgpod pkgpod admin check --deep   # and every file's sha256
 ```
 
-`admin check` is safe while the server runs and exits 1 when it finds
-problems. It checks the files proxies' caches name too, and names each
-file damaged or missing with what it affects: the versions that name it
-(the current one and the labelled ones said so) and where in them, and
-the proxies' caches. Like the server as it starts, it reads the
-storages' marks first: a storage offline (its disk not mounted) is
-skipped and named (`not checked: storage hdd (...) is offline: ...`),
-not every file of it missing, and is no problem of the check's.
 `pkgpod gc` is for server admins; the console's Server page has it
 too (Storage). One collection runs at a time: one asked for while
 another runs (the daily one, or another admin's) waits for it to end,
 then runs; a dry run does not wait. Commits go on meanwhile.
 
-The last garbage collection, daily or asked for (a dry run is none),
-and the last daily check of the audit log are kept, however they went:
-when each ended and how long it took, its outcome (`ok`; `problems`,
-the audit chain broken; `failed`, not run to its end), what it
-counted (versions, tree objects, blobs and bytes removed; audit rows
-read, the first broken one, rows pruned), who ran it, and when one
-last went well and last failed. A version that cannot be read whole
-(a tree object gone) stops a collection before it removes any file:
-it is kept `failed` with why, logged as an error, sent to the
-webhooks that take `server` (once a day at most; see
-[Webhooks](usage/README.md#webhooks)), and the console's Server
-overview shows the last collection marked failed until one goes
-well. `pkgpod admin check` names what is broken.
+`admin check` is safe while the server runs and exits 1 when it finds
+problems. It checks the files proxies' caches name too, and names each
+file damaged or missing with what it affects: the versions that name it
+(the current one and the labelled ones said so) and where in them, and
+the proxies' caches. Without `--deep` it reads no file through: it
+finds those missing or of another size, not those of other bytes. Like
+the server as it starts, it reads the storages' marks first: a storage
+offline (its disk not mounted) is skipped and named (`not checked:
+storage hdd (...) is offline: ...`), not every file of it missing, and
+is no problem of the check's.
+
+The server keeps the last run of each of its own tasks, however it went:
+the garbage collection (daily or asked for; a dry run is none), the
+[scrub](#scrub) and the audit log's check (daily, or `pkgpod cleanup`).
+Each has when it ended and how long it took, its outcome (`ok`;
+`problems`: the audit chain broken, files the scrub found damaged or
+missing; `failed`: not run to its end), what it counted (versions, tree
+objects, blobs and bytes removed; audit rows read, the first broken one,
+rows pruned; the scrub's below), who ran it, and when one last went well
+and last failed. The console's Server overview and doctor show each (a
+failure when it failed or found problems), and `/metrics` the
+collection's and the scrub's ([Monitoring](#monitoring)). A version that
+cannot be read whole (a tree object gone) stops a collection before it
+removes any file: it is kept `failed` with why, logged as an error and
+sent to the webhooks that take `server` (once a day at most; see
+[Webhooks](usage/README.md#webhooks)), and shown failed until a
+collection goes well. `pkgpod admin check` names what is broken.
 
 A proxy's cache is kept until it is evicted, by hand or for its size
 limit (`max_mib`): `pkgpod cache <repo>` lists it; `pin`, `unpin`,
@@ -1015,48 +1070,65 @@ limit (`max_mib`): `pkgpod cache <repo>` lists it; `pin`, `unpin`,
 
 ### Scrub
 
-After the daily garbage collection the server scrubs the storages
-online (one offline is skipped, and its run says so; one whose
-directory lost its mark since the server started, a disk gone while
-it runs, is skipped and told as a problem, nothing done there): every
-file a version or a proxy's cache names must be there, of its size,
-every day, and a share of them is read through for its sha256, by the
-first byte of the sha256, so that `scrub_days` days (30; `pkgpod
-settings --scrub-days`) read every file once; 0 reads none, presence
-and size still checked. It reads at most 50 MiB a second and rests while the
-server is busy. On a disk of 600 GiB that is some 20 GiB, about 7
-minutes, a day.
+A disk that loses a file, or gives other bytes back for it, says
+nothing until a client asks for that file. The scrub looks first:
+every day, after the garbage collection, it checks the stores of the
+storages online.
 
-A file found damaged or missing:
+- Every file a version or a proxy's cache names must be there, of its
+  size.
+- A share of them is read through for its sha256, by the sha256's
+  first byte, so that in `scrub_days` days (default 30, at most 365;
+  `pkgpod settings --scrub-days <n>`) every file is read once: 1 reads
+  every file every day, 0 none (presence and size are still checked).
+- It reads at most 50 MiB a second, and rests while the server is busy
+  (more than half of `max_requests` taken; see [Requests at
+  once](#requests-at-once)). On 600 GiB of files that is some 20 GiB,
+  about 7 minutes, a day.
+- A storage offline is skipped, and its run says so. One whose
+  directory lost its mark since the server started (a disk gone while
+  it runs) is skipped and told as a problem, and nothing is done there:
+  every file of it would seem missing.
+
+A file found damaged (other bytes, or unreadable) or missing:
 
 - that only proxies' caches name: its rows are forgotten (a pin goes
   with them) and the file removed; the next request fetches it again
   from the upstream. Logged as a warning, with an audit row on each
-  proxy (one a run, the first three paths).
+  proxy (one a run, the first three paths). Nothing is left to do.
 - that a version names: never moved or removed, but told. An error in
   the log (for the first twenty files), and an audit row on each
   repository (one a run, the first three files), name the file and
   every version that names it (the current one, the labelled ones and
   the twenty newest others), its labels and paths; the scrub's run is
-  `problems` and a `server` event goes to webhooks (once a day). Upload
-  the file again, or copy it back from a backup into
-  `store/<first two hex digits>/<sha256>` of its storage. A file found
-  with other bytes, or unreadable, is marked so beside it
-  (`<sha256>.damaged`): the next upload of the same file, or a proxy's
-  fetch of it, replaces it though it has the right length (one stored
-  again is otherwise taken as there unread) and drops the mark; `admin
-  check --deep` marks what it finds so too. `pkgpod admin check` lists
-  them all.
+  `problems` and a `server` event goes to webhooks (once a day).
+  Proxies' cache rows that name it too are forgotten, as above.
+- that nothing names any more (a version pruned meanwhile): left to
+  the next garbage collection.
 
-A file found missing that nothing names any more (a version pruned
-meanwhile) is left to the next garbage collection.
+A file a version names is mended by giving its storage the file's
+bytes again: upload the file again, or copy it back from a backup into
+`store/<first two hex digits>/<sha256>` of its storage. A file found
+with other bytes, or unreadable, is marked so beside it
+(`<sha256>.damaged`; `admin check --deep` marks what it finds so too):
+the next write of its content (an upload of the same file, a proxy's
+fetch of it) replaces it though it has the right length (one stored
+again is otherwise taken as there, unread) and drops the mark; a copy
+put back loses it when a check next reads it through. A registry's
+push is no such upload: asked whether it has the layer, the registry
+says it has, and `docker push` sends nothing; copy the layer back from
+a backup.
 
-The last scrub is kept as its run (`runs.scrub`): files checked,
-read through and their bytes, problems, files damaged or missing and
-how many of them versions name, cache rows forgotten, storages
-offline and storages whose mark went, and seconds rested. `/metrics`
-gives a server admin how it went and its problems
-([Monitoring](#monitoring)).
+The scrub reads a file through once in `scrub_days` days, and tells
+one of other bytes on that day. To see all that is still wrong, run
+`pkgpod admin check --deep`, which reads every file, or look for the
+marks in each storage's store (`find /srv/pkgpod/store -name
+'*.damaged'`).
+
+The scrub's run counts the files checked, those read through and their
+bytes, the problems, the files damaged or missing and how many of them
+versions name, the cache rows forgotten, the storages offline and
+those whose mark went, and the seconds it rested.
 
 ## Cleanup rules
 
@@ -1255,13 +1327,36 @@ repository id and hash) and keep the copies elsewhere.
 
 ## Monitoring
 
+What tells you how the server is doing:
+
+- `/readyz` and `/healthz`: whether it serves, for a reverse proxy,
+  systemd and scripts ([Health and readiness](#health-and-readiness));
+- doctor: what is wrong, each finding with what fixes it
+  ([Doctor](#doctor));
+- `/metrics`: figures for Prometheus ([Metrics](#metrics));
+- the webhook event `server`: the server's own alerts (a disk past a
+  threshold or below them again, a scrub's problems, a failed garbage
+  collection), each state once a day at most, to a chat or push hook
+  without Prometheus ([Webhooks](usage/README.md#webhooks));
+- the console's Server overview and the server's log ([Logs and the
+  overview](#logs-and-the-overview)), the audit log ([The audit
+  log](#the-audit-log)), a repository's status and its badges ([Status
+  and badges](#status-and-badges)).
+
+What the server guards by itself is under [Disk space](#disk-space),
+[Requests at once](#requests-at-once) and [Scrub](#scrub).
+
+### Metrics
+
 `/metrics` on the management listener, in Prometheus' text format:
 
 - `pkgpod_info{version}`, `pkgpod_start_time_seconds`;
 - `pkgpod_repository_info{repo,format,kind,visibility}` (`public`,
   `internal` or `private`, a group's as it is read),
   `pkgpod_repository_packages`, `pkgpod_repository_version`,
-  `pkgpod_repository_updated_timestamp_seconds`;
+  `pkgpod_repository_updated_timestamp_seconds`,
+  `pkgpod_repository_offline` (1 while its storage, or a group's a
+  member's, is offline: it answers 503);
 - `pkgpod_mirror_sync_ok` (1 if the last finished sync went well),
   `pkgpod_mirror_last_success_timestamp_seconds`;
 - `pkgpod_jobs_stopped` and `pkgpod_jobs_retried` (a repository's jobs
@@ -1313,7 +1408,8 @@ repository id and hash) and keep the copies elsewhere.
 A repository's series are there for callers who may read it: anonymous
 callers see the public ones, every user the internal ones too; the
 server's own only a server admin. Scrape with a token of a user who may
-read the rest (a server admin's for the server's own):
+read the rest, for the server's own a server admin's of role admin
+(`pkgpod token create prometheus --admin`):
 
 ```yaml
 scrape_configs:
@@ -1323,6 +1419,12 @@ scrape_configs:
     static_configs:
       - targets: ["127.0.0.1:8090"]
 ```
+
+Worth an alert: `pkgpod_disk_state{state="warn"}` or `"refuse"` at 1,
+`pkgpod_storage_offline` at 1, `pkgpod_run_outcome{outcome="ok"}` at 0
+or `pkgpod_run_last_success_timestamp_seconds` more than two days old,
+`pkgpod_audit_chain_broken` at 1, `pkgpod_mirror_sync_ok` at 0, and a
+rising `pkgpod_requests_rejected_total`.
 
 ### Health and readiness
 
@@ -1349,56 +1451,72 @@ kept for a maintenance mode, which nothing sets yet. A server admin
 (a token or password, or a console session on the management
 listener) is also told `details`, what each reason is about (the
 listener, the storage and why, the disk's figures), and `requests`,
-the requests in flight on each listener's limit.
+the requests in flight on each listener's limit. readyz says whether
+the server serves, not whether all is well: what is wrong is
+[doctor](#doctor)'s to say.
 
-A probe waits with `curl -fsS http://127.0.0.1:8090/readyz`, and a
-reverse proxy checks a serving listener with
-`/.well-known/pkgpod/readyz`: a storage or a disk that is degraded
-keeps the server in, as the rest of it serves.
+As it starts, the server reads the storages' marks and the disks,
+recovers its jobs and starts the serving listeners, then opens the
+management listener; a serving listener is `starting` until it listens
+(five seconds at most while its address is in use). A script that
+starts the server waits for readyz, a refused connection meaning not
+yet:
 
-The status API, on the management listener:
+```sh
+systemctl start pkgpod
+curl -fsS --retry 60 --retry-delay 1 --retry-connrefused http://127.0.0.1:8090/readyz
+```
 
-- `GET /api/v1/status`: the version and who the caller is (anonymous
-  callers too), and when the token sent stops working (`expires`): for
-  checking that the server answers;
-- `GET /api/v1/repos/<repo>/status` (`?package=<name>`): the current
-  version, packages, downloads in 30 days and, for a mirror, its syncs;
-  `ok` is false when a mirror's last sync failed. `pkgpod status <repo>
-  [--package <name>]` prints it.
+curl asks again after a refused connection and after a 503, a second
+apart, for a minute; it prints the answer and exits 0 once the server
+is ready, and fails if it still is not (`https://` when the
+management listener has `tls_cert`).
 
-Badges, SVG, on every serving listener:
-`/.well-known/pkgpod/badges/<repo>/<kind>.svg`, kinds `status`,
-`version` (`?package=`), `downloads` (in 30 days, `?package=` for one)
-and `packages`. A public repository's are open. An internal or private
-one's need its badge token (`?token=`), which grants nothing else:
-`pkgpod badge <repo>` shows it (repository admins), `--new` makes one
-(an old one stops working), `--remove` removes it. Without it or a
-right to read the repository a badge is not found (404), answered as
-one of a repository that is not there and kept by no shared cache
-(`private, no-cache`, `Vary: Authorization`). A repository's Badges
-card in the console gives each badge's Markdown.
+The unit's start ends as the server's process starts (it has no
+`Type=`). For units that are to start once pkgpod serves (ordered
+`After=pkgpod.service`), make the start wait for readyz with a drop-in
+(`systemctl edit pkgpod`; curl must be installed):
 
-The server logs to standard output (the journal: `journalctl -u
-pkgpod`), at the configuration's `log` level (`PKGPOD_LOG` overrides
-it), in colour only on a terminal and without its own time stamps when
-that output is the journal, which stamps each line. It also keeps its
-newest events since it started in memory (5000 at most) for server
-admins: the console's Server page, Logs (by level and text, following
-new ones), `pkgpod logs` (`--level warn`, `--grep debian`, `-f` to
-follow) and `GET /api/v1/logs`. A restart empties it; the journal keeps
-everything. It has the server's own events (listeners, jobs started and
-ended, cleanups, garbage collection, errors, failed logins), not a line
-per request: turn on the access log of the reverse proxy in front
-(Caddy keeps none without a `log` directive).
+```ini
+[Service]
+ExecStartPost=-/usr/bin/curl -fsS -o /dev/null --retry 60 --retry-delay 1 --retry-connrefused http://127.0.0.1:8090/readyz
+```
 
-The Server page's Overview lists recent changes (who did what), with
-counts at a glance (listeners, signing keys, jobs running and failed,
-errors and warnings logged since the start) and doctor's quick checks:
-the free space of each disk as last read, the storages offline, the
-last garbage collection, scrub and audit check, and whether the
-kernel's clock is synchronized, each in red when broken, in amber when
-it is to be looked at, with what fixes it on hovering it.
-`GET /api/v1/audit` gives the last 500 changes (server admins).
+`systemctl start pkgpod` then returns once readyz is 200, or after the
+minute. Keep the `-`: a serving listener that cannot listen keeps
+readyz at 503, and `pkgpod listener set`, which mends it, needs the
+server running. Without it, systemd takes such a start for a failure,
+stops the server and, by `Restart=on-failure`, starts it again 10
+seconds later, over and over.
+
+A reverse proxy takes the server out while it is not ready. Caddy
+checks an upstream itself:
+
+```
+apt.example.org, npm.example.org {
+	reverse_proxy 127.0.0.1:8080 {
+		health_uri /.well-known/pkgpod/readyz
+		health_interval 10s
+	}
+}
+
+pkgpod.example.org {
+	reverse_proxy 127.0.0.1:8090 {
+		health_uri /healthz
+		health_interval 10s
+	}
+}
+```
+
+While readyz is 503 or does not answer (the server starting or
+stopping, a serving listener not listening, its database not
+answering), Caddy answers in its place, 503, and sends requests on
+again once it is 200. A storage
+offline or a disk past a threshold keeps it 200, `degraded`: the other
+repositories serve, and those of the storage answer their own 503.
+Check the console's host with `/healthz`, not `/readyz`: readyz is the
+whole server's, and a serving listener that cannot listen would take
+away the console, where it is mended.
 
 ### Doctor
 
@@ -1426,14 +1544,15 @@ checks:
 - whether the kernel's clock is synchronized (adjtimex), and whether
   the first start's `admin-password` file is still there;
 - the database: it opens read-only, its schema is this build's (the
-  digests match; another build's is moved with `admin export` and
-  `admin import`), and SQLite's `quick_check`;
+  digests match; steps of this build not applied yet are a warning,
+  which the start applies; another build's is moved with `admin
+  export` and `admin import`), and SQLite's `quick_check`;
 - each storage's mark, as a start now would find it, with
   [what to do](#a-storage-offline) of one offline (`pkgpod storage adopt`
   where the files are its own);
 - each disk, by `disk_warn_percent` and `disk_refuse_percent`. On a
   pool (mergerfs) that is the pool's figure: one full branch under it
-  is not seen;
+  is not seen ([Disk space](#disk-space));
 - the listeners' addresses: none taking another's port, and, while the
   server is stopped, each tried (one in use by another program fails;
   below 1024 it is not tried, the unit gives the right to bind it);
@@ -1443,13 +1562,13 @@ checks:
 - each signing key: its secret key file there and closed to others,
   and its expiry (a failure once expired, a warning within 30 days);
 - the last garbage collection, scrub and audit check: a failure when
-  the last one failed or found problems, a warning when none went well
-  for three days;
+  the last one failed or found problems, a warning when the last went
+  more than three days ago;
 - settings rows going away, or that no setting of this build names,
   and `console_url` not set (a warning).
 
 `pkgpod doctor` runs on any host, against the server `--url` (or the
-saved login) names:
+saved login) names; one it cannot reach is a failure:
 
 - the server answers, and over https its certificate is trusted here
   (plain http to another host is a warning: passwords and tokens cross
@@ -1463,9 +1582,11 @@ saved login) names:
   the server's clock. Keep both synchronized with NTP
   (`timedatectl set-ntp true`, or chrony).
 
-To a server admin it adds `GET /api/v1/doctor`, the running server's
-checks: the same of its host and data (but the configuration file and
-whether its addresses are free), and what only it knows:
+To a server admin, logged in with `--admin` (a token of role admin),
+it adds `GET /api/v1/doctor`, the running server's checks, which
+answers the same report: the same of its host and data (but the
+configuration file and whether its addresses are free), and what only
+it knows:
 
 - each serving listener listening, or why it is not;
 - storages offline since it started, and one online whose mark is gone
@@ -1481,9 +1602,99 @@ whether its addresses are free), and what only it knows:
   by user alone. Set the proxy in `trusted_proxies`;
 - webhooks whose last delivery failed.
 
-Before a reverse proxy is given the server (a move, an upgrade), both
-are to say no failure: `admin doctor` after an import or restore,
-`doctor` once the server is up.
+The console's Server overview shows doctor's quick checks: the disks,
+the storages offline, the last runs and the clock ([Logs and the
+overview](#logs-and-the-overview)).
+
+### Cutover checklist
+
+Before clients are sent to a server on data new to it (a move by
+[dump](#portable-dumps), a [restore](#backups-and-restore)), check it
+in this order, and hand the reverse proxy over (or the DNS names) only
+at the end:
+
+1. With the server stopped, take the data in: `admin import` (the old
+   server stopped first) or `admin restore`. The import names each
+   storage it leaves offline, with the command.
+2. `sudo -u pkgpod pkgpod admin doctor`: no failure but those storages
+   (`storage <name>: offline: ...`, fixed by `pkgpod storage adopt
+   <name>`, which needs the server running). Mend the rest first: a
+   schema of another build, `quick_check`, a key, a TLS file, a
+   listener's address in use.
+3. Start the server and wait for readyz:
+
+   ```sh
+   systemctl start pkgpod
+   curl -fsS --retry 60 --retry-delay 1 --retry-connrefused http://127.0.0.1:8090/readyz
+   ```
+
+   It is 200: `ok`, or `degraded` with `storage_offline` for the
+   storages still to adopt. A 503 says why (`listener_failed`:
+   `pkgpod listener list`).
+4. Log in as a server admin: `pkgpod login -u <user> --admin` (an
+   import takes no token in; the old server's users log in with their
+   passwords).
+5. Adopt each storage taken over in place: `pkgpod storage adopt
+   <name>`. readyz is then `ok`, or `degraded` for a disk past a
+   threshold.
+6. `pkgpod doctor`, as that admin, so that it adds the running
+   server's checks: no failure. Read the warnings: an upstream not
+   reached, `console_url` not set, a hand build's version.
+7. Hand the reverse proxy over, then run `pkgpod doctor --url
+   https://pkg.example.org` from a client: the certificate, the
+   versions and the clocks as clients meet them.
+
+An [upgrade](#upgrading) keeps the data: after it, wait for readyz and
+run `pkgpod doctor` (steps 3 and 6).
+
+### Status and badges
+
+The status API, on the management listener:
+
+- `GET /api/v1/status`: the version and who the caller is (anonymous
+  callers too), and when the token sent stops working (`expires`): for
+  checking that the server answers;
+- `GET /api/v1/repos/<repo>/status` (`?package=<name>`): the current
+  version, packages, downloads in 30 days and, for a mirror, its syncs;
+  `ok` is false when a mirror's last sync failed. `pkgpod status <repo>
+  [--package <name>]` prints it.
+
+Badges, SVG, on every serving listener:
+`/.well-known/pkgpod/badges/<repo>/<kind>.svg`, kinds `status`,
+`version` (`?package=`), `downloads` (in 30 days, `?package=` for one)
+and `packages`. A public repository's are open. An internal or private
+one's need its badge token (`?token=`), which grants nothing else:
+`pkgpod badge <repo>` shows it (repository admins), `--new` makes one
+(an old one stops working), `--remove` removes it. Without it or a
+right to read the repository a badge is not found (404), answered as
+one of a repository that is not there and kept by no shared cache
+(`private, no-cache`, `Vary: Authorization`). A repository's Badges
+card in the console gives each badge's Markdown.
+
+### Logs and the overview
+
+The server logs to standard output (the journal: `journalctl -u
+pkgpod`), at the configuration's `log` level (`PKGPOD_LOG` overrides
+it), in colour only on a terminal and without its own time stamps when
+that output is the journal, which stamps each line. It also keeps its
+newest events since it started in memory (5000 at most) for server
+admins: the console's Server page, Logs (by level and text, following
+new ones), `pkgpod logs` (`--level warn`, `--grep debian`, `-f` to
+follow) and `GET /api/v1/logs`. A restart empties it; the journal keeps
+everything. It has the server's own events (listeners, jobs started and
+ended, cleanups, garbage collection, scrubs, disks past a threshold,
+requests refused past the limit, errors, failed logins), not a line per
+request: turn on the access log of the reverse proxy in front (Caddy
+keeps none without a `log` directive).
+
+The Server page's Overview lists recent changes (who did what), with
+counts at a glance (listeners, signing keys, jobs running and failed,
+errors and warnings logged since the start) and doctor's quick checks:
+the free space of each disk as last read, the storages offline, the
+last garbage collection, scrub and audit check, and whether the
+kernel's clock is synchronized, each in red when broken, in amber when
+it is to be looked at, with what fixes it on hovering it.
+`GET /api/v1/audit` gives the last 500 changes (server admins).
 
 ## Download statistics
 
@@ -1506,8 +1717,8 @@ with another schema (a development build before the first release) is
 refused too ("made by a pkgpod with another database schema"): move it
 with `pkgpod admin export`, run by the build that made it, and `pkgpod
 admin import` into a new data directory, as under [Portable
-dumps](#portable-dumps). Upgrade when no
-job runs (`pkgpod jobs`): a restart interrupts them.
+dumps](#portable-dumps). Upgrade when no job runs (`pkgpod jobs`): a
+restart interrupts them.
 
 With the package, install the new one (`apt install
 ./pkgpod_<version>-1_amd64.deb`, `~` in place of a pre-release's `-`:
@@ -1526,7 +1737,11 @@ systemctl restart pkgpod
 
 The running server goes on with the old binary until the restart. Do not
 run `pkgpod admin` in between: the new binary would bring the database
-forward under the old server.
+forward under the old server (`admin doctor` only reads, and says
+whether the new build takes the data).
+
+Then wait for readyz and run `pkgpod doctor`, as steps 3 and 6 of the
+[Cutover checklist](#cutover-checklist) do.
 
 ## Moving existing repositories in
 
@@ -1618,6 +1833,28 @@ started: a disk not mounted, or mounted elsewhere. `pkgpod storage
 list` says why; mount the disk and restart the server, or, for files
 that are the storage's, `pkgpod storage adopt <name>` ([A storage
 offline](#a-storage-offline)).
+
+**Uploads are answered 507, "the disk of ... is N% full".** That
+storage's disk, or the data directory's, is at or past
+`disk_refuse_percent`: it takes no new bytes until it is below again
+([Disk space](#disk-space)); `pkgpod storage list` shows how full each
+is. A 507 in the server's fixed words instead ("insufficient storage",
+"the server has no room for the upload") is a disk that filled before
+a reading saw it, or a full branch of a pool (mergerfs).
+
+**Requests are answered 503, "the server is busy".** More came at once
+than `max_requests` takes ([Requests at once](#requests-at-once)), and
+`Retry-After: 1` asks the client to try again. `/metrics` shows how
+many are in flight and how many were refused; raise the limit if the
+machine has room (`pkgpod settings --max-requests 512`), or find the
+clients that ask that much at once. The console and the API have their
+own limit, and stay open meanwhile.
+
+**readyz answers 503.** Its `reasons` say why, and a server admin is
+told `details` ([Health and readiness](#health-and-readiness)):
+`listener_starting` or `listener_failed`, `pkgpod listener list` (as
+above); `database`, the server's log (`pkgpod logs --level error`, or
+the journal).
 
 **A Debian mirror's sync fails with files gone upstream.** An upstream
 whose indexes list pool files it answers 404 or 410 for makes the sync
