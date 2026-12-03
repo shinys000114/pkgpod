@@ -844,6 +844,19 @@ since a plan computed a moment ago may name them. The rest is removed;
 a plan applied later that names what was removed is refused as stale.
 Mirrors' received trees are not the collector's.
 
+Commits go on while it runs. It marks what stays first, without the
+lock commits hold (shared), then removes tree objects, then blobs, in
+rounds of at most 256. Each round holds that lock exclusively, after
+marking the versions committed meanwhile: version ids grow in the
+order versions are committed, so those are the ids past the last it
+marked. A proxy's cache rows are written without that lock; they are
+read again before each round of blobs, and a blob fetched after that
+is kept by its time, which storing it (or storing it again) sets. A
+dry run takes no lock. Marking reads each tree object once
+(`Objects::reach`), a large directory part by part, so a version that
+changed one file of it costs the parts that changed, not the whole
+directory again.
+
 The server's daily run (`ops::daily`), the first time an hour after
 start, prunes ended jobs past `jobs_days`, checks the audit log's hash
 chain and, while it holds, prunes its rows past `audit_days`

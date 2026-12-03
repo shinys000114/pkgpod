@@ -2408,3 +2408,103 @@ fn deploy_guard_takes_no_name_the_group_has_from_another_member() {
     let err = put("a/new_2.0", Some(&via)).unwrap_err().to_string();
     assert_eq!(err, "g no longer publishes to d: send it again");
 }
+
+/// Makes every tree object, and every blob in `store`, older than any
+/// grace period: what a collection does not mark goes.
+fn gc_age(e: &Engine, store: &pkgpod_base::store::Store) {
+    e.db()
+        .write(|tx| tx.execute("UPDATE objects SET created = 0", []))
+        .unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
+    for (d, _) in store.list().unwrap() {
+        std::fs::File::options()
+            .append(true)
+            .open(store.path(&d))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+}
+
+/// Commits while a collection with no grace period runs, after it
+/// listed what is old and before a round removes it: what they name
+/// stays, kept by the versions marked again under the lock (its time
+/// keeps nothing). A rollback brings back the trees of a version
+/// retention let go; an upload names an old blob that nothing named,
+/// without storing it again.
+#[test]
+fn gc_commits_during_a_collection_keep_what_they_name() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    upload(&e, "r", "f/a_1", "one");
+    upload(&e, "r", "f/a_1", "two");
+    let v2 = e.version("r", 2).unwrap();
+    let plan = e.plan_rollback("r", 2, "t").unwrap();
+    e.update_settings("r", &json!({"keep_versions": 0, "keep_days": 0}))
+        .unwrap();
+    let r = e.repo("r").unwrap();
+    let store = r.store();
+    let (three, size) = store.put_bytes(b"three").unwrap();
+    gc_age(&e, &store);
+    let (mut rolled_back, mut named) = (false, false);
+    e.gc_with(Duration::ZERO, false, &mut |round| {
+        if !rolled_back && round.contains(&v2.root) {
+            e.apply(&plan, "t").unwrap();
+            rolled_back = true;
+        }
+        if !named && round.contains(&three) {
+            let up = Upload {
+                sha256: three,
+                size,
+                filename: None,
+            };
+            e.upload(&r, &up, &json!({"path": "f/c_1"}), "t").unwrap();
+            named = true;
+        }
+    })
+    .unwrap();
+    assert!(rolled_back && named, "not listed for removal");
+    let cold = pkgpod_engine::Objects::new(e.db().clone());
+    let vs = e.versions("r").unwrap();
+    assert_eq!(vs[0].seq, 5);
+    let files: Vec<String> = cold
+        .walk(&vs[0].root, "")
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(files, ["f/a_1", "f/c_1"]);
+    for v in &vs {
+        cold.walk(&v.served(), "").unwrap();
+    }
+    for b in ["one", "three"] {
+        assert!(store.has(&Digest::of(b.as_bytes())), "{b} went");
+    }
+}
+
+/// A proxy's fetch during a collection with no grace period stores an
+/// old blob again and keeps a row naming it, after the collection read
+/// the cache's rows (a cache commit takes no lock): the blob stays,
+/// kept by its time, which storing it again set.
+#[test]
+fn gc_a_cache_commit_during_the_sweep_keeps_its_blob() {
+    let (_d, e) = engine();
+    let p = proxy(&e, "px");
+    let store = p.store();
+    let (cached, _) = store.put_bytes(b"acme 1.0.0").unwrap();
+    gc_age(&e, &store);
+    let mut fetched = false;
+    e.gc_with(Duration::ZERO, false, &mut |round| {
+        if !fetched && round.contains(&cached) {
+            store.put_bytes(b"acme 1.0.0").unwrap();
+            let row = answer("acme/1.0.0", CacheKind::File, "acme 1.0.0", 1);
+            let c = e.cache_commit(p.id, 0, e.next_seq(), &row, &[]).unwrap();
+            assert_eq!(c, Commit::Kept);
+            fetched = true;
+        }
+    })
+    .unwrap();
+    assert!(fetched, "not listed for removal");
+    assert!(store.has(&cached), "the cached blob went");
+    assert_eq!(kept(&e, "px", "acme/1.0.0").0, Some(cached));
+}
