@@ -327,9 +327,9 @@ fn changes<'a>(before: &Reading, now: &'a Reading) -> Vec<(&'a Fs, String)> {
 
 /// Tells that filesystem `f`'s state changed, as `said` says: one line
 /// in the log (a warning, an error at refuse), an audit row of the
-/// server (`disk`, by `server`) and the webhook event `server` (once a
-/// day for each state of each filesystem). Neither failing stops the
-/// other.
+/// server (`disk`, by `server`) and the webhook event `server` (the
+/// same state of a filesystem again once a day at most). Neither
+/// failing stops the other.
 fn told(app: &App, f: &Fs, said: &str) {
     match f.state {
         DiskState::Ok => tracing::info!("{said}"),

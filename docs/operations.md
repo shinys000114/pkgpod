@@ -712,9 +712,9 @@ one found past a threshold), the server tells it once: a line in the
 log (a warning, an error at `refuse`), an audit row of the server
 (`disk`, by `server`: `disk of storage main and the data directory:
 96% used, at or past disk_refuse_percent (95%)`, or `... ok again`)
-and the webhook event `server` (subject `disk`, each state once a day
-at most; see [Webhooks](usage/README.md#webhooks)). A disk at the edge
-of a threshold is told each time it crosses it, the webhook aside.
+and the webhook event `server` (subject `disk`; the same state again
+once a day at most; see [Webhooks](usage/README.md#webhooks)). A disk
+at the edge of a threshold is told each time it crosses it.
 
 ### A storage offline
 
@@ -1378,8 +1378,9 @@ What tells you how the server is doing:
 - `/metrics`: figures for Prometheus ([Metrics](#metrics));
 - the webhook event `server`: the server's own alerts (a disk past a
   threshold or below them again, a scrub's problems, a failed garbage
-  collection), each state once a day at most, to a chat or push hook
-  without Prometheus ([Webhooks](usage/README.md#webhooks));
+  collection), each change at once, the same state again once a day
+  at most, to a chat or push hook without Prometheus
+  ([Webhooks](usage/README.md#webhooks));
 - the console's Server overview and the server's log ([Logs and the
   overview](#logs-and-the-overview)), the audit log ([The audit
   log](#the-audit-log)), a repository's status and its badges ([Status

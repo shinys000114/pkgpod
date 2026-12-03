@@ -44,13 +44,13 @@
 //! another held until the hour is over and sent then, as of when it
 //! began, if the source still fails, and a `recovered` only after a
 //! `failing` sent, to the hooks it went to), and as the server tells
-//! its alerts (each state of each thing once a UTC day at most, queued
-//! at once). Each becomes a delivery per hook that was there when it
-//! happened (from the second the hook was made on), tried at once and
-//! again after 1, 5, 30 minutes and 2 hours when it fails; deliveries
-//! are kept 30 days. A round's deliveries are written with where the
-//! watch stands after them: the events of a round that failed are read
-//! again.
+//! its alerts (each change of a thing's state, the same state again
+//! once a UTC day at most, queued at once). Each becomes a delivery per
+//! hook that was there when it happened (from the second the hook was
+//! made on), tried at once and again after 1, 5, 30 minutes and 2 hours
+//! when it fails; deliveries are kept 30 days. A round's deliveries are
+//! written with where the watch stands after them: the events of a
+//! round that failed are read again.
 
 use std::collections::{HashMap, hash_map};
 use std::sync::Arc;
@@ -626,48 +626,51 @@ impl Alert<'_> {
         }
     }
 
-    /// What it is told once a day by: its subject, what (a disk's
-    /// filesystem), and its state.
-    fn key(&self) -> String {
+    /// What it tells of: its subject, and for a disk what is on the
+    /// filesystem.
+    fn thing(&self) -> String {
         match self {
-            Alert::Disk { of, .. } => format!("disk {of}: {}", self.state()),
-            _ => format!("{}: {}", self.subject(), self.state()),
+            Alert::Disk { of, .. } => format!("disk {of}"),
+            _ => self.subject().to_string(),
         }
     }
 }
 
-/// The marker (in `state`) of the alerts told today: each one's key
-/// ([`Alert::key`]) and the UTC day (Unix days) it was told.
+/// The marker (in `state`) of the alerts told today: of each thing
+/// ([`Alert::thing`]), the last state told and the UTC day (Unix days)
+/// it was told.
 const TOLD: &str = "webhooks.server";
 
 /// Tells `alert` to the active hooks of every repository that take
 /// `server` (a hook of some repositories never does), `summary` saying
-/// what happened in a few words; each state of each thing once a UTC
-/// day at most, the same told again that day sent to none. Queued at
-/// once, sent with the watch's next round. How many hooks it was queued
-/// for.
+/// what happened in a few words. A state other than the last told of
+/// its thing is told at once, so the receiver's last word is the
+/// thing's state (a disk that refuses again after a clear is told so);
+/// the last state told again is sent to none that UTC day, and once the
+/// next. Queued at once, sent with the watch's next round. How many
+/// hooks it was queued for.
 pub fn server_event(app: &App, alert: Alert, summary: &str) -> Result<usize> {
     server_event_at(app, alert, summary, pkgpod_base::now())
 }
 
 /// [`server_event`], at `now`.
 fn server_event_at(app: &App, alert: Alert, summary: &str, now: i64) -> Result<usize> {
-    let key = alert.key();
+    let (thing, state) = (alert.thing(), alert.state());
     let day = now.div_euclid(86400);
     let mut payload = json!({"event": "server", "subject": alert.subject(),
-        "state": alert.state(), "summary": summary, "time": now});
+        "state": state, "summary": summary, "time": now});
     if let Alert::Disk { of, .. } = alert {
         payload["of"] = json!(of);
     }
     app.db.write(|tx| {
-        let mut told: HashMap<String, i64> = tx
+        let mut told: HashMap<String, (String, i64)> = tx
             .query_row("SELECT value FROM state WHERE name = ?1", [TOLD], |r| {
                 r.get::<_, String>(0)
             })
             .optional()?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        if told.get(&key) == Some(&day) {
+        if told.get(&thing) == Some(&(state.to_string(), day)) {
             return Ok(0);
         }
         // Hooks made by now, of every repository, that take it.
@@ -691,9 +694,10 @@ fn server_event_at(app: &App, alert: Alert, summary: &str, now: i64) -> Result<u
                 n += 1;
             }
         }
-        // Today's only: a day gone tells again.
-        told.retain(|_, d| *d == day);
-        told.insert(key, day);
+        // Today's only: a state told on a day gone is told again, and
+        // another is told anyway.
+        told.retain(|_, (_, d)| *d == day);
+        told.insert(thing, (state.to_string(), day));
         let kept = serde_json::to_string(&told).expect("json");
         crate::auth::keys::set_state_in(tx, TOLD, Some(&kept))?;
         Ok::<_, Error>(n)
@@ -1503,10 +1507,11 @@ mod tests {
     }
 
     /// The server's alerts go to the active hooks of every repository
-    /// that take `server`, each state of each thing once a UTC day; a
-    /// hook of some repositories cannot take them.
+    /// that take `server`, each change of a thing's state at once, the
+    /// last state told again once a UTC day; a hook of some repositories
+    /// cannot take them.
     #[test]
-    fn hooks_server_go_to_hooks_of_every_repository_once_a_day() {
+    fn hooks_server_go_to_hooks_of_every_repository_each_change() {
         use crate::ops::disk::DiskState;
         let (_d, app) = crate::serving::proxy::tests::app();
         hosted(&app, "hello");
@@ -1541,28 +1546,27 @@ mod tests {
         assert!(sent("ver").is_empty() && sent("off").is_empty());
         // The same state again that day: told to none.
         assert_eq!(server_event_at(&app, Alert::Gc, gc, now + 1).unwrap(), 0);
-        // Another state, or another filesystem's: told.
-        let warn = |of| Alert::Disk {
-            of,
-            state: DiskState::Warn,
-        };
+        // Another filesystem's, or another state of one: told, each
+        // change that day, so a disk that refuses again after a clear
+        // is not left at clear; its last state again: to none.
+        let disk = |of, state| Alert::Disk { of, state };
         let main = "storage main and the data directory";
-        assert_eq!(server_event_at(&app, warn(main), "86%", now).unwrap(), 1);
-        assert_eq!(
-            server_event_at(&app, warn("storage big"), "90%", now).unwrap(),
-            1
-        );
-        let clear = Alert::Disk {
-            of: main,
-            state: DiskState::Ok,
-        };
-        assert_eq!(server_event_at(&app, clear, "50%", now).unwrap(), 1);
-        assert_eq!(server_event_at(&app, warn(main), "86%", now).unwrap(), 0);
+        let told = |state, said, at| server_event_at(&app, disk(main, state), said, at).unwrap();
+        assert_eq!(told(DiskState::Warn, "86%", now), 1);
+        let big = disk("storage big", DiskState::Warn);
+        assert_eq!(server_event_at(&app, big, "90%", now).unwrap(), 1);
+        assert_eq!(told(DiskState::Refuse, "96%", now), 1);
+        assert_eq!(told(DiskState::Ok, "50%", now), 1);
+        assert_eq!(told(DiskState::Refuse, "96%", now), 1);
+        assert_eq!(told(DiskState::Refuse, "97%", now + 1), 0);
         let got = sent("all");
-        assert_eq!(got.len(), 4, "{got:?}");
-        assert_eq!(got[0]["payload"]["state"], "clear", "{got:?}");
-        assert_eq!(got[0]["payload"]["of"], main, "{got:?}");
-        // The next UTC day, told again.
+        assert_eq!(got.len(), 6, "{got:?}");
+        let p = &got[0]["payload"];
+        let last = (&p["state"], &p["of"], &p["summary"]);
+        assert_eq!(last, (&json!("refuse"), &json!(main), &json!("96%")));
+        // The next UTC day, the last state told again, once.
+        assert_eq!(told(DiskState::Refuse, "97%", day), 1);
+        assert_eq!(told(DiskState::Refuse, "97%", day + 1), 0);
         assert_eq!(server_event_at(&app, Alert::Gc, gc, day).unwrap(), 1);
         assert_eq!(
             server_event_at(&app, Alert::Scrub, "1 blob", day).unwrap(),

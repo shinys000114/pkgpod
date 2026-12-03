@@ -660,9 +660,10 @@ Operations:
   console's Server overview shows its quick checks.
 - Webhook event `server`, for webhooks of every repository: the
   server's own alerts (a disk past a threshold or below them again, a
-  scrub's problems, a failed garbage collection), each state once a
-  UTC day at most, so a chat or push hook hears of them without
-  Prometheus.
+  scrub's problems, a failed garbage collection), each change of a
+  state at once (the last one sent is the state now) and the same
+  state again once a UTC day at most, so a chat or push hook hears of
+  them without Prometheus.
 - Health and readiness without a login: `/healthz` and `/readyz` on the
   management listener, `/.well-known/pkgpod/healthz` and `readyz` on
   every serving listener. readyz is 503 while a serving listener does

@@ -1139,11 +1139,12 @@ Gotify) hears of trouble without a Prometheus. Its `subject` and
 | `scrub` | `problems` | The daily scrub found files that versions name damaged or missing, or a version that cannot be read whole; `summary` says how many and which repositories (`pkgpod admin check` lists the files missing, of another size or marked damaged; `--deep` reads every file again, those that could not be read too). Files that only proxies' caches name are fetched again, not told. |
 | `gc` | `failed` | A garbage collection, daily or asked for, did not run to its end. A version that cannot be read whole stops it before it removes anything but what retention let go; a failure after (a database or disk error) leaves what it had not reached to the next collection. |
 
-Each state of each (of each filesystem, for a disk) is sent once a day
-(UTC) at most: told again that day, however often, it is sent to none;
-the next day it is sent again. A webhook made after the event is not
-sent it, and a webhook of some repositories (`--repos`) cannot take
-`server` (400).
+Each change of a state (of each filesystem, for a disk) is sent at
+once, so the last one sent is the state now: a disk that refuses again
+after a `clear` is sent `refuse` again. The last state sent, told
+again, is sent to none that day (UTC), and once the next day. A
+webhook made after the event is not sent it, and a webhook of some
+repositories (`--repos`) cannot take `server` (400).
 
 A `template` webhook sends the body it is given, with these
 placeholders filled in:
