@@ -597,7 +597,7 @@ struct Event {
     repo: String,
     payload: Value,
     /// A hook made after this second does not take it: when it
-    /// happened.
+    /// happened (a `recovered`: when its `failing` did).
     from: i64,
     /// The hooks it goes to, if not all that take it: those a
     /// `recovered`'s `failing` went to.
@@ -753,12 +753,12 @@ fn source_key(c: &SourceChange) -> SourceKey {
 
 /// What the [`Gate`] tells of a source: the change, when it happened
 /// (when the gate was given it, within the second), and for a
-/// `recovered` the hooks its `failing` went to.
+/// `recovered` the hooks its `failing` went to and when that happened.
 #[derive(Debug, Clone, PartialEq)]
 struct Told {
     change: SourceChange,
     at: i64,
-    to: Option<Vec<i64>>,
+    to: Option<(Vec<i64>, i64)>,
 }
 
 /// Which of what proxies' sources did ([`SourceChange`]) is told, and
@@ -775,9 +775,9 @@ struct Gate {
     /// When each proxy's last `failing` was told.
     last: HashMap<i64, i64>,
     /// The sources whose `failing` was told and that did not answer
-    /// since: the hooks it went to, once the round's fan-out says
-    /// ([`Gate::record`]).
-    told: HashMap<SourceKey, Option<Vec<i64>>>,
+    /// since: when it happened, and the hooks it went to, once the
+    /// round's fan-out says ([`Gate::record`]).
+    told: HashMap<SourceKey, (i64, Option<Vec<i64>>)>,
     /// The `failing`s not told yet, and when each happened, oldest
     /// first.
     held: Vec<(SourceChange, i64)>,
@@ -812,16 +812,19 @@ impl Gate {
                     continue;
                 }
                 match self.told.get(&key) {
-                    Some(Some(_)) => {
-                        let to = self.told.remove(&key).flatten();
+                    Some((_, Some(_))) => {
+                        let to = self
+                            .told
+                            .remove(&key)
+                            .and_then(|(since, to)| Some((to?, since)));
                         out.push(Told { change: c, at, to });
                     }
-                    Some(None) => self.next.push((c, at)),
+                    Some((_, None)) => self.next.push((c, at)),
                     None => {}
                 }
             } else if let hash_map::Entry::Vacant(e) = self.last.entry(c.repo) {
                 e.insert(now);
-                self.told.insert(key, None);
+                self.told.insert(key, (at, None));
                 out.push(Told {
                     change: c,
                     at,
@@ -838,7 +841,7 @@ impl Gate {
     /// (none where its round's fan-out failed): its `recovered` goes to
     /// them alone.
     fn record(&mut self, key: &SourceKey, hooks: Vec<i64>) {
-        if let Some(to @ None) = self.told.get_mut(key) {
+        if let Some((_, to @ None)) = self.told.get_mut(key) {
             *to = Some(hooks);
         }
     }
@@ -912,8 +915,11 @@ fn upstream_events(app: &App, told: &[Told]) -> Result<Vec<Event>> {
         if c.failing {
             e.failing = Some(source_key(c));
         } else {
-            // To the hooks its failing went to.
-            e.only = Some(to.clone().unwrap_or_default());
+            // To the hooks its failing went to, made by then (not one
+            // made since under a removed one's id).
+            let (hooks, since) = to.clone().unwrap_or_default();
+            e.only = Some(hooks);
+            e.from = since;
         }
         out.push(e);
     }
@@ -953,10 +959,8 @@ fn fan_out(app: &App, events: &[Event], cursor: Option<&Cursor>) -> Result<Vec<V
                     .iter()
                     .any(|x| *x == e.kind || (x == "job" && e.kind == "job-failed"));
                 let here = repos.is_empty() || repos.contains(&e.repo);
-                let took = match &e.only {
-                    Some(only) => only.contains(id),
-                    None => e.from >= *created,
-                };
+                let took =
+                    e.from >= *created && e.only.as_ref().is_none_or(|only| only.contains(id));
                 if wants && here && took {
                     queue_in(tx, *id, &e.kind, &e.payload)?;
                     to.push(*id);
@@ -1606,7 +1610,7 @@ mod tests {
                 assert_eq!(t.to, None);
                 g.record(&source_key(&t.change), vec![7]);
             } else {
-                assert_eq!(t.to, Some(vec![7]), "{t:?}");
+                assert_eq!(t.to.as_ref().map(|t| &t.0), Some(&vec![7]), "{t:?}");
             }
         }
         told.into_iter().map(|t| (t.change, t.at)).collect()
@@ -1682,7 +1686,7 @@ mod tests {
             [Told {
                 change: c(false),
                 at: 0,
-                to: Some(vec![3, 5])
+                to: Some((vec![3, 5], 0))
             }]
         );
         // Its failing's round failed: sent to none.
@@ -1690,7 +1694,7 @@ mod tests {
         assert_eq!(told.len(), 1, "{told:?}");
         g.record(&source_key(&c(true)), vec![]);
         let told = g.pass(vec![c(false)], 4001);
-        assert_eq!(told[0].to, Some(vec![]));
+        assert_eq!(told[0].to, Some((vec![], 4000)));
         assert!(g.repos().is_empty());
     }
 
@@ -1751,7 +1755,11 @@ mod tests {
         let fb = "https://registry.example.org/y";
         let mut older = c(r.id, None, Some("http://127.0.0.1:6"), true);
         older.generation = -1;
-        let t = |change: SourceChange, at: i64, to: Option<Vec<i64>>| Told { change, at, to };
+        let t = |change: SourceChange, at: i64, to: Option<Vec<i64>>| Told {
+            change,
+            at,
+            to: to.map(|to| (to, made)),
+        };
         let told = [
             t(c(r.id, None, None, true), made + 5, None),
             t(
@@ -1793,19 +1801,25 @@ mod tests {
 
         // A source that began to fail before the hook was made (its
         // failing held, told after): not sent to it, nor the recovered
-        // of a failing it was not sent.
+        // of a failing it was not sent, nor one of a failing before it
+        // was made that went to a removed hook of its id.
+        let recovered = c(r.id, Some(fb), Some("https://registry.example.org"), false);
         let told = [
             t(c(r.id, None, None, true), made - 1, None),
-            t(
-                c(r.id, Some(fb), Some("https://registry.example.org"), false),
-                made + 9,
-                Some(vec![]),
-            ),
+            t(recovered.clone(), made + 9, Some(vec![])),
+            Told {
+                change: recovered,
+                at: made + 9,
+                to: Some((vec![id], made - 1)),
+            },
         ];
         let events = upstream_events(&app, &told).unwrap();
-        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events.len(), 3, "{events:?}");
         let none: Vec<i64> = Vec::new();
-        assert_eq!(fan_out(&app, &events, None).unwrap(), [none.clone(), none]);
+        assert_eq!(
+            fan_out(&app, &events, None).unwrap(),
+            [none.clone(), none.clone(), none]
+        );
         assert_eq!(deliveries(&app, "up", 10).unwrap().len(), 2);
     }
 
