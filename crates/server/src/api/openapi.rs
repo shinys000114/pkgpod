@@ -2335,7 +2335,7 @@ pub fn document() -> Value {
             "title": "pkgpod",
             "version": pkgpod_base::version(),
             "license": {"name": "GNU Affero General Public License v3.0 only", "identifier": env!("CARGO_PKG_LICENSE")},
-            "description": "The management API. Changes to a repository's tree are plans: without ?apply=1 a call returns what it would do and a plan id; POST /api/v1/plans/{id}/apply applies it if the repository has not changed meanwhile. The console's session cookie works too; changes then need the X-CSRF-Token header. Outside /api/v1 and without a login, GET /healthz says the server answers and GET /readyz whether it is ready (503 while not: a serving listener not listening, the server stopping, its database not read; 200 ok, or degraded with the reasons' codes)."
+            "description": "The management API. Changes to a repository's tree are plans: without ?apply=1 a call returns what it would do and a plan id; POST /api/v1/plans/{id}/apply applies it if the repository has not changed meanwhile. The console's session cookie works too; changes then need the X-CSRF-Token header. Outside /api/v1 and without a login, GET /healthz says the server answers and GET /readyz whether it is ready (503 while the server is stopping or its database cannot be read; 200 ok, or degraded with the reasons' codes, a serving listener not listening among them)."
         },
         "components": {
             "securitySchemes": {
