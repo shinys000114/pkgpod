@@ -1797,10 +1797,28 @@ pub(crate) async fn upload(
     Path(repo): Path<String>,
     req: Request,
 ) -> Result<Json<Value>> {
-    let r = {
-        let (app2, c2, repo2) = (app.clone(), c.clone(), repo.clone());
-        blocking(&app, move |_| app2.repo_for(&c2, &repo2, Role::Write)).await?
-    };
+    let r = upload_to(&app, &c, &repo).await?;
+    upload_into(app, c, r, req).await
+}
+
+/// The repository an upload to `repo` by `c` goes to, before its body
+/// is read: one `c` may write, whose disk, and the data directory's,
+/// takes new bytes ([`crate::ops::disk::Disks::takes`]: 507 when one is
+/// too full).
+pub(crate) async fn upload_to(app: &Arc<App>, c: &Caller, repo: &str) -> Result<RepoInfo> {
+    let (c2, repo2) = (c.clone(), repo.to_string());
+    let r = blocking(app, move |app| app.repo_for(&c2, &repo2, Role::Write)).await?;
+    app.disk.takes(&r.storage)?;
+    Ok(r)
+}
+
+/// [`upload`] to `r`, as [`upload_to`] found it.
+pub(crate) async fn upload_into(
+    app: Arc<App>,
+    c: Caller,
+    r: RepoInfo,
+    req: Request,
+) -> Result<Json<Value>> {
     let mut params = crate::serving::query_params(req.uri().query().unwrap_or(""));
     let multipart = req
         .headers()

@@ -174,3 +174,147 @@ fn hooks_server_a_failed_gc_is_told_once_a_day() {
     };
     assert_eq!((server("all"), server("ver")), (1, 0));
 }
+
+/// From `disk_refuse_percent` on, no new bytes go in: the serving
+/// listener refuses a write that sends a body (a registry's push too,
+/// to a caller who may write), the API and the console an upload, and
+/// no sync or import starts, each a 507 in the same words, before any
+/// of the body is kept. Reads, deletes, labels, collections and logins
+/// (the console's) go on. The change is told (an audit row, the `server` event) and
+/// `storage list` shows it; below the threshold, uploads go in again.
+/// The threshold is 1% here: the test's temporary directory is on a
+/// disk at least that full.
+#[test]
+fn disk_guard_refuses_new_bytes_and_keeps_the_rest() {
+    use reqwest::Method;
+    let s = Server::start();
+    s.mkrepo("f -f files");
+    s.upload_text("f", "a.txt", "hello 1.0.0");
+    s.mkrepo("o -f oci");
+    s.mkrepo("m -f files -k mirror -s source=rsync://127.0.0.1:9/m/");
+    let tok = s.mktoken("ci --repos f,o --write");
+    let hook = format!("http://127.0.0.1:{}/hook", dead_port());
+    s.cli(&["webhook", "add", "alerts", &hook, "--events", "server"])
+        .unwrap();
+    let main = |s: &Server| {
+        let all = s.json(&["storage", "list"]);
+        all.as_array().unwrap()[0].clone()
+    };
+    assert_eq!(main(&s)["state"], "ok");
+
+    s.cli(&["settings", "--disk-refuse-percent", "1"]).unwrap();
+    let st = main(&s);
+    assert_eq!(
+        st["state"], "refuse",
+        "the disk of the test's files is past 1%: {st}"
+    );
+    let used = st["used"].as_u64().unwrap();
+    let full =
+        format!("the disk of storage main is {used}% full: the server takes no new bytes from 1%");
+    let listed = s.cli(&["storage", "list"]).unwrap();
+    let head = listed.lines().next().unwrap();
+    assert!(head.starts_with("NAME  PATH"), "{listed}");
+    for col in ["USED", "FREE", "DISK", "STATE"] {
+        assert!(head.contains(col), "{listed}");
+    }
+    let row = listed.lines().nth(1).unwrap();
+    assert!(
+        row.contains(&format!(" {used}% ")) && row.contains(" refuse "),
+        "{listed}"
+    );
+    assert!(row.ends_with("online"), "{listed}");
+    let told = format!(
+        "disk of storage main and the data directory: {used}% used, at or past disk_refuse_percent (1%)"
+    );
+    assert_eq!(audited_rows(&s, "", "disk"), std::slice::from_ref(&told));
+    let d = s.json(&["webhook", "deliveries", "alerts"]);
+    let p = &d[0]["payload"];
+    let said = (&p["subject"], &p["state"], &p["summary"]);
+    assert_eq!(
+        said,
+        (&"disk".into(), &"refuse".into(), &told.clone().into()),
+        "{d}"
+    );
+
+    // Writes with a body: refused before it is read, in the same words.
+    let put = send_as(Method::PUT, &s.url("/f/b.txt"), Who::Basic(&tok), "hello b");
+    assert_eq!(
+        (put.status, put.body.trim()),
+        (507, full.as_str()),
+        "{put:?}"
+    );
+    let b = s.dir.path().join("b.txt");
+    std::fs::write(&b, "hello b").unwrap();
+    let e = s
+        .cli(&["upload", "f", b.to_str().unwrap(), "-s", "path=b.txt"])
+        .unwrap_err();
+    assert!(e.contains(&full), "{e}");
+    let (c, sid, csrf) = console_login(&s, "admin", &admin_password(&s));
+    let form = reqwest::blocking::multipart::Form::new()
+        .text("path", "b.txt")
+        .part(
+            "file",
+            reqwest::blocking::multipart::Part::text("hello b").file_name("b.txt"),
+        );
+    let r = c
+        .post(format!("{}/c/r/f/upload", s.api))
+        .header("cookie", format!("pkgpod_session={sid}"))
+        .header("x-csrf-token", &csrf)
+        .multipart(form)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let page = r.text().unwrap();
+    assert!(page.contains(&full), "{page}");
+    // A push, to a caller who may write; anyone else is answered as
+    // ever.
+    let reg = Reg::of(&s, Some(&tok));
+    let r = reg
+        .req(Method::POST, "/v2/o/hello/blobs/uploads/")
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 507);
+    let v: Value = r.json().unwrap();
+    assert_eq!(v["errors"][0]["code"], "UNKNOWN", "{v}");
+    assert_eq!(v["errors"][0]["message"], full.as_str(), "{v}");
+    let anon = Reg::of(&s, None);
+    assert_eq!(anon.status(Method::POST, "/v2/o/hello/blobs/uploads/"), 401);
+    // Nothing starts that would fill the disk.
+    assert!(s.cli(&["sync", "m"]).unwrap_err().contains(&full));
+    let src = s.url("/f/");
+    let e = s.cli(&["import", "f", &src]).unwrap_err();
+    assert!(e.contains(&full), "{e}");
+    assert!(s.json(&["jobs"]).as_array().unwrap().is_empty());
+
+    // What adds no bytes goes on.
+    let got = send_as(Method::GET, &s.url("/f/a.txt"), Who::Basic(&tok), "");
+    assert_eq!((got.status, got.body.as_str()), (200, "hello 1.0.0"));
+    s.cli(&["label", "f", "first"]).unwrap();
+    s.cli(&["rm", "f", "a.txt", "-y"]).unwrap();
+    s.cli(&["gc"]).unwrap();
+    let files = s.json(&["ls", "f"]);
+    assert_eq!(
+        files["entries"].as_array().map(Vec::len),
+        Some(0),
+        "{files}"
+    );
+
+    // Below the threshold (0: off): ok again, told; uploads go in, and
+    // nothing of the refused ones was kept.
+    s.cli(&["settings", "--disk-refuse-percent", "0"]).unwrap();
+    assert_eq!(main(&s)["state"], "ok");
+    let rows = audited_rows(&s, "", "disk");
+    let again = format!("disk of storage main and the data directory: {used}% used, ok again");
+    assert_eq!(rows, [again, told]);
+    let files = s.json(&["ls", "f"]);
+    assert_eq!(
+        files["entries"].as_array().map(Vec::len),
+        Some(0),
+        "{files}"
+    );
+    let put = send_as(Method::PUT, &s.url("/f/b.txt"), Who::Basic(&tok), "hello b");
+    assert_eq!(put.status, 201, "{put:?}");
+    s.cli(&["upload", "f", b.to_str().unwrap(), "-s", "path=c.txt"])
+        .unwrap();
+    reg.blob("o/hello", b"hello layer");
+}

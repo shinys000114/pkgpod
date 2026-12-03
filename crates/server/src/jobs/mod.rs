@@ -763,7 +763,9 @@ type Work = Box<
 
 /// Starts a sync of mirror `r`, as its caller found it; returns the job
 /// id. Refused if `r` was deleted since (whether or not another was made
-/// under its name).
+/// under its name), and while its disk, or the data directory's, takes
+/// no new bytes ([`crate::ops::disk::Disks::takes`]; one running goes
+/// on).
 pub fn start_sync(app: &Arc<App>, names: &Names, r: &RepoInfo, actor: &str) -> Result<i64> {
     sync_job(app, names, r, actor, None)
 }
@@ -788,6 +790,7 @@ fn sync_job(
     if r.kind != Kind::Mirror {
         return Err(Error::Invalid(format!("{} is not a mirror", r.name)));
     }
+    app.disk.takes(&r.storage)?;
     start_again(
         app,
         names,
@@ -1597,12 +1600,16 @@ pub fn scheduler(app: Arc<App>) -> tokio::task::JoinHandle<()> {
 
 /// Starts the sync of mirror `r`, as the scheduler read it, whose
 /// schedule matches the minute: if it is still that mirror (not one made
-/// again under its name since).
+/// again under its name since). One its disk refuses is skipped, said
+/// in a line of the log; the next match tries again.
 fn scheduled_sync(app: &Arc<App>, r: &RepoInfo) {
     if app.jobs.running(&r.name).is_none() {
         let names = app.hold_names();
         match start_sync(app, &names, r, "schedule") {
             Ok(id) => tracing::info!("{}: scheduled sync, job {id}", r.name),
+            Err(e @ Error::Full { .. }) => {
+                tracing::warn!("{}: scheduled sync skipped: {e}", r.name)
+            }
             Err(e) => tracing::warn!("{}: scheduled sync: {e}", r.name),
         }
     }
@@ -1681,6 +1688,69 @@ mod tests {
             "test",
         )
         .unwrap()
+    }
+
+    /// No sync or import starts while its repository's disk, or the data
+    /// directory's, takes no new bytes: asked for, it is refused (507),
+    /// and a schedule skips it with a line in the log; other jobs start.
+    /// Once the disk is below the threshold again, they start.
+    #[test]
+    fn disk_guard_refuses_syncs_and_imports_to_start() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let (_d, app) = app();
+        let avail = crate::ops::disk::tests::fake(&app);
+        let m = made(
+            &app,
+            "m",
+            Kind::Mirror,
+            json!({"source": "rsync://127.0.0.1:9/m/"}),
+        );
+        let h = made(&app, "hello", Kind::Hosted, json!({}));
+        *avail.lock().unwrap() = (40, 500);
+        app.disk.sample(&app);
+        let full = "the disk of storage main is 96% full: the server takes no new bytes from 95%";
+        let names = app.hold_names();
+        let e = start_sync(&app, &names, &m, "ann").unwrap_err();
+        assert!(matches!(e, Error::Full { .. }), "{e:?}");
+        assert_eq!((e.to_string().as_str(), e.status().as_u16()), (full, 507));
+        let req: import::ImportReq =
+            serde_json::from_value(json!({"source": "http://127.0.0.1:9/files/"})).unwrap();
+        let e = import::start(&app, &names, "hello", req, Reach::Internal, "ann").unwrap_err();
+        assert_eq!(e.to_string(), full);
+        drop(names);
+        let w = crate::serving::proxy::tests::Warned::default();
+        let log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        scheduled_sync(&app, &m);
+        drop(log);
+        let said = std::mem::take(&mut *w.0.lock().unwrap());
+        assert_eq!(said, [format!("m: scheduled sync skipped: {full}")]);
+        assert!(list(&app.db, None, 10).unwrap().is_empty());
+        // Another kind of job starts.
+        let id = start(
+            &app,
+            &app.hold_names(),
+            h.clone(),
+            "test",
+            "ann",
+            Box::new(|_, _, _, _| Ok((true, "done".into(), Value::Null))),
+        )
+        .unwrap();
+        let t = std::time::Instant::now();
+        while app.jobs.running("hello").is_some() {
+            assert!(t.elapsed() < Duration::from_secs(20), "job {id} runs on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(get(&app.db, id).unwrap().state, "ok");
+        // Below the threshold again: started (the sync then fails, its
+        // source not there).
+        *avail.lock().unwrap() = (500, 500);
+        app.disk.sample(&app);
+        let id = start_sync(&app, &app.hold_names(), &m, "ann").unwrap();
+        let t = std::time::Instant::now();
+        while app.jobs.running("m").is_some() {
+            assert!(t.elapsed() < Duration::from_secs(20), "job {id} runs on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// How SQLite runs statement `q` (EXPLAIN QUERY PLAN's details).

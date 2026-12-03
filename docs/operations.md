@@ -586,14 +586,45 @@ default 85) or `refuse` (at or past `disk_refuse_percent`, default
 pkgpod settings --disk-warn-percent 80 --disk-refuse-percent 95
 ```
 
-`pkgpod storage list --json` (the API's `GET /api/v1/storages`) gives
-each storage's `used`, `free` (bytes free to the server) and `state`
-(null for one not read), the console's Server overview one figure per
-filesystem, marked from `warn` on, and the log a line each time a
-filesystem's state changes (a warning, an error at `refuse`). New
-bytes refused for a full disk are answered 507, code `disk_full`, in
+`pkgpod storage list` shows each storage's use, free bytes and state
+(`-` for one not read; `--json`, as the API's `GET /api/v1/storages`,
+gives `used`, `free` (bytes free to the server) and `state`, null
+there), the console's Server overview one figure per filesystem,
+marked from `warn` on. Each time a filesystem's state changes (and as
+the server starts, for one found past a threshold), the server tells
+it once: a line in the log (a warning, an error at `refuse`), an audit
+row of the server (`disk`, by `server`: `disk of storage main and the
+data directory: 96% used, at or past disk_refuse_percent (95%)`, or
+`... ok again`) and the webhook event `server` (subject `disk`, see
+[Webhooks](usage/README.md#webhooks)).
+
+While a filesystem is in `refuse`, no new bytes go to it, refused
+before the request's body is read: those of a storage there go to no
+repository on it, and while the data directory's is, none go
+anywhere. Refused:
+
+- a write to a repository's address that sends a body (an upload, a
+  publish: `twine`, `npm publish`, `cargo publish`, a `PUT` of a file,
+  npm's dist-tag and deprecation changes too), and a registry's push
+  (`POST`, `PUT`, `PATCH` under `/v2/`) by a caller who may write the
+  repository (another is answered as ever);
+- `pkgpod upload` (`POST /api/v1/repos/{repo}/upload`) and the console's
+  upload;
+- the start of a sync or an import, asked for (`pkgpod sync`,
+  `pkgpod import`) or by the server after a stop; a scheduled sync is
+  skipped, with a line in the log (`m: scheduled sync skipped: ...`).
+
+Each is answered 507, code `disk_full` (the API's envelope; plain text
+at a repository's address, the registry's error body under `/v2/`), in
 words that say how full and the threshold: `the disk of storage main
-is 96% full: the server takes no new bytes from 95%`.
+is 96% full: the server takes no new bytes from 95%`. Everything else
+goes on: reads, deletes and yanks (a write without a body), labels,
+promotions, plans and rollbacks, garbage collection and the cleanup,
+logins, audit rows, a sync already running, and proxies, which still
+cache what they fetch (bound a proxy's cache with `max_mib`). Once
+files are removed or collected and the disk is below the threshold,
+the next reading (30 seconds at most) takes bytes again; a change of
+either setting reads at once.
 
 ### A storage offline
 

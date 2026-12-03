@@ -15,7 +15,10 @@
 //! `disk_refuse_percent`), 0 turning either off. Each storage's reading
 //! is in the engine's storage list (`GET /api/v1/storages`), and the
 //! console's Server overview has one figure per filesystem; whether new
-//! bytes may go to a storage is [`Disks::takes`]'s to say.
+//! bytes may go to a storage is [`Disks::takes`]'s to say. Each change
+//! of a filesystem's state is told once: a line in the log, an audit row
+//! (`disk`, of the server) and the webhook event `server`
+//! ([`crate::ops::webhooks::Alert::Disk`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -160,8 +163,8 @@ impl Default for Disks {
 
 impl Disks {
     /// Reads every filesystem now: keeps the reading, gives each storage
-    /// its filesystem's to the engine, logs each filesystem whose state
-    /// changed, and returns it. Blocking.
+    /// its filesystem's to the engine, tells of each filesystem whose
+    /// state changed ([`told`]), and returns it. Blocking.
     pub fn sample(&self, app: &App) -> Reading {
         let _one = self.reading.lock().unwrap_or_else(|e| e.into_inner());
         let storages = match app.engine.storages() {
@@ -222,7 +225,9 @@ impl Disks {
             &mut *self.last.write().unwrap_or_else(|e| e.into_inner()),
             now.clone(),
         );
-        log_changes(&before, &now);
+        for (f, said) in changes(&before, &now) {
+            told(app, f, &said);
+        }
         now
     }
 
@@ -255,6 +260,13 @@ impl Disks {
         }
     }
 
+    /// Whether a filesystem was last read in refuse: some new bytes are
+    /// refused ([`Disks::takes`]).
+    pub fn refusing(&self) -> bool {
+        let r = self.last.read().unwrap_or_else(|e| e.into_inner());
+        r.fs.iter().any(|f| f.state == DiskState::Refuse)
+    }
+
     /// Asks [`watch`] to read every filesystem at once (or a second
     /// after its last reading).
     pub fn kick(&self) {
@@ -268,9 +280,11 @@ impl Disks {
     }
 }
 
-/// Logs each filesystem whose state is not what it was (one not read
-/// before was ok).
-fn log_changes(before: &Reading, now: &Reading) {
+/// Each filesystem whose state is not what it was (one not read before
+/// was ok), with what is said of it: `disk of storage main and the data
+/// directory: 96% used, at or past disk_refuse_percent (95%)`.
+fn changes<'a>(before: &Reading, now: &'a Reading) -> Vec<(&'a Fs, String)> {
+    let mut out = Vec::new();
     for f in &now.fs {
         let was = before
             .fs
@@ -280,20 +294,42 @@ fn log_changes(before: &Reading, now: &Reading) {
         if was == f.state {
             continue;
         }
-        let names = f.names();
-        match f.state {
-            DiskState::Ok => tracing::info!("disk of {names}: {}% used, ok again", f.used),
-            DiskState::Warn => tracing::warn!(
-                "disk of {names}: {}% used, at or past disk_warn_percent ({}%)",
-                f.used,
+        let (names, used) = (f.names(), f.used);
+        let said = match f.state {
+            DiskState::Ok => format!("disk of {names}: {used}% used, ok again"),
+            DiskState::Warn => format!(
+                "disk of {names}: {used}% used, at or past disk_warn_percent ({}%)",
                 now.warn
             ),
-            DiskState::Refuse => tracing::error!(
-                "disk of {names}: {}% used, at or past disk_refuse_percent ({}%)",
-                f.used,
+            DiskState::Refuse => format!(
+                "disk of {names}: {used}% used, at or past disk_refuse_percent ({}%)",
                 now.refuse
             ),
-        }
+        };
+        out.push((f, said));
+    }
+    out
+}
+
+/// Tells that filesystem `f`'s state changed, as `said` says: one line
+/// in the log (a warning, an error at refuse), an audit row of the
+/// server (`disk`, by `server`) and the webhook event `server` (once a
+/// day for each state of each filesystem). Neither failing stops the
+/// other.
+fn told(app: &App, f: &Fs, said: &str) {
+    match f.state {
+        DiskState::Ok => tracing::info!("{said}"),
+        DiskState::Warn => tracing::warn!("{said}"),
+        DiskState::Refuse => tracing::error!("{said}"),
+    }
+    app.auth.audit("server", "disk", "", said);
+    let names = f.names();
+    let alert = crate::ops::webhooks::Alert::Disk {
+        of: &names,
+        state: f.state,
+    };
+    if let Err(e) = crate::ops::webhooks::server_event(app, alert, said) {
+        tracing::warn!("webhooks: event server not queued ({said}): {e}");
     }
 }
 
@@ -329,13 +365,13 @@ pub async fn answered(State(app): State<Arc<App>>, r: Response) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A test's filesystems: the data directory's (`main` on it) of id 1,
     /// any other of id 2; each has 1000 blocks of 4096 bytes, and the
     /// blocks free to the server `avail` says (data's, other's).
-    fn fake(app: &App) -> Arc<Mutex<(u64, u64)>> {
+    pub(crate) fn fake(app: &App) -> Arc<Mutex<(u64, u64)>> {
         let avail = Arc::new(Mutex::new((500, 500)));
         let data = app.cfg.data_dir.clone();
         let a = avail.clone();
@@ -496,6 +532,105 @@ mod tests {
             (&"disk_full".into(), &"transient".into())
         );
         assert!(v["error"].as_str().unwrap().contains("100% full"), "{v}");
+    }
+
+    /// Each change of a filesystem's state is told once: a line in the
+    /// log, an audit row of the server (`disk`, by `server`) and the
+    /// webhook event `server` (of `disk`, naming what is on it); a
+    /// reading that finds it as before tells nothing, nor does one ok
+    /// from the first.
+    #[test]
+    fn disk_guard_state_changes_are_told_once() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let (d, app) = crate::serving::proxy::tests::app();
+        let avail = fake(&app);
+        app.engine
+            .set_storage("big", &d.path().join("big"), false)
+            .unwrap();
+        let hook = crate::ops::webhooks::Hook {
+            name: "alerts".into(),
+            url: "http://127.0.0.1:9/hook".into(),
+            kind: "json".into(),
+            secret: None,
+            has_secret: false,
+            events: vec!["server".into()],
+            repos: Vec::new(),
+            active: true,
+            template: String::new(),
+            content_type: String::new(),
+            created: 0,
+            last: None,
+        };
+        crate::ops::webhooks::put_hook(&app, hook).unwrap();
+        let w = crate::serving::proxy::tests::Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        let logged = || std::mem::take(&mut *w.0.lock().unwrap());
+        // (kind, actor, target, detail) of each disk row, newest first.
+        let rows = || -> Vec<(String, String, String, String)> {
+            let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+            let all = app.auth.audit_log(50).unwrap();
+            all.iter()
+                .filter(|r| r["action"] == "disk")
+                .map(|r| {
+                    (
+                        s(&r["kind"]),
+                        s(&r["actor"]),
+                        s(&r["target"]),
+                        s(&r["detail"]),
+                    )
+                })
+                .collect()
+        };
+        // (state, of, summary) of each event sent, newest first.
+        let sent = || -> Vec<(String, String, String)> {
+            let all = crate::ops::webhooks::deliveries(&app, "alerts", 50).unwrap();
+            let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+            all.iter()
+                .filter(|d| d["event"] == "server")
+                .map(|d| d["payload"].clone())
+                .inspect(|p| assert_eq!(p["subject"], "disk", "{p}"))
+                .map(|p| (s(&p["state"]), s(&p["of"]), s(&p["summary"])))
+                .collect()
+        };
+        app.disk.sample(&app);
+        assert!(rows().is_empty() && sent().is_empty());
+        assert_eq!(logged(), Vec::<String>::new());
+
+        let main = "storage main and the data directory";
+        let warn = format!("disk of {main}: 90% used, at or past disk_warn_percent (85%)");
+        *avail.lock().unwrap() = (100, 500);
+        app.disk.sample(&app);
+        app.disk.sample(&app);
+        assert_eq!(logged(), std::slice::from_ref(&warn));
+        let refuse = "disk of storage big: 96% used, at or past disk_refuse_percent (95%)";
+        let clear = format!("disk of {main}: 50% used, ok again");
+        *avail.lock().unwrap() = (500, 40);
+        app.disk.sample(&app);
+        app.disk.sample(&app);
+        assert!(app.disk.refusing());
+        let row = |d: &str| {
+            (
+                "server".into(),
+                "server".into(),
+                String::new(),
+                d.to_string(),
+            )
+        };
+        assert_eq!(rows(), [row(refuse), row(&clear), row(&warn)]);
+        let ev = |st: &str, of: &str, d: &str| (st.to_string(), of.to_string(), d.to_string());
+        assert_eq!(
+            sent(),
+            [
+                ev("refuse", "storage big", refuse),
+                ev("clear", main, &clear),
+                ev("warn", main, &warn)
+            ]
+        );
+        *avail.lock().unwrap() = (500, 500);
+        app.disk.sample(&app);
+        assert!(!app.disk.refusing());
+        assert_eq!(rows().len(), 4);
+        assert_eq!(sent()[0].0, "clear");
     }
 
     /// The watch reads every filesystem when a 507 is answered, a

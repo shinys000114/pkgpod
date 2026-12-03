@@ -404,6 +404,28 @@ pub(crate) async fn drain_refused(req: Request, next: axum::middleware::Next) ->
     .await
 }
 
+/// The answer to new bytes refused as their disk is too full
+/// ([`crate::ops::disk::Disks::takes`], `e`): 507 in its words, which
+/// say how full and the threshold and name no path; as the registry's
+/// errors are for an image (`oci`).
+pub(crate) fn full(e: &Error, oci: bool) -> Response {
+    let st = StatusCode::INSUFFICIENT_STORAGE;
+    let mut r = if oci {
+        let body =
+            json!({"errors": [{"code": "UNKNOWN", "message": e.to_string(), "detail": null}]});
+        let mut r = (st, axum::Json(body)).into_response();
+        r.headers_mut().insert(
+            "Docker-Distribution-API-Version",
+            HeaderValue::from_static("registry/2.0"),
+        );
+        r
+    } else {
+        (st, format!("{e}\n")).into_response()
+    };
+    cache::set(r.headers_mut(), Class::Error, st);
+    r
+}
+
 pub(crate) fn status(s: StatusCode) -> Response {
     (s, s.canonical_reason().unwrap_or("")).into_response()
 }
@@ -633,6 +655,28 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             .unwrap_or(true);
             if off {
                 return drained(req, crate::api::storages::unavailable()).await;
+            }
+        }
+        // New bytes to an image whose disk, or the data directory's, is
+        // too full, from a caller who may write it: refused before the
+        // body is read, in the registry's words (a delete goes on). Any
+        // other caller is answered as ever: challenged, or refused.
+        if app.disk.refusing()
+            && matches!(method, Method::POST | Method::PUT | Method::PATCH)
+            && let Some(repo) = crate::protocols::oci::claimed(&table, &host, &rest)
+        {
+            let (app2, c) = (app.clone(), caller.clone());
+            let refused = tokio::task::spawn_blocking(move || {
+                let s = app2.served(&repo).ok()?;
+                let writes = s.repo.kind == Kind::Hosted
+                    && role(&app2, &c, &s.repo).is_some_and(|r| r >= Role::Write);
+                writes.then(|| app2.disk.takes(&s.repo.storage).err())?
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(e) = refused {
+                return drained(req, full(&e, true)).await;
             }
         }
         let mut r = match crate::protocols::oci::handle(
@@ -1183,6 +1227,15 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         if off {
             return drained(req, crate::api::storages::unavailable()).await;
         }
+    }
+    // New bytes to a repository whose disk, or the data directory's, is
+    // too full: a write that sends a body (an upload, a publish) is
+    // refused before it is read; one without (a delete, a yank) goes on.
+    if route.need.writes()
+        && !axum::body::HttpBody::is_end_stream(req.body())
+        && let Err(e) = app.disk.takes(&at.served.repo.storage)
+    {
+        return drained(req, full(&e, false)).await;
     }
     match handler {
         Handler::Group => Box::pin(crate::serving::group::serve(app, at, req)).await,

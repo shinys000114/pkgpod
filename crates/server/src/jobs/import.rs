@@ -91,7 +91,9 @@ fn local_dir(p: &std::path::Path) -> Result<std::path::PathBuf> {
 /// a server admin ([`Reach::Internal`]), whose import may also read a
 /// directory on the server, or anyone else ([`Reach::Public`]: public
 /// addresses and what `upstream_allow` lists). The source is read here,
-/// once, for the repository's format; the job fetches from that.
+/// once, for the repository's format; the job fetches from that. None
+/// starts while the repository's disk, or the data directory's, takes no
+/// new bytes ([`crate::ops::disk::Disks::takes`]).
 pub fn start(
     app: &Arc<App>,
     names: &crate::Names,
@@ -101,6 +103,7 @@ pub fn start(
     actor: &str,
 ) -> Result<i64> {
     let r = app.engine.repo(repo)?;
+    app.disk.takes(&r.storage)?;
     // The source goes into the job's log and summary and the version's,
     // which every reader of the repository sees (anyone, for a public
     // one): it takes no user or password, and one is not echoed.

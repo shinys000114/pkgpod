@@ -109,9 +109,17 @@ pub(crate) async fn upload(
     Path(repo): Path<String>,
     req: Request,
 ) -> Response {
+    let c = v.who().0;
+    // Refused before its body is read (no right, a disk too full): the
+    // body read off first, so that the browser shows why, not a
+    // connection cut under it.
+    let r = match api::upload_to(&app, &c, &repo).await {
+        Ok(r) => r,
+        Err(e) => return crate::serving::drained(req, err_part(e)).await,
+    };
     // Form fields are params; unchecked boxes and empty fields dropped by
     // the API's multipart reading.
-    match api::upload(State(app), v.who(), Path(repo), req).await {
+    match api::upload_into(app, c, r, req).await {
         Ok(Json(list)) => render(&Message {
             ok: true,
             lines: list
