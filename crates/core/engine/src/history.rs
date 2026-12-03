@@ -13,6 +13,9 @@
 //! (so `keep_versions` may stay small), and they keep their blobs from
 //! garbage collection.
 //!
+//! A version is a content and a download name: the same content put
+//! there again under another name (a monthly file that did not change,
+//! its new dated name) is a version of its own, which its name finds.
 //! A version is found by its number (`seq`, from 1 for each path, never
 //! given again), by a date (YYYYMMDD) in its download name or of when
 //! it came in, and by its download name in its file's directory.
@@ -275,9 +278,12 @@ fn version_of((path, seq, sha256, size, added, name, meta): Row) -> FileVersion 
 /// (`explicit`, in order, by path), what the path held unless it is its
 /// newest row already (a file put there before the rule was), those
 /// named, then what the change puts there; then the oldest beyond the
-/// rule's count go. A content is not written twice in a row. A file the
-/// change removes whose content it names as a version of another path
-/// (fold-dates' dated files) moved there: its path keeps no row of it.
+/// rule's count go. A version is a content and a download name: the
+/// same pair is not written twice in a row, the same content under
+/// another name is (two dated files of one content, folded, are two
+/// versions). A file the change removes whose content it names as a
+/// version of another path (fold-dates' dated files) moved there: its
+/// path keeps no row of it.
 pub(crate) fn record(
     tx: &Transaction,
     r: &RepoInfo,
@@ -322,7 +328,7 @@ pub(crate) fn record(
         paths.entry(p).or_default();
     }
     let mut newest = tx.prepare_cached(
-        "SELECT seq, sha256 FROM file_history WHERE repo = ?1 AND path = ?2
+        "SELECT seq, sha256, name FROM file_history WHERE repo = ?1 AND path = ?2
          ORDER BY seq DESC LIMIT 1",
     )?;
     let mut ins = tx.prepare_cached(
@@ -331,21 +337,26 @@ pub(crate) fn record(
     )?;
     let mut came = tx.prepare_cached("SELECT added FROM catalog WHERE repo = ?1 AND path = ?2")?;
     for (path, (old, new)) in paths {
-        let last: Option<(i64, Digest)> = newest
-            .query_row(params![r.id, path], |x| Ok((x.get(0)?, x.get(1)?)))
+        let last: Option<(i64, Digest, String)> = newest
+            .query_row(params![r.id, path], |x| {
+                Ok((x.get(0)?, x.get(1)?, x.get(2)?))
+            })
             .optional()?;
         let (mut next, mut last) = match last {
-            Some((seq, sha)) => (seq + 1, Some(sha)),
+            Some((seq, sha, name)) => (seq + 1, Some((sha, name))),
             None => (1, None),
         };
         let ex = named.get(path).map(Vec::as_slice).unwrap_or_default();
-        let mut put = |e: &Entry, added: i64, last: &mut Option<Digest>| -> Result<()> {
+        let mut put = |e: &Entry, added: i64, last: &mut Option<Ident>| -> Result<()> {
+            let Some(id) = ident(path, e) else {
+                return Ok(());
+            };
+            if last.as_ref() == Some(&id) {
+                return Ok(());
+            }
             let Entry::Blob { sha256, size, meta } = e else {
                 return Ok(());
             };
-            if *last == Some(*sha256) {
-                return Ok(());
-            }
             let meta = if meta.is_null() {
                 json!({})
             } else {
@@ -358,21 +369,19 @@ pub(crate) fn record(
                 sha256,
                 *size as i64,
                 added,
-                name_of(path, &meta),
+                id.1,
                 meta.to_string()
             ])?;
             next += 1;
-            *last = Some(*sha256);
+            *last = Some(id);
             Ok(())
         };
         let mtime = |e: &Entry| match e {
             Entry::Blob { meta, .. } => meta.get("mtime").and_then(Value::as_i64),
             _ => None,
         };
-        if let Some(e @ Entry::Blob { sha256, .. }) = old
-            && !ex
-                .iter()
-                .any(|x| matches!(x, Entry::Blob { sha256: s, .. } if s == sha256))
+        if let Some(e @ Entry::Blob { .. }) = old
+            && !ex.iter().any(|x| ident(path, x) == ident(path, e))
         {
             let at: Option<i64> = came
                 .query_row(params![r.id, path], |x| x.get(0))
@@ -393,6 +402,18 @@ pub(crate) fn record(
     Ok(())
 }
 
+/// What tells two versions of a file apart: its content and its
+/// download name.
+type Ident = (Digest, String);
+
+/// The [`Ident`] of entry `e` at `path`, if it is a file.
+fn ident(path: &str, e: &Entry) -> Option<Ident> {
+    match e {
+        Entry::Blob { sha256, meta, .. } => Some((*sha256, name_of(path, meta))),
+        _ => None,
+    }
+}
+
 /// Deletes the versions of `path` in repository `repo` beyond its
 /// newest `keep`.
 fn trim(tx: &Transaction, repo: i64, path: &str, keep: u64) -> rusqlite::Result<usize> {
@@ -405,9 +426,10 @@ fn trim(tx: &Transaction, repo: i64, path: &str, keep: u64) -> rusqlite::Result<
 }
 
 impl Engine {
-    /// The sha256 of the file at `path` in repository `r`'s current
-    /// version, as it is now (none: not a file there).
-    fn current_sha(&self, r: &RepoInfo, path: &str) -> Result<Option<Digest>> {
+    /// The content and download name of the file at `path` in
+    /// repository `r`'s current version, as it is now (none: not a file
+    /// there).
+    fn current_file(&self, r: &RepoInfo, path: &str) -> Result<Option<Ident>> {
         let root: Option<Digest> = self.db().read(|c| {
             c.query_row(
                 "SELECT v.root FROM repos r JOIN versions v ON v.id = r.current
@@ -420,10 +442,10 @@ impl Engine {
         let Some(root) = root else {
             return Ok(None);
         };
-        Ok(match self.objects().resolve(&root, path)? {
-            Some(Entry::Blob { sha256, .. }) => Some(sha256),
-            _ => None,
-        })
+        Ok(self
+            .objects()
+            .resolve(&root, path)?
+            .and_then(|e| ident(path, &e)))
     }
 
     /// Rows of repository `r` matching `cond` (on `h`, with ?1 the
@@ -443,21 +465,21 @@ impl Engine {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, rusqlite::Error>(v)
         })?;
-        let mut now: HashMap<String, Option<Digest>> = HashMap::new();
+        let mut now: HashMap<String, Option<Ident>> = HashMap::new();
         let mut out = Vec::with_capacity(rows.len());
         for (row, newest) in rows {
             let mut v = version_of(row);
             // Only a path's newest may be its file now.
             if newest {
-                let sha = match now.get(&v.path) {
-                    Some(s) => *s,
+                let file = match now.get(&v.path) {
+                    Some(s) => s.clone(),
                     None => {
-                        let s = self.current_sha(r, &v.path)?;
-                        now.insert(v.path.clone(), s);
+                        let s = self.current_file(r, &v.path)?;
+                        now.insert(v.path.clone(), s.clone());
                         s
                     }
                 };
-                v.current = sha == Some(v.sha256);
+                v.current = file.is_some_and(|(sha, name)| sha == v.sha256 && name == v.name);
             }
             out.push(v);
         }

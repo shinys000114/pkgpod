@@ -776,6 +776,80 @@ fn history_versions_are_kept_numbered_and_gc_roots() {
     assert_eq!(e.history_rows("h").unwrap(), all);
 }
 
+/// Repository `h` whose paths under m/ keep versions, and puts of a
+/// file `same` named as given at `m/a.img`.
+fn named_versions() -> (tempfile::TempDir, Engine, Digest, u64) {
+    let (d, e) = engine();
+    hosted(&e, "h");
+    e.update_settings("h", &json!({"file_history": ["m/=0"]}))
+        .unwrap();
+    let (sha, n) = e.repo("h").unwrap().store().put_bytes(b"same").unwrap();
+    (d, e, sha, n)
+}
+
+/// Puts `entry` at `path` of `h`.
+fn put_at(e: &Engine, path: &str, entry: Entry) {
+    let p = e
+        .preview("h", "t", |_, ed| {
+            ed.put(path, entry)?;
+            Ok("put".into())
+        })
+        .unwrap();
+    e.apply(&p, "t").unwrap();
+}
+
+/// The versions of `path` in `h`: number, name, current.
+fn names_of(e: &Engine, path: &str) -> Vec<(i64, String, bool)> {
+    let r = e.repo("h").unwrap();
+    e.file_history(&r, path)
+        .unwrap()
+        .into_iter()
+        .map(|v| (v.seq, v.name, v.current))
+        .collect()
+}
+
+fn named_rows(x: &[(i64, &str, bool)]) -> Vec<(i64, String, bool)> {
+    x.iter().map(|(s, n, c)| (*s, n.to_string(), *c)).collect()
+}
+
+/// A version is a content and a download name: the same content under
+/// another name is a version of its own, named versions of one content
+/// too (fold-dates'); the same pair again is none.
+#[test]
+fn history_versions_are_contents_with_names() {
+    let (_d, e, d, n) = named_versions();
+    let named = |name: &str| Entry::blob(d, n, json!({"mtime": 1, "name": name}));
+    put_at(&e, "m/a.img", named("a-20260803.img"));
+    put_at(&e, "m/a.img", named("a-20260901.img"));
+    put_at(&e, "m/a.img", named("a-20260901.img"));
+    assert_eq!(
+        names_of(&e, "m/a.img"),
+        named_rows(&[(2, "a-20260901.img", true), (1, "a-20260803.img", false)])
+    );
+    // Named by a change, one content twice: both kept, in order.
+    let p = e
+        .preview("h", "t", |_, ed| {
+            ed.add_version("m/b.img", named("b-20261001.img"));
+            ed.add_version("m/b.img", named("b-20261101.img"));
+            ed.put("m/b.img", named("b-20261101.img"))?;
+            Ok("folded".into())
+        })
+        .unwrap();
+    e.apply(&p, "t").unwrap();
+    assert_eq!(
+        names_of(&e, "m/b.img"),
+        named_rows(&[(2, "b-20261101.img", true), (1, "b-20261001.img", false)])
+    );
+    let r = e.repo("h").unwrap();
+    assert_eq!(
+        e.file_alias(&r, "m", "b-20261001.img")
+            .unwrap()
+            .unwrap()
+            .seq,
+        1
+    );
+}
+
 /// A protected label is neither moved (forced or not) nor removed, and
 /// its version stays whatever retention says; unprotected, it moves
 /// again, and a move keeps it unprotected.

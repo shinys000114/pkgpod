@@ -92,6 +92,8 @@ Formats:
   its directory (an upload's `name`, also sent as
   `Content-Disposition`), listed by `pkgpod history` and the API,
   kept apart from the repository's versions and carried by dumps;
+  a version is a content and its download name (the same content
+  uploaded under a new dated name is one);
   `<path>.sha256` and a directory's `SHA256SUMS` where no file is;
   `fold-dates` makes a tree of dated files versions of one file each.
   An upload may give a file metadata as S3 keeps an object's

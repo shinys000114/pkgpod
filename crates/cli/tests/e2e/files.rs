@@ -1428,6 +1428,186 @@ fn history_fold_dates_turns_dated_files_into_versions() {
     assert_eq!(get("hello.img?version=4").2, "image 20270101");
 }
 
+/// A version is a content and a download name: fold-dates gives each
+/// dated file a version of its own, those whose content is the one
+/// before them too (a monthly file that did not change), so each dated
+/// address still answers, its own name in Content-Disposition.
+#[test]
+fn history_fold_dates_keeps_each_dated_file_of_one_content() {
+    let s = Server::start();
+    s.add_repo("storage files visibility=public file_history=m/=0");
+    let tok = s.mktoken("ci --repos storage --write");
+    let months = [
+        ("20260803", "a"),
+        ("20260901", "a"),
+        ("20261001", "b"),
+        ("20261101", "b"),
+    ];
+    for (m, body) in months {
+        let p = format!("/storage/m/acme/hello-{m}.manifest");
+        let (st, out) = put_with(&s.url(&p), ("token", &tok), body);
+        assert_eq!(st, 201, "{m}: {out}");
+    }
+    let out = s
+        .cli(&["op", "storage", "fold-dates", "path=m", "-y"])
+        .unwrap();
+    assert!(
+        out.contains("folded 4 dated file(s) into 1 file(s) with versions"),
+        "{out}"
+    );
+    let get = |p: &str| {
+        fetch(
+            reqwest::Method::GET,
+            &s.url(&format!("/storage/m/acme/{p}")),
+            &[],
+        )
+    };
+    for (m, body) in months {
+        let n = format!("hello-{m}.manifest");
+        let (st, h, got) = get(&n);
+        assert_eq!((st, got.as_str()), (200, body), "{n}");
+        assert!(
+            disposition(&h).contains(&format!("filename=\"{n}\"")),
+            "{n}: {h:?}"
+        );
+    }
+    let (_, h, got) = get("hello.manifest");
+    assert_eq!(got, "b");
+    assert!(
+        disposition(&h).contains("filename=\"hello-20261101.manifest\""),
+        "{h:?}"
+    );
+    let h = s.json(&["history", "storage", "m/acme/hello.manifest"]);
+    let v: Vec<(i64, &str, bool)> = h["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["seq"].as_i64().unwrap(),
+                v["name"].as_str().unwrap(),
+                v["current"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        v,
+        [
+            (4, "hello-20261101.manifest", true),
+            (3, "hello-20261001.manifest", false),
+            (2, "hello-20260901.manifest", false),
+            (1, "hello-20260803.manifest", false),
+        ]
+    );
+    assert_eq!(get("hello.manifest?version=20260901").2, "a");
+}
+
+/// An upload of the content a path already holds under another
+/// download name, where a rule keeps the path's versions, is a version
+/// of its own: the file is served by its new name, the old name still
+/// answers, nothing else of the file changes. The same name again, or
+/// no name, leaves it unchanged; so does another name at a path no rule
+/// matches.
+#[test]
+fn history_uploads_of_one_content_under_a_new_name_add_a_version() {
+    let s = Server::start();
+    s.add_repo("storage files visibility=public file_history=monthly/=0");
+    let dir = s.dir.path().join("up");
+    std::fs::create_dir_all(&dir).unwrap();
+    let up = |m: &str, extra: &[&str]| {
+        let f = dir.join(format!("hello-{m}.manifest"));
+        std::fs::write(&f, "same").unwrap();
+        let mut a = vec![
+            "upload",
+            "storage",
+            f.to_str().unwrap(),
+            "-s",
+            "path=monthly/acme/hello.manifest",
+        ];
+        for x in extra {
+            a.extend(["-s", x]);
+        }
+        s.cli(&a).unwrap()
+    };
+    up(
+        "20260803",
+        &["content_type=text/plain", "meta.board=acme-1"],
+    );
+    let out = up("20260901", &["content_type=application/json"]);
+    assert!(
+        out.contains("the same content, now named hello-20260901.manifest"),
+        "{out}"
+    );
+    let url = |p: &str| s.url(&format!("/storage/monthly/acme/{p}"));
+    let get = |p: &str| fetch(reqwest::Method::GET, &url(p), &[]);
+    let (st, h, body) = get("hello.manifest");
+    assert_eq!((st, body.as_str()), (200, "same"));
+    assert!(
+        disposition(&h).contains("filename=\"hello-20260901.manifest\""),
+        "{h:?}"
+    );
+    // Its name alone changed: the metadata it had stays.
+    assert_eq!(h["content-type"], "text/plain");
+    assert_eq!(h["x-pkgpod-meta-board"], "acme-1");
+    for m in ["20260803", "20260901"] {
+        let n = format!("hello-{m}.manifest");
+        let (st, h, body) = get(&n);
+        assert_eq!((st, body.as_str()), (200, "same"), "{n}");
+        assert!(
+            disposition(&h).contains(&format!("filename=\"{n}\"")),
+            "{n}"
+        );
+    }
+    let names = || -> Vec<String> {
+        let h = s.json(&["history", "storage", "monthly/acme/hello.manifest"]);
+        h["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let both = ["hello-20260901.manifest", "hello-20260803.manifest"];
+    assert_eq!(names(), both);
+    // The same name again, or none (a plain PUT): unchanged.
+    let out = up("20260901", &[]);
+    assert!(out.contains("unchanged"), "{out}");
+    let tok = s.mktoken("ci --repos storage --write");
+    let (st, out) = put_with(&url("hello.manifest"), ("token", &tok), "same");
+    assert_eq!(st, 201, "{out}");
+    assert_eq!(names(), both);
+    // The path's own name is a name too: the dated one goes from the
+    // file, which keeps its versions.
+    let (st, out) = put_with(
+        &url("hello.manifest?name=hello.manifest"),
+        ("token", &tok),
+        "same",
+    );
+    assert_eq!(st, 201, "{out}");
+    assert_eq!(
+        names(),
+        [
+            "hello.manifest",
+            "hello-20260901.manifest",
+            "hello-20260803.manifest"
+        ]
+    );
+    assert_eq!(disposition(&get("hello.manifest").1), "");
+    assert_eq!(get("hello-20260901.manifest").2, "same");
+    // A path no rule matches: unchanged, its name too.
+    let other = |q: &str| {
+        put_with(
+            &s.url(&format!("/storage/other/x.txt{q}")),
+            ("token", &tok),
+            "x",
+        )
+    };
+    assert_eq!(other("?name=x-1.txt").0, 201);
+    assert_eq!(other("?name=x-2.txt").0, 201);
+    let (_, h, _) = fetch(reqwest::Method::GET, &s.url("/storage/other/x.txt"), &[]);
+    assert!(disposition(&h).contains("x-1.txt"), "{h:?}");
+}
+
 /// An upload's content_type, cache_control and meta.<key> parameters
 /// stay with the file and each of its versions: served as its
 /// Content-Type, Cache-Control (on a 304 too, made private where the

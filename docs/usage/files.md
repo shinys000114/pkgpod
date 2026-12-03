@@ -225,11 +225,17 @@ curl -u token:<token> -T hello-20261201.img.xz \
 ```
 
 A file with a download name, and every version, is served with
-`Content-Disposition: attachment; filename=<name>`. Versions are
-numbered from 1 for each path, never given again; the oldest beyond
-the rule's count go at each upload and in the daily run. They are kept
-apart from the repository's versions, so `keep_versions` may stay
-small: retention and garbage collection leave a kept version's file.
+`Content-Disposition: attachment; filename=<name>`. A version is a
+content and its download name: the content the path holds already,
+uploaded under another `name` (a monthly file that did not change,
+under its new dated name), is a version of its own, so its dated
+address answers too; only the file's name changes. The same content
+under the same name, or with no `name` (a plain `curl -T`), changes
+nothing. Versions are numbered from 1 for each path, never given
+again; the oldest beyond the rule's count go at each upload and in the
+daily run. They are kept apart from the repository's versions, so
+`keep_versions` may stay small: retention and garbage collection leave
+a kept version's file.
 A rule made smaller drops the oldest at the next daily run; a path no
 rule matches any more keeps the versions it has (and adds none).
 
@@ -272,8 +278,9 @@ differ only by an 8-digit date (YYYYMMDD, standing between separators:
 `-`, `_`, `.`, ...) become the file named without it (`hello.img`), the
 newest its current file, the others its versions, oldest first; each
 keeps its dated name as its download name, so its old address still
-serves it; the dated paths keep no versions of their own (where a rule
-matched them, the folded content moved). A `.sha256` beside each (`hello-20261101.img.sha256`) folds
+serves it, a dated file whose content is the one before it too (it is
+a version of its own); the dated paths keep no versions of their own
+(where a rule matched them, the folded content moved). A `.sha256` beside each (`hello-20261101.img.sha256`) folds
 the same way, into `hello.img.sha256`. A group whose undated name is
 taken already (a file, a link, a directory) is left as it is, and the
 plan says which.

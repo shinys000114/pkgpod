@@ -118,14 +118,14 @@ CREATE TABLE cache (
 -- name taking over one its hosted members publish.
 CREATE INDEX cache_name ON cache(repo, name);
 -- A files repository's file versions (S3's object versions): a row for
--- each content a path its `file_history` rules match has held, the
--- current one too (the path's newest row, while the tree holds it).
--- `seq` counts from 1 for each path and is never given again; `name`
--- is the download name, `meta` the entry's metadata. Kept apart from
--- the repository's versions (retention does not take them), they keep
--- their blobs from garbage collection; a path's oldest go as its rule
--- says, at each commit and in the daily run. Written by the engine as
--- versions are committed.
+-- each content and download name a path its `file_history` rules match
+-- has held, the current one too (the path's newest row, while the tree
+-- holds it). `seq` counts from 1 for each path and is never given
+-- again; `name` is the download name, `meta` the entry's metadata.
+-- Kept apart from the repository's versions (retention does not take
+-- them), they keep their blobs from garbage collection; a path's oldest
+-- go as its rule says, at each commit and in the daily run. Written
+-- by the engine as versions are committed.
 CREATE TABLE file_history (
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     path TEXT NOT NULL,

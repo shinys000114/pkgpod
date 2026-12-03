@@ -416,8 +416,28 @@ impl Format for Files {
         let now = e.get(&t)?;
         let matched = conditions(&t, p, now.as_ref())?;
         match now {
-            Some(Entry::Blob { sha256, .. }) if sha256 == up.sha256 => {
-                return Ok(format!("{t} unchanged"));
+            // The same content again: unchanged, unless the path keeps
+            // versions and the upload names it otherwise (a monthly file
+            // that did not change, under its new dated name), which is a
+            // version of its own: the file's name changes, nothing else.
+            Some(Entry::Blob { sha256, size, meta }) if sha256 == up.sha256 => {
+                let own = t.rsplit('/').next().unwrap_or(&t);
+                let to = name.as_deref().unwrap_or(own);
+                let given = !str_of(p, "name").trim().is_empty();
+                if !kept || !given || history::name_of(&t, &meta) == to {
+                    return Ok(format!("{t} unchanged"));
+                }
+                let mut meta = if meta.is_object() { meta } else { json!({}) };
+                match &name {
+                    Some(n) => meta["name"] = json!(n),
+                    None => {
+                        if let Value::Object(m) = &mut meta {
+                            m.remove("name");
+                        }
+                    }
+                }
+                e.put(&t, Entry::blob(sha256, size, meta))?;
+                return Ok(format!("{t}: the same content, now named {to}"));
             }
             Some(Entry::Blob { .. }) => {
                 if !(kept || matched || cx.repo.setting_bool("overwrite") || bool_of(p, "replace"))
