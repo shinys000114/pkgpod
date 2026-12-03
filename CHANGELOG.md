@@ -666,9 +666,10 @@ Operations:
   them without Prometheus.
 - Health and readiness without a login: `/healthz` and `/readyz` on the
   management listener, `/.well-known/pkgpod/healthz` and `readyz` on
-  every serving listener. readyz is 503 while a serving listener does
-  not listen, the server stops or its database cannot be read, and 200
-  `degraded` with reason codes for a storage offline or a full disk; a
+  every serving listener. readyz is 503 while the server stops or its
+  database cannot be read, on a serving listener while that one does
+  not listen, and 200 `degraded` with reason codes for another
+  listener not listening, a storage offline or a full disk; a
   server admin (a token or a console session, never a password) is
   told what each is about on the management listener. What readyz
   finds is kept a second.

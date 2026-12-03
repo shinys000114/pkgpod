@@ -962,8 +962,11 @@ reading in readyz, doctor, `/metrics` and the console alike.
   `/.well-known/pkgpod/healthz` and `readyz`. `health::ready` reads
   `App::stopping`, the listeners, the storages' marks and the disks'
   last reading, off the async threads and five seconds at most; what
-  it found is kept a second for every listener (`App::ready`). readyz
-  never checks a password: the serving listeners' reads no
+  it found is kept a second for every listener (`App::ready`). Each
+  listener's readyz judges its own: a serving router carries its
+  listener's name (`health::on_listener`), and another listener's
+  start or failure is `degraded` there and on the management listener.
+  readyz never checks a password: the serving listeners' reads no
   credentials, and the management one's takes a token or a session.
 - `disk.rs`: `App::disk`, each filesystem as last read (`Disks`):
   as the server starts, every 30 seconds (`disk::watch`), at once after

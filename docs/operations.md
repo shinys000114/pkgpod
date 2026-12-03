@@ -1484,19 +1484,23 @@ once](#requests-at-once) and kept by no cache (`no-store`):
   on every serving listener (any host): 200 `{"status": "ok"}` while
   the process answers;
 - `/readyz`, `/.well-known/pkgpod/readyz`: whether the server is ready
-  to serve, `{"status": ..., "reasons": [...]}`.
+  to serve on that listener, `{"status": ..., "reasons": [...]}`.
 
-readyz is 503, `unavailable`, while the server is not ready, with one
-or more of these reasons: `listener_starting` (an enabled serving
-listener does not listen yet), `listener_failed` (one could not),
-`stopping` (the server answers the requests in flight before it
-stops), `database` (its database cannot be read, or the check took
-over five seconds). It is 200 otherwise: `ok`, or `degraded` while it
-serves all but some, for `storage_offline` (a storage is offline: its
-repositories answer 503, the others serve) or `disk_warn` and
-`disk_refuse` (a disk past `disk_warn_percent` or
-`disk_refuse_percent`; see [Disk space](#disk-space)). `read_only` is
-kept for a maintenance mode, which nothing sets yet. On the
+readyz is 503, `unavailable`, while the listener it is asked on is
+not ready, with one or more of these reasons: `stopping` (the server
+answers the requests in flight before it stops) and `database` (its
+database cannot be read, or the check took over five seconds), on
+every listener; `listener_starting` (an enabled serving listener does
+not listen yet) and `listener_failed` (one could not), on that serving
+listener's own readyz alone, which then mostly answers no connection
+at all. It is 200 otherwise: `ok`, or `degraded` while the server
+serves all but some, for `listener_starting` and `listener_failed` of
+another serving listener (on the management listener, of any),
+`storage_offline` (a storage is offline: its repositories answer 503,
+the others serve) or `disk_warn` and `disk_refuse` (a disk past
+`disk_warn_percent` or `disk_refuse_percent`; see [Disk
+space](#disk-space)). `read_only` is kept for a maintenance mode,
+which nothing sets yet. On the
 management listener a server admin (a token, or a console session)
 is also told `details`, what each reason is about (the listener, the
 storage and why, the disk's figures), and `requests`, the requests in
@@ -1513,9 +1517,11 @@ server serves, not whether all is well: what is wrong is
 As it starts, the server reads the storages' marks and the disks,
 recovers its jobs and starts the serving listeners, then opens the
 management listener; a serving listener is `starting` until it listens
-(five seconds at most while its address is in use). A script that
-starts the server waits for readyz, a refused connection meaning not
-yet:
+(five seconds at most while its address is in use). The management
+listener's readyz is then 200, `degraded` while a serving listener
+starts or could not listen; a serving listener's own readyz is 200
+once it listens. A script that starts the server waits for readyz, a
+refused connection meaning not yet:
 
 ```sh
 systemctl start pkgpod
@@ -1538,13 +1544,14 @@ ExecStartPost=-/usr/bin/curl -fsS -o /dev/null --retry 60 --retry-delay 1 --retr
 ```
 
 `systemctl start pkgpod` then returns once readyz is 200, or after the
-minute. Keep the `-`: a serving listener that cannot listen keeps
-readyz at 503, and `pkgpod listener set`, which mends it, needs the
-server running. Without it, systemd takes such a start for a failure,
-stops the server and, by `Restart=on-failure`, starts it again 10
-seconds later, over and over.
+minute. Keep the `-`: a database that does not answer keeps readyz at
+503, and without it systemd takes such a start for a failure, stops
+the server and, by `Restart=on-failure`, starts it again 10 seconds
+later, over and over. A serving listener that cannot listen leaves
+this readyz 200, `degraded`, the server running for `pkgpod listener
+set`, which mends it.
 
-A reverse proxy takes the server out while it is not ready. Caddy
+A reverse proxy takes a listener out while it is not ready. Caddy
 checks an upstream itself:
 
 ```
@@ -1563,15 +1570,16 @@ pkgpod.example.org {
 }
 ```
 
-While readyz is 503 or does not answer (the server starting or
-stopping, a serving listener not listening, its database not
+While an upstream's readyz is 503 or does not answer (the server
+starting or stopping, that listener not listening, the database not
 answering), Caddy answers in its place, 503, and sends requests on
-again once it is 200. A storage
-offline or a disk past a threshold keeps it 200, `degraded`: the other
-repositories serve, and those of the storage answer their own 503.
-Check the console's host with `/healthz`, not `/readyz`: readyz is the
-whole server's, and a serving listener that cannot listen would take
-away the console, where it is mended.
+again once it is 200. Another serving listener not listening, a
+storage offline or a disk past a threshold keeps it 200, `degraded`:
+it serves, the other repositories too, and those of the storage
+answer their own 503. The console's host is checked with `/healthz`
+here; its `/readyz` would also take it out while the server stops or
+the database does not answer, never for a serving listener, which is
+mended there.
 
 ### Doctor
 
@@ -1684,8 +1692,9 @@ at the end:
    ```
 
    It is 200: `ok`, or `degraded` with `storage_offline` for the
-   storages still to adopt. A 503 says why (`listener_failed`:
-   `pkgpod listener list`).
+   storages still to adopt, or `listener_failed` for a serving
+   listener that could not listen (`pkgpod listener list` says why).
+   A 503 is the database: see the server's log.
 4. Log in as a server admin: `pkgpod login -u <user> --admin` (an
    import takes no token in; the old server's users log in with their
    passwords).
@@ -1907,10 +1916,11 @@ own limit, and stay open meanwhile.
 
 **readyz answers 503.** Its `reasons` say why, and a server admin is
 told `details` on the management listener ([Health and
-readiness](#health-and-readiness)):
-`listener_starting` or `listener_failed`, `pkgpod listener list` (as
-above); `database`, the server's log (`pkgpod logs --level error`, or
-the journal).
+readiness](#health-and-readiness)): `database`, the server's log
+(`pkgpod logs --level error`, or the journal); `listener_starting` or
+`listener_failed`, on that serving listener's own readyz (`degraded`
+on the others and the management listener), `pkgpod listener list`
+(as above).
 
 **A Debian mirror's sync fails with files gone upstream.** An upstream
 whose indexes list pool files it answers 404 or 410 for makes the sync

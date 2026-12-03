@@ -397,14 +397,10 @@ fn health(url: &str, bearer: Option<&str>) -> (u16, String, Value) {
 /// healthz and readyz on the management listener and every serving
 /// one, kept by no cache (a token refused too): ok; a storage offline
 /// is degraded, told by name to a server admin alone, on the
-/// management listener; a serving listener that does not listen, first
-/// starting, then failed for its address held, makes the server not
-/// ready (503) until it is disabled. What readyz found is kept a
-/// second, on every listener.
+/// management listener.
 #[test]
 fn health_both_listeners_say_whether_the_server_is_ready() {
     use serde_json::json;
-    use std::time::{Duration, Instant};
     let mut s = Server::start();
     let mgmt = |s: &Server, p: &str| format!("{}/{p}", s.api);
     let serving = |s: &Server, p: &str| s.url(&format!("/.well-known/pkgpod/{p}"));
@@ -450,64 +446,6 @@ fn health_both_listeners_say_whether_the_server_is_ready() {
     assert_eq!((st, cc.as_str()), (401, "no-store"), "{v}");
     assert_eq!(v["code"], "unauthorized", "{v}");
     assert_eq!(health(&serving(&s, "readyz"), Some("hello")).2, degraded);
-
-    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = held.local_addr().unwrap().to_string();
-    s.pkgpod(&format!("listener set extra {addr}"));
-    let t = Instant::now();
-    let mut seen: Vec<String> = Vec::new();
-    let v = loop {
-        let (st, _, v) = health(&mgmt(&s, "readyz"), Some(&admin));
-        // Degraded as found up to a second before.
-        if st == 200 && seen.is_empty() {
-            assert_eq!(v["reasons"], degraded["reasons"], "{v}");
-            assert!(t.elapsed() < Duration::from_secs(5), "{v}");
-            std::thread::sleep(Duration::from_millis(100));
-            continue;
-        }
-        assert_eq!(st, 503, "{v}");
-        assert_eq!(v["status"], "unavailable", "{v}");
-        assert_eq!(v["reasons"][1], "storage_offline", "{v}");
-        let code = v["reasons"][0].as_str().unwrap().to_string();
-        if seen.last() != Some(&code) {
-            seen.push(code.clone());
-        }
-        if code == "listener_failed" {
-            break v;
-        }
-        assert!(t.elapsed() < Duration::from_secs(30), "{v}");
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    assert_eq!(seen, ["listener_starting", "listener_failed"]);
-    let d = &v["details"][0];
-    assert_eq!(
-        (&d["listener"], &d["addr"]),
-        (&"extra".into(), &addr.clone().into())
-    );
-    assert!(d["error"].as_str().unwrap().contains(&addr), "{v}");
-    let down = json!({"status": "unavailable", "reasons": ["listener_failed", "storage_offline"]});
-    let t = Instant::now();
-    let (st, v) = loop {
-        let (st, _, v) = health(&serving(&s, "readyz"), None);
-        if (st, &v) == (503, &down) || t.elapsed() > Duration::from_secs(5) {
-            break (st, v);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    assert_eq!((st, v), (503, down));
-    assert_eq!(health(&serving(&s, "healthz"), None), alive);
-
-    s.pkgpod(&format!("listener set extra {addr} --disabled"));
-    let t = Instant::now();
-    let (st, v) = loop {
-        let (st, _, v) = health(&mgmt(&s, "readyz"), None);
-        if (st, &v) == (200, &degraded) || t.elapsed() > Duration::from_secs(5) {
-            break (st, v);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    assert_eq!((st, v), (200, degraded));
-    drop(held);
 }
 
 /// readyz never checks a password, on either listener: Basic
@@ -1364,4 +1302,93 @@ fn metrics_server_admin_sees_the_server_itself() {
         let (ok, out) = docker_sh_in(img, Some(&dir), "promtool check metrics < m.txt");
         assert!(ok, "{out}");
     }
+}
+
+/// Each listener's readyz judges its own: a serving listener that does
+/// not listen, first starting, then failed for its address held, leaves
+/// the others ready, degraded (by code; by name, address and why to a
+/// server admin on the management listener), so that a reverse proxy
+/// keeps them in; ok again once it is disabled. What readyz found is
+/// kept a second, on every listener.
+#[test]
+fn health_a_listener_not_listening_leaves_the_others_ready() {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let mut s = Server::start();
+    let admin = s.add_token("health --admin");
+    let port = free_port();
+    s.pkgpod(&format!("listener set second 127.0.0.1:{port}"));
+    s.wait_listening(port, Some("second"));
+    let mgmt = format!("{}/readyz", s.api);
+    let serving = [
+        s.url("/.well-known/pkgpod/readyz"),
+        format!("http://127.0.0.1:{port}/.well-known/pkgpod/readyz"),
+    ];
+    // `url`'s readyz once it is `want`, five seconds at most.
+    let settles = |url: &str, want: &(u16, Value)| {
+        let t = Instant::now();
+        loop {
+            let (st, _, v) = health(url, None);
+            if (st, &v) == (want.0, &want.1) || t.elapsed() > Duration::from_secs(5) {
+                return (st, v);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let ok = (200, json!({"status": "ok", "reasons": []}));
+    for url in serving.iter().chain([&mgmt]) {
+        assert_eq!(settles(url, &ok), ok, "{url}");
+    }
+
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = held.local_addr().unwrap().to_string();
+    s.pkgpod(&format!("listener set extra {addr}"));
+    let t = Instant::now();
+    let mut seen: Vec<String> = Vec::new();
+    let v = loop {
+        let (st, _, v) = health(&mgmt, Some(&admin));
+        assert_eq!(st, 200, "{v}");
+        // Ok as found up to a second before.
+        if v["reasons"] == json!([]) && seen.is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(5), "{v}");
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        assert_eq!(v["status"], "degraded", "{v}");
+        let code = v["reasons"][0].as_str().unwrap().to_string();
+        assert_eq!(v["reasons"], json!([code]), "{v}");
+        if seen.last() != Some(&code) {
+            seen.push(code.clone());
+        }
+        if code == "listener_failed" {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "{v}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(seen, ["listener_starting", "listener_failed"]);
+    let d = &v["details"][0];
+    assert_eq!(
+        (&d["listener"], &d["addr"]),
+        (&"extra".into(), &addr.clone().into())
+    );
+    assert!(d["error"].as_str().unwrap().contains(&addr), "{v}");
+    // The serving listeners that listen serve: degraded, by code, a
+    // server admin told no more there.
+    let failed = (
+        200,
+        json!({"status": "degraded", "reasons": ["listener_failed"]}),
+    );
+    for url in &serving {
+        assert_eq!(settles(url, &failed), failed, "{url}");
+        assert_eq!(health(url, Some(&admin)).2, failed.1, "{url}");
+        let alive = url.replace("readyz", "healthz");
+        assert_eq!(health(&alive, None).0, 200, "{alive}");
+    }
+
+    s.pkgpod(&format!("listener set extra {addr} --disabled"));
+    for url in serving.iter().chain([&mgmt]) {
+        assert_eq!(settles(url, &ok), ok, "{url}");
+    }
+    drop(held);
 }

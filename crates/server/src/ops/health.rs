@@ -9,10 +9,14 @@
 //! (`no-store`).
 //!
 //! healthz is 200 while the process answers. readyz is 503 while the
-//! server is not ready, and 200 otherwise, `ok`, or `degraded` while it
-//! serves all but some: why is one or more of [`REASONS`]. Anyone is
-//! told the state's word and the reasons' codes; a server admin, on the
-//! management listener, also what each is about (a listener's, a
+//! listener it answers on is not ready, and 200 otherwise, `ok`, or
+//! `degraded` while the server serves all but some: why is one or more
+//! of [`REASONS`]. Each listener judges its own: a serving listener not
+//! listening is not ready on its own readyz alone, and degraded on the
+//! others' and the management listener's ([`Here`]); the server
+//! stopping or its database not read is not ready on every one. Anyone
+//! is told the state's word and the reasons' codes; a server admin, on
+//! the management listener, also what each is about (a listener's, a
 //! storage's name, a disk's figures) and the requests in flight. readyz
 //! never checks a password (slow on purpose, and outside the limit it
 //! would fill the blocking threads): the serving listeners' readyz
@@ -46,7 +50,7 @@ pub const MANAGEMENT_PATHS: [&str; 2] = ["/healthz", "/readyz"];
 pub const SERVING_PATHS: [&str; 2] = ["/.well-known/pkgpod/healthz", "/.well-known/pkgpod/readyz"];
 
 /// Every reason readyz gives, in the order it gives them, each with
-/// whether the server is then not ready (503) or serves, degraded (200):
+/// what it makes readyz answer ([`Effect`]):
 ///
 /// - `stopping`: the server is stopping;
 /// - `database`: its database cannot be read;
@@ -60,16 +64,50 @@ pub const SERVING_PATHS: [&str; 2] = ["/.well-known/pkgpod/healthz", "/.well-kno
 /// - `disk_refuse`, `disk_warn`: a disk the server writes to is past
 ///   `disk_refuse_percent` (no new bytes go there) or
 ///   `disk_warn_percent`.
-pub const REASONS: [(&str, bool); 8] = [
-    ("stopping", true),
-    ("database", true),
-    ("listener_starting", true),
-    ("listener_failed", true),
-    ("read_only", false),
-    ("storage_offline", false),
-    ("disk_refuse", false),
-    ("disk_warn", false),
+pub const REASONS: [(&str, Effect); 8] = [
+    ("stopping", Effect::Down),
+    ("database", Effect::Down),
+    ("listener_starting", Effect::DownOnItsListener),
+    ("listener_failed", Effect::DownOnItsListener),
+    ("read_only", Effect::Degraded),
+    ("storage_offline", Effect::Degraded),
+    ("disk_refuse", Effect::Degraded),
+    ("disk_warn", Effect::Degraded),
 ];
+
+/// What a reason makes readyz answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Effect {
+    /// Not ready (503), on every listener.
+    Down,
+    /// Not ready on the serving listener it is about, degraded (200) on
+    /// the others and the management listener ([`Here`]).
+    DownOnItsListener,
+    /// Degraded (200).
+    Degraded,
+}
+
+/// The listener readyz answers on: a serving listener's start or
+/// failure is not ready on its own, degraded on the others.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Here<'a> {
+    /// The management listener: every serving listener is another.
+    Management,
+    /// Serving listener `name` ([`on_listener`]). A serving router not
+    /// started as a listener (`None`: tests) takes every one for its
+    /// own.
+    Serving(Option<&'a str>),
+}
+
+/// The serving listener a request came to ([`on_listener`]).
+#[derive(Clone)]
+struct Listening(Arc<str>);
+
+/// `router`, a serving router ([`crate::serving::router`]), as serving
+/// listener `name`'s: its readyz judges that listener ([`Here`]).
+pub fn on_listener(router: axum::Router, name: &str) -> axum::Router {
+    router.layer(axum::Extension(Listening(name.into())))
+}
 
 /// How long readyz waits for its checks (a read of the database).
 const WAIT: Duration = Duration::from_secs(5);
@@ -115,14 +153,25 @@ impl Why {
         self
     }
 
-    /// Where its code is in [`REASONS`], and whether it makes the server
-    /// not ready.
-    fn rank(&self) -> (usize, bool) {
+    /// Where its code is in [`REASONS`], and what it makes readyz answer.
+    fn rank(&self) -> (usize, Effect) {
         REASONS
             .iter()
             .enumerate()
             .find(|(_, (c, _))| *c == self.code)
-            .map_or((REASONS.len(), false), |(i, (_, down))| (i, *down))
+            .map_or((REASONS.len(), Effect::Degraded), |(i, (_, e))| (i, *e))
+    }
+
+    /// Whether it makes readyz on `here` not ready.
+    fn down(&self, here: Here) -> bool {
+        match (self.rank().1, here) {
+            (Effect::Down, _) => true,
+            (Effect::Degraded, _) | (Effect::DownOnItsListener, Here::Management) => false,
+            (Effect::DownOnItsListener, Here::Serving(None)) => true,
+            (Effect::DownOnItsListener, Here::Serving(Some(name))) => {
+                self.about.get("listener").and_then(Value::as_str) == Some(name)
+            }
+        }
     }
 }
 
@@ -227,11 +276,11 @@ async fn ready_kept(app: &Arc<App>) -> Vec<Why> {
     why
 }
 
-/// readyz's answer of `why`: 503 if one of them makes the server not
-/// ready, else 200; `admin` is also told what each is about, and the
-/// requests in flight.
-pub fn answer(app: &App, why: &[Why], admin: bool) -> Response {
-    let down = why.iter().any(|w| w.rank().1);
+/// readyz's answer of `why` on `here`: 503 if one of them makes that
+/// listener not ready, else 200; `admin` is also told what each is
+/// about, and the requests in flight.
+pub fn answer(app: &App, why: &[Why], here: Here, admin: bool) -> Response {
+    let down = why.iter().any(|w| w.down(here));
     let state = if down {
         "unavailable"
     } else if why.is_empty() {
@@ -284,8 +333,9 @@ pub async fn healthz() -> Response {
     alive()
 }
 
-/// `/readyz` on the management listener: a server admin (a token, or a
-/// console session) is told more. No password is checked: Basic
+/// `/readyz` on the management listener, which judges that listener
+/// ([`Here::Management`]): a server admin (a token, or a console
+/// session) is told more. No password is checked: Basic
 /// credentials are as none. A token refused is answered as the API
 /// refuses it, kept by no cache.
 pub async fn readyz(State(app): State<Arc<App>>, mut parts: Parts) -> Response {
@@ -302,12 +352,13 @@ pub async fn readyz(State(app): State<Arc<App>>, mut parts: Parts) -> Response {
         Err(e) => return unkept(e.into_response()),
     };
     let why = ready_kept(&app).await;
-    answer(&app, &why, c.is_admin())
+    answer(&app, &why, Here::Management, c.is_admin())
 }
 
 /// The serving listeners' health paths ([`SERVING_PATHS`]), answered before
 /// anything else looks at the request, the same to every caller (no
-/// credentials are read); the rest goes on to `next`.
+/// credentials are read), readyz judging the listener asked
+/// ([`on_listener`]); the rest goes on to `next`.
 pub async fn serving(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     let Some(i) = SERVING_PATHS.iter().position(|p| *p == req.uri().path()) else {
         return next.run(req).await;
@@ -321,8 +372,9 @@ pub async fn serving(State(app): State<Arc<App>>, req: Request, next: Next) -> R
     if i == 0 {
         return alive();
     }
+    let here = req.extensions().get::<Listening>().map(|l| l.0.clone());
     let why = ready_kept(&app).await;
-    answer(&app, &why, false)
+    answer(&app, &why, Here::Serving(here.as_deref()), false)
 }
 
 #[cfg(test)]
@@ -407,7 +459,11 @@ mod tests {
 
     /// What readyz answers: 503 while not ready, else 200, ok or
     /// degraded; anyone the codes alone, a server admin what they are
-    /// about and the requests in flight; kept by no cache.
+    /// about and the requests in flight; kept by no cache. A serving
+    /// listener not listening is not ready on its own readyz alone (on
+    /// every one for a router not started as a listener), degraded on
+    /// the others and the management listener; the server stopping and
+    /// its database not read are not ready on all.
     #[test]
     fn health_ready_tells_admins_more() {
         let (_d, app) = crate::serving::proxy::tests::app();
@@ -420,7 +476,7 @@ mod tests {
                 .unwrap();
             (st, serde_json::from_slice::<Value>(&b).unwrap())
         };
-        let (st, v) = read(answer(&app, &[], false));
+        let (st, v) = read(answer(&app, &[], Here::Management, false));
         assert_eq!((st, v), (200, json!({"status": "ok", "reasons": []})));
         let offline = |n: &str| {
             Why::new("storage_offline")
@@ -428,10 +484,11 @@ mod tests {
                 .with("error", "not mounted")
         };
         let why = [offline("big"), offline("hdd")];
-        let (st, v) = read(answer(&app, &why, false));
+        let here = Here::Serving(Some("default"));
+        let (st, v) = read(answer(&app, &why, here, false));
         let codes = json!({"status": "degraded", "reasons": ["storage_offline"]});
         assert_eq!((st, v), (200, codes));
-        let (st, v) = read(answer(&app, &why, true));
+        let (st, v) = read(answer(&app, &why, Here::Management, true));
         assert_eq!((st, &v["status"]), (200, &json!("degraded")));
         assert_eq!(
             v["details"],
@@ -447,10 +504,105 @@ mod tests {
                 "management": {"in_flight": 0, "limit": 64, "refused": 0},
             })
         );
-        let why = [Why::new("listener_starting").with("listener", "public")];
-        let (st, v) = read(answer(&app, &why, false));
-        let codes = json!({"status": "unavailable", "reasons": ["listener_starting"]});
-        assert_eq!((st, v), (503, codes));
+        let failed = Why::new("listener_failed")
+            .with("listener", "public")
+            .with("error", "address in use");
+        let why = [failed.clone(), offline("big")];
+        let reasons = json!(["listener_failed", "storage_offline"]);
+        for (here, st, state) in [
+            (Here::Serving(Some("public")), 503, "unavailable"),
+            (Here::Serving(None), 503, "unavailable"),
+            (Here::Serving(Some("default")), 200, "degraded"),
+            (Here::Management, 200, "degraded"),
+        ] {
+            let v = read(answer(&app, &why, here, false));
+            let want = json!({"status": state, "reasons": reasons});
+            assert_eq!(v, (st, want), "{here:?}");
+        }
+        let (st, v) = read(answer(&app, &why, Here::Management, true));
+        assert_eq!((st, &v["status"]), (200, &json!("degraded")));
+        assert_eq!(
+            v["details"][0],
+            json!({"reason": "listener_failed", "listener": "public", "error": "address in use"})
+        );
+        for down in [Why::new("stopping"), Why::new("database")] {
+            let why = [down, failed.clone()];
+            for here in [
+                Here::Serving(Some("default")),
+                Here::Serving(None),
+                Here::Management,
+            ] {
+                let (st, v) = read(answer(&app, &why, here, false));
+                assert_eq!((st, &v["status"]), (503, &json!("unavailable")), "{here:?}");
+            }
+        }
+    }
+
+    /// Each serving listener's readyz judges its own start: the default
+    /// listener, enabled and not started here, is not ready on its own,
+    /// degraded on another's and on the management listener (told by
+    /// name to a server admin there); the server stopping is not ready
+    /// on every one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn health_each_listener_judges_its_own_start() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        app.auth.create_user("boss", "boss-password", true).unwrap();
+        let (token, _) = app
+            .auth
+            .create_token(
+                "boss",
+                "ready",
+                &[],
+                crate::auth::Role::Admin,
+                None,
+                crate::auth::TokenKind::User,
+            )
+            .unwrap();
+        let ask = |name: &str| {
+            let r = on_listener(crate::serving::router(app.clone()), name);
+            let req = axum::http::Request::builder()
+                .uri("/.well-known/pkgpod/readyz")
+                .header(header::HOST, "apt.example.org")
+                .body(Body::empty())
+                .unwrap();
+            async move {
+                let a = r.oneshot(req).await.unwrap();
+                let st = a.status();
+                let b = axum::body::to_bytes(a.into_body(), 1 << 16).await.unwrap();
+                (st, serde_json::from_slice::<Value>(&b).unwrap())
+            }
+        };
+        let starting = |state: &str| json!({"status": state, "reasons": ["listener_starting"]});
+        let (st, v) = ask("default").await;
+        assert_eq!(
+            (st, v),
+            (StatusCode::SERVICE_UNAVAILABLE, starting("unavailable"))
+        );
+        let (st, v) = ask("public").await;
+        assert_eq!((st, v), (StatusCode::OK, starting("degraded")));
+        let (st, v) = ask_ready(&app, "/readyz", None, None).await;
+        assert_eq!((st, v), (StatusCode::OK, starting("degraded")));
+        let admin = format!("Bearer {token}");
+        let (st, v) = ask_ready(&app, "/readyz", Some(&admin), None).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let d = &v["details"][0];
+        assert_eq!(
+            (&d["reason"], &d["listener"], &d["addr"]),
+            (
+                &json!("listener_starting"),
+                &json!("default"),
+                &json!("127.0.0.1:8080")
+            )
+        );
+        app.stopping
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for name in ["default", "public"] {
+            let (st, v) = ask(name).await;
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{name}: {v}");
+            assert_eq!(v["reasons"][0], "stopping", "{name}: {v}");
+        }
+        let (st, _) = ask_ready(&app, "/readyz", None, None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// On a serving listener, on every host: healthz and readyz before
@@ -461,7 +613,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn health_on_serving_listeners() {
         let (_d, app) = crate::serving::proxy::tests::app();
-        let r = crate::serving::router(app.clone());
+        let r = on_listener(crate::serving::router(app.clone()), "default");
         let ask = |method: &str, path: &str| {
             let req = axum::http::Request::builder()
                 .method(method)
@@ -474,7 +626,8 @@ mod tests {
         let a = ask("GET", "/.well-known/pkgpod/healthz").await.unwrap();
         assert_eq!(a.status(), StatusCode::OK);
         assert_eq!(a.headers()[header::CACHE_CONTROL], "no-store");
-        // The default listener is not started here: not ready.
+        // The default listener, this one, is not started here: not
+        // ready.
         let a = ask("GET", "/.well-known/pkgpod/readyz").await.unwrap();
         assert_eq!(a.status(), StatusCode::SERVICE_UNAVAILABLE);
         let b = axum::body::to_bytes(a.into_body(), 1 << 16).await.unwrap();
@@ -622,20 +775,22 @@ mod tests {
             .unwrap();
         let admin = format!("Bearer {token}");
         let (st, v) = ask_ready(&app, "/readyz", Some(&admin), None).await;
-        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert_eq!((st, &v["status"]), (StatusCode::OK, &json!("degraded")));
         assert_eq!(v["details"][0]["listener"], "default", "{v}");
         // The default listener is not started here: removed, it is
-        // found so a second later, on either listener.
+        // found so a second later, on either listener (a serving router
+        // not started as a listener takes it for its own).
         listeners::remove(&app.db, "default").unwrap();
         app.ready.set_age(Duration::ZERO);
         let (st, v) = ask_ready(&app, "/readyz", Some(&admin), None).await;
-        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert_eq!((st, &v["status"]), (StatusCode::OK, &json!("degraded")));
         assert_eq!(v["details"][0]["listener"], "default", "{v}");
         let (st, _) = ask_ready(&app, "/.well-known/pkgpod/readyz", None, None).await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
         app.ready.set_age(KEPT);
         let (st, v) = ask_ready(&app, "/readyz", Some(&admin), None).await;
         assert_eq!((st, &v["details"]), (StatusCode::OK, &json!([])), "{v}");
+        assert_eq!(v["status"], "ok", "{v}");
         let (st, _) = ask_ready(&app, "/.well-known/pkgpod/readyz", None, None).await;
         assert_eq!(st, StatusCode::OK);
         // The requests in flight as they are.

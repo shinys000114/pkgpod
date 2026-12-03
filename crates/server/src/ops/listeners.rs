@@ -199,7 +199,8 @@ pub fn reconcile(app: &Arc<App>) {
                     }
                 }
             };
-            let router = crate::serving::router(app2.clone());
+            let router =
+                crate::ops::health::on_listener(crate::serving::router(app2.clone()), &name);
             app2.listeners
                 .errors
                 .lock()
