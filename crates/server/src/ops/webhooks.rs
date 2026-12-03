@@ -258,7 +258,7 @@ pub fn put_hook(app: &App, mut h: Hook) -> Result<Hook> {
                 return Err(Error::field(
                     "secret",
                     "sent to another origin or as another kind, the webhook needs its secret \
-                     given again (\"\" for none): the one kept is not sent elsewhere",
+                     given again, or none: the one kept is not sent elsewhere",
                 ));
             }
             (None, Some((_, _, k))) => k.clone(),

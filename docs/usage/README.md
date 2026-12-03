@@ -1069,7 +1069,8 @@ pkgpod webhook remove audit
 `webhook add` with the name of one changes it. A secret is kept
 unless one is given, but not for another origin (scheme, host, port)
 or another kind: such a change needs the secret given again
-(`--secret-stdin`, empty for none). Deliveries queued before its URL or
+(`--secret-stdin`, empty for none; in the console, its field, or `No
+secret`). Deliveries queued before its URL or
 kind changed are not sent where it goes now: they fail, and
 `webhook retry` sends one there.
 

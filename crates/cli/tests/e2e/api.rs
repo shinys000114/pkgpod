@@ -1554,6 +1554,47 @@ fn webhooks_send_what_happens() {
     assert!(!s.cli(&["webhook", "list"]).unwrap().contains("dispatches"));
 }
 
+/// A webhook moved to another origin needs its secret given again, from
+/// the console too, or none (`No secret`): the one kept is not sent
+/// there.
+#[test]
+fn webhooks_moved_elsewhere_need_their_secret_again() {
+    let s = Server::start();
+    let console = Browser::admin(&s, "ops", "ops-password");
+    let post = |url: &str, more: &[(&str, &str)]| {
+        let mut form = vec![
+            ("name", "h"),
+            ("url", url),
+            ("events", "version"),
+            ("repos", "*"),
+        ];
+        form.extend(more);
+        console.post("/c/webhooks", &form)
+    };
+    let secret = |s: &Server| s.json(&["webhook", "list"])[0]["has_secret"].clone();
+    let (ok, t) = post("http://127.0.0.1:9/hook", &[("secret", "s3cret")]);
+    assert!(ok, "{t}");
+    let (ok, t) = post("http://127.0.0.1:9/other", &[]);
+    assert!(ok, "{t}");
+    assert_eq!(secret(&s), true);
+    let (ok, t) = post("http://127.0.0.1:10/other", &[]);
+    assert!(!ok && t.contains("secret given again"), "{t}");
+    let e = s
+        .cli(&[
+            "webhook",
+            "add",
+            "h",
+            "http://127.0.0.1:10/other",
+            "--events",
+            "version",
+        ])
+        .unwrap_err();
+    assert!(e.contains("secret given again"), "{e}");
+    let (ok, t) = post("http://127.0.0.1:10/other", &[("no_secret", "on")]);
+    assert!(ok, "{t}");
+    assert_eq!(secret(&s), false);
+}
+
 /// A template webhook sends its own body, its placeholders filled in:
 /// JSON-escaped for a JSON receiver (a chat's), as they are for a text
 /// one, with its content type. A placeholder it does not know is

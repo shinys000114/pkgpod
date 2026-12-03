@@ -282,8 +282,11 @@ pub(crate) async fn hook_set(
     let h = crate::ops::webhooks::Hook {
         name: f("name"),
         url: f("url"),
-        // Empty in the form: keep the one set.
-        secret: (!secret.is_empty()).then_some(secret),
+        // Empty in the form: keep the one set, unless none is asked for.
+        secret: match form_get(&form, "no_secret") == "on" {
+            true => Some(String::new()),
+            false => (!secret.is_empty()).then_some(secret),
+        },
         has_secret: false,
         events,
         repos: match picked_repos(&form, true) {
