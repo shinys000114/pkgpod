@@ -2374,8 +2374,21 @@ pub(crate) mod tests {
     /// The messages of the warnings logged on the thread it is the
     /// subscriber of (a request through the router is served on the
     /// test's own).
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     pub(crate) struct Warned(pub(crate) Arc<Mutex<Vec<String>>>);
+
+    /// A new [`Warned`] keeps a subscriber registered for good, one that
+    /// takes every event. Without it, while a test's own is the only
+    /// one registered, tracing asks a thread with none (another test's)
+    /// about a call site that thread reaches first, keeps its "no one
+    /// wants it" for every thread, and the test's warning there is lost.
+    impl Default for Warned {
+        fn default() -> Warned {
+            static KEPT: OnceLock<tracing::Dispatch> = OnceLock::new();
+            KEPT.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+            Warned(Arc::default())
+        }
+    }
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
         fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
@@ -2393,6 +2406,19 @@ pub(crate) mod tests {
                 self.0.lock().unwrap().push(m.0);
             }
         }
+    }
+
+    /// A warning logged on the thread of a [`Warned`] is seen even when
+    /// another thread, with no subscriber, reached its call site first.
+    #[test]
+    fn proxy_warned_sees_a_call_site_another_thread_reached_first() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let w = Warned::default();
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(w.clone()));
+        let warn = || tracing::warn!("hello");
+        std::thread::spawn(warn).join().unwrap();
+        warn();
+        assert_eq!(*w.0.lock().unwrap(), ["hello"]);
     }
 
     /// A proxy's failures are logged once a while for each kind: one of
