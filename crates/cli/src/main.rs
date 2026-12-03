@@ -955,6 +955,10 @@ fn import(
     for m in &rep.remake {
         println!("to make again: {m}");
     }
+    // Taken over in place: offline as the server starts, until adopted.
+    for o in &rep.offline {
+        println!("{}", o.said());
+    }
     if !rep.failed.is_empty() || !rep.problems.is_empty() {
         return Err(client::CliError::other(format!(
             "{} repositories not taken in, {} problem(s) found",

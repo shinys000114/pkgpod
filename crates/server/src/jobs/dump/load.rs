@@ -20,7 +20,9 @@
 //! internal network are named. The storage `main`
 //! stays in the new data directory; other storages keep the dump's
 //! paths unless told otherwise, so a mirror's tree there is served as
-//! it is.
+//! it is. One taken over in place keeps the old server's mark (or none):
+//! the import names it, and the server finds it offline until it is
+//! adopted.
 
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
@@ -80,6 +82,10 @@ pub struct ImportReport {
     pub internal: Vec<String>,
     /// What the check after the import found.
     pub problems: Vec<String>,
+    /// The storages the server will find offline as it starts: those
+    /// taken over in place, whose directory holds files and not the new
+    /// data's mark (the old server's, or none), used once adopted.
+    pub offline: Vec<pkgpod_engine::check::Offline>,
     pub warnings: Vec<String>,
 }
 
@@ -525,6 +531,14 @@ pub fn import(
     rep.problems = check.problems;
     if more > 0 {
         rep.problems.push(format!("... and {more} more problems"));
+    }
+    // Read only, after the check, which goes over them all: the import
+    // itself writes to a storage taken over in place.
+    match app.engine.marks_lost() {
+        Ok(off) => rep.offline = off,
+        Err(e) => rep
+            .warnings
+            .push(format!("reading the storages' marks: {e}")),
     }
     Ok(rep)
 }
@@ -1535,6 +1549,52 @@ mod tests {
         assert_eq!((prox.cache_rows, prox.cache_skipped), (1, 1));
         assert!(rep.problems.is_empty(), "{:?}", rep.problems);
         assert!(slow.join("store").is_dir());
+    }
+
+    /// A storage taken over in place holds the old server's mark: the
+    /// import names it as the server will find it as it starts, offline
+    /// until adopted, with the command that adopts it, and checks what
+    /// it took in there. One put where nothing was is the new data's.
+    #[test]
+    fn dump_names_an_import_says_which_storages_it_left_offline() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        let Seeded { slow, .. } = seed(&old, d.path());
+        let dump = d.path().join("dump");
+        export(&old, &dump, all(), &mut |_| {}).unwrap();
+        let main = d.path().join("data/storages/main/store");
+        let opt = ImportOptions {
+            blobs_from: vec![main.clone()],
+            ..Default::default()
+        };
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+        let said: Vec<String> = rep.offline.iter().map(|o| o.said()).collect();
+        assert_eq!(
+            said,
+            [format!(
+                "storage slow ({}) is offline: its directory holds another storage's mark; \
+                 if the files are this storage's, adopt them (pkgpod storage adopt slow); \
+                 else set it where its files are",
+                slow.display()
+            )]
+        );
+        assert_eq!(rep.offline[0].repos, 1);
+        assert!(new.engine.adopt_storage("slow").unwrap().is_some());
+        assert!(new.engine.marks_lost().unwrap().is_empty());
+
+        // Put in a directory not there, its blobs copied in: marked.
+        let opt = ImportOptions {
+            blobs_from: vec![main, slow.join("store")],
+            storages: vec![("slow".into(), d.path().join("slow2"))],
+            ..Default::default()
+        };
+        let new = open(&d.path().join("new2"));
+        let rep = import(&new, &dump, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(rep.offline.is_empty(), "{:?}", rep.offline);
     }
 
     /// Every address a dump takes in is a server admin's: trusted,

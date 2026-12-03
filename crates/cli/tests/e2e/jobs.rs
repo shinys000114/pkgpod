@@ -2797,6 +2797,14 @@ fn export_then_import_elsewhere() {
     // The CLI login's and ci's.
     assert!(out.contains("to make again: 2 API token(s)"), "{out}");
     assert!(!out.contains("warning:"), "{out}");
+    // The storage taken over where it is: offline until it is adopted,
+    // as the server finds it, said with the command.
+    let said = format!(
+        "\nstorage hdd ({}) is offline: its directory holds another storage's mark; \
+         if the files are this storage's, adopt them (pkgpod storage adopt hdd)",
+        hdd.display()
+    );
+    assert!(out.contains(&said), "{out}");
     assert!(!d2.join("admin-password").exists());
     // Taken in once only.
     let (ok, out) = admin_of(&cfg2, &["import", dump_arg]);

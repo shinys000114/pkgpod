@@ -911,9 +911,14 @@ data directory must be given its place), so a mirror's received tree
 there is served again as it is. Such a storage is a new one of the new
 server's, with an id of its own: a directory that is empty or not there
 gets its mark, one that holds the old server's files keeps the old
-server's mark, and the new server finds it offline until `pkgpod
-storage adopt <name>` (see [A storage offline](#a-storage-offline);
-stop the old server first). A hosted repository's blobs are kept
+server's mark (or none), and the new server finds it offline until
+`pkgpod storage adopt <name>` (see [A storage offline](#a-storage-offline);
+stop the old server first). The import ends by naming each such
+storage as the server will find it, with the command
+(`storage <name> (<path>) is offline: its directory holds another
+storage's mark; if the files are this storage's, adopt them (pkgpod
+storage adopt <name>); else set it where its files are`); it checks
+what it took in there all the same. A hosted repository's blobs are kept
 when its storage has them, else taken from the dump's `blobs/` or the
 `--blobs-from` stores, hard-linked where they can be, otherwise copied
 and hashed. Its tree becomes one new version (its summary says which
