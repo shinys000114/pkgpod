@@ -138,10 +138,22 @@ impl GroupRules for Rules {
             .collect()
     }
 
+    /// The module path itself: a path that is a directory in a hosted
+    /// member's tree, and none of its modules, is the way to one nested
+    /// in it (`example.com/acme` of `example.com/acme/tool`), which go
+    /// asks for as a module on its way to a package. The group answers
+    /// it 404 and asks no proxy's upstream for it, so a public proxy is
+    /// never told the paths of a team's own modules (and a public
+    /// module at such a path does not come through the group).
+    fn above(&self, canon: &str) -> Vec<String> {
+        vec![canon.to_string()]
+    }
+
     /// A module is its version directory, `<module>/@v`: a hosted
     /// member whose tree has `example.com/acme/tool/sub` has no module
-    /// `example.com/acme/tool`, which the group then takes from a later
-    /// member (a proxy's upstream).
+    /// `example.com/acme/tool`, which a later hosted member may have
+    /// (a path above a hosted module is asked of no proxy: see
+    /// [`GroupRules::above`]).
     fn name_file(&self, key: &str) -> Option<String> {
         Some(format!("{}/@v", crate::escape(key)))
     }
@@ -435,6 +447,20 @@ mod tests {
         assert_eq!(Rules.enclosing("example.com/hello"), ["example.com/@v"]);
         assert!(Rules.enclosing("example.com").is_empty());
         assert!(Rules.enclosing("").is_empty());
+    }
+
+    /// A go group's name lies above a hosted member's modules where its
+    /// own path (in the tree's escaped form, as the key has it) is a
+    /// directory of the member's tree: the way to a module nested in it.
+    #[test]
+    fn go_group_names_lie_above_modules_at_their_own_path() {
+        for canon in ["example.com", "example.com/!acme", "example.com/acme/tool"] {
+            assert_eq!(Rules.above(canon), [canon], "{canon}");
+        }
+        assert_eq!(
+            Rules.above(&Rules.canon("example.com/Acme")),
+            ["example.com/!acme"]
+        );
     }
 
     /// A group's note tells go where to read through it, and that the

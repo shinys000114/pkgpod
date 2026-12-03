@@ -197,8 +197,15 @@ held or reserved, and still asks no proxy for it. `go get
 example.com/acme/tool/sub@latest` then finds `example.com/acme/tool`.
 A hosted member has a module where it has the module's versions: a
 path above one (`example.com/acme` of `example.com/acme/tool`) is no
-module of it, and goes on to the proxies, so a public module whose
-path holds a hosted one comes from them.
+module of it. go asks for such paths too, on its way to a package, and
+where no hosted member has one as a module, the group answers it 404
+and asks no proxy for it, released or not (refused 403 where it
+reserves or blocks it), so that no public proxy is told your module
+paths. A public module whose path is a parent of a hosted one cannot
+come through the group: ask for it through another proxy, such as a
+`GOPROXY` entry after the group, which go then asks for each such
+path. Reserve the parent paths (`example.com/acme`) to keep go from
+asking a later entry about them: the group then refuses them 403.
 
 | Setting | Default | |
 |---------|---------|-|

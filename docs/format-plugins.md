@@ -464,11 +464,11 @@ in its own crate (`src/rules.rs`), registered in its row with
   go do, and `publish` those that publish through it where it has a
   deploy member; `packages`, `member_query`, `hits`, `hit_name` and
   `search_answer` the format's listing and search; `name_file` the file
-  that says a member has a package where its directory does not
-  (maven's metadata). `canon` turns a package's directory into the
-  format's canonical key, the one `Format::name_key` gives its catalog
-  name and a proxy's `classify` name of it (`key` gives both for a
-  request); the server's tests hold the three to one key for each
+  that says a member has a package where its directory does not (maven's
+  metadata, go's `<module>/@v`). `canon` turns a package's directory
+  into the format's canonical key, the one `Format::name_key` gives its
+  catalog name and a proxy's `classify` name of it (`key` gives both for
+  a request); the server's tests hold the three to one key for each
   format. Which member answers a package is one rule for every format,
   `pkgpod_proto::group::choose` (block, release, held or reserved, then
   hosted and mirror members before proxies); a format says only
@@ -476,10 +476,14 @@ in its own crate (`src/rules.rs`), registered in its row with
   (go's every shorter module path too), `enclosing`, the directories of
   the packages a name lies inside, where a hosted member's one makes a
   kept name a 404 rather than a refusal (go's `<module>/@v` of every
-  shorter module path), `refused`, its answer where the rule refuses a
-  name (go's 403, npm's JSON error; else a plain 404), and `by_path`,
-  whether its patterns are paths (files'). `groups()` alone puts the
-  format in the list a refusal of another format's group names.
+  shorter module path), `above`, the directories that say a name lies
+  above a hosted member's packages, which the group then answers 404 and
+  asks no proxy for where no member has it and it is not kept (go's
+  module path itself: `example.com/acme` of `example.com/acme/tool`),
+  `refused`, its answer where the rule refuses a name (go's 403, npm's
+  JSON error; else a plain 404), and `by_path`, whether its patterns are
+  paths (files'). `groups()` alone puts the format in the list a refusal
+  of another format's group names.
 - Proxies: `pkgpod_proto::rules::ProxyRules`. `classify` says what a
   path is (a file kept for good, or metadata asked for again after
   `metadata_minutes`; the package name for `include` and `exclude`;

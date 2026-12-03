@@ -399,6 +399,18 @@ pub trait GroupRules: Send + Sync {
     fn enclosing(&self, _canon: &str) -> Vec<String> {
         Vec::new()
     }
+    /// The state-tree directories whose being in a hosted member's tree
+    /// says that a name of key `canon` lies above packages it has, a
+    /// path on the way to them that the format's clients ask for as a
+    /// package. Where no member has the name itself and the group does
+    /// not keep it, it is then one the group has not (its 404), asked
+    /// of no proxy: a team's own paths never reach a proxy's upstream.
+    /// Go's module path itself (`example.com/acme` above the module
+    /// `example.com/acme/tool`): go asks each prefix of a package's
+    /// path as a module. None by default.
+    fn above(&self, _canon: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// Whether what the group's policy reads of a request that names no
     /// package ([`GroupAsk::First`], a [`GroupAsk::Listing`]'s entries)
     /// is its path: files', whose patterns are path prefixes. Else such
@@ -433,7 +445,8 @@ pub trait GroupRules: Send + Sync {
     /// the directory alone does not say it (maven's metadata: `com/acme`
     /// may be only the way to `com.acme.tools:x`; go's `<module>/@v`:
     /// `example.com/acme/tool` may be only the way to the module
-    /// `example.com/acme/tool/sub`). `None`: the directory says it.
+    /// `example.com/acme/tool/sub`, then a path above it: see
+    /// [`GroupRules::above`]). `None`: the directory says it.
     fn name_file(&self, _key: &str) -> Option<String> {
         None
     }

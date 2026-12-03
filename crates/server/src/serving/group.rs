@@ -10,9 +10,12 @@
 //! ([`pkgpod_proto::group`]): a name the group blocks answers nothing,
 //! and one it holds (a hosted member has held it, or a member that left
 //! it did) or reserves never comes from a proxy unless it releases it;
-//! then no proxy is asked, so its upstream is not either. What names no
-//! package (a file of a files repository) comes from the first member
-//! that has it, a files group's patterns read of its path; directory
+//! then no proxy is asked, so its upstream is not either. Nor is one
+//! asked for a name above a package a hosted member has, which no
+//! member has itself ([`GroupRules::above`]: go's `example.com/acme`
+//! of a module `example.com/acme/tool`): the group has it not. What
+//! names no package (a file of a files repository) comes from the first
+//! member that has it, a files group's patterns read of its path; directory
 //! listings, pypi's project list and npm's and cargo's search show the
 //! entries of the members they ask (hosted and mirror members, and a
 //! files proxy's upstream listing), the first one's for a name and
@@ -206,7 +209,8 @@ fn has(app: &App, m: &Served, key: &str) -> bool {
     // Where the directory alone does not say it, the file or directory
     // its format's rules name does (Maven's metadata: com/acme/tools may
     // be only the way to com.acme.tools:x; go's <module>/@v: a module's
-    // path may be only the way to a module nested in it).
+    // path may be only the way to a module nested in it, which makes it
+    // a path above that one: see GroupRules::above).
     if let Some(file) = rules(&m.repo.format).and_then(|x| x.name_file(key)) {
         return m.current.as_ref().is_some_and(|v| {
             matches!(
@@ -231,10 +235,12 @@ fn has_dir(app: &App, m: &Served, dir: &str) -> bool {
     })
 }
 
-/// Whether a hosted member of `ms` has one of `dirs`, the directories
-/// of the packages a name lies inside ([`GroupRules::enclosing`]).
-/// Where that cannot be read, none has: the name stays refused.
-async fn enclosed(app: &Arc<App>, ms: &[Served], dirs: Vec<String>) -> bool {
+/// Whether a hosted member of `ms` has one of directories `dirs` in its
+/// tree: those of the packages a name lies inside
+/// ([`GroupRules::enclosing`]), or those that say it lies above some
+/// ([`GroupRules::above`]). Where that cannot be read, none has, as a
+/// member whose tree cannot be read has no package ([`has`]).
+async fn hosted_has_dir(app: &Arc<App>, ms: &[Served], dirs: Vec<String>) -> bool {
     let hosted: Vec<Served> = ms
         .iter()
         .filter(|m| m.repo.kind == Kind::Hosted)
@@ -786,10 +792,25 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
             };
             let mut probed = vec![None; ms.len()];
             let mut why = String::new();
+            let mut looked_above = false;
             loop {
                 match choose(&c.policy, &c.members, &sought, &probed) {
                     Step::Ask(i) => {
                         let m = &ms[i];
+                        // Before the first proxy: a name no member has,
+                        // which the group does not keep, but that lies
+                        // above a package a hosted member has (go's
+                        // example.com/acme of the module
+                        // example.com/acme/tool, which go asks on its
+                        // way to a package): not here, asked of no
+                        // proxy, so no upstream is told the paths of a
+                        // team's own packages.
+                        if m.repo.kind == Kind::Proxy && !looked_above {
+                            looked_above = true;
+                            if hosted_has_dir(&app, &ms, rules.above(&canon)).await {
+                                return not_found();
+                            }
+                        }
                         let said = if m.repo.kind == Kind::Proxy {
                             // An upstream that cannot say ends the
                             // search: a later member's package of the
@@ -829,7 +850,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                     // on its way to `<module>`): not here, as a name no
                     // member has, still asked of no proxy.
                     Step::Done(kept @ Choice::Kept(_)) => {
-                        if enclosed(&app, &ms, rules.enclosing(&canon)).await {
+                        if hosted_has_dir(&app, &ms, rules.enclosing(&canon)).await {
                             return not_found();
                         }
                         return refused(own, &g.name, &canon, kept);

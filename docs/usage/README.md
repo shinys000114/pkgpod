@@ -179,7 +179,12 @@ module nested in one the group holds (`example.com/acme/tool/sub` of
 `example.com/acme/tool`) is held too, and where a hosted member has
 the module it lies in, the group answers it, held or reserved, 404 as
 a module it has not (still asking no proxy): go asks for each prefix
-of a package's path as a module, and stops at a 403.
+of a package's path as a module, and stops at a 403. A path above a
+module a hosted member has (`example.com/acme` of
+`example.com/acme/tool`), which no member has as a module, is a 404
+too, asked of no proxy though the group releases it: no public
+upstream is told the paths of your modules. One the group reserves or
+blocks is refused as any other.
 
 The group's settings say more of names, each compared by the key
 above:
