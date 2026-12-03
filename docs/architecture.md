@@ -369,7 +369,10 @@ until its answer's headers go out, or is answered 503 at once
 (`Retry-After: 1`); a refused request's body is read off after its
 place is given back (`serving::drain_refused` is the layer outside
 the limit). The management listener has a pool of its own (64),
-which its health paths are outside of. On both, a request body whose
+which its health paths are outside of, and of it one client address
+takes 8 at most (the address failed logins are counted by,
+`auth::lockout::client_addr`: no cap without `trusted_proxies`). On
+both, a request body whose
 client sends nothing for 60 seconds is cut
 (`pkgpod_proto::body::cut_idle`). `App::busy` is true while more than
 half the serving pool is taken: what may wait (a scrub) rests.
@@ -951,9 +954,10 @@ reading in readyz, doctor, `/metrics` and the console alike.
   own; `Running` says which listen and why one failed.
 - `limit.rs`: `App::limits`, the requests in flight, one pool for the
   serving listeners (`max_requests`, read again each second) and one
-  for the management listener (64); the cut of a body that sends
-  nothing for 60 seconds; `small_body`, a body read before its caller
-  is known (the console's login form, an OIDC token's exchange), whole
+  for the management listener (64, of which 8 per client address); the
+  cut of a body that sends nothing for 60 seconds; `small_body`, a body
+  read before its caller is known (the console's login form, an OIDC
+  token's exchange), whole
   within 10 seconds and no larger than its most, else 408 or 413;
   `App::busy`, more than half the serving pool taken (see
   [Serving](#serving)); `Busy`, the mark of a request taken past half

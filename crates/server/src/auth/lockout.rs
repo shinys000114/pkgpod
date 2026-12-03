@@ -17,7 +17,10 @@
 //! `trusted_proxies` lists, the one that proxy saw (`X-Forwarded-For`).
 //! An IPv6 client is its /64, which one host is commonly given whole.
 //! Without `trusted_proxies` it is none: a user's failures are counted
-//! and locked from every address at once.
+//! and locked from every address at once. The management listener's
+//! limit of requests at once per client address
+//! ([`crate::ops::limit::PER_ADDRESS`]) takes the same address, and is
+//! off without one.
 //!
 //! The counts held are bounded ([`MAX_COUNTS`]): past it, the idle go,
 //! then a quarter: names that are no user's first, locked or not, then
@@ -220,12 +223,14 @@ fn hop(s: &str) -> Option<IpAddr> {
         .map(|ip| ip.to_canonical())
 }
 
-/// The client address failed logins are counted by: none without
-/// `trusted` proxies; else the peer's, or, from a trusted proxy, the
-/// last hop of `X-Forwarded-For` that is not one (the first are the
-/// client's to write). An IPv6 address is its /64 (`2001:db8::/64`):
-/// one host is commonly given a /64 whole, and would otherwise have as
-/// many counts as it takes addresses.
+/// The client address failed logins are counted by, and the management
+/// listener's requests at once are limited by
+/// ([`crate::ops::limit::PER_ADDRESS`]): none without `trusted`
+/// proxies; else the peer's, or, from a trusted proxy, the last hop of
+/// `X-Forwarded-For` that is not one (the first are the client's to
+/// write). An IPv6 address is its /64 (`2001:db8::/64`): one host is
+/// commonly given a /64 whole, and would otherwise have as many counts
+/// (and places) as it takes addresses.
 pub fn client_addr(trusted: &Nets, peer: Option<IpAddr>, h: &HeaderMap) -> String {
     if trusted.is_empty() {
         return String::new();

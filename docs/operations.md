@@ -329,6 +329,30 @@ A body read before anyone is known, the console's login form (at most
 the API without credentials is refused 401 before its body is read,
 so that a client dribbling a body holds a place for seconds at most.
 
+Within the management listener's 64, one client address takes at most
+8 at once (an IPv6 one by its /64), so that a few clients dribbling
+login forms and dialling again cannot keep the console, the API and
+`/metrics` at 503: one more from that address is answered 503 at once
+alike (`too many requests at once from this client address`), while
+other addresses go on. An upload through the API holds its place while
+its body is read, so more than 8 of them at once from one host (a CI
+behind one NAT) are asked to try again; the serving listeners have no
+such cap. These refusals are counted apart
+(`pkgpod_requests_rejected_total{reason="per_address"}`) and logged
+once a minute at most too. The address is the one failed logins are
+counted by: the peer's, or, from a proxy `trusted_proxies` lists, the
+client it passes in `X-Forwarded-For` ([Behind a reverse
+proxy](#behind-a-reverse-proxy)). With `trusted_proxies` unset the cap
+is off, since behind a proxy every request would be the proxy's one
+address: the server says so in its log once, at the first request with
+`X-Forwarded-For`, and so does `pkgpod doctor`'s `trusted_proxies`
+warning. A server reached with no proxy in front turns the cap on by
+listing its loopback:
+
+```sh
+pkgpod settings --trusted-proxies '127.0.0.1, ::1'
+```
+
 `pkgpod` itself asks again after a 503 with `Retry-After`, up to three
 times and 30 seconds in all; a wait longer than what is left of them
 (a proxy in front may ask for minutes) is not waited for.
@@ -354,7 +378,10 @@ repository itself.
   locked, by the client's address. Without it every request comes from
   the proxy, so pkgpod counts a user's failures from every address at
   once, and one client guessing wrong ten times locks that user out for
-  everyone for 15 minutes (see Security notes).
+  everyone for 15 minutes (see Security notes). The management
+  listener's limit per client address ([Requests at
+  once](#requests-at-once)) takes the same address, and is off without
+  it.
 - Pass the path unchanged (no prefix stripped), and the whole host when
   OCI, Terraform or badges are used: those are at the host's root.
 - Uploads may be up to 8 GiB; raise the proxy's limit on request bodies.
@@ -1428,7 +1455,9 @@ What the server guards by itself is under [Disk space](#disk-space),
     share, and `management`; see [Requests at
     once](#requests-at-once)): `pkgpod_requests_in_flight`,
     `pkgpod_requests_limit` (0: none) and the counter
-    `pkgpod_requests_rejected_total` (answered 503 at once);
+    `pkgpod_requests_rejected_total{reason}` (answered 503 at once:
+    `limit` past the listener's limit, and on `management` also
+    `per_address` past one client address's);
   - for each `task` (`gc`, `scrub`) once a run is kept: when its last
     run ended, however it went, `pkgpod_run_last_timestamp_seconds`;
     how, `pkgpod_run_outcome{outcome}` (1 for `ok`, `problems` or
@@ -1662,7 +1691,8 @@ it knows:
 - a password login that came with `X-Forwarded-For` from a peer
   `trusted_proxies` does not list (or with it unset), since the server
   started: failed logins are then counted by the proxy's address, or
-  by user alone. Set the proxy in `trusted_proxies`;
+  by user alone, and the management listener's places per client
+  address are the proxy's, or off. Set the proxy in `trusted_proxies`;
 - webhooks whose last delivery failed.
 
 The console's Server overview shows doctor's quick checks: the disks,

@@ -25,13 +25,24 @@ fn get_as(url: &str, user: &str, pw: &str, xff: Option<&str>) -> (u16, Option<u6
     (r.status().as_u16(), retry, r.text().unwrap_or_default())
 }
 
-/// Eleven wrong passwords of `user` at `url` at once, from `xff`: their
-/// statuses, sorted.
+/// Eleven wrong passwords of `user` at `url` at once, from `xff`, each
+/// sent again once its Retry-After has passed while it is answered 503
+/// (one client address holds 8 places of the management listener's,
+/// where `trusted_proxies` is set): their statuses, sorted.
 fn eleven_wrong(url: &str, user: &str, xff: Option<&str>) -> Vec<u16> {
+    let wrong = || {
+        let t = Instant::now();
+        loop {
+            let (st, retry, _) = get_as(url, user, "not-the-password", xff);
+            if st != 503 {
+                return st;
+            }
+            assert!(t.elapsed() < Duration::from_secs(60), "503 for a minute");
+            std::thread::sleep(Duration::from_secs(retry.unwrap_or(1)));
+        }
+    };
     let mut st: Vec<u16> = std::thread::scope(|sc| {
-        let all: Vec<_> = (0..11)
-            .map(|_| sc.spawn(|| get_as(url, user, "not-the-password", xff).0))
-            .collect();
+        let all: Vec<_> = (0..11).map(|_| sc.spawn(wrong)).collect();
         all.into_iter().map(|h| h.join().unwrap()).collect()
     });
     st.sort();

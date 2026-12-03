@@ -804,6 +804,77 @@ fn limit_slow_login_and_token_bodies_are_cut() {
     assert!(v["token"].as_str().is_some_and(|t| !t.is_empty()), "{v}");
 }
 
+/// Within the management listener's 64, one client address, as a
+/// trusted proxy says it, holds 8 at once (uploads through the API whose
+/// bodies come slowly, here): one more from it is answered 503 at once,
+/// with Retry-After: 1, in the envelope, and counted apart in
+/// `/metrics`; another client, the proxy's own requests and the health
+/// paths go on. With `trusted_proxies` unset the cap is off.
+#[test]
+fn limit_per_address_caps_one_client_on_the_management_listener() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    s.mkrepo("f -f files");
+    let admin = s.add_token("limit --admin");
+    let api: u16 = s.api.rsplit(':').next().unwrap().parse().unwrap();
+    let readyz = format!("{}/readyz", s.api);
+    let in_flight =
+        || health(&readyz, Some(&admin)).2["requests"]["management"]["in_flight"].clone();
+    s.pkgpod("settings --trusted-proxies 127.0.0.1");
+    let c = reqwest::blocking::Client::new();
+    let ask = |path: &str, xff: Option<&str>| {
+        let mut r = c.get(format!("{}{path}", s.api)).bearer_auth(&admin);
+        if let Some(x) = xff {
+            r = r.header("x-forwarded-for", x);
+        }
+        r.send().unwrap()
+    };
+    // Uploads of 192.0.2.1 through the proxy, a byte of each sent.
+    let held: Vec<_> = (0..8)
+        .map(|i| {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", api)).unwrap();
+            let head = format!(
+                "POST /api/v1/repos/f/upload?filename=held{i}.bin HTTP/1.1\r\nHost: t\r\n\
+                 Authorization: Bearer {admin}\r\nX-Forwarded-For: 192.0.2.1\r\n\
+                 Content-Length: 100\r\n\r\nx"
+            );
+            c.write_all(head.as_bytes()).unwrap();
+            c
+        })
+        .collect();
+    let t = Instant::now();
+    while in_flight() != 8 {
+        assert!(t.elapsed() < Duration::from_secs(15), "{}", in_flight());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let r = ask("/api/v1/repos", Some("192.0.2.1"));
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["retry-after"], "1");
+    let v: Value = r.json().unwrap();
+    assert_eq!(v["code"], "unavailable", "{v}");
+    let said = "too many requests at once from this client address: try again in a second";
+    assert_eq!(v["error"], said, "{v}");
+    for xff in [Some("192.0.2.2"), None] {
+        assert_eq!(ask("/api/v1/repos", xff).status(), 200, "{xff:?}");
+    }
+    assert_eq!(ask("/healthz", Some("192.0.2.1")).status(), 200);
+    let m = ask("/metrics", None).text().unwrap();
+    for line in [
+        "pkgpod_requests_rejected_total{listener=\"management\",reason=\"per_address\"} 1",
+        "pkgpod_requests_rejected_total{listener=\"management\",reason=\"limit\"} 0",
+    ] {
+        assert!(m.lines().any(|l| l == line), "{line}:\n{m}");
+    }
+
+    // Unset, the cap is off.
+    s.cli(&["settings", "--trusted-proxies", ""]).unwrap();
+    assert_eq!(ask("/api/v1/repos", Some("192.0.2.1")).status(), 200);
+    assert_eq!(in_flight(), 8);
+    drop(held);
+}
+
 /// The store file of `body` in storage `dir`'s store.
 fn blob_file(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     let h = pkgpod_deb::hash::hash_bytes(body.as_bytes()).sha256;
@@ -1195,7 +1266,7 @@ fn metrics_server_admin_sees_the_server_itself() {
         "pkgpod_config_deprecated{reason=\"unknown_setting\"} 0".into(),
         "pkgpod_webhooks_failing 0".into(),
         "pkgpod_requests_limit{listener=\"serving\"} 256".into(),
-        "pkgpod_requests_rejected_total{listener=\"serving\"} 0".into(),
+        "pkgpod_requests_rejected_total{listener=\"serving\",reason=\"limit\"} 0".into(),
     ] {
         assert!(has(&m, &line), "{line}:\n{m}");
     }
@@ -1261,8 +1332,8 @@ fn metrics_server_admin_sees_the_server_itself() {
     for line in [
         in_flight,
         "pkgpod_requests_limit{listener=\"serving\"} 1",
-        "pkgpod_requests_rejected_total{listener=\"serving\"} 1",
-        "pkgpod_requests_rejected_total{listener=\"management\"} 0",
+        "pkgpod_requests_rejected_total{listener=\"serving\",reason=\"limit\"} 1",
+        "pkgpod_requests_rejected_total{listener=\"management\",reason=\"limit\"} 0",
     ] {
         assert!(has(&m, line), "{line}:\n{m}");
     }

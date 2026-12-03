@@ -1105,14 +1105,19 @@ fn proxies(app: &App) -> Item {
     let peer = f
         .peer
         .map_or("an address not known".to_string(), |p| p.to_string());
+    let per = crate::ops::limit::PER_ADDRESS;
     let (said, list) = if trusted.is_empty() {
         (
-            "is unset: failed logins are counted, and locked, by user alone".to_string(),
+            format!(
+                "is unset: failed logins are counted, and locked, by user alone, and the management listener's limit of {per} requests at once per client address is off"
+            ),
             peer.clone(),
         )
     } else {
         (
-            "does not list it: its clients' failed logins are counted as its own".to_string(),
+            format!(
+                "does not list it: its clients' failed logins are counted as its own, and they share its {per} requests at once on the management listener"
+            ),
             format!("{trusted}, {peer}"),
         )
     };
@@ -1600,6 +1605,8 @@ mod tests {
             t.said.contains("from 10.0.0.9") && t.said.contains("is unset"),
             "{t:?}"
         );
+        let off = "limit of 8 requests at once per client address is off";
+        assert!(t.said.contains(off), "{t:?}");
         assert_eq!(
             t.remedy.as_deref(),
             Some("pkgpod settings --trusted-proxies '10.0.0.9' (if that is your reverse proxy)")

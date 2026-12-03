@@ -339,7 +339,8 @@ fn disks(o: &mut Out, r: &Reading) {
 
 /// The requests each listener's limit holds, its limit and those it
 /// refused: the serving listeners share one (`max_requests`), the
-/// management listener has its own (the scrape itself is in it).
+/// management listener has its own (the scrape itself is in it), and
+/// refuses past one client address's places too.
 fn requests(o: &mut Out, app: &App) {
     let pools = [
         (
@@ -372,15 +373,20 @@ fn requests(o: &mut Out, app: &App) {
     o.help(
         "pkgpod_requests_rejected_total",
         "counter",
-        "Requests past a listener's limit, answered 503 at once.",
+        "Requests answered 503 at once: past a listener's limit (reason limit), or past the management listener's per client address (reason per_address).",
     );
     for (l, pool, _) in &pools {
         o.line(
             "pkgpod_requests_rejected_total",
-            &[("listener", l)],
+            &[("listener", l), ("reason", "limit")],
             pool.refused(),
         );
     }
+    o.line(
+        "pkgpod_requests_rejected_total",
+        &[("listener", "management"), ("reason", "per_address")],
+        app.limits.per_address.refused(),
+    );
 }
 
 /// An outcome's name: `ok`, `problems`, `failed`.
@@ -647,7 +653,10 @@ mod tests {
             "pkgpod_requests_in_flight{listener=\"serving\"} 0".into(),
             "pkgpod_requests_limit{listener=\"serving\"} 256".into(),
             "pkgpod_requests_limit{listener=\"management\"} 64".into(),
-            "pkgpod_requests_rejected_total{listener=\"serving\"} 0".into(),
+            "pkgpod_requests_rejected_total{listener=\"serving\",reason=\"limit\"} 0".into(),
+            "pkgpod_requests_rejected_total{listener=\"management\",reason=\"limit\"} 0".into(),
+            "pkgpod_requests_rejected_total{listener=\"management\",reason=\"per_address\"} 0"
+                .into(),
             "pkgpod_run_last_timestamp_seconds{task=\"gc\"} 200".into(),
             "pkgpod_run_outcome{task=\"gc\",outcome=\"failed\"} 1".into(),
             "pkgpod_run_outcome{task=\"gc\",outcome=\"ok\"} 0".into(),
