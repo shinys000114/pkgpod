@@ -176,8 +176,10 @@ only`), and `cargo search` fails, as a proxy has no search.
 | `upstream` | `https://index.crates.io/` | The sparse index it fetches from (the URL after `sparse+`). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 | `metadata_minutes` | `30` | How long an index file is used before it is asked for again. |
+| `fallbacks` | none | Sparse indexes a `.crate` whose checksum is known comes from, in order, where the upstream fails (see [Proxies](README.md#proxies)). |
 | `max_mib` | `0` | Files kept at most, in MiB (0: no limit); the least recently used unpinned ones go first. |
-| `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own crates' names. |
+| `include` | none | Names only asked for upstream, where it has any (a `*` at the end matches the rest). |
+| `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own crates' names. It wins over `include`. Both read `-` and `_` as one, and upper case as lower. |
 
 ```sh
 pkgpod repo create crates-public -f cargo -k proxy -s urls=https://pkg.example.org/crates-public/
@@ -208,11 +210,16 @@ pkgpod cache crates-public prefetch index/<prefix>/<crate>
 
 ## Groups
 
-A group reads its members in order, hosted ones before proxies. For each
+A group reads its hosted members first, then its proxies, each in the
+order it lists them (a list with a proxy first is refused). For each
 crate, the first member that has it answers alone: a later member's
 versions of the same name are not added, so a hosted repository before a
-proxy of crates.io keeps your names from being taken by public ones.
-Search lists each crate once, the first member's that has it, and pages
+proxy of crates.io keeps your names from being taken by public ones. A
+crate a hosted member has held, or the group reserves, never comes from
+the proxy unless the group releases it, and one it blocks from no
+member, `-` and `_` read as one ([Groups](README.md#groups) has the
+rule). Search lists each crate once, the first member's that has it,
+less what the group blocks, and pages
 the list by `page` and `per_page` as a hosted registry's search is
 paged. Each hosted member is asked once, for its first 100 hits, the
 most a hosted registry gives on a page (a proxy is not asked):
@@ -221,9 +228,9 @@ its first 100 are on no page of the group's.
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | Cargo repositories it reads, in this order, hosted ones before proxies. |
+| `members` | none | Cargo repositories it reads, hosted ones before proxies. |
 | `deploy` | none | Its first member, hosted, that `cargo publish` and `cargo yank` through the group go to. |
-| `reserve`, `block`, `release` | none | Names kept from its proxies, answered by none, and given back to them (see [Repositories](README.md#repositories)). |
+| `reserve`, `block`, `release` | none | Names kept from its proxies (`acme_*`), answered by none, and given back to them (see [Names a group keeps](README.md#names-a-group-keeps)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh

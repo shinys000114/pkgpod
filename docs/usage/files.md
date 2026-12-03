@@ -36,7 +36,12 @@ Mirror, besides `description`, `urls` and `visibility`:
 | `parallel` | Parallel | 4 | Listings and downloads at once (http). |
 
 Group: `members`, `deploy`, `reserve`, `block`, `release`, `description`,
-`urls`, `visibility`.
+`urls`, `visibility` (see [Groups](#groups)).
+
+Proxy: `upstream`, `metadata_minutes`, `max_mib`, `include`, `exclude`,
+`description`, `urls`, `visibility` (see [Proxies](#proxies)); no
+`fallbacks`, as a file's digest is not known before it is fetched.
+`include` and `exclude` take paths (`images/*`).
 
 ## Creating a repository
 
@@ -258,12 +263,27 @@ curl -fLO https://pkg.example.org/debian-cloud/images/cloud/trixie/latest/debian
 
 ## Groups
 
-A group reads its members in order, hosted and mirror ones before
-proxies: a path comes from the first member that has it, and a listing
-names each entry once, the first member's that has it.
+A group reads its hosted and mirror members first, then its proxies,
+each in the order it lists them (a list with a proxy before a hosted or
+mirror member is refused): a path comes from the first member that has
+it, and a listing names each entry once, the first member's that has
+it. A files group holds no names: a path no hosted or mirror member
+has now comes from a proxy, whoever had it before. Its `reserve`,
+`block` and `release` are paths, a `*` at the end matching the rest
+([Groups](README.md#groups) has the rule):
+
+- `block`: paths no member answers (404, `<group>: <path>: blocked in
+  this group`), left out of the listings; a blocked directory's listing
+  answers so too.
+- `reserve`: paths that come from no proxy member (404, `<group>:
+  <path>: kept for this group's own members; not looked up upstream`,
+  where no hosted or mirror member has them); a reserved directory is
+  listed from the others alone.
+- `release`: exact paths a proxy member answers again though reserved.
 
 ```sh
 pkgpod repo create all-tools -f files -k group -s members=tools,isos
+pkgpod repo set all-tools 'reserve=tools/*' 'block=tools/old/*'
 ```
 
 A token for the group alone reads through it. It has no labelled

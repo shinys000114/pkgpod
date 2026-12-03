@@ -61,32 +61,72 @@ create and delete repositories.
 | --- | --- | --- | --- |
 | hosted | Filled by uploads, operations, imports and promotions. | yes | all |
 | mirror | Follows an upstream (sync jobs); its received tree is served in place. | no | deb, rpm, arch, apk, files |
-| group | Reads other repositories of its format in order; holds nothing itself. | no | files, oci, npm, pypi, maven, go, cargo |
+| group | Reads other repositories of its format, hosted and mirror ones before proxies; holds nothing itself. | no | files, oci, npm, pypi, maven, go, cargo |
 | proxy | Fetches from an upstream registry when asked, and keeps what it fetched (a cache, managed by hand). | no | oci, npm, pypi, maven, go, cargo, files |
 
 There is no repository kind for imports: an import is a job that takes
 an upstream's content into a hosted repository as one version (see
 [Jobs](#jobs-syncs-and-imports)).
 
-A **group** answers, for each package, from the first member that has
-it, alone: a package's versions are not merged with a later member's,
-so a package of the same name further down (a public registry's,
-through a proxy) never adds to or outranks it. It asks its hosted and
-mirror members first, in the order it lists them, then its proxies, in
-theirs, but for a name it holds, reserves or blocks (see below): a
-list that puts a proxy before a hosted or mirror member is
-refused with 400, `<proxy> is a proxy, listed before hosted repository
-<name>: list proxies after hosted and mirror members`, not reordered.
-A member is a repository there, of the group's format, not a group and
-not the group itself (`<name> is of format <format>, not <format>`,
-`<name> is a group: groups are not members`). A proxy member whose
-upstream fails (not there, or an error) and that keeps nothing for the
-name ends the search: the group answers 502 for it, rather than serve
-a later member's package of the same name. A server error of the
-member that has the package is answered with that 502 too, and no
-later member is asked. An OCI group asks on past such a proxy for what
-a digest names, which is the same wherever it is found (see
-[OCI](oci.md#groups)). What names no package (a file of a files
+### Groups
+
+A **group** is one address for several repositories of its format,
+its **members** (its `members` setting, in order): files, oci, npm,
+pypi, maven, go and cargo repositories have groups. It holds nothing
+itself. Its readers read the members through it (a token for the group
+alone is enough), and downloads count on the member.
+
+```sh
+pkgpod repo create npm-all -f npm -k group -s members=js,npmjs \
+  -s urls=https://pkg.example.org/npm-all/
+pkgpod repo set npm-all 'reserve=@acme/*' deploy=js
+```
+
+| Setting | |
+| --- | --- |
+| `members` | The repositories it reads: hosted and mirror ones first, then proxies. |
+| `reserve` | Names, or prefixes ending in `*`, that never come from a proxy member, published yet or not. |
+| `block` | Names or prefixes no member answers. |
+| `release` | Exact names that come from a proxy member again, though the group holds or reserves them. |
+| `deploy` | Its first member, a hosted one, that what is published through the group goes to (not for oci). |
+
+#### Which member answers
+
+For each package a group answers from one member, alone: a package's
+versions are not merged with a later member's, so a package of the
+same name further down (a public registry's, through a proxy) never
+adds to or outranks it. Which member that is, is one rule, the same
+for every caller, so that one address never gives two callers two
+packages of one name:
+
+1. A name the group blocks (`block`) is answered by no member.
+2. Its hosted and mirror members are asked, in the order it lists
+   them: the first that has the name answers.
+3. If none has it, a name the group holds or reserves (see
+   [Names a group keeps](#names-a-group-keeps)) is answered by none: it
+   never comes from a proxy, unless the group releases it (`release`).
+4. Else its proxies are asked, in the order it lists them, each only
+   for the names its `include` takes (every name, when it has none) and
+   its `exclude` leaves: the first whose upstream has the name answers.
+5. Else no member has it (404).
+
+So the order of what is said of a name is fixed, never a list's:
+block, then release, then held or reserved, then hosted and mirror
+members before proxies. A list that puts a proxy before a hosted or
+mirror member is refused with 400, `<proxy> is a proxy, listed before
+hosted repository <name>: list proxies after hosted and mirror
+members`, not reordered. A member is a repository there, of the
+group's format, not a group and not the group itself (`<name> is of
+format <format>, not <format>`, `<name> is a group: groups are not
+members`).
+
+A proxy member whose upstream fails (not there, or an error) and that
+keeps nothing for the name ends the search: the group answers 502 for
+it, rather than serve a later member's package of the same name. A
+server error of the member that has the package is answered with that
+502 too, and no later member is asked. An OCI group asks on past such a
+proxy for what a digest names, which is the same wherever it is found
+(see [OCI](oci.md#groups)). What names no package (a file of a files
 repository) comes from the first member that has it, and a member that
 answers it with a server error ends the search the same way. An npm,
 pypi, cargo, go, maven or files group's 502 is its own, `<group>: a
@@ -96,17 +136,152 @@ group: for a member's server error, the member, the path asked in the
 group and the status it answered (`<group>: its member <member> could
 not be asked for "<path>": it answered 502 Bad Gateway`); for a proxy
 member that could not say whether it has the name, the member, the
-name and the upstream's error. A directory listing names each entry
-once, the first member's that has it, and so do pypi's project list
-and npm's and cargo's search. They read the hosted and mirror members,
-and a listing reads a files proxy's upstream listing too (other
-proxies are not asked); when some of those, not all, could not be
-read, the answer has the others' entries and says so, naming none: a
-`Pkgpod-Incomplete` header (`1 of 2 members could not be read`) and,
-in an HTML listing or project list, a line. The log names each member
-that could not be read, once a while per group and member. Its
-readers read every member through it (a token for the group alone is
-enough), and downloads count on the member.
+name and the upstream's error.
+
+#### Names a group keeps
+
+A hosted npm, pypi, cargo, go, maven or OCI repository records every
+package name it has held, from the first version that has it, by the
+key its clients take it by, so that any spelling a client takes for a
+package is the same:
+
+| Format | Key |
+| --- | --- |
+| npm | the package's name with its scope (`@acme/tool`) |
+| pypi | the project's PEP 503 name (`Hello_World` is `hello-world`) |
+| cargo | the crate's name in lower case, `-` as `_` (`serde-json` is `serde_json`) |
+| go | the module's escaped path |
+| maven | `groupId:artifactId` (`com.acme:tool`) |
+| oci | the image's name |
+
+A package removed, rolled back or cleaned up away stays recorded. A
+group **holds** the names its hosted members have held, and keeps
+those of a member that leaves it: one taken out by a change of the
+group's settings, or deleted, leaves the names it held with the group.
+`--release` leaves none: `pkgpod repo set <group> members=...
+--release` (the API's `release: true`, for the group's admins; a
+member's admin who takes it out is refused it with 403), and `pkgpod
+repo delete <name> --release` (`?release=1`) for every group that
+lists it. A delete takes the repository out of every group that lists
+it as it deletes it; the group's Activity says `member <name>
+deleted`, with `; its names released` after `--release`. A files group
+holds no names: files keep none.
+
+A name the group holds never comes from a proxy member: where no
+hosted or mirror member has it, the group answers 404, `<group>:
+<name>: kept for this group's own members; not looked up upstream`
+(npm's JSON error at an npm group; at an OCI group `NAME_UNKNOWN`, for
+a tag and a digest alike, or, where a hosted member has the image but
+not the digest, that member's 404), and no proxy's upstream is asked
+for it. A go group answers it 403, so that go stops there rather than
+ask the next entry of a `GOPROXY` list (`,direct`, the source). A go
+module nested in one the group holds (`example.com/acme/tool/sub` of
+`example.com/acme/tool`) is held too.
+
+The group's settings say more of names, each compared by the key
+above:
+
+- `reserve`: names, or prefixes ending in `*`, kept as held names are,
+  published yet or not: your own scope (`@acme/*`, `com.acme:*`,
+  `example.com/acme/*`), so that no public package of such a name
+  answers for one before you publish it.
+- `block`: names or prefixes no member answers, a hosted one neither:
+  the group answers 404 (403 at a go group), `<group>: <name>: blocked
+  in this group`, and pypi's project list, npm's and cargo's search
+  and a files group's listings leave them out (a maven group's
+  directory listings do not).
+- `release`: exact names (no `*`) that come from a proxy member again
+  where no hosted or mirror member has them, though the group holds or
+  reserves them: a package your team gave back to a public registry.
+  It is not `--release`, which keeps none of the names of the members
+  a change or a delete takes out.
+
+A files group's patterns are paths (`secret/*`, `tools/own/*`): a
+blocked file or directory answers 404 and its listings leave it out; a
+reserved one comes from no proxy, and a reserved directory is listed
+from no proxy. A `*` anywhere but at the end of a pattern, and in
+`release` at all, is refused with 400 where it is set, `setting block:
+"a*b": a * only at the end, after a prefix`. A proxy member's `include`
+and `exclude` ([Proxies](#proxies)) hold in the group too: it is not
+asked for a name they keep from its upstream, so a vendor's registry
+with `include=@vendor/*` answers no other name through the group.
+
+What nothing has held yet is not held: until a hosted member has a
+version of it, a name the group does not reserve comes from a proxy
+whose upstream has it. Reserve your own names before you publish them.
+
+#### One address for clients
+
+A group is meant to be the one address its clients read: give them no
+second registry, index or proxy to fall back on, which would take a
+name from wherever it is found, past the group's rules. The group's
+How to use tab gives lines like these, with its address:
+
+```ini
+# npm, .npmrc: one registry, and no @scope:registry line
+registry=https://pkg.example.org/npm-all/
+//pkg.example.org/npm-all/:_authToken=<token>
+```
+
+```sh
+# pip: one index, and no --extra-index-url
+pip install --index-url https://__token__:<token>@pkg.example.org/pypi-all/simple/ <project>
+
+# go: the group alone, nothing after it in GOPROXY
+go env -w GOPROXY=https://pkg.example.org/go-all/
+go env -w 'GONOSUMDB=example.com/acme/*'
+```
+
+`GONOSUMDB` names your own modules' prefixes: they are not in the
+public checksum database, which go asks of every other module. Do not
+name them in `GOPRIVATE` or `GONOPROXY`: go fetches those from their
+source, past the group. A private go group is read over https, with
+its token in `~/.netrc` ([Go](go.md#using-it)).
+
+```xml
+<!-- Maven, ~/.m2/settings.xml: the group as the mirror of every repository, Central too -->
+<settings>
+  <servers>
+    <server>
+      <id>maven-all</id>
+      <username>token</username>
+      <password>&lt;token&gt;</password>
+    </server>
+  </servers>
+  <mirrors>
+    <mirror>
+      <id>maven-all</id>
+      <mirrorOf>*</mirrorOf>
+      <url>https://pkg.example.org/maven-all/</url>
+    </mirror>
+  </mirrors>
+</settings>
+```
+
+A cargo group is one registry (`index =
+"sparse+https://pkg.example.org/crates-all/index/"`), an OCI group one
+name before the images (`docker pull pkg.example.org/all/<image>`), a
+files group one tree. Each format's page has its group's lines.
+
+#### Listings and searches
+
+A directory listing names each entry once, the first member's that has
+it, and so do pypi's project list and npm's and cargo's search, less
+what the group blocks. They read the hosted and mirror members, and a
+listing reads a files proxy's upstream listing too (other proxies are
+not asked); when some of those, not all, could not be read, the answer
+has the others' entries and says so, naming none: a `Pkgpod-Incomplete`
+header (`1 of 2 members could not be read`) and, in an HTML listing or
+project list, a line. The log names each member that could not be
+read, once a while per group and member.
+
+What a group makes itself (its listings, pypi's project list, cargo's
+`config.json`) has an ETag of what it sends, answered 304 to an
+`If-None-Match` that names it, and a HEAD has the GET's headers,
+`Content-Length` too. A files or maven group's address redirects to
+the address with its slash, the group's listing.
+
+#### Who reads a group, and what they see
 
 A group is as open as the least open of its own `visibility` and
 every member it lists, one not there counting as private: a public
@@ -124,33 +299,29 @@ console's tags; and How to use gives the token lines. A group whose
 members are all public, as it is, answers every caller alike, and
 caches in front may keep its answers.
 
+A member's name is shown only to the group's admins and to those who
+may read the member by itself; anyone else is told how many others
+there are. A group's row on a host page says `group of hello and 1
+other member` (or `group of 2 members` when it names none), and so do
+the console's group pages (its header, Members tab and How to use). The
+API's repository (`GET /api/v1/repos/<group>`, the list too) gives
+the members the caller sees, in order, in `settings.members`, and how
+many it leaves out in `hidden`, `{"members": 1}`. The group's Activity
+tab, for those who may write it, shows a change of its settings with
+the members the viewer sees and how many others it named (`; 1 other
+member not shown`); a member it does not see, taken out as it was
+deleted, is `a member deleted`. The deploy member (below) is named to
+every reader of the group, as they need it to publish.
+
 The address of an npm, pypi, cargo or go group answers the group's own
 note: what it is, how many members it lists and the client lines that
-read through it, the same to every caller who may read the group and
-naming no member. A files or maven group's address redirects to the
-address with its slash, the group's listing. What a group makes itself
-(its listings, pypi's project list, cargo's `config.json`) has an ETag
-of what it sends, answered 304 to an `If-None-Match` that names it,
-and a HEAD has the GET's headers, `Content-Length` too. Without a
-deploy member (below), nothing is uploaded to a group: a caller who
-has not logged in is asked to (401,
-with the format's challenge, as at a hosted repository), and one who
-has and may read the group is answered 405, which names no member,
-`<group> is a group: it is read only` as plain text, at an npm group
-as the registry's JSON error, `{"error":"<group> is a group: it is
-read only"}`, which npm prints after the status, and at a cargo group
-in cargo's JSON errors, `{"errors":[{"detail":"<group> is a group: it
-is read only"}]}`, which cargo prints. A write to npm's own
-endpoints, under `-/`, `npm dist-tag add` and `rm` (a `PUT` or
-`DELETE` of `-/package/<name>/dist-tags/<tag>`), which a hosted
-registry takes, is answered to one who logged in the hosted registry's
-404, `{"error":"Not found"}` as JSON. `npm audit`'s POSTs (which `npm
-install` sends) are not writes: every caller who may read the group
-gets that 404, an anonymous one too, as from a hosted registry. An OCI
-group refuses a write in the registry API's words: 401 to an anonymous
-caller, 405 `<group> is read through: push to a hosted repository` to
-any who logged in and may read it. Publish to a member, or through the
-group to its deploy member. A group cannot be a member.
+read through it, with the publish lines and token line of its deploy
+member where it has one, the same to every caller who may read the
+group and naming no other member. What the group answers for a name
+(a 404, a 502, the guard's refusal) names no member either.
+
+#### Changing members
+
 Whoever adds a member must be able to read it and, as the group's
 readers read every member through it, be its admin unless it is
 public: a member's admin consents to its being read through a group.
@@ -170,28 +341,6 @@ refused with 400, `<group> cannot be <visibility>: member <name> is
 there are). A member's own change is never refused: its groups are
 read as less open at once, and a save of the group that keeps its
 `visibility` (the console sends every field) is not refused for it.
-`pkgpod admin import` checks no rights, and takes a group's list as
-the group reads it: a member not there is kept and read without, and
-a proxy listed before a hosted or mirror member is kept there and
-asked after them, each said in a warning; a member of another format
-or a group leaves that group out, as at create. A dump keeps no held
-names (below): each hosted repository taken in holds the names its
-tree has, as a publish of them would, and a name it held before the
-export and no longer had, and the names a group kept of a member that
-left it, are lost. Reserve the ones that matter.
-
-A member's name is shown only to the group's admins and to those who
-may read the member by itself; anyone else is told how many others
-there are. A group's row on a host page says `group of hello and 1
-other member` (or `group of 2 members` when it names none), and so do
-the console's group pages (its header, Members tab and How to use). The
-API's repository (`GET /api/v1/repos/<group>`, the list too) gives
-the members the caller sees, in order, in `settings.members`, and how
-many it leaves out in `hidden`, `{"members": 1}`. The group's Activity
-tab, for those who may write it, shows a change of its settings with
-the members the viewer sees and how many others it named (`; 1 other
-member not shown`); a member it does not see, taken out as it was
-deleted, is `a member deleted`.
 
 A member's admin may take it out of a group whose admin they are not,
 and so take back the consent they gave: a change of the group's
@@ -211,64 +360,36 @@ nothing changed, or another setting given, even as it is. A token
 limited to some repositories (`--repos`) leaves only a group it names
 too.
 
-A hosted npm, pypi, cargo, go, maven or OCI repository records every
-package name it has held, from the first version that has it, by the
-key its clients take it by: an npm package's name with its scope, a
-pypi project's PEP 503 name (`Hello_World` is `hello-world`), a
-crate's name lower-case with `-` as `_`, a go module's escaped path, a
-maven `groupId:artifactId`, an image's name. A package removed, rolled
-back or cleaned up away stays recorded. A member that leaves a group,
-taken out by a change of the group's settings or deleted, leaves the
-names it held with the group: those are the names the group holds for
-its own members. `--release` leaves none: `pkgpod repo set <group>
-members=... --release` (the API's `release: true`, for the group's
-admins; a member's admin who takes it out is refused it with 403), and
-`pkgpod repo delete <name> --release` (`?release=1`) for every group
-that lists it. A delete takes the repository out of every group that
-lists it as it deletes it; the group's Activity says `member <name>
-deleted`, with `; its names released` after `--release`.
+`pkgpod admin import` checks no rights, and takes a group's list as
+the group reads it: a member not there is kept and read without, and
+a proxy listed before a hosted or mirror member is kept there and
+asked after them, each said in a warning; a member of another format
+or a group leaves that group out, as at create. A dump keeps no held
+names: each hosted repository taken in holds the names its tree has,
+as a publish of them would, and a name it held before the export and
+no longer had, and the names a group kept of a member that left it,
+are lost. Reserve the ones that matter.
 
-A name the group holds, one a hosted member it lists has held or one a
-member that left it held, never comes from a proxy member: where no
-hosted or mirror member has it, the group answers 404, `<group>:
-<name>: kept for this group's own members; not looked up upstream`
-(npm's JSON error at an npm group; at an OCI group `NAME_UNKNOWN`, for
-a tag and a digest alike, or, where a hosted member has the image but
-not the digest, that member's 404), and no proxy's upstream is asked
-for it. A
-go group answers it 403, so that go stops there rather than ask the
-next entry of a `GOPROXY` list (`,direct`, the source). A go module
-nested in one the group holds (`example.com/acme/tool/sub` of
-`example.com/acme/tool`) is held too. A group's settings say more of
-names, each compared by the key above, so that any spelling a client
-takes for a package is the same:
+#### Publishing through a group
 
-- `reserve`: names, or prefixes ending in `*`, kept as held names are,
-  published yet or not: your own scope (`@acme/*`, `com.acme:*`,
-  `example.com/acme/*`), so that no public package of such a name
-  answers for one before you publish it.
-- `block`: names or prefixes no member answers, a hosted one neither:
-  the group answers 404 (403 at a go group), `<group>: <name>: blocked
-  in this group`, and pypi's project list, npm's and cargo's search
-  and a files group's listings leave them out (a maven group's
-  directory listings do not).
-- `release`: exact names (no `*`) that come from a proxy member again
-  where no hosted or mirror member has them, though the group holds or
-  reserves them: a package your team gave back to a public registry.
-  It is not `--release`, which keeps none of the names of the members
-  a change or a delete takes out.
-
-The order is fixed, never a list's: block, then release, then held or
-reserved, then hosted and mirror members before proxies. A files
-group's patterns are paths (`secret/*`, `tools/own/*`): a blocked file
-or directory answers 404 and its listings leave it out; a reserved one
-comes from no proxy, and a reserved directory is listed from no proxy.
-A `*` anywhere but at the end of a pattern, and in `release` at all,
-is refused with 400 where it is set, `setting block: "a*b": a * only at
-the end, after a prefix`. A proxy member's `include` and `exclude`
-(below) hold in the group too: it is not asked for a name they keep
-from its upstream, so a vendor's registry with `include=@vendor/*`
-answers no other name through the group.
+Without a deploy member, nothing is uploaded to a group: a caller who
+has not logged in is asked to (401, with the format's challenge, as at
+a hosted repository), and one who has and may read the group is
+answered 405, which names no member, `<group> is a group: it is read
+only` as plain text, at an npm group as the registry's JSON error,
+`{"error":"<group> is a group: it is read only"}`, which npm prints
+after the status, and at a cargo group in cargo's JSON errors,
+`{"errors":[{"detail":"<group> is a group: it is read only"}]}`, which
+cargo prints. A write to npm's own endpoints, under `-/`, `npm
+dist-tag add` and `rm` (a `PUT` or `DELETE` of
+`-/package/<name>/dist-tags/<tag>`), which a hosted registry takes, is
+answered to one who logged in the hosted registry's 404,
+`{"error":"Not found"}` as JSON. `npm audit`'s POSTs (which `npm
+install` sends) are not writes: every caller who may read the group
+gets that 404, an anonymous one too, as from a hosted registry. An OCI
+group refuses a write in the registry API's words: 401 to an anonymous
+caller, 405 `<group> is read through: push to a hosted repository` to
+any who logged in and may read it. Publish to a member then.
 
 An npm, pypi, cargo, maven, files or go group may have a **deploy
 member**, its `deploy` setting: its first member, a hosted one, that
@@ -303,12 +424,12 @@ for the member alone may not read the group (404). A label's path
 (`<group>/@<label>/...`) is not found (404): the group has no labels.
 What is written is the member's, but its version's summary, and so its
 Activity row and its webhooks' `summary`, ends with `(via <group>)`.
-A write the member takes as no write (npm's own endpoints under `-/`)
-is answered as without a deploy member. The deploy member is named to
-every reader of the group: in that 403, and in the group's note and
-How to use, which give the publish lines at the group's address and
-the token line. cargo's `config.json` of the group gives the group's
-address as its `api`, so `cargo publish` and `cargo yank` go there.
+What the member takes as no write (`npm audit`'s POSTs) is answered
+as without a deploy member, and `npm dist-tag add` and `rm` go to the
+member as a publish does. The API's upload, and so
+`pkgpod upload`, is not relayed: name the member there. cargo's
+`config.json` of the group gives the group's address as its `api`, so
+`cargo publish` and `cargo yank` go there.
 
 A publish through the group is guarded: it takes no name new to the
 deploy member (by the key above) that the group has from another
@@ -327,6 +448,8 @@ asks no upstream: a public name no proxy member has fetched yet may
 still be published through the group, and an upstream that does not
 answer stops no publish. Reserve your own names (`@acme/*`,
 `com.acme:*`) before you publish them through a group.
+
+### Proxies
 
 A **proxy** fetches a file the first time it is asked for and keeps it
 until it is evicted (by hand, or for the size limit `max_mib`, unless

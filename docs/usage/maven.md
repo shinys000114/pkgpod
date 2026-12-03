@@ -187,8 +187,10 @@ nothing.
 | `upstream` | `https://repo1.maven.org/maven2/` | The repository it fetches from (its base URL). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 | `metadata_minutes` | `30` | How long metadata is used before it is asked for again. |
+| `fallbacks` | none | Repositories a release file with a `.sha1` upstream comes from, in order, where the upstream fails (see [Proxies](README.md#proxies)). |
 | `max_mib` | `0` | Files kept at most, in MiB (0: no limit); the least recently used unpinned ones go first. |
-| `exclude` | none | Names (`groupId:artifactId`) never asked for upstream (a `*` at the end matches the rest): your own, such as `org.example:*`. |
+| `include` | none | Names (`groupId:artifactId`) only asked for upstream, where it has any (a `*` at the end matches the rest): a vendor's repository asked for its own, `com.vendor:*`. |
+| `exclude` | none | Names (`groupId:artifactId`) never asked for upstream (a `*` at the end matches the rest): your own, such as `org.example:*`. It wins over `include`. |
 
 ```sh
 pkgpod repo create central -f maven -k proxy -s 'exclude=org.example:*' \
@@ -220,18 +222,23 @@ pkgpod cache central pin <group path>/<artifact>/<version>/<artifact>-<version>.
 
 ## Groups
 
-A group reads its members in order, hosted ones before proxies. For each
+A group reads its hosted members first, then its proxies, each in the
+order it lists them (a list with a proxy first is refused). For each
 artifact, the first member that has it answers alone: a later member's
 versions of the same artifact are not added, so a hosted repository
 before a proxy of Maven Central keeps your coordinates from being
-answered by public ones. A directory listing names each entry once, the
-first member's that has it.
+answered by public ones. A `groupId:artifactId` a hosted member has
+held, or the group reserves, never comes from the proxy unless the
+group releases it, and one it blocks from no member
+([Groups](README.md#groups) has the rule). A directory listing names
+each entry once, the first member's that has it (what the group blocks
+is not left out of it, but answers nothing).
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | Maven repositories it reads, in this order, hosted ones before proxies. |
+| `members` | none | Maven repositories it reads, hosted ones before proxies. |
 | `deploy` | none | Its first member, hosted, that `mvn deploy` through the group goes to. |
-| `reserve`, `block`, `release` | none | Names kept from its proxies, answered by none, and given back to them (see [Repositories](README.md#repositories)). |
+| `reserve`, `block`, `release` | none | Names kept from its proxies (`com.acme:*`), answered by none, and given back to them (see [Names a group keeps](README.md#names-a-group-keeps)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh

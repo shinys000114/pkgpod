@@ -192,8 +192,10 @@ gives.
 | `upstream` | `https://pypi.org/simple/` | The index it fetches from: its simple API's URL. |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 | `metadata_minutes` | `30` | How long a project's page is used before it is asked for again. |
+| `fallbacks` | none | Indexes a file whose sha256 is known comes from, in order, where the upstream fails (see [Proxies](README.md#proxies)). |
 | `max_mib` | `0` | Files kept at most, in MiB (0: no limit); the least recently used unpinned ones go first. |
-| `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own projects' names. Give them normalized. |
+| `include` | none | Names only asked for upstream, where it has any (a `*` at the end matches the rest): an index asked for a vendor's projects alone, `acme-*`. |
+| `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own projects' names. It wins over `include`. Both read a name as PEP 503 does, so `Acme_Tools` and `acme-tools` are one. |
 
 ```sh
 pkgpod repo create pypi-public -f pypi -k proxy -s urls=https://pkg.example.org/pypi-public/
@@ -214,21 +216,26 @@ pkgpod cache pypi-public prefetch simple/<project>/
 
 ## Groups
 
-A group reads its members in order, hosted ones before proxies. For each
+A group reads its hosted members first, then its proxies, each in the
+order it lists them (a list with a proxy first is refused). For each
 project, the first member that has it answers alone: a later member's
 versions of the same name are not added, so a hosted repository before a
-proxy of pypi.org keeps your names from being taken by public ones. The
-project list at `simple/` names each project once, and its page is the
-first member's that has it. The list is the group's own, HTML or JSON as
+proxy of pypi.org keeps your names from being taken by public ones. A
+project a hosted member has held, or the group reserves, never comes
+from the proxy unless the group releases it, and one it blocks from no
+member, each read by its PEP 503 name ([Groups](README.md#groups) has
+the rule). The project list at `simple/` names each project once, less
+what the group blocks, and its page is the first member's that has it.
+The list is the group's own, HTML or JSON as
 `Accept` weighs them, as a hosted index's (it says `Vary: Accept`), with
 an ETag of what it sends: an `If-None-Match` that names it (pip's
 revalidation) is answered 304.
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | PyPI repositories it reads, in this order, hosted ones before proxies. |
+| `members` | none | PyPI repositories it reads, hosted ones before proxies. |
 | `deploy` | none | Its first member, hosted, that `twine upload` through the group goes to. |
-| `reserve`, `block`, `release` | none | Names kept from its proxies, answered by none, and given back to them (see [Repositories](README.md#repositories)). |
+| `reserve`, `block`, `release` | none | Names kept from its proxies (`acme-*`), answered by none, and given back to them (see [Names a group keeps](README.md#names-a-group-keeps)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh

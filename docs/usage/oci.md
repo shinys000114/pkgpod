@@ -60,9 +60,11 @@ Over plain http, docker needs the host in `insecure-registries`.
 ## Settings
 
 Hosted repositories have only the [common
-settings](README.md#common-settings). Groups have `members`; proxies
-`upstream` (default `docker.io`), `metadata_minutes`, `max_mib` and
-`exclude`.
+settings](README.md#common-settings). Groups have `members`, `reserve`,
+`block` and `release` (no `deploy`: see [Groups](#groups)); proxies
+`upstream` (default `docker.io`), `fallbacks`, `metadata_minutes`,
+`max_mib`, `include` and `exclude`, whose names are image names
+(`library/*`, `team/app`).
 
 ## Creating a repository
 
@@ -217,7 +219,8 @@ there.
 
 ## Groups
 
-A group reads its members in order, hosted ones before proxies: for each
+A group reads its hosted members first, then its proxies, each in the
+order it lists them (a list with a proxy first is refused): for each
 image, the first member that has it answers. A proxy as the last member
 gives one address for your own images and the upstream's. A proxy whose
 upstream does not have the image goes on to the next member. One whose
@@ -228,8 +231,11 @@ member is asked where a proxy failed or a member does not have it, and
 the group answers 502 only when no member has it and a proxy failed.
 An image a hosted member has, or has had, is the group's own: a digest
 of it that the hosted members lack is their 404, and no proxy is asked
-for it, nor for an image the group reserves (`reserve`); one it blocks
-(`block`) no member answers (see [Repositories](README.md#repositories)).
+for it, nor for an image the group reserves (`reserve`, `team/*`),
+unless it releases it (`release`); one it blocks (`block`) no member
+answers, `NAME_UNKNOWN` (see [Names a group keeps](README.md#names-a-group-keeps)).
+A proxy member is asked only for the images its `include` takes and its
+`exclude` leaves.
 
 ```sh
 pkgpod repo create all -f oci -k group -s members=img,hub -s visibility=public
@@ -243,7 +249,10 @@ logs in to pull through `all` (401 otherwise), with a token for the
 group, which reads every member; with `img` internal, any user's
 login pulls through it.
 
-Nothing is pushed to a group: push to a member.
+Nothing is pushed to a group: push to a member. An OCI group has no
+deploy member: docker skips a layer the registry says it has, and
+through a group another member may answer for it, which the push to
+the deploy member would then lack.
 
 ## Example
 

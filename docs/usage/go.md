@@ -141,8 +141,10 @@ GOPROXY=https://pkg.example.org/gomods/@release-1/ go list -m -versions example.
 A proxy fetches a module's files from its upstream when they are first
 asked for, and keeps them. Version lists and `@latest` are asked for
 again when older than `metadata_minutes`; while the upstream cannot be
-reached, what was kept is served. A module whose name is excluded, or
-that the upstream does not have, is a 404, so go moves on. So is a
+reached, what was kept is served. A module whose name is excluded (or not
+included), or that the upstream does not have, is a 404, so go moves
+on. A go proxy takes no `fallbacks`: a module's files have no digest
+known before they are fetched. So is a
 path with a label in its module part (a segment starting with `@`
 before `@v` or `@latest`; a module path holds no `@`), and the
 upstream is not asked for it.
@@ -153,7 +155,8 @@ upstream is not asked for it.
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 | `metadata_minutes` | `30` | How long a version list is used before it is asked for again. |
 | `max_mib` | `0` | Files kept at most, in MiB (0: no limit); the least recently used unpinned ones go first. |
-| `exclude` | none | Module paths never asked for upstream (a `*` at the end matches the rest): your own, such as `example.com/team/*`. |
+| `include` | none | Module paths only asked for upstream, where it has any (a `*` at the end matches the rest). |
+| `exclude` | none | Module paths never asked for upstream (a `*` at the end matches the rest): your own, such as `example.com/team/*`. It wins over `include`. |
 
 ```sh
 pkgpod repo create go-public -f go -k proxy -s 'exclude=example.com/team/*' \
@@ -174,17 +177,24 @@ pkgpod cache go-public prefetch <module>/@v/<version>.zip
 
 ## Groups
 
-A group reads its members in order, hosted ones before proxies. For each
+A group reads its hosted members first, then its proxies, each in the
+order it lists them (a list with a proxy first is refused). For each
 module, the first member that has it answers alone: a later member's
 versions of the same module are not added, so a hosted repository before
 a proxy of proxy.golang.org keeps your module paths from being answered
-by public ones.
+by public ones. A module path a hosted member has held, or the group
+reserves, never comes from the proxy unless the group releases it, and
+one it blocks from no member ([Groups](README.md#groups) has the
+rule); a module nested in one it holds is held too. The group answers
+those 403, `<group>: <module>: kept for this group's own members; not
+looked up upstream` (or `blocked in this group`), so that go stops
+there, rather than ask what a `GOPROXY` list names after the group.
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | Go repositories it reads, in this order, hosted ones before proxies. |
+| `members` | none | Go repositories it reads, hosted ones before proxies. |
 | `deploy` | none | Its first member, hosted, that uploads (a `PUT` of a module's zip at `upload`) through the group go to. |
-| `reserve`, `block`, `release` | none | Names kept from its proxies, answered by none, and given back to them (see [Repositories](README.md#repositories)). |
+| `reserve`, `block`, `release` | none | Module paths kept from its proxies (`example.com/acme/*`), answered by none, and given back to them (see [Names a group keeps](README.md#names-a-group-keeps)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
@@ -197,7 +207,15 @@ go env -w 'GONOSUMDB=example.com/team/*'
 
 The group is the one proxy: with nothing after it in `GOPROXY`, go
 fetches no module from proxy.golang.org or directly, so what the group
-does not have is not found. A group has no labels: a path with a
+does not have is not found. `GONOSUMDB` names your own modules'
+prefixes, which the public checksum database does not have; go checks
+every other module there. Do not put them in `GOPRIVATE` or
+`GONOPROXY` instead: go fetches those from their source, past the
+group. In CI, the same as environment variables:
+
+```sh
+GOPROXY=https://pkg.example.org/go-all/ GONOSUMDB='example.com/team/*' go build ./...
+``` A group has no labels: a path with a
 segment starting with `@` before `@v` or `@latest` is a 404, and no
 member is asked for it. A token for the group reads its members
 through it. Uploads go to a member, or through the group to its deploy

@@ -176,8 +176,10 @@ names no package: it is a 404, and the upstream is not asked for it.
 | `upstream` | `https://registry.npmjs.org/` | The registry it fetches from (its base URL). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 | `metadata_minutes` | `30` | How long a package's document is used before it is asked for again. |
+| `fallbacks` | none | Registries a tarball whose integrity is known comes from, in order, where the upstream fails (see [Proxies](README.md#proxies)). |
 | `max_mib` | `0` | Files kept at most, in MiB (0: no limit); the least recently used unpinned ones go first. |
-| `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own packages' names or scopes, such as `@team/*`. |
+| `include` | none | Names only asked for upstream, where it has any (a `*` at the end matches the rest): a vendor's registry asked for its own scope alone, `@vendor/*`. |
+| `exclude` | none | Names never asked for upstream (a `*` at the end matches the rest): your own packages' names or scopes, such as `@team/*`. It wins over `include`. |
 
 ```sh
 pkgpod repo create npm-public -f npm -k proxy -s 'exclude=@team/*' \
@@ -204,20 +206,25 @@ there, `@scope%2Fname`.
 
 ## Groups
 
-A group reads its members in order, hosted ones before proxies. For each
+A group reads its hosted members first, then its proxies, each in the
+order it lists them (a list with a proxy first is refused). For each
 package, the first member that has it answers alone: a later member's
 versions of the same name are not added, so a hosted repository before a
-proxy of npmjs keeps your names from being taken by public ones. Search
-lists each package once, the first member's that has it. A package's
-dist-tags (`npm dist-tag ls`) are those of the member that has it, as
-its document and tarballs are. A lone `@scope` names no package: it is a
-404, and no member is asked for it.
+proxy of npmjs keeps your names from being taken by public ones. A
+name a hosted member has held, or the group reserves, never comes from
+the proxy unless the group releases it, and one it blocks from no
+member ([Groups](README.md#groups) has the rule). Search lists each
+package once, the first member's that
+has it, less what the group blocks. A package's dist-tags (`npm
+dist-tag ls`) are those of the member that has it, as its document and
+tarballs are. A lone `@scope` names no package: it is a 404, and no
+member is asked for it.
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | npm repositories it reads, in this order, hosted ones before proxies. |
+| `members` | none | npm repositories it reads, hosted ones before proxies. |
 | `deploy` | none | Its first member, hosted, that `npm publish` and `npm dist-tag` through the group go to. |
-| `reserve`, `block`, `release` | none | Names kept from its proxies, answered by none, and given back to them (see [Repositories](README.md#repositories)). |
+| `reserve`, `block`, `release` | none | Names kept from its proxies (`@acme/*`), answered by none, and given back to them (see [Names a group keeps](README.md#names-a-group-keeps)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |
 
 ```sh
