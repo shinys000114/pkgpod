@@ -365,7 +365,9 @@ health paths `/.well-known/pkgpod/healthz` and `readyz` are answered,
 on any host (`ops::health`); then the request takes a place in the
 serving listeners' one pool of `max_requests` (`ops::limit`), held
 until its answer's headers go out, or is answered 503 at once
-(`Retry-After: 1`). The management listener has a pool of its own (64),
+(`Retry-After: 1`); a refused request's body is read off after its
+place is given back (`serving::drain_refused` is the layer outside
+the limit). The management listener has a pool of its own (64),
 which its health paths are outside of. On both, a request body whose
 client sends nothing for 60 seconds is cut
 (`pkgpod_proto::body::cut_idle`). `App::busy` is true while more than
@@ -414,17 +416,22 @@ serving dispatch refuses before anything takes its body in (by its
 rights, its method, a label, no repository) has the body read off and
 dropped first, up to 16 MiB and for five seconds at most, so that a
 client still sending it gets the refusal rather than a reset and keeps
-its connection (`serving::drained`); a larger body, one still coming
-after that, or one whose client waits to be asked for it (`Expect:
-100-continue`), is not read further, and the refusal says `Connection:
-close`. What any other refusal leaves of a body is read off alike, on
+its connection (`serving::drained` marks the answer, and drops the
+request, which hands the body back to `serving::drain_refused`, a
+layer outside the limit of requests at once: the request's place is
+given back first); a larger body, one still coming after that, or
+one whose client waits to be asked for it (`Expect: 100-continue`),
+is not read further, and the refusal says `Connection: close`. What
+any other refusal leaves of a body is read off alike, on
 the serving listeners and the management one, whoever refused it (the
 registry, a format past its body limit or at an endpoint it does not
 offer, as npm's 404 to `npm audit`'s POSTs, the API), the bytes read
 before counting toward the 16 MiB (`serving::drain_refused`). Only
 over HTTP/1: over HTTP/2 a refusal ends its own stream, the connection
 goes on, and it is answered at once. A 429 or a 503 sheds load: its
-body is not read, and its connection closes after it.
+body is not read, and its connection closes after it; so is a
+refusal of the serving dispatch while more than half its pool is
+taken (`ops::limit::Busy`).
 Downloads served whole are counted by package, version and day
 (`serving/stats.rs`), named as they are served (a hosted file by its
 catalog row then, so one removed a moment later still counts). They
@@ -938,7 +945,8 @@ reading in readyz, doctor, `/metrics` and the console alike.
   serving listeners (`max_requests`, read again each second) and one
   for the management listener (64); the cut of a body that sends
   nothing for 60 seconds; `App::busy`, more than half the serving pool
-  taken (see [Serving](#serving)).
+  taken (see [Serving](#serving)); `Busy`, the mark of a request taken
+  past half its pool, whose refusal reads no body off.
 - `health.rs`: `/healthz` and `/readyz`, and the serving listeners'
   `/.well-known/pkgpod/healthz` and `readyz`. It keeps nothing:
   `health::ready` reads `App::stopping`, the listeners, the storages'

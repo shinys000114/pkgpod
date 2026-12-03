@@ -18,7 +18,9 @@
 //! that a client still sending it gets the refusal on a connection it
 //! may keep ([`drained`]); so has what is left of one refused as it came,
 //! whoever refused it, here or on the management listener
-//! ([`drain_refused`]).
+//! ([`drain_refused`]). Both read it off outside the limit of requests
+//! at once ([`crate::ops::limit`]): the refused request's place is
+//! given back first.
 
 pub mod badge;
 pub(crate) mod fallback;
@@ -63,9 +65,6 @@ pub fn router(app: Arc<App>) -> Router {
         // NuGet's, Swift's, helm's and Galaxy's are held to their limit
         // by pkgpod_proto::form.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_UPLOAD as usize))
-        // Whoever refused a request, the format or the registry too:
-        // what is left of its body is read off first.
-        .layer(axum::middleware::from_fn(drain_refused))
         // A 507, whoever answered it: the disks read again at once.
         .layer(axum::middleware::map_response_with_state(
             app.clone(),
@@ -77,6 +76,10 @@ pub fn router(app: Arc<App>) -> Router {
             app.clone(),
             crate::ops::limit::serving,
         ))
+        // Whoever refused a request, the format or the registry too:
+        // what is left of its body is read off first, once its place in
+        // the limit is given back.
+        .layer(axum::middleware::from_fn(drain_refused))
         // Whether the server is up and ready, on every host, outside the
         // limit.
         .layer(axum::middleware::from_fn_with_state(
@@ -286,24 +289,44 @@ pub(crate) fn resolve_links_at(
 
 /// Answers `r` to `req`, refused before anything read its body: what
 /// the client sends with it is read (and dropped) first, up to
-/// [`DRAIN_BODY`] and for [`DRAIN_TIME`] at most. A refusal sent while
-/// the client is still uploading closes the connection under it: the
-/// client reports a reset instead of the refusal's reason, and a
-/// connection it would keep is lost. A larger body (by its
-/// Content-Length, or as it comes), one still coming after
-/// [`DRAIN_TIME`], is read no further, nor one whose client waits to be
-/// asked for it (`Expect: 100-continue`: it is answered at once, not
-/// asked): `r` then says the connection closes after it. A body that
-/// cannot be read is answered as before (its connection is closed too).
-/// Not over HTTP/2 or later, nor for a 429 or a 503 ([`rest_drained`]).
-pub(crate) async fn drained(req: Request, r: Response) -> Response {
-    let asks = asks(req.headers());
-    let version = req.version();
-    rest_drained(version, asks, req.into_body(), 0, r).await
+/// [`DRAIN_BODY`] and for [`DRAIN_TIME`] at most, by [`drain_refused`]
+/// once the request's place in the limit of requests at once is given
+/// back. `req` is dropped here, which hands its body back to it, and
+/// `r` is marked to be read off whatever its status (the console's
+/// error parts are 200). A refusal sent while the client is still
+/// uploading closes the connection under it: the client reports a
+/// reset instead of the refusal's reason, and a connection it would
+/// keep is lost. A larger body (by its Content-Length, or as it comes),
+/// one still coming after [`DRAIN_TIME`], is read no further, nor one
+/// whose client waits to be asked for it (`Expect: 100-continue`: it is
+/// answered at once, not asked): `r` then says the connection closes
+/// after it. A body that cannot be read is answered as before (its
+/// connection is closed too). Not over HTTP/2 or later, nor for a 429
+/// or a 503 ([`rest_drained`]), nor for a request taken while its pool
+/// was more than half used ([`crate::ops::limit::Busy`]): `r` then says
+/// the connection closes, at once.
+pub(crate) async fn drained(req: Request, mut r: Response) -> Response {
+    use axum::body::HttpBody;
+    if req.version() >= axum::http::Version::HTTP_2 || req.body().is_end_stream() {
+        return r;
+    }
+    if req.extensions().get::<crate::ops::limit::Busy>().is_some() {
+        r.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        return r;
+    }
+    r.extensions_mut().insert(Drain);
+    r
 }
 
-/// [`drained`], of what is left of a body of which `read` bytes were
-/// read already (they count toward [`DRAIN_BODY`]) of a request of HTTP
+/// The mark of an answer whose request's body is to be read off
+/// ([`drained`]), whatever its status.
+#[derive(Clone, Copy)]
+struct Drain;
+
+/// Answers `r` once what is left of a refused body is read off
+/// ([`drained`], [`drain_refused`]), of which `read` bytes were read
+/// already (they count toward [`DRAIN_BODY`]), of a request of HTTP
 /// `version`; `asks`, whether its client still waits to be asked for
 /// it. Over HTTP/2 or later `r` is answered at once, as it is: it ends
 /// its own stream only, and the connection goes on, so there is none to
@@ -337,7 +360,7 @@ fn asks(h: &HeaderMap) -> bool {
 }
 
 /// Reads (and drops) the rest of a body of which `read` bytes were read,
-/// for [`drained`]: whether it was read, to its end or to where it could
+/// for [`rest_drained`]: whether it was read, to its end or to where it could
 /// not be read; not where it is larger than [`DRAIN_BODY`] in all, still
 /// comes after [`DRAIN_TIME`], or its client waits to be asked for it.
 async fn drain(asks: bool, body: Body, read: u64) -> bool {
@@ -376,14 +399,17 @@ const DRAIN_BODY: u64 = 16 << 20;
 const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Serves `req` with `next`, then reads off what is left of its body
-/// if the answer refuses it (a 4xx or 5xx) and does not already say the
-/// connection closes, as [`drained`] does (the bytes its handler read
-/// count toward [`DRAIN_BODY`]): whoever answered, a format's protocol,
-/// the registry (its own refusals, and the server's 404 when the
-/// repository a name went to is gone), a body refused past its limit as
-/// it came, the management listener. Not if the handler still holds
-/// the body (a task of its own reads it). Not over HTTP/2 or later, nor
-/// for a 429 or a 503 ([`rest_drained`]).
+/// if the answer refuses it (a 4xx or 5xx, or one [`drained`] marked)
+/// and does not already say the connection closes (the bytes its
+/// handler read count toward [`DRAIN_BODY`]): whoever answered, a
+/// format's protocol, the registry (its own refusals, and the server's
+/// 404 when the repository a name went to is gone), a body refused past
+/// its limit as it came, the management listener. Outside the limit of
+/// requests at once: the request's place is given back before its body
+/// is read off. Not if the handler still holds the body (a task of its
+/// own reads it): one [`drained`] marked then says the connection
+/// closes. Not over HTTP/2 or later, nor for a 429 or a 503
+/// ([`rest_drained`]).
 pub(crate) async fn drain_refused(req: Request, next: axum::middleware::Next) -> Response {
     use axum::body::HttpBody;
     if req.body().is_end_stream() {
@@ -393,8 +419,9 @@ pub(crate) async fn drain_refused(req: Request, next: axum::middleware::Next) ->
     let version = req.version();
     let (parts, body) = req.into_parts();
     let (body, lent) = pkgpod_proto::body::lend(pkgpod_proto::body::boxed(body));
-    let r = next.run(Request::from_parts(parts, Body::new(body))).await;
-    let refused = r.status().is_client_error() || r.status().is_server_error();
+    let mut r = next.run(Request::from_parts(parts, Body::new(body))).await;
+    let marked = r.extensions_mut().remove::<Drain>().is_some();
+    let refused = marked || r.status().is_client_error() || r.status().is_server_error();
     let closes = r
         .headers()
         .get(header::CONNECTION)
@@ -403,6 +430,10 @@ pub(crate) async fn drain_refused(req: Request, next: axum::middleware::Next) ->
         return r;
     }
     let Some(left) = lent.left() else {
+        if marked && version < axum::http::Version::HTTP_2 {
+            r.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         return r;
     };
     // Asked for, its client was told to send it.
@@ -4344,18 +4375,19 @@ mod tests {
     /// most: then the refusal is answered, saying the connection closes.
     #[tokio::test(start_paused = true)]
     async fn drain_a_slow_body_for_a_few_seconds_at_most() {
+        let app = Router::new()
+            .fallback(|req: Request| drained(req, status(StatusCode::UNAUTHORIZED)))
+            .layer(axum::middleware::from_fn(drain_refused));
         let req = Request::builder()
             .method(Method::PUT)
             .uri("/f/b.bin")
             .body(slow_body())
             .unwrap();
         let t = tokio::time::Instant::now();
-        let r = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            drained(req, status(StatusCode::UNAUTHORIZED)),
-        )
-        .await
-        .expect("answered while the body still comes");
+        let r = tokio::time::timeout(std::time::Duration::from_secs(60), app.oneshot(req))
+            .await
+            .expect("answered while the body still comes")
+            .unwrap();
         assert!(
             t.elapsed() <= std::time::Duration::from_secs(10),
             "{:?}",
@@ -4442,5 +4474,73 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// A refused request gives its place in the limit of requests at
+    /// once back before its body is read off: more refused bodies that
+    /// a client sends slowly than `max_requests` leave every place free
+    /// (a request after them is answered, not 503), whoever refused
+    /// them, the server's dispatch (no right, no repository) or a
+    /// format (npm's 404 to `npm audit`); each is answered once its body
+    /// was read for a few seconds, saying the connection closes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limit_refused_bodies_are_read_off_outside_the_limit() {
+        use crate::ops::limit::tests as limit_tests;
+        use std::sync::atomic::AtomicBool;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        crate::auth::keys::set_setting(&app.db, "max_requests", Some("4")).unwrap();
+        app.limits.reread(&app.db);
+        for (name, format, settings) in [
+            ("f", "files", json!({})),
+            ("js", "npm", json!({"visibility": "public"})),
+        ] {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: format.into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings,
+            };
+            app.engine.create_repo(n, "test").unwrap();
+        }
+        let r = router(app.clone());
+        let ask = |method: Method, path: &str, body: Body| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "localhost")
+                .body(body)
+                .unwrap();
+            tokio::spawn(r.clone().oneshot(req))
+        };
+        let refusals = [
+            (Method::PUT, "/f/b.bin", StatusCode::UNAUTHORIZED),
+            (Method::GET, "/nowhere/b.bin", StatusCode::NOT_FOUND),
+            (
+                Method::POST,
+                "/js/-/npm/v1/security/audits/quick",
+                StatusCode::NOT_FOUND,
+            ),
+        ];
+        let mut sent = Vec::new();
+        for i in 0..9 {
+            let (method, path, want) = refusals[i % 3].clone();
+            let reading = Arc::new(AtomicBool::new(false));
+            let answer = ask(method, path, limit_tests::watched_body(reading.clone()));
+            limit_tests::read_off_or_answered(&reading, &answer).await;
+            assert!(!answer.is_finished(), "{path}: answered before read off");
+            assert_eq!(app.limits.serving.in_flight(), 0, "{path}");
+            sent.push((path, want, answer));
+        }
+        let a = ask(Method::GET, "/js/hello", Body::empty()).await.unwrap();
+        assert_eq!(a.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(app.limits.serving.refused(), 0);
+        for (path, want, answer) in sent {
+            let a = answer.await.unwrap().unwrap();
+            assert_eq!(a.status(), want, "{path}");
+            assert_eq!(a.headers()[header::CONNECTION], "close", "{path}");
+        }
+        assert_eq!(app.limits.serving.in_flight(), 0);
+        assert!(!app.busy());
     }
 }

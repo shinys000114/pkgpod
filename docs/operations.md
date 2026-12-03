@@ -299,20 +299,25 @@ pkgpod settings --max-requests 512
 
 A request counts from its arrival until its answer's headers go out:
 an upload while its body is read, a download not while its body is
-sent. One past the limit is answered at once, 503 with `Retry-After:
-1` and none of its body read (apt, pip, cargo, docker and `pkgpod`
-ask again). The management listener has a limit of its own, 64, so
-that the console, the API and `/metrics` stay open while the
-repositories are swamped; an API path past it is answered in the
-envelope, code `unavailable`. The health paths are outside both
-([Health and readiness](#health-and-readiness)). A change of
-`max_requests` holds within a second. While the serving listeners use
-more than half of it, the server counts as busy: the
-[scrub](#scrub) rests meanwhile. The server logs a warning at most
-once a minute while it refuses requests, with how many; `/readyz` and
-`/metrics` (`pkgpod_requests_rejected_total`, see
-[Monitoring](#monitoring)) tell a server admin the requests in flight,
-the limits and how many were refused since the start.
+sent. A refused request (a 401, a 404) gives its place back before
+what is left of its body is read off (for five seconds at most, so
+that the client gets the refusal on a connection it may keep); while
+more than half the places are taken, the server's own refusals read
+none of it and close the connection. One past the limit is answered
+at once, 503 with `Retry-After: 1` and none of its body read (apt,
+pip, cargo, docker and `pkgpod` ask again). The management listener
+has a limit of its own, 64, so that the console, the API and
+`/metrics` stay open while the repositories are swamped; an API path
+past it is answered in the envelope, code `unavailable`. The health
+paths are outside both ([Health and
+readiness](#health-and-readiness)). A change of `max_requests` holds
+within a second. While the serving listeners use more than half of
+it, the server counts as busy: the [scrub](#scrub) rests meanwhile.
+The server logs a warning at most once a minute while it refuses
+requests, with how many; `/readyz` and `/metrics`
+(`pkgpod_requests_rejected_total`, see [Monitoring](#monitoring))
+tell a server admin the requests in flight, the limits and how many
+were refused since the start.
 
 On every listener, a request's body whose client sends nothing for 60
 seconds is cut (the upload fails), so that a stalled upload does

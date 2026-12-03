@@ -9,7 +9,13 @@
 //! download's body not. One past the limit is answered at once, 503
 //! with `Retry-After: 1` (an API path's in the envelope, code
 //! `unavailable`), and none of its body is read. The health paths
-//! ([`crate::ops::health`]) are outside it.
+//! ([`crate::ops::health`]) are outside it. A request refused gives its
+//! place back before what is left of its body is read off
+//! ([`crate::serving::drain_refused`], outside the limit): a refused
+//! body sent slowly holds its connection, not a place. While more than
+//! half its pool is taken, a request is marked [`Busy`], and a refusal
+//! in its handler then reads none of its body and closes the
+//! connection ([`crate::serving::drained`]).
 //!
 //! On every listener, a request's body whose client sends nothing for
 //! [`IDLE`] is cut: the listeners' header timeout ends where the body
@@ -51,6 +57,11 @@ const REREAD: Duration = Duration::from_secs(1);
 
 /// The least time between two log lines of requests refused.
 const SAID_EVERY: Duration = Duration::from_secs(60);
+
+/// A request's mark, taken while its pool was more than half used: a
+/// refusal in its handler reads none of its body off.
+#[derive(Debug, Clone, Copy)]
+pub struct Busy;
 
 /// The requests in flight on some listeners, and those refused.
 #[derive(Default)]
@@ -194,7 +205,7 @@ fn max_requests(db: &Db) -> usize {
 
 /// The serving listeners' requests: each holds a place in their pool
 /// until its answer's headers go out, or is refused at once; its body
-/// is cut when idle.
+/// is cut when idle, and it is marked [`Busy`] past half the pool.
 pub async fn serving(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     let max = app.limits.max_requests(&app.db);
     let Some(_held) = app.limits.serving.take(max) else {
@@ -202,7 +213,8 @@ pub async fn serving(State(app): State<Arc<App>>, req: Request, next: Next) -> R
             .tell(&app.limits.serving, "serving listeners (max_requests)", max);
         return refused(&req, false);
     };
-    next.run(cut_idle(req)).await
+    next.run(marked(cut_idle(req), &app.limits.serving, max))
+        .await
 }
 
 /// [`serving`] for the management listener, of its own pool, but for
@@ -217,7 +229,17 @@ pub async fn management(State(app): State<Arc<App>>, req: Request, next: Next) -
         let api = req.uri().path().starts_with("/api/");
         return refused(&req, api);
     };
-    next.run(cut_idle(req)).await
+    next.run(marked(cut_idle(req), &app.limits.management, MANAGEMENT))
+        .await
+}
+
+/// `req`, which holds a place in `pool` (of `max`, 0: no limit),
+/// marked [`Busy`] while more than half of it is taken.
+fn marked(mut req: Request, pool: &Pool, max: usize) -> Request {
+    if max > 0 && pool.in_flight() * 2 > max {
+        req.extensions_mut().insert(Busy);
+    }
+    req
 }
 
 /// The answer to `req`, past the limit: 503, `Retry-After: 1`, kept by
@@ -251,7 +273,7 @@ fn cut_idle(req: Request) -> Request {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::Router;
     use axum::routing::{get, post};
     use serde_json::Value;
@@ -484,5 +506,141 @@ mod tests {
             text(a).await,
             (StatusCode::BAD_REQUEST, format!("{IDLE_CUT} 70"))
         );
+    }
+
+    /// A body of one byte, then nothing more, ever, whose second read
+    /// (the first after its byte, as a refusal's is read off) sets
+    /// `reading`.
+    pub(crate) fn watched_body(reading: Arc<std::sync::atomic::AtomicBool>) -> Body {
+        use futures_util::StreamExt;
+        let first = futures_util::stream::iter([Ok::<_, std::io::Error>(
+            axum::body::Bytes::from_static(b"x"),
+        )]);
+        let then = futures_util::stream::poll_fn(move |_| {
+            reading.store(true, Ordering::Release);
+            std::task::Poll::<Option<Result<axum::body::Bytes, std::io::Error>>>::Pending
+        });
+        Body::from_stream(first.chain(then))
+    }
+
+    /// Waits until `reading` is set or `answer` has ended; panics after
+    /// ten seconds.
+    pub(crate) async fn read_off_or_answered<T>(
+        reading: &std::sync::atomic::AtomicBool,
+        answer: &tokio::task::JoinHandle<T>,
+    ) {
+        let t = std::time::Instant::now();
+        while !reading.load(Ordering::Acquire) && !answer.is_finished() {
+            assert!(t.elapsed() < Duration::from_secs(10), "neither");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// A refusal in a handler has its body read off, outside the limit,
+    /// while at most half the pool is taken; past half, none of it: it
+    /// is answered at once, saying the connection closes.
+    #[tokio::test(start_paused = true)]
+    async fn limit_past_half_the_pool_a_refusal_reads_no_body() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        crate::auth::keys::set_setting(&app.db, "max_requests", Some("4")).unwrap();
+        app.limits.reread(&app.db);
+        let (release, released) = tokio::sync::watch::channel(false);
+        let refuse = |req: Request| {
+            crate::serving::drained(req, crate::serving::status(StatusCode::UNAUTHORIZED))
+        };
+        let r = held(released)
+            .route("/refuse", axum::routing::put(refuse))
+            .layer(axum::middleware::from_fn_with_state(app.clone(), serving))
+            .layer(axum::middleware::from_fn(crate::serving::drain_refused));
+        let refused = || async {
+            use futures_util::StreamExt;
+            let coming = futures_util::stream::iter([Ok::<_, std::io::Error>("hello")])
+                .chain(futures_util::stream::pending());
+            let req = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/refuse")
+                .body(Body::from_stream(coming))
+                .unwrap();
+            let t = tokio::time::Instant::now();
+            let a = r.clone().oneshot(req).await.unwrap();
+            assert_eq!(a.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(a.headers()[header::CONNECTION], "close");
+            t.elapsed()
+        };
+        // Two of four taken with it: read off for five seconds.
+        let first = tokio::spawn(r.clone().oneshot(req("GET", "/hold", "")));
+        in_flight(&app.limits.serving, 1).await;
+        assert!(refused().await >= Duration::from_secs(5));
+        // Three: none read.
+        let second = tokio::spawn(r.clone().oneshot(req("GET", "/hold", "")));
+        in_flight(&app.limits.serving, 2).await;
+        assert!(refused().await < Duration::from_secs(1));
+        release.send_replace(true);
+        for h in [first, second] {
+            assert_eq!(h.await.unwrap().unwrap().status(), StatusCode::OK);
+        }
+    }
+
+    /// On the management listener too, a refused request gives its place
+    /// back before its body is read off: more refused API uploads that
+    /// send their bodies slowly than its limit leave every place free,
+    /// and the console's refusal of an upload, a 200 part, is read off
+    /// alike.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limit_management_refused_bodies_are_read_off_outside_it() {
+        use std::sync::atomic::AtomicBool;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "f".into(),
+            format: "files".into(),
+            kind: pkgpod_engine::Kind::Hosted,
+            storage: None,
+            settings: serde_json::json!({}),
+        };
+        app.engine.create_repo(n, "test").unwrap();
+        let ro = app.auth.create_user("ro", "ro-password", false).unwrap();
+        app.auth
+            .grant("f", "user:ro", crate::auth::Role::Read)
+            .unwrap();
+        let (sid, csrf) = app.auth.create_session(&ro).unwrap();
+        let r = crate::web::router(app.clone());
+        let send = |path: &str, session: bool, body: Body| {
+            let mut req = axum::http::Request::builder().method("POST").uri(path);
+            if session {
+                req = req
+                    .header(header::COOKIE, format!("pkgpod_session={sid}"))
+                    .header("x-csrf-token", csrf.as_str());
+            }
+            tokio::spawn(r.clone().oneshot(req.body(body).unwrap()))
+        };
+        let mut sent = Vec::new();
+        for i in 0..MANAGEMENT + 6 {
+            let (path, session, want) = if i == MANAGEMENT {
+                ("/c/r/f/upload", true, StatusCode::OK)
+            } else {
+                (
+                    "/api/v1/repos/f/upload?filename=b.bin",
+                    false,
+                    StatusCode::UNAUTHORIZED,
+                )
+            };
+            let reading = Arc::new(AtomicBool::new(false));
+            let answer = send(path, session, watched_body(reading.clone()));
+            read_off_or_answered(&reading, &answer).await;
+            assert!(
+                !answer.is_finished(),
+                "{i} {path}: answered before read off"
+            );
+            assert_eq!(app.limits.management.in_flight(), 0, "{i} {path}");
+            sent.push((path, want, answer));
+        }
+        let a = r.clone().oneshot(req("GET", "/api/v1/repos", "")).await;
+        assert_eq!(a.unwrap().status(), StatusCode::OK);
+        assert_eq!(app.limits.management.refused(), 0);
+        for (path, want, answer) in sent {
+            let a = answer.await.unwrap().unwrap();
+            assert_eq!(a.status(), want, "{path}");
+            assert_eq!(a.headers()[header::CONNECTION], "close", "{path}");
+        }
     }
 }

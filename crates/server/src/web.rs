@@ -37,19 +37,20 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(axum::middleware::map_response(
             crate::console::security_headers,
         ))
-        // A refused request's body read off first, as on the serving
-        // listeners: a CLI upload with bad credentials gets its 401.
-        .layer(axum::middleware::from_fn(crate::serving::drain_refused))
         // A 507, whoever answered it: the disks read again at once.
         .layer(axum::middleware::map_response_with_state(
             app.clone(),
             crate::ops::disk::answered,
         ))
-        // Its own limit of requests at once, first; a body whose client
-        // sends nothing cut.
+        // Its own limit of requests at once; a body whose client sends
+        // nothing cut.
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             crate::ops::limit::management,
         ))
+        // A refused request's body read off first, as on the serving
+        // listeners (a CLI upload with bad credentials gets its 401),
+        // once its place in the limit is given back.
+        .layer(axum::middleware::from_fn(crate::serving::drain_refused))
         .with_state(app)
 }

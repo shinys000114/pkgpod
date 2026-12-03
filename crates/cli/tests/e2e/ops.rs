@@ -568,6 +568,100 @@ fn limit_serving_requests_past_max_requests_are_refused_at_once() {
     drop(up);
 }
 
+/// More refused requests whose clients send their bodies slowly than
+/// either listener's limit leave every place free: each gives its
+/// place back before its body is read off (for a few seconds, then
+/// answered, saying the connection closes), so the requests after them
+/// are answered, not 503. Past half the serving pool, a refusal in the
+/// server's dispatch reads none of the body: it is answered at once.
+#[test]
+fn limit_refused_slow_bodies_hold_no_place() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let s = Server::start();
+    s.mkrepo("f -f files -s visibility=public");
+    s.upload_text("f", "a.txt", "hello 1.0.0");
+    s.mkrepo("js -f npm -s visibility=public");
+    let admin = s.add_token("limit --admin");
+    let readyz = format!("{}/readyz", s.api);
+    let api: u16 = s.api.rsplit(':').next().unwrap().parse().unwrap();
+    let pools = || health(&readyz, Some(&admin)).2["requests"].clone();
+    s.pkgpod("settings --max-requests 8");
+    let t = Instant::now();
+    while pools()["serving"]["limit"] != 8 {
+        assert!(t.elapsed() < Duration::from_secs(10), "{}", pools());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A request that announces a body and sends one byte of it.
+    let stalled = |port: u16, request: &str, fields: &str, len: usize| {
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let head =
+            format!("{request} HTTP/1.1\r\nHost: t\r\n{fields}Content-Length: {len}\r\n\r\nx");
+        c.write_all(head.as_bytes()).unwrap();
+        c
+    };
+    let mut sent = Vec::new();
+    for _ in 0..4 {
+        for (request, want) in [
+            ("PUT /f/b.txt", 401),
+            ("GET /nowhere/b.txt", 404),
+            ("POST /js/-/npm/v1/security/audits/quick", 404),
+        ] {
+            sent.push((stalled(s.serve_port, request, "", 2), want));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let upload = "POST /api/v1/repos/f/upload?filename=b.bin";
+    for _ in 0..70 {
+        sent.push((stalled(api, upload, "", 2), 401));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let file = || reqwest::blocking::get(s.url("/f/a.txt")).unwrap().status();
+    for _ in 0..3 {
+        assert_eq!(file(), 200);
+        assert_eq!(get(&format!("{}/api/v1/repos", s.api), None).0, 200);
+    }
+    let p = pools();
+    for pool in ["serving", "management"] {
+        assert_eq!(p[pool]["in_flight"], 0, "{p}");
+        assert_eq!(p[pool]["refused"], 0, "{p}");
+    }
+    for (mut c, want) in sent {
+        let (head, _) = answer_on(&mut c).expect("an answer");
+        let head = head.to_ascii_lowercase();
+        assert!(head.starts_with(&format!("http/1.1 {want} ")), "{head}");
+        assert!(head.contains("connection: close"), "{head}");
+    }
+
+    // Five uploads in flight, of eight: a refusal past half is
+    // answered at once.
+    let mut held = Vec::new();
+    for i in 1..=5 {
+        let fields = format!("Authorization: Bearer {admin}\r\n");
+        held.push(stalled(
+            s.serve_port,
+            &format!("PUT /f/held{i}.txt"),
+            &fields,
+            100,
+        ));
+        let t = Instant::now();
+        while pools()["serving"]["in_flight"] != i {
+            assert!(t.elapsed() < Duration::from_secs(10), "{}", pools());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let t = Instant::now();
+    let mut c = stalled(s.serve_port, "PUT /f/b.txt", "", 2);
+    let (head, _) = answer_on(&mut c).expect("an answer");
+    let head = head.to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 401 "), "{head}");
+    assert!(head.contains("connection: close"), "{head}");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    drop(held);
+}
+
 /// The store file of `body` in storage `dir`'s store.
 fn blob_file(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     let h = pkgpod_deb::hash::hash_bytes(body.as_bytes()).sha256;

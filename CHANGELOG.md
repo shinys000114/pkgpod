@@ -664,7 +664,8 @@ Operations:
   server admin is told what each is about.
 - Requests at once: the serving listeners take `max_requests` (256; 0
   no limit), the management listener 64, counted until the answer's
-  headers go out; one more is answered 503 with `Retry-After: 1` at
+  headers go out, a refused request's place given back before its
+  body is read off; one more is answered 503 with `Retry-After: 1` at
   once (code `unavailable` on the API), and `pkgpod` asks again up to
   three times. A request body whose client sends nothing for 60
   seconds is cut.
