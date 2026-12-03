@@ -468,8 +468,12 @@ A group reads its hosted and mirror members first, then its proxies,
 each in the order it lists them (a list with a proxy before a hosted or
 mirror member is refused): a path comes from the first member that has
 it, and a listing names each entry once, the first member's that has
-it. A files group holds no names: a path no hosted or mirror member
-has now comes from a proxy, whoever had it before. Its `reserve`,
+it. What a hosted member makes where it has no file (`<path>.sha256`,
+`SHA256SUMS`, a version's address by its download name) comes only
+where no member has a file there, a proxy's upstream included, or
+where the proxy asked fails: a later member's file of that name is
+not shadowed by it. A files group holds no names: a path no hosted or
+mirror member has now comes from a proxy, whoever had it before. Its `reserve`,
 `block` and `release` are paths, a `*` at the end matching the rest
 ([Groups](README.md#groups) has the rule):
 

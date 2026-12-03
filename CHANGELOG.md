@@ -96,7 +96,8 @@ Formats:
   uploaded under a new dated name is one); one that is not the
   current file is deleted by its number, as S3's DeleteObjectVersion
   (`pkgpod history --rm`, the API's `DELETE .../history`);
-  `<path>.sha256` and a directory's `SHA256SUMS` where no file is;
+  `<path>.sha256` and a directory's `SHA256SUMS` where no file is,
+  through a group only where no member has a file of that name;
   `fold-dates` makes a tree of dated files versions of one file each.
   An upload may give a file metadata as S3 keeps an object's
   (`content_type`, `cache_control`, `meta.<key>`), kept with it and

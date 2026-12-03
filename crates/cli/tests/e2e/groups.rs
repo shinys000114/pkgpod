@@ -2412,3 +2412,65 @@ fn deploy_lines_are_in_the_group_s_note_and_how_to_use() {
         "{usage}"
     );
 }
+
+/// A files group answers a file a member has before what a hosted
+/// member makes where it has none (a sum, a SHA256SUMS, a download
+/// name's address): a later member's file of that name, a proxy's
+/// upstream's too, is not shadowed by it. Where no member has a file
+/// there, the made answer comes still, before a failing proxy's 502.
+#[test]
+fn history_group_serves_a_member_s_file_before_another_s_made_answer() {
+    let s = Server::start();
+    let port = stub_upstream_on(
+        0,
+        vec![("/d/tool.bin.sha256".into(), b"upstream sum\n".to_vec())],
+    );
+    let dead = dead_port();
+    cli_each(
+        &s,
+        &format!(
+            "repo create h1 -f files -s visibility=public
+             repo create h2 -f files -s visibility=public
+             repo create p -f files -k proxy -s upstream=http://127.0.0.1:{port}/ -s visibility=public
+             repo create pdead -f files -k proxy -s upstream=http://127.0.0.1:{dead}/ -s visibility=public
+             repo create g -f files -k group -s members=h1,h2,p -s visibility=public
+             repo create g2 -f files -k group -s members=h1,pdead -s visibility=public"
+        ),
+    );
+    let tok = s.mktoken("ci --repos h1 --write");
+    let (st, body) = put_with(
+        &s.url("/h1/d/hello.img?name=hello-20261201.img"),
+        ("token", &tok),
+        "one",
+    );
+    assert_eq!(st, 201, "{body}");
+    upload_text(&s, "h1", "d/two.txt", "two");
+    upload_text(&s, "h1", "d/tool.bin", "tool");
+    upload_text(&s, "h2", "d/SHA256SUMS", "real sums\n");
+    upload_text(&s, "h2", "d/hello.img.sha256", "real sum\n");
+    upload_text(&s, "h2", "d/hello-20261201.img", "real dated");
+    let get = |p: &str| {
+        let r = send_as(Method::GET, &s.url(p), Who::Anon, "");
+        (r.status, r.body)
+    };
+    // What h1 alone would make: its own answers.
+    let two = format!("{}  two.txt\n", pkgpod_base::Digest::of(b"two").hex());
+    assert_eq!(get("/h1/d/hello-20261201.img"), (200, "one".into()));
+    assert_eq!(get("/h1/d/two.txt.sha256"), (200, two.clone()));
+    for (path, want) in [
+        ("/g/d/SHA256SUMS", "real sums\n"),
+        ("/g/d/hello.img.sha256", "real sum\n"),
+        ("/g/d/hello-20261201.img", "real dated"),
+        ("/g/d/tool.bin.sha256", "upstream sum\n"),
+        ("/g/d/hello.img", "one"),
+        ("/g/d/two.txt.sha256", &two),
+        ("/g2/d/two.txt.sha256", &two),
+    ] {
+        assert_eq!(get(path), (200, want.to_string()), "{path}");
+    }
+    assert_eq!(
+        get("/g2/d/nothing.txt"),
+        (502, "g2: a member could not be asked\n".into())
+    );
+    assert_eq!(get("/g/d/nothing.txt").0, 404);
+}

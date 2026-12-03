@@ -19,7 +19,8 @@
 //!   Cache-Control and `X-Pkgpod-Meta-<key>` headers.
 //!
 //! A file at the path always comes first: these answer only what the
-//! tree does not hold.
+//! tree does not hold. Through a group, a file another member has
+//! comes first too ([`FilesOnly`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -60,6 +61,14 @@ pub(crate) enum Ask {
     /// `?version=<v>`: one.
     One(String),
 }
+
+/// Marks a request a group asks of a member for a file its tree holds
+/// alone: where none is, [`missing`] answers 404, making nothing. The
+/// group asks every member so before any makes an answer, so a later
+/// member's file of a name is not shadowed by an earlier one's sum,
+/// SHA256SUMS or version's address of the same name.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FilesOnly;
 
 /// What `query` asks of the versions of a file, if anything.
 pub(crate) fn asks(query: &str) -> Option<Ask> {
@@ -125,6 +134,9 @@ pub(crate) async fn missing(
     rel: &str,
     req: Request,
 ) -> Response {
+    if req.extensions().get::<FilesOnly>().is_some() {
+        return status(StatusCode::NOT_FOUND);
+    }
     let head = req.method() == Method::HEAD;
     let objs = app.engine.objects();
     let root = version.served();

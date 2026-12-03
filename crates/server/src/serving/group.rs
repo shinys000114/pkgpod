@@ -260,11 +260,16 @@ async fn hosted_has_dir(app: &Arc<App>, ms: &[Served], dirs: Vec<String>) -> boo
 }
 
 /// The request again, for one member (reads have no body).
+#[derive(Clone)]
 struct Again {
     method: Method,
     uri: Uri,
     version: Version,
     headers: HeaderMap,
+    /// Asks a hosted files member for a file its tree has alone, none
+    /// of the answers it makes where none is
+    /// ([`crate::serving::history::FilesOnly`]).
+    files_only: bool,
 }
 
 impl Again {
@@ -274,6 +279,7 @@ impl Again {
             uri: req.uri().clone(),
             version: req.version(),
             headers: req.headers().clone(),
+            files_only: false,
         }
     }
 
@@ -283,6 +289,10 @@ impl Again {
         *r.uri_mut() = self.uri.clone();
         *r.version_mut() = self.version;
         *r.headers_mut() = self.headers.clone();
+        if self.files_only {
+            r.extensions_mut()
+                .insert(crate::serving::history::FilesOnly);
+        }
         r
     }
 }
@@ -862,7 +872,12 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
         Ask::First => {
             // The first member that answers, in the group's order; where
             // the group's patterns are paths (files'), as its rule says
-            // of the path: blocked, none; reserved, no proxy.
+            // of the path: blocked, none; reserved, no proxy. A file a
+            // member has comes before what a hosted files member makes
+            // where it has none (a sum, a SHA256SUMS, a version's
+            // address), which a later member's file of that name would
+            // otherwise be shadowed by: those are asked for only once no
+            // member has a file there, or the proxy asked failed.
             let path = own.filter(|x| x.by_path()).map(|_| at.rel.join("/"));
             let c = Chooser::of(&app, &g, &ms);
             let sought = Sought {
@@ -870,24 +885,54 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 held: false,
                 pinned: false,
             };
+            let files = Again {
+                files_only: true,
+                ..again.clone()
+            };
+            let asked = at.rel.join("/");
             let mut probed = vec![None; ms.len()];
-            loop {
+            let (done, failed) = loop {
                 match choose(&c.policy, &c.members, &sought, &probed) {
                     Step::Ask(i) => {
                         let m = ms[i].clone();
                         let member = m.repo.name.clone();
-                        let r = from(&app, &at, m, &again).await;
+                        let r = from(&app, &at, m, &files).await;
                         if r.status() == StatusCode::NOT_FOUND {
                             probed[i] = Some(Probe::Not);
                             continue;
                         }
-                        return relayed(&g.name, &member, &at.rel.join("/"), r);
+                        if r.status().is_server_error() {
+                            break (None, Some((member, r)));
+                        }
+                        return relayed(&g.name, &member, &asked, r);
                     }
-                    Step::Done(no @ (Choice::Blocked | Choice::Kept(_))) => {
-                        return refused(own, &g.name, path.as_deref().unwrap_or(""), no);
+                    Step::Done(Choice::Blocked) => {
+                        return refused(
+                            own,
+                            &g.name,
+                            path.as_deref().unwrap_or(""),
+                            Choice::Blocked,
+                        );
                     }
-                    Step::Done(_) => return not_found(),
+                    Step::Done(c) => break (Some(c), None),
                 }
+            };
+            for m in ms
+                .iter()
+                .filter(|m| crate::serving::history::applies(&app, &m.repo))
+            {
+                let member = m.repo.name.clone();
+                let r = from(&app, &at, m.clone(), &again).await;
+                if r.status() != StatusCode::NOT_FOUND {
+                    return relayed(&g.name, &member, &asked, r);
+                }
+            }
+            match (done, failed) {
+                (_, Some((member, r))) => relayed(&g.name, &member, &asked, r),
+                (Some(kept @ Choice::Kept(_)), _) => {
+                    refused(own, &g.name, path.as_deref().unwrap_or(""), kept)
+                }
+                _ => not_found(),
             }
         }
         Ask::Listing => {
@@ -1021,6 +1066,7 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 uri: Uri::from_parts(parts).unwrap_or_else(|_| again.uri.clone()),
                 version: again.version,
                 headers: again.headers.clone(),
+                files_only: false,
             };
             let mut hits: Vec<Value> = Vec::new();
             let sought = match at.rel.join("/") {
