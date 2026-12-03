@@ -52,7 +52,8 @@ replaces one, it publishes again every repository whose key that
 changed, signed with the new one (a job of kind `republish` each;
 `pkgpod jobs --kind republish`). Clients need the new key before that
 (`key.asc` below); one that trusts only the old key refuses the
-repository after it.
+repository after it. A labelled version keeps the old key's signature
+(see [Clients](#clients)).
 
 `key.asc` at the repository's address is the public key its Release
 files are signed with (also `GET /api/v1/repos/<repo>/key`). With
@@ -69,7 +70,7 @@ cleanup rules:
 | `origin` | Origin | empty | `Origin:` field of the Release files. |
 | `label` | Label | empty | `Label:` field of the Release files. |
 | `sign` | Sign | true | Sign the Release files (InRelease, Release.gpg). |
-| `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. The server publishes the repository again in the last day of that (the last half of it for 1 day). |
+| `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. The server publishes the repository again in the last day of that (the last half of it for 1 day); a labelled version lapses (see [Clients](#clients)). |
 | `by_hash` | By-hash indexes | true | Index files can be fetched by hash (`Acquire-By-Hash`). |
 
 Mirror, besides `description`, `urls` and `visibility`:
@@ -295,6 +296,19 @@ A labelled version, as it was when labelled:
 
 ```text
 deb [signed-by=/etc/apt/keyrings/ppa.asc] https://pkg.example.org/ppa/@release-1/ noble main
+```
+
+It is served as it was published, its Release files too: the server
+publishes again only the current version, as a new one. So with
+`valid_days`, apt refuses a labelled version as expired once that many
+days have passed since the version was published (not since it was
+labelled); and after a key change, it is still signed with the old
+key, which its own `key.asc` (`@release-1/key.asc`) gives. A client
+that keeps reading one trusts that key, and past its date tells apt
+not to check it:
+
+```text
+deb [signed-by=/etc/apt/keyrings/ppa-release-1.asc check-valid-until=no] https://pkg.example.org/ppa/@release-1/ noble main
 ```
 
 ## Mirrors
