@@ -105,6 +105,27 @@ fn chain(e: &dyn std::error::Error) -> String {
     s
 }
 
+/// How often a request answered 503 with `Retry-After` (the server is
+/// busy: past its limit of requests at once) is sent again, and how
+/// long it waits for that in all, at most.
+const RETRIES: u32 = 3;
+const RETRY_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a 503 answer `r` asks to wait before asking again: its
+/// `Retry-After` in seconds; none for another answer, or one without.
+fn retry_after(r: &Response) -> Option<Duration> {
+    if r.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        return None;
+    }
+    let secs = r.headers().get(reqwest::header::RETRY_AFTER)?;
+    secs.to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .map(Duration::from_secs)
+}
+
 /// What the server's error envelope `v` says: its error, with its id
 /// (the server's log line of it has the id too).
 fn told(v: &Value) -> Option<String> {
@@ -143,6 +164,30 @@ impl Client {
         }
     }
 
+    /// Sends the request `make` makes, and again, made anew, while it is
+    /// answered 503 with a `Retry-After` that fits: [`RETRIES`] times and
+    /// [`RETRY_WAIT`] in all at most. A wait longer than what is left
+    /// (a proxy in front may ask for minutes) is not waited for.
+    fn sent(
+        &self,
+        make: impl Fn() -> Result<RequestBuilder, CliError>,
+    ) -> Result<Result<Response, reqwest::Error>, CliError> {
+        let mut waited = Duration::ZERO;
+        for _ in 0..RETRIES {
+            let r = make()?.send();
+            let wait = r.as_ref().ok().and_then(retry_after);
+            match wait {
+                Some(w) if waited + w <= RETRY_WAIT => {
+                    drop(r);
+                    std::thread::sleep(w);
+                    waited += w;
+                }
+                _ => return Ok(r),
+            }
+        }
+        Ok(make()?.send())
+    }
+
     fn finish(&self, r: Result<Response, reqwest::Error>) -> Result<Value, CliError> {
         let r = r.map_err(|e| CliError::other(format!("{}: {}", self.base, chain(&e))))?;
         let status = r.status();
@@ -169,13 +214,13 @@ impl Client {
     }
 
     pub fn get(&self, path: &str) -> Result<Value, CliError> {
-        self.finish(self.req(Method::GET, path).send())
+        self.finish(self.sent(|| Ok(self.req(Method::GET, path)))?)
     }
 
     /// A list, and whether the server had more than it sent (it cut the
     /// list at its limit).
     pub fn get_list(&self, path: &str) -> Result<(Value, bool), CliError> {
-        let r = self.req(Method::GET, path).send();
+        let r = self.sent(|| Ok(self.req(Method::GET, path)))?;
         let more = r.as_ref().is_ok_and(|r| {
             r.headers()
                 .get(pkgpod_server::api::MORE)
@@ -192,9 +237,11 @@ impl Client {
     }
 
     pub fn send(&self, m: Method, path: &str, body: &Value) -> Result<Value, CliError> {
-        let b = self.req(m, path);
-        let b = if body.is_null() { b } else { b.json(body) };
-        self.finish(b.send())
+        let r = self.sent(|| {
+            let b = self.req(m.clone(), path);
+            Ok(if body.is_null() { b } else { b.json(body) })
+        })?;
+        self.finish(r)
     }
 
     pub fn post(&self, path: &str, body: &Value) -> Result<Value, CliError> {
@@ -227,30 +274,33 @@ impl Client {
         query: &str,
         files: &[std::path::PathBuf],
     ) -> Result<Value, CliError> {
-        let mut form = reqwest::blocking::multipart::Form::new();
-        for f in files {
-            form = form
-                .file("file", f)
-                .map_err(|e| CliError::other(format!("{}: {e}", f.display())))?;
-        }
         let path = format!("/api/v1/repos/{}/upload?{query}", enc(repo));
-        self.finish_upload(repo, self.req(Method::POST, &path).multipart(form).send())
+        let r = self.sent(|| {
+            let mut form = reqwest::blocking::multipart::Form::new();
+            for f in files {
+                form = form
+                    .file("file", f)
+                    .map_err(|e| CliError::other(format!("{}: {e}", f.display())))?;
+            }
+            Ok(self.req(Method::POST, &path).multipart(form))
+        })?;
+        self.finish_upload(repo, r)
     }
 
     /// Streams a file as the raw body of an upload into `repo`.
     pub fn upload(&self, repo: &str, query: &str, file: &Path) -> Result<Value, CliError> {
-        let f = fs::File::open(file)
-            .map_err(|e| CliError::other(format!("{}: {e}", file.display())))?;
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let body = reqwest::blocking::Body::sized(f, len);
         let path = format!("/api/v1/repos/{}/upload?{query}", enc(repo));
-        self.finish_upload(
-            repo,
-            self.req(Method::POST, &path)
+        let r = self.sent(|| {
+            let f = fs::File::open(file)
+                .map_err(|e| CliError::other(format!("{}: {e}", file.display())))?;
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let body = reqwest::blocking::Body::sized(f, len);
+            Ok(self
+                .req(Method::POST, &path)
                 .header("content-type", "application/octet-stream")
-                .body(body)
-                .send(),
-        )
+                .body(body))
+        })?;
+        self.finish_upload(repo, r)
     }
 
     /// An upload's answer; when the connection was closed before the
@@ -410,6 +460,92 @@ mod tests {
         let v = serde_json::json!({"error": "no repository acme"});
         assert_eq!(told(&v).unwrap(), "no repository acme");
         assert_eq!(told(&serde_json::json!({"errors": []})), None);
+    }
+
+    /// A server on the loopback that answers each request with the next
+    /// of `answers` (status, Retry-After), then closes the connection:
+    /// its address, and the bodies of the requests it was sent.
+    fn scripted(
+        answers: Vec<(u16, Option<&'static str>)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = got.clone();
+        std::thread::spawn(move || {
+            for (status, after) in answers {
+                let (c, _) = l.accept().unwrap();
+                let mut r = BufReader::new(c);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(n) = lower.strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                g.lock().unwrap().push(String::from_utf8(body).unwrap());
+                let said = if status == 200 {
+                    "{}".to_string()
+                } else {
+                    r#"{"error": "the server is busy: try again in a second", "code": "unavailable", "class": "transient", "id": "0123456789ab"}"#.to_string()
+                };
+                let after = after.map_or(String::new(), |a| format!("Retry-After: {a}\r\n"));
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\n{after}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    said.len()
+                );
+                let mut c = r.into_inner();
+                std::io::Write::write_all(&mut c, format!("{head}{said}").as_bytes()).unwrap();
+            }
+        });
+        (url, got)
+    }
+
+    /// A 503 with Retry-After is asked again after it, made anew (a
+    /// body sent again whole), three times at most and 30 seconds in
+    /// all; one without it, or asking for longer than is left, is not.
+    #[test]
+    fn limit_a_busy_server_is_asked_again() {
+        let busy = (503, Some("0"));
+        let ok = (200, None);
+        let (url, got) = scripted(vec![busy, busy, busy, ok]);
+        let c = Client::new(&url, None).unwrap();
+        assert_eq!(c.get("/api/v1/status").unwrap(), serde_json::json!({}));
+        assert_eq!(got.lock().unwrap().len(), 4);
+
+        let (url, got) = scripted(vec![busy, busy, busy, busy, ok]);
+        let c = Client::new(&url, None).unwrap();
+        let e = c.get("/api/v1/status").unwrap_err();
+        assert_eq!(
+            e.message,
+            "the server is busy: try again in a second (error id 0123456789ab)"
+        );
+        assert_eq!(got.lock().unwrap().len(), 4);
+
+        for first in [(503, None), (503, Some("31")), (503, Some("soon"))] {
+            let (url, got) = scripted(vec![first, ok]);
+            let c = Client::new(&url, None).unwrap();
+            assert!(c.get("/api/v1/status").is_err(), "{first:?}");
+            assert_eq!(got.lock().unwrap().len(), 1, "{first:?}");
+        }
+
+        // A second's wait, waited; the body sent again.
+        let (url, got) = scripted(vec![(503, Some("1")), ok]);
+        let c = Client::new(&url, None).unwrap();
+        let t = std::time::Instant::now();
+        let body = serde_json::json!({"name": "acme"});
+        c.post("/api/v1/repos", &body).unwrap();
+        assert!(t.elapsed() >= Duration::from_secs(1));
+        let sent = got.lock().unwrap().clone();
+        assert_eq!(sent, [body.to_string(), body.to_string()]);
     }
 
     #[test]

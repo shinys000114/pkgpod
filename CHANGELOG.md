@@ -606,8 +606,9 @@ Operations:
 - Requests at once: the serving listeners take `max_requests` (256; 0
   no limit), the management listener 64, counted until the answer's
   headers go out; one more is answered 503 with `Retry-After: 1` at
-  once (code `unavailable` on the API). A request body whose client
-  sends nothing for 60 seconds is cut.
+  once (code `unavailable` on the API), and `pkgpod` asks again up to
+  three times. A request body whose client sends nothing for 60
+  seconds is cut.
 - Republishing on the server's own (a job of kind `republish`): a deb
   repository with `valid_days` in the last day of its validity, and a
   repository whose signing key is no longer the one it was signed with

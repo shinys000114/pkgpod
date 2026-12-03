@@ -299,19 +299,23 @@ pkgpod settings --max-requests 512
 A request counts from its arrival until its answer's headers go out:
 an upload while its body is read, a download not while its body is
 sent. One past the limit is answered at once, 503 with `Retry-After:
-1` and none of its body read (apt, pip, cargo and docker ask again).
-The management listener has a limit of its own, 64, so that the
-console, the API and `/metrics` stay open while the repositories
-are swamped; an API path past it is answered in the envelope, code
-`unavailable`. The health paths are outside both. A change of
-`max_requests` holds within a second. The server logs a warning at
-most once a minute while it refuses requests, with how many;
-`/readyz` tells a server admin the requests in flight, the limits and
-how many were refused since the start.
+1` and none of its body read (apt, pip, cargo, docker and `pkgpod`
+ask again). The management listener has a limit of its own, 64, so
+that the console, the API and `/metrics` stay open while the
+repositories are swamped; an API path past it is answered in the
+envelope, code `unavailable`. The health paths are outside both. A
+change of `max_requests` holds within a second. The server logs a
+warning at most once a minute while it refuses requests, with how
+many; `/readyz` tells a server admin the requests in flight, the
+limits and how many were refused since the start.
 
 On every listener, a request's body whose client sends nothing for 60
 seconds is cut (the upload fails), so that a stalled upload does
 not hold its connection and its place for ever.
+
+`pkgpod` itself asks again after a 503 with `Retry-After`, up to three
+times and 30 seconds in all; a wait longer than what is left of them
+(a proxy in front may ask for minutes) is not waited for.
 
 ## Behind a reverse proxy
 
