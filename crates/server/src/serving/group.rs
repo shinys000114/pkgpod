@@ -1072,9 +1072,11 @@ fn tagged(mut r: Response, etag: &str) -> Response {
 /// added, so keeping, moving or taking it out needs no right on it.
 /// Then the group's visibility ([`check_visibility`]). A deploy member
 /// the change sets (`deploy`, another than the stored one) needs write
-/// on it: as its admin consents to its being read through the group, a
-/// writer consents to what is written through the group landing in it
-/// (a member `who` may not read is not there, as above). The API's
+/// on it, and so does one the change makes take the group's writes (a
+/// dump's `deploy` kept as none while it is not first, listed first):
+/// as its admin consents to its being read through the group, a writer
+/// consents to what is written through the group landing in it (a
+/// member `who` may not read is not there, as above). The API's
 /// create and settings change ask this, and so the CLI and the console;
 /// `admin import` asks nothing of a caller, and the engine takes the
 /// members a dump lists as the group reads them
@@ -1112,11 +1114,13 @@ pub fn check_members(
         .collect::<crate::Result<_>>()?;
     // The deploy member as stored, and the one the change sets; a value
     // that is no text is the engine's to refuse.
-    let was = app
+    let stored_group = app
         .engine
         .repo(group)
         .ok()
-        .filter(|g| g.kind == Kind::Group)
+        .filter(|g| g.kind == Kind::Group);
+    let was = stored_group
+        .as_ref()
         .map(|g| pkgpod_engine::group::deploy_setting(&g.settings).to_string())
         .unwrap_or_default();
     let mut deploy = match settings.get("deploy") {
@@ -1128,11 +1132,29 @@ pub fn check_members(
     if deploy == was && list.as_ref().is_some_and(|l| !l.contains(&deploy.as_str())) {
         deploy.clear();
     }
-    if !deploy.is_empty() && deploy != was {
+    // One kept that took no writes (a dump's, not first) takes them once
+    // the change lists it first: that makes it the deploy member too.
+    let first = match &list {
+        Some(l) => l.first().copied(),
+        None => stored.first().map(String::as_str),
+    };
+    let woken = deploy == was
+        && !deploy.is_empty()
+        && stored_group
+            .as_ref()
+            .and_then(|g| app.engine.deploy_of(g))
+            .is_none()
+        && app.engine.deploy_among(format, first, &deploy).is_some();
+    if !deploy.is_empty() && (deploy != was || woken) {
         let d = app.repo_for(who, &deploy, Role::Read)?;
         if crate::serving::role(app, who, &d).is_none_or(|r| r < Role::Write) {
+            let what = if woken {
+                format!("listing {deploy} first makes it the deploy member, which")
+            } else {
+                format!("setting deploy to {deploy}")
+            };
             return Err(crate::Error::Forbidden(format!(
-                "setting deploy to {deploy} needs write on it: what is published through {group} goes there"
+                "{what} needs write on it: what is published through {group} goes there"
             )));
         }
     }
@@ -1245,8 +1267,10 @@ fn check_visibility(
 /// order: members it is not shown stay where they are, and naming one
 /// makes it another change. A token limited to some repositories leaves
 /// only a group it names. Returns the group and the change to make, the
-/// stored list less those members; `None` for any other change, which
-/// the caller refuses as it would without this.
+/// stored list less those members (and `deploy` emptied where that
+/// list would make one a dump kept as none take the group's writes);
+/// `None` for any other change, which the caller refuses as it would
+/// without this.
 pub fn leaving(
     app: &App,
     who: &crate::auth::Caller,
@@ -1298,6 +1322,15 @@ pub fn leaving(
         .iter()
         .filter(|m| !out.contains(&m.as_str()))
         .collect();
+    // A leave gives the group no deploy member: a dump's, kept as none
+    // while it is not first, that the leave would list first goes
+    // (its writers did not consent, nor did the group's admins).
+    let d = pkgpod_engine::group::deploy_setting(&g.settings);
+    let first = members.first().map(|m| m.as_str());
+    if app.engine.deploy_of(&g).is_none() && app.engine.deploy_among(&g.format, first, d).is_some()
+    {
+        return Some((g, serde_json::json!({ "members": members, "deploy": "" })));
+    }
     Some((g, serde_json::json!({ "members": members })))
 }
 

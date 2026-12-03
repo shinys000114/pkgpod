@@ -303,17 +303,34 @@ impl Engine {
     /// group taken in from a dump with one that is not so has none.
     /// Blocks.
     pub fn deploy_of(&self, g: &RepoInfo) -> Option<RepoInfo> {
-        let d = deploy_setting(&g.settings);
-        if g.kind != Kind::Group
-            || d.is_empty()
-            || g.setting_list("members").first().map(String::as_str) != Some(d)
-            || !self.format(&g.format).is_ok_and(|f| f.deploys())
+        if g.kind != Kind::Group {
+            return None;
+        }
+        let members = g.setting_list("members");
+        let first = members.first().map(String::as_str);
+        self.deploy_among(&g.format, first, deploy_setting(&g.settings))
+    }
+
+    /// The deploy member a group of `format` whose first member is
+    /// `first` has with `deploy` set ([`Engine::deploy_of`]): the one
+    /// its writes go to, if any. A change of the group's settings that
+    /// makes one take its writes asks this of the group as it is to be.
+    /// Blocks.
+    pub fn deploy_among(
+        &self,
+        format: &str,
+        first: Option<&str>,
+        deploy: &str,
+    ) -> Option<RepoInfo> {
+        if deploy.is_empty()
+            || first != Some(deploy)
+            || !self.format(format).is_ok_and(|f| f.deploys())
         {
             return None;
         }
-        self.repo(d)
+        self.repo(deploy)
             .ok()
-            .filter(|r| r.kind == Kind::Hosted && r.format == g.format)
+            .filter(|r| r.kind == Kind::Hosted && r.format == format)
     }
 }
 

@@ -1991,6 +1991,64 @@ fn deploy_member_is_the_first_hosted_one_and_its_setter_may_write_it() {
     );
 }
 
+/// A dump's deploy member kept as none while it is not first takes the
+/// group's writes once a change lists it first: whoever makes that
+/// change needs write on it, as one who sets it does (a member they may
+/// not read is not there); other changes go on. A leave that would list
+/// it first empties it instead: a leave makes no deploy member.
+#[test]
+fn tokens_deploy_kept_as_none_needs_write_to_be_listed_first() {
+    let mut s = Server::start();
+    cli_each(
+        &s,
+        "repo create d -f files
+         repo create h -f files
+         repo create k -f files -k group -s members=d,h -s deploy=d",
+    );
+    g_with_admin_u(&s, "d,h");
+    cli_ok(&s, "repo set g deploy=d");
+    // As a dump of another server may list them: d not first.
+    sql(
+        &s,
+        r#"UPDATE repos SET settings = json_set(settings, '$.members', json('["h","d"]'))
+           WHERE name IN ('g', 'k')"#,
+    );
+    s.restart();
+    s.add_user("w", &[("g", "read"), ("d", "write")]);
+    s.add_user("m", &[("h", "admin")]);
+    let put = |p: &str| {
+        let r = send_as(Method::PUT, &s.url(p), Who::User("w"), "hello");
+        (r.status, r.body)
+    };
+    let ro = (405, "g is a group: it is read only\n".to_string());
+    assert_eq!(put("/g/a.txt"), ro);
+    assert_eq!(g_setting(&s, "deploy"), "d");
+    let first = json!({"members": ["d", "h"]});
+    let (st, v) = patch_g(&s, U, first.clone());
+    assert_eq!((st, v["error"].as_str()), (404, Some("no repository d")));
+    cli_ok(&s, "grant set d user:u read");
+    let (st, v) = patch_g(&s, U, first.clone());
+    let why = "listing d first makes it the deploy member, which needs write on it: \
+               what is published through g goes there";
+    assert_eq!((st, v["error"].as_str()), (403, Some(why)), "{v}");
+    let (st, v) = patch_g(&s, U, json!({"description": "kept as none"}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(g_setting(&s, "members"), json!(["h", "d"]));
+    assert_eq!(put("/g/a.txt"), ro);
+    cli_ok(&s, "grant set d user:u write");
+    let (st, v) = patch_g(&s, U, first);
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(put("/g/a.txt").0, 201);
+    // m, h's admin, takes h out of k: d is not made k's deploy member.
+    let m = As::User("m", "m-password");
+    let body = json!({"settings": {"members": []}});
+    let (st, v, _) = call(&s, Method::PATCH, "/api/v1/repos/k", m, body);
+    assert_eq!(st, 200, "{v}");
+    let k = s.json(&["repo", "show", "k"]);
+    assert_eq!(k["settings"]["members"], json!(["d"]), "{k}");
+    assert_eq!(k["settings"]["deploy"], "", "{k}");
+}
+
 /// A write to a group with a deploy member d goes to d, relayed as it
 /// came, with the caller's own rights on d: anonymous callers are asked
 /// to log in; a reader of the group who may not write d is refused 403

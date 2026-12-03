@@ -363,7 +363,8 @@ is not the group's admin is refused as before, 404 `no repository
 member taken out, one added or moved, a member named they may not read,
 nothing changed, or another setting given, even as it is. A token
 limited to some repositories (`--repos`) leaves only a group it names
-too.
+too. A leave makes no deploy member: one a dump kept as none, not
+first, that the leave would list first is emptied with it.
 
 `pkgpod admin import` checks no rights, and takes a group's list as
 the group reads it: a member not there is kept and read without, and
@@ -411,7 +412,10 @@ its writers consent to what is written through the group. A member
 taken out of the group, by a change of its list or deleted, stops
 being its deploy member, the setting emptied with the change; a change
 that keeps it but not first is refused. A group taken in from a dump
-whose deploy member is not so has none.
+whose deploy member is not so has none, until a change lists that
+member first: whoever makes that change needs write on it too (403,
+`listing <name> first makes it the deploy member, which needs write on
+it: ...`).
 
 A write to such a group (a publish, a yank, an upload) goes to the
 deploy member, sent there as it came, at the group's address, and is
