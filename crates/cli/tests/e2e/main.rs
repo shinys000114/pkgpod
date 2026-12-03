@@ -32,6 +32,7 @@ mod maven;
 mod npm;
 mod nuget;
 mod oci;
+mod ops;
 mod proxies;
 mod pypi;
 mod rights;

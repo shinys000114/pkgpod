@@ -834,10 +834,15 @@ start, prunes ended jobs past `jobs_days`, checks the audit log's hash
 chain and, while it holds, prunes its rows past `audit_days`
 (`auth::audit::daily`), applies the cleanup rules (these three are
 `jobs::cleanup::daily`), drops formats' state past its expiry
-(`protocols::kv::sweep`), and then runs GC with a grace of a day. `pkgpod cleanup` (`POST /api/v1/cleanup`)
-runs the jobs', the audit log's and the rules' part now, and `pkgpod
-gc` (server admin, `--dry-run`, `--grace-hours`) the GC and the sweep
-of expired state. A storage found offline is left alone by both.
+(`protocols::kv::sweep`), and then runs GC with a grace of a day.
+`pkgpod cleanup` (`POST /api/v1/cleanup`) runs the jobs', the audit
+log's and the rules' part now, and `pkgpod gc` (server admin,
+`--dry-run`, `--grace-hours`) the GC and the sweep of expired state. A
+storage found offline is left alone by both. Each GC that is not a
+dry run, the daily one or one asked for, goes through `ops::runs::gc`,
+which keeps it as the last run of its kind (a state row, `runs.gc`),
+failed or not; the audit check keeps its own (`runs.audit`), and a
+scrub's is `runs.scrub`.
 
 `pkgpod admin check` (`Engine::check`) reads every version of every
 versioned repository whole and checks that every blob it names is in

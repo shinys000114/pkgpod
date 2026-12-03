@@ -3024,20 +3024,15 @@ pub(crate) async fn gc(
     app.require_admin(&c)?;
     let req = body.map(|b| b.0).unwrap_or_default();
     blocking(&app, move |app| {
-        // Too long a grace period is the engine's to refuse, not an
-        // overflow here.
+        // Too long a grace period is refused as such, not an overflow
+        // here.
         let grace = req.grace_hours.map_or(pkgpod_engine::GRACE, |h| {
             Duration::from_secs(h.saturating_mul(3600))
         });
-        let r = app.engine.gc(grace, req.dry_run)?;
+        // Kept as the last run, failed or not ([`crate::ops::runs`]).
+        let r = crate::ops::runs::gc(app, c.name(), grace, req.dry_run)?;
         if !req.dry_run {
             crate::protocols::kv::sweep(app);
-            app.auth.audit(
-                c.name(),
-                "gc",
-                "",
-                &format!("{} blobs, {} bytes", r.blobs, r.bytes),
-            );
         }
         Ok(Json(json!(r)))
     })

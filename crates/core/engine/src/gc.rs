@@ -19,7 +19,7 @@ use crate::tree::Entry;
 use crate::{Engine, Error, Result};
 
 /// The longest grace period taken: ten years.
-const MAX_GRACE: Duration = Duration::from_secs(87_600 * 3600);
+pub const MAX_GRACE: Duration = Duration::from_secs(87_600 * 3600);
 
 /// The grace period a collection takes unless told another: a day, the
 /// daily collection's and `pkgpod gc`'s. A blob uploaded that nothing

@@ -23,15 +23,12 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::ops::runs::{self, Outcome, Run, Task};
 use crate::{App, Result};
 
 /// The server's marker of where the chain starts once rows were pruned:
 /// "<id> <hash in hex>" of the last row pruned.
 const START: &str = "audit_start";
-
-/// The server's marker of the last daily check: "<time> <first broken
-/// row's id, 0 when the chain holds>".
-const CHECKED: &str = "audit_checked";
 
 /// The server's marker of the newest row a daily check found whole:
 /// "<id> <hash in hex>". A later check finds it there, as it was, unless
@@ -333,25 +330,38 @@ pub fn days(app: &App) -> i64 {
     crate::ops::settings::AUDIT_DAYS.count(&app.db)
 }
 
-/// The daily run's part, at `now`: the chain checked, its outcome kept
-/// for `/metrics` ([`last_check`]), a break in the server's log; then,
-/// with the chain whole, the rows past [`days`] pruned (a broken chain's
-/// rows are kept: they show what was changed). What happened, as the
-/// daily run reports it.
+/// The daily run's part, at `now`: the chain checked, a break in the
+/// server's log; then, with the chain whole, the rows past [`days`]
+/// pruned (a broken chain's rows are kept: they show what was
+/// changed). Its run is kept ([`Task::Audit`], read by [`last_check`]):
+/// failed where the chain could not be read or the rows not pruned, of
+/// problems where it is broken. What happened, as the daily run reports
+/// it.
 pub fn daily(app: &App, now: i64) -> Value {
+    let start = std::time::Instant::now();
     let report = |state: &str, detail: String| json!({"repo": "(audit log)", "state": state, "detail": detail});
+    let keep = |outcome: Outcome, detail: &str, check: Option<&Check>, pruned: usize| {
+        let mut run = Run::new(now, start.elapsed(), "cleanup", outcome, detail);
+        if let Some(c) = check {
+            let broken = c.broken.as_ref().map_or(0, |b| b.0);
+            run = run
+                .count("rows", c.rows)
+                .count("broken", u64::try_from(broken).unwrap_or(0))
+                .count("pruned", pruned as u64);
+        }
+        if let Err(e) = runs::record(&app.db, Task::Audit, run) {
+            tracing::warn!("audit log: its check not kept: {e}");
+        }
+    };
     let check = match verify(&app.db) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!("audit log: not checked: {e}");
-            return report("failed", format!("not checked: {e}"));
+            let said = format!("not checked: {e}");
+            keep(Outcome::Failed, &said, None, 0);
+            return report("failed", said);
         }
     };
-    let broken = check.broken.as_ref().map_or(0, |b| b.0);
-    let at = format!("{now} {broken}");
-    if let Err(e) = crate::auth::keys::set_state(&app.db, CHECKED, Some(&at)) {
-        tracing::warn!("audit log: its check not kept: {e}");
-    }
     // A whole chain's newest row, which the next check must find; a
     // broken one's is not taken: the break stays found.
     if let Err(e) = keep_seen(&app.db, &check) {
@@ -359,29 +369,40 @@ pub fn daily(app: &App, now: i64) -> Value {
     }
     if check.broken.is_some() {
         tracing::error!("audit log: {}; no row pruned", check.said());
-        return report("failed", format!("{}; no row pruned", check.said()));
+        let said = format!("{}; no row pruned", check.said());
+        keep(Outcome::Problems, &said, Some(&check), 0);
+        return report("failed", said);
     }
     let days = days(app);
     match prune(&app.db, days, now) {
-        Ok(0) => report("nothing", check.said()),
+        Ok(0) => {
+            keep(Outcome::Ok, &check.said(), Some(&check), 0);
+            report("nothing", check.said())
+        }
         Ok(n) => {
             let said = format!("{n} rows older than {days} days");
             app.auth.audit("cleanup", "audit pruned", "", &said);
             tracing::info!("audit log: {said} pruned");
-            report("applied", format!("{}; {said} pruned", check.said()))
+            let said = format!("{}; {said} pruned", check.said());
+            keep(Outcome::Ok, &said, Some(&check), n);
+            report("applied", said)
         }
         Err(e) => {
             tracing::error!("audit log: not pruned: {e}");
-            report("failed", format!("{}; not pruned: {e}", check.said()))
+            let said = format!("{}; not pruned: {e}", check.said());
+            keep(Outcome::Failed, &said, Some(&check), 0);
+            report("failed", said)
         }
     }
 }
 
-/// The last daily check: when, and the first broken row's id (0: none).
+/// The last check of the chain the daily run made ([`daily`]): when,
+/// and the first broken row's id (0: none). None before the first, and
+/// after one that could not read the chain.
 pub fn last_check(db: &Db) -> Option<(i64, i64)> {
-    let v = crate::auth::keys::get_state(db, CHECKED).ok().flatten()?;
-    let (at, broken) = v.split_once(' ')?;
-    Some((at.parse().ok()?, broken.parse().ok()?))
+    let run = runs::last(db, Task::Audit).ok().flatten()?;
+    let broken = *run.counts.get("broken")?;
+    Some((run.time, i64::try_from(broken).ok()?))
 }
 
 #[cfg(test)]
@@ -603,6 +624,11 @@ mod tests {
         assert_eq!(r["state"], "failed", "{r}");
         let bad = last_check(&app.db).unwrap();
         assert!(bad.0 == now + 3 * 86400 && bad.1 > 0, "{bad:?}");
+        // Kept as its run: the chain read to its end, a break found.
+        let run = runs::last(&app.db, Task::Audit).unwrap().unwrap();
+        let said = (run.outcome, run.actor.as_str());
+        assert_eq!(said, (Outcome::Problems, "cleanup"), "{run:?}");
+        assert_eq!(run.counts["rows"], n as u64, "{run:?}");
         assert_eq!(rows(&app), n, "nothing pruned");
         sql(
             &app.db,
@@ -611,6 +637,9 @@ mod tests {
         let r = daily(&app, now + 3 * 86400);
         assert_eq!(r["state"], "applied", "{r}");
         assert_eq!(last_check(&app.db).unwrap().1, 0);
+        let run = runs::last(&app.db, Task::Audit).unwrap().unwrap();
+        assert_eq!(run.outcome, Outcome::Ok, "{run:?}");
+        assert_eq!(run.counts["pruned"], n as u64 - 1, "{run:?}");
         // The newest kept, and the prune's own row.
         assert_eq!(rows(&app), 2);
         assert_eq!(broken(&app.db), None);

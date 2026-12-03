@@ -586,6 +586,12 @@ Operations:
   gives each storage's `used`, `free` and `state`, the console's
   overview one figure per filesystem (the data directory's too), and
   a refusal for a full disk is a 507 of code `disk_full`.
+- The last garbage collection (daily or `pkgpod gc`, not a dry run)
+  and the last daily check of the audit log are kept, failed or not:
+  when, how long, `ok`, `problems` (a broken chain) or `failed`, what
+  each counted, and when one last went well and last failed. A
+  collection a broken version stops is no longer only a log line: the
+  console's overview marks the last one failed, with why.
 - Republishing on the server's own (a job of kind `republish`): a deb
   repository with `valid_days` in the last day of its validity, and a
   repository whose signing key is no longer the one it was signed with

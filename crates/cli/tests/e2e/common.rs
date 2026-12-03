@@ -307,6 +307,19 @@ pub(crate) fn sql(s: &Server, q: &str) {
     c.execute_batch(q).unwrap();
 }
 
+/// A state row of the server's own (`runs.gc`, say): its value, if
+/// there is one.
+pub(crate) fn state_row(s: &Server, name: &str) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    let c = rusqlite::Connection::open(s.dir.path().join("data/pkgpod.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    c.query_row("SELECT value FROM state WHERE name = ?1", [name], |r| {
+        r.get(0)
+    })
+    .optional()
+    .unwrap()
+}
+
 /// Makes every new version of the server's repositories fail to be
 /// recorded: the database refuses it in words a client must not be told
 /// ([`NO_VERSIONS`]), until [`versions_again`].

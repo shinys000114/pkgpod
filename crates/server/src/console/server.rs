@@ -26,8 +26,8 @@ pub struct Glance {
 }
 
 /// The server at a glance: listeners, keys, free space (one figure per
-/// filesystem, as last read), the last garbage collection, jobs and
-/// what was logged.
+/// filesystem, as last read), the last garbage collection (bad where it
+/// failed), jobs and what was logged.
 pub(crate) fn server_glance(app: &App, listeners: &[ListenerRow], keys: &[KeyRow]) -> Vec<Glance> {
     let mut g = Vec::new();
     let mut add = |label: String, value: String, state: &'static str, href: &'static str| {
@@ -92,19 +92,21 @@ pub(crate) fn server_glance(app: &App, listeners: &[ListenerRow], keys: &[KeyRow
             "/admin/server/storage",
         );
     }
-    let gc = app
-        .auth
-        .audit_log(2000)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|a| a["action"] == "gc");
+    // The last one, daily or asked for, failed or not.
+    let gc = crate::ops::runs::last(&app.db, crate::ops::runs::Task::Gc)
+        .ok()
+        .flatten();
+    let failed = gc
+        .as_ref()
+        .is_some_and(|r| r.outcome == crate::ops::runs::Outcome::Failed);
     add(
         "Last garbage collection".to_string(),
         match &gc {
-            Some(a) => format!("{} · {}", when(a["time"].as_i64()), s(&a["detail"])),
+            Some(r) if failed => format!("{} · failed: {}", when(Some(r.time)), r.detail),
+            Some(r) => format!("{} · {}", when(Some(r.time)), r.detail),
             None => "not yet (daily, from an hour after start)".to_string(),
         },
-        "",
+        if failed { "bad" } else { "" },
         "/admin/server/storage",
     );
     let day_ago = pkgpod_base::now() - 86400;

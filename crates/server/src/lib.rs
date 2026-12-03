@@ -407,6 +407,13 @@ impl App {
         Ok(())
     }
 
+    /// Whether the serving listeners are busy: what runs in the
+    /// background and may wait (a scrub) rests while they are. Never
+    /// yet: nothing counts the requests in flight.
+    pub fn busy(&self) -> bool {
+        false
+    }
+
     /// The cache, of the engine's generation now.
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
