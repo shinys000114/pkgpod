@@ -394,6 +394,9 @@ pub struct Auth {
     /// requests and argon2 is slow on purpose.
     verified: Mutex<HashSet<[u8; 32]>>,
     failed: Mutex<Failed>,
+    /// The warnings of failed-login rows the database refused
+    /// ([`Auth::held_back`]).
+    held_said: Mutex<HeldSaid>,
     /// Failed password logins in a row, by user and client address
     /// ([`lockout`]).
     counts: lockout::Counts,
@@ -425,6 +428,14 @@ type Failed = HashMap<FailedKey, Failures>;
 /// Whose failed logins a row counts, and where: the user (empty for
 /// unknown users and tokens, which `who` names), who, where.
 type FailedKey = (String, &'static str, &'static str);
+
+/// The warnings of failed-login rows the database refused: when the last
+/// was logged, and the refusals not logged since.
+#[derive(Default)]
+struct HeldSaid {
+    at: Option<i64>,
+    more: u64,
+}
 
 /// Failed logins of a user (or of unknown users, or of tokens) at one
 /// place.
@@ -488,15 +499,6 @@ pub fn failed_writer(app: Arc<crate::App>) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Logs a failed-login row (`key`, its count `n`) the database does not
-/// take (`e`) yet: it is held, and tried again now and then.
-fn held_back(key: &FailedKey, n: u64, e: &dyn std::fmt::Display) {
-    let (target, who, surface) = key;
-    let sp = if target.is_empty() { "" } else { " " };
-    let detail = failed_detail(who, surface, n);
-    tracing::warn!("not in the audit log yet: anonymous login failed{sp}{target}: {detail} ({e})");
-}
-
 /// Logs the failed logins of tokens at `surface` as their row is
 /// written: each of the first ten, then with the count now and then.
 fn log_tokens(who: &str, surface: &str, n: u64) {
@@ -524,6 +526,7 @@ impl Auth {
             db,
             verified: Mutex::new(HashSet::new()),
             failed: Mutex::new(HashMap::new()),
+            held_said: Mutex::new(HeldSaid::default()),
             counts: lockout::Counts::default(),
             trusted: RwLock::new(None),
         }
@@ -987,9 +990,39 @@ impl Auth {
             written: now,
         };
         if let Err(e) = self.write_failed(&key, &mut f, now) {
-            held_back(&key, f.n, &e);
+            self.held_back(&key, f.n, &e, now);
         }
         failed.insert(key, f);
+    }
+
+    /// Logs a failed-login row (`key`, its count `n`) the database does
+    /// not take (`e`) yet, at `now`: it is held, and tried again now and
+    /// then. While the database refuses every row, one line every
+    /// [`FAILED_WRITE_SECS`] at most for all of them together, which says
+    /// how many refusals went unsaid since the last (a row never taken
+    /// is in the log whole when it is let go): failures at many users
+    /// or places do not flood the log.
+    fn held_back(&self, key: &FailedKey, n: u64, e: &dyn std::fmt::Display, now: i64) {
+        let mut said = self.held_said.lock().unwrap_or_else(|e| e.into_inner());
+        if said
+            .at
+            .is_some_and(|at| (at..at + FAILED_WRITE_SECS).contains(&now))
+        {
+            said.more += 1;
+            return;
+        }
+        let more = std::mem::take(&mut said.more);
+        said.at = Some(now);
+        let (target, who, surface) = key;
+        let sp = if target.is_empty() { "" } else { " " };
+        let detail = failed_detail(who, surface, n);
+        let also = match more {
+            0 => String::new(),
+            n => format!("; {n} more held back since, not logged"),
+        };
+        tracing::warn!(
+            "not in the audit log yet: anonymous login failed{sp}{target}: {detail} ({e}){also}"
+        );
     }
 
     /// Writes the failed-login counts held back, so none waits for a
@@ -1015,6 +1048,7 @@ impl Auth {
     /// [`FAILED_ROW_SECS`] are written a last time and let go
     /// ([`Auth::let_go`]).
     fn write_held(&self, failed: &mut Failed, now: i64, all: bool) {
+        let mut refused = Vec::new();
         failed.retain(|key, f| {
             let done = f.first <= now - FAILED_ROW_SECS;
             let due = f.written <= now - FAILED_WRITE_SECS;
@@ -1024,13 +1058,18 @@ impl Auth {
                 if (all || due)
                     && let Err(e) = self.write_failed(key, f, now)
                 {
-                    held_back(key, f.n, &e);
+                    refused.push((key.clone(), f.n, e));
                 }
             } else if all || f.n <= 10 || due {
                 let _ = self.write_failed(key, f, now);
             }
             !done
         });
+        // In the order of their keys, whatever the map's.
+        refused.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, n, e) in refused {
+            self.held_back(&key, n, &e, now);
+        }
     }
 
     /// Lets every row of `failed` go, each written a last time.
@@ -2748,7 +2787,8 @@ mod tests {
     /// worded as [`Auth::audit`]'s: a row tried again now and then, not
     /// on each failure, the count of a row past its hour, those of the
     /// rows let go when they are 1024, those left when the server stops.
-    /// None is dropped unsaid.
+    /// None is dropped unsaid. While rows are refused, one warning every
+    /// [`FAILED_WRITE_SECS`] at most says so for all of them.
     #[test]
     fn login_rows_kept() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -2785,34 +2825,39 @@ mod tests {
         refuse("INSERT", true);
         // Tracing keeps a callsite's interest from its first use: used
         // once, then its interest made again here, it is logged.
-        a.count_failed("ops".into(), "", "api", t);
+        a.count_failed("ops".into(), "", "api", t - FAILED_WRITE_SECS);
         a.end_failed();
         tracing::callsite::rebuild_interest_cache();
         logged();
         // A row refused is held with its count: a warning as it is
         // refused, none and no write for the failures counted in it
-        // meanwhile; tried again a while after, or by a flush.
+        // meanwhile; tried again a while after, or by a flush. Of rows
+        // refused together, one warning says so.
         for _ in 0..3 {
             a.count_failed("dev".into(), "", "api", t);
         }
         a.count_failed(String::new(), "unknown users", "api", t);
         let yet =
             |what: &str| format!("not in the audit log yet: anonymous login failed{what} {full}");
-        let first = [
-            yet(" dev: api, 1 time"),
-            yet(": api, 1 time, unknown users"),
-        ];
-        assert_eq!(logged(), first);
+        assert_eq!(logged(), [yet(" dev: api, 1 time")]);
         a.count_failed("dev".into(), "", "api", t + 1);
         assert_eq!(logged(), Vec::<String>::new(), "held, not tried again");
+        // Tried again together: the first by its key, with the count of
+        // those not logged since.
         a.count_failed("dev".into(), "", "api", t + FAILED_WRITE_SECS);
-        let again = [
-            yet(" dev: api, 5 times"),
-            yet(": api, 1 time, unknown users"),
-        ];
-        assert_eq!(logged(), again);
-        a.flush_failed();
-        assert_eq!(logged(), again);
+        let more = |n| format!("; {n} more held back since, not logged");
+        let again = yet(": api, 1 time, unknown users");
+        assert_eq!(logged(), [format!("{again}{}", more(1))]);
+        // Within FAILED_WRITE_SECS of that warning, none, however many
+        // rows are refused; a flush after tries them all again.
+        a.count_failed("ann".into(), "", "api", t + FAILED_WRITE_SECS + 1);
+        assert_eq!(logged(), Vec::<String>::new(), "one warning in 10 s");
+        a.write_held(
+            &mut a.failed.lock().unwrap(),
+            t + 2 * FAILED_WRITE_SECS,
+            true,
+        );
+        assert_eq!(logged(), [format!("{again}{}", more(2))]);
         assert!(rows().is_empty());
         // Taken, each row says all it held.
         refuse("INSERT", false);
@@ -2824,6 +2869,7 @@ mod tests {
             r,
             [
                 r#""" "api, 1 time, unknown users""#,
+                r#""ann" "api, 1 time""#,
                 r#""dev" "api, 5 times""#
             ]
         );

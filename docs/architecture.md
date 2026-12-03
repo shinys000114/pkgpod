@@ -805,8 +805,9 @@ instead, `not in the audit log: ...`: a failed login's count once its
 row is let go (its hour over, 1024 rows held, the server stopping),
 retried until then. A failed login's row the database refuses is held
 with its count, the failures after it counted without a write of
-their own, and tried again every 10 seconds with a warning (`not in
-the audit log yet: ...`) each time it is refused.
+their own, and tried again every 10 seconds; while rows are refused,
+one warning every 10 seconds at most says so for all of them (`not in
+the audit log yet: ...; 3 more held back since, not logged`).
 
 Failed password logins are also counted in memory by user and client
 address (`auth/lockout.rs`; the address from `X-Forwarded-For` only
