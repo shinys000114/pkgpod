@@ -974,6 +974,8 @@ reading in readyz, doctor, `/metrics` and the console alike.
   (`serve_repo` and the registry's push on the serving listeners,
   `api::upload_to`, which the console's upload shares) and the start
   of a sync or an import ask it before a body is read or a job made.
+  `serve_repo` asks it for a write that sends a body, unless its route
+  adds no bytes (`Route::adds_no_bytes`: npm's unpublish, gems' yank).
 - `daily.rs`: the daily run (`daily::spawn`) and the scrub's part
   after the engine's check: what it forgets, what it tells (see
   [Garbage collection and check](#garbage-collection-and-check)).
@@ -984,9 +986,10 @@ reading in readyz, doctor, `/metrics` and the console alike.
   collection is sent as a `server` event.
 - `webhooks.rs`: hooks, their deliveries and the worker that sends
   them; `webhooks::server_event` queues the server's own alerts (disk,
-  scrub, gc) for hooks of every repository, each state of each once a
-  UTC day (the `state` row `webhooks.server`), and `webhooks::failing`
-  names the hooks whose last delivery failed.
+  scrub, gc) for hooks of every repository, each change of a thing's
+  state at once and its last state again once a UTC day (the `state`
+  row `webhooks.server`), and `webhooks::failing` names the hooks
+  whose last delivery failed.
 - `doctor.rs`: checks and nothing else, each finding with the command
   that fixes it: `doctor::offline` for `pkgpod admin doctor` (the
   configuration file and the data directory read by themselves, the

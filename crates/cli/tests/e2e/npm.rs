@@ -1167,6 +1167,46 @@ fn npm_stale_rev_is_told_only_to_a_writer() {
     assert_eq!(read(), before);
 }
 
+/// While the disk refuses new bytes, a publish is refused (507) before
+/// its body is read, but `npm unpublish` goes on: the packument put
+/// back without the version (a `PUT` of `<name>/-rev/<rev>` with a
+/// body), then its tarball deleted, add no bytes. The version is gone,
+/// and a publish is refused still.
+#[test]
+fn npm_disk_guard_lets_unpublish_on() {
+    let s = Server::start();
+    let tok = repo_token(&s, "js -f npm");
+    for v in ["1.0.0", "1.1.0"] {
+        answered(
+            201,
+            put_packument(&s, "/js/hello", As::Token(&tok), "hello", v),
+        );
+    }
+    disk_refusing(&s);
+    let (st, said) = put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.2.0");
+    assert!(st == 507 && disk_full(&said), "{st} {said}");
+    let c = reqwest::blocking::Client::new();
+    let read = || -> Value {
+        let r = c.get(s.url("/js/hello")).bearer_auth(&tok);
+        r.send().unwrap().json().unwrap()
+    };
+    let mut doc = read();
+    let rev = doc["_rev"].as_str().unwrap().to_string();
+    doc["versions"].as_object_mut().unwrap().remove("1.0.0");
+    let r = c.put(s.url(&format!("/js/hello/-rev/{rev}")));
+    let r = r.bearer_auth(&tok).json(&doc).send().unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().unwrap());
+    let rev = read()["_rev"].as_str().unwrap().to_string();
+    let r = c.delete(s.url(&format!("/js/hello/-/hello-1.0.0.tgz/-rev/{rev}")));
+    let r = r.bearer_auth(&tok).send().unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().unwrap());
+    let d = read();
+    let has = |v: &str| d["versions"].get(v).is_some();
+    assert!(!has("1.0.0") && has("1.1.0"), "{d}");
+    let (st, said) = put_packument(&s, "/js/hello", As::Token(&tok), "hello", "1.2.0");
+    assert!(st == 507 && disk_full(&said), "{st} {said}");
+}
+
 /// A dist-tag set or removed (`npm dist-tag add`, `npm dist-tag rm`) is
 /// recorded in the audit log as a change to its repository by who made
 /// it, in the words of the API's `dist-tag` operation: `change`,

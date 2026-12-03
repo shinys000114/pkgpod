@@ -662,11 +662,12 @@ takes no new bytes from 95%`. So CI publishes and uploads fail until
 there is room.
 
 Everything else goes on: reads, deletes and yanks and unyanks (a write
-without a body: `cargo yank` and `cargo yank --undo` send none),
-labels, promotions, plans and rollbacks, garbage collection and the
-cleanup, logins, audit rows, a sync already running, and proxies,
-which still cache what they fetch: bound a proxy's cache with
-`max_mib`, as nothing else does. To make room, let versions go sooner
+without a body, as `cargo yank` and `cargo yank --undo` send, or whose
+body only names what goes: `npm unpublish`, `gem yank`), labels,
+promotions, plans and rollbacks, garbage collection and the cleanup,
+logins, audit rows, a sync already running, and proxies, which still
+cache what they fetch: bound a proxy's cache with `max_mib`, as
+nothing else does. To make room, let versions go sooner
 (`keep_versions`, `keep_days`, [cleanup rules](#cleanup-rules)), evict
 from proxies' caches (`pkgpod cache <repo> evict <path>...`) or delete
 what is not needed, then collect it (`pkgpod gc`, see [Garbage

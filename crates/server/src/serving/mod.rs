@@ -1273,8 +1273,10 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     }
     // New bytes to a repository whose disk, or the data directory's, is
     // too full: a write that sends a body (an upload, a publish) is
-    // refused before it is read; one without (a delete, a yank) goes on.
+    // refused before it is read; one without (a delete, a yank), or
+    // whose route adds no bytes (`npm unpublish`, `gem yank`), goes on.
     if route.need.writes()
+        && route.adds_bytes
         && !axum::body::HttpBody::is_end_stream(req.body())
         && let Err(e) = app.disk.takes(&at.served.repo.storage)
     {

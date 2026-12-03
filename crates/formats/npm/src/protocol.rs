@@ -114,9 +114,12 @@ fn split_name(rel: &[String]) -> Option<(String, &[String])> {
 /// dist-tag set or removed) writes, who am I needs a login, the rest
 /// reads (what is not offered is not found, to a reader too, `npm
 /// audit`'s POSTs among them: [`query`]). A revision that is not the
-/// package's is told only to one who may write. A leading `@` is a
-/// scope, not a label: labels are under `-/label/`, which the handler
-/// reads.
+/// package's is told only to one who may write. What is changed at a
+/// revision (`npm unpublish`'s packument put back without a version,
+/// whose attachments are not read, the package or a tarball deleted)
+/// adds no bytes: it goes on while the disk is too full for a publish.
+/// A leading `@` is a scope, not a label: labels are under `-/label/`,
+/// which the handler reads.
 pub fn route(method: &Method, rel: &[String]) -> Route {
     let need = if rel.first().map(String::as_str) == Some("-") {
         match (&rel[1..], method) {
@@ -140,8 +143,10 @@ pub fn route(method: &Method, rel: &[String]) -> Route {
                 let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
                 match (method, rest.as_slice()) {
                     (&Method::PUT, []) => Need::WRITE,
-                    (&Method::PUT | &Method::DELETE, ["-rev", _]) => Need::WRITE,
-                    (&Method::DELETE, ["-", _, "-rev", _]) => Need::WRITE,
+                    (&Method::PUT | &Method::DELETE, ["-rev", _])
+                    | (&Method::DELETE, ["-", _, "-rev", _]) => {
+                        return Route::new(Need::WRITE).adds_no_bytes();
+                    }
                     _ => Need::READ,
                 }
             }
@@ -770,6 +775,27 @@ mod tests {
             for p in ["hello/-rev/1-x", "@team/lib/-rev/1-x"] {
                 assert_eq!(route(&m, &v(p)).need, Need::WRITE, "{m} {p}");
             }
+        }
+    }
+
+    /// A publish (or a deprecation, the same `PUT`) and a dist-tag set
+    /// may add bytes: the disk guard refuses them while the disk is too
+    /// full. What is changed at a revision (an unpublish, the package or
+    /// a tarball deleted) adds none, and goes on.
+    #[test]
+    fn disk_guard_npm_unpublish_adds_no_bytes() {
+        let v = |p: &str| p.split('/').map(String::from).collect::<Vec<_>>();
+        for (m, p, adds) in [
+            (Method::PUT, "hello", true),
+            (Method::PUT, "@team/lib", true),
+            (Method::PUT, "-/package/hello/dist-tags/beta", true),
+            (Method::PUT, "hello/-rev/1-x", false),
+            (Method::PUT, "@team/lib/-rev/1-x", false),
+            (Method::DELETE, "hello/-rev/1-x", false),
+            (Method::DELETE, "hello/-/hello-1.0.0.tgz/-rev/1-x", false),
+        ] {
+            let r = route(&m, &v(p));
+            assert_eq!((r.need, r.adds_bytes), (Need::WRITE, adds), "{m} {p}");
         }
     }
 

@@ -1434,6 +1434,29 @@ pub(crate) fn audited_rows(s: &Server, target: &str, action: &str) -> Vec<String
         .collect()
 }
 
+/// Makes the disk of `s`'s storage main refuse new bytes:
+/// `disk_refuse_percent` 1, the test's temporary directory being on a
+/// disk at least that full.
+#[track_caller]
+pub(crate) fn disk_refusing(s: &Server) {
+    s.cli(&["settings", "--disk-refuse-percent", "1"]).unwrap();
+    let all = s.json(&["storage", "list"]);
+    let main = &all.as_array().unwrap()[0];
+    let st = &main["state"];
+    assert_eq!(
+        st, "refuse",
+        "the disk of the test's files is past 1%: {main}"
+    );
+}
+
+/// Whether `said` refuses new bytes as [`disk_refusing`]'s disk does,
+/// however full it was read then.
+pub(crate) fn disk_full(said: &str) -> bool {
+    let said = said.trim();
+    said.starts_with("the disk of storage main is ")
+        && said.ends_with("% full: the server takes no new bytes from 1%")
+}
+
 /// A multipart form of one file field, as clients post an archive:
 /// (Content-Type, body).
 pub(crate) fn form_of(field: &str, data: &[u8]) -> (String, Vec<u8>) {

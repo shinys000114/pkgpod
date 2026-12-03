@@ -7,7 +7,7 @@
 //!
 //! The server asks [`is_api`] of the path as it came (a labelled one is
 //! not the API), and hands the request here once the rights its route
-//! declares ([`API`]) let it on, its refusals in the API's words
+//! declares ([`route`]) let it on, its refusals in the API's words
 //! ([`Refusals`]); what it needs of the server comes through
 //! pkgpod-proto's [`Host`].
 
@@ -30,9 +30,17 @@ pub fn is_api(method: &Method, rel: &[String]) -> bool {
     )
 }
 
-/// What the API's requests declare to the server's rights gate: each
-/// writes. Its paths take no label.
-pub const API: Route = Route::new(Need::WRITE);
+/// What the API's requests (`method`) declare to the server's rights
+/// gate: each writes; a yank, whose form body only names the version,
+/// adds no bytes (it goes on while the disk is too full for a push).
+/// Its paths take no label.
+pub fn route(method: &Method) -> Route {
+    if *method == Method::DELETE {
+        Route::new(Need::WRITE).adds_no_bytes()
+    } else {
+        Route::new(Need::WRITE)
+    }
+}
 
 /// The API's words for the gate's refusals, in plain text, a 401 with
 /// the server's challenge.
@@ -166,4 +174,19 @@ fn failed(app: &dyn Host, e: pkgpod_engine::Error) -> Response {
 fn internal() -> Response {
     let f = pkgpod_proto::Failed::default();
     text(f.status(), f.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A push may add bytes: the disk guard refuses it while the disk is
+    /// too full. A yank only names the version, and goes on.
+    #[test]
+    fn disk_guard_gems_yank_adds_no_bytes() {
+        for (m, adds) in [(Method::POST, true), (Method::DELETE, false)] {
+            let r = route(&m);
+            assert_eq!((r.need, r.adds_bytes), (Need::WRITE, adds), "{m}");
+        }
+    }
 }

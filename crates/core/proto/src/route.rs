@@ -3,7 +3,8 @@
 //! What a format's route declares, which the server's one gate reads
 //! before the route's handler runs: what it needs ([`Need`]), where its
 //! version's label is ([`Label`]), a credential of the format's own
-//! ([`Credential`]) and whose words its refusals are in ([`Words`]).
+//! ([`Credential`]), whose words its refusals are in ([`Words`]) and
+//! whether a write brings new bytes ([`Route::adds_bytes`]).
 //!
 //! Some declarations keep an answer of today that the rule would give
 //! otherwise: the server's words where the format has its own
@@ -107,17 +108,33 @@ pub struct Route {
     pub label: Label,
     pub credential: Option<Credential>,
     pub words: Words,
+    /// Whether a write of the route that sends a body may bring new
+    /// bytes to the repository's storage (an upload, a publish): the
+    /// server refuses it while that disk is too full. One whose body
+    /// only names what goes (an unpublish, a yank) adds none, and goes
+    /// on ([`Route::adds_no_bytes`]).
+    pub adds_bytes: bool,
 }
 
 impl Route {
     /// A route that needs `need`, with no label nor credential, refused
-    /// in its format's words.
+    /// in its format's words; a write that may add bytes.
     pub const fn new(need: Need) -> Route {
         Route {
             need,
             label: Label::None,
             credential: None,
             words: Words::Format,
+            adds_bytes: true,
+        }
+    }
+
+    /// This route, a write whose body adds no bytes: it names what
+    /// goes, and the disk guard lets it on.
+    pub const fn adds_no_bytes(self) -> Route {
+        Route {
+            adds_bytes: false,
+            ..self
         }
     }
 

@@ -321,15 +321,18 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   declares, by method and path (its label still on), a
   `pkgpod_proto::Route`: what the request needs (read, write, a
   login), where its version's label is, whose words its refusals are
-  in and a credential of the format's own (a signed URL is checked by
-  the dispatch, `Serve::signed`). The dispatch takes a leading
-  `@<label>` off `rel` where the route says so, for a caller with a
-  role (`serving::take_label`; a label's version is read-only), and
-  hands `serve` the version and the label in `At`. Most pass an `Ask`
-  (repository, version, `rel`, `base`, caller, and the caller's role
-  where an answer depends on it: cargo's owners; npm's and cargo's
-  also the request's writer, `protocols::writer`) to the format's
-  `pub async fn handle(app, ask, req)`.
+  in, a credential of the format's own (a signed URL is checked by
+  the dispatch, `Serve::signed`), and whether a write's body adds no
+  bytes (`Route::adds_no_bytes`: an unpublish's or a yank's, which only
+  names what goes). While a disk is too full, the dispatch refuses a
+  write to it that sends a body (507), but such a one. It takes a
+  leading `@<label>` off `rel` where the route says so, for a caller
+  with a role (`serving::take_label`; a label's version is read-only),
+  and hands `serve` the version and the label in `At`. Most pass an
+  `Ask` (repository, version, `rel`, `base`, caller, and the caller's
+  role where an answer depends on it: cargo's owners; npm's and
+  cargo's also the request's writer, `protocols::writer`) to the
+  format's `pub async fn handle(app, ask, req)`.
 - `serving::client_base` gives the repository's URL as the request
   reached it, for absolute URLs in answers (`serving::labelled_base`,
   with the label the dispatch took).

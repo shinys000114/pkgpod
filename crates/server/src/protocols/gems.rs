@@ -27,8 +27,8 @@ impl crate::registry::Serve for Serving {
         crate::protocols::gems::is_api(method, rel)
     }
 
-    fn route(&self, _: &Method, _: &[String], _: Kind) -> Route {
-        pkgpod_gems::protocol::API
+    fn route(&self, method: &Method, _: &[String], _: Kind) -> Route {
+        pkgpod_gems::protocol::route(method)
     }
 
     fn serve(&self, app: Arc<App>, at: At, req: Request) -> BoxFuture<'static, Response> {

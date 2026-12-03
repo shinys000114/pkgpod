@@ -145,6 +145,40 @@ fn gems_bug_repush_reyank_spellings_and_yank_bodies() {
     assert_eq!(info(), 404);
 }
 
+/// While the disk refuses new bytes, a push is refused (507) before its
+/// body is read, but `gem yank` goes on: a `DELETE` whose form body
+/// names the version (none in the query) adds no bytes. The version is
+/// gone, and a push is refused still.
+#[test]
+fn gems_disk_guard_lets_yank_on() {
+    if !have("tar") || !have("gzip") {
+        return;
+    }
+    let s = Server::start();
+    let tok = repo_token(&s, "rb -f gems");
+    let work = s.dir.path().join("gemfull");
+    let one = gem(&work.join("one"), "1.0.0", "one");
+    assert_eq!(push(&s, &tok, false, one).0, 200);
+    let two = gem(&work.join("two"), "1.1.0", "two");
+    disk_refusing(&s);
+    let (st, out) = push(&s, &tok, false, two.clone());
+    assert!(st == 507 && disk_full(&out), "{st} {out}");
+    let c = reqwest::blocking::Client::new();
+    let r = c.delete(s.url("/rb/api/v1/gems/yank"));
+    let r = r.header("authorization", &tok);
+    let r = r.header("content-type", "application/x-www-form-urlencoded");
+    let r = r.body("gem_name=hello-pk&version=1.0.0&platform=ruby");
+    let r = r.send().unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().unwrap());
+    assert_eq!(audited_rows(&s, "rb", "yank").len(), 1);
+    let r = c
+        .get(s.url("/rb/info/hello-pk"))
+        .header("authorization", &tok);
+    assert_eq!(r.send().unwrap().status().as_u16(), 404);
+    let (st, out) = push(&s, &tok, false, two);
+    assert!(st == 507 && disk_full(&out), "{st} {out}");
+}
+
 /// The server's own failures are told in words that name nothing of
 /// the server: a push the database does not record, a yank and a
 /// removal by the API whose new indexes cannot be stored (the store's
