@@ -1355,8 +1355,8 @@ impl Engine {
                 Some((at, _)) if at == v.id => return Ok(false),
                 _ => {}
             }
-            // A row of its own (a new rowid): webhooks are sent the
-            // labels set since the last they were sent.
+            // A row of its own (a new id, never given again): webhooks
+            // are sent the labels set since the last they were sent.
             tx.execute(
                 "INSERT OR REPLACE INTO labels (repo, name, version, created, actor, note, protected)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

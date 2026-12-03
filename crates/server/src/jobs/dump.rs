@@ -332,7 +332,8 @@ pub const LEFT_OUT: &[&str] = &[
     // The names hosted repositories have held, which their groups keep
     // from proxies: not carried yet.
     "names",
-    // SQLite's last ids given (repos'); a new database gives its own.
+    // SQLite's last ids given (of repositories, versions, labels, jobs);
+    // a new database gives its own.
     "sqlite_sequence",
 ];
 

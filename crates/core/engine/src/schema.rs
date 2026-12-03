@@ -37,8 +37,11 @@ CREATE TABLE repos (
     upstream_gen INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX repos_storage ON repos(storage);
+-- Version and label ids are never given again either (a deleted
+-- repository's, a label taken off): webhooks are sent those past the
+-- last id they were sent.
 CREATE TABLE versions (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
     root BLOB NOT NULL,
@@ -54,6 +57,7 @@ CREATE TABLE versions (
     UNIQUE (repo, seq)
 );
 CREATE TABLE labels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     version INTEGER NOT NULL REFERENCES versions(id),
@@ -63,7 +67,7 @@ CREATE TABLE labels (
     -- A protected label is neither moved nor removed until a
     -- repository admin unprotects it.
     protected INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (repo, name)
+    UNIQUE (repo, name)
 );
 CREATE INDEX labels_version ON labels(version);
 -- Tree objects; a directory of more than 512 entries is stored in parts.

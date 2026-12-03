@@ -34,8 +34,9 @@
 //!   is refused when the hook is saved. Signed as `json` is, with a
 //!   secret.
 //!
-//! Events are found by watching the database (versions, labels, ended
-//! jobs), so none is missed whatever made it, and as the fetch
+//! Events are found by watching the database (versions and labels past
+//! the last id sent, ids no row is given again; ended jobs), so none is
+//! missed whatever made it, and as the fetch
 //! coordinator tells them (a proxy's sources: one `failing` an hour at
 //! most for each proxy, another held until the hour is over and sent
 //! then if the source still fails, and a `recovered` only after a
@@ -563,7 +564,7 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
     let Some(mut cur) = cur else {
         let c = Cursor {
             version: now_max("SELECT MAX(id) FROM versions")?,
-            label: now_max("SELECT MAX(rowid) FROM labels")?,
+            label: now_max("SELECT MAX(id) FROM labels")?,
             job_time: now_max("SELECT MAX(finished) FROM jobs")?,
             job_ids: Vec::new(),
         };
@@ -604,9 +605,9 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
     }
     let labels: Vec<(i64, String, String, i64, String, i64)> = app.db.read(|c| {
         let mut st = c.prepare(
-            "SELECT l.rowid, r.name, l.name, v.seq, l.actor, l.created
+            "SELECT l.id, r.name, l.name, v.seq, l.actor, l.created
              FROM labels l JOIN repos r ON r.id = l.repo JOIN versions v ON v.id = l.version
-             WHERE l.rowid > ?1 ORDER BY l.rowid LIMIT 500",
+             WHERE l.id > ?1 ORDER BY l.id LIMIT 500",
         )?;
         st.query_map([cur.label], |r| {
             Ok((
@@ -1223,6 +1224,77 @@ mod tests {
         let sent = deliveries(&app, "h", 10).unwrap();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["payload"]["repo"], "new", "{sent:?}");
+    }
+
+    /// A new version of hosted files repository `repo`, with `path`.
+    fn put(app: &App, repo: &str, path: &str) {
+        let r = app.engine.repo(repo).unwrap();
+        app.engine
+            .change(&r, "test", |cx, e| {
+                let (sha, size) = cx.store.put_bytes(b"hello")?;
+                e.put(path, pkgpod_engine::Entry::blob(sha, size, Value::Null))?;
+                Ok(format!("put {path}"))
+            })
+            .unwrap();
+    }
+
+    /// The labels set that `scan` finds, by name.
+    fn labels_set(app: &App) -> Vec<String> {
+        let events = scan(app).unwrap();
+        let labels = events.iter().filter(|e| e.0 == "label");
+        labels
+            .map(|e| e.2["label"].as_str().unwrap().into())
+            .collect()
+    }
+
+    /// A label taken off and set again, of the same name, is a label
+    /// set: sent, though it is the newest label and none was set
+    /// between. One moved by force is sent too.
+    #[test]
+    fn webhooks_a_label_set_again_after_it_was_taken_off_is_sent() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        assert!(scan(&app).unwrap().is_empty());
+        hosted(&app, "acme");
+        app.engine
+            .label("acme", "rel", None, "", false, "test")
+            .unwrap();
+        assert_eq!(labels_set(&app), ["rel"]);
+        app.engine.unlabel("acme", "rel").unwrap();
+        app.engine
+            .label("acme", "rel", None, "again", false, "test")
+            .unwrap();
+        assert_eq!(labels_set(&app), ["rel"], "set again: not sent");
+        put(&app, "acme", "a.txt");
+        app.engine
+            .label("acme", "rel", None, "", true, "test")
+            .unwrap();
+        assert_eq!(labels_set(&app), ["rel"], "moved: not sent");
+    }
+
+    /// Versions and labels made after the repository that held the
+    /// newest of them was deleted are sent: no id is given again.
+    #[test]
+    fn webhooks_versions_after_a_deleted_repositorys_are_sent() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        assert!(scan(&app).unwrap().is_empty());
+        hosted(&app, "old");
+        put(&app, "old", "a.txt");
+        app.engine
+            .label("old", "rel", None, "", false, "test")
+            .unwrap();
+        let ev = scan(&app).unwrap();
+        assert_eq!(ev.len(), 3, "{ev:?}");
+        app.engine.delete_repo("old").unwrap();
+        hosted(&app, "new");
+        app.engine
+            .label("new", "rel", None, "", false, "test")
+            .unwrap();
+        let events = scan(&app).unwrap();
+        let said: Vec<(&str, &str)> = events
+            .iter()
+            .map(|e| (e.0.as_str(), e.1.as_deref().unwrap()))
+            .collect();
+        assert_eq!(said, [("version", "new"), ("label", "new")]);
     }
 
     /// A template hook is saved with a template whose placeholders are
