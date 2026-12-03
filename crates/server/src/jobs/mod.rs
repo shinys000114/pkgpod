@@ -41,7 +41,10 @@ use crate::{App, Error, Names, Result};
 pub struct Jobs {
     /// The jobs running here, by their repositories' names.
     running: Mutex<HashMap<String, Running>>,
+    /// Syncs running per storage.
     slots: Slots,
+    /// Republishes running per storage: [`REPUBLISHES_PER_STORAGE`].
+    republishes: Slots,
     /// The server is stopping: no job starts, and those running are
     /// cancelled and recorded as stopped by the server.
     stopping: AtomicBool,
@@ -817,7 +820,13 @@ pub fn syncs_per_storage(app: &App) -> i64 {
         .max(0)
 }
 
-/// Syncs running per storage, and a wake-up for those that wait.
+/// Republishes that run at once on one storage: each reads every
+/// package's metadata of its repository and signs, and the server's
+/// check finds every repository due at once after a key changes.
+pub const REPUBLISHES_PER_STORAGE: i64 = 1;
+
+/// Jobs of a kind running per storage, and a wake-up for those that
+/// wait.
 #[derive(Default)]
 pub struct Slots {
     taken: Mutex<HashMap<String, i64>>,
@@ -825,9 +834,16 @@ pub struct Slots {
 }
 
 impl Slots {
-    /// Waits for a slot on `storage` (the limit read each time: a change
-    /// applies to those waiting); false if cancelled while waiting.
-    fn take(&self, app: &App, storage: &str, cancel: &AtomicBool, waiting: impl FnOnce()) -> bool {
+    /// Waits for a slot on `storage`, `limit` of them (read each time:
+    /// a change applies to those waiting; 0: no limit); false if
+    /// cancelled while waiting.
+    fn take(
+        &self,
+        limit: &dyn Fn() -> i64,
+        storage: &str,
+        cancel: &AtomicBool,
+        waiting: impl FnOnce(),
+    ) -> bool {
         let mut waiting = Some(waiting);
         let mut t = self.taken.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -836,7 +852,7 @@ impl Slots {
             if cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            let limit = syncs_per_storage(app);
+            let limit = limit();
             let n = t.get(storage).copied().unwrap_or(0);
             if limit == 0 || n < limit {
                 *t.entry(storage.to_string()).or_insert(0) += 1;
@@ -903,9 +919,9 @@ pub fn start(
 }
 
 /// [`start`], the job running stopped job `retry_of` again if given.
-/// Its `started` is when its work starts: a sync that waits for a slot
-/// has none until then, so a stop while it waits is no start of its
-/// chain's ([`STARTS`]).
+/// Its `started` is when its work starts: a sync or a republish that
+/// waits for a slot has none until then, so a stop while it waits is no
+/// start of its chain's ([`STARTS`]).
 pub(crate) fn start_again(
     app: &Arc<App>,
     _names: &Names,
@@ -979,15 +995,24 @@ pub(crate) fn start_again(
             // A job that panics ends failed, not running until the server
             // restarts.
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Syncs wait for a slot on their storage.
+                // Syncs wait for a slot on their storage, and republishes
+                // for one of theirs.
+                let storage = r.storage.clone();
+                let slots: Option<(&Slots, &dyn Fn() -> i64)> = match kind2.as_str() {
+                    "sync" => Some((&app2.jobs.slots, &|| syncs_per_storage(&app2))),
+                    republish::KIND => Some((&app2.jobs.republishes, &|| REPUBLISHES_PER_STORAGE)),
+                    _ => None,
+                };
                 let mut held = None;
-                if kind2 == "sync" {
-                    let storage = r.storage.clone();
-                    let took = app2.jobs.slots.take(&app2, &storage, &cancel, || {
-                        log(&format!(
-                            "waiting: {} syncs run on storage {storage} at once (syncs_per_storage)",
-                            syncs_per_storage(&app2)
-                        ));
+                if let Some((slots, limit)) = slots {
+                    let took = slots.take(limit, &storage, &cancel, || {
+                        log(&match kind2.as_str() {
+                            "sync" => format!(
+                                "waiting: {} syncs run on storage {storage} at once (syncs_per_storage)",
+                                syncs_per_storage(&app2)
+                            ),
+                            _ => format!("waiting: one {kind2} runs on storage {storage} at a time"),
+                        });
                         let _ = app2.db.write(|tx| {
                             tx.execute(
                                 "UPDATE jobs SET state = 'queued', started = NULL WHERE id = ?1",
@@ -1009,7 +1034,7 @@ pub(crate) fn start_again(
                             params![now(), id],
                         )
                     });
-                    held = Some(app2.jobs.slots.held(&storage));
+                    held = Some(slots.held(&storage));
                 }
                 let res = work(&app2, &r, &cancel, &log);
                 drop(held);
@@ -1804,11 +1829,12 @@ mod tests {
         // Syncs on m's storage wait for a slot: one started is still
         // there below.
         for _ in 0..syncs_per_storage(&app) {
-            assert!(
-                app.jobs
-                    .slots
-                    .take(&app, &m.storage, &AtomicBool::new(false), || {})
-            );
+            assert!(app.jobs.slots.take(
+                &|| syncs_per_storage(&app),
+                &m.storage,
+                &AtomicBool::new(false),
+                || {}
+            ));
         }
         // m's delete, by hand: with the names held alone, no job of m
         // runs, and the scheduler starts m's sync meanwhile.
@@ -2079,9 +2105,78 @@ mod tests {
     fn a_cancelled_waiter_takes_no_slot() {
         let (_d, app) = app();
         let slots = Slots::default();
-        assert!(!slots.take(&app, "main", &AtomicBool::new(true), || {}));
+        let limit = || syncs_per_storage(&app);
+        assert!(!slots.take(&limit, "main", &AtomicBool::new(true), || {}));
         assert_eq!(slots.taken.lock().unwrap().get("main"), None);
-        assert!(slots.take(&app, "main", &AtomicBool::new(false), || {}));
+        assert!(slots.take(&limit, "main", &AtomicBool::new(false), || {}));
+    }
+
+    /// Republishes run one at a time on a storage, as the server's check
+    /// starts every one due at once: the next waits, queued and not yet
+    /// started, and runs once the one before ends. Other jobs do not
+    /// wait for them.
+    #[test]
+    fn jobs_republishes_run_one_at_a_time_on_a_storage() {
+        let (_d, app) = app();
+        let release = Arc::new(AtomicBool::new(false));
+        let run = |name: &str, kind: &str| {
+            let r = made(&app, name, Kind::Hosted, json!({}));
+            let release = release.clone();
+            start(
+                &app,
+                &app.hold_names(),
+                r,
+                kind,
+                "server",
+                Box::new(move |_, _, _, _| {
+                    while !release.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok((true, "done".into(), Value::Null))
+                }),
+            )
+            .unwrap()
+        };
+        let state = |id| {
+            let t = std::time::Instant::now();
+            loop {
+                let j = get(&app.db, id).unwrap();
+                if j.state != "running" || j.started.is_some() {
+                    break (j.state, j.started.is_some());
+                }
+                assert!(t.elapsed() < Duration::from_secs(20), "{j:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let first = run("acme", republish::KIND);
+        let second = run("hello", republish::KIND);
+        let other = run("other", "test");
+        // Whichever took the slot first runs; the other waits.
+        let t = std::time::Instant::now();
+        let (ran, waits) = loop {
+            match (state(first).0.as_str(), state(second).0.as_str()) {
+                ("queued", _) => break (second, first),
+                (_, "queued") => break (first, second),
+                _ => {}
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "both run");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(state(ran), ("running".into(), true));
+        assert_eq!(state(waits), ("queued".into(), false));
+        assert_eq!(state(other), ("running".into(), true));
+        let log = log_tail(&app, waits, LOG_PART).text;
+        assert!(
+            log.contains("waiting: one republish runs on storage main at a time"),
+            "{log}"
+        );
+        release.store(true, Ordering::Relaxed);
+        all_ended(&app);
+        for id in [first, second, other] {
+            let j = get(&app.db, id).unwrap();
+            assert_eq!(j.state, "ok", "{j:?}");
+            assert!(j.started.is_some(), "{j:?}");
+        }
     }
 
     #[test]

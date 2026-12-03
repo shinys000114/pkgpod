@@ -691,7 +691,8 @@ the mirror's `schedule`, a cron expression checked every minute), the
 server's own republishes (`republish`, `jobs/republish.rs`: a deb
 repository's Release files before its `valid_days` lapse, and a
 repository whose signing key is not the one it was last signed with,
-checked at start, hourly and after a key changes) and
+checked at start, hourly and after a key changes; one at a time on a
+storage, `jobs::REPUBLISHES_PER_STORAGE`, the others queued) and
 imports (`import`, `jobs/import.rs`): an apt archive into a hosted deb
 repository, a tree (rsync, HTTP listings or a directory on the server)
 into a hosted files repository, chosen images of a registry into an OCI

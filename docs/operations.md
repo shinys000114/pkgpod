@@ -612,7 +612,7 @@ The server keeps which key each repository was last signed with
 (`signed_with:<id>` in its own state). As it starts, every hour, and
 after `key default`, `key generate` or `key import`, it publishes again
 each repository whose key is another now (a job of kind `republish`,
-by `server`): what signed with the default signs with the new default
+by `server`, one at a time on each storage): what signed with the default signs with the new default
 at once, and what a replaced key signed, with its new one. A deb
 repository with `valid_days` is published again the same way in the
 last day of its validity, so its Release files never lapse.
@@ -953,7 +953,8 @@ pkgpod job 42 --cancel
 ```
 
 A job ends `ok`, `failed`, `cancelled` or `stopped` (the server stopped
-under it; a sync waiting for a slot on its storage is `queued`). The console's job page streams its log while
+under it; a sync waiting for a slot on its storage is `queued`, and
+so is a republish: one runs at a time on a storage). The console's job page streams its log while
 it runs, and its state as it changes (a queued job starting). Server
 admins have every repository's jobs on the Server page, Jobs: filtered
 by repository, kind and state, a hundred a page, following those that
