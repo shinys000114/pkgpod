@@ -171,7 +171,12 @@ or content type that does not parse, a method the path does not take):
 ```
 
 - `error`: what went wrong, as a sentence. The server's own failures
-  say only "internal error" (see Troubleshooting).
+  (a 5xx) are told in fixed words that name none of its files:
+  "internal error" (500), "insufficient storage" (507: a disk or a
+  quota is full), "the repository's storage is offline: try again
+  later" (503), and for an upload's body it could not keep, "the
+  server could not store the upload" (500) or "the server has no room
+  for the upload" (507) (see Troubleshooting).
 - `code`: a short word to tell the error by (`not_found`, `conflict`,
   `unknown_field`, `missing_field`, `invalid_value`, `invalid_json`,
   `unauthorized`, `forbidden`, `internal`, ...).
@@ -180,10 +185,15 @@ or content type that does not parse, a method the path does not take):
   failure, which may pass: ask again later) or `permanent` (asking
   again changes nothing: not found, a conflict).
 - `id`: this answer's. The server logs one line with it, `answered
-  <status> <code>, id <id>: <what>` (a 4xx at info, a 5xx at error,
-  with what failed whole), so the id a user gives finds the line:
-  `pkgpod logs --grep <id>`, or the console's server log (info lines
-  are there when `log` lets them through, as its default does).
+  <status> <code>, id <id>: <what>` (a 4xx at info, a 5xx at error),
+  so the id a user gives finds the line: `pkgpod logs --grep <id>`, or
+  the console's server log (info lines are there when `log` lets them
+  through, as its default does). `<what>` is `error`'s words, but for
+  a 5xx what failed in full, as the server met it (a path it names
+  too). An upload's body the server could not keep is the exception:
+  its line has `error`'s words, and what failed, with its path, is an
+  error line of its own, `storing an upload: ...`, logged as it
+  failed and without the id.
 - `field`: the request's field at fault, where there is one
   (`settings.x` for one inside another).
 
@@ -1276,8 +1286,10 @@ The same address is in How to use.
 name its files, so a client is told only "internal error" (500), or
 "insufficient storage" (507) when a disk or a quota is full, in a
 format's answer, a badge's or a console form's alike; the server's log
-has what failed, with its path. An API error's `id` is in its log line
-([API errors](#api-errors)).
+has what failed, with its path. An upload's body it could not keep is
+told "the server could not store the upload" (500) or "the server has
+no room for the upload" (507), and logged as `storing an upload: ...`.
+An API error's `id` is in its log line ([API errors](#api-errors)).
 
 **A login is answered 429.** More than ten wrong passwords in a row
 locked the user's password logins for 15 minutes: from that client
