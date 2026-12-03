@@ -484,7 +484,8 @@ pub enum KeyCmd {
 
 #[derive(Subcommand)]
 pub enum StorageCmd {
-    /// Storages, their directories and whether they are offline.
+    /// Storages, their directories, how full their disks are (used,
+    /// free, ok, warn or refuse) and whether they are offline.
     List,
     /// Add a storage, or change its directory (an empty one, or one
     /// with the storage's mark).
@@ -1909,13 +1910,24 @@ pub fn run(
             StorageCmd::List => {
                 let v = c.get("/api/v1/storages")?;
                 x.print(&v, |v| {
-                    let mut rows = vec![vec!["NAME".into(), "PATH".into(), "STATE".into()]];
+                    let head = ["NAME", "PATH", "USED", "FREE", "DISK", "STATE"];
+                    let mut rows = vec![head.map(String::from).to_vec()];
                     for st in v.as_array().into_iter().flatten() {
                         let state = match st["offline"].as_str() {
                             Some(why) => format!("offline: {why}"),
                             None => "online".into(),
                         };
-                        rows.push(vec![s(&st["name"]), s(&st["path"]), state]);
+                        // Its filesystem as the server last read it; `-`
+                        // where it did not (offline, not readable).
+                        let read = |o: Option<String>| o.unwrap_or_else(|| "-".into());
+                        rows.push(vec![
+                            s(&st["name"]),
+                            s(&st["path"]),
+                            read(st["used"].as_u64().map(|u| format!("{u}%"))),
+                            read(st["free"].as_u64().map(pkgpod_server::serving::human)),
+                            read(st["state"].as_str().map(String::from)),
+                            state,
+                        ]);
                     }
                     table(rows);
                 });

@@ -374,7 +374,9 @@ fn cli_tables_and_help() {
     assert_eq!(first("team list"), "NAME  ADMINS  MEMBERS");
     assert_eq!(first("grant list r"), "SUBJECT  ROLE");
     assert!(first("key list").starts_with("NAME  FINGERPRINT"));
-    assert!(first("storage list").starts_with("NAME  PATH"));
+    let head = first("storage list");
+    let words: Vec<&str> = head.split_whitespace().collect();
+    assert_eq!(words, ["NAME", "PATH", "USED", "FREE", "DISK", "STATE"]);
     let jobs = first("jobs");
     assert!(jobs.starts_with("JOB  KIND  REPO"), "{jobs}");
     // Each format's lists line up on its own names; no empty
