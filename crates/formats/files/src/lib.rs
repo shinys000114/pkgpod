@@ -6,13 +6,18 @@
 //! rsync or HTTP listings and are served where they are received.
 //!
 //! The state tree is the file tree: `<path>` -> blob, with the file's
-//! modification time (`mtime`, unix seconds) as metadata. There is no
-//! separate served tree.
+//! modification time (`mtime`, unix seconds) and its download name
+//! (`name`, where it was given one) as metadata. There is no separate
+//! served tree. Paths the `file_history` rules match keep their files'
+//! versions ([`pkgpod_engine::history`]).
+
+use std::collections::BTreeMap;
 
 use pkgpod_base::Digest;
 use pkgpod_base::addr::Use;
 use pkgpod_engine::format::OpSpec;
-use pkgpod_engine::settings::Field;
+use pkgpod_engine::history::{self, Rules};
+use pkgpod_engine::settings::{Addresses, Field};
 use pkgpod_engine::tree::{Edit, Entry};
 use pkgpod_engine::{Cx, Error, FormHints, Format, Item, Kind, Result, Upload};
 use pkgpod_proto::tree::TreeRules;
@@ -228,6 +233,10 @@ impl Format for Files {
                 "An upload may replace a file at the same path with other content (otherwise only with replace).",
             ),
             Field::list(
+                history::SETTING,
+                "Paths that keep their files' versions: <prefix>=<keep> (monthly/=12, status/=1; the longest prefix matching a path wins; keep counts the current file, 0: all). An upload there replaces the file without replace, the one it replaces kept as a version.",
+            ),
+            Field::list(
                 "cleanup_dirs",
                 "Cleanup: directories whose subdirectories are builds (master, nightly): the rules below remove old ones, a whole subdirectory at a time.",
             ),
@@ -248,6 +257,19 @@ impl Format for Files {
                 "Cleanup: when the daily run would remove more subdirectories than this, it removes none; preview and apply such a cleanup by hand.",
             ),
         ]
+    }
+
+    fn check_settings(&self, kind: Kind, settings: &Value, _: &Addresses) -> Result<()> {
+        if kind == Kind::Hosted {
+            let list: Vec<&str> = settings[history::SETTING]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            Rules::parse(&list)?;
+        }
+        Ok(())
     }
 
     fn ops(&self) -> Vec<OpSpec> {
@@ -272,6 +294,15 @@ impl Format for Files {
                     ),
                 ],
             },
+            OpSpec {
+                name: "fold-dates",
+                help: "Make dated files (hello-20261201.img) versions of one file each: in each directory, files whose names differ only by an 8-digit date (YYYYMMDD) become the file named without it, the newest its current one, the others its versions; their dated names stay their download names and addresses.",
+                params: vec![Field::text(
+                    "path",
+                    "",
+                    "The directory whose files (and those under it) are folded; empty: the whole repository.",
+                )],
+            },
         ]
     }
 
@@ -279,6 +310,7 @@ impl Format for Files {
         match op {
             "move" => self.move_op(p, e),
             "link" => link(e, str_of(p, "path"), str_of(p, "to")),
+            "fold-dates" => fold_dates(e, str_of(p, "path")),
             _ => Err(Error::Invalid(format!(
                 "files repositories have no operation {op}"
             ))),
@@ -308,6 +340,11 @@ impl Format for Files {
                 "mtime",
                 "",
                 "The file's modification time, unix seconds; empty: now.",
+            ),
+            Field::text(
+                "name",
+                "",
+                "Its download name, when not its path's (hello-20261201.img for hello.img): what a browser saves it as, and an address of it in its directory.",
             ),
         ]
     }
@@ -344,12 +381,15 @@ impl Format for Files {
     fn ingest(&self, cx: &Cx, up: &Upload, p: &Value, e: &mut Edit) -> Result<String> {
         let t = Self::target(up, p)?;
         let mtime = mtime_of(&t, p)?;
+        let name = download_name(&t, p)?;
+        // Where its versions are kept, the file it replaces is one.
+        let kept = Rules::of(cx.repo).keep(&t).is_some();
         match e.get(&t)? {
             Some(Entry::Blob { sha256, .. }) if sha256 == up.sha256 => {
                 return Ok(format!("{t} unchanged"));
             }
             Some(Entry::Blob { .. }) => {
-                if !(cx.repo.setting_bool("overwrite") || bool_of(p, "replace")) {
+                if !(kept || cx.repo.setting_bool("overwrite") || bool_of(p, "replace")) {
                     return Err(Error::Conflict(format!(
                         "{t} is already there with other content; upload with replace, or allow overwrite"
                     )));
@@ -390,7 +430,11 @@ impl Format for Files {
                 _ => {}
             }
         }
-        e.put(&t, Entry::blob(up.sha256, up.size, json!({"mtime": mtime})))?;
+        let mut meta = json!({"mtime": mtime});
+        if let Some(n) = name {
+            meta["name"] = json!(n);
+        }
+        e.put(&t, Entry::blob(up.sha256, up.size, meta))?;
         let to_link = str_of(p, "link");
         if to_link.trim().is_empty() {
             return Ok(format!("added {t}"));
@@ -457,6 +501,110 @@ fn mtime_of(t: &str, p: &Value) -> Result<i64> {
         )));
     }
     Ok(mtime)
+}
+
+/// The download name an upload of `t` gives (`name`), where it is not
+/// the path's own: one file name.
+fn download_name(t: &str, p: &Value) -> Result<Option<String>> {
+    let n = str_of(p, "name").trim();
+    if n.is_empty() || Some(n) == t.rsplit('/').next() {
+        return Ok(None);
+    }
+    if n.contains('/') {
+        return Err(Error::Invalid(format!(
+            "{t}: name {n:?}: a file's name, without /"
+        )));
+    }
+    check_path(n).map_err(|e| Error::Invalid(format!("{t}: name: {e}")))?;
+    Ok(Some(n.to_string()))
+}
+
+/// How many skipped groups a fold's summary names at most.
+const NAMED: usize = 10;
+
+/// Folds the dated files under directory `dir` (the whole tree when
+/// empty): in each directory, the files whose names differ only by
+/// their dates ([`history::undated`]) become the file named without
+/// it, each a version of it, oldest first (by date, then name), the
+/// newest its current file; each keeps its dated name as its download
+/// name. A group whose undated name is taken (a file, a link, a
+/// directory) is left as it is, and the summary says so.
+fn fold_dates(e: &mut Edit, dir: &str) -> Result<String> {
+    let dir = dir.trim().trim_matches('/');
+    if !dir.is_empty() {
+        check_path(dir)?;
+    }
+    type Dated = (String, String, String, Entry);
+    let mut groups: BTreeMap<String, Vec<Dated>> = BTreeMap::new();
+    for (path, entry) in e.walk(dir)? {
+        if !matches!(entry, Entry::Blob { .. }) {
+            continue;
+        }
+        let (parent, name) = match path.rsplit_once('/') {
+            Some((a, b)) => (a, b),
+            None => ("", path.as_str()),
+        };
+        let Some((undated, date)) = history::undated(name) else {
+            continue;
+        };
+        let target = if parent.is_empty() {
+            undated
+        } else {
+            format!("{parent}/{undated}")
+        };
+        if check_path(&target).is_err() {
+            continue;
+        }
+        let name = name.to_string();
+        groups
+            .entry(target)
+            .or_default()
+            .push((date, name, path, entry));
+    }
+    if groups.is_empty() {
+        return Err(Error::NotFound(format!(
+            "no file named with a date (YYYYMMDD) under {}",
+            if dir.is_empty() { "the top" } else { dir }
+        )));
+    }
+    let (mut files, mut folded, mut left) = (0, 0, Vec::new());
+    for (target, mut group) in groups {
+        if e.get(&target)?.is_some() {
+            left.push(target);
+            continue;
+        }
+        group.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let mut newest = None;
+        for (_, name, path, entry) in group {
+            let Entry::Blob { sha256, size, meta } = entry else {
+                continue;
+            };
+            let mut meta = if meta.is_object() { meta } else { json!({}) };
+            meta["name"] = json!(name);
+            let named = Entry::blob(sha256, size, meta);
+            e.add_version(&target, named.clone());
+            e.remove(&path)?;
+            newest = Some(named);
+            files += 1;
+        }
+        if let Some(n) = newest {
+            e.put(&target, n)?;
+            folded += 1;
+        }
+    }
+    let mut out = format!("folded {files} dated file(s) into {folded} file(s) with versions");
+    if !left.is_empty() {
+        let more = left.len().saturating_sub(NAMED);
+        left.truncate(NAMED);
+        out.push_str(&format!(
+            "; left as they were, their undated names taken: {}",
+            left.join(", ")
+        ));
+        if more > 0 {
+            out.push_str(&format!(" and {more} more"));
+        }
+    }
+    Ok(out)
 }
 
 /// Points the link at `path` to `to` (a path of the same tree), or
@@ -576,6 +724,128 @@ mod tests {
         ] {
             assert!(check_path(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn history_settings_and_download_names() {
+        let hosted = Files.settings(Kind::Hosted);
+        let ok = pkgpod_engine::settings::check(
+            &hosted,
+            &json!({"file_history": ["monthly/=12", "status/=1"]}),
+        )
+        .unwrap();
+        Files
+            .check_settings(Kind::Hosted, &ok, &Addresses::default())
+            .unwrap();
+        let bad = pkgpod_engine::settings::check(&hosted, &json!({"file_history": ["monthly/"]}))
+            .unwrap();
+        let e = Files
+            .check_settings(Kind::Hosted, &bad, &Addresses::default())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("file_history"), "{e}");
+        let n = |t: &str, name: &str| download_name(t, &json!({ "name": name }));
+        assert_eq!(n("a/hello.img", "").unwrap(), None);
+        assert_eq!(n("a/hello.img", "hello.img").unwrap(), None);
+        assert_eq!(
+            n("a/hello.img", " hello-20261201.img ").unwrap().as_deref(),
+            Some("hello-20261201.img")
+        );
+        for bad in ["a/b.img", "..", "x\ny", "c\u{7}"] {
+            assert!(n("a/hello.img", bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Dated files of a directory become one file's versions, oldest
+    /// first, the newest current, each named as it was; a group whose
+    /// undated name is taken is left; links and undated files too.
+    #[test]
+    fn history_fold_dates_groups_a_directory_s_dated_files() {
+        let dir = std::env::temp_dir().join(format!("pkgpod-files-{}", pkgpod_base::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(pkgpod_base::db::Db::open(&dir.join("t.db")).unwrap());
+        pkgpod_engine::schema::migrate(&db).unwrap();
+        let objs = pkgpod_engine::Objects::new(db);
+        let blob = |s: &str| {
+            Entry::blob(
+                Digest::of(s.as_bytes()),
+                s.len() as u64,
+                json!({"mtime": 1}),
+            )
+        };
+        let mut e = Edit::new(&objs, pkgpod_engine::tree::empty());
+        for (p, c) in [
+            ("m/hello-20261101.img", "nov"),
+            ("m/hello-20261201.img", "dec"),
+            ("m/hello-20261001.img", "oct"),
+            ("m/hello-20261201.img.sha256", "dec sum"),
+            ("m/taken-20261201.img", "t"),
+            ("m/taken.img", "there"),
+            ("m/plain.img", "p"),
+            ("other/x-20260101.txt", "x"),
+        ] {
+            e.put(p, blob(c)).unwrap();
+        }
+        e.put(
+            "m/link-20261201.img",
+            Entry::Ref {
+                target: "m/plain.img".into(),
+            },
+        )
+        .unwrap();
+        let said = fold_dates(&mut e, "/m/").unwrap();
+        assert_eq!(
+            said,
+            "folded 4 dated file(s) into 2 file(s) with versions; left as they were, their undated names taken: m/taken.img"
+        );
+        let versions: Vec<(String, String)> = e
+            .versions()
+            .to_vec()
+            .into_iter()
+            .map(|(p, en)| match en {
+                Entry::Blob { meta, .. } => (p, meta["name"].as_str().unwrap().to_string()),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            versions,
+            [
+                ("m/hello.img".to_string(), "hello-20261001.img".to_string()),
+                ("m/hello.img".into(), "hello-20261101.img".into()),
+                ("m/hello.img".into(), "hello-20261201.img".into()),
+                (
+                    "m/hello.img.sha256".into(),
+                    "hello-20261201.img.sha256".into()
+                ),
+            ]
+        );
+        match e.get("m/hello.img").unwrap() {
+            Some(Entry::Blob { sha256, meta, .. }) => {
+                assert_eq!(sha256, Digest::of(b"dec"));
+                assert_eq!(meta, json!({"mtime": 1, "name": "hello-20261201.img"}));
+            }
+            x => panic!("{x:?}"),
+        }
+        for gone in [
+            "m/hello-20261101.img",
+            "m/hello-20261201.img",
+            "m/hello-20261201.img.sha256",
+        ] {
+            assert_eq!(e.get(gone).unwrap(), None, "{gone}");
+        }
+        for kept in [
+            "m/taken-20261201.img",
+            "m/taken.img",
+            "m/plain.img",
+            "m/link-20261201.img",
+            "other/x-20260101.txt",
+        ] {
+            assert!(e.get(kept).unwrap().is_some(), "{kept}");
+        }
+        assert!(fold_dates(&mut e, "m/none").is_err());
+        drop(e);
+        drop(objs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

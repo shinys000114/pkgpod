@@ -529,6 +529,31 @@ fn query(pairs: &[String]) -> Result<String, CliError> {
     Ok(q.join("&"))
 }
 
+/// The download name an upload of file `fname` gives where the CLI
+/// says it: into a files repository (`repo`, as the API shows it), to a
+/// path (`path=`, not a directory) whose name is not the file's, unless
+/// `name=` is given.
+fn download_name(repo: &Value, params: &[String], fname: &str) -> Option<String> {
+    if repo["format"] != "files" || fname.is_empty() {
+        return None;
+    }
+    let get = |k: &str| {
+        params
+            .iter()
+            .rev()
+            .find_map(|p| p.split_once('=').filter(|(a, _)| *a == k).map(|x| x.1))
+    };
+    if get("name").is_some() {
+        return None;
+    }
+    let path = get("path")?.trim();
+    if path.ends_with('/') {
+        return None;
+    }
+    let target = path.rsplit('/').next().unwrap_or(path);
+    (!target.is_empty() && target != fname).then(|| fname.to_string())
+}
+
 fn when(t: Option<i64>) -> String {
     t.and_then(|t| jiff::Timestamp::from_second(t).ok())
         .map(|t| {
@@ -856,7 +881,7 @@ pub fn run(
                     }
                 }
             }
-            c.may_upload(&repo)?;
+            let info = c.may_upload(&repo)?;
             if !parts.is_empty() || files.len() > 1 {
                 files.extend(parts);
                 let v = c.upload_many(&repo, &q, &files)?;
@@ -873,7 +898,14 @@ pub fn run(
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
                 let sep = if q.is_empty() { "" } else { "&" };
-                let v = c.upload(&repo, &format!("{q}{sep}filename={}", enc(&fname)), &f)?;
+                let mut q = format!("{q}{sep}filename={}", enc(&fname));
+                // Into a files repository's path of another name: the
+                // file's own name is its download name (and an address
+                // of it, its dated name kept).
+                if let Some(n) = download_name(&info, &params, &fname) {
+                    q.push_str(&format!("&name={}", enc(&n)));
+                }
+                let v = c.upload(&repo, &q, &f)?;
                 x.print(&v, |v| {
                     for r in v.as_array().into_iter().flatten() {
                         show_outcome(r);
@@ -919,6 +951,42 @@ pub fn run(
                     });
                 }
                 table(rows);
+            });
+        }
+        Cmd::History { repo, path } => {
+            let v = c.get(&format!(
+                "/api/v1/repos/{}/history?path={}",
+                enc(&repo),
+                enc(&path)
+            ))?;
+            x.print(&v, |v| {
+                let mut rows = vec![vec![
+                    "VERSION".into(),
+                    "DATE".into(),
+                    "NAME".into(),
+                    "SIZE".into(),
+                    "ADDED".into(),
+                    "SHA256".into(),
+                ]];
+                for e in v["versions"].as_array().into_iter().flatten() {
+                    let mut seq = s(&e["seq"]);
+                    if e["current"] == true {
+                        seq.push_str(" *");
+                    }
+                    rows.push(vec![
+                        seq,
+                        s(&e["date"]),
+                        s(&e["name"]),
+                        s(&e["size"]),
+                        when(e["added"].as_i64()),
+                        s(&e["sha256"]),
+                    ]);
+                }
+                if rows.len() == 1 {
+                    println!("{}: no versions kept", s(&v["path"]));
+                } else {
+                    table(rows);
+                }
             });
         }
         Cmd::Versions { repo } => {
@@ -2915,5 +2983,29 @@ mod tests {
         ] {
             assert_eq!(server_audience(url), aud, "{url}");
         }
+    }
+
+    /// An upload into a files repository's path of another name gives
+    /// the file's own name as its download name; to a directory, under
+    /// its own name, with a name given, or into another format, none.
+    #[test]
+    fn history_upload_names_the_file_by_its_own_name() {
+        let files = json!({"format": "files"});
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let f = "hello-20261201.img";
+        assert_eq!(
+            download_name(&files, &p(&["path=m/hello.img"]), f).as_deref(),
+            Some(f)
+        );
+        for params in [
+            p(&["path=m/"]),
+            p(&["path=m/hello-20261201.img"]),
+            p(&["path=m/hello.img", "name=other.img"]),
+            p(&[]),
+        ] {
+            assert_eq!(download_name(&files, &params, f), None, "{params:?}");
+        }
+        let deb = json!({"format": "deb"});
+        assert_eq!(download_name(&deb, &p(&["path=m/hello.img"]), f), None);
     }
 }

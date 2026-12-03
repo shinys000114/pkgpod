@@ -568,6 +568,41 @@ fn schemas() -> Value {
             ),
         ),
         (
+            "FileVersion",
+            object(
+                "A version of a file (a path a file_history rule matches).",
+                vec![
+                    (
+                        "seq",
+                        text_int(
+                            "Its number among the path's versions (1, 2, ...); <path>?version=<seq> serves it.",
+                        ),
+                    ),
+                    ("path", string()),
+                    (
+                        "name",
+                        text(
+                            "Its download name (Content-Disposition), an address of it in its directory.",
+                        ),
+                    ),
+                    (
+                        "date",
+                        text(
+                            "YYYYMMDD: the date in its name, else of when it came in; <path>?version=<date> serves it.",
+                        ),
+                    ),
+                    ("sha256", string()),
+                    ("size", integer()),
+                    ("added", text_int("When it came in, unix seconds.")),
+                    ("meta", any("The entry's metadata (mtime, name).")),
+                    ("current", text_bool("Whether it is the path's file now.")),
+                ],
+                &[
+                    "seq", "path", "name", "date", "sha256", "size", "added", "meta", "current",
+                ],
+            ),
+        ),
+        (
             "Package",
             object(
                 "A catalog row.",
@@ -1980,6 +2015,9 @@ fn ops() -> Vec<Op> {
             .query("version", string(), "Number or label; default: the current version.")
             .query("served", string(), "The served tree instead of the state tree (1 or true).")
             .reply(200, "The directory's entries, directories first.", sref("Tree")),
+        op("get", "/api/v1/repos/{repo}/history", "history", "The versions of a file of a hosted files repository, newest first (its path's file_history rule keeps them); a removed file's too, none current, while they are kept.")
+            .query_required("path", "The file.")
+            .reply(200, "Its versions; empty for a file that keeps none.", object("", vec![("path", string()), ("versions", array(sref("FileVersion")))], &["path", "versions"])),
         op("get", "/api/v1/repos/{repo}/packages", "packages", "Packages of the current version ?q=; the header x-pkgpod-more: true says there were more than the limit.")
             .query("q", string(), "Name to look for; empty: all.")
             .query("limit", integer(), "At most this many (default 500, at most 5000).")

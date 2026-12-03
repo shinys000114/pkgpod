@@ -716,6 +716,8 @@ pub struct Edit<'a> {
     objs: &'a Objects,
     root: Dir,
     changed: bool,
+    /// Versions of files named ([`Edit::add_version`]).
+    versions: Vec<(String, Entry)>,
 }
 
 impl<'a> Edit<'a> {
@@ -724,7 +726,27 @@ impl<'a> Edit<'a> {
             objs,
             root: Dir::clean(root),
             changed: false,
+            versions: Vec::new(),
         }
+    }
+
+    /// Keeps `entry` (a file) as a version of the file at `path` that is
+    /// not its current one, as the change is committed
+    /// ([`crate::history`]): after what the path held, before what the
+    /// change puts there, in the order named.
+    pub fn add_version(&mut self, path: &str, entry: Entry) {
+        self.versions
+            .push((path.trim_matches('/').to_string(), entry));
+    }
+
+    /// The versions [`Edit::add_version`] named, in order.
+    pub fn versions(&self) -> &[(String, Entry)] {
+        &self.versions
+    }
+
+    /// The versions [`Edit::add_version`] named, taken.
+    pub(crate) fn take_versions(&mut self) -> Vec<(String, Entry)> {
+        std::mem::take(&mut self.versions)
     }
 
     pub fn objects(&self) -> &'a Objects {

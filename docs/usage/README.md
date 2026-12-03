@@ -1475,6 +1475,7 @@ wrong with the server, each finding with the command that fixes it
 | `op <repo> <op> key=value ...` | A format operation (lists comma-separated); shows the plan first. |
 | `rm <repo> <paths>...` | Remove paths of the state tree (as `ls` shows them). |
 | `ls <repo> [path]` | A directory (`-v` a version, `--served` the client tree). |
+| `history <repo> <path>` | The versions a files repository keeps of a file ([File versions](files.md#file-versions)). |
 | `versions`, `diff`, `label`, `labels`, `unlabel`, `rollback` | History (see above); `label --protect`, `--unprotect` (repository admins). |
 | `promote <from> <to> <paths>...` | Copy paths of one repository into another of the same format (`-v` a version); from a deb mirror, packages of one dist (`--dist`). |
 | `search <query> [-r repo]` | Packages by name. |

@@ -70,6 +70,8 @@ pub struct RepoReport {
     pub cache_rows: u64,
     /// Cache rows left out: their blob was nowhere.
     pub cache_skipped: u64,
+    /// Versions of its files taken in.
+    pub history: u64,
     /// Whether its tree is the one exported (the same root).
     pub same_root: Option<bool>,
 }
@@ -887,6 +889,12 @@ fn import_repo(
                     added.len()
                 ));
             }
+            out.history = file_history(app, name, &dir.join("history.jsonl"), |d, size, p| {
+                if seen.insert(*d) {
+                    place(&store, sources, d, Some(size), p, &mut out)?;
+                }
+                Ok(())
+            })?;
             let now = app.engine.repo(name)?;
             if let (Some(v), Some(root)) = (
                 app.engine.current(&now)?,
@@ -974,6 +982,52 @@ fn import_repo(
     }
     held_names(app, &info, &dir.join("names.jsonl"))?;
     Ok(out)
+}
+
+/// Takes in the versions of files repository `name` keeps, the lines of
+/// `p` (none if it is not there), in place of those its tree's commit
+/// made; `place` puts each blob in its storage first. How many.
+fn file_history(
+    app: &App,
+    name: &str,
+    p: &Path,
+    mut place: impl FnMut(&Digest, u64, &str) -> Result<()>,
+) -> Result<u64> {
+    let mut rows = Vec::new();
+    for l in read_lines(p)? {
+        let l = Value::Object(l);
+        let bad_line = || bad(p, format!("a line without its path, number or sha256: {l}"));
+        let path = l.get("path").and_then(Value::as_str).ok_or_else(bad_line)?;
+        let seq = l.get("seq").and_then(Value::as_i64).ok_or_else(bad_line)?;
+        let sha256: Digest = l
+            .get("sha256")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(bad_line)?;
+        let size = l.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let meta = l.get("meta").cloned().unwrap_or(Value::Null);
+        let added = l.get("added").and_then(Value::as_i64).unwrap_or(0);
+        let fname = match l.get("name").and_then(Value::as_str) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => pkgpod_engine::history::name_of(path, &meta),
+        };
+        place(&sha256, size, path)?;
+        rows.push(pkgpod_engine::FileVersion {
+            seq,
+            path: path.to_string(),
+            name: fname,
+            date: String::new(),
+            sha256,
+            size,
+            added,
+            meta,
+            current: false,
+        });
+    }
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    Ok(app.engine.restore_history(name, &rows)? as u64)
 }
 
 /// Takes in the names repository `r` has held, the lines of `p` (none
@@ -2137,6 +2191,81 @@ mod tests {
         let now = rows(&bare, "py");
         assert_eq!(named(&now), [pair("hello-world", "")]);
         assert!(now[0].1 > was[0][1].1, "{now:?} {was:?}");
+    }
+
+    /// The versions of files a files repository keeps go with its dump
+    /// (`history.jsonl`) and their blobs with them, which no version of
+    /// the repository names any more (retention took those): a file's
+    /// and a removed file's come back as they were, numbers, names and
+    /// times, and are served from the new store.
+    #[test]
+    fn history_a_dump_carries_the_versions_of_files() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        let n = NewRepo {
+            name: "storage".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({"keep_versions": 0, "keep_days": 0, "file_history": ["monthly/=0"]}),
+        };
+        let r = old.engine.create_repo(n, "test").unwrap();
+        let up = |path: &str, body: &str, name: &str| {
+            let (sha256, size) = r.store().put_bytes(body.as_bytes()).unwrap();
+            let up = pkgpod_engine::Upload {
+                sha256,
+                size,
+                filename: None,
+            };
+            let p = json!({"path": path, "name": name, "mtime": 1_700_000_000});
+            old.engine.upload(&r, &up, &p, "test").unwrap();
+        };
+        for m in ["10", "11", "12"] {
+            up(
+                "monthly/hello.img",
+                &format!("hello {m}"),
+                &format!("hello-2026{m}01.img"),
+            );
+        }
+        up("monthly/gone.img", "gone 1", "");
+        up("monthly/gone.img", "gone 2", "");
+        let p = old
+            .engine
+            .plan_remove("storage", &["monthly/gone.img".into()], "test")
+            .unwrap();
+        old.engine.apply(&p, "test").unwrap();
+        old.engine.gc(std::time::Duration::ZERO, false).unwrap();
+        assert_eq!(old.engine.versions("storage").unwrap().len(), 1);
+        let was = old.engine.history_rows("storage").unwrap();
+        assert_eq!(was.len(), 5);
+        assert!(
+            was.iter()
+                .any(|v| v.current && v.name == "hello-20261201.img")
+        );
+
+        let dump = d.path().join("dump");
+        let opt = ExportOptions {
+            blobs: Blobs::Copy,
+            ..all()
+        };
+        let rep = export(&old, &dump, opt, &mut |_| {}).unwrap();
+        assert_eq!(rep.history, 5);
+        assert!(rep.missing.is_empty(), "{:?}", rep.missing);
+        assert_eq!(json_file(&dump.join("DUMP.json"))["counts"]["history"], 5);
+        let l = lines(&dump.join("repos/storage/history.jsonl"));
+        assert_eq!(l[0]["path"], "monthly/gone.img");
+        assert_eq!(l[4]["name"], "hello-20261201.img");
+        assert_eq!(l[4]["meta"]["mtime"], 1_700_000_000);
+
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &dump, &ImportOptions::default(), &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.repos[0].history, 5);
+        assert_eq!(new.engine.history_rows("storage").unwrap(), was);
+        let store = new.engine.repo("storage").unwrap().store();
+        for v in &was {
+            assert!(store.has(&v.sha256), "{}: {}", v.path, v.seq);
+        }
     }
 
     /// A line of names.jsonl without a name or its time leaves its

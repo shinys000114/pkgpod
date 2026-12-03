@@ -1123,3 +1123,307 @@ fn errors_a_write_that_changes_nothing_writes_no_audit_row() {
     upload_text(&s, "acme", "docs/other.txt", "hello, again");
     assert_eq!(audited_rows(&s, "acme", "upload").len(), 2);
 }
+
+fn sha(s: &str) -> String {
+    pkgpod_base::Digest::of(s.as_bytes()).hex()
+}
+
+/// A GET (or another method) of `url` with headers `h`: its status, its
+/// headers and its body.
+fn fetch(
+    method: reqwest::Method,
+    url: &str,
+    h: &[(&str, &str)],
+) -> (u16, reqwest::header::HeaderMap, String) {
+    let mut r = reqwest::blocking::Client::new().request(method, url);
+    for (k, v) in h {
+        r = r.header(*k, *v);
+    }
+    let r = r.send().unwrap();
+    let (st, hs) = (r.status().as_u16(), r.headers().clone());
+    (st, hs, r.text().unwrap_or_default())
+}
+
+fn disposition(h: &reqwest::header::HeaderMap) -> String {
+    h.get("content-disposition")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default()
+}
+
+/// A path a file_history rule matches keeps its files' versions: an
+/// upload replaces the file without replace, the CLI gives the file's
+/// own (dated) name as its download name, and each version is served by
+/// its number, a date and its name in the directory, with ranges,
+/// conditions and HEAD as any file, and Content-Disposition; sums are
+/// made where no file is; the listing links the versions' page; the
+/// oldest beyond the rule's count go, the rest stay through retention
+/// and garbage collection, and through the file's removal. A path no
+/// rule matches still needs replace.
+#[test]
+fn history_uploads_keep_versions_served_by_number_date_and_name() {
+    let s = Server::start();
+    s.add_repo(
+        "storage files visibility=public keep_versions=0 keep_days=0 file_history=monthly/=3,status/=1",
+    );
+    let dir = s.dir.path().join("up");
+    std::fs::create_dir_all(&dir).unwrap();
+    let months = ["20261001", "20261101", "20261201", "20270101"];
+    for m in months {
+        let f = dir.join(format!("hello-{m}.img.xz"));
+        std::fs::write(&f, format!("image {m}")).unwrap();
+        s.cli(&[
+            "upload",
+            "storage",
+            f.to_str().unwrap(),
+            "-s",
+            "path=monthly/acme/hello.img.xz",
+        ])
+        .unwrap();
+    }
+    let base = s.url("/storage/monthly/acme/");
+    let at = |p: &str| format!("{base}{p}");
+    let get = |p: &str| fetch(reqwest::Method::GET, &at(p), &[]);
+    let named = |m: &str| format!("hello-{m}.img.xz");
+    let attach = |m: &str| {
+        let n = named(m);
+        format!("attachment; filename=\"{n}\"; filename*=UTF-8''{n}")
+    };
+
+    // The current file, by its download name.
+    let (st, h, body) = get("hello.img.xz");
+    assert_eq!((st, body.as_str()), (200, "image 20270101"));
+    assert_eq!(disposition(&h), attach("20270101"));
+    // A version by its number, its name's date, its name: the oldest
+    // went (3 kept, the current one counted).
+    for (p, m) in [
+        ("hello.img.xz?version=2", "20261101"),
+        ("hello.img.xz?version=20261201", "20261201"),
+        ("hello-20261101.img.xz", "20261101"),
+        ("hello-20270101.img.xz", "20270101"),
+    ] {
+        let (st, h, body) = get(p);
+        assert_eq!((st, body), (200, format!("image {m}")), "{p}");
+        assert_eq!(disposition(&h), attach(m), "{p}");
+        assert_eq!(
+            h["etag"],
+            format!("\"{}\"", sha(&format!("image {m}"))),
+            "{p}"
+        );
+    }
+    for gone in [
+        "hello.img.xz?version=1",
+        "hello.img.xz?version=20261001",
+        "hello-20261001.img.xz",
+        "hello.img.xz?version=x",
+    ] {
+        assert!(matches!(get(gone).0, 404 | 400), "{gone}");
+    }
+    // Ranges, conditions and HEAD as for a file.
+    let v2 = at("hello.img.xz?version=2");
+    let (st, _, body) = fetch(reqwest::Method::GET, &v2, &[("range", "bytes=6-")]);
+    assert_eq!((st, body.as_str()), (206, "20261101"));
+    let etag = format!("\"{}\"", sha("image 20261101"));
+    let (st, _, _) = fetch(reqwest::Method::GET, &v2, &[("if-none-match", &etag)]);
+    assert_eq!(st, 304);
+    let (st, h, body) = fetch(reqwest::Method::HEAD, &v2, &[]);
+    assert_eq!((st, body.as_str()), (200, ""));
+    assert_eq!(h["content-length"], "14");
+
+    // Sums where no file is: the current one's, a version's, by its
+    // address too; a directory's.
+    let line = |m: &str, n: &str| format!("{}  {n}\n", sha(&format!("image {m}")));
+    assert_eq!(
+        get("hello.img.xz.sha256").2,
+        line("20270101", &named("20270101"))
+    );
+    assert_eq!(
+        get("hello.img.xz.sha256?version=3").2,
+        line("20261201", &named("20261201"))
+    );
+    assert_eq!(
+        get("hello-20261101.img.xz.sha256").2,
+        line("20261101", &named("20261101"))
+    );
+    assert_eq!(get("SHA256SUMS").2, line("20270101", "hello.img.xz"));
+    assert_eq!(get("nothing.sha256").0, 404);
+
+    // The listing links the versions' page.
+    let (_, _, list) = get("");
+    assert!(
+        list.contains("href=\"hello.img.xz?versions\">3 versions</a>"),
+        "{list}"
+    );
+    let (st, _, page) = get("hello.img.xz?versions");
+    assert_eq!(st, 200);
+    for m in ["20261101", "20261201", "20270101"] {
+        assert!(page.contains(&named(m)), "{m}: {page}");
+    }
+    assert!(
+        page.contains("(current)") && page.contains("?version=2"),
+        "{page}"
+    );
+
+    // The API and the CLI: newest first, the current one marked.
+    let h = s.json(&["history", "storage", "monthly/acme/hello.img.xz"]);
+    let seqs: Vec<(i64, bool, String)> = h["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["seq"].as_i64().unwrap(),
+                v["current"].as_bool().unwrap(),
+                v["date"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seqs,
+        [
+            (4, true, "20270101".to_string()),
+            (3, false, "20261201".into()),
+            (2, false, "20261101".into())
+        ]
+    );
+    let out = s
+        .cli(&["history", "storage", "monthly/acme/hello.img.xz"])
+        .unwrap();
+    assert!(
+        out.contains("4 *") && out.contains(&named("20261101")),
+        "{out}"
+    );
+    assert!(s.cli(&["history", "storage", "monthly/none"]).is_err());
+
+    // A path of status/ keeps one: replaced freely, nothing kept; one
+    // no rule matches needs replace.
+    let tok = s.mktoken("ci --repos storage --write");
+    let put = |p: &str, b: &str| put_with(&s.url(&format!("/storage/{p}")), ("token", &tok), b);
+    assert_eq!(put("status/now.json", "1").0, 201);
+    assert_eq!(put("status/now.json", "2").0, 201);
+    let h = s.json(&["history", "storage", "status/now.json"]);
+    assert_eq!(h["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(put("other/x.txt", "1").0, 201);
+    assert_eq!(put("other/x.txt", "2").0, 409);
+    // A name given on a PUT.
+    let (st, body) = put("status/named.txt?name=named-20261201.txt", "n");
+    assert_eq!(st, 201, "{body}");
+    let (_, h, _) = fetch(
+        reqwest::Method::GET,
+        &s.url("/storage/status/named.txt"),
+        &[],
+    );
+    assert!(disposition(&h).contains("named-20261201.txt"), "{h:?}");
+
+    // Retention keeps the current version only; garbage collection
+    // leaves the versions' blobs.
+    s.cli(&["gc", "--grace-hours", "0"]).unwrap();
+    assert_eq!(
+        s.json(&["versions", "storage"]).as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(get("hello.img.xz?version=2").2, "image 20261101");
+
+    // Removed, the file keeps its versions, listed by the API (none
+    // current), not in the directory.
+    s.cli(&["rm", "storage", "monthly/acme/hello.img.xz", "-y"])
+        .unwrap();
+    assert_eq!(get("hello.img.xz").0, 404);
+    assert_eq!(get("hello.img.xz?version=4").2, "image 20270101");
+    assert_eq!(get("hello-20261201.img.xz").2, "image 20261201");
+    let h = s.json(&["history", "storage", "monthly/acme/hello.img.xz"]);
+    let v = h["versions"].as_array().unwrap();
+    assert_eq!(v.len(), 3);
+    assert!(v.iter().all(|v| v["current"] == false), "{h}");
+    assert!(!get("").2.contains("hello"));
+}
+
+/// fold-dates turns an imported tree of dated files into versions: each
+/// directory's files that differ only by a date become the file named
+/// without it, newest current; their dated addresses still answer what
+/// they did (a dated .sha256 too), and later uploads to the undated
+/// path go on numbering them.
+#[test]
+fn history_fold_dates_turns_dated_files_into_versions() {
+    let s = Server::start();
+    // A rule already there: the dated files keep no versions of their
+    // own once folded.
+    s.add_repo("storage files visibility=public file_history=m/=0");
+    let tok = s.mktoken("ci --repos storage --write");
+    let put = |p: &str, b: &str| {
+        let (st, body) = put_with(&s.url(&format!("/storage/{p}")), ("token", &tok), b);
+        assert_eq!(st, 201, "{p}: {body}");
+    };
+    for m in ["20261001", "20261101", "20261201"] {
+        put(&format!("m/acme/hello-{m}.img"), &format!("image {m}"));
+        put(&format!("m/acme/hello-{m}.img.sha256"), &format!("sum {m}"));
+    }
+    put("m/acme/readme.txt", "plain");
+    let out = s
+        .cli(&["op", "storage", "fold-dates", "path=m", "-y"])
+        .unwrap();
+    assert!(
+        out.contains("folded 6 dated file(s) into 2 file(s) with versions"),
+        "{out}"
+    );
+    let get = |p: &str| {
+        fetch(
+            reqwest::Method::GET,
+            &s.url(&format!("/storage/m/acme/{p}")),
+            &[],
+        )
+    };
+    let (st, h, body) = get("hello.img");
+    assert_eq!((st, body.as_str()), (200, "image 20261201"));
+    assert!(
+        disposition(&h).contains("filename=\"hello-20261201.img\""),
+        "{h:?}"
+    );
+    for m in ["20261001", "20261101", "20261201"] {
+        assert_eq!(get(&format!("hello-{m}.img")).2, format!("image {m}"));
+        assert_eq!(get(&format!("hello-{m}.img.sha256")).2, format!("sum {m}"));
+    }
+    assert_eq!(get("hello.img.sha256").2, "sum 20261201");
+    assert_eq!(get("readme.txt").2, "plain");
+    let list = get("").2;
+    assert!(!list.contains("hello-2026"), "{list}");
+    assert!(list.contains("3 versions"), "{list}");
+    // Nothing more to fold, nor a version left at a dated path.
+    assert!(s.cli(&["op", "storage", "fold-dates", "-y"]).is_err());
+    for p in [
+        "m/acme/hello-20261101.img",
+        "m/acme/hello-20261101.img.sha256",
+    ] {
+        let e = s.cli(&["history", "storage", p]).unwrap_err();
+        assert!(e.contains("nor versions of it"), "{p}: {e}");
+    }
+
+    // The next month goes to the undated path.
+    let f = s.dir.path().join("hello-20270101.img");
+    std::fs::write(&f, "image 20270101").unwrap();
+    s.cli(&[
+        "upload",
+        "storage",
+        f.to_str().unwrap(),
+        "-s",
+        "path=m/acme/hello.img",
+    ])
+    .unwrap();
+    let h = s.json(&["history", "storage", "m/acme/hello.img"]);
+    let names: Vec<&str> = h["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "hello-20270101.img",
+            "hello-20261201.img",
+            "hello-20261101.img",
+            "hello-20261001.img"
+        ]
+    );
+    assert_eq!(get("hello-20261001.img").2, "image 20261001");
+    assert_eq!(get("hello.img?version=4").2, "image 20270101");
+}

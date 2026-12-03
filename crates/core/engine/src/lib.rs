@@ -11,6 +11,7 @@ pub mod cache;
 pub mod check;
 pub mod format;
 pub mod group;
+pub mod history;
 pub mod schema;
 pub mod secrets;
 pub mod settings;
@@ -26,6 +27,7 @@ pub use engine::{CatalogRow, Engine, Found, NewRepo, Outcome, Plan, Trust, Versi
 pub use format::{Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload};
 pub use gc::{GRACE, GcReport, MAX_GRACE};
 pub use group::{Leave, Left, Listed, Via, read_members};
+pub use history::FileVersion;
 pub use storage::{Disk, DiskState, MARK, Storage, problem as storage_problem};
 pub use tree::{Change, Edit, Entry, Objects};
 

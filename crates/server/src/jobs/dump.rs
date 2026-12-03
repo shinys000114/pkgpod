@@ -7,8 +7,8 @@
 //! Rows are written by name, not by id: the server's people, rights,
 //! pages, settings and listeners, its signing keys' files, each hosted
 //! repository's current state tree (a line per entry, with when its
-//! catalog row came in), each proxy's cache rows, the names each
-//! repository has held. Not in a dump, on purpose: sessions, jobs and
+//! catalog row came in) and the versions of its files it keeps, each
+//! proxy's cache rows, the names each repository has held. Not in a dump, on purpose: sessions, jobs and
 //! their logs, formats' state of their repositories (as OCI's uploads),
 //! webhook deliveries, publish tokens, proxies' upstream secrets (given
 //! again after an import), versions before the current one and the
@@ -45,6 +45,9 @@
 //! repos/<name>/names.jsonl  the names it has held, when any: name (its
 //!                           format's key), first (when), origin (a
 //!                           group's: the member that held it)
+//! repos/<name>/history.jsonl the versions of its files it keeps, when
+//!                           any (a files repository's): path, seq,
+//!                           sha256, size, added, name, meta
 //! downloads.jsonl           with --downloads
 //! audit.jsonl               with --audit (kept, not imported): each row
 //!                           with its kind, repository id and hash
@@ -124,6 +127,8 @@ pub struct ExportReport {
     pub cache_rows: u64,
     /// Names the repositories have held.
     pub names: u64,
+    /// Versions of files the repositories keep.
+    pub history: u64,
     /// Blobs named (once per storage), and their bytes.
     pub blobs: u64,
     pub bytes: u64,
@@ -326,6 +331,7 @@ pub const CARRIED: &[&str] = &[
     "catalog",
     "cache",
     "names",
+    "file_history",
 ];
 pub const LEFT_OUT: &[&str] = &[
     "schema",
@@ -773,11 +779,43 @@ pub fn export(
         if let Some(l) = l {
             rep.names += l.finish()?;
         }
+        // The versions of its files it keeps, whose blobs no version of
+        // it may name: written when it keeps any.
+        let mut l: Option<Lines> = None;
+        each(
+            &c,
+            "SELECT path, seq, sha256, size, added, name, meta FROM file_history
+             WHERE repo = ?1 ORDER BY path, seq",
+            [r.id],
+            &mut |mut m| {
+                let path = m["path"].as_str().unwrap_or_default().to_string();
+                if let Some(d) = m
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<Digest>().ok())
+                {
+                    need(d, m.get("size").and_then(Value::as_u64), &path);
+                }
+                // Its metadata as JSON, not as the text it is kept in.
+                if let Some(Value::String(t)) = m.get("meta") {
+                    let v = serde_json::from_str(t).unwrap_or(Value::Null);
+                    m.insert("meta".into(), v);
+                }
+                let l = match &mut l {
+                    Some(l) => l,
+                    None => l.insert(Lines::create(dir.join("history.jsonl"))?),
+                };
+                l.push(&m)
+            },
+        )?;
+        if let Some(l) = l {
+            rep.history += l.finish()?;
+        }
         rep.repos += 1;
     }
     log(&format!(
-        "{} repositories written ({} tree entries, {} cache rows, {} names held)",
-        rep.repos, rep.entries, rep.cache_rows, rep.names
+        "{} repositories written ({} tree entries, {} cache rows, {} names held, {} file versions)",
+        rep.repos, rep.entries, rep.cache_rows, rep.names, rep.history
     ));
     drop(c);
     drop(objs);
@@ -874,6 +912,7 @@ pub fn export(
                 "entries": rep.entries,
                 "cache_rows": rep.cache_rows,
                 "names": rep.names,
+                "history": rep.history,
                 "blobs": rep.blobs,
                 "bytes": rep.bytes,
             },

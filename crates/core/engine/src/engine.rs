@@ -116,6 +116,10 @@ pub struct Plan {
     /// same name (which may get the same id).
     #[serde(skip)]
     pub(crate) origin: (i64, i64, String),
+    /// Versions of files it names ([`Edit::add_version`]), written as it
+    /// is committed.
+    #[serde(skip)]
+    pub(crate) versions: Vec<(String, Entry)>,
 }
 
 /// What an applied change did.
@@ -531,6 +535,7 @@ impl Engine {
                     "repository created",
                     actor,
                     true,
+                    &[],
                 )
                 .map(|_| ()),
         };
@@ -787,6 +792,7 @@ impl Engine {
     /// Writes a version with state `root` if the repository is still at
     /// `base` (a version number). Same root as now: nothing, unless
     /// `force` (which republishes).
+    #[allow(clippy::too_many_arguments)]
     fn commit(
         &self,
         r: &RepoInfo,
@@ -795,6 +801,7 @@ impl Engine {
         summary: &str,
         actor: &str,
         force: bool,
+        versions: &[(String, Entry)],
     ) -> Result<Option<Version>> {
         if !r.kind.versioned() {
             return Err(Error::Invalid(format!(
@@ -807,7 +814,7 @@ impl Engine {
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
-        let v = self.commit_locked(r, base, root, summary, actor, force, None, None)?;
+        let v = self.commit_locked(r, base, root, summary, actor, force, None, None, versions)?;
         drop(g);
         if v.is_some() {
             self.bump();
@@ -820,7 +827,8 @@ impl Engine {
     /// write through a group to its deploy member, guarded
     /// ([`group::Via`]): read with the lock held, checked in the
     /// transaction that writes the version. `provenance` is written
-    /// with the version ([`Version::provenance`]).
+    /// with the version ([`Version::provenance`]), and the versions of
+    /// files it makes ([`crate::history`]), `versions` those it names.
     #[allow(clippy::too_many_arguments)]
     fn commit_locked(
         &self,
@@ -832,6 +840,7 @@ impl Engine {
         force: bool,
         via: Option<&group::Via>,
         provenance: Option<&Value>,
+        versions: &[(String, Entry)],
     ) -> Result<Option<Version>> {
         // Re-read under the lock.
         let r = &{
@@ -944,6 +953,9 @@ impl Engine {
                 "UPDATE repos SET current = ?1 WHERE id = ?2",
                 params![id, r.id],
             )?;
+            // Before the catalog rows go: a file kept as a version came
+            // in when its row says.
+            crate::history::record(tx, r, &changes, versions, created)?;
             let mut del = tx.prepare_cached("DELETE FROM catalog WHERE repo = ?1 AND path = ?2")?;
             let mut ins = tx.prepare_cached(
                 "INSERT OR REPLACE INTO catalog (repo, path, name, version, extra, sha256, size, added)
@@ -1021,6 +1033,7 @@ impl Engine {
             },
             &mut edit,
         )?;
+        let versions = edit.take_versions();
         let new = edit.finish()?;
         let changes = self.objects.diff(&root, &new)?;
         let warnings = dangling(&self.objects, &root, &new, &changes)?;
@@ -1032,6 +1045,7 @@ impl Engine {
             changes,
             warnings,
             origin: origin(r),
+            versions,
         })
     }
 
@@ -1070,7 +1084,15 @@ impl Engine {
                 plan.repo
             )));
         }
-        let v = self.commit(&r, plan.base, plan.root, &plan.summary, actor, false)?;
+        let v = self.commit(
+            &r,
+            plan.base,
+            plan.root,
+            &plan.summary,
+            actor,
+            false,
+            &plan.versions,
+        )?;
         Ok(Outcome {
             version: v,
             summary: plan.summary.clone(),
@@ -1123,7 +1145,17 @@ impl Engine {
         // version, the changes queued before this one made.
         let r = &self.still(r)?;
         let p = self.preview_of(r, actor, f)?;
-        let v = self.commit_locked(r, p.base, p.root, &p.summary, actor, false, via, provenance)?;
+        let v = self.commit_locked(
+            r,
+            p.base,
+            p.root,
+            &p.summary,
+            actor,
+            false,
+            via,
+            provenance,
+            &p.versions,
+        )?;
         drop(g);
         if v.is_some() {
             self.bump();
@@ -1165,6 +1197,7 @@ impl Engine {
                 changes: out.changes.clone(),
                 warnings: out.warnings.clone(),
                 origin: origin(&r),
+                versions: Vec::new(),
             };
             return Ok((plan, Some(out)));
         }
@@ -1241,7 +1274,7 @@ impl Engine {
         let mut tries = 0;
         loop {
             let (base, root) = self.current_root(&r)?;
-            let res = self.commit(&r, base, root, "republished", actor, true);
+            let res = self.commit(&r, base, root, "republished", actor, true, &[]);
             if !matches!(res, Err(Error::Conflict(_))) || tries == 3 {
                 return res;
             }
@@ -1739,6 +1772,8 @@ impl Engine {
 
     /// Deletes versions retention does not keep: not current, not
     /// labelled, beyond `keep_versions` and older than `keep_days`.
+    /// The versions of its files beyond what their rules keep go too
+    /// ([`crate::history`]), not counted.
     pub fn prune(&self, r: &RepoInfo) -> Result<usize> {
         let (keep, before) = retention(r);
         let n = self.db.write(|tx| {
@@ -1747,6 +1782,7 @@ impl Engine {
                 params![r.id, before, keep],
             )
         })?;
+        self.prune_history(r)?;
         Ok(n)
     }
 

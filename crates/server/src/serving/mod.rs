@@ -25,6 +25,7 @@
 pub mod badge;
 pub(crate) mod fallback;
 pub mod group;
+pub(crate) mod history;
 pub mod hosts;
 pub mod proxy;
 pub mod stats;
@@ -1361,6 +1362,11 @@ async fn get(
         return r;
     }
     let rel_s = rel.join("/");
+    // A file's versions, asked for by the query (a files repository's).
+    let files = history::applies(app, &s.repo);
+    if files && let Some(ask) = history::asks(&query) {
+        return history::asked(app, &s.repo, &rel_s, ask, req).await;
+    }
     let followed = if plain {
         resolve_links(app.engine.objects(), &version.served(), &rel_s)
     } else {
@@ -1373,6 +1379,10 @@ async fn get(
                 Some(e) => e,
                 None => return status(StatusCode::NOT_FOUND),
             }
+        }
+        // An address of a version, a sum (a files repository's).
+        Ok(None) if files => {
+            return history::missing(app, &s.repo, &version, &rel_s, req).await;
         }
         Ok(None) => return status(StatusCode::NOT_FOUND),
         Err(e) => return Error::from(e).into_response(),
@@ -1435,7 +1445,13 @@ async fn get(
                 })
                 .collect();
             let notes = tree_notes(&s.repo, &t).await;
-            listing(raw_path, entries, &query, head, &notes, None)
+            // Files with versions link their page.
+            let counts = if files {
+                history::counts(app, &s.repo, &rel_s).await
+            } else {
+                Default::default()
+            };
+            listing_counted(raw_path, entries, &query, head, &notes, None, &counts)
         }
         Entry::Blob { sha256, meta, .. } => {
             let mtime = meta.get("mtime").and_then(Value::as_i64);
@@ -1452,7 +1468,10 @@ async fn get(
             let counts = crate::serving::stats::counts(req.method(), req.headers());
             let file = s.repo.store().path(&sha256);
             let class = tree_class(&s.repo.format, &rel_s, true);
-            let r = serve_tagged(&file, &etag, &rel_s, mtime, class, req).await;
+            let mut r = serve_tagged(&file, &etag, &rel_s, mtime, class, req).await;
+            if files {
+                history::named_file(&mut r, &rel_s, &meta);
+            }
             app.stats
                 .file(app, counts, &r, &s.repo, &rel_s, Some(&sha256));
             r
@@ -2379,11 +2398,26 @@ pub struct ListEntry {
 /// HEAD has the GET's headers, its Content-Length too, and no body.
 pub(crate) fn listing(
     path: &str,
+    entries: Vec<ListEntry>,
+    query: &str,
+    head: bool,
+    notes: &crate::ops::notes::Notes,
+    incomplete: Option<&str>,
+) -> Response {
+    let none = Default::default();
+    listing_counted(path, entries, query, head, notes, incomplete, &none)
+}
+
+/// [`listing`], a file of `versions` (by its name, how many versions it
+/// has) linked to its versions' page.
+pub(crate) fn listing_counted(
+    path: &str,
     mut entries: Vec<ListEntry>,
     query: &str,
     head: bool,
     notes: &crate::ops::notes::Notes,
     incomplete: Option<&str>,
+    versions: &std::collections::BTreeMap<String, i64>,
 ) -> Response {
     entries.retain(|e| e.dir || !notes.shown(&e.name));
     let q = |k: &str| {
@@ -2399,7 +2433,7 @@ pub(crate) fn listing(
         },
         q("order") == Some("desc"),
     );
-    let page = listing_html(path, entries, sort, notes, incomplete);
+    let page = listing_html_counted(path, entries, sort, notes, incomplete, versions);
     let len = page.len();
     let mut r = (
         [
@@ -2499,10 +2533,23 @@ thread_local! {
 /// `incomplete`, a line under the header.
 pub fn listing_html(
     path: &str,
+    entries: Vec<ListEntry>,
+    sort: (&str, bool),
+    notes: &crate::ops::notes::Notes,
+    incomplete: Option<&str>,
+) -> String {
+    let none = Default::default();
+    listing_html_counted(path, entries, sort, notes, incomplete, &none)
+}
+
+/// [`listing_html`], with files' versions linked ([`listing_counted`]).
+fn listing_html_counted(
+    path: &str,
     mut entries: Vec<ListEntry>,
     (key, desc): (&str, bool),
     notes: &crate::ops::notes::Notes,
     incomplete: Option<&str>,
+    versions: &std::collections::BTreeMap<String, i64>,
 ) -> String {
     #[cfg(test)]
     LISTINGS_MADE.with(|n| n.set(n.get() + 1));
@@ -2549,8 +2596,15 @@ pub fn listing_html(
             .and_then(|m| jiff::Timestamp::try_from(m).ok())
             .map(|t| t.strftime("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default();
+        let kept = match versions.get(&e.name) {
+            Some(n) if !e.dir => format!(
+                " <a class=\"ver\" href=\"{}\">{n} versions</a>",
+                html(&history::versions_href(&e.name))
+            ),
+            _ => String::new(),
+        };
         rows.push_str(&format!(
-            "<tr><td><a href=\"{}\">{}{}</a></td><td class=\"num\">{}</td><td>{}</td></tr>\n",
+            "<tr><td><a href=\"{}\">{}{}</a>{kept}</td><td class=\"num\">{}</td><td>{}</td></tr>\n",
             html(&href),
             if e.dir { "📁 " } else { "" },
             html(&e.name),
@@ -2581,6 +2635,7 @@ th, td {{ text-align:left; padding:.45rem .6rem; border-bottom:1px solid var(--l
 .list th a {{ color:inherit; text-decoration:none; }}
 .list td a {{ color:var(--link); text-decoration:none; overflow-wrap:anywhere; }} .list td a:hover {{ text-decoration:underline; }}
 .num {{ text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }}
+.list td a.ver {{ color:var(--muted); font-size:12px; margin-left:.4rem; white-space:nowrap; }}
 .list td:last-child {{ white-space:nowrap; color:var(--muted); font-variant-numeric:tabular-nums; }}
 @media (max-width:640px) {{ .list td:last-child, .list th:last-child {{ display:none; }} header, main {{ padding-left:1rem; padding-right:1rem; }} }}
 .note {{ max-width:56rem; overflow-wrap:anywhere; }}

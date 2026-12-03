@@ -927,7 +927,10 @@ files 0600). Rows are written by name, not by id:
   it came from) and, when it holds any, `names.jsonl`: the package
   names it has held, which keep a group's proxies from them (each by
   its format's key, with when it was first held; a group's, those it
-  kept of members that left it, with the member's name);
+  kept of members that left it, with the member's name) and, when a
+  files repository keeps any, `history.jsonl`: the versions of its
+  files ([File versions](usage/files.md#file-versions)), whose blobs
+  the dump names too;
 - with `--downloads` and `--audit`, the download counts and the audit
   log (each row with its id, kind, repository id and hash: see [The
   audit log](#the-audit-log)); `DUMP.json`, written last, says what
@@ -1026,7 +1029,8 @@ damaged there is passed by), hard-linked where they can be, otherwise
 copied and hashed; one its storage has cut short or marked damaged is
 written over with the good copy, and its mark dropped. Its tree becomes one new version (its summary says which
 version it was), with the times its files came in; the labels on it
-come along, a protected one protected. Each repository holds again
+come along, a protected one protected, and the versions of its files
+(`history.jsonl`) as they were, numbers, names and times. Each repository holds again
 the names the old server held, from when it first held them: those of
 `names.jsonl`, and those its tree has. A dump an older build made has
 no `names.jsonl`: a hosted repository taken from it holds the names

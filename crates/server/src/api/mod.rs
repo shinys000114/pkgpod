@@ -15,6 +15,7 @@
 //! changed meanwhile.
 
 pub mod doctor;
+pub(crate) mod history;
 pub(crate) mod labels;
 pub mod logins;
 pub mod openapi;
@@ -541,6 +542,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/repos/{repo}/versions/{seq}", get(version))
         .route("/api/v1/repos/{repo}/diff", get(diff))
         .route("/api/v1/repos/{repo}/tree", get(tree))
+        .route("/api/v1/repos/{repo}/history", get(history::history))
         .route("/api/v1/repos/{repo}/packages", get(packages))
         .route("/api/v1/repos/{repo}/downloads", get(downloads))
         .route("/api/v1/repos/{repo}/status", get(repo_status))

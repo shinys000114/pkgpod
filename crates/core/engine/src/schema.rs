@@ -117,6 +117,28 @@ CREATE TABLE cache (
 -- Which proxy has a name cached: a group's guard against a proxied
 -- name taking over one its hosted members publish.
 CREATE INDEX cache_name ON cache(repo, name);
+-- A files repository's file versions (S3's object versions): a row for
+-- each content a path its `file_history` rules match has held, the
+-- current one too (the path's newest row, while the tree holds it).
+-- `seq` counts from 1 for each path and is never given again; `name`
+-- is the download name, `meta` the entry's metadata. Kept apart from
+-- the repository's versions (retention does not take them), they keep
+-- their blobs from garbage collection; a path's oldest go as its rule
+-- says, at each commit and in the daily run. Written by the engine as
+-- versions are committed.
+CREATE TABLE file_history (
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    sha256 BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    added INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    meta TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (repo, path, seq)
+) WITHOUT ROWID;
+-- A version found by its download name (an old dated address).
+CREATE INDEX file_history_name ON file_history(repo, name);
 -- Every name (a format's normal key of it) a hosted repository has
 -- held, from its first commit of it on; kept when the package goes.
 -- A group's rows (`repo` the group) are those of a hosted member that

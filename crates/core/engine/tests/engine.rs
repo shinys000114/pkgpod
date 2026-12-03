@@ -32,6 +32,9 @@ impl Format for Toy {
     }
     fn settings(&self, k: Kind) -> Vec<Field> {
         let mut v = vec![Field::text("greeting", "hello", "A test setting.")];
+        if k == Kind::Hosted {
+            v.push(Field::list("file_history", "Paths that keep versions."));
+        }
         if k == Kind::Mirror {
             v.push(Field::address(
                 "source",
@@ -615,6 +618,162 @@ fn retention_and_gc() {
     e.apply(&p, "t").unwrap();
     e.gc(Duration::from_secs(3600), false).unwrap();
     assert!(store.has(&Digest::of(b"young")));
+}
+
+/// The contents of `path` in `repo` its versions hold, newest first,
+/// with the current one marked.
+fn history(e: &Engine, repo: &str, path: &str) -> Vec<(i64, String, bool)> {
+    let r = e.repo(repo).unwrap();
+    let store = r.store();
+    e.file_history(&r, path)
+        .unwrap()
+        .into_iter()
+        .map(|v| {
+            let body = std::fs::read_to_string(store.path(&v.sha256)).unwrap();
+            (v.seq, body, v.current)
+        })
+        .collect()
+}
+
+/// A path a `file_history` rule matches keeps each content it held,
+/// newest last, the current one too, up to the rule's count; the rows
+/// are numbered once and for all, survive the removal of the file and
+/// keep their blobs whatever retention and garbage collection take of
+/// the repository's versions; a path no rule matches keeps none. A
+/// change may name versions itself (fold-dates), written in order
+/// before what it puts there.
+#[test]
+fn history_versions_are_kept_numbered_and_gc_roots() {
+    let (_d, e) = engine();
+    hosted(&e, "h");
+    e.update_settings(
+        "h",
+        &json!({"keep_versions": 0, "keep_days": 0, "file_history": ["monthly/=3"]}),
+    )
+    .unwrap();
+    for c in ["one", "two", "three", "four"] {
+        upload(&e, "h", "monthly/a.img", c);
+    }
+    upload(&e, "h", "other/x", "a");
+    upload(&e, "h", "other/x", "b");
+    let t = |x: &[(i64, &str, bool)]| -> Vec<(i64, String, bool)> {
+        x.iter().map(|(s, b, c)| (*s, b.to_string(), *c)).collect()
+    };
+    assert_eq!(
+        history(&e, "h", "monthly/a.img"),
+        t(&[(4, "four", true), (3, "three", false), (2, "two", false)])
+    );
+    assert!(history(&e, "h", "other/x").is_empty());
+    let r = e.repo("h").unwrap();
+    let store = r.store();
+    // Only the current version is left, and the oldest content goes,
+    // but what the rows name stays.
+    e.gc(Duration::ZERO, false).unwrap();
+    assert_eq!(e.versions("h").unwrap().len(), 1);
+    assert!(!store.has(&Digest::of(b"one")));
+    assert!(!store.has(&Digest::of(b"a")));
+    for c in ["two", "three", "four"] {
+        assert!(store.has(&Digest::of(c.as_bytes())), "{c}");
+    }
+    // By number, by the day it came in.
+    let v = e.file_version(&r, "monthly/a.img", "3").unwrap().unwrap();
+    assert_eq!(v.sha256, Digest::of(b"three"));
+    let today = pkgpod_engine::history::day_of(pkgpod_base::now());
+    let v = e
+        .file_version(&r, "monthly/a.img", &today)
+        .unwrap()
+        .unwrap();
+    assert_eq!((v.seq, v.current), (4, true));
+    assert!(e.file_version(&r, "monthly/a.img", "1").unwrap().is_none());
+    assert!(e.file_version(&r, "monthly/a.img", "x").is_err());
+    // Removed, the file keeps its versions, none of them current; put
+    // back with what it held last, it is current again, not a new row.
+    let p = e.plan_remove("h", &["monthly/a.img".into()], "t").unwrap();
+    e.apply(&p, "t").unwrap();
+    assert_eq!(
+        history(&e, "h", "monthly/a.img"),
+        t(&[(4, "four", false), (3, "three", false), (2, "two", false)])
+    );
+    upload(&e, "h", "monthly/a.img", "four");
+    assert_eq!(
+        history(&e, "h", "monthly/a.img")[0],
+        (4, "four".into(), true)
+    );
+    upload(&e, "h", "monthly/a.img", "five");
+    assert_eq!(
+        history(&e, "h", "monthly/a.img"),
+        t(&[(5, "five", true), (4, "four", false), (3, "three", false)])
+    );
+    // A file put before its rule was: kept as a version when replaced.
+    upload(&e, "h", "status/s.json", "old");
+    e.update_settings("h", &json!({"file_history": ["monthly/=3", "status/=0"]}))
+        .unwrap();
+    upload(&e, "h", "status/s.json", "new");
+    assert_eq!(
+        history(&e, "h", "status/s.json"),
+        t(&[(2, "new", true), (1, "old", false)])
+    );
+    // Versions a change names, in order, before what it puts there.
+    let r = e.repo("h").unwrap();
+    let blob = |c: &str, name: &str| {
+        let (d, n) = store.put_bytes(c.as_bytes()).unwrap();
+        Entry::blob(d, n, json!({"mtime": 1_700_000_000, "name": name}))
+    };
+    let (b1, b2, b3) = (
+        blob("b1", "b-20261001.img"),
+        blob("b2", "b-20261101.img"),
+        blob("b3", "b-20261201.img"),
+    );
+    // One of them a file of its own first, at a path a rule matches:
+    // moved, it leaves no version there.
+    upload(&e, "h", "monthly/b-20261001.img", "b1");
+    assert_eq!(history(&e, "h", "monthly/b-20261001.img").len(), 1);
+    let p = e
+        .preview("h", "t", |_, ed| {
+            ed.add_version("monthly/b.img", b1.clone());
+            ed.add_version("monthly/b.img", b2.clone());
+            ed.add_version("monthly/b.img", b3.clone());
+            ed.remove("monthly/b-20261001.img")?;
+            ed.put("monthly/b.img", b3.clone())?;
+            Ok("folded".into())
+        })
+        .unwrap();
+    e.apply(&p, "t").unwrap();
+    assert!(history(&e, "h", "monthly/b-20261001.img").is_empty());
+    assert_eq!(
+        history(&e, "h", "monthly/b.img"),
+        t(&[(3, "b3", true), (2, "b2", false), (1, "b1", false)])
+    );
+    let v = e
+        .file_version(&r, "monthly/b.img", "20261101")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (v.seq, v.name.as_str(), v.added),
+        (2, "b-20261101.img", 1_700_000_000)
+    );
+    let v = e
+        .file_alias(&r, "monthly", "b-20261001.img")
+        .unwrap()
+        .unwrap();
+    assert_eq!((v.path.as_str(), v.seq), ("monthly/b.img", 1));
+    assert!(e.file_alias(&r, "", "b-20261001.img").unwrap().is_none());
+    let counts = e.history_counts(&r, "monthly/").unwrap();
+    assert_eq!(counts.get("a.img"), Some(&3));
+    assert_eq!(counts.get("b.img"), Some(&3));
+    assert!(e.history_counts(&r, "").unwrap().is_empty());
+    // A smaller count takes the oldest at the next prune (the daily
+    // run's); a path no rule matches any more keeps what it has.
+    let all = e.history_rows("h").unwrap();
+    assert_eq!(all.len(), 8);
+    e.update_settings("h", &json!({"file_history": ["monthly/=1"]}))
+        .unwrap();
+    e.prune(&e.repo("h").unwrap()).unwrap();
+    assert_eq!(history(&e, "h", "monthly/b.img"), t(&[(3, "b3", true)]));
+    assert_eq!(history(&e, "h", "status/s.json").len(), 2);
+    // A dump's rows put back as they were.
+    assert_eq!(e.restore_history("h", &all).unwrap(), 8);
+    assert_eq!(e.history_rows("h").unwrap(), all);
 }
 
 /// A protected label is neither moved (forced or not) nor removed, and

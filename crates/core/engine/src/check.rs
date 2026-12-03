@@ -501,6 +501,22 @@ impl Engine {
                 }
                 rep.versions += 1;
             }
+            // The versions of its files, which no version may name.
+            for (path, seq, d, size) in self.history_of(r.id)? {
+                if !checked.insert((r.storage.clone(), d)) {
+                    continue;
+                }
+                rep.blobs += 1;
+                pace.rest();
+                if let Some((damage, said)) = blob(&store, &d, Some(size), opt, &mut pace, &mut rep)
+                {
+                    note(
+                        &mut rep,
+                        format!("{}: version {seq} of {path}: blob {d} {said}", r.name),
+                    );
+                    found(&mut rep, &r.storage, d, damage);
+                }
+            }
         }
         rep.objects = seen.into_values().flatten().collect::<HashSet<_>>().len();
         rep.rested = pace.rested;

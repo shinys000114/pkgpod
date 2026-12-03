@@ -85,8 +85,17 @@ Formats:
   `.FOOTER.md` shown above and below its listing; cleanup of old build
   directories; mirrors and imports over rsync and HTTP listings
   (imports also from a directory on the server); proxies of a file
-  server. FTP is neither served nor followed: the clients that still
-  speak it reach the same trees over HTTP.
+  server. Per-file versions, as S3 keeps an object's: paths a
+  `file_history` rule (`monthly/=12`) matches keep their files'
+  versions, replaced by an upload without `replace`, each served by
+  number or date (`?version=20261201`) and by its download name in
+  its directory (an upload's `name`, also sent as
+  `Content-Disposition`), listed by `pkgpod history` and the API,
+  kept apart from the repository's versions and carried by dumps;
+  `<path>.sha256` and a directory's `SHA256SUMS` where no file is;
+  `fold-dates` makes a tree of dated files versions of one file each.
+  FTP is neither served nor followed: the clients that still speak it
+  reach the same trees over HTTP.
 - **OCI images**: a registry (distribution spec: uploads, mounts,
   manifests and indexes, tags, referrers with their annotations);
   imports of chosen images from other registries. A manifest an index

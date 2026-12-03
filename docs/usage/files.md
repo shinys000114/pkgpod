@@ -22,6 +22,7 @@ Hosted, besides the [common ones](README.md#common-settings):
 | Setting | Console | Default | Meaning |
 | --- | --- | --- | --- |
 | `overwrite` | Overwrite | false | An upload may replace a file at the same path with other content (otherwise only with `replace`). |
+| `file_history` | File history | none | Paths that keep their files' versions: `<prefix>=<keep>` rules (`monthly/=12, status/=1`); see [File versions](#file-versions). |
 
 Mirror, besides `description`, `urls` and `visibility`:
 
@@ -62,6 +63,7 @@ A file goes to a path. Upload parameters:
 | `path` | the top | Where: a directory ending in `/` (the file keeps its name) or the file's whole path. |
 | `replace` | false | Replace a file at the same path with other content. |
 | `mtime` | now | The file's modification time, unix seconds: at most 253402300799, the end of the year 9999 (the last an HTTP date can say). |
+| `name` | the path's | Its download name, when not its path's own (`hello-20261201.img` for `hello.img`): what a browser saves it as (`Content-Disposition`), and an address of it in its directory ([File versions](#file-versions)). One file name. The CLI gives the uploaded file's own name when it uploads to a `path` of another name. |
 
 ```sh
 pkgpod upload tools tool-1.0.tar.gz -s path=tool/1.0/
@@ -78,8 +80,8 @@ curl -u token:<token> -T tool-1.0.tar.gz 'https://pkg.example.org/tools/tool/1.0
 ```
 
 The same content again changes nothing (and makes no version); other
-content at a path that has a file is refused (409) unless `replace` or
-the `overwrite` setting allows it. A file is never put over a
+content at a path that has a file is refused (409) unless `replace`,
+the `overwrite` setting or a `file_history` rule allows it. A file is never put over a
 directory, nor under a file; a `?path=` that differs from the URL is
 refused.
 
@@ -106,6 +108,91 @@ before it is applied, and again with what was done:
 `warning: link stable points at tool/1.0, which is not there`. The
 link stays, and answers 404 until it is pointed elsewhere or what it
 pointed at is back.
+
+## File versions
+
+A path a `file_history` rule matches keeps its files' versions, as S3
+keeps an object's: an upload there replaces the file without
+`replace`, and the file it replaces becomes a version of the path. A
+rule is `<prefix>=<keep>`: paths starting with the prefix keep the
+newest `keep` versions, the current file counted (`status/=1` keeps
+only the current file, replaced freely); `0` keeps them all. The
+longest prefix that matches a path is its rule; an empty prefix
+(`=12`) matches every path. A path no rule matches behaves as without
+the setting.
+
+```sh
+pkgpod repo set storage 'file_history=monthly/=12,status/=1'
+pkgpod upload storage hello-20261201.img.xz -s path=monthly/acme/hello.img.xz
+```
+
+The second command uploads to a fixed path; the file's own name,
+`hello-20261201.img.xz`, becomes its download name (`name`). With
+`curl`, give it as `?name=`:
+
+```sh
+curl -u token:<token> -T hello-20261201.img.xz \
+  'https://pkg.example.org/storage/monthly/acme/hello.img.xz?name=hello-20261201.img.xz'
+```
+
+A file with a download name, and every version, is served with
+`Content-Disposition: attachment; filename=<name>`. Versions are
+numbered from 1 for each path, never given again; the oldest beyond
+the rule's count go at each upload and in the daily run. They are kept
+apart from the repository's versions, so `keep_versions` may stay
+small: retention and garbage collection leave a kept version's file.
+A rule made smaller drops the oldest at the next daily run; a path no
+rule matches any more keeps the versions it has (and adds none).
+
+How a version is reached, at the repository's address:
+
+| Address | What |
+| --- | --- |
+| `<path>` | The current file. |
+| `<path>?version=<n>` | Version `n`. |
+| `<path>?version=<YYYYMMDD>` | The newest version whose download name holds that date (8 digits between separators), else the newest that came in that day (UTC). |
+| `<dir>/<download name>` | Where no file has that path: the file of the directory, or the newest version of one, with that download name. Old dated links (`monthly/acme/hello-20261101.img.xz`) keep working. |
+| `<path>?versions` | A page of the versions: number, name, date, size, when it came in, sha256. The directory listing links it beside each file with more than one version (`3 versions`). |
+| `<path>.sha256` | Where no file has that path: `<sha256>  <download name>` of the file, of a version (`?version=`) or of an address above. |
+| `<dir>/SHA256SUMS` | Where no file has that path: a line `<sha256>  <name>` for each file of the directory, by its name there. |
+
+A file at the path always comes first. Versions answer HEAD, ranges
+and conditional requests as files do (their ETag is their sha256).
+
+```sh
+pkgpod history storage monthly/acme/hello.img.xz   # newest first; * marks the current one
+curl -fOJ https://pkg.example.org/storage/monthly/acme/hello.img.xz?version=20261101
+```
+
+The API's `GET /api/v1/repos/<repo>/history?path=<path>` lists them:
+`seq`, `date`, `name`, `sha256`, `size`, `added`, `meta`, `current`.
+
+A removed file (`pkgpod rm`) keeps its versions until they are pruned:
+it is no longer in the directory listing, but `pkgpod history` and the
+API list them (none current), and `?version=`, `?versions` and the
+dated addresses still serve them. A rollback or a promotion that puts
+other content at the path adds a version as an upload does. Dumps
+(`admin export`) carry the versions and their files.
+
+### Folding dated files
+
+A tree imported from a server that kept a file per date
+(`hello-20261001.img`, `hello-20261101.img`, ...) becomes versions with
+the `fold-dates` operation: in each directory, the files whose names
+differ only by an 8-digit date (YYYYMMDD, standing between separators:
+`-`, `_`, `.`, ...) become the file named without it (`hello.img`), the
+newest its current file, the others its versions, oldest first; each
+keeps its dated name as its download name, so its old address still
+serves it; the dated paths keep no versions of their own (where a rule
+matched them, the folded content moved). A `.sha256` beside each (`hello-20261101.img.sha256`) folds
+the same way, into `hello.img.sha256`. A group whose undated name is
+taken already (a file, a link, a directory) is left as it is, and the
+plan says which.
+
+```sh
+pkgpod op storage fold-dates path=monthly          # the plan; -y applies it
+pkgpod repo set storage 'file_history=monthly/=0'  # then upload to the undated paths
+```
 
 ## Cleanup
 
@@ -137,6 +224,8 @@ pkgpod cleanup tools -y     # now; otherwise daily
 | Operation | Parameters | What |
 | --- | --- | --- |
 | `move` | `from`, `to` | Move or rename a file or a directory; `to` must not exist. |
+| `link` | `path`, `to` | Point a link at a path ([Links](#links)); an empty `to` removes it. |
+| `fold-dates` | `path` | Make the dated files under a directory (the whole tree when empty) versions of one file each ([Folding dated files](#folding-dated-files)). |
 
 ```sh
 pkgpod op tools move from=docs to=manual -y

@@ -276,11 +276,12 @@ impl Client {
     /// That `repo` is there and may be uploaded to, asked before an
     /// upload: a server that refuses one answers before it reads the
     /// body and closes the connection, and its answer is then mostly lost
-    /// to the error of sending the rest.
-    pub fn may_upload(&self, repo: &str) -> Result<(), CliError> {
+    /// to the error of sending the rest. The repository, as the API
+    /// shows it.
+    pub fn may_upload(&self, repo: &str) -> Result<Value, CliError> {
         let v = self.get(&format!("/api/v1/repos/{}", enc(repo)))?;
         if v["role"] != "read" {
-            return Ok(());
+            return Ok(v);
         }
         Err(CliError {
             code: code_for(403),

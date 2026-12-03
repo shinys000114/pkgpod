@@ -4,8 +4,9 @@
 //!
 //! What stays: every version retention keeps, the trees they reach (state
 //! and served), the blobs those name, and what formats say those blobs
-//! reference. Objects and blobs younger than the grace period stay too,
-//! since a computed plan may name them before it is applied.
+//! reference; the blobs of files' versions ([`crate::history`]). Objects
+//! and blobs younger than the grace period stay too, since a computed
+//! plan may name them before it is applied.
 //!
 //! Commits go on while a collection runs. It marks what stays without
 //! the lock commits hold, then removes in short rounds, each holding it
@@ -132,6 +133,7 @@ impl Engine {
         let mut m = Marks::default();
         self.mark_versions(&mut m, &pruned)?;
         self.mark_cache(&mut m)?;
+        self.mark_history(&mut m)?;
 
         let old: Vec<Digest> = self.db().read(|c| {
             let mut st = c.prepare("SELECT id FROM objects WHERE created <= ?1")?;
@@ -235,6 +237,8 @@ impl Engine {
         between(what);
         let g = (!dry_run).then(|| self.gc_lock.write().unwrap_or_else(|e| e.into_inner()));
         self.mark_versions(m, skip)?;
+        // Written with the versions that make them, under the lock.
+        self.mark_history(m)?;
         Ok(g)
     }
 
@@ -297,6 +301,15 @@ impl Engine {
                 let blobs = self.cache_blobs(r.id)?;
                 m.blobs.entry(r.storage).or_default().extend(blobs);
             }
+        }
+        Ok(())
+    }
+
+    /// Marks the blobs the versions of files name ([`crate::history`]):
+    /// roots of their own, whatever versions of the repository are left.
+    fn mark_history(&self, m: &mut Marks) -> Result<()> {
+        for (storage, d, _) in self.history_blobs()? {
+            m.blobs.entry(storage).or_default().insert(d);
         }
         Ok(())
     }

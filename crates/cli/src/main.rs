@@ -109,7 +109,8 @@ pub(crate) enum Cmd {
         files: Vec<PathBuf>,
         /// Upload parameters (deb: dists=a,b component=main replace=true;
         /// path=README.md puts a file beside dists/ instead; files:
-        /// path=dir/name).
+        /// path=dir/name, the file's own name its download name
+        /// where it differs, or name=...).
         #[arg(long = "set", short = 's', value_name = "KEY=VALUE")]
         params: Vec<String>,
     },
@@ -138,6 +139,9 @@ pub(crate) enum Cmd {
     },
     /// Versions of a repository.
     Versions { repo: String },
+    /// The versions a files repository keeps of a file (where a
+    /// file_history rule matches its path), newest first.
+    History { repo: String, path: String },
     /// What changed between two versions (to: the current one).
     Diff {
         repo: String,

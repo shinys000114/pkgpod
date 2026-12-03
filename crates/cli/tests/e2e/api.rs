@@ -937,6 +937,23 @@ fn openapi_describes_what_the_api_sends() {
         "{v}"
     );
 
+    // A file's versions, as a files repository keeps them.
+    let fh = json!({"name": "fh", "format": "files", "settings": {"file_history": ["m/=0"]}});
+    a.ok("post", repos, Some(fh), 201);
+    for body in ["one", "two"] {
+        let r = a.req(
+            "post",
+            "/api/v1/repos/fh/upload?path=m/x.txt&name=x-20261201.txt",
+        );
+        let r = r.header("content-type", "application/octet-stream");
+        let (st, v) = a.check(r.body(body));
+        assert_eq!(st, 200, "{v}");
+    }
+    let v = a.get("/api/v1/repos/fh/history?path=m/x.txt");
+    assert_eq!(len(&v["versions"]), 2, "{v}");
+    assert_eq!(v["versions"][0]["current"], true, "{v}");
+    a.ok("delete", "/api/v1/repos/fh", None, 204);
+
     a.ok("delete", "/api/v1/repos/b", None, 204);
     a.ok("delete", "/api/v1/repos/mir?remove_tree=1", None, 204);
     assert!(!mtree.exists());

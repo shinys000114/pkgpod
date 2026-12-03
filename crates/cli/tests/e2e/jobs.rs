@@ -2968,7 +2968,7 @@ fn dump_names_go_over_with_their_times() {
     let dump = s.dir.path().join("dump");
     let (ok, out) = s.admin(&["export", dump.to_str().unwrap()]);
     assert!(ok, "{out}");
-    assert!(out.contains(", 3 names held)"), "{out}");
+    assert!(out.contains(", 3 names held, 0 file versions)"), "{out}");
 
     let (cfg2, d2, _) = elsewhere(&s, "taken");
     let old_main = old.join("storages/main/store");
