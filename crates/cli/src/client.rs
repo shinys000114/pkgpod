@@ -280,7 +280,10 @@ impl Client {
     /// shows it.
     pub fn may_upload(&self, repo: &str) -> Result<Value, CliError> {
         let v = self.get(&format!("/api/v1/repos/{}", enc(repo)))?;
-        if v["role"] != "read" {
+        // A token that writes it only under some paths: the server
+        // checks where the upload goes.
+        let under = v["writes_under"].as_array().is_some_and(|a| !a.is_empty());
+        if v["role"] != "read" || under {
             return Ok(v);
         }
         Err(CliError {

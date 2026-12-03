@@ -812,6 +812,14 @@ console, the API, the CLI and every client.
   `user` (`token create`), `login` (`pkgpod login`, 90 days, made only
   with a password) or `trust` (a trust rule's, `tokens.rule`, deleted
   with the rule). It may expire.
+- A token's entry may name a repository by a path prefix,
+  `repo:prefix/` (`Caller::fence`): on a repository named only so,
+  `Auth::role` gives it read at most, and the writes that check their
+  paths ask `Auth::fenced_role` instead (`App::repo_to_write`): a
+  files repository's PUT and upload (their path and link, before the
+  body is read where they are known), and an operation's, a removal's
+  or a plan's changes. Every other write, and any write to another
+  format, stays refused by the role.
 - Console sessions are cookies (stored hashed); changes need the
   session's CSRF token. Over https (TLS, or `X-Forwarded-Proto`) the
   cookie is `__Host-pkgpod_session` (Secure, Path=/, no Domain), over

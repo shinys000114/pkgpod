@@ -9,7 +9,10 @@
 //! A token acts for its user, limited to the repositories it names (all
 //! if none) and to its role: read, write, or admin (when asked for): on
 //! a repository it does the least of its role and its user's. Only a
-//! server admin's of role admin naming no repository acts as one.
+//! server admin's of role admin naming no repository acts as one. A
+//! token that names a repository only by `repo:prefix/` entries reads
+//! it, and writes a files repository only under those prefixes
+//! ([`Fence`]).
 
 pub mod audit;
 pub mod keys;
@@ -134,7 +137,8 @@ pub struct TokenInfo {
     /// How it was made: user (token create), login (pkgpod login) or
     /// trust (a trust rule's, for a CI's OIDC token).
     pub kind: String,
-    /// Repositories it may be used for; empty: all the user's.
+    /// Repositories it may be used for, each whole (`repo`) or by path
+    /// prefixes (`repo:prefix/`, see [`Fence`]); empty: all the user's.
     pub repos: Vec<String>,
     /// The most it may do, whatever its user may.
     pub role: Role,
@@ -174,6 +178,8 @@ impl TokenKind {
 /// What a token limits its user to.
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
+    /// The repositories it names: `repo` whole, or `repo:prefix/`, a
+    /// repository it writes only under that path ([`Caller::fence`]).
     pub repos: Vec<String>,
     /// The most it may do on a repository, whatever its user may; only
     /// a server admin's of `admin` naming no repository acts as one.
@@ -229,11 +235,34 @@ impl Caller {
     }
 
     /// Whether the caller's token, if it is limited to some
-    /// repositories, names `repo`: one that names none reaches every
-    /// repository, but a publisher token's (a trust rule's) reaches none.
+    /// repositories, names `repo` (whole or by a path prefix): one that
+    /// names none reaches every repository, but a publisher token's (a
+    /// trust rule's) reaches none.
     pub fn in_scope(&self, repo: &str) -> bool {
         self.scope.as_ref().is_none_or(|s| {
-            s.repos.iter().any(|r| r == repo) || (s.repos.is_empty() && s.publisher.is_none())
+            s.repos.iter().any(|r| entry_repo(r) == repo)
+                || (s.repos.is_empty() && s.publisher.is_none())
+        })
+    }
+
+    /// Where the caller's token writes `repo`, if it names it only by
+    /// `repo:prefix/` entries: under those prefixes alone. None: it
+    /// names it whole or names no repository, or there is no token.
+    /// Such a token reads the repository ([`Auth::role`]) and writes
+    /// only where a write checks its paths ([`Auth::fenced_role`]).
+    pub fn fence(&self, repo: &str) -> Option<Fence> {
+        let s = self.scope.as_ref().filter(|s| s.publisher.is_none())?;
+        let mut prefixes = Vec::new();
+        for e in &s.repos {
+            match e.split_once(':') {
+                None if e == repo => return None,
+                Some((r, p)) if r == repo => prefixes.push(p.to_string()),
+                _ => {}
+            }
+        }
+        (!prefixes.is_empty()).then(|| Fence {
+            repo: repo.to_string(),
+            prefixes,
         })
     }
 
@@ -246,6 +275,88 @@ impl Caller {
                 .as_ref()
                 .is_none_or(|s| s.repos.is_empty() && s.role == Role::Admin)
     }
+}
+
+/// The paths of a repository a token writes under, where it names the
+/// repository only by `repo:prefix/` entries ([`Caller::fence`]): a
+/// files repository's, whose every write is checked against them (an
+/// upload's or a PUT's path and link, the paths an operation or a
+/// removal changes); nowhere else, and in no other format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fence {
+    repo: String,
+    /// Each ends in `/`.
+    prefixes: Vec<String>,
+}
+
+impl Fence {
+    pub fn prefixes(&self) -> &[String] {
+        &self.prefixes
+    }
+
+    /// Whether `path` (a file's, or a directory's ending in `/`) is
+    /// under one of the prefixes.
+    pub fn covers(&self, path: &str) -> bool {
+        let p = path.trim_start_matches('/');
+        self.prefixes.iter().any(|x| p.starts_with(x.as_str()))
+    }
+
+    /// Refuses the first of `paths` that is under none of the prefixes
+    /// (403).
+    pub fn check<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        match paths.into_iter().find(|p| !self.covers(p)) {
+            None => Ok(()),
+            Some(p) => Err(Error::Forbidden(format!(
+                "this token may write only under {}, not at {p}",
+                self.said()
+            ))),
+        }
+    }
+
+    /// Its entries, as the token names them.
+    pub fn said(&self) -> String {
+        let all: Vec<String> = self
+            .prefixes
+            .iter()
+            .map(|p| format!("{}:{p}", self.repo))
+            .collect();
+        all.join(", ")
+    }
+}
+
+/// The repository a token's entry names: `repo`, or `repo:prefix/`'s.
+pub fn entry_repo(entry: &str) -> &str {
+    entry.split_once(':').map_or(entry, |(r, _)| r)
+}
+
+/// A token's entry as it is kept: `repo`, or `repo:prefix/` with its
+/// prefix a path of the repository (no leading `/`, one at its end,
+/// segments a file's path may have). Surrounding blanks are dropped.
+pub fn scope_entry(entry: &str) -> Result<String> {
+    let entry = entry.trim();
+    let Some((repo, prefix)) = entry.split_once(':') else {
+        return Ok(entry.to_string());
+    };
+    let p = prefix.trim().trim_matches('/');
+    if p.is_empty() {
+        return Err(Error::field(
+            "repos",
+            format!("{entry}: a path prefix after ':' (repo:dir/), or the repository alone"),
+        ));
+    }
+    pkgpod_files::check_path(p).map_err(|e| Error::field("repos", format!("{entry}: {e}")))?;
+    Ok(format!("{}:{p}/", repo.trim()))
+}
+
+/// Whether entry `e` reaches no more than one of `of`: the same
+/// repository whole, or under a prefix one of them has (a token makes
+/// one of its own entries or narrower ones, never wider).
+pub fn entry_within(e: &str, of: &[String]) -> bool {
+    let (repo, prefix) = (entry_repo(e), e.split_once(':').map(|x| x.1));
+    of.iter().any(|o| match o.split_once(':') {
+        None => o == repo,
+        Some((r, p)) => r == repo && prefix.is_some_and(|x| x.starts_with(p)),
+    })
 }
 
 /// Token prefix: lets a password field tell a token from a password.
@@ -1657,8 +1768,28 @@ impl Auth {
     /// The role `c` has on `repo`, whose effective visibility is `vis`
     /// ([`crate::serving::visibility`]): a public one is read by anyone,
     /// an internal one by every caller with a user (a session, a
-    /// password, a user's token that names it or no repository).
+    /// password, a user's token that names it or no repository). A token
+    /// that names it only by path prefixes ([`Caller::fence`]) reads it
+    /// at most: a write that checks those paths asks
+    /// [`Auth::fenced_role`].
     pub fn role(&self, c: &Caller, repo: &str, vis: Visibility) -> Option<Role> {
+        let role = self.role_of(c, repo, vis);
+        if c.fence(repo).is_some() {
+            return role.map(|r| r.min(Role::Read));
+        }
+        role
+    }
+
+    /// The role `c` has on `repo` at a path its token's prefixes cover
+    /// ([`Caller::fence`]): [`Auth::role`] without that cap, write at
+    /// most. Only a write that checks its paths against the fence asks.
+    pub fn fenced_role(&self, c: &Caller, repo: &str, vis: Visibility) -> Option<Role> {
+        self.role_of(c, repo, vis).map(|r| r.min(Role::Write))
+    }
+
+    /// [`Auth::role`], a token's path prefixes counted as its whole
+    /// repository.
+    fn role_of(&self, c: &Caller, repo: &str, vis: Visibility) -> Option<Role> {
         let floor = vis.is_public().then_some(Role::Read);
         // A publisher token: its rule's repositories, never more than
         // write; no grant counts (an empty list is none), and an
@@ -2265,6 +2396,72 @@ mod tests {
         a.revoke("*", "user:dev").unwrap();
         assert!(a.revoke("*", "user:dev").is_err());
         assert_eq!(a.grants(None).unwrap().len(), 1);
+    }
+
+    /// A token's `repo:prefix/` entry is kept with its prefix ending in
+    /// `/`; a token names a repository by it (it reads it), writes it
+    /// only under its prefixes where a write checks them (the fence),
+    /// and a whole entry of the same repository lifts the fence. A
+    /// token makes one of its entries or narrower ones only.
+    #[test]
+    fn token_prefix_entries_fence_and_role() {
+        use Visibility::*;
+        assert_eq!(
+            scope_entry(" storage:/monthly ").unwrap(),
+            "storage:monthly/"
+        );
+        assert_eq!(scope_entry("storage:a/b/").unwrap(), "storage:a/b/");
+        assert_eq!(scope_entry("storage").unwrap(), "storage");
+        for bad in ["storage:", "storage:/", "storage:a/../b", "storage:a//b"] {
+            assert!(scope_entry(bad).is_err(), "{bad}");
+        }
+        let of = ["storage:monthly/".to_string(), "ppa".to_string()];
+        assert!(entry_within("storage:monthly/", &of));
+        assert!(entry_within("storage:monthly/acme/", &of));
+        assert!(entry_within("ppa", &of) && entry_within("ppa:pool/", &of));
+        assert!(!entry_within("storage", &of));
+        assert!(!entry_within("storage:monthly2/", &of));
+        assert!(!entry_within("storage:status/", &of));
+
+        let (_d, a) = auth();
+        a.create_user("dev", "password2", false).unwrap();
+        repo(&a, "storage");
+        repo(&a, "ppa");
+        a.grant("storage", "user:dev", Role::Write).unwrap();
+        a.grant("ppa", "user:dev", Role::Read).unwrap();
+        let token = |repos: &[&str], role: Role| {
+            let repos: Vec<String> = repos.iter().map(|r| r.to_string()).collect();
+            let (t, _) = a
+                .create_token("dev", "t", &repos, role, None, TokenKind::User)
+                .unwrap();
+            a.token(&t).unwrap()
+        };
+        let t = token(
+            &["storage:monthly/", "storage:status/", "ppa:pool/"],
+            Role::Admin,
+        );
+        assert!(t.in_scope("storage") && t.in_scope("ppa") && !t.in_scope("other"));
+        let f = t.fence("storage").unwrap();
+        assert_eq!(f.prefixes(), ["monthly/", "status/"]);
+        assert!(f.covers("monthly/acme/hello-1.0.0.img") && f.covers("/status/x"));
+        assert!(!f.covers("monthly") && !f.covers("monthly2/x") && !f.covers("top.txt"));
+        let e = f.check(["monthly/a", "other/b"]).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "this token may write only under storage:monthly/, storage:status/, not at other/b"
+        );
+        assert!(t.fence("other").is_none());
+        // It reads; where its paths are checked it writes, never more,
+        // and never more than its user.
+        assert_eq!(a.role(&t, "storage", Private), Some(Role::Read));
+        assert_eq!(a.fenced_role(&t, "storage", Private), Some(Role::Write));
+        assert_eq!(a.fenced_role(&t, "ppa", Private), Some(Role::Read));
+        assert_eq!(a.role(&t, "other", Private), None);
+        assert!(!t.is_admin());
+        // Named whole too: no fence, its role as ever.
+        let t = token(&["storage", "storage:monthly/"], Role::Write);
+        assert!(t.fence("storage").is_none());
+        assert_eq!(a.role(&t, "storage", Private), Some(Role::Write));
     }
 
     #[test]

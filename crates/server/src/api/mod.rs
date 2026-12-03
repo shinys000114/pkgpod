@@ -185,13 +185,60 @@ impl App {
             // As the serving gate: an anonymous caller is asked to log
             // in, whatever it may read.
             Some(_) if c.is_anonymous() => Err(Error::Unauthorized),
-            Some(_) => Err(Error::Forbidden(format!(
-                "{} may not do that on {name} ({} needed)",
-                c.name(),
-                need.as_str()
-            ))),
+            // A token that writes only under some paths, at a write that
+            // does not check them (a rollback, a label, a setting).
+            Some(_) => Err(Error::Forbidden(match self.fenced_write(c, &r) {
+                Some(f) => format!(
+                    "this token may write only under {}: by uploads, operations and removals there",
+                    f.said()
+                ),
+                None => format!(
+                    "{} may not do that on {name} ({} needed)",
+                    c.name(),
+                    need.as_str()
+                ),
+            })),
             None if c.is_anonymous() => Err(Error::Unauthorized),
             None => Err(Error::NotFound(format!("no repository {name}"))),
+        }
+    }
+
+    /// Where `c` writes repository `r` only under some paths: its token
+    /// names it only by `repo:prefix/` entries ([`Caller::fence`]), `r`
+    /// is a hosted repository of plain files (a files one), and the
+    /// token and its user may write it. None: anywhere its role allows,
+    /// or nowhere (another format's prefix gives no write).
+    pub fn fenced_write(&self, c: &Caller, r: &RepoInfo) -> Option<crate::auth::Fence> {
+        let f = c.fence(&r.name)?;
+        if r.kind != Kind::Hosted || !self.registry.tree(&r.format).plain {
+            return None;
+        }
+        let vis = crate::serving::visibility(self, r);
+        let role = self.auth.fenced_role(c, &r.name, vis);
+        role.is_some_and(|r| r >= Role::Write).then_some(f)
+    }
+
+    /// The repository `c` changes by a write that checks its paths (an
+    /// upload, an operation, a removal): one it may write
+    /// ([`App::repo_for`]), or one it writes only under some paths, with
+    /// them ([`App::fenced_write`]), which the write then checks.
+    pub fn repo_to_write(
+        &self,
+        c: &Caller,
+        name: &str,
+    ) -> Result<(RepoInfo, Option<crate::auth::Fence>)> {
+        match self.repo_for(c, name, Role::Write) {
+            Ok(r) => Ok((r, None)),
+            Err(e @ Error::Forbidden(_)) => {
+                let r = self.engine.repo(name)?;
+                let f = self.fenced_write(c, &r).ok_or(e)?;
+                if self.engine.offline(&r.storage).is_some() {
+                    let off = format!("{name}: {}", storages::OFFLINE);
+                    return Err(pkgpod_engine::Error::Offline(off).into());
+                }
+                Ok((r, Some(f)))
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -401,6 +448,10 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
         "visibility": pkgpod_proto::Visibility::of(r).as_str(),
         "role": crate::serving::role(app, c, r),
     });
+    // A token that reads it and writes only under some paths.
+    if let Some(f) = app.fenced_write(c, r) {
+        v["writes_under"] = json!(f.prefixes());
+    }
     let h = shown_settings(app, c, r, &mut v["settings"]);
     if r.kind == Kind::Group {
         v["hidden"] = json!({ "members": h.members });
@@ -1626,11 +1677,22 @@ pub(crate) async fn op(
     let params = body.map(|b| b.0).unwrap_or(Value::Null);
     blocking(&app, move |app| {
         let _held = app.hold_names();
-        app.repo_for(&c, &repo, Role::Write)?;
+        let (_, fence) = app.repo_to_write(&c, &repo)?;
         let (plan, _) = app.engine.op(&repo, &op, &params, c.name(), false)?;
+        fenced(fence.as_ref(), &plan)?;
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
     })
     .await
+}
+
+/// Refuses `plan` where it changes a path `fence` does not cover: every
+/// change of an operation, a removal or a plan applied later by a token
+/// that writes only under some paths ([`App::repo_to_write`]).
+fn fenced(fence: Option<&crate::auth::Fence>, plan: &Plan) -> Result<()> {
+    match fence {
+        Some(f) => f.check(plan.changes.iter().map(|c| c.path.as_str())),
+        None => Ok(()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1648,8 +1710,9 @@ pub(crate) async fn remove(
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
         let _held = app.hold_names();
-        app.repo_for(&c, &repo, Role::Write)?;
+        let (_, fence) = app.repo_to_write(&c, &repo)?;
         let plan = app.engine.plan_remove(&repo, &req.paths, c.name())?;
+        fenced(fence.as_ref(), &plan)?;
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
     })
     .await
@@ -1792,8 +1855,10 @@ pub(crate) async fn plan_apply(
     let plan = app.take_plan(&id, c.name())?;
     blocking(&app, move |app| {
         let _held = app.hold_names();
-        // Rights may have changed since the plan was made.
-        app.repo_for(&c, &plan.repo, Role::Write)?;
+        // Rights may have changed since the plan was made, or it was
+        // made by another credential of the same user.
+        let (_, fence) = app.repo_to_write(&c, &plan.repo)?;
+        fenced(fence.as_ref(), &plan)?;
         let out = app.engine.apply(&plan, c.name())?;
         if out.version.is_some() {
             app.auth.audit(c.name(), "change", &plan.repo, &out.summary);
@@ -1816,14 +1881,47 @@ pub(crate) async fn upload(
 }
 
 /// The repository an upload to `repo` by `c` goes to, before its body
-/// is read: one `c` may write, whose disk, and the data directory's,
-/// takes new bytes ([`crate::ops::disk::Disks::takes`]: 507 when one is
-/// too full).
+/// is read: one `c` may write, or write under some paths
+/// ([`App::repo_to_write`], checked by [`upload_into`]), whose disk, and
+/// the data directory's, takes new bytes
+/// ([`crate::ops::disk::Disks::takes`]: 507 when one is too full).
 pub(crate) async fn upload_to(app: &Arc<App>, c: &Caller, repo: &str) -> Result<RepoInfo> {
     let (c2, repo2) = (c.clone(), repo.to_string());
-    let r = blocking(app, move |app| app.repo_for(&c2, &repo2, Role::Write)).await?;
+    let (r, _) = blocking(app, move |app| app.repo_to_write(&c2, &repo2)).await?;
     app.disk.takes(&r.storage)?;
     Ok(r)
+}
+
+/// The paths a files upload of files named `names` with `params` writes,
+/// as the files format places it: `path` itself, or a directory (`path`
+/// ending in `/`, or none) with each file's own name; and its link
+/// ([`upload_link`]).
+pub(crate) fn upload_paths<'a>(
+    params: &Value,
+    names: impl IntoIterator<Item = Option<&'a str>>,
+) -> Vec<String> {
+    let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+    let path = path.trim_start_matches('/');
+    let mut out: Vec<String> = names
+        .into_iter()
+        .map(|n| {
+            let n = n.unwrap_or("");
+            let n = n.rsplit('/').next().unwrap_or(n);
+            if path.is_empty() || path.ends_with('/') {
+                format!("{path}{n}")
+            } else {
+                path.to_string()
+            }
+        })
+        .collect();
+    out.extend(upload_link(params).map(String::from));
+    out
+}
+
+/// Where a files upload's `link` puts its link, if it asks for one.
+pub(crate) fn upload_link(params: &Value) -> Option<&str> {
+    let link = params.get("link").and_then(Value::as_str)?;
+    Some(link.trim().trim_matches('/')).filter(|l| !l.is_empty())
 }
 
 /// [`upload`] to `r`, as [`upload_to`] found it.
@@ -1842,6 +1940,20 @@ pub(crate) async fn upload_into(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("multipart/form-data"));
+    // A token that writes `r` only under some paths: where a raw body
+    // goes is known before it is read, and so is a form's `path` and
+    // `link` sent in the query (the form's own fields only add to them);
+    // the rest is checked once the form is read.
+    let fence = c.fence(&r.name);
+    if let Some(f) = &fence {
+        if multipart {
+            let path = params.get("path").and_then(Value::as_str);
+            f.check([path, upload_link(&params)].into_iter().flatten())?;
+        } else {
+            let name = params.get("filename").and_then(Value::as_str);
+            f.check(upload_paths(&params, [name]).iter().map(String::as_str))?;
+        }
+    }
     let mut files = Vec::new();
     if multipart {
         let mut m = Multipart::from_request(req, &())
@@ -1903,6 +2015,10 @@ pub(crate) async fn upload_into(
     }
     if files.is_empty() {
         return Err(Error::Invalid("no file in the upload".into()));
+    }
+    if let Some(f) = &fence {
+        let names = files.iter().map(|u| u.filename.as_deref());
+        f.check(upload_paths(&params, names).iter().map(String::as_str))?;
     }
     use crate::serving::upload;
     let want = upload::sums(&headers, &mut params)?;
@@ -2261,6 +2377,8 @@ pub(crate) async fn tokens(
 #[serde(deny_unknown_fields)]
 pub(crate) struct TokenReq {
     pub(crate) name: String,
+    /// Repositories, each whole (`repo`) or by path prefixes
+    /// (`repo:prefix/`); none: all the user's.
     #[serde(default)]
     pub(crate) repos: Vec<String>,
     /// The most it may do: read (the default), write, or admin, asked
@@ -2280,81 +2398,118 @@ pub(crate) async fn token_create(
     Who(c): Who,
     Json(req): Json<TokenReq>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let u = app.require_user(&c)?.clone();
-    // A token cannot do more than the one that made it, nor last longer.
-    if let Some(s) = &c.scope {
-        if s.exchanged {
-            return Err(Error::Forbidden(
-                "a token a trust rule gave makes no token: it would outlast the rule".into(),
-            ));
-        }
-        if req.role > s.role {
-            return Err(Error::Forbidden(format!(
-                "a token of role {} cannot make one of role {}",
-                s.role.as_str(),
-                req.role.as_str()
-            )));
-        }
-        if !s.repos.is_empty()
-            && (req.repos.is_empty() || req.repos.iter().any(|r| !s.repos.contains(r)))
-        {
-            return Err(Error::Forbidden(
-                "a token cannot make one for other repositories".into(),
-            ));
-        }
-    }
-    // A login token (`pkgpod login`) is the caller's own, made as it
-    // logs in: with its password or a console session, never by another
-    // token (which would make itself one that lasts 90 days more).
-    // It lasts 90 days at most and by default; its kind tells it apart
-    // in the list.
-    if req.login && c.scope.is_some() {
-        return Err(Error::Forbidden(
-            "a login token is made with a password or a session, not with a token".into(),
-        ));
-    }
-    let most = if req.login {
-        crate::auth::LOGIN_DAYS
-    } else {
-        pkgpod_engine::settings::DAYS
-    };
-    // Left out, the token never expires (a login token: 90 days). A
-    // number counts days: 0 or less is a mistake, not "never" (it was
-    // read as that).
-    if let Some(d) = req.expires_days
-        && !(1..=most).contains(&d)
-    {
-        let left_out = if req.login { "90" } else { "never" };
-        return Err(Error::field(
-            "expires_days",
-            format!("expires_days {d}: 1 to {most} (left out: {left_out})"),
-        ));
-    }
-    let expires_days = req
-        .expires_days
-        .or(req.login.then_some(crate::auth::LOGIN_DAYS));
-    // A repository there is not would make a token for nothing; one the
-    // user may not read is answered alike.
-    for r in &req.repos {
-        app.repo_for(&c, r, Role::Read)?;
-    }
-    let mut expires = expires_days.map(|d| pkgpod_base::now() + d * 86400);
-    if let Some(until) = c.scope.as_ref().and_then(|s| s.expires) {
-        expires = Some(expires.map_or(until, |e| e.min(until)));
-    }
-    let kind = if req.login {
-        TokenKind::Login
-    } else {
-        TokenKind::User
-    };
-    let (token, info) = app
-        .auth
-        .create_token(&u.name, &req.name, &req.repos, req.role, expires, kind)?;
-    app.auth.audit(c.name(), "token create", &u.name, &req.name);
+    let (token, info) = blocking(&app, move |app| app.make_token(&c, c.name(), req)).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({"token": token, "info": info})),
     ))
+}
+
+impl App {
+    /// Makes the token `req` asks `c` for, of `c`'s user, with an audit
+    /// row by `actor`: returns it (shown once) and its record. A token
+    /// makes none that does more or lasts longer than itself.
+    pub(crate) fn make_token(
+        &self,
+        c: &Caller,
+        actor: &str,
+        mut req: TokenReq,
+    ) -> Result<(String, crate::auth::TokenInfo)> {
+        let u = self.require_user(c)?.clone();
+        // Each entry as it is kept, once: `repo`, or `repo:prefix/`. A
+        // blank one is a mistake, not "every repository".
+        let mut repos: Vec<String> = Vec::new();
+        for r in &req.repos {
+            if r.trim().is_empty() {
+                return Err(Error::field(
+                    "repos",
+                    "an empty entry: name a repository, or repo:prefix/",
+                ));
+            }
+            let e = crate::auth::scope_entry(r)?;
+            if !repos.contains(&e) {
+                repos.push(e);
+            }
+        }
+        req.repos = repos;
+        // A token cannot do more than the one that made it, nor last
+        // longer: its entries are some of the maker's, or narrower
+        // (a repository's prefix, a longer prefix).
+        if let Some(s) = &c.scope {
+            if s.exchanged {
+                return Err(Error::Forbidden(
+                    "a token a trust rule gave makes no token: it would outlast the rule".into(),
+                ));
+            }
+            if req.role > s.role {
+                return Err(Error::Forbidden(format!(
+                    "a token of role {} cannot make one of role {}",
+                    s.role.as_str(),
+                    req.role.as_str()
+                )));
+            }
+            if !s.repos.is_empty()
+                && (req.repos.is_empty()
+                    || req
+                        .repos
+                        .iter()
+                        .any(|r| !crate::auth::entry_within(r, &s.repos)))
+            {
+                return Err(Error::Forbidden(
+                    "a token cannot make one for other repositories".into(),
+                ));
+            }
+        }
+        // A login token (`pkgpod login`) is the caller's own, made as it
+        // logs in: with its password or a console session, never by
+        // another token (which would make itself one that lasts 90 days
+        // more). It lasts 90 days at most and by default; its kind tells
+        // it apart in the list.
+        if req.login && c.scope.is_some() {
+            return Err(Error::Forbidden(
+                "a login token is made with a password or a session, not with a token".into(),
+            ));
+        }
+        let most = if req.login {
+            crate::auth::LOGIN_DAYS
+        } else {
+            pkgpod_engine::settings::DAYS
+        };
+        // Left out, the token never expires (a login token: 90 days). A
+        // number counts days: 0 or less is a mistake, not "never" (it
+        // was read as that).
+        if let Some(d) = req.expires_days
+            && !(1..=most).contains(&d)
+        {
+            let left_out = if req.login { "90" } else { "never" };
+            return Err(Error::field(
+                "expires_days",
+                format!("expires_days {d}: 1 to {most} (left out: {left_out})"),
+            ));
+        }
+        let expires_days = req
+            .expires_days
+            .or(req.login.then_some(crate::auth::LOGIN_DAYS));
+        // A repository there is not would make a token for nothing; one
+        // the user may not read is answered alike.
+        for r in &req.repos {
+            self.repo_for(c, crate::auth::entry_repo(r), Role::Read)?;
+        }
+        let mut expires = expires_days.map(|d| pkgpod_base::now() + d * 86400);
+        if let Some(until) = c.scope.as_ref().and_then(|s| s.expires) {
+            expires = Some(expires.map_or(until, |e| e.min(until)));
+        }
+        let kind = if req.login {
+            TokenKind::Login
+        } else {
+            TokenKind::User
+        };
+        let (token, info) = self
+            .auth
+            .create_token(&u.name, &req.name, &req.repos, req.role, expires, kind)?;
+        self.auth.audit(actor, "token create", &u.name, &req.name);
+        Ok((token, info))
+    }
 }
 
 // ---- host pages ----

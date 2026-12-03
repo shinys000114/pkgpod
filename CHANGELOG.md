@@ -281,7 +281,12 @@ user changes only with `--revoke-tokens`; only a
 token without limits manages its user's tokens; `token create` names
 only repositories its user may read (another name is a 404, as one
 that is not there) and takes `--expires-days` from 1 to 36500 (left
-out, the token never expires; anything else is a 400); a repository's
+out, the token never expires; anything else is a 400); a `--repos`
+entry `<repo>:<prefix>/` makes a token that reads the repository and
+writes a files repository only under that path (uploads, PUTs and
+their links, operations, `rm`, plans applied; elsewhere 403 `this
+token may write only under ...`), another format's not at all, and a
+token makes only its own entries or narrower ones; a repository's
 addresses (`urls`) are set by server admins, as an address takes the
 paths under it, and so is its signing key (`key`), as any of the
 server's keys could be named. A caller without a right to a

@@ -3257,3 +3257,365 @@ fn trusted_publishing() {
     let rule = json!({"name": "x", "claims": {"repository": "org/app"}, "repos": ["out"]});
     assert_eq!(call(&s, Method::POST, "/api/v1/trust", ci, rule).0, 403);
 }
+
+/// The words a token that writes only under storage's monthly/ and
+/// status/ is refused in.
+const TOKEN_PREFIX_SAID: &str = "this token may write only under storage:monthly/, storage:status/";
+
+/// Files repositories storage (top.txt and other/b.img in it) and
+/// other, a deb repository debs, and the admin's token that names
+/// storage by the prefixes monthly/ and status/ and writes, and debs by
+/// pool/. The server and the token.
+fn token_prefix_server() -> (Server, String) {
+    let s = Server::start();
+    s.add_repo("storage files");
+    s.add_repo("other files");
+    s.add_repo("debs deb");
+    s.upload_text("storage", "top.txt", "top");
+    s.upload_text("storage", "other/b.img", "b");
+    s.upload_text("other", "a.txt", "a");
+    let tok = s.add_token("ci --repos storage:monthly/,storage:status/,debs:pool/ --write");
+    (s, tok)
+}
+
+/// A token that names a files repository by path prefixes reads all of
+/// it and writes only under them: a PUT, an upload of the API (a raw
+/// body, a form) and of the CLI, and the link either asks for; elsewhere
+/// (a name that only begins as a prefix does too) it is refused, 403 in
+/// words that say where it may write, and nothing is written. A
+/// repository it does not name is not there to it; one of another
+/// format named by a prefix is read, never written.
+#[test]
+fn token_prefix_puts_and_uploads_only_under_its_prefixes() {
+    let (s, tok) = token_prefix_server();
+    let put = |path: &str| {
+        let url = s.url(&format!("/storage/{path}"));
+        let file = path.split('?').next().unwrap();
+        put_with(&url, ("token", &tok), format!("put {file}"))
+    };
+    for path in ["monthly/acme/hello-1.0.0.img", "status/acme.json"] {
+        let (st, body) = put(path);
+        assert_eq!(st, 201, "{path}: {body}");
+    }
+    let before = s.json(&["versions", "storage"]).as_array().unwrap().len();
+    for path in [
+        "top.txt",
+        "new.txt",
+        "monthly2/x.img",
+        "monthly",
+        "other/b.img",
+    ] {
+        let (st, body) = put(path);
+        assert_eq!(st, 403, "{path}: {body}");
+        assert!(body.contains(TOKEN_PREFIX_SAID), "{path}: {body}");
+    }
+    // The link an upload asks for is a path it writes too.
+    let (st, body) = put("monthly/acme/hello-1.0.1.img?link=latest");
+    assert_eq!(st, 403, "{body}");
+    assert!(body.contains("not at latest"), "{body}");
+    let (st, body) = put("monthly/acme/hello-1.0.1.img?link=monthly/acme/latest");
+    assert_eq!(st, 201, "{body}");
+    let (st, body) = get(
+        &s.url("/storage/monthly/acme/latest"),
+        Some(("token", &tok)),
+    );
+    assert_eq!(
+        (st, body.as_str()),
+        (200, "put monthly/acme/hello-1.0.1.img")
+    );
+
+    // The API's upload: a raw body and a form.
+    let api = |q: &str| format!("{}/api/v1/repos/storage/upload?{q}", s.api);
+    let raw = |q: &str| send_as(Method::POST, &api(q), Who::Bearer(&tok), "raw");
+    let r = raw("path=status/raw.txt");
+    assert_eq!(r.status, 200, "{}", r.body);
+    for q in [
+        "filename=raw.txt",
+        "path=top.txt",
+        "path=monthly/a&link=top",
+    ] {
+        let r = raw(q);
+        assert_eq!(r.status, 403, "{q}: {}", r.body);
+        assert!(r.body.contains(TOKEN_PREFIX_SAID), "{q}: {}", r.body);
+    }
+    let form = |q: &str| {
+        let (ct, body) = form_of("file", b"form");
+        let r = reqwest::blocking::Client::new()
+            .post(api(q))
+            .bearer_auth(&tok)
+            .header("content-type", ct)
+            .body(body)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    let (st, body) = form("path=monthly/acme/");
+    assert_eq!(st, 200, "{body}");
+    for q in ["", "path=other/", "path=monthly/acme/&link=a"] {
+        let (st, body) = form(q);
+        assert_eq!(st, 403, "{q}: {body}");
+        assert!(body.contains(TOKEN_PREFIX_SAID), "{q}: {body}");
+    }
+
+    // The CLI uploads with it, where the server lets it.
+    let file = s.dir.path().join("hello-1.0.2.img");
+    std::fs::write(&file, "cli").unwrap();
+    let file = file.to_str().unwrap();
+    let up = |path: &str| {
+        let at = format!("path={path}");
+        tokens_with(&s, &tok, &["upload", "storage", file, "-s", &at])
+    };
+    up("monthly/acme/").unwrap();
+    let e = up("elsewhere/").unwrap_err();
+    assert!(e.contains(TOKEN_PREFIX_SAID), "{e}");
+
+    // What was written: under the prefixes alone.
+    let after = s.json(&["versions", "storage"]).as_array().unwrap().len();
+    assert_eq!(after, before + 4);
+    let (st, body) = get(&s.url("/storage/top.txt"), Some(("token", &tok)));
+    assert_eq!((st, body.as_str()), (200, "top"));
+    for path in [
+        "new.txt",
+        "monthly2/x.img",
+        "latest",
+        "elsewhere/hello-1.0.2.img",
+    ] {
+        assert_eq!(
+            get(&s.url(&format!("/storage/{path}")), None).0,
+            401,
+            "{path}"
+        );
+        let (st, _) = get(&s.url(&format!("/storage/{path}")), Some(("token", &tok)));
+        assert_eq!(st, 404, "{path}");
+    }
+    let (st, body) = get(
+        &s.url("/storage/monthly/acme/hello-1.0.2.img"),
+        Some(("token", &tok)),
+    );
+    assert_eq!((st, body.as_str()), (200, "cli"));
+    // Not named: not there. Another format's prefix: read, not written.
+    assert_eq!(get(&s.url("/other/a.txt"), Some(("token", &tok))).0, 404);
+    let (st, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos/debs",
+        As::Token(&tok),
+        Value::Null,
+    );
+    assert_eq!((st, &v["role"]), (200, &json!("read")), "{v}");
+    assert!(v.get("writes_under").is_none(), "{v}");
+    let r = send_as(
+        Method::POST,
+        &format!("{}/api/v1/repos/debs/upload?filename=pool/x.deb", s.api),
+        Who::Bearer(&tok),
+        "x",
+    );
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(!r.body.contains("this token may write only"), "{}", r.body);
+}
+
+/// A token that writes only under some paths changes by an operation, a
+/// removal or a plan only paths under them (both ends of a move, a
+/// link's path), whoever made the plan; a change that is not of paths
+/// (a rollback, a label) it makes none of.
+#[test]
+fn token_prefix_operations_and_removals_change_only_paths_under_them() {
+    let (s, tok) = token_prefix_server();
+    s.upload_text("storage", "monthly/acme/a.img", "a");
+    let with = |args: &[&str]| tokens_with(&s, &tok, args);
+    with(&[
+        "op",
+        "storage",
+        "move",
+        "from=monthly/acme/a.img",
+        "to=monthly/acme/a-1.img",
+        "-y",
+    ])
+    .unwrap();
+    for args in [
+        [
+            "op",
+            "storage",
+            "move",
+            "from=monthly/acme/a-1.img",
+            "to=a-1.img",
+            "-y",
+        ],
+        [
+            "op",
+            "storage",
+            "move",
+            "from=other/b.img",
+            "to=monthly/b.img",
+            "-y",
+        ],
+        [
+            "op",
+            "storage",
+            "move",
+            "from=other",
+            "to=monthly/other",
+            "-y",
+        ],
+        [
+            "op",
+            "storage",
+            "link",
+            "path=latest",
+            "to=monthly/acme/a-1.img",
+            "-y",
+        ],
+    ] {
+        let e = with(&args).unwrap_err();
+        assert!(e.contains(TOKEN_PREFIX_SAID), "{args:?}: {e}");
+    }
+    with(&[
+        "op",
+        "storage",
+        "link",
+        "path=monthly/latest",
+        "to=other/b.img",
+        "-y",
+    ])
+    .unwrap();
+    let e = with(&["rm", "storage", "other/b.img", "-y"]).unwrap_err();
+    assert!(e.contains(TOKEN_PREFIX_SAID), "{e}");
+    with(&["rm", "storage", "monthly/latest", "-y"]).unwrap();
+    // Not a change of paths: refused, saying what it may do.
+    for args in [
+        &["rollback", "storage", "1", "-y"][..],
+        &["label", "storage", "x", "--note", "n"],
+    ] {
+        let e = with(args).unwrap_err();
+        assert!(
+            e.contains(&format!(
+                "{TOKEN_PREFIX_SAID}: by uploads, operations and removals"
+            )),
+            "{args:?}: {e}"
+        );
+    }
+    // A plan its user made elsewhere, applied with it: checked as made.
+    let admin = admin_token_of(&s, "admin", &admin_password(&s));
+    let plan = |paths: Value| {
+        let (st, v, _) = call(
+            &s,
+            Method::POST,
+            "/api/v1/repos/storage/remove",
+            As::Token(&admin),
+            json!({ "paths": paths }),
+        );
+        assert_eq!(st, 200, "{v}");
+        v["plan"].as_str().unwrap().to_string()
+    };
+    let apply = |id: &str| {
+        let path = format!("/api/v1/plans/{id}/apply");
+        call(&s, Method::POST, &path, As::Token(&tok), Value::Null)
+    };
+    let (st, v, _) = apply(&plan(json!(["other/b.img"])));
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains(TOKEN_PREFIX_SAID),
+        "{v}"
+    );
+    let (st, v, _) = apply(&plan(json!(["monthly/acme/a-1.img"])));
+    assert_eq!(st, 200, "{v}");
+    // What is left: all but under monthly/ as it was.
+    let tree = cli_ok(&s, "ls storage");
+    assert!(tree.contains("top.txt") && tree.contains("other"), "{tree}");
+    let (st, body) = get(&s.url("/storage/other/b.img"), Some(("token", &tok)));
+    assert_eq!((st, body.as_str()), (200, "b"));
+    assert_eq!(
+        get(
+            &s.url("/storage/monthly/acme/a-1.img"),
+            Some(("token", &tok))
+        )
+        .0,
+        404
+    );
+}
+
+/// A token's prefix entries are kept as `repo:prefix/` (blanks and
+/// slashes evened out) and refused where they name no path or no
+/// repository the user may read; such a token makes tokens of its
+/// entries or narrower ones only, and the repository says where it
+/// writes. Its user's role still caps it: a reader's writes nowhere.
+/// Named whole as well, the repository is written anywhere.
+#[test]
+fn token_prefix_entries_are_kept_and_narrowed_only() {
+    let (s, tok) = token_prefix_server();
+    s.add_user("dev", &[("storage", "read")]);
+    let make = |who: As, repos: Value| {
+        let body = json!({"name": "t", "repos": repos, "role": "write"});
+        call(&s, Method::POST, "/api/v1/tokens", who, body)
+    };
+    let admin = admin_token_of(&s, "admin", &admin_password(&s));
+    let (st, v, _) = make(
+        As::Token(&admin),
+        json!([" storage:/monthly ", "storage:status/"]),
+    );
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(
+        v["info"]["repos"],
+        json!(["storage:monthly/", "storage:status/"])
+    );
+    for (repos, want) in [
+        (json!(["storage:"]), 400),
+        (json!(["storage:a/../b"]), 400),
+        (json!([""]), 400),
+        (json!(["nope:monthly/"]), 404),
+    ] {
+        let (st, v, _) = make(As::Token(&admin), repos.clone());
+        assert_eq!(st, want, "{repos}: {v}");
+    }
+    // Made by such a token: its entries or narrower ones.
+    for (repos, want) in [
+        (json!(["storage:monthly/acme/"]), 201),
+        (json!(["storage:status/", "debs:pool/"]), 201),
+        (json!(["storage"]), 403),
+        (json!(["storage:other/"]), 403),
+        (json!(["other"]), 403),
+        (json!([]), 403),
+    ] {
+        let (st, v, _) = make(As::Token(&tok), repos.clone());
+        assert_eq!(st, want, "{repos}: {v}");
+    }
+    let (st, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos/storage",
+        As::Token(&tok),
+        Value::Null,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["role"], "read");
+    assert_eq!(v["writes_under"], json!(["monthly/", "status/"]));
+    // Its user only reads: it writes nowhere, and is told so as a reader.
+    let (_, v, _) = make(As::User("dev", "dev-password"), json!(["storage:monthly/"]));
+    let dev = v["token"].as_str().unwrap().to_string();
+    let (_, v, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/repos/storage",
+        As::Token(&dev),
+        Value::Null,
+    );
+    assert!(v.get("writes_under").is_none(), "{v}");
+    let (st, body) = put_with(&s.url("/storage/monthly/x.img"), ("token", &dev), "x");
+    assert_eq!(st, 403, "{body}");
+    assert!(!body.contains("this token may write only"), "{body}");
+    // Whole and by a prefix: whole.
+    let both = s.add_token("both --repos storage,storage:monthly/ --write");
+    let (st, body) = put_with(&s.url("/storage/anywhere.txt"), ("token", &both), "x");
+    assert_eq!(st, 201, "{body}");
+    let listed = s.json(&["token", "list"]);
+    let ci = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ci")
+        .unwrap();
+    assert_eq!(
+        ci["repos"],
+        json!(["storage:monthly/", "storage:status/", "debs:pool/"])
+    );
+}

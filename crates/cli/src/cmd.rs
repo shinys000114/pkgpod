@@ -249,9 +249,13 @@ pub enum TokenCmd {
         all: bool,
     },
     /// Make a token; it is printed once.
+    ///
+    /// pkgpod token create ci --repos 'storage:monthly/,storage:status/' --write
     Create {
         name: String,
-        /// Only for these repositories.
+        /// Only for these repositories, each whole or as REPO:PREFIX/:
+        /// such a token reads REPO and writes it (a files repository)
+        /// only under its prefixes.
         #[arg(long, value_delimiter = ',')]
         repos: Vec<String>,
         /// May change repositories (default: read only).

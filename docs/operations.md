@@ -2067,6 +2067,30 @@ older shape fails its checksum. Log in again, or make it anew.
   expires), and `--repos` only repositories the user may read: another
   name is answered 404, as one that is not there. A login token
   (`pkgpod login`) lasts 90 days.
+- A `--repos` entry may name a repository by a path prefix,
+  `<repo>:<prefix>/`, for a job that writes one part of a files
+  repository only:
+
+  ```sh
+  pkgpod token create images --repos 'storage:monthly/,storage:status/' --write
+  ```
+
+  The token reads all of `storage` (as its role and its user allow)
+  and writes it only under `monthly/` and `status/`: an upload or a
+  PUT whose path, or the link it asks for (`link=`), is there; an
+  operation (`move`, `link`, and the like), `pkgpod rm` or a plan
+  applied with it that changes only paths there. Anywhere else it is
+  refused, 403 `this token may write only under storage:monthly/,
+  storage:status/, not at <path>`, a PUT and a raw upload before their
+  body is read; so is a change that is not of paths (a rollback, a
+  label, a setting). `monthly2/` is not under `monthly/`. A
+  repository of another format named by a prefix is read, never
+  written. Named whole as well (`storage,storage:monthly/`), the
+  repository is written anywhere. A token makes tokens of its own
+  entries or narrower ones (`storage:monthly/acme/`), never wider;
+  `pkgpod repo show storage --json` says where it writes
+  (`writes_under`). The prefix is kept with one `/` at its end
+  (`storage:/monthly` is `storage:monthly/`).
 - A password change ends the user's console sessions; set by a server
   admin (`pkgpod user set --password`, `pkgpod admin password`) it
   deletes the user's tokens too unless `--keep-tokens`, changed by the

@@ -1241,6 +1241,32 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         at.version = version;
         at.label = segment.filter(|_| labelled);
     }
+    // A token that writes a files repository only under some paths
+    // ([`crate::auth::Fence`]): its PUT there is a write where the URL's
+    // path and the link it asks for are under them, else refused before
+    // the body is read.
+    if method == Method::PUT
+        && matches!(handler, Handler::Tree)
+        && role.is_some_and(|r| r < Role::Write)
+        && at.caller.fence(&at.served.repo.name).is_some()
+    {
+        let (app2, c, r) = (app.clone(), at.caller.clone(), at.served.repo.clone());
+        let fence = tokio::task::spawn_blocking(move || app2.fenced_write(&c, &r))
+            .await
+            .ok()
+            .flatten();
+        if let Some(f) = fence {
+            // The URL is where the file goes (a ?path= that differs is
+            // refused).
+            let params = query_params(req.uri().query().unwrap_or(""));
+            let path = at.rel.join("/");
+            let link = crate::api::upload_link(&params);
+            match f.check([Some(path.as_str()), link].into_iter().flatten()) {
+                Ok(()) => role = Some(Role::Write),
+                Err(e) => return drained(req, e.into_response()).await,
+            }
+        }
+    }
     let kind = at.served.repo.kind;
     let gate = route.gate(
         role.map(Into::into),

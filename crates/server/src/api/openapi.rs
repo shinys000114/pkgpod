@@ -318,9 +318,15 @@ fn schemas() -> Value {
                     ),
                     ("role", {
                         let mut r = role();
-                        r["description"] = json!("The caller's role on it.");
+                        r["description"] = json!(
+                            "The caller's role on it: read for a token that names it only by path prefixes (see writes_under)."
+                        );
                         r
                     }),
+                    (
+                        "writes_under",
+                        json!({"type": "array", "items": {"type": "string"}, "description": "A files repository the caller's token names only by repo:prefix/ entries, and may write with its user: the prefixes it uploads, PUTs, runs operations and removes under (each ending in /); elsewhere such a write is 403. Left out otherwise."}),
+                    ),
                     (
                         "evicted",
                         json!({"type": "integer", "description": "A proxy's upstream changed: the cached paths it forgot."}),
@@ -866,7 +872,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "repos",
-                        json!({"type": "array", "items": {"type": "string"}, "description": "Repositories it may be used for; empty: all the user's."}),
+                        json!({"type": "array", "items": {"type": "string"}, "description": "Repositories it may be used for, each whole (repo) or by path prefixes (repo:prefix/: it reads the repository and writes a files repository only under the prefix); empty: all the user's."}),
                     ),
                     (
                         "role",
@@ -1746,7 +1752,7 @@ fn schemas() -> Value {
                     ("name", string()),
                     (
                         "repos",
-                        json!({"type": "array", "items": {"type": "string"}, "description": "Empty: all the user's; else repositories the user may read."}),
+                        json!({"type": "array", "items": {"type": "string"}, "description": "Empty: all the user's; else repositories the user may read, each whole (repo) or as repo:prefix/ (kept with one / at the end): the token reads the repository and writes a files repository only under the prefixes it names, a repository of another format not at all. A token makes one of its own entries or narrower ones."}),
                     ),
                     (
                         "role",
