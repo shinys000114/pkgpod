@@ -522,7 +522,9 @@ Operations:
   repository's settings and current tree, proxies' caches), for data
   that has to cross a change of the database schema. Its blobs stay in
   the stores or are hard-linked or copied in (`--blobs`); blobs it
-  names that are missing are listed, and it exits 1. `pkgpod admin
+  names that are missing are listed, and it exits 1. A protected label
+  on a version before the current one stops it, unless
+  `--drop-protected-labels` leaves the label out. `pkgpod admin
   import <dir>` takes one into a new data directory: keys checked by
   fingerprint, the server's rows at once, each repository whole or not
   at all (blobs from the dump or `--blobs-from` stores), each tree

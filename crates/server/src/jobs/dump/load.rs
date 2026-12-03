@@ -987,6 +987,7 @@ mod tests {
             tokens: true,
             downloads: true,
             audit: false,
+            drop_protected_labels: false,
         }
     }
 

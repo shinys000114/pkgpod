@@ -715,7 +715,8 @@ taken first) and goes into a directory that is not there or is empty
   the dump holds.
 
 Left out on purpose: sessions, jobs and their logs, versions before the
-current one and labels on them (listed as warnings), uploads under way
+current one and labels on them (listed as warnings; a protected one
+stops the export, below), uploads under way
 and what formats keep of their repositories outside their versions
 (OCI's record of blobs uploaded before a manifest names them), webhook
 deliveries, proxies' upstream secrets and the key they are sealed
@@ -729,6 +730,15 @@ holds again the names its tree has, and a name it held before the
 export and no longer had, and those a group kept of a member that left
 it, are lost (reserve the ones that matter with the group's
 `reserve`). A mirror's received tree stays in its storage.
+
+A protected label on a version before the current one would be lost
+too: the export refuses it, before it writes anything, and names each
+(`protected labels on versions before the current one ...: <repo>:
+label <name> on version <n>`). Unprotect them (`pkgpod label <repo>
+<name> --unprotect`), or let them go with `--drop-protected-labels`,
+which lists each as a warning (`<repo>: protected label <name> is on
+version <n>, not the current one`). A protected label on the current
+version comes along, protected.
 
 `--blobs none` (the default) writes no blob: they stay in the stores.
 `--blobs link` hard-links them in (refused across filesystems, never a

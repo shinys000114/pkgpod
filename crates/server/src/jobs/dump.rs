@@ -11,7 +11,8 @@
 //! purpose: sessions, jobs and their logs, formats' state of their
 //! repositories (as OCI's uploads), webhook deliveries, publish tokens,
 //! proxies' upstream secrets (given again after an import), versions
-//! before the current one and the labels on them, the OIDC tokens
+//! before the current one and the labels on them (a protected one only
+//! when asked: the export is refused otherwise), the OIDC tokens
 //! exchanged, login locks, the server's own markers, the names
 //! repositories have held; tokens, downloads and the audit log only
 //! when asked.
@@ -107,6 +108,10 @@ pub struct ExportOptions {
     pub tokens: bool,
     pub downloads: bool,
     pub audit: bool,
+    /// Leave out protected labels on versions before the current one
+    /// (a dump holds the current version only); else they refuse the
+    /// export.
+    pub drop_protected_labels: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -458,6 +463,33 @@ pub fn export(
     let objs = Objects::new(db.clone());
     let c = Connection::open_with_flags(&snap, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     log("database copied");
+    // A protected label is one a repository admin said must stay: one a
+    // dump cannot hold (on a version before the current one) is left
+    // out only when asked, before anything is written.
+    if !opt.drop_protected_labels {
+        let mut st = c.prepare(
+            "SELECT r.name, l.name, v.seq
+             FROM labels l JOIN repos r ON r.id = l.repo JOIN versions v ON v.id = l.version
+             WHERE l.protected AND l.version IS NOT r.current ORDER BY r.name, l.name",
+        )?;
+        let held: Vec<String> = st
+            .query_map([], |x| {
+                Ok(format!(
+                    "{}: label {} on version {}",
+                    x.get::<_, String>(0)?,
+                    x.get::<_, String>(1)?,
+                    x.get::<_, i64>(2)?
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if !held.is_empty() {
+            return Err(Error::Conflict(format!(
+                "protected labels on versions before the current one, which a dump does not \
+                 hold: {}; unprotect them, or leave them out with --drop-protected-labels",
+                held.join(", ")
+            )));
+        }
+    }
 
     let mut schema = BTreeMap::new();
     each(
@@ -600,8 +632,14 @@ pub fn export(
                         "protected": x.get::<_, bool>(6)?,
                     }));
                 } else {
+                    let protected = if x.get::<_, bool>(6)? {
+                        "protected "
+                    } else {
+                        ""
+                    };
                     rep.warnings.push(format!(
-                        "{}: label {name} is on version {seq}, not the current one: it is not in the dump",
+                        "{}: {protected}label {name} is on version {seq}, not the current one: \
+                         it is not in the dump",
                         r.name
                     ));
                 }
@@ -1062,6 +1100,7 @@ pub(super) mod tests {
             tokens: true,
             downloads: true,
             audit: true,
+            drop_protected_labels: false,
         };
         let rep = export(&app, &to, opt, &mut |_| {}).unwrap();
 
@@ -1239,6 +1278,41 @@ pub(super) mod tests {
         assert_eq!(rep.copied, 3);
     }
 
+    /// A protected label on a version before the current one, which a
+    /// dump does not hold, stops the export before anything is written,
+    /// named; asked to leave it out, the export warns of it as protected.
+    #[test]
+    fn a_protected_label_a_dump_cannot_hold_refuses_the_export() {
+        let d = tempfile::tempdir().unwrap();
+        let app = app(d.path());
+        seed(&app, d.path());
+        app.engine.set_label_protected("tree", "old", true).unwrap();
+        let mut opt = ExportOptions {
+            blobs: Blobs::None,
+            tokens: false,
+            downloads: false,
+            audit: false,
+            drop_protected_labels: false,
+        };
+        let to = d.path().join("dump");
+        let e = export(&app, &to, opt, &mut |_| {}).unwrap_err();
+        assert!(matches!(e, Error::Conflict(_)), "{e}");
+        let e = e.to_string();
+        assert!(e.contains("tree: label old on version 2"), "{e}");
+        assert!(e.contains("--drop-protected-labels"), "{e}");
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0, "written");
+        opt.drop_protected_labels = true;
+        let rep = export(&app, &to, opt, &mut |_| {}).unwrap();
+        let said = "tree: protected label old is on version 2, not the current one";
+        assert!(
+            rep.warnings.iter().any(|w| w.starts_with(said)),
+            "{:?}",
+            rep.warnings
+        );
+        let r = json_file(&to.join("repos/tree/repo.json"));
+        assert_eq!(r["labels"].as_array().unwrap().len(), 1, "{r}");
+    }
+
     /// A dump with links shares the store's files; it never falls back
     /// to copying.
     #[test]
@@ -1267,6 +1341,7 @@ pub(super) mod tests {
             tokens: false,
             downloads: false,
             audit: false,
+            drop_protected_labels: false,
         };
         let rep = export(&app, &to, opt, &mut |_| {}).unwrap();
         assert_eq!((rep.linked, rep.copied), (1, 0));

@@ -500,6 +500,11 @@ enum AdminCmd {
         /// The audit log too (kept with the dump, not imported).
         #[arg(long)]
         audit: bool,
+        /// Leave out protected labels on versions before the current
+        /// one, which a dump does not hold; without it they stop the
+        /// export.
+        #[arg(long)]
+        drop_protected_labels: bool,
     },
     /// Take a dump (from admin export) into a new data directory: the
     /// configured one, with no database yet, the server not running on
@@ -732,6 +737,7 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             tokens,
             downloads,
             audit,
+            drop_protected_labels,
         } => {
             use pkgpod_server::jobs::dump;
             let opt = dump::ExportOptions {
@@ -739,6 +745,7 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                 tokens,
                 downloads,
                 audit,
+                drop_protected_labels,
             };
             let rep = dump::export(&app, &to, opt, &mut |m| println!("{m}")).map_err(err)?;
             println!(
