@@ -541,7 +541,9 @@ Operations:
   fingerprint, the server's rows at once (every server setting read
   again as this build reads it, one it refuses or does not know left
   out with a warning), each repository whole or not at all (blobs from
-  the dump or `--blobs-from` stores), each tree reported the same as
+  the dump or `--blobs-from` stores; its `"public": true` or `false`
+  of a development build taken as `visibility` `public` or `private`,
+  with a warning), each tree reported the same as
   exported or not; trust rules and tokens are made again, as it
   prints. A dump carries the package names each repository has held
   (`names.jsonl`), so that a group still keeps them from its proxies

@@ -964,7 +964,12 @@ transaction (each setting read again as this pkgpod reads it, as
 `pkgpod settings` would set it: a value it refuses is left out, and so
 is a setting it does not know, each with a warning), then each
 repository, whole or not at all, then the grants on them (one on a
-repository not taken in is left out, with a warning). The storage
+repository not taken in is left out, with a warning). A repository's
+`"public": true` or `false`, which the development builds before the
+schema baseline wrote in place of `visibility`, is taken as
+`visibility` `public` or `private`, with a warning (`<repo>: setting
+public false taken as visibility private`): set `internal` after the
+import where everyone who logs in is to read it. The storage
 `main` is the new data directory's; the others keep the dump's paths
 (`--storage NAME=PATH` puts one elsewhere; one that was inside the old
 data directory must be given its place), so a mirror's received tree

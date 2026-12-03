@@ -758,6 +758,27 @@ fn subject(g: &Value) -> String {
     }
 }
 
+/// Repository `name`'s settings in its `repo.json` `r`, as this pkgpod
+/// names them: the build before the schema baseline says `"public":
+/// true` or `false` where this one says `visibility`, taken as
+/// `public` or `private` (said in `warnings`) when the dump gives no
+/// `visibility`.
+fn repo_settings(name: &str, r: &Value, warnings: &mut Vec<String>) -> Value {
+    let mut s = r.get("settings").cloned().unwrap_or(Value::Null);
+    if let Value::Object(m) = &mut s
+        && !m.contains_key("visibility")
+        && let Some(public) = m.get("public").and_then(Value::as_bool)
+    {
+        m.remove("public");
+        let vis = if public { "public" } else { "private" };
+        m.insert("visibility".into(), Value::from(vis));
+        warnings.push(format!(
+            "{name}: setting public {public} taken as visibility {vis}"
+        ));
+    }
+    s
+}
+
 fn import_repo(
     app: &App,
     from: &Path,
@@ -781,7 +802,7 @@ fn import_repo(
             format: text(r, "format")?.into(),
             kind,
             storage: Some(text(r, "storage")?.into()),
-            settings: r.get("settings").cloned().unwrap_or(Value::Null),
+            settings: repo_settings(name, r, warnings),
         },
         "import",
     )?;
@@ -1471,6 +1492,34 @@ mod tests {
         }
     }
 
+    /// The build before the schema baseline wrote `"public": true` or
+    /// `false`, not `visibility`: taken as public or private, said once
+    /// a repository; a `visibility` given is kept, and "public" beside
+    /// it is left for the settings' check to refuse.
+    #[test]
+    fn visibility_surface_a_dump_s_public_setting_is_its_visibility() {
+        let mut w = Vec::new();
+        for (public, vis) in [(true, "public"), (false, "private")] {
+            let r = json!({"settings": {"public": public, "urls": []}});
+            let s = repo_settings("hello", &r, &mut w);
+            assert_eq!(s, json!({"visibility": vis, "urls": []}));
+        }
+        assert_eq!(
+            w,
+            [
+                "hello: setting public true taken as visibility public",
+                "hello: setting public false taken as visibility private",
+            ]
+        );
+        w.clear();
+        let r = json!({"settings": {"public": true, "visibility": "internal"}});
+        assert_eq!(repo_settings("acme", &r, &mut w), r["settings"]);
+        let r = json!({"settings": {"visibility": "internal"}});
+        assert_eq!(repo_settings("acme", &r, &mut w), r["settings"]);
+        assert_eq!(repo_settings("acme", &json!({}), &mut w), Value::Null);
+        assert!(w.is_empty(), "{w:?}");
+    }
+
     /// A dump the last build before the schema baseline made (the bridge
     /// build, from data of every kind but keys) is taken in whole by
     /// this one: kept in the repository, so that every edit of the
@@ -1490,8 +1539,8 @@ mod tests {
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert!(rep.problems.is_empty(), "{:?}", rep.problems);
         // The markers it kept among its settings, which the new data
-        // makes for itself.
-        let left_out: Vec<String> = [
+        // makes for itself; each repository's "public", its visibility.
+        let mut said: Vec<String> = [
             "downloads_since",
             "listeners_initialized",
             "webhooks.cursor",
@@ -1499,9 +1548,25 @@ mod tests {
         .iter()
         .map(|n| format!("setting {n} is not one this pkgpod knows: left out"))
         .collect();
-        assert_eq!(rep.warnings, left_out);
+        for r in ["cloud", "files", "py"] {
+            said.push(format!(
+                "{r}: setting public true taken as visibility public"
+            ));
+        }
+        assert_eq!(rep.warnings, said);
         let names: Vec<&str> = rep.repos.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["cloud", "files", "py"]);
+        for r in names {
+            let j = json_file(&fixture.join(format!("repos/{r}/repo.json")));
+            assert_eq!(j["settings"]["public"], true, "{r}: as the bridge wrote it");
+            let info = new.engine.repo(r).unwrap();
+            assert_eq!(
+                pkgpod_proto::Visibility::of(&info).as_str(),
+                "public",
+                "{r}"
+            );
+            assert!(info.settings.get("public").is_none(), "{r}");
+        }
         for r in &rep.repos {
             if r.kind == "hosted" {
                 assert_eq!(r.same_root, Some(true), "{}", r.name);

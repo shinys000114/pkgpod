@@ -6,7 +6,7 @@
   "settings": {
     "description": "",
     "urls": [],
-    "visibility": "public",
+    "public": true,
     "keep_versions": 50,
     "keep_days": 30
   },
