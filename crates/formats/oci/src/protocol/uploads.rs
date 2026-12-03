@@ -199,9 +199,11 @@ pub(super) async fn mount(cx: &Ctx, d: &Digest, from: &str) -> Option<Response> 
     if blocking(move || has_blob(&*app, &src_r2, &d2)).await != Some(true) {
         return None;
     }
+    // Another storage's: copied, over a copy marked damaged too; bytes
+    // not of `d` are not taken.
     let (dst, srcp) = (cx.r.store(), src_r.store().path(d));
     if !dst.keep(d) {
-        blocking(move || dst.put_file(&srcp)).await?.ok()?;
+        blocking(move || dst.put_copy(&srcp, &d2)).await?.ok()?;
     }
     // Mounted, but not recorded: an error, not a new upload.
     Some(match record_upload(cx, d).await {

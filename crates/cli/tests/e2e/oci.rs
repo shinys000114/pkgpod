@@ -1143,6 +1143,53 @@ fn oci_mounts_name_a_repository_of_the_same_registry() {
     assert_eq!(mount(&rooted, "z", &own, "app"), 201);
 }
 
+/// A layer a check found changed in place (its length kept), and so
+/// marked damaged, is not here to the registry: a HEAD of it (what a
+/// push asks first) and a GET answer BLOB_UNKNOWN, a mount from it
+/// starts an upload instead, and a manifest naming it waits for it. The
+/// push of it again replaces it and drops the mark.
+#[test]
+fn scrub_oci_a_layer_marked_damaged_is_pushed_again() {
+    let s = Server::start();
+    s.mkrepo("img -f oci");
+    s.mkrepo("other -f oci");
+    let tok = s.mktoken("ci --repos img,other --write");
+    let reg = Reg::of(&s, Some(&tok));
+    let body = b"hello layer 1.0.0";
+    let (m, _, layer) = reg.push_image("img/app", "1.0.0", body);
+    let path = format!("/v2/img/app/blobs/{layer}");
+    assert_eq!(reg.status(Method::HEAD, &path), 200);
+    let hex = layer.strip_prefix("sha256:").unwrap();
+    let store = s.dir.path().join("data/storages/main/store");
+    let file = store.join(&hex[..2]).join(hex);
+    std::fs::write(&file, b"HELLO LAYER 1.0.0").unwrap();
+    let (ok, out) = s.admin(&["check", "--deep"]);
+    assert!(!ok && out.contains("does not have that sha256"), "{out}");
+    let mark = file.with_extension("damaged");
+    assert!(mark.exists(), "{out}");
+
+    assert_eq!(reg.status(Method::HEAD, &path), 404);
+    blob_unknown(&reg, &path);
+    let mount = format!("/v2/other/x/blobs/uploads/?mount={layer}&from=img/app");
+    assert_eq!(reg.status(Method::POST, &mount), 202);
+    let (st, said) = reg.manifest("img/app", "1.0.1", OCI_M, &m);
+    assert!(
+        st == 400 && said.contains("MANIFEST_BLOB_UNKNOWN"),
+        "{said}"
+    );
+
+    // Pushed again, as a client does after the HEAD.
+    assert_eq!(reg.blob("img/app", body), layer);
+    assert!(!mark.exists());
+    let r = reg.req(Method::GET, &path).send().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.bytes().unwrap().as_ref(), body);
+    assert_eq!(reg.manifest("img/app", "1.0.1", OCI_M, &m).0, 201);
+    assert_eq!(reg.status(Method::POST, &mount), 201);
+    let (ok, out) = s.admin(&["check", "--deep"]);
+    assert!(ok, "{out}");
+}
+
 /// A blob uploaded to a repository, which no manifest names yet, is
 /// that repository's alone and only while it lives: another repository
 /// does not serve it by its digest, and a repository deleted and made

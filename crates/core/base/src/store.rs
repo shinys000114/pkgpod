@@ -105,13 +105,15 @@ impl Store {
         whole(&self.path(d), len) && !self.damaged(d)
     }
 
-    /// Whether the store has `d`; if so, its time is set to now, so
-    /// garbage collection's grace period covers it until it is named by a
-    /// version (an old blob nothing names any more, found here and about
-    /// to be named, is not collected in between).
+    /// Whether the store has `d`, not marked damaged; if so, its time is
+    /// set to now, so garbage collection's grace period covers it until
+    /// it is named by a version (an old blob nothing names any more,
+    /// found here and about to be named, is not collected in between).
+    /// One marked damaged is not there to whoever would copy or fetch it
+    /// in: the copy replaces it and drops the mark.
     pub fn keep(&self, d: &Digest) -> bool {
         let p = self.path(d);
-        if p.is_file() {
+        if p.is_file() && !self.damaged(d) {
             touch(&p);
             true
         } else {
@@ -189,6 +191,15 @@ impl Store {
     pub fn put_file(&self, src: &Path) -> Result<(Digest, u64)> {
         let f = fs::File::open(src).map_err(|e| Error::io(src, e))?;
         self.put_reader(f)
+    }
+
+    /// Takes in a copy of `src`, which must be blob `d` (another store's
+    /// file of it): one of other bytes is refused, nothing stored.
+    pub fn put_copy(&self, src: &Path, d: &Digest) -> Result<u64> {
+        let mut f = fs::File::open(src).map_err(|e| Error::io(src, e))?;
+        let mut inc = self.incoming()?;
+        io::copy(&mut f, &mut inc).map_err(|e| Error::io(src, e))?;
+        Ok(self.commit(inc, Some(d))?.1)
     }
 
     /// Takes in a file nothing else uses (a staged download): moved into
@@ -446,6 +457,31 @@ mod tests {
                 .next()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_blob_marked_damaged_is_not_kept_and_a_copy_replaces_it() {
+        // keep() takes a blob marked damaged as not there, so the caller
+        // copies a good one in; put_copy() takes only the bytes of the
+        // digest it is given.
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            Store::new(dir.path().join("a")),
+            Store::new(dir.path().join("b")),
+        );
+        let (d, _) = a.put_bytes(b"hello 1.0.0").unwrap();
+        b.put_bytes(b"hello 1.0.0").unwrap();
+        assert!(b.keep(&d));
+        fs::write(b.path(&d), b"HELLO 1.0.0").unwrap();
+        b.mark_damaged(&d).unwrap();
+        assert!(!b.keep(&d));
+        assert_eq!(b.put_copy(&a.path(&d), &d).unwrap(), 11);
+        assert_eq!(b.read(&d).unwrap(), b"hello 1.0.0");
+        assert!(!b.damaged(&d) && b.keep(&d));
+        let other = dir.path().join("other");
+        fs::write(&other, b"acme 1.0.0").unwrap();
+        assert!(b.put_copy(&other, &d).is_err());
+        assert_eq!(b.list().unwrap().len(), 1);
     }
 
     #[test]

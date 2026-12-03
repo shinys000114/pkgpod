@@ -734,6 +734,45 @@ fn gc_keeps_a_subtree_shared_across_storages() {
     );
 }
 
+/// A promotion to a repository on another storage copies the blob
+/// there; a copy there marked damaged is not taken as there: the good
+/// one is copied over it and its mark dropped. On one storage there is
+/// one file, and nothing is copied.
+#[test]
+fn scrub_promotion_replaces_a_copy_marked_damaged() {
+    let (d, e) = engine();
+    e.set_storage("hdd", &d.path().join("hdd"), false).unwrap();
+    hosted(&e, "testing");
+    hosted(&e, "beta");
+    hosted_on(&e, "stable", "hdd");
+    upload(&e, "testing", "x/hello_1", "hello 1.0.0");
+    let sha = Digest::of(b"hello 1.0.0");
+    let (main, hdd) = (
+        e.repo("testing").unwrap().store(),
+        e.repo("stable").unwrap().store(),
+    );
+    // On hdd already, changed in place and marked so by a check.
+    hdd.put_bytes(b"hello 1.0.0").unwrap();
+    std::fs::write(hdd.path(&sha), "HELLO 1.0.0").unwrap();
+    hdd.mark_damaged(&sha).unwrap();
+    let promote = |to: &str| {
+        let p = e
+            .plan_promote("testing", None, &["x/hello_1".into()], to, "test")
+            .unwrap();
+        e.apply(&p, "test").unwrap();
+    };
+    promote("stable");
+    assert_eq!(hdd.read(&sha).unwrap(), b"hello 1.0.0");
+    assert!(!hdd.damaged(&sha));
+    // On one storage, a file marked damaged is not copied onto itself.
+    std::fs::write(main.path(&sha), "HELLO 1.0.0").unwrap();
+    main.mark_damaged(&sha).unwrap();
+    let blobs = main.list().unwrap().len();
+    promote("beta");
+    assert!(main.damaged(&sha));
+    assert_eq!(main.list().unwrap().len(), blobs);
+}
+
 /// A storage's mark: a new data directory's `main` and a storage set
 /// on an empty directory are marked with their ids; a directory with
 /// other files and no mark of the storage's is refused, one its files

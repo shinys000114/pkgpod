@@ -291,9 +291,13 @@ async fn record_upload(cx: &Ctx, d: &Digest) -> Result<(), Response> {
 }
 
 /// May `r` serve blob `d`: referenced by its manifests or uploaded to
-/// it (recorded, not expired), and in its store?
+/// it (recorded, not expired), and in its store, not marked damaged?
+/// One a check marked damaged is not here (a HEAD of it answers 404),
+/// so a push sends it again, which replaces it; nor is it mounted from,
+/// nor taken as there for a manifest pushed meanwhile.
 fn has_blob(app: &dyn Host, r: &RepoInfo, d: &Digest) -> bool {
-    if !r.store().has(d) {
+    let store = r.store();
+    if !store.has(d) || store.damaged(d) {
         return false;
     }
     referenced(app, r).contains(d) || uploaded(app, r).has(&upload_key(d))

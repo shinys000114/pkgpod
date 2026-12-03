@@ -1113,11 +1113,12 @@ with other bytes, or unreadable, is marked so beside it
 (`<sha256>.damaged`; `admin check --deep` marks what it finds so too):
 the next write of its content (an upload of the same file, a proxy's
 fetch of it) replaces it though it has the right length (one stored
-again is otherwise taken as there, unread) and drops the mark; a copy
-put back loses it when a check next reads it through. A registry's
-push is no such upload: asked whether it has the layer, the registry
-says it has, and `docker push` sends nothing; copy the layer back from
-a backup.
+again is otherwise taken as there, unread) and drops the mark; so does
+a promotion to a repository on another storage, copying the good one
+over it, and a copy put back loses it when a check next reads it
+through. An image's layer marked so is not there to the registry (a
+HEAD or GET of it answers `BLOB_UNKNOWN`), so `docker push` sends it
+again.
 
 The scrub reads a file through once in `scrub_days` days, and tells
 one of other bytes on that day. To see all that is still wrong, run

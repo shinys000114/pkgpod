@@ -1298,13 +1298,21 @@ impl Engine {
             for (p, entry) in &picked {
                 if let Entry::Blob { sha256, .. } = entry {
                     // Another storage: the bytes are copied once, with
-                    // what the entry references (an image's layers).
+                    // what the entry references (an image's layers). A
+                    // copy there marked damaged is replaced by this
+                    // one, unless this one is marked so too (or is the
+                    // same file: one storage).
                     let mut need = vec![*sha256];
                     need.extend(f.references(entry, &src_store));
                     for d in need {
-                        if !dst_store.keep(&d) && src_store.has(&d) {
-                            dst_store.put_file(&src_store.path(&d))?;
+                        if dst_store.keep(&d)
+                            || src_store.root() == dst_store.root()
+                            || !src_store.has(&d)
+                            || src_store.damaged(&d)
+                        {
+                            continue;
                         }
+                        dst_store.put_copy(&src_store.path(&d), &d)?;
                     }
                 }
                 e.put(p, entry.clone())?;

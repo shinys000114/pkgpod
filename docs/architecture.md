@@ -253,7 +253,10 @@ place, so it is either complete or absent. Blobs never change. One
 stored again is taken as there, unread, where a file of its length is,
 unless a check that read it through found it damaged and marked it
 (`<sha256>.damaged` beside it): then it is written anew and the mark
-dropped.
+dropped. A blob marked so is not there to what would copy or fetch it
+in (`Store::keep`: a promotion to another storage copies the good one
+over it), nor to the registry, which answers a HEAD of it 404 so that
+a push sends it again.
 
 A hosted repository's content is a **state tree**
 (`pkgpod_engine::tree`): directories stored as content-addressed
