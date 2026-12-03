@@ -55,12 +55,13 @@ pub struct Jobs {
     cancelled: Mutex<Option<crate::Checked>>,
 }
 
-/// A job running here: its id, its cancel, and its repository as the
-/// job's start found it (that one, not another made again under its
-/// name).
+/// A job running here: its id, its cancel, whether a caller cancelled
+/// it (not the server's stop alone), and its repository as the job's
+/// start found it (that one, not another made again under its name).
 struct Running {
     id: i64,
     cancel: Arc<AtomicBool>,
+    asked: Arc<AtomicBool>,
     repo: RepoInfo,
 }
 
@@ -636,7 +637,8 @@ impl Jobs {
 
     /// Asks job `id`, running in repository `repo` as its caller found
     /// it, to stop: not a job of another repository, made again under
-    /// its name. Returns the job's repository.
+    /// its name. Returns the job's repository. It ends `cancelled`, the
+    /// server stopping meanwhile or not: it is not run again.
     pub fn cancel(&self, id: i64, repo: &RepoInfo) -> Result<RepoInfo> {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let Some(j) = running
@@ -645,6 +647,7 @@ impl Jobs {
         else {
             return Err(Error::Conflict(format!("job {id} is not running")));
         };
+        j.asked.store(true, Ordering::Relaxed);
         j.cancel.store(true, Ordering::Relaxed);
         let r = j.repo.clone();
         drop(running);
@@ -703,23 +706,28 @@ impl Jobs {
 }
 
 /// What a stopping server writes for the jobs that did not end in time
-/// (their threads end with the process).
+/// (their threads end with the process): stopped, but one a caller
+/// cancelled, which is not run again.
 pub fn stopped(app: &App) {
-    let ids: Vec<i64> = app
+    let ids: Vec<(i64, bool)> = app
         .jobs
         .running
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
-        .map(|j| j.id)
+        .map(|j| (j.id, j.asked.load(Ordering::Relaxed)))
         .collect();
-    for id in ids {
+    for (id, asked) in ids {
         tracing::warn!("job {id} did not stop in time: cut");
+        let (state, summary) = match asked {
+            true => ("cancelled", CANCELLED_CUT),
+            false => ("stopped", STOPPED),
+        };
         let _ = app.db.write(|tx| {
             tx.execute(
-                "UPDATE jobs SET state = 'stopped', finished = ?1, summary = ?2
-                 WHERE id = ?3 AND state IN ('queued', 'running')",
-                params![now(), STOPPED, id],
+                "UPDATE jobs SET state = ?1, finished = ?2, summary = ?3
+                 WHERE id = ?4 AND state IN ('queued', 'running')",
+                params![state, now(), summary, id],
             )
         });
     }
@@ -727,6 +735,10 @@ pub fn stopped(app: &App) {
 
 /// The summary of a job the server stopped as it stopped.
 const STOPPED: &str = "the server stopped";
+
+/// The summary of a cancelled job that had not ended when the server
+/// stopped.
+const CANCELLED_CUT: &str = "cancelled; the server stopped before it ended";
 
 /// What a job runs: (all fine, summary, report) or why it failed.
 type Work = Box<
@@ -894,6 +906,7 @@ pub(crate) fn start_again(
     // Nothing runs on a storage found offline.
     app.engine.writable(&r)?;
     let cancel = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicBool::new(false));
     let id = {
         let mut running = app.jobs.running.lock().unwrap_or_else(|e| e.into_inner());
         if app.jobs.stopping.load(Ordering::Relaxed) {
@@ -923,6 +936,7 @@ pub(crate) fn start_again(
             Running {
                 id,
                 cancel: cancel.clone(),
+                asked: asked.clone(),
                 repo: r.clone(),
             },
         );
@@ -1002,7 +1016,12 @@ pub(crate) fn start_again(
                 tracing::error!("job {id}: {kind2} of {} panicked: {why}", r.name);
                 ("failed", "internal error".to_string(), Value::Null)
             });
-            if state == "cancelled" && app2.jobs.stopping.load(Ordering::Relaxed) {
+            // Stopped by the server's stop alone: run again at start. A
+            // caller's cancel stays one.
+            if state == "cancelled"
+                && !asked.load(Ordering::Relaxed)
+                && app2.jobs.stopping.load(Ordering::Relaxed)
+            {
                 state = "stopped";
                 summary = STOPPED.to_string();
             }
@@ -2094,6 +2113,83 @@ mod tests {
             Box::new(|_, _, _, _| unreachable!()),
         );
         assert!(matches!(e, Err(Error::Conflict(_))), "{e:?}");
+    }
+
+    /// A job a caller cancelled ends cancelled though the server stops
+    /// before it ends, and is not run again at start; one the stop
+    /// alone cancelled is stopped. One that does not end in time is
+    /// recorded so too.
+    #[test]
+    fn jobs_d4_a_callers_cancel_during_a_stop_stays_cancelled() {
+        let (_d, app) = app();
+        let a = made(&app, "acme", Kind::Hosted, json!({}));
+        let h = made(&app, "hello", Kind::Hosted, json!({}));
+        let release = Arc::new(AtomicBool::new(false));
+        // Ends once cancelled and the server stops (or released).
+        let run = |r: &RepoInfo| {
+            let release = release.clone();
+            start(
+                &app,
+                &app.hold_names(),
+                r.clone(),
+                "test",
+                "ann",
+                Box::new(move |app, _, cancel, _| {
+                    while !(cancel.load(Ordering::Relaxed)
+                        && app.jobs.stopping.load(Ordering::Relaxed))
+                        && !release.load(Ordering::Relaxed)
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err("interrupted".into())
+                }),
+            )
+            .unwrap()
+        };
+        let (ja, jh) = (run(&a), run(&h));
+        app.jobs.cancel(ja, &a).unwrap();
+        app.jobs.cancel_all();
+        all_ended(&app);
+        let state = |id| {
+            let j = get(&app.db, id).unwrap();
+            (j.state, j.summary)
+        };
+        assert_eq!(state(ja), ("cancelled".into(), "interrupted".into()));
+        assert_eq!(state(jh), ("stopped".into(), STOPPED.into()));
+
+        // Cut as the server stopped, before they ended.
+        let (_d, app) = self::app();
+        let a = made(&app, "acme", Kind::Hosted, json!({}));
+        let h = made(&app, "hello", Kind::Hosted, json!({}));
+        let hold = |r: &RepoInfo| {
+            let release = release.clone();
+            start(
+                &app,
+                &app.hold_names(),
+                r.clone(),
+                "test",
+                "ann",
+                Box::new(move |_, _, _, _| {
+                    while !release.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err("interrupted".into())
+                }),
+            )
+            .unwrap()
+        };
+        let (ja, jh) = (hold(&a), hold(&h));
+        app.jobs.cancel(ja, &a).unwrap();
+        app.jobs.cancel_all();
+        stopped(&app);
+        let state = |id| {
+            let j = get(&app.db, id).unwrap();
+            (j.state, j.summary)
+        };
+        assert_eq!(state(ja), ("cancelled".into(), CANCELLED_CUT.into()));
+        assert_eq!(state(jh), ("stopped".into(), STOPPED.into()));
+        release.store(true, Ordering::Relaxed);
+        all_ended(&app);
     }
 
     #[test]

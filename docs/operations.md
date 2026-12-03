@@ -980,7 +980,9 @@ pkgpod cleanup                   # the daily run now: old jobs, the audit log
 When the server stops, it stops the running jobs and waits up to 10
 seconds for them to end (a sync's rsync stops with it): they end
 `stopped`, "the server stopped". A job that did not end by then is
-recorded so too. On the next start, a job still recorded as running (the
+recorded so too. One cancelled by hand (`pkgpod job <id> --cancel`)
+ends `cancelled` though the server stops before it ends, and is not
+run again. On the next start, a job still recorded as running (the
 server was killed) is marked `stopped` ("the server stopped during the
 job"), and what imports and uploads left half done is removed.
 
