@@ -1105,9 +1105,12 @@ source's first such failure is sent as `failing`; the first file it
 gives after, whenever that is, as `recovered`. A proxy sends one
 `failing` an hour at most: another within the hour (another source's,
 or the same one's again) is held, and sent once the hour is over if
-that source still fails. A `recovered` is sent only after a `failing`
-sent, so a receiver sees them in pairs. What the server tells is held
-in memory: one that restarts forgets a source that was failing.
+that source still fails. An `upstream` event's `time` is when its
+source began to fail or answered again, a `failing` held included, so a
+webhook made after that is not sent it. A `recovered` is sent only to
+the webhooks its `failing` was sent to, so a receiver sees them in
+pairs. What the server tells is held in memory: one that restarts
+forgets a source that was failing.
 
 A `template` webhook sends the body it is given, with these
 placeholders filled in:

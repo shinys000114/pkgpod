@@ -39,14 +39,15 @@
 //! missed whatever made it, and as the fetch
 //! coordinator tells them (a proxy's sources: one `failing` an hour at
 //! most for each proxy, another held until the hour is over and sent
-//! then if the source still fails, and a `recovered` only after a
-//! `failing` sent).
+//! then, as of when it began, if the source still fails, and a
+//! `recovered` only after a `failing` sent, to the hooks it went to).
 //! Each becomes a delivery per hook that was there when it happened
 //! (from the second the hook was made on), tried at once and again after
 //! 1, 5, 30 minutes and 2 hours when it fails; deliveries are kept 30
-//! days.
+//! days. A round's deliveries are written with where the watch stands
+//! after them: the events of a round that failed are read again.
 
-use std::collections::{HashMap, HashSet, hash_map};
+use std::collections::{HashMap, hash_map};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -526,15 +527,22 @@ pub fn deliveries(app: &App, name: &str, limit: usize) -> Result<Vec<Value>> {
 
 /// Queues a delivery for one hook.
 fn queue(app: &App, hook: i64, event: &str, payload: &Value) -> Result<i64> {
-    let now = pkgpod_base::now();
-    Ok(app.db.write(|tx| {
-        tx.execute(
-            "INSERT INTO webhook_deliveries (hook, event, payload, state, attempts, created, next_try)
-             VALUES (?1, ?2, ?3, 'pending', 0, ?4, ?4)",
-            params![hook, event, payload.to_string(), now],
-        )?;
-        Ok::<_, rusqlite::Error>(tx.last_insert_rowid())
-    })?)
+    Ok(app.db.write(|tx| queue_in(tx, hook, event, payload))?)
+}
+
+/// [`queue`], in a write.
+fn queue_in(
+    tx: &rusqlite::Transaction,
+    hook: i64,
+    event: &str,
+    payload: &Value,
+) -> rusqlite::Result<i64> {
+    tx.execute(
+        "INSERT INTO webhook_deliveries (hook, event, payload, state, attempts, created, next_try)
+         VALUES (?1, ?2, ?3, 'pending', 0, ?4, ?4)",
+        params![hook, event, payload.to_string(), pkgpod_base::now()],
+    )?;
+    Ok(tx.last_insert_rowid())
 }
 
 /// A ping to one hook, delivered with the next round.
@@ -581,9 +589,43 @@ struct Cursor {
 /// The marker (in `state`) that holds the [`Cursor`].
 const CURSOR: &str = "webhooks.cursor";
 
-/// The events since the cursor (and the cursor after them). A new
-/// cursor starts at what is there now: no history is sent.
-fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
+/// An event of a round, for the hooks that take it.
+#[derive(Debug, Clone)]
+struct Event {
+    /// The deliveries' event: `job-failed` for a job that failed.
+    kind: String,
+    repo: String,
+    payload: Value,
+    /// A hook made after this second does not take it: when it
+    /// happened.
+    from: i64,
+    /// The hooks it goes to, if not all that take it: those a
+    /// `recovered`'s `failing` went to.
+    only: Option<Vec<i64>>,
+    /// The source a `failing` tells of: where it went is kept for its
+    /// `recovered` ([`Gate::record`]).
+    failing: Option<SourceKey>,
+}
+
+impl Event {
+    /// What happened at `time` (the payload's), for every hook made by
+    /// then that takes it.
+    fn at(kind: &str, repo: &str, payload: Value) -> Event {
+        Event {
+            kind: kind.to_string(),
+            repo: repo.to_string(),
+            from: payload["time"].as_i64().unwrap_or(0),
+            payload,
+            only: None,
+            failing: None,
+        }
+    }
+}
+
+/// The events since the cursor, and the cursor after them, to be saved
+/// with their deliveries ([`fan_out`]) if it moved. A new cursor starts
+/// at what is there now: no history is sent.
+fn scan(app: &App) -> Result<(Vec<Event>, Option<Cursor>)> {
     let cur: Option<Cursor> =
         crate::auth::keys::get_state(&app.db, CURSOR)?.and_then(|s| serde_json::from_str(&s).ok());
     let now_max = |sql: &str| -> Result<i64> {
@@ -604,7 +646,7 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
             CURSOR,
             Some(&serde_json::to_string(&c).expect("json")),
         )?;
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     let mut out = Vec::new();
     let versions: Vec<(i64, String, String, i64, String, String, i64)> = app.db.read(|c| {
@@ -627,9 +669,9 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
     })?;
     for (id, repo, format, seq, summary, actor, time) in versions {
         cur.version = id;
-        out.push((
-            "version".to_string(),
-            Some(repo.clone()),
+        out.push(Event::at(
+            "version",
+            &repo,
             json!({"event": "version", "repo": repo, "format": format, "version": seq,
                    "summary": summary, "actor": actor, "time": time}),
         ));
@@ -654,9 +696,9 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
     })?;
     for (id, repo, label, seq, actor, time) in labels {
         cur.label = id;
-        out.push((
-            "label".to_string(),
-            Some(repo.clone()),
+        out.push(Event::at(
+            "label",
+            &repo,
             json!({"event": "label", "repo": repo, "label": label, "version": seq,
                    "actor": actor, "time": time}),
         ));
@@ -691,21 +733,15 @@ fn scan(app: &App) -> Result<Vec<(String, Option<String>, Value)>> {
             cur.job_ids.clear();
         }
         cur.job_ids.push(id);
-        out.push((
-            if state == "ok" { "job" } else { "job-failed" }.to_string(),
-            Some(repo.clone()),
+        out.push(Event::at(
+            if state == "ok" { "job" } else { "job-failed" },
+            &repo,
             json!({"event": "job", "repo": repo, "job": id, "kind": kind, "state": state,
                    "summary": summary, "actor": actor, "time": time}),
         ));
     }
-    if !out.is_empty() {
-        crate::auth::keys::set_state(
-            &app.db,
-            CURSOR,
-            Some(&serde_json::to_string(&cur).expect("json")),
-        )?;
-    }
-    Ok(out)
+    let moved = (!out.is_empty()).then_some(cur);
+    Ok((out, moved))
 }
 
 /// A source as the [`Gate`] keys it: proxy, generation, fallback.
@@ -715,11 +751,22 @@ fn source_key(c: &SourceChange) -> SourceKey {
     (c.repo, c.generation, c.fallback.clone())
 }
 
+/// What the [`Gate`] tells of a source: the change, when it happened
+/// (when the gate was given it, within the second), and for a
+/// `recovered` the hooks its `failing` went to.
+#[derive(Debug, Clone, PartialEq)]
+struct Told {
+    change: SourceChange,
+    at: i64,
+    to: Option<Vec<i64>>,
+}
+
 /// Which of what proxies' sources did ([`SourceChange`]) is told, and
 /// when: one `failing` an hour at most for each proxy; another (a source
 /// that fails again, or another source) is held until the proxy's hour
-/// is over, then told if the source did not answer meanwhile. A
-/// `recovered` is told only for a source whose `failing` was, so a
+/// is over, then told if the source did not answer meanwhile, as of when
+/// it began to fail. A `recovered` is told only for a source whose
+/// `failing` was, and only to the hooks that `failing` went to, so a
 /// receiver sees them in pairs, and an outage after a flap is told late
 /// but never lost. What it keeps of a proxy deleted since, or of an
 /// upstream it left, goes ([`Gate::keep_only`]).
@@ -728,50 +775,78 @@ struct Gate {
     /// When each proxy's last `failing` was told.
     last: HashMap<i64, i64>,
     /// The sources whose `failing` was told and that did not answer
-    /// since.
-    told: HashSet<SourceKey>,
-    /// The `failing`s not told yet, oldest first.
-    held: Vec<SourceChange>,
+    /// since: the hooks it went to, once the round's fan-out says
+    /// ([`Gate::record`]).
+    told: HashMap<SourceKey, Option<Vec<i64>>>,
+    /// The `failing`s not told yet, and when each happened, oldest
+    /// first.
+    held: Vec<(SourceChange, i64)>,
+    /// The `recovered`s of sources whose `failing` was told in the same
+    /// round: told the next, once where that went is known.
+    next: Vec<(SourceChange, i64)>,
 }
 
 impl Gate {
-    /// What of `changes` is told at `now` (Unix seconds), what was held
-    /// and may be told now first.
-    fn pass(&mut self, changes: Vec<SourceChange>, now: i64) -> Vec<SourceChange> {
+    /// What of `changes`, which happened at `now` (Unix seconds), is
+    /// told now, what was held and may be told now first.
+    fn pass(&mut self, changes: Vec<SourceChange>, now: i64) -> Vec<Told> {
         self.last.retain(|_, t| now - *t < UPSTREAM_EVERY);
         // An upstream changed: what its proxy's sources did before is
         // over (no answer comes for them).
         for c in &changes {
             let older = |k: (i64, i64)| k.0 == c.repo && k.1 < c.generation;
-            self.held.retain(|h| !older((h.repo, h.generation)));
-            self.told.retain(|t| !older((t.0, t.1)));
+            self.held.retain(|(h, _)| !older((h.repo, h.generation)));
+            self.next.retain(|(h, _)| !older((h.repo, h.generation)));
+            self.told.retain(|t, _| !older((t.0, t.1)));
         }
         let mut out = Vec::new();
+        let next = std::mem::take(&mut self.next);
         let held = std::mem::take(&mut self.held);
-        for c in held.into_iter().chain(changes) {
-            let at = source_key(&c);
+        let new = changes.into_iter().map(|c| (c, now));
+        for (c, at) in next.into_iter().chain(held).chain(new) {
+            let key = source_key(&c);
             if !c.failing {
                 // Answered before its failing was told: nothing to tell.
-                if let Some(i) = self.held.iter().position(|h| source_key(h) == at) {
+                if let Some(i) = self.held.iter().position(|(h, _)| source_key(h) == key) {
                     self.held.remove(i);
-                } else if self.told.remove(&at) {
-                    out.push(c);
+                    continue;
+                }
+                match self.told.get(&key) {
+                    Some(Some(_)) => {
+                        let to = self.told.remove(&key).flatten();
+                        out.push(Told { change: c, at, to });
+                    }
+                    Some(None) => self.next.push((c, at)),
+                    None => {}
                 }
             } else if let hash_map::Entry::Vacant(e) = self.last.entry(c.repo) {
                 e.insert(now);
-                self.told.insert(at);
-                out.push(c);
+                self.told.insert(key, None);
+                out.push(Told {
+                    change: c,
+                    at,
+                    to: None,
+                });
             } else {
-                self.held.push(c);
+                self.held.push((c, at));
             }
         }
         out
     }
 
+    /// The `failing` of source `key` told this round went to `hooks`
+    /// (none where its round's fan-out failed): its `recovered` goes to
+    /// them alone.
+    fn record(&mut self, key: &SourceKey, hooks: Vec<i64>) {
+        if let Some(to @ None) = self.told.get_mut(key) {
+            *to = Some(hooks);
+        }
+    }
+
     /// The proxies it keeps a source of, told or held.
     fn repos(&self) -> Vec<i64> {
-        let mut v: Vec<i64> = self.told.iter().map(|t| t.0).collect();
-        v.extend(self.held.iter().map(|h| h.repo));
+        let mut v: Vec<i64> = self.told.keys().map(|t| t.0).collect();
+        v.extend(self.held.iter().chain(&self.next).map(|(h, _)| h.repo));
         v.sort_unstable();
         v.dedup();
         v
@@ -784,8 +859,9 @@ impl Gate {
     /// which would stay told for good, or be told late for nothing.
     fn keep_only(&mut self, now: &HashMap<i64, i64>) {
         let live = |repo: i64, generation: i64| now.get(&repo) == Some(&generation);
-        self.told.retain(|t| live(t.0, t.1));
-        self.held.retain(|h| live(h.repo, h.generation));
+        self.told.retain(|t, _| live(t.0, t.1));
+        self.held.retain(|(h, _)| live(h.repo, h.generation));
+        self.next.retain(|(h, _)| live(h.repo, h.generation));
     }
 }
 
@@ -807,14 +883,11 @@ fn generations(app: &App, repos: &[i64]) -> Result<HashMap<i64, i64>> {
 
 /// `upstream` events of what proxies' sources did: the repository and
 /// the origin, no more (where the fetch did not know the origin, it is
-/// the upstream's as set). A proxy deleted since, or whose upstream
-/// changed since, tells nothing.
-fn upstream_events(
-    app: &App,
-    changes: &[SourceChange],
-) -> Result<Vec<(String, Option<String>, Value)>> {
+/// the upstream's as set), and when it happened. A proxy deleted since,
+/// or whose upstream changed since, tells nothing.
+fn upstream_events(app: &App, told: &[Told]) -> Result<Vec<Event>> {
     let mut out = Vec::new();
-    for c in changes {
+    for Told { change: c, at, to } in told {
         let Some(now) = crate::fetch::upstream_now(app, c.repo)? else {
             continue;
         };
@@ -830,22 +903,32 @@ fn upstream_events(
             continue;
         };
         let state = if c.failing { "failing" } else { "recovered" };
-        out.push((
-            "upstream".to_string(),
-            Some(now.name.clone()),
+        let mut e = Event::at(
+            "upstream",
+            &now.name,
             json!({"event": "upstream", "repo": now.name, "origin": origin, "state": state,
-                   "time": pkgpod_base::now()}),
-        ));
+                   "time": at}),
+        );
+        if c.failing {
+            e.failing = Some(source_key(c));
+        } else {
+            // To the hooks its failing went to.
+            e.only = Some(to.clone().unwrap_or_default());
+        }
+        out.push(e);
     }
     Ok(out)
 }
 
-/// Queues the events for the hooks that take them: a hook takes what
+/// Queues the events for the hooks that take them, and saves `cursor`
+/// (where the watch stands after them) with them, in one write: the
+/// events of a round that failed are read again. A hook takes what
 /// happened from the second it was made on, never what happened before,
-/// however late the watch reads it.
-fn fan_out(app: &App, events: &[(String, Option<String>, Value)]) -> Result<usize> {
-    if events.is_empty() {
-        return Ok(0);
+/// however late the watch reads it; a `recovered`, if it took its
+/// `failing`. Returns the hooks each event was queued for.
+fn fan_out(app: &App, events: &[Event], cursor: Option<&Cursor>) -> Result<Vec<Vec<i64>>> {
+    if events.is_empty() && cursor.is_none() {
+        return Ok(Vec::new());
     }
     let all: Vec<(i64, Vec<String>, Vec<String>, i64)> = app.db.read(|c| {
         let mut st =
@@ -860,23 +943,33 @@ fn fan_out(app: &App, events: &[(String, Option<String>, Value)]) -> Result<usiz
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
     })?;
-    let mut n = 0;
-    for (kind, repo, payload) in events {
-        let time = payload["time"].as_i64().unwrap_or(0);
-        for (id, evs, repos, created) in &all {
-            // job-failed is a job too: a hook on job takes it.
-            let wants = evs
-                .iter()
-                .any(|e| e == kind || (e == "job" && kind == "job-failed"));
-            let here =
-                repos.is_empty() || repo.as_ref().is_some_and(|r| repos.iter().any(|x| x == r));
-            if wants && here && time >= *created {
-                queue(app, *id, kind, payload)?;
-                n += 1;
+    app.db.write(|tx| {
+        let mut sent = Vec::with_capacity(events.len());
+        for e in events {
+            let mut to = Vec::new();
+            for (id, evs, repos, created) in &all {
+                // job-failed is a job too: a hook on job takes it.
+                let wants = evs
+                    .iter()
+                    .any(|x| *x == e.kind || (x == "job" && e.kind == "job-failed"));
+                let here = repos.is_empty() || repos.contains(&e.repo);
+                let took = match &e.only {
+                    Some(only) => only.contains(id),
+                    None => e.from >= *created,
+                };
+                if wants && here && took {
+                    queue_in(tx, *id, &e.kind, &e.payload)?;
+                    to.push(*id);
+                }
             }
+            sent.push(to);
         }
-    }
-    Ok(n)
+        if let Some(c) = cursor {
+            let c = serde_json::to_string(c).expect("json");
+            crate::auth::keys::set_state_in(tx, CURSOR, Some(&c))?;
+        }
+        Ok::<_, Error>(sent)
+    })
 }
 
 /// A webhook's URL, read as one: http(s), a query allowed, no user or
@@ -1093,14 +1186,26 @@ pub fn worker(app: Arc<App>) -> tokio::task::JoinHandle<()> {
             tick.tick().await;
             rounds += 1;
             let sources = gate.pass(app.fetch.source_changes(), pkgpod_base::now());
+            // The failings told now: where each went is kept for its
+            // recovered (nowhere, where the round fails).
+            let mut failing: HashMap<SourceKey, Vec<i64>> = sources
+                .iter()
+                .filter(|t| t.change.failing)
+                .map(|t| (source_key(&t.change), Vec::new()))
+                .collect();
             let watched = gate.repos();
             let app2 = app.clone();
             let found = tokio::task::spawn_blocking(move || {
                 // Where the gate keeps anything, its proxies as they are now.
                 let now = (!watched.is_empty()).then(|| generations(&app2, &watched));
-                let sent = scan(&app2).and_then(|mut ev| {
+                let sent = scan(&app2).and_then(|(mut ev, cursor)| {
                     ev.extend(upstream_events(&app2, &sources)?);
-                    fan_out(&app2, &ev)
+                    let to = fan_out(&app2, &ev, cursor.as_ref())?;
+                    Ok(ev
+                        .into_iter()
+                        .zip(to)
+                        .filter_map(|(e, to)| Some((e.failing?, to)))
+                        .collect::<Vec<_>>())
                 });
                 (now, sent)
             })
@@ -1111,9 +1216,13 @@ pub fn worker(app: Arc<App>) -> tokio::task::JoinHandle<()> {
                     Some(Err(e)) => tracing::warn!("webhooks: {e}"),
                     None => {}
                 }
-                if let Err(e) = sent {
-                    tracing::warn!("webhooks: {e}");
+                match sent {
+                    Ok(sent) => failing.extend(sent),
+                    Err(e) => tracing::warn!("webhooks: {e}"),
                 }
+            }
+            for (key, hooks) in failing {
+                gate.record(&key, hooks);
             }
             if let Err(e) = deliver(&app).await {
                 tracing::warn!("webhooks: {e}");
@@ -1238,7 +1347,7 @@ mod tests {
     #[test]
     fn hooks_take_only_what_happened_after_they_were_made() {
         let (_d, app) = crate::serving::proxy::tests::app();
-        assert!(scan(&app).unwrap().is_empty());
+        assert!(scan(&app).unwrap().0.is_empty());
         let h = put_hook(&app, hook("h", "json", &["version"])).unwrap();
         hosted(&app, "old");
         app.db
@@ -1251,12 +1360,18 @@ mod tests {
             })
             .unwrap();
         hosted(&app, "new");
-        let events = scan(&app).unwrap();
+        let (events, cursor) = scan(&app).unwrap();
         assert_eq!(events.len(), 2, "{events:?}");
-        assert_eq!(fan_out(&app, &events).unwrap(), 1);
+        // Read again until the round's deliveries are written.
+        assert_eq!(scan(&app).unwrap().0.len(), 2);
+        let to = fan_out(&app, &events, cursor.as_ref()).unwrap();
+        let id = hook_id(&app, "h").unwrap();
+        assert_eq!(to, [Vec::<i64>::new(), vec![id]]);
         let sent = deliveries(&app, "h", 10).unwrap();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["payload"]["repo"], "new", "{sent:?}");
+        let (events, cursor) = scan(&app).unwrap();
+        assert!(events.is_empty() && cursor.is_none(), "{events:?}");
     }
 
     /// A new version of hosted files repository `repo`, with `path`.
@@ -1482,10 +1597,26 @@ mod tests {
         );
     }
 
+    /// The gate passes `changes` at `now`, and the round sends each
+    /// failing told to hook 7: what it told, and when each happened.
+    fn round(g: &mut Gate, changes: Vec<SourceChange>, now: i64) -> Vec<(SourceChange, i64)> {
+        let told = g.pass(changes, now);
+        for t in &told {
+            if t.change.failing {
+                assert_eq!(t.to, None);
+                g.record(&source_key(&t.change), vec![7]);
+            } else {
+                assert_eq!(t.to, Some(vec![7]), "{t:?}");
+            }
+        }
+        told.into_iter().map(|t| (t.change, t.at)).collect()
+    }
+
     /// A proxy's sources are told failing once an hour at most for
     /// the proxy, whichever fails: another failing is held until the
-    /// hour is over and told then if its source did not answer
-    /// meanwhile; recovered only after a failing told.
+    /// hour is over and told then, as of when it began, if its source
+    /// did not answer meanwhile; recovered only after a failing told, to
+    /// where that went.
     #[test]
     fn hooks_upstream_failing_is_told_once_an_hour_a_proxy() {
         let c = |repo: i64, fallback: Option<&str>, failing: bool| SourceChange {
@@ -1499,30 +1630,68 @@ mod tests {
         let mut g = Gate::default();
         // The upstream fails, then a fallback: the first is told, the
         // other held; the fallback answers before its hour: never told.
-        let told = g.pass(vec![c(1, None, true), c(1, fb, true)], 0);
-        assert_eq!(told, [c(1, None, true)]);
-        let told = g.pass(vec![c(1, fb, false), c(1, None, false)], 60);
-        assert_eq!(told, [c(1, None, false)]);
+        let told = round(&mut g, vec![c(1, None, true), c(1, fb, true)], 0);
+        assert_eq!(told, [(c(1, None, true), 0)]);
+        let told = round(&mut g, vec![c(1, fb, false), c(1, None, false)], 60);
+        assert_eq!(told, [(c(1, None, false), 60)]);
         // Failing again within the hour (a flap, then an outage): held,
-        // and told once the hour is over; another proxy's at once.
-        let told = g.pass(vec![c(1, None, true), c(2, None, true)], 120);
-        assert_eq!(told, [c(2, None, true)]);
-        assert!(g.pass(vec![], 3599).is_empty());
-        assert_eq!(g.pass(vec![], 3600), [c(1, None, true)]);
+        // and told once the hour is over, as of when it began; another
+        // proxy's at once.
+        let told = round(&mut g, vec![c(1, None, true), c(2, None, true)], 120);
+        assert_eq!(told, [(c(2, None, true), 120)]);
+        assert!(round(&mut g, vec![], 3599).is_empty());
+        assert_eq!(round(&mut g, vec![], 3600), [(c(1, None, true), 120)]);
         // A second source failing meanwhile: held an hour more.
-        assert!(g.pass(vec![c(1, fb, true)], 3700).is_empty());
-        let told = g.pass(vec![c(1, None, false)], 3800);
-        assert_eq!(told, [c(1, None, false)]);
-        assert!(g.pass(vec![], 7199).is_empty());
-        assert_eq!(g.pass(vec![], 7200), [c(1, fb, true)]);
-        assert_eq!(g.pass(vec![c(1, fb, false)], 7300), [c(1, fb, false)]);
+        assert!(round(&mut g, vec![c(1, fb, true)], 3700).is_empty());
+        let told = round(&mut g, vec![c(1, None, false)], 3800);
+        assert_eq!(told, [(c(1, None, false), 3800)]);
+        assert!(round(&mut g, vec![], 7199).is_empty());
+        assert_eq!(round(&mut g, vec![], 7200), [(c(1, fb, true), 3700)]);
+        let told = round(&mut g, vec![c(1, fb, false)], 7300);
+        assert_eq!(told, [(c(1, fb, false), 7300)]);
         // Held, then the proxy's upstream changed: forgotten.
-        assert!(g.pass(vec![c(1, None, true)], 7400).is_empty());
+        assert!(round(&mut g, vec![c(1, None, true)], 7400).is_empty());
         let mut next = c(1, None, true);
         next.generation = 1;
-        assert!(g.pass(vec![next.clone()], 7500).is_empty());
-        assert_eq!(g.pass(vec![], 10800), [next]);
+        assert!(round(&mut g, vec![next.clone()], 7500).is_empty());
+        assert_eq!(round(&mut g, vec![], 10800), [(next, 7500)]);
         assert!(g.held.is_empty(), "{:?}", g.held);
+    }
+
+    /// A source that fails and answers within a round: its recovered
+    /// waits for the round after, once where its failing went is known,
+    /// and goes there alone (nowhere, where the failing went nowhere).
+    #[test]
+    fn hooks_upstream_recovered_goes_where_its_failing_went() {
+        let c = |failing: bool| SourceChange {
+            repo: 1,
+            generation: 0,
+            fallback: None,
+            origin: None,
+            failing,
+        };
+        let mut g = Gate::default();
+        let told = g.pass(vec![c(true), c(false)], 0);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((told[0].change.failing, told[0].at), (true, 0));
+        assert_eq!(g.repos(), [1]);
+        g.record(&source_key(&c(true)), vec![3, 5]);
+        let told = g.pass(vec![], 1);
+        assert_eq!(
+            told,
+            [Told {
+                change: c(false),
+                at: 0,
+                to: Some(vec![3, 5])
+            }]
+        );
+        // Its failing's round failed: sent to none.
+        let told = g.pass(vec![c(true)], 4000);
+        assert_eq!(told.len(), 1, "{told:?}");
+        g.record(&source_key(&c(true)), vec![]);
+        let told = g.pass(vec![c(false)], 4001);
+        assert_eq!(told[0].to, Some(vec![]));
+        assert!(g.repos().is_empty());
     }
 
     /// What the gate keeps of a source whose proxy's upstream changed
@@ -1540,8 +1709,12 @@ mod tests {
         };
         let fb = Some("http://127.0.0.1:8/");
         let mut g = Gate::default();
-        let told = g.pass(vec![c(1, None), c(1, fb), c(2, None), c(3, None)], 0);
-        assert_eq!(told, [c(1, None), c(2, None), c(3, None)]);
+        let told = round(
+            &mut g,
+            vec![c(1, None), c(1, fb), c(2, None), c(3, None)],
+            0,
+        );
+        assert_eq!(told, [(c(1, None), 0), (c(2, None), 0), (c(3, None), 0)]);
         assert_eq!(g.repos(), [1, 2, 3]);
         // 1's upstream changed, 2 was deleted, 3 is as it was.
         g.keep_only(&HashMap::from([(1, 1), (3, 0)]));
@@ -1550,7 +1723,7 @@ mod tests {
         // An answer of the upstream 1 left tells nothing; 3's is told.
         let mut back = vec![c(1, None), c(3, None)];
         back.iter_mut().for_each(|x| x.failing = false);
-        assert_eq!(g.pass(back.clone(), 60), [back[1].clone()]);
+        assert_eq!(round(&mut g, back.clone(), 60), [(back[1].clone(), 60)]);
         assert!(g.repos().is_empty());
     }
 
@@ -1563,7 +1736,10 @@ mod tests {
         let (_d, app) = crate::serving::proxy::tests::app();
         let up = "http://127.0.0.1:9/registry/";
         let r = crate::serving::proxy::tests::proxy_repo(&app, "acme", "npm", up);
-        put_hook(&app, hook("up", "json", &["upstream"])).unwrap();
+        let made = put_hook(&app, hook("up", "json", &["upstream"]))
+            .unwrap()
+            .created;
+        let id = hook_id(&app, "up").unwrap();
         let c =
             |repo: i64, fallback: Option<&str>, origin: Option<&str>, failing: bool| SourceChange {
                 repo,
@@ -1575,18 +1751,33 @@ mod tests {
         let fb = "https://registry.example.org/y";
         let mut older = c(r.id, None, Some("http://127.0.0.1:6"), true);
         older.generation = -1;
-        let changes = [
-            c(r.id, None, None, true),
-            c(r.id, Some(fb), Some("https://registry.example.org"), false),
-            c(r.id + 100, None, Some("http://127.0.0.1:7"), true),
-            older,
+        let t = |change: SourceChange, at: i64, to: Option<Vec<i64>>| Told { change, at, to };
+        let told = [
+            t(c(r.id, None, None, true), made + 5, None),
+            t(
+                c(r.id, Some(fb), Some("https://registry.example.org"), false),
+                made + 7,
+                Some(vec![id]),
+            ),
+            t(
+                c(r.id + 100, None, Some("http://127.0.0.1:7"), true),
+                made,
+                None,
+            ),
+            t(older, made, None),
         ];
-        let events = upstream_events(&app, &changes).unwrap();
-        assert_eq!(fan_out(&app, &events).unwrap(), 2);
+        let events = upstream_events(&app, &told).unwrap();
+        assert_eq!(events[0].failing, Some(source_key(&told[0].change)));
+        assert_eq!(fan_out(&app, &events, None).unwrap(), [vec![id], vec![id]]);
         let sent = deliveries(&app, "up", 10).unwrap();
         let payload = |i: usize| {
             let mut p = sent[i]["payload"].clone();
-            assert!(p["time"].as_i64().unwrap() > 0, "{p}");
+            p.as_object_mut().unwrap().remove("time").unwrap()
+        };
+        // When it happened, not when it is sent.
+        assert_eq!((payload(1), payload(0)), (json!(made + 5), json!(made + 7)));
+        let payload = |i: usize| {
+            let mut p = sent[i]["payload"].clone();
             p.as_object_mut().unwrap().remove("time");
             p
         };
@@ -1599,6 +1790,23 @@ mod tests {
         assert_eq!(sent[1]["event"], "upstream");
         let line = text(&sent[1]["payload"]);
         assert_eq!(line, "acme: upstream http://127.0.0.1:9: failing");
+
+        // A source that began to fail before the hook was made (its
+        // failing held, told after): not sent to it, nor the recovered
+        // of a failing it was not sent.
+        let told = [
+            t(c(r.id, None, None, true), made - 1, None),
+            t(
+                c(r.id, Some(fb), Some("https://registry.example.org"), false),
+                made + 9,
+                Some(vec![]),
+            ),
+        ];
+        let events = upstream_events(&app, &told).unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        let none: Vec<i64> = Vec::new();
+        assert_eq!(fan_out(&app, &events, None).unwrap(), [none.clone(), none]);
+        assert_eq!(deliveries(&app, "up", 10).unwrap().len(), 2);
     }
 
     #[test]
