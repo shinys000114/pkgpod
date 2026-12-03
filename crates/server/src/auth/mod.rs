@@ -1777,7 +1777,7 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         "trust rule" | "trust rule remove" | "trust token" | "trust pin" => "trust",
         "listener" | "listener delete" => "listener",
         "key import" | "key generate" | "key default" | "key delete" => "key",
-        "storage" | "storage delete" => "storage",
+        "storage" | "storage delete" | "storage adopt" => "storage",
         "settings" | "gc" | "jobs pruned" | "audit pruned" => "server",
         _ => "repo",
     }
@@ -2486,6 +2486,31 @@ mod tests {
         assert_eq!(a.set_flags("dev", Some(false), None).unwrap().1, 0);
         assert!(!a.token(&now).unwrap().is_admin());
         assert!(a.token(&now).is_some());
+    }
+
+    /// A storage's rows are the storage's, whatever repository has its
+    /// name: its adoption's too, which no repository's Activity shows.
+    #[test]
+    fn audit_storage_adopt_is_the_storage_s() {
+        let (_d, a) = auth();
+        let id = repo(&a, "hdd");
+        for action in ["storage", "storage delete", "storage adopt"] {
+            assert_eq!(audit_kind(action), "storage", "{action}");
+            a.audit("admin", action, "hdd", "");
+        }
+        assert!(a.audit_for(id, 10).unwrap().is_empty());
+        let log = a.audit_log(10).unwrap();
+        assert_eq!(log.len(), 3);
+        for row in &log {
+            assert_eq!(
+                (&row["kind"], &row["repo"]),
+                (&serde_json::json!("storage"), &serde_json::Value::Null)
+            );
+        }
+        let repos: i64 =
+            a.db.read(|c| c.query_row("SELECT count(repo) FROM audit", [], |r| r.get(0)))
+                .unwrap();
+        assert_eq!(repos, 0);
     }
 
     #[test]
