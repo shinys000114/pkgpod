@@ -944,7 +944,8 @@ Every day (the first time an hour after the server starts) the server
 removes old jobs, checks the audit log's hash chain and removes its
 rows past `audit_days` ([The audit log](#the-audit-log)), runs the
 repositories' cleanup rules, then a garbage collection: versions
-that retention no longer keeps go, then the files nothing kept names.
+that retention no longer keeps go, then the files nothing kept names;
+then a scrub ([Scrub](#scrub)).
 Retention, per hosted repository: `keep_versions` (50) versions besides
 the labelled ones and the current one, and those younger than
 `keep_days` (30). Files younger than a day stay, as a plan shown but not
@@ -981,6 +982,40 @@ well. `pkgpod admin check` names what is broken.
 A proxy's cache is kept until it is evicted, by hand or for its size
 limit (`max_mib`): `pkgpod cache <repo>` lists it; `pin`, `unpin`,
 `evict` and `prefetch` take paths.
+
+### Scrub
+
+After the daily garbage collection the server scrubs the storages
+online (one offline is skipped, and its run says so): every file a
+version or a proxy's cache names must be there, of its size, every
+day, and a share of them is read through for its sha256, by the first
+byte of the sha256, so that `scrub_days` days (30; `pkgpod settings
+--scrub-days`) read every file once; 0 reads none, presence and size
+still checked. It reads at most 50 MiB a second and rests while the
+server is busy. On a disk of 600 GiB that is some 20 GiB, about 7
+minutes, a day.
+
+A file found damaged or missing:
+
+- that only proxies' caches name: its rows are forgotten (a pin goes
+  with them) and the file removed; the next request fetches it again
+  from the upstream. Logged as a warning, with an audit row on each
+  proxy.
+- that a version names: never moved or removed, but told. An error in
+  the log, and an audit row on each repository, name the file and
+  every version that names it (the current one, the labelled ones and
+  the twenty newest others), its labels and paths; the scrub's run is
+  `problems` and a `server` event goes to webhooks (once a day). Upload
+  a missing file again, or copy it back from a backup into
+  `store/<first two hex digits>/<sha256>` of its storage. A file of the
+  right length with other bytes is only replaced by a copy: an upload
+  of the same file keeps the damaged one. `pkgpod admin check` lists
+  them all.
+
+The last scrub is kept as its run (`runs.scrub`): files checked,
+read through and their bytes, problems, files damaged or missing and
+how many of them versions name, cache rows forgotten, storages
+offline, and seconds rested.
 
 ## Cleanup rules
 

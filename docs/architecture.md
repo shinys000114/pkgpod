@@ -862,7 +862,8 @@ start, prunes ended jobs past `jobs_days`, checks the audit log's hash
 chain and, while it holds, prunes its rows past `audit_days`
 (`auth::audit::daily`), applies the cleanup rules (these three are
 `jobs::cleanup::daily`), drops formats' state past its expiry
-(`protocols::kv::sweep`), and then runs GC with a grace of a day.
+(`protocols::kv::sweep`), runs GC with a grace of a day, and then
+the scrub (`ops::daily::scrub`).
 `pkgpod cleanup` (`POST /api/v1/cleanup`) runs the jobs', the audit
 log's and the rules' part now, and `pkgpod gc` (server admin,
 `--dry-run`, `--grace-hours`) the GC and the sweep of expired state. A
@@ -883,3 +884,14 @@ version on its storage that names it, with its labels and paths, each
 tree object read once. It also checks the audit log's hash chain
 (`auth::audit::verify`), naming the first row that does not follow
 from the one before. It lists problems and exits 1 if there are any.
+
+The scrub is the same check (`Engine::check_with`) of a share of the
+blobs' sha256 a day: those whose sha256's first byte falls in day
+`d mod scrub_days`'s share of the 256 (`check::Hash`), every blob's
+presence and size each day, reading at most 50 MiB/s and resting a
+second at a time while `App::busy` says so. A bad blob only proxies'
+caches name is forgotten with them (`Engine::cache_forget_blob`): its
+rows, and its file first, since a store keeps a file of the length it
+expects as it finds it. One a version names is never moved or removed,
+only told: log, audit rows on each repository naming it, the `server`
+webhook event, and its run (`runs.scrub`) kept `problems`.
