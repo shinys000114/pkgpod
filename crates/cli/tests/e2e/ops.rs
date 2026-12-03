@@ -497,3 +497,93 @@ fn limit_serving_requests_past_max_requests_are_refused_at_once() {
     assert_eq!(serving(&v, "limit"), 0, "{v}");
     drop(up);
 }
+
+/// The store file of `body` in storage `dir`'s store.
+fn blob_file(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    let h = pkgpod_deb::hash::hash_bytes(body.as_bytes()).sha256;
+    dir.join("store").join(&h[..2]).join(h)
+}
+
+/// `admin check` names what each blob damaged or missing affects: the
+/// versions that name it, the current one and the labelled ones said
+/// so, and where in them.
+#[test]
+fn scrub_admin_check_names_what_a_bad_blob_affects() {
+    let s = Server::start();
+    s.mkrepo("hello -f files");
+    s.upload_text("hello", "hello.txt", "hello 1.0.0");
+    s.pkgpod("label hello prod");
+    s.upload_text("hello", "acme.txt", "acme 1.0.0");
+    let (ok, out) = s.admin(&["check", "--deep"]);
+    assert!(ok && out.ends_with("ok\n"), "{out}");
+    let main = s.dir.path().join("data/storages/main");
+    std::fs::remove_file(blob_file(&main, "hello 1.0.0")).unwrap();
+    std::fs::write(blob_file(&main, "acme 1.0.0"), "ACME 1.0.0").unwrap();
+    let (ok, out) = s.admin(&["check", "--deep"]);
+    assert!(!ok, "{out}");
+    let h = |b: &str| pkgpod_deb::hash::hash_bytes(b.as_bytes()).sha256;
+    let gone = format!(
+        "blob {} on storage main is missing from the store, named by:\n  hello version 3 (current): hello.txt\n  hello version 2 (labels prod): hello.txt\n",
+        h("hello 1.0.0")
+    );
+    assert!(out.contains(&gone), "{out}");
+    let changed = format!(
+        "blob {} on storage main does not have that sha256, named by:\n  hello version 3 (current): acme.txt\n",
+        h("acme 1.0.0")
+    );
+    assert!(out.contains(&changed), "{out}");
+    assert!(out.contains("2 problem(s) found"), "{out}");
+}
+
+/// `admin check`, `export` and `backup` read the storages' marks first,
+/// as the server does as it starts: a storage whose disk is not
+/// mounted is skipped by the check and said so, not every file of it
+/// missing, and no backup or dump is made without its files.
+#[test]
+fn scrub_admin_commands_read_the_storage_marks_first() {
+    let s = Server::start();
+    let hdd = s.dir.path().join("hdd");
+    s.pkgpod(&format!("storage set hdd {}", hdd.display()));
+    s.mkrepo("f -f files --storage hdd");
+    s.upload_text("f", "hello.txt", "hello 1.0.0");
+    s.mkrepo("acme -f files");
+    s.upload_text("acme", "acme.txt", "acme 1.0.0");
+    // Not mounted: the mount point is there, empty.
+    let away = s.dir.path().join("hdd.away");
+    std::fs::rename(&hdd, &away).unwrap();
+    std::fs::create_dir(&hdd).unwrap();
+    let (ok, out) = s.admin(&["check", "--deep"]);
+    assert!(ok, "{out}");
+    let said = format!(
+        "not checked: storage hdd ({}) is offline: its directory is empty, without its mark (not mounted?); mount its disk",
+        hdd.display()
+    );
+    assert!(out.contains(&said), "{out}");
+    assert!(!out.contains("missing"), "{out}");
+    assert!(
+        out.ends_with("ok, but for 1 storage(s) offline, not checked\n"),
+        "{out}"
+    );
+    for (cmd, done) in [
+        ("export", "nothing exported"),
+        ("backup", "nothing backed up"),
+    ] {
+        let to = s.dir.path().join(format!("{cmd}-out"));
+        let (ok, out) = s.admin(&[cmd, to.to_str().unwrap()]);
+        assert!(!ok, "{cmd}: {out}");
+        assert!(
+            out.contains(&format!("1 storage(s) offline: {done}")),
+            "{out}"
+        );
+        assert!(out.contains("storage hdd ("), "{out}");
+        assert!(!to.exists(), "{cmd}: written");
+    }
+    // Mounted again.
+    std::fs::remove_dir(&hdd).unwrap();
+    std::fs::rename(&away, &hdd).unwrap();
+    let (ok, out) = s.admin(&["check", "--deep"]);
+    assert!(ok && out.ends_with("ok\n"), "{out}");
+    let to = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", to.to_str().unwrap()]);
+    assert!(ok, "{out}");
+}

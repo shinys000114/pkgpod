@@ -679,6 +679,9 @@ ever. Until the storage is back:
   repository; garbage collection and the cleanup at start leave its
   directory alone (so an empty mount point is never taken for an empty
   storage, nor filled);
+- `pkgpod admin check` skips it and says so, and `admin backup` and
+  `admin export` are refused (they read the marks first, as the server
+  does);
 - `pkgpod storage list` says why (`offline: its directory is empty,
   without its mark (not mounted?)`), a repository's status has
   `"offline": true` (and `ok` false), `/metrics` has
@@ -754,8 +757,11 @@ sudo -u pkgpod pkgpod admin backup /srv/backups/pkgpod-$(date +%F)
 sudo -u pkgpod pkgpod admin backup /srv/backups/pkgpod-$(date +%F) --mirrors
 ```
 
-A backup is safe while the server runs. It goes into a directory that is
-not there or is empty (made with mode 0700), and holds:
+A backup is safe while the server runs, and refused while a storage is
+offline (a copy without its files would be restored as that storage,
+every file missing): it names the storage and what to do. It goes into
+a directory that is not there or is empty (made with mode 0700), and
+holds:
 
 - `pkgpod.db`: a consistent copy of the database, taken first;
 - `keys/` and `rsa/`: the signing keys;
@@ -808,8 +814,9 @@ sudo -u pkgpod pkgpod admin export /srv/backups/dump-$(date +%F)
 ```
 
 It is safe while the server runs (it reads one copy of the database,
-taken first) and goes into a directory that is not there or is empty
-(mode 0700, its files 0600). Rows are written by name, not by id:
+taken first), refused while a storage is offline (as a backup is), and
+goes into a directory that is not there or is empty (mode 0700, its
+files 0600). Rows are written by name, not by id:
 
 - `server.json`: users with their password hashes, teams and members
   (each a member or an admin of the team), grants, trust rules,
@@ -962,8 +969,15 @@ sudo -u pkgpod pkgpod admin check --deep   # and every file's sha256
 ```
 
 `admin check` is safe while the server runs and exits 1 when it finds
-problems. `pkgpod gc` is for server admins; the console's Server page
-has it too (Storage).
+problems. It checks the files proxies' caches name too, and names each
+file damaged or missing with what it affects: the versions that name it
+(the current one and the labelled ones said so) and where in them, and
+the proxies' caches. Like the server as it starts, it reads the
+storages' marks first: a storage offline (its disk not mounted) is
+skipped and named (`not checked: storage hdd (...) is offline: ...`),
+not every file of it missing, and is no problem of the check's.
+`pkgpod gc` is for server admins; the console's Server page has it
+too (Storage).
 
 The last garbage collection, daily or asked for (a dry run is none),
 and the last daily check of the audit log are kept, however they went:

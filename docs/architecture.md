@@ -878,6 +878,9 @@ versioned repository whole and checks that every blob it names, and
 every blob a proxy's cache names, is in the store with its size;
 `--deep` also hashes each blob. A storage found offline is skipped and
 named (`Engine::offline_storages`).
+The admin commands `check`, `export` and `backup` read the storages'
+marks first (`Engine::check_storages`), as the server does as it
+starts; the last two are refused while one is offline.
 A blob found damaged or missing is then looked for again without
 reading a blob (`check::Bad::uses`): every proxy cache and every
 version on its storage that names it, with its labels and paths, each

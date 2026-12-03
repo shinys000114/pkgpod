@@ -434,7 +434,8 @@ enum AdminCmd {
     /// Back up the data into an empty directory: the database, the
     /// signing keys, the content stores (hard links on the same
     /// filesystem), with --mirrors the mirrors' trees. Safe while the
-    /// server runs.
+    /// server runs; refused while a storage is offline (its disk not
+    /// mounted).
     Backup {
         to: PathBuf,
         /// The mirrors' received trees too.
@@ -450,6 +451,7 @@ enum AdminCmd {
     /// keys, each repository's settings and current tree, proxies'
     /// caches; not sessions, jobs, older versions. Safe while the server
     /// runs; exits 1 if blobs it names are missing (still written).
+    /// Refused while a storage is offline (its disk not mounted).
     Export {
         /// A new or empty directory (mode 0700).
         to: PathBuf,
@@ -494,10 +496,14 @@ enum AdminCmd {
         #[arg(long)]
         keep_listeners: bool,
     },
-    /// Check that every version can be read whole and every blob it
-    /// names is in the store (with --deep, with its sha256), and that
-    /// the audit log's hash chain holds (its first row changed, or after
-    /// one removed); exits 1 on problems. Safe while the server runs.
+    /// Check that every version can be read whole and every blob it or
+    /// a proxy's cache names is in the store with its size (with
+    /// --deep, with its sha256), and that the audit log's hash chain
+    /// holds (its first row changed, or after one removed); a blob
+    /// damaged or missing is named with the versions (their labels) and
+    /// caches it affects. A storage offline (its disk not mounted) is
+    /// skipped and named. Exits 1 on problems. Safe while the server
+    /// runs.
     Check {
         /// Each blob's sha256 too (reads them all).
         #[arg(long)]
@@ -654,6 +660,36 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
         )));
     }
     let app = pkgpod_server::App::open(cfg).map_err(err)?;
+    if matches!(
+        cmd,
+        AdminCmd::Check { .. } | AdminCmd::Export { .. } | AdminCmd::Backup { .. }
+    ) {
+        // The storages' marks first, as the server reads them as it
+        // starts: an empty mount point is a storage offline, not every
+        // blob of it missing.
+        let read = app
+            .engine
+            .check_storages()
+            .and_then(|_| app.engine.offline_storages());
+        let off =
+            read.map_err(|e| client::CliError::other(format!("reading the storages' marks: {e}")))?;
+        if !off.is_empty() && !matches!(cmd, AdminCmd::Check { .. }) {
+            // A copy without its files would be restored or imported
+            // as that storage, every file of it missing.
+            for o in &off {
+                eprintln!("{}", o.said());
+            }
+            let what = if matches!(cmd, AdminCmd::Backup { .. }) {
+                "backed up"
+            } else {
+                "exported"
+            };
+            return Err(client::CliError::other(format!(
+                "{} storage(s) offline: nothing {what}",
+                off.len()
+            )));
+        }
+    }
     match cmd {
         AdminCmd::Password {
             user,
@@ -747,11 +783,35 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
                 if deep { " (hashed)" } else { "" },
                 audit.rows
             );
+            // Skipped, not every file of it missing.
+            for o in &rep.offline {
+                println!("not checked: {}", o.said());
+            }
             for p in &rep.problems {
                 println!("problem: {p}");
             }
             if rep.more() > 0 {
                 println!("... and {} more", rep.more());
+            }
+            // What each blob damaged or missing affects: the versions,
+            // with their labels, and the proxies' caches that name it.
+            for b in &rep.bad {
+                println!(
+                    "blob {} on storage {} {}, named by:",
+                    b.sha256,
+                    b.storage,
+                    b.damage.said()
+                );
+                for u in &b.uses {
+                    println!("  {}", u.said());
+                }
+                if b.more > 0 {
+                    println!("  ... and {} more versions", b.more);
+                }
+            }
+            if rep.bad_total > rep.bad.len() {
+                let more = rep.bad_total - rep.bad.len();
+                println!("... and {more} more blobs damaged or missing");
             }
             // The audit log's hash chain: its first row that does not
             // follow from the one before.
@@ -762,7 +822,10 @@ fn admin(a: &ServerArgs, cmd: AdminCmd) -> Result<(), client::CliError> {
             if total > 0 {
                 return Err(client::CliError::other(format!("{total} problem(s) found")));
             }
-            println!("ok");
+            match rep.offline.len() {
+                0 => println!("ok"),
+                n => println!("ok, but for {n} storage(s) offline, not checked"),
+            }
         }
     }
     Ok(())
