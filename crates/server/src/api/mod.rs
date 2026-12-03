@@ -1866,8 +1866,10 @@ pub(crate) async fn republish(
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
         let _held = app.hold_names();
-        app.repo_for(&c, &repo, Role::Write)?;
-        let v = app.engine.republish(&repo, c.name())?;
+        let r = app.repo_for(&c, &repo, Role::Write)?;
+        // As the server's would: its key kept, its republishes no
+        // longer held.
+        let v = crate::jobs::republish::by_hand(app, &r, c.name())?;
         Ok(Json(json!({"version": v.map(|v| v.seq)})))
     })
     .await

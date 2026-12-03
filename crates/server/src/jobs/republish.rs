@@ -14,12 +14,21 @@
 //!
 //! The check runs as the server starts, every hour after, and after a
 //! key changes ([`soon`]).
+//!
+//! A republish the server stopped under (killed as it ran, out of
+//! memory say) is run again as one of its chain ([`super::STARTS`]),
+//! whether the start's [`super::requeue`] or a check finds it. A chain
+//! that has started that many times holds the repository's republishes
+//! (`republish_held:<repository id>` in `state`): the check starts none
+//! of it, else every start of the server would start one again, until a
+//! republish by hand ([`by_hand`]) publishes it.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use pkgpod_base::now;
 use pkgpod_engine::{RepoInfo, Signer};
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 
 use crate::auth::keys::{get_state, set_state};
@@ -77,6 +86,53 @@ fn marker(id: i64) -> String {
     format!("signed_with:{id}")
 }
 
+/// The mark of repository `id`, whose republishes the stop guard holds:
+/// the last job of the chain.
+fn held(id: i64) -> String {
+    format!("republish_held:{id}")
+}
+
+/// The stop guard failed republish `job` of repository `repo`: the
+/// server republishes it no more until it is published by hand.
+pub(crate) fn hold(app: &App, repo: i64, job: i64) -> Result<()> {
+    set_state(&app.db, &held(repo), Some(&job.to_string()))
+}
+
+/// The newest republish of repository `repo`, if it was stopped and no
+/// job runs it again yet: the chain a check runs it in.
+fn stopped(app: &App, repo: i64) -> Result<Option<i64>> {
+    Ok(app.db.read(|c| {
+        c.query_row(
+            "SELECT j.id, j.state FROM jobs j WHERE j.repo = ?1 AND j.kind = ?2
+             ORDER BY j.id DESC LIMIT 1",
+            rusqlite::params![repo, KIND],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map(|j| j.filter(|(_, state)| state == "stopped").map(|(id, _)| id))
+    })?)
+}
+
+/// A republish of `r` by hand, by `actor`: what the server's would do,
+/// its key kept as the one `r` was last signed with, and the server's
+/// republishes of `r` no longer held.
+pub(crate) fn by_hand(
+    app: &App,
+    r: &RepoInfo,
+    actor: &str,
+) -> Result<Option<pkgpod_engine::Version>> {
+    let key = key_now(app, r);
+    let v = app.engine.republish(&r.name, actor)?;
+    let kept = match key {
+        Some(k) => set_state(&app.db, &marker(r.id), Some(&k)),
+        None => Ok(()),
+    };
+    if let Err(e) = kept.and_then(|_| set_state(&app.db, &held(r.id), None)) {
+        tracing::warn!("{}: after its republish by hand: {e}", r.name);
+    }
+    Ok(v)
+}
+
 /// Why repository `r` is to be published again now, if it is.
 fn why(app: &App, r: &RepoInfo) -> Result<Option<String>> {
     if !r.kind.versioned()
@@ -122,16 +178,38 @@ pub fn check(app: &Arc<App>) {
     for r in repos {
         match why(app, &r) {
             Ok(Some(why)) => {
-                let names = app.hold_names();
-                match start(app, &names, &r, "server", None, &why) {
-                    Ok(id) => tracing::info!("{}: republish, job {id}: {why}", r.name),
-                    Err(e) => tracing::warn!("{}: republish: {e}", r.name),
+                if let Err(e) = begin(app, &r, &why) {
+                    tracing::warn!("{}: republish: {e}", r.name);
                 }
             }
             Ok(None) => {}
             Err(e) => tracing::warn!("{}: republish check: {e}", r.name),
         }
     }
+}
+
+/// Starts the republish of `r` a check found due for `why`: none while
+/// the stop guard holds its republishes; one its last stopped republish
+/// runs again in, if it was; else a new one.
+fn begin(app: &Arc<App>, r: &RepoInfo, why: &str) -> Result<()> {
+    if let Some(job) = get_state(&app.db, &held(r.id))? {
+        tracing::warn!(
+            "{}: not published again ({why}): the server stopped during its republishes \
+             {} times (job {job}); `pkgpod repo republish {}` publishes it by hand, and lets \
+             the server do so again",
+            r.name,
+            super::STARTS,
+            r.name
+        );
+        return Ok(());
+    }
+    if let Some(job) = stopped(app, r.id)? {
+        return super::again(app, job, r.id, KIND);
+    }
+    let names = app.hold_names();
+    let id = start(app, &names, r, "server", None, why)?;
+    tracing::info!("{}: republish, job {id}: {why}", r.name);
+    Ok(())
 }
 
 /// Starts a republish of `r` by `actor` (the job running stopped job
@@ -230,6 +308,109 @@ mod tests {
         assert!(!lapses(0, 1, day / 2 - 1));
         assert!(lapses(0, 1, day / 2));
         assert!(!lapses(0, -1, 100 * day));
+    }
+
+    /// Jobs of kind republish of the repository of id `repo`: (state,
+    /// started, retry_of); returns their ids.
+    fn rows(app: &App, repo: i64, rows: &[(&str, Option<i64>, Option<i64>)]) -> Vec<i64> {
+        app.db
+            .write(|tx| {
+                let mut ids = Vec::new();
+                for (state, started, retry_of) in rows {
+                    tx.execute(
+                        "INSERT INTO jobs (repo, kind, state, actor, created, started, retry_of)
+                         VALUES (?1, ?2, ?3, 'server', 1, ?4, ?5)",
+                        rusqlite::params![repo, KIND, state, started, retry_of],
+                    )?;
+                    ids.push(tx.last_insert_rowid());
+                }
+                Ok::<_, rusqlite::Error>(ids)
+            })
+            .unwrap()
+    }
+
+    /// A signed deb repository `name`, published, its key not known.
+    fn signed(app: &Arc<App>, name: &str) -> RepoInfo {
+        app.create_repo(
+            pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "deb".into(),
+                kind: pkgpod_engine::Kind::Hosted,
+                storage: None,
+                settings: serde_json::json!({}),
+            },
+            "test",
+        )
+        .unwrap();
+        app.engine.republish(name, "test").unwrap();
+        app.engine.repo(name).unwrap()
+    }
+
+    /// A republish the server stopped under three times (it was killed
+    /// as each ran) fails, and the checks start none after it: not the
+    /// one as the server starts, which would start it with every start.
+    /// A republish by hand publishes it, and lets the server again.
+    #[test]
+    fn jobs_d4_a_republish_that_stops_the_server_is_held_after_three_starts() {
+        let (_d, app) = app();
+        app.keys
+            .generate("a", "acme <a@example.invalid>", false)
+            .unwrap();
+        app.keys
+            .generate("b", "acme <b@example.invalid>", false)
+            .unwrap();
+        let r = signed(&app, "hello");
+        let a = rows(&app, r.id, &[("stopped", Some(1), None)])[0];
+        let b = rows(&app, r.id, &[("stopped", Some(2), Some(a))])[0];
+        let c = rows(&app, r.id, &[("stopped", Some(3), Some(b))])[0];
+        assert!(why(&app, &r).unwrap().is_some());
+        let ids = |app: &App| -> Vec<i64> {
+            crate::jobs::list(&app.db, Some(r.id), 50)
+                .unwrap()
+                .iter()
+                .map(|j| j.id)
+                .collect()
+        };
+        for _ in 0..2 {
+            check(&app);
+            assert!(app.jobs.idle(), "a republish started");
+            assert_eq!(ids(&app), [c, b, a]);
+        }
+        let j = crate::jobs::get(&app.db, c).unwrap();
+        assert_eq!(
+            (j.state.as_str(), j.summary.as_str()),
+            (
+                "failed",
+                "the server stopped during it 3 times: not started again"
+            )
+        );
+        // By hand: its key is known; another key is published again.
+        by_hand(&app, &r, "admin").unwrap();
+        assert!(why(&app, &r).unwrap().is_none());
+        app.keys.set_default("b").unwrap();
+        check(&app);
+        let j = ended(&app, ids(&app)[0]);
+        assert_eq!(
+            (j.state.as_str(), j.retry_of, j.actor.as_str()),
+            ("ok", None, "server"),
+            "{j:?}"
+        );
+    }
+
+    /// A stopped republish that the start did not run again (its storage
+    /// was offline then, say) is run again by a check in its chain.
+    #[test]
+    fn jobs_d4_a_check_runs_a_stopped_republish_in_its_chain() {
+        let (_d, app) = app();
+        app.keys
+            .generate("a", "acme <a@example.invalid>", false)
+            .unwrap();
+        let r = signed(&app, "hello");
+        let a = rows(&app, r.id, &[("stopped", Some(1), None)])[0];
+        check(&app);
+        let jobs = crate::jobs::list(&app.db, Some(r.id), 50).unwrap();
+        let j = ended(&app, jobs[0].id);
+        assert_eq!((j.state.as_str(), j.retry_of), ("ok", Some(a)), "{j:?}");
     }
 
     /// A repository published with no marker is published again once:

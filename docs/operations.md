@@ -993,7 +993,10 @@ that keeps stopping the server (it runs it out of memory, say) is not
 started forever: once three runs of it have started, the stopped one
 is marked failed ("the server stopped during it 3 times: not started
 again"). A run that stopped as it waited for a slot never started and
-does not count. An import is not run again: what it imports, and a
+does not count. A republish failed so holds its repository's: the
+server's checks (as it starts, hourly, after a key change) publish it
+again no more, and its log says so at each, until a republish by hand
+(`pkgpod repo republish <name>`) publishes it and lets them again. An import is not run again: what it imports, and a
 registry's password, are not kept; start it again by hand. The
 repository's status (`ok`) and `pkgpod_mirror_sync_ok` count a stopped
 sync as running, as good as the sync before it, and the status names

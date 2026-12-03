@@ -562,8 +562,9 @@ fn starts(db: &Db, id: i64) -> Result<i64> {
 }
 
 /// [`requeue`] of stopped job `id`, a `kind` of the repository of id
-/// `repo`.
-fn again(app: &Arc<App>, id: i64, repo: i64, kind: &str) -> Result<()> {
+/// `repo` (and a republish check's, [`republish`]). A republish failed
+/// so holds the repository's republishes.
+pub(crate) fn again(app: &Arc<App>, id: i64, repo: i64, kind: &str) -> Result<()> {
     let n = starts(&app.db, id)?;
     if n >= STARTS {
         let why = format!("the server stopped during it {n} times: not started again");
@@ -574,6 +575,9 @@ fn again(app: &Arc<App>, id: i64, repo: i64, kind: &str) -> Result<()> {
             )
         })?;
         tracing::warn!("job {id}: {kind}: {why}");
+        if kind == republish::KIND {
+            republish::hold(app, repo, id)?;
+        }
         return Ok(());
     }
     let names = app.hold_names();

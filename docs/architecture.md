@@ -722,7 +722,11 @@ running when a server was killed are marked so at the next start
 its repository's newest of its kind runs again as a new job by
 `server` whose `retry_of` names it (`jobs::requeue`); once three runs
 of its chain have started (`jobs::STARTS`), the stopped one is marked
-failed instead. An import is not run again (what it imports is not
+failed instead. A republish check that finds a repository's newest
+republish stopped runs it in its chain too, and a republish chain
+failed so holds the repository's republishes (`republish_held:<id>`
+in `state`) until one by hand: the check runs at every start, and
+would begin the chain again with each. An import is not run again (what it imports is not
 kept). Job ids are AUTOINCREMENT: never given again.
 
 Who may read a repository may read its jobs; anyone else is answered

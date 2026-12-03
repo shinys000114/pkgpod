@@ -611,6 +611,54 @@ fn republished(s: &Server, repo: &str, n: usize) -> Vec<Value> {
     }
 }
 
+/// A republish that keeps killing the server (its rows left running) is
+/// failed once its chain has started three times, and the server starts
+/// no other as it starts again: it would with every start. A republish
+/// by hand lets the server publish it again.
+#[test]
+fn jobs_d4_a_republish_that_kills_the_server_is_held_after_three_starts() {
+    let mut s = Server::start();
+    key(&s, "a");
+    key(&s, "b");
+    public_deb(&s, "ppa", "name=noble components=main");
+    upload_deb(&s, "ppa", "hello", "1.0", "all", "-s dists=noble");
+    sql(
+        &s,
+        "INSERT INTO jobs (repo, kind, state, actor, created, started)
+         SELECT id, 'republish', 'stopped', 'server', 1, 1 FROM repos WHERE name = 'ppa';
+         INSERT INTO jobs (repo, kind, state, actor, created, started, retry_of)
+         SELECT repo, kind, 'stopped', actor, 2, 2, id FROM jobs ORDER BY id DESC LIMIT 1;
+         INSERT INTO jobs (repo, kind, state, actor, created, started, retry_of)
+         SELECT repo, kind, 'running', actor, 3, 3, id FROM jobs ORDER BY id DESC LIMIT 1;",
+    );
+    s.restart();
+    let jobs = republishes(&s, "ppa");
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    assert_eq!(
+        (jobs[0]["state"].as_str(), jobs[0]["summary"].as_str()),
+        (
+            Some("failed"),
+            Some("the server stopped during it 3 times: not started again")
+        ),
+        "{jobs:?}"
+    );
+    s.restart();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(republishes(&s, "ppa").len(), 3);
+    s.pkgpod("repo republish ppa");
+    s.pkgpod("key default b");
+    let jobs = republished(&s, "ppa", 4);
+    assert_eq!(
+        (
+            jobs[0]["state"].as_str(),
+            jobs[0]["actor"].as_str(),
+            &jobs[0]["retry_of"]
+        ),
+        (Some("ok"), Some("server"), &Value::Null),
+        "{jobs:?}"
+    );
+}
+
 /// A deb repository whose Release files are valid for a day is published
 /// again by the server before they lapse (as it starts, and hourly);
 /// one that does not lapse yet is not.
