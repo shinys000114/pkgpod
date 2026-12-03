@@ -186,6 +186,8 @@ or content type that does not parse, a method the path does not take):
   `disk_refuse_percent` is told how full it is and the threshold
   (507, code `disk_full`; see [Disk space](#disk-space)).
 - `code`: a short word to tell the error by (`not_found`, `conflict`,
+  `precondition_failed` for a conditional upload whose condition does
+  not hold (412),
   `unknown_field`, `missing_field`, `invalid_value`, `invalid_json`,
   `unauthorized`, `forbidden`, `timeout` for a body not sent whole in
   time (408), `internal`, `storage_full` for a write
@@ -195,7 +197,8 @@ or content type that does not parse, a method the path does not take):
 - `class`: `validation` (fix the request), `auth` (credentials or
   rights), `rate` (too many requests), `transient` (the server's
   failure, which may pass: ask again later) or `permanent` (asking
-  again changes nothing: not found, a conflict).
+  again changes nothing: not found, a conflict, a condition that does
+  not hold).
 - `id`: this answer's. The server logs one line with it, `answered
   <status> <code>, id <id>: <what>` (a 4xx at info, a 5xx at error),
   so the id a user gives finds the line: `pkgpod logs --grep <id>`, or

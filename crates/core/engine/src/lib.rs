@@ -45,6 +45,10 @@ pub enum Error {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A condition the client set on a write does not hold (a files
+    /// upload's `if_absent` or `if_match`): answered 412.
+    #[error("{0}")]
+    Precondition(String),
     /// The repository a write is for, as its caller found it, is
     /// deleted, though one may have been made again under its name since
     /// (which the write is not for): answered as a repository not there.
@@ -67,7 +71,11 @@ impl Error {
     pub fn is_client(&self) -> bool {
         matches!(
             self,
-            Error::Invalid(_) | Error::NotFound(_) | Error::Conflict(_) | Error::Deleted(_)
+            Error::Invalid(_)
+                | Error::NotFound(_)
+                | Error::Conflict(_)
+                | Error::Precondition(_)
+                | Error::Deleted(_)
         )
     }
 

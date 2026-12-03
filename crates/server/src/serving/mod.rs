@@ -30,6 +30,7 @@ pub mod hosts;
 pub mod proxy;
 pub mod stats;
 pub mod status;
+pub(crate) mod upload;
 
 #[cfg(test)]
 mod same_rules;
@@ -2342,6 +2343,14 @@ async fn put(
         }
         params["path"] = json!(path);
     }
+    // The sum it is sent with, and its conditions ([`upload`]).
+    let plain = app.registry.tree(&repo.format).plain;
+    let want = match upload::sums(req.headers(), &mut params)
+        .and_then(|w| upload::conditions(req.headers(), plain, &mut params).map(|()| w))
+    {
+        Ok(w) => w,
+        Err(e) => return drained(req, e.into_response()).await,
+    };
     // At most what the format takes in: refused as the body passes it,
     // with nothing of it kept, not after it is stored whole.
     let limit = app.registry.put_max(&repo.format);
@@ -2349,6 +2358,9 @@ async fn put(
         Ok(x) => x,
         Err(e) => return Error::from(e).into_response(),
     };
+    if let Err(e) = upload::check_sums(want.as_deref(), &[sha256]) {
+        return e.into_response();
+    }
     let up = Upload {
         sha256,
         size,

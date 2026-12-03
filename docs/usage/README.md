@@ -1405,7 +1405,7 @@ The main routes:
 | `GET /api/v1/repos/<repo>/diff?from=&to=` | What changed. |
 | `GET /api/v1/repos/<repo>/tree?path=&version=&served=1` | A directory of a version. |
 | `GET /api/v1/repos/<repo>/packages?q=`, `GET /api/v1/search?q=&repo=` | Packages (search: in the repositories you may read). |
-| `POST /api/v1/repos/<repo>/upload` | An upload: the file as the body (`?filename=`), or a multipart form whose file fields are one upload; the query (or the form's other fields) holds the format's upload parameters. |
+| `POST /api/v1/repos/<repo>/upload` | An upload: the file as the body (`?filename=`), or a multipart form whose file fields are one upload; the query (or the form's other fields) holds the format's upload parameters, and `sha256`, what each file must be ([Checksums](files.md#checksums)). |
 | `POST /api/v1/repos/<repo>/ops/<op>` | A format operation; the body holds its parameters. |
 | `POST /api/v1/repos/<repo>/remove` | Remove paths (`{paths}`). |
 | `POST /api/v1/repos/<repo>/rollback` | `{version}`. |
@@ -1471,7 +1471,7 @@ wrong with the server, each finding with the command that fixes it
 | `repo delete <name>` | Delete it with all its versions and its jobs (`--remove-tree`: a mirror's received files too; `--release`: the groups that list it keep none of the names it held). |
 | `repo republish <name>`, `repo packages <name> [query]`, `repo formats` | Publish again; list packages; every format's kinds, settings by kind and operations. |
 | `repo secret <name> set\|rm\|list` | A proxy's upstream secrets (repository admins); `set` asks for the password or token, or reads it with `--secret-stdin`. |
-| `upload <repo> <files>... -s key=value` | Upload; several files go in one version. |
+| `upload <repo> <files>... -s key=value` | Upload; several files go in one version, each sent with its sha256, which the server checks ([Checksums](files.md#checksums)); files: `--if-absent`, `--if-match` ([Conditional uploads](files.md#conditional-uploads)). |
 | `op <repo> <op> key=value ...` | A format operation (lists comma-separated); shows the plan first. |
 | `rm <repo> <paths>...` | Remove paths of the state tree (as `ls` shows them). |
 | `ls <repo> [path]` | A directory (`-v` a version, `--served` the client tree). |

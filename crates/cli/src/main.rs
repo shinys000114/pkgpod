@@ -114,6 +114,14 @@ pub(crate) enum Cmd {
         /// cache_control=..., meta.<key>=... served with it).
         #[arg(long = "set", short = 's', value_name = "KEY=VALUE")]
         params: Vec<String>,
+        /// files: store only where nothing is at the path yet
+        /// (If-None-Match: *); otherwise refused, exit code 3.
+        #[arg(long)]
+        if_absent: bool,
+        /// files: store only where the file at the path has this sha256
+        /// (If-Match), replacing it; otherwise refused, exit code 3.
+        #[arg(long, value_name = "SHA256")]
+        if_match: Option<String>,
     },
     /// Run an operation of the repository's format (deb: dist-set,
     /// dist-remove, remove, copy, move, file-remove; `pkgpod repo

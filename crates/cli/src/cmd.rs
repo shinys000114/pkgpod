@@ -554,6 +554,14 @@ fn download_name(repo: &Value, params: &[String], fname: &str) -> Option<String>
     (!target.is_empty() && target != fname).then(|| fname.to_string())
 }
 
+/// The sha256 of file `f`, read through (an image may be gigabytes).
+fn sha256_of(f: &std::path::Path) -> Result<String, CliError> {
+    let failed = |e: std::io::Error| CliError::other(format!("{}: {e}", f.display()));
+    let file = std::fs::File::open(f).map_err(failed)?;
+    let (d, _) = pkgpod_base::Digest::of_reader(file).map_err(failed)?;
+    Ok(d.hex())
+}
+
 /// A files entry's metadata (`meta`) as the upload parameters that gave
 /// it: `content_type=... cache_control=... meta.<key>=...`.
 fn meta_text(meta: &Value) -> String {
@@ -873,8 +881,31 @@ pub fn run(
             repo,
             files,
             params,
+            if_absent,
+            if_match,
         } => {
             let q = query(&params)?;
+            let mut conds = Vec::new();
+            if if_absent {
+                conds.push(("if-none-match", "*".to_string()));
+            }
+            if let Some(m) = if_match {
+                if files.len() > 1 {
+                    return Err(CliError::usage(
+                        "--if-match names one file's content: upload that file alone",
+                    ));
+                }
+                let m = m.trim();
+                let tag = if m == "*" || m.starts_with('"') || m.starts_with("W/") {
+                    m.to_string()
+                } else {
+                    format!("\"{m}\"")
+                };
+                conds.push(("if-match", tag));
+            }
+            // The sha256 of each file, which the server checks what
+            // arrived against; one given with -s is sent as it is.
+            let given = params.iter().any(|p| p.starts_with("sha256="));
             // A source package goes with the files its .dsc lists (found
             // next to it; those the repository has already may be left
             // out), as one upload.
@@ -899,7 +930,16 @@ pub fn run(
             let info = c.may_upload(&repo)?;
             if !parts.is_empty() || files.len() > 1 {
                 files.extend(parts);
-                let v = c.upload_many(&repo, &q, &files)?;
+                let mut q = q;
+                if !given {
+                    let sums = files
+                        .iter()
+                        .map(|f| sha256_of(f))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let sep = if q.is_empty() { "" } else { "&" };
+                    q.push_str(&format!("{sep}sha256={}", sums.join(",")));
+                }
+                let v = c.upload_many(&repo, &q, &files, &conds)?;
                 x.print(&v, |v| {
                     for r in v.as_array().into_iter().flatten() {
                         show_outcome(r);
@@ -920,7 +960,10 @@ pub fn run(
                 if let Some(n) = download_name(&info, &params, &fname) {
                     q.push_str(&format!("&name={}", enc(&n)));
                 }
-                let v = c.upload(&repo, &q, &f)?;
+                if !given {
+                    q.push_str(&format!("&sha256={}", sha256_of(&f)?));
+                }
+                let v = c.upload(&repo, &q, &f, &conds)?;
                 x.print(&v, |v| {
                     for r in v.as_array().into_iter().flatten() {
                         show_outcome(r);

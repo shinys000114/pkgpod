@@ -1834,6 +1834,9 @@ pub(crate) async fn upload_into(
     req: Request,
 ) -> Result<Json<Value>> {
     let mut params = crate::serving::query_params(req.uri().query().unwrap_or(""));
+    // Its sums and conditions are checked once its files are in
+    // ([`crate::serving::upload`]).
+    let headers = req.headers().clone();
     let multipart = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1901,6 +1904,11 @@ pub(crate) async fn upload_into(
     if files.is_empty() {
         return Err(Error::Invalid("no file in the upload".into()));
     }
+    use crate::serving::upload;
+    let want = upload::sums(&headers, &mut params)?;
+    let got: Vec<_> = files.iter().map(|f| f.sha256).collect();
+    upload::check_sums(want.as_deref(), &got)?;
+    upload::conditions(&headers, app.registry.tree(&r.format).plain, &mut params)?;
     // The files of one request are one upload: a source package comes
     // with its parts, and several packages make one version, of the
     // repository found above, not one made again under its name since,

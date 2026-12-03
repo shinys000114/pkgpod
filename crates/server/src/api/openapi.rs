@@ -2092,6 +2092,21 @@ fn ops() -> Vec<Op> {
             .query("content_type", string(), "files: its Content-Type, served as given; empty: by its name.")
             .query("cache_control", string(), "files: its Cache-Control, served as given (max-age, s-maxage, stale-while-revalidate, stale-if-error with seconds; no-cache, no-store, no-transform, must-revalidate, proxy-revalidate, must-understand, immutable); empty: the server's.")
             .query("meta.<key>", string(), "files: metadata of its own, served as X-Pkgpod-Meta-<key>: a key of letters, digits and - (in lower case), a value of printable ASCII; at most 16, 2048 bytes together.")
+            .query("sha256", string(), "The sha256 of the file, a comma-separated list of one for each file of a form, in their order: what arrived must be that, else 400 and the repository is unchanged (also as the X-Checksum-Sha256 header).")
+            .query("if_absent", string(), "files: store only where nothing is at the path, else 412 (also as If-None-Match: *).")
+            .query("if_match", string(), "files: store only where the file at the path is one of these (its sha256, its ETag, or * for any file), replacing it; else 412 (also as If-Match).")
+            .map(|mut o| {
+                for (name, desc) in [
+                    ("X-Checksum-Sha256", "The sha256 of the file (or one for each file of a form), as the sha256 parameter."),
+                    ("If-None-Match", "files: * alone: store only where nothing is at the path, else 412."),
+                    ("If-Match", "files: store only where the file at the path has one of these ETags (its sha256, quoted or not; * any file), replacing it; else 412."),
+                ] {
+                    o.v["parameters"].as_array_mut().expect("parameters").push(
+                        json!({"name": name, "in": "header", "description": desc, "schema": string()}),
+                    );
+                }
+                o
+            })
             .map(|mut o| {
                 o.v["requestBody"] = json!({
                     "required": true,

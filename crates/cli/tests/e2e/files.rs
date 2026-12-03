@@ -1593,3 +1593,269 @@ fn meta_uploads_keep_type_cache_and_keys_served_listed_and_versioned() {
 fn tok_for(s: &Server, repo: &str) -> String {
     s.mktoken(&format!("reader-{repo} --repos {repo}"))
 }
+
+/// `m url` with token `tok`, headers `h` and body `body`: its status,
+/// body and headers.
+fn send_with(
+    m: reqwest::Method,
+    url: &str,
+    tok: &str,
+    h: &[(&str, &str)],
+    body: reqwest::blocking::Body,
+) -> (u16, String, reqwest::header::HeaderMap) {
+    let mut r = reqwest::blocking::Client::new()
+        .request(m, url)
+        .bearer_auth(tok)
+        .body(body);
+    for (k, v) in h {
+        r = r.header(*k, *v);
+    }
+    let r = r.send().unwrap();
+    let (st, hs) = (r.status().as_u16(), r.headers().clone());
+    (st, r.text().unwrap_or_default(), hs)
+}
+
+/// An upload is checked against the sha256 its client sends (a PUT's
+/// X-Checksum-Sha256 or ?sha256=, the API's sha256, one for each file
+/// of a form): what did not arrive as sent is refused, 400, and the
+/// repository keeps nothing of it. The CLI sends each file's.
+#[test]
+fn meta_checksums_refuse_what_did_not_arrive() {
+    let s = Server::start();
+    s.add_repo("tools files");
+    let tok = s.mktoken("ci --repos tools --write");
+    let put = |p: &str, h: &[(&str, &str)], body: &str| {
+        let (st, b, _) = send_with(
+            reqwest::Method::PUT,
+            &s.url(&format!("/tools/{p}")),
+            &tok,
+            h,
+            body.to_string().into(),
+        );
+        (st, b)
+    };
+    let there = |p: &str| {
+        send_with(
+            reqwest::Method::GET,
+            &s.url(&format!("/tools/{p}")),
+            &tok,
+            &[],
+            "".into(),
+        )
+        .0
+    };
+    let (hello, other) = (sha("hello"), sha("other"));
+    assert_eq!(
+        put("a.txt", &[("x-checksum-sha256", &hello)], "hello").0,
+        201
+    );
+    let (st, body) = put("b.txt", &[("x-checksum-sha256", &other)], "hello");
+    assert_eq!(st, 400, "{body}");
+    assert!(
+        body.contains(&format!("arrived with sha256 {hello}, not {other}")),
+        "{body}"
+    );
+    assert_eq!(put(&format!("b.txt?sha256={other}"), &[], "hello").0, 400);
+    assert_eq!(
+        put(
+            &format!("b.txt?sha256={hello}"),
+            &[("x-checksum-sha256", &other)],
+            "hello"
+        )
+        .0,
+        400
+    );
+    assert_eq!(put("b.txt?sha256=abc", &[], "hello").0, 400);
+    assert_eq!(there("b.txt"), 404);
+    assert_eq!(put(&format!("b.txt?sha256={hello}"), &[], "hello").0, 201);
+
+    // The API: a raw body, a form of several files (one sum each).
+    let api = |q: &str, body: reqwest::blocking::Body, h: &[(&str, &str)]| {
+        let (st, b, _) = send_with(
+            reqwest::Method::POST,
+            &format!("{}/api/v1/repos/tools/upload?{q}", s.api),
+            &tok,
+            h,
+            body,
+        );
+        (st, b)
+    };
+    let (st, body) = api(&format!("path=c.txt&sha256={other}"), "hello".into(), &[]);
+    assert_eq!(st, 400, "{body}");
+    assert_eq!(there("c.txt"), 404);
+    let form = |sums: &str| {
+        let f = reqwest::blocking::multipart::Form::new()
+            .text("sha256", sums.to_string())
+            .part(
+                "file",
+                reqwest::blocking::multipart::Part::bytes(b"hello".to_vec()).file_name("d1.txt"),
+            )
+            .part(
+                "file",
+                reqwest::blocking::multipart::Part::bytes(b"other".to_vec()).file_name("d2.txt"),
+            );
+        let r = reqwest::blocking::Client::new()
+            .post(format!("{}/api/v1/repos/tools/upload?path=d/", s.api))
+            .bearer_auth(&tok)
+            .multipart(f)
+            .send()
+            .unwrap();
+        (r.status().as_u16(), r.text().unwrap())
+    };
+    for bad in [hello.clone(), format!("{other},{hello}")] {
+        let (st, body) = form(&bad);
+        assert_eq!(st, 400, "{bad}: {body}");
+    }
+    assert_eq!(there("d/d1.txt"), 404);
+    let (st, body) = form(&format!("{hello},{other}"));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(there("d/d2.txt"), 200);
+
+    // The CLI sends each file's sum; one given with -s goes as given.
+    let f = s.dir.path().join("e.txt");
+    std::fs::write(&f, "hello").unwrap();
+    let e = s
+        .cli(&[
+            "upload",
+            "tools",
+            f.to_str().unwrap(),
+            "-s",
+            &format!("sha256={other}"),
+        ])
+        .unwrap_err();
+    assert!(
+        e.contains("exit status: 2") && e.contains("arrived with sha256"),
+        "{e}"
+    );
+    s.cli(&["upload", "tools", f.to_str().unwrap()]).unwrap();
+    let g = s.dir.path().join("g.txt");
+    std::fs::write(&g, "other").unwrap();
+    s.cli(&[
+        "upload",
+        "tools",
+        f.to_str().unwrap(),
+        g.to_str().unwrap(),
+        "-s",
+        "path=h/",
+    ])
+    .unwrap();
+    assert_eq!(there("h/g.txt"), 200);
+}
+
+/// Conditional uploads as S3 takes a conditional PUT: If-None-Match: *
+/// stores only where nothing is at the path (the same content there too
+/// is refused), If-Match only where the file is one it names, which it
+/// then replaces without replace; otherwise 412, nothing stored. The
+/// API takes them as headers or as if_absent and if_match; the CLI as
+/// --if-absent and --if-match (exit code 3 when refused). Another
+/// format refuses them.
+#[test]
+fn meta_conditional_uploads_store_only_as_asked() {
+    let s = Server::start();
+    s.add_repo("tools files");
+    s.add_repo("jars maven");
+    let tok = s.mktoken("ci --repos tools,jars --write");
+    let put = |p: &str, h: &[(&str, &str)], body: &str| {
+        let (st, b, _) = send_with(
+            reqwest::Method::PUT,
+            &s.url(&format!("/tools/{p}")),
+            &tok,
+            h,
+            body.to_string().into(),
+        );
+        (st, b)
+    };
+    let get = |p: &str| {
+        let (st, b, h) = send_with(
+            reqwest::Method::GET,
+            &s.url(&format!("/tools/{p}")),
+            &tok,
+            &[],
+            "".into(),
+        );
+        (st, b, h)
+    };
+    let absent = [("if-none-match", "*")];
+    assert_eq!(put("a.txt", &absent, "one").0, 201);
+    for body in ["one", "two"] {
+        let (st, b) = put("a.txt", &absent, body);
+        assert_eq!(st, 412, "{b}");
+        assert!(
+            b.contains("precondition_failed") && b.contains("a.txt is there already"),
+            "{b}"
+        );
+    }
+    let (_, body, h) = get("a.txt");
+    assert_eq!(body, "one");
+    let etag = h["etag"].to_str().unwrap().to_string();
+    assert_eq!(put("a.txt", &[("if-match", &sha("two"))], "two").0, 412);
+    assert_eq!(put("none.txt", &[("if-match", "*")], "two").0, 412);
+    assert_eq!(get("none.txt").0, 404);
+    // A match replaces the file, though uploads may not overwrite.
+    assert_eq!(put("a.txt", &[("if-match", &etag)], "two").0, 201);
+    assert_eq!(get("a.txt").1, "two");
+    assert_eq!(put("a.txt", &[("if-match", "*")], "three").0, 201);
+    assert_eq!(put("a.txt", &[], "four").0, 409);
+    for bad in [("if-none-match", "\"abc\""), ("if-match", "abc")] {
+        assert_eq!(put("a.txt", &[bad], "four").0, 400, "{bad:?}");
+    }
+    assert_eq!(get("a.txt").1, "three");
+
+    // The API: by header, or by parameter.
+    let api = |repo: &str, q: &str, h: &[(&str, &str)], body: &str| {
+        let (st, b, _) = send_with(
+            reqwest::Method::POST,
+            &format!("{}/api/v1/repos/{repo}/upload?{q}", s.api),
+            &tok,
+            h,
+            body.to_string().into(),
+        );
+        (st, b)
+    };
+    assert_eq!(api("tools", "path=b.txt", &absent, "one").0, 200);
+    assert_eq!(api("tools", "path=b.txt", &absent, "one").0, 412);
+    assert_eq!(api("tools", "path=b.txt&if_absent=true", &[], "two").0, 412);
+    let q = format!("path=b.txt&if_match={}", sha("one"));
+    assert_eq!(api("tools", &q, &[], "two").0, 200);
+    assert_eq!(get("b.txt").1, "two");
+    let (st, b) = api("jars", "filename=hello-1.0.0.jar", &absent, "jar");
+    assert_eq!(st, 400, "{b}");
+    assert!(b.contains("files repositories only"), "{b}");
+
+    // The CLI.
+    let f = s.dir.path().join("hello.txt");
+    std::fs::write(&f, "hello").unwrap();
+    let up = |extra: &[&str]| {
+        let mut a = vec![
+            "upload",
+            "tools",
+            f.to_str().unwrap(),
+            "-s",
+            "path=c/hello.txt",
+        ];
+        a.extend_from_slice(extra);
+        s.cli(&a)
+    };
+    up(&["--if-absent"]).unwrap();
+    let e = up(&["--if-absent"]).unwrap_err();
+    assert!(
+        e.contains("exit status: 3") && e.contains("c/hello.txt is there already"),
+        "{e}"
+    );
+    std::fs::write(&f, "hello, again").unwrap();
+    let e = up(&["--if-match", &sha("other")]).unwrap_err();
+    assert!(e.contains("exit status: 3"), "{e}");
+    up(&["--if-match", &sha("hello")]).unwrap();
+    assert_eq!(get("c/hello.txt").1, "hello, again");
+    let e = s
+        .cli(&[
+            "upload",
+            "tools",
+            f.to_str().unwrap(),
+            f.to_str().unwrap(),
+            "--if-match",
+            "*",
+        ])
+        .unwrap_err();
+    assert!(e.contains("exit status: 2"), "{e}");
+}

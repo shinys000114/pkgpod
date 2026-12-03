@@ -40,7 +40,7 @@ impl CliError {
 fn code_for(status: u16) -> u8 {
     match status {
         400 | 422 => 2,
-        409 => 3,
+        409 | 412 => 3,
         404 => 4,
         401 | 403 => 7,
         _ => 1,
@@ -293,12 +293,13 @@ impl Client {
     }
 
     /// Sends files as one multipart upload into `repo` (other params in
-    /// `query`).
+    /// `query`), with `headers` (its conditions).
     pub fn upload_many(
         &self,
         repo: &str,
         query: &str,
         files: &[std::path::PathBuf],
+        headers: &[(&str, String)],
     ) -> Result<Value, CliError> {
         let path = format!("/api/v1/repos/{}/upload?{query}", enc(repo));
         let r = self.sent(|| {
@@ -308,23 +309,37 @@ impl Client {
                     .file("file", f)
                     .map_err(|e| CliError::other(format!("{}: {e}", f.display())))?;
             }
-            Ok(self.req(Method::POST, &path).multipart(form))
+            let mut b = self.req(Method::POST, &path).multipart(form);
+            for (k, v) in headers {
+                b = b.header(*k, v);
+            }
+            Ok(b)
         })?;
         self.finish_upload(repo, r)
     }
 
-    /// Streams a file as the raw body of an upload into `repo`.
-    pub fn upload(&self, repo: &str, query: &str, file: &Path) -> Result<Value, CliError> {
+    /// Streams a file as the raw body of an upload into `repo`, with
+    /// `headers` (its conditions).
+    pub fn upload(
+        &self,
+        repo: &str,
+        query: &str,
+        file: &Path,
+        headers: &[(&str, String)],
+    ) -> Result<Value, CliError> {
         let path = format!("/api/v1/repos/{}/upload?{query}", enc(repo));
         let r = self.sent(|| {
             let f = fs::File::open(file)
                 .map_err(|e| CliError::other(format!("{}: {e}", file.display())))?;
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
             let body = reqwest::blocking::Body::sized(f, len);
-            Ok(self
+            let mut b = self
                 .req(Method::POST, &path)
-                .header("content-type", "application/octet-stream")
-                .body(body))
+                .header("content-type", "application/octet-stream");
+            for (k, v) in headers {
+                b = b.header(*k, v);
+            }
+            Ok(b.body(body))
         })?;
         self.finish_upload(repo, r)
     }

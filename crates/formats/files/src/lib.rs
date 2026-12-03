@@ -358,6 +358,16 @@ impl Format for Files {
                 "",
                 "Its Cache-Control, served as given (max-age=3600, no-cache, immutable); empty: the server's.",
             ),
+            Field::bool(
+                "if_absent",
+                false,
+                "Only if nothing is at the path (as If-None-Match: *); otherwise refused (412).",
+            ),
+            Field::text(
+                "if_match",
+                "",
+                "Only if the file at the path is this content (as If-Match): its sha256 or ETag, * for any file; it is then replaced; otherwise refused (412).",
+            ),
         ]
     }
 
@@ -401,12 +411,17 @@ impl Format for Files {
         let object = object_meta(&t, p)?;
         // Where its versions are kept, the file it replaces is one.
         let kept = Rules::of(cx.repo).keep(&t).is_some();
-        match e.get(&t)? {
+        // Its conditions, before anything else: under the repository's
+        // lock, as what is there now is read.
+        let now = e.get(&t)?;
+        let matched = conditions(&t, p, now.as_ref())?;
+        match now {
             Some(Entry::Blob { sha256, .. }) if sha256 == up.sha256 => {
                 return Ok(format!("{t} unchanged"));
             }
             Some(Entry::Blob { .. }) => {
-                if !(kept || cx.repo.setting_bool("overwrite") || bool_of(p, "replace")) {
+                if !(kept || matched || cx.repo.setting_bool("overwrite") || bool_of(p, "replace"))
+                {
                     return Err(Error::Conflict(format!(
                         "{t} is already there with other content; upload with replace, or allow overwrite"
                     )));
@@ -474,6 +489,21 @@ impl Format for Files {
         Ok(format!("added {t}; {}", link(e, to_link, target)?))
     }
 
+    /// Each file on its own, in one version; `if_match` names one
+    /// file's content, so it is refused for several.
+    fn ingest_batch(&self, cx: &Cx, ups: &[Upload], p: &Value, e: &mut Edit) -> Result<String> {
+        if ups.len() > 1 && !str_of(p, "if_match").trim().is_empty() {
+            return Err(Error::Invalid(
+                "if_match (If-Match) names one file's content: upload that file alone".into(),
+            ));
+        }
+        let mut out = Vec::new();
+        for up in ups {
+            out.push(self.ingest(cx, up, p, e)?);
+        }
+        Ok(out.join("; "))
+    }
+
     fn check_copy(&self, e: &mut Edit, paths: &[(String, Entry)]) -> Result<()> {
         for (p, _) in paths {
             check_path(p)?;
@@ -537,6 +567,57 @@ fn download_name(t: &str, p: &Value) -> Result<Option<String>> {
     }
     check_path(n).map_err(|e| Error::Invalid(format!("{t}: name: {e}")))?;
     Ok(Some(n.to_string()))
+}
+
+/// Whether an upload of `t` may go on, as its conditions say of what is
+/// at its path now (`now`), as S3 takes a conditional PUT: `if_absent`
+/// (If-None-Match: *), only where nothing is; `if_match` (If-Match),
+/// only where a file is whose content one of its tags names (its sha256,
+/// bare or quoted as its ETag; `*`: any file; a weak tag never does).
+/// True where `if_match` held: the upload may replace the file it named.
+/// One that does not hold is refused as such (412), one that does not
+/// read as invalid.
+fn conditions(t: &str, p: &Value, now: Option<&Entry>) -> Result<bool> {
+    if bool_of(p, "if_absent") && now.is_some() {
+        return Err(Error::Precondition(format!(
+            "{t} is there already (if_absent, If-None-Match: *)"
+        )));
+    }
+    let tags = str_of(p, "if_match").trim();
+    if tags.is_empty() {
+        return Ok(false);
+    }
+    let sha = match now {
+        Some(Entry::Blob { sha256, .. }) => Some(sha256.hex()),
+        _ => None,
+    };
+    let mut held = false;
+    for tag in tags.split(',').map(str::trim) {
+        let strong = if tag == "*" {
+            held |= sha.is_some();
+            continue;
+        } else if tag.strip_prefix("W/").is_some_and(quoted) {
+            continue;
+        } else if quoted(tag) {
+            &tag[1..tag.len() - 1]
+        } else if tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+            tag
+        } else {
+            return Err(Error::Invalid(format!(
+                "{t}: if_match {tag:?}: a sha256, its ETag (quoted) or *"
+            )));
+        };
+        held |= sha
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(strong));
+    }
+    if !held {
+        return Err(Error::Precondition(match sha {
+            Some(s) => format!("{t} is {s}, which if_match ({tags}) does not name"),
+            None => format!("{t} is no file (if_match {tags})"),
+        }));
+    }
+    Ok(true)
 }
 
 /// The prefix of the upload parameters that give a file metadata of
@@ -1164,6 +1245,45 @@ mod tests {
             ]
         );
         assert_eq!(Files.upload_prefixes(), [META]);
+    }
+
+    /// An upload's conditions as S3 takes a conditional PUT's: if_absent
+    /// only where nothing is, if_match only where the file is one it
+    /// names (then replacing it); 412 where one does not hold, 400 where
+    /// it does not read.
+    #[test]
+    fn meta_conditions_hold_or_refuse() {
+        let file = Entry::blob(Digest::of(b"hello"), 5, json!({"mtime": 1}));
+        let link = Entry::Ref { target: "x".into() };
+        let sha = Digest::of(b"hello").hex();
+        let c = |p: Value, now: Option<&Entry>| conditions("d/hello.txt", &p, now);
+        let failed = |r: Result<bool>| matches!(r, Err(Error::Precondition(_)));
+        assert!(!c(json!({}), Some(&file)).unwrap());
+        assert!(!c(json!({"if_absent": "true"}), None).unwrap());
+        assert!(failed(c(json!({"if_absent": "true"}), Some(&file))));
+        assert!(failed(c(json!({"if_absent": true}), Some(&link))));
+        for ok in [
+            sha.clone(),
+            sha.to_uppercase(),
+            format!("\"{sha}\""),
+            "*".into(),
+            format!("\"other\", W/\"{sha}\", {sha}"),
+        ] {
+            assert!(c(json!({ "if_match": ok }), Some(&file)).unwrap(), "{ok}");
+        }
+        for no in [
+            format!("W/\"{sha}\""),
+            "\"other\"".into(),
+            Digest::of(b"x").hex(),
+        ] {
+            assert!(failed(c(json!({ "if_match": no }), Some(&file))), "{no}");
+        }
+        assert!(failed(c(json!({"if_match": "*"}), None)));
+        assert!(failed(c(json!({"if_match": "*"}), Some(&link))));
+        for bad in ["abc", "\"a", "W/x", "a,,b"] {
+            let r = c(json!({ "if_match": bad }), Some(&file));
+            assert!(matches!(r, Err(Error::Invalid(_))), "{bad}: {r:?}");
+        }
     }
 
     #[test]

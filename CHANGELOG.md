@@ -98,7 +98,10 @@ Formats:
   (`content_type`, `cache_control`, `meta.<key>`), kept with it and
   its versions, served as `Content-Type`, `Cache-Control` and
   `X-Pkgpod-Meta-<key>`, shown by the listings, `pkgpod ls`, `pkgpod
-  history` and the API.
+  history` and the API. Conditional uploads, as S3 takes a conditional
+  PUT: `If-None-Match: *` stores only where nothing is at the path,
+  `If-Match` only where the file is the one named (then replacing it);
+  otherwise 412 (`pkgpod upload --if-absent`, `--if-match`).
   FTP is neither served nor followed: the clients that still speak it
   reach the same trees over HTTP.
 - **OCI images**: a registry (distribution spec: uploads, mounts,
@@ -405,7 +408,10 @@ The API and the CLI:
   an upload it asks for the repository, so a refusal is the server's
   own answer, and it tells a proxy's answers from pkgpod's: an HTML 413
   is the proxy's size limit, and after a 504 or 524 the server may
-  still finish the call. It sends `User-Agent: pkgpod/<version>`.
+  still finish the call. It sends `User-Agent: pkgpod/<version>`, and
+  each file's sha256 with an upload, which the server checks what
+  arrived against (the API's `sha256`, a PUT's `X-Checksum-Sha256`: 400
+  where it differs, the repository unchanged).
   `pkgpod --version`, `/api/v1/cli` and `install.sh` give the version
   with its commit.
 - `user set` and `passwd` take `--password-stdin`; `logs -f` ends when

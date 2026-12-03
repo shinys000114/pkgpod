@@ -99,6 +99,7 @@ impl Error {
                 StatusCode::NOT_FOUND
             }
             Error::Conflict(_) | Error::Engine(E::Conflict(_)) => StatusCode::CONFLICT,
+            Error::Engine(E::Precondition(_)) => StatusCode::PRECONDITION_FAILED,
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
             Error::Unauthorized | Error::LoginFailed(_) => StatusCode::UNAUTHORIZED,
             Error::LoginLocked(_) => StatusCode::TOO_MANY_REQUESTS,

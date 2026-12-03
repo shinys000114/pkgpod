@@ -39,7 +39,7 @@ pub fn class_of(status: StatusCode) -> &'static str {
     match status.as_u16() {
         401 | 403 => "auth",
         429 => "rate",
-        404 | 409 | 410 => "permanent",
+        404 | 409 | 410 | 412 => "permanent",
         s if s >= 500 => "transient",
         _ => "validation",
     }
@@ -60,6 +60,7 @@ pub fn code_of(status: StatusCode) -> &'static str {
         408 => "timeout",
         409 => "conflict",
         410 => "gone",
+        412 => "precondition_failed",
         413 => "too_large",
         415 => "unsupported_media_type",
         429 => "rate_limited",
@@ -403,6 +404,7 @@ mod tests {
             (405, "validation", "method_not_allowed"),
             (408, "validation", "timeout"),
             (409, "permanent", "conflict"),
+            (412, "permanent", "precondition_failed"),
             (413, "validation", "too_large"),
             (415, "validation", "unsupported_media_type"),
             (422, "validation", "invalid"),

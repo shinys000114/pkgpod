@@ -68,6 +68,8 @@ A file goes to a path. Upload parameters:
 | `content_type` | by its name | Its `Content-Type` ([Metadata](#metadata)). |
 | `cache_control` | the server's | Its `Cache-Control` ([Metadata](#metadata)). |
 | `meta.<key>` | none | Metadata of its own, served as `X-Pkgpod-Meta-<key>` ([Metadata](#metadata)). |
+| `if_absent` | false | Store only where nothing is at the path, as `If-None-Match: *` ([Conditional uploads](#conditional-uploads)). |
+| `if_match` | none | Store only where the file at the path is this content, as `If-Match` ([Conditional uploads](#conditional-uploads)). |
 
 ```sh
 pkgpod upload tools tool-1.0.tar.gz -s path=tool/1.0/
@@ -86,9 +88,53 @@ curl -u token:<token> -T tool-1.0.tar.gz 'https://pkg.example.org/tools/tool/1.0
 The same content again changes nothing (and makes no version), its
 metadata neither; other
 content at a path that has a file is refused (409) unless `replace`,
-the `overwrite` setting or a `file_history` rule allows it. A file is never put over a
+the `overwrite` setting, a `file_history` rule or a matching `If-Match`
+([Conditional uploads](#conditional-uploads)) allows it. A file is never put over a
 directory, nor under a file; a `?path=` that differs from the URL is
 refused.
+
+### Checksums
+
+Every upload may say the sha256 of what it sends, of any format: the
+`sha256` parameter (for an upload of several files, a list of one sum
+for each, comma-separated, in their order), or the
+`X-Checksum-Sha256` header (both given, they must agree). What arrived
+must be that, else the upload is refused (400) and the repository is
+not changed. `pkgpod upload` sends each file's (one given with `-s
+sha256=` is sent as it is).
+
+```sh
+curl -u token:<token> -T tool-1.0.tar.gz -H "X-Checksum-Sha256: $(sha256sum tool-1.0.tar.gz | cut -d' ' -f1)" \
+  https://pkg.example.org/tools/tool/1.0/tool-1.0.tar.gz
+```
+
+### Conditional uploads
+
+As S3 takes a conditional `PUT`, an upload may say what must be at its
+path for it to be stored; where that does not hold it is refused with
+412 (code `precondition_failed`; the CLI exits 3) and nothing changes.
+Each is checked as the upload is taken in, so of two uploads racing
+for a path one wins.
+
+- `If-None-Match: *` (`if_absent=true`, `pkgpod upload --if-absent`):
+  only where nothing is at the path; the same content there is refused
+  too. A CI job that must not overwrite a release uses it.
+- `If-Match: <tag>` (`if_match=<tag>`, `pkgpod upload --if-match
+  <sha256>`): only where the file at the path is one the tag names: its
+  sha256, bare or quoted as its ETag (`"<sha256>"`), several separated
+  by commas, or `*` for any file (a weak tag, `W/"..."`, never
+  matches). The upload then replaces that file without `replace`, as
+  it named what it replaces. It names one file's content: an upload of
+  several files with it is refused (400).
+
+Other formats take neither (400); one that does not read is refused
+(400).
+
+```sh
+pkgpod upload tools tool-1.0.tar.gz -s path=tool/1.0/ --if-absent
+pkgpod upload tools now.json -s path=status/now.json --if-match <sha256 of the file there>
+curl -u token:<token> -T tool-1.0.tar.gz -H 'If-None-Match: *' https://pkg.example.org/tools/tool/1.0/tool-1.0.tar.gz
+```
 
 ### Metadata
 
