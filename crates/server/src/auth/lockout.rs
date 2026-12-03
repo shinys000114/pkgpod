@@ -20,9 +20,10 @@
 //! and locked from every address at once.
 //!
 //! The counts held are bounded ([`MAX_COUNTS`]): past it, the idle go,
-//! then a quarter, names that are no user's first, oldest first, locks
-//! last. A guesser who floods new names takes out its own kind's
-//! counts, not an existing user's.
+//! then a quarter: names that are no user's first, locked or not, then
+//! users' (whose locks are rows too), each oldest first, locks last. A
+//! guesser who floods new names takes out its own kind's counts, not an
+//! existing user's; an unknown name's lock may go early then.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -53,7 +54,8 @@ pub const LOCK_SECS: i64 = 15 * 60;
 /// A count with no failure for this long starts again.
 const IDLE_SECS: i64 = LOCK_SECS;
 /// The most counts held; past it, the idle go, then a quarter of them:
-/// names that are no user's first, then the oldest, locks last.
+/// names that are no user's first, then users', each oldest first,
+/// locks last.
 const MAX_COUNTS: usize = 16384;
 /// The longest user name a count keeps: longer is no user's.
 const MAX_NAME: usize = 65;
@@ -329,12 +331,13 @@ impl Counts {
         if m.len() >= MAX_COUNTS && !m.contains_key(key) {
             m.retain(|_, c| c.until > now || c.last > now - IDLE_SECS);
             if m.len() >= MAX_COUNTS {
-                // A quarter goes: names that are no user's first, then
-                // the oldest, locks last. As many go whatever their times
-                // (a flood within one second has them all alike).
+                // A quarter goes: names that are no user's first, locked
+                // or not (a flood may lock each), then users', each the
+                // oldest first, locks last. As many go whatever their
+                // times (a flood within one second has them all alike).
                 let mut order: Vec<((bool, bool, i64), Key)> = m
                     .iter()
-                    .map(|(k, c)| ((c.until > now, c.user, c.last), k.clone()))
+                    .map(|(k, c)| ((c.user, c.until > now, c.last), k.clone()))
                     .collect();
                 order.sort_unstable();
                 for (_, k) in order.into_iter().take(MAX_COUNTS / 4) {
@@ -575,5 +578,27 @@ mod tests {
         assert_eq!(c.failed(&dev, t + 10, true), (10, None));
         let until = t + 11 + LOCK_SECS;
         assert_eq!(c.failed(&dev, t + 11, true), (11, Some((until, true))));
+    }
+
+    /// Names that are no user's, each locked by eleven failures, go
+    /// before a user's count that is not locked.
+    #[test]
+    fn login_lock_counts_of_locked_unknown_names_go_before_a_user_s() {
+        let c = Counts::default();
+        let t = 1_000_000;
+        let dev = key("dev", "192.0.2.1");
+        for n in 1..=9 {
+            assert_eq!(c.failed(&dev, t, true), (n, None));
+        }
+        for i in 0..MAX_COUNTS - 1 {
+            let k = key(&format!("x{i}"), "192.0.2.1");
+            for _ in 0..11 {
+                c.failed(&k, t + 1, false);
+            }
+        }
+        assert!(c.held(&key("x0", "192.0.2.1"), t + 1).is_some());
+        c.failed(&key("one-more", "192.0.2.1"), t + 2, false);
+        assert!(c.map().len() <= MAX_COUNTS * 3 / 4 + 1);
+        assert_eq!(c.failed(&dev, t + 3, true), (10, None));
     }
 }
