@@ -3,9 +3,10 @@
 //! Re-signed deb mirrors: the received tree stays as the upstream has it
 //! (its signature was checked by the sync), and the Release files are
 //! served signed with our key instead. Signatures are made when first
-//! asked for and kept by the Release text and the key's fingerprint, so
+//! asked for and kept by the Release text and the keys' fingerprints, so
 //! a sync that switches a dist, or a change of key, is followed with no
 //! step of its own and no window where the upstream's signature shows.
+//! During a rotation of the key both keys sign, and `key.asc` has both.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -61,8 +62,8 @@ impl Resigner {
         if inrelease.is_none() && release.is_none() {
             return Ok(None);
         }
-        let fpr = keys
-            .key_id(key)
+        let fpr = Some(keys.fingerprints(key).join(","))
+            .filter(|f| !f.is_empty())
             .ok_or_else(|| Error::Invalid("no signing key: add one, or turn resign off".into()))?;
         let mut h = Digest::of(keyring.as_bytes()).hex();
         for b in [&inrelease, &release, &gpg] {
@@ -103,8 +104,8 @@ impl Resigner {
                 )));
             }
         };
-        let inrelease = keys.clearsign(key, &text)?;
-        let gpg = keys.detach_sign(key, &text)?;
+        let inrelease = keys.clearsign_all(key, &text)?;
+        let gpg = keys.detach_sign_all(key, &text)?;
         let s = Arc::new(Signed {
             release: text,
             inrelease,
@@ -117,16 +118,16 @@ impl Resigner {
         Ok(Some(s))
     }
 
-    /// The armored public key clients trust.
+    /// The armored public keys clients trust.
     pub fn public_key(&self, keys: &Keys, key: Option<&str>) -> Result<Arc<Vec<u8>>> {
-        let fpr = keys
-            .key_id(key)
+        let fpr = Some(keys.fingerprints(key).join(","))
+            .filter(|f| !f.is_empty())
             .ok_or_else(|| Error::Invalid("no signing key".into()))?;
         let mut m = self.public.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = m.get(&fpr) {
             return Ok(p.clone());
         }
-        let p = Arc::new(keys.public_key(key)?);
+        let p = Arc::new(keys.public_keys(key)?);
         m.insert(fpr, p.clone());
         Ok(p)
     }

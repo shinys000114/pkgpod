@@ -107,6 +107,29 @@ pub trait Signer: Send + Sync {
         let _ = key;
         Err(crate::Error::Invalid("no public key".into()))
     }
+    /// The keys `key` signs with now, in a list (the server's, during a
+    /// rotation of the key: the old one, then the one it goes to), by
+    /// their primary fingerprints; empty when none is read. The `_all`
+    /// methods sign with each; the others with the first alone, for
+    /// clients that take one signature.
+    fn fingerprints(&self, key: Option<&str>) -> Vec<String> {
+        self.key_id(key).into_iter().collect()
+    }
+    /// `data` clearsigned by each key of [`Signer::fingerprints`], in
+    /// one message: apt takes it signed by any key it trusts.
+    fn clearsign_all(&self, key: Option<&str>, data: &[u8]) -> Result<Vec<u8>> {
+        self.clearsign(key, data)
+    }
+    /// One armored detached signature of `data` holding a signature of
+    /// each key of [`Signer::fingerprints`].
+    fn detach_sign_all(&self, key: Option<&str>, data: &[u8]) -> Result<Vec<u8>> {
+        self.detach_sign(key, data)
+    }
+    /// The public keys of [`Signer::fingerprints`], in one armored
+    /// block.
+    fn public_keys(&self, key: Option<&str>) -> Result<Vec<u8>> {
+        self.public_key(key)
+    }
     /// For formats that sign with a bare RSA key (apk): the key's file
     /// name as clients keep it (`<name>.rsa.pub`) and the PKCS#1 v1.5
     /// signature of the SHA-256 of `data`.

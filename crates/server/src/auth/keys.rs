@@ -9,6 +9,16 @@
 //! --armor` writes them). One key is the default; a repository may name
 //! another in its `key` setting. The server's RSA key (apk) is
 //! [`crate::auth::rsa_key`].
+//!
+//! A key is rotated to another for some days ([`Keys::rotate`], kept as
+//! the server setting `key_rotations`): meanwhile what it signs for
+//! deb repositories (InRelease, Release.gpg) is signed by both, and
+//! `key.asc` holds both ([`pkgpod_engine::Signer::clearsign_all`]);
+//! formats that take one signature stay signed by the old key. When the
+//! days are over the next key signs alone, in the old one's place: the
+//! republish check makes it the default where the old one was, and the
+//! key of each repository that named the old one
+//! ([`crate::jobs::republish`]).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -21,7 +31,7 @@ use pkgpod_deb::sign::{PgpKey, Signer as _};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use crate::ops::settings::DEFAULT_KEY;
+use crate::ops::settings::{DEFAULT_KEY, KEY_ROTATIONS};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,7 +42,93 @@ pub struct Key {
     pub default: bool,
     /// Its secret key file is not there (to be imported again).
     pub missing: bool,
+    /// Its rotation to another key, while one runs.
+    pub rotation: Option<Rotation>,
 }
+
+/// A rotation of signing key `from` to `to`: until `ends` both sign
+/// what `from` signs for deb repositories, after it `to` alone.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Rotation {
+    #[serde(skip)]
+    pub from: String,
+    pub to: String,
+    /// When it ends (Unix seconds).
+    pub ends: i64,
+}
+
+impl Rotation {
+    /// An item of the setting: `<key>:<next key>:<end>`.
+    fn parse(item: &str) -> Result<Rotation> {
+        let bad = || {
+            Error::Invalid(format!(
+                "key rotation {item:?}: <key>:<next key>:<end, unix seconds>"
+            ))
+        };
+        let mut p = item.trim().split(':');
+        let (Some(from), Some(to), Some(ends), None) = (p.next(), p.next(), p.next(), p.next())
+        else {
+            return Err(bad());
+        };
+        for n in [from, to] {
+            pkgpod_engine::check_name("key", n).map_err(|e| Error::Invalid(e.to_string()))?;
+        }
+        let ends: i64 = ends.parse().ok().filter(|e| *e > 0).ok_or_else(bad)?;
+        if from == to {
+            return Err(bad());
+        }
+        Ok(Rotation {
+            from: from.into(),
+            to: to.into(),
+            ends,
+        })
+    }
+
+    fn item(&self) -> String {
+        format!("{}:{}:{}", self.from, self.to, self.ends)
+    }
+
+    /// Whether it names key `name`, as the old key or the next.
+    fn names(&self, name: &str) -> bool {
+        self.from == name || self.to == name
+    }
+}
+
+/// Whether a rotation that ends at `ends` is over at `now`.
+pub(crate) fn ended(ends: i64, now: i64) -> bool {
+    now >= ends
+}
+
+/// The setting's items read: rotations, each key in one at most.
+fn rotations_of(items: &[&str]) -> Result<Vec<Rotation>> {
+    let mut out: Vec<Rotation> = Vec::new();
+    for i in items.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
+        let r = Rotation::parse(i)?;
+        if let Some(o) = out.iter().find(|o| o.names(&r.from) || o.names(&r.to)) {
+            return Err(Error::Invalid(format!(
+                "key rotations {} and {}: a key is in one at most",
+                o.item(),
+                r.item()
+            )));
+        }
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// The check of the setting `key_rotations` ([`KEY_ROTATIONS`]).
+pub(crate) fn check_rotations(items: &[&str]) -> Result<Option<String>> {
+    let list = rotations_of(items)?;
+    Ok((!list.is_empty()).then(|| {
+        list.iter()
+            .map(Rotation::item)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }))
+}
+
+/// The most days a rotation runs.
+pub const ROTATION_DAYS: i64 = 365;
 
 pub struct Keys {
     db: Arc<Db>,
@@ -215,6 +311,7 @@ impl Keys {
 
     pub fn list(&self) -> Result<Vec<Key>> {
         let def = get_setting(&self.db, DEFAULT_KEY.name)?;
+        let rotations = self.rotations()?;
         let rows: Vec<(String, String, String)> = self.db.read(|c| {
             let mut st = c.prepare("SELECT name, fingerprint, uid FROM keys ORDER BY name")?;
             let v = st
@@ -227,11 +324,98 @@ impl Keys {
             .map(|(name, fingerprint, uid)| Key {
                 default: def.as_deref() == Some(name.as_str()),
                 missing: !self.file(&name).is_file(),
+                rotation: rotations.iter().find(|r| r.from == name).cloned(),
                 name,
                 fingerprint,
                 uid,
             })
             .collect())
+    }
+
+    /// The rotations running (or over, not yet ended by the republish
+    /// check). A stored value this build does not read is none.
+    pub fn rotations(&self) -> Result<Vec<Rotation>> {
+        let v = get_setting(&self.db, KEY_ROTATIONS.name)?.unwrap_or_default();
+        Ok(rotations_of(&v.split(',').collect::<Vec<_>>()).unwrap_or_default())
+    }
+
+    /// Changes the rotations in one transaction: `f` gets them as
+    /// stored and changes them, or refuses (nothing is written then).
+    fn change_rotations<T>(&self, f: impl FnOnce(&mut Vec<Rotation>) -> Result<T>) -> Result<T> {
+        self.db.write(|tx| {
+            let v: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE name = ?1",
+                    [KEY_ROTATIONS.name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let v = v.unwrap_or_default();
+            let mut list = rotations_of(&v.split(',').collect::<Vec<_>>()).unwrap_or_default();
+            let out = f(&mut list)?;
+            let items: Vec<String> = list.iter().map(Rotation::item).collect();
+            let joined = items.join(", ");
+            let joined = Some(joined.as_str()).filter(|j| !j.is_empty());
+            set_setting_in(tx, KEY_ROTATIONS.name, joined)?;
+            Ok(out)
+        })
+    }
+
+    /// Starts rotating key `name` to key `to`: for `days` both sign what
+    /// `name` signs for deb repositories (and `key.asc` has both), then
+    /// `to` alone in `name`'s place. Neither may be in a rotation.
+    pub fn rotate(&self, name: &str, to: &str, days: i64) -> Result<Rotation> {
+        if !(1..=ROTATION_DAYS).contains(&days) {
+            return Err(Error::Invalid(format!(
+                "days: 1 to {ROTATION_DAYS}, the days both keys sign"
+            )));
+        }
+        if name == to {
+            return Err(Error::Invalid(format!("key {name} rotates to another key")));
+        }
+        for n in [name, to] {
+            if self.get(n)?.missing {
+                return Err(Error::Invalid(format!(
+                    "key {n} has no secret key file: import it first"
+                )));
+            }
+        }
+        let r = Rotation {
+            from: name.into(),
+            to: to.into(),
+            ends: pkgpod_base::now() + days * 86400,
+        };
+        let made = r.clone();
+        self.change_rotations(move |list| {
+            if let Some(o) = list.iter().find(|o| o.names(name) || o.names(to)) {
+                return Err(Error::Conflict(format!(
+                    "key {} rotates to {} until {}: one rotation of a key at a time (pkgpod key rotate {} --cancel takes it back)",
+                    o.from, o.to, o.ends, o.from
+                )));
+            }
+            list.push(made);
+            Ok(())
+        })?;
+        Ok(r)
+    }
+
+    /// Takes back the rotation of key `name`: it signs alone again.
+    pub fn cancel_rotation(&self, name: &str) -> Result<Rotation> {
+        self.change_rotations(|list| {
+            let at = list
+                .iter()
+                .position(|r| r.from == name)
+                .ok_or_else(|| Error::NotFound(format!("key {name} is not being rotated")))?;
+            Ok(list.remove(at))
+        })
+    }
+
+    /// Ends the rotation of key `name`, once the next key has its place.
+    pub(crate) fn end_rotation(&self, name: &str) -> Result<()> {
+        self.change_rotations(|list| {
+            list.retain(|r| r.from != name);
+            Ok(())
+        })
     }
 
     pub fn get(&self, name: &str) -> Result<Key> {
@@ -317,6 +501,14 @@ impl Keys {
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
+        // What it signs is signed by both until the rotation ends, which
+        // gives its place to the other.
+        if let Some(r) = self.rotations()?.into_iter().find(|r| r.names(name)) {
+            return Err(Error::Conflict(format!(
+                "key {name} is in a rotation ({} to {}, until {}): wait for its end, or take it back (pkgpod key rotate {} --cancel)",
+                r.from, r.to, r.ends, r.from
+            )));
+        }
         let n = self
             .db
             .write(|tx| tx.execute("DELETE FROM keys WHERE name = ?1", [name]))?;
@@ -340,16 +532,21 @@ impl Keys {
         set_setting(&self.db, DEFAULT_KEY.name, Some(name))
     }
 
-    /// The key `name` (the default's when `None`), read once.
-    fn signer(&self, name: Option<&str>) -> Result<Arc<PgpKey>> {
-        let name = match name {
-            Some(n) => n.to_string(),
+    /// The name of key `name`, the default's when `None`.
+    fn named(&self, name: Option<&str>) -> Result<String> {
+        match name {
+            Some(n) => Ok(n.to_string()),
             None => get_setting(&self.db, DEFAULT_KEY.name)?.ok_or_else(|| {
                 Error::Invalid(
                     "no signing key: make one (pkgpod key generate) or import one".into(),
                 )
-            })?,
-        };
+            }),
+        }
+    }
+
+    /// The key `name` (the default's when `None`), read once.
+    fn signer(&self, name: Option<&str>) -> Result<Arc<PgpKey>> {
+        let name = self.named(name)?;
         if let Some(k) = self
             .loaded
             .lock()
@@ -381,6 +578,31 @@ impl Keys {
         Ok(key)
     }
 
+    /// The keys that sign for key `name` (the default when `None`) now:
+    /// itself; during its rotation itself, then the next key; once the
+    /// rotation is over the next key alone.
+    pub fn signers(&self, name: Option<&str>) -> Result<Vec<Arc<PgpKey>>> {
+        let name = self.named(name)?;
+        match self.rotations()?.into_iter().find(|r| r.from == name) {
+            Some(r) if ended(r.ends, pkgpod_base::now()) => Ok(vec![self.signer(Some(&r.to))?]),
+            Some(r) => Ok(vec![self.signer(Some(&name))?, self.signer(Some(&r.to))?]),
+            None => Ok(vec![self.signer(Some(&name))?]),
+        }
+    }
+
+    /// The first of [`Keys::signers`]: what signs where one signature
+    /// is made.
+    fn first(&self, name: Option<&str>) -> pkgpod_engine::Result<Arc<PgpKey>> {
+        let mut s = self.signers(name).map_err(signer_failed)?;
+        Ok(s.swap_remove(0))
+    }
+
+    /// The public keys of [`Keys::signers`], in one armored block.
+    pub fn public_keys(&self, name: Option<&str>) -> Result<Vec<u8>> {
+        pkgpod_deb::sign::armored_public_keys(&self.signers(name)?)
+            .map_err(|e| own_key(e.to_string()))
+    }
+
     /// The file key `name`'s secret key is kept in.
     pub fn secret_file(&self, name: &str) -> PathBuf {
         self.file(name)
@@ -400,20 +622,38 @@ impl Keys {
     }
 }
 
+/// One signature: the first of [`Keys::signers`] (the old key during a
+/// rotation, the next once it is over); the `_all` methods, each.
 impl pkgpod_engine::Signer for Keys {
     fn clearsign(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
-        let s = self.signer(key).map_err(signer_failed)?;
-        Ok(s.clearsign(data)?)
+        Ok(self.first(key)?.clearsign(data)?)
     }
     fn detach_sign(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
-        let s = self.signer(key).map_err(signer_failed)?;
-        Ok(s.detach_sign(data)?)
+        Ok(self.first(key)?.detach_sign(data)?)
     }
     fn key_id(&self, key: Option<&str>) -> Option<String> {
-        self.signer(key).ok().map(|s| s.fingerprint())
+        self.first(key).ok().map(|s| s.fingerprint())
     }
     fn public_key(&self, key: Option<&str>) -> pkgpod_engine::Result<Vec<u8>> {
-        Keys::public_key(self, key).map_err(signer_failed)
+        self.first(key)?
+            .armored_public()
+            .map_err(|e| signer_failed(own_key(e.to_string())))
+    }
+    fn fingerprints(&self, key: Option<&str>) -> Vec<String> {
+        self.signers(key)
+            .map(|s| pkgpod_deb::sign::fingerprints(&s))
+            .unwrap_or_default()
+    }
+    fn clearsign_all(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
+        let s = self.signers(key).map_err(signer_failed)?;
+        Ok(s.as_slice().clearsign(data)?)
+    }
+    fn detach_sign_all(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
+        let s = self.signers(key).map_err(signer_failed)?;
+        Ok(s.as_slice().detach_sign(data)?)
+    }
+    fn public_keys(&self, key: Option<&str>) -> pkgpod_engine::Result<Vec<u8>> {
+        Keys::public_keys(self, key).map_err(signer_failed)
     }
     fn rsa_sign(&self, data: &[u8]) -> pkgpod_engine::Result<(String, Vec<u8>)> {
         let k = self.rsa_key().map_err(own_key_failed)?;
@@ -543,6 +783,22 @@ mod tests {
             !e.is_client() && e.to_string().starts_with("key main: "),
             "{e}"
         );
+    }
+
+    /// The rotations kept as a setting: items read into their normal
+    /// form, each key in one at most.
+    #[test]
+    fn deb_key_rotations_setting_reads_back() {
+        assert_eq!(
+            check_rotations(&[" a:b:5 ", "c:d:7"]).unwrap().as_deref(),
+            Some("a:b:5, c:d:7")
+        );
+        assert_eq!(check_rotations(&["", " "]).unwrap(), None);
+        for bad in ["a:b", "a:b:x", "a:a:5", "A:b:5", "a:b:0", "a:b:5:6"] {
+            assert!(check_rotations(&[bad]).is_err(), "{bad}");
+        }
+        assert!(check_rotations(&["a:b:5", "b:c:6"]).is_err());
+        assert!(ended(5, 5) && !ended(5, 4));
     }
 
     /// The first use of the URL secret by several at once (each with

@@ -230,6 +230,15 @@ pub static DEFAULT_KEY: Setting = Setting {
     about: "The signing key a repository signs with unless its settings name one (pkgpod key default).",
 };
 
+pub static KEY_ROTATIONS: Setting = Setting {
+    name: "key_rotations",
+    kind: Kind::Items(crate::auth::keys::check_rotations),
+    api: false,
+    dump: true,
+    deprecated: None,
+    about: "Signing keys being rotated, one item each: <key>:<next key>:<end, unix seconds> (pkgpod key rotate).",
+};
+
 /// Every setting of this build, in the order they are shown.
 pub static LIST: &[&Setting] = &[
     &DOWNLOADS_DAYS,
@@ -248,6 +257,7 @@ pub static LIST: &[&Setting] = &[
     &SCRUB_DAYS,
     &STORAGE_CACHE,
     &DEFAULT_KEY,
+    &KEY_ROTATIONS,
 ];
 
 fn as_is(v: &str) -> Result<String> {

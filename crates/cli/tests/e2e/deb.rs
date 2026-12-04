@@ -485,3 +485,175 @@ fn deb_pool_layout_by_digest() {
     assert_eq!(shown["settings"]["pool_layout"], "digest", "{shown}");
     assert_eq!(get(&s.url(&at), None).0, 200);
 }
+
+/// Waits until `done`, thirty seconds at most (a republish the server
+/// starts on its own).
+#[track_caller]
+fn deb_until(what: &str, done: impl Fn() -> bool) {
+    let t = std::time::Instant::now();
+    while !done() {
+        let late = t.elapsed() > std::time::Duration::from_secs(30);
+        assert!(!late, "{what}: not in time");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// A key rotated to another: for its days the Release files are signed
+/// by both, so gpgv with either key alone finds that key's good
+/// signature and apt takes them with either; key.asc holds both and
+/// the Release names both in Signed-By (with Valid-Until, where apt
+/// reads it). When the days are over (the server started again then)
+/// the next key signs alone, as the default in the old one's place.
+#[test]
+fn deb_key_rotation_signs_with_both_then_the_next() {
+    if !have("dpkg-deb") || !have("gpg") || !have("gpgv") {
+        return;
+    }
+    let mut s = Server::start();
+    main_key(&s);
+    let next = "pkgpod e2e next <next@example.invalid>";
+    s.cli(&["key", "generate", "next", next]).unwrap();
+    repo(&s, "ppa -s visibility=public -s valid_days=7");
+    dist(&s, "ppa", "noble");
+    let deb = build_deb(s.dir.path(), "hello", "1.0", "all", "xz", "");
+    s.cli(&["upload", "ppa", deb.to_str().unwrap()]).unwrap();
+    let keys = s.json(&["key", "list"]);
+    let fpr = |n: &str| {
+        let k = keys.as_array().unwrap().iter().find(|k| k["name"] == n);
+        k.unwrap()["fingerprint"].as_str().unwrap().to_string()
+    };
+    let (old, new) = (fpr("main"), fpr("next"));
+    // Each key alone: armored for apt, binary for gpgv.
+    let home = tempfile::Builder::new().prefix("gpgh").tempdir_in("/tmp");
+    let home = home.unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(home.path(), mode).unwrap();
+    let ring = |n: &str| {
+        let asc = s.dir.path().join(format!("{n}.asc"));
+        std::fs::write(&asc, s.cli(&["key", "public", n]).unwrap()).unwrap();
+        let gpg = s.dir.path().join(format!("{n}.gpg"));
+        let o = Command::new("gpg")
+            .arg("--homedir")
+            .arg(home.path())
+            .args(["--batch", "--yes", "--dearmor", "-o"])
+            .arg(&gpg)
+            .arg(&asc)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        (asc, gpg)
+    };
+    let rings = [ring("main"), ring("next")];
+    // What follows reads the repository across a start of the server.
+    let (base, dir) = (s.url("/ppa/"), s.dir.path().to_path_buf());
+    let fetched = |name: &str| {
+        let (st, body) = get(&format!("{base}dists/noble/{name}"), None);
+        assert_eq!(st, 200, "{name}: {body}");
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    };
+    // The primary keys gpgv finds a good signature of, with `ring`.
+    let valid = |ring: &Path| -> Vec<Vec<String>> {
+        let ir = fetched("InRelease");
+        let (gpg, rel) = (fetched("Release.gpg"), fetched("Release"));
+        [vec![ir], vec![gpg, rel]]
+            .iter()
+            .map(|files| {
+                let o = Command::new("gpgv")
+                    .arg("--homedir")
+                    .arg(home.path())
+                    .args(["--status-fd", "1", "--keyring"])
+                    .arg(ring)
+                    .args(files)
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG "))
+                    .filter_map(|l| l.split_whitespace().last().map(String::from))
+                    .collect()
+            })
+            .collect()
+    };
+    let release = || get(&format!("{base}dists/noble/Release"), None).1;
+    let key_asc = || get(&format!("{base}key.asc"), None).1;
+    assert_eq!(valid(&rings[0].1), [[old.clone()], [old.clone()]]);
+    assert!(!release().contains("Signed-By"));
+
+    let out = s.cli(&["key", "rotate", "main", "--to", "next"]).unwrap();
+    assert!(out.contains("key main and next sign until"), "{out}");
+    let e = s.cli(&["key", "delete", "next", "--force"]).unwrap_err();
+    assert!(e.contains("is in a rotation"), "{e}");
+    let listed = s.json(&["key", "list"]);
+    let main = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "main");
+    assert_eq!(main.unwrap()["rotation"]["to"], "next", "{listed}");
+    deb_until("signed by both", || release().contains("Signed-By:"));
+    let rel = release();
+    assert!(
+        rel.contains(&format!("\nSigned-By: {old},{new}\n")),
+        "{rel}"
+    );
+    assert!(rel.contains("\nValid-Until: "), "{rel}");
+    assert_eq!(valid(&rings[0].1), [[old.clone()], [old.clone()]]);
+    assert_eq!(valid(&rings[1].1), [[new.clone()], [new.clone()]]);
+    let both = key_asc();
+    assert_eq!(both.matches("BEGIN PGP PUBLIC KEY BLOCK").count(), 1);
+    let (st, api_key) = get(&format!("{}/api/v1/repos/ppa/key", s.api), None);
+    assert_eq!((st, api_key), (200, both.clone()));
+    let apt_with = |s: &Server, asc: &Path| {
+        let a = apt_state(
+            s,
+            &[
+                "etc/keyrings",
+                "state/lists/partial",
+                "cache/archives/partial",
+            ],
+        );
+        let line = format!(
+            "deb [signed-by={}] {} noble main\n",
+            asc.display(),
+            s.url("/ppa/")
+        );
+        std::fs::write(a.join("etc/sources.list"), line).unwrap();
+        outcome(apt(&a, &["update"]))
+    };
+    if have("apt-get") {
+        for (asc, _) in &rings {
+            let (ok, said) = apt_with(&s, asc);
+            assert!(ok && !said.contains("W: "), "{}: {said}", asc.display());
+        }
+    }
+
+    // The days over: the next key alone, in the old one's place.
+    let ended = "UPDATE settings SET value = 'main:next:1' WHERE name = 'key_rotations'";
+    sql(&s, ended);
+    s.restart();
+    deb_until("signed by the next key", || {
+        !release().contains("Signed-By:")
+    });
+    assert_eq!(valid(&rings[0].1), [Vec::<String>::new(), Vec::new()]);
+    assert_eq!(valid(&rings[1].1), [[new.clone()], [new.clone()]]);
+    assert_eq!(
+        key_asc().trim(),
+        s.cli(&["key", "public", "next"]).unwrap().trim()
+    );
+    let listed = s.json(&["key", "list"]);
+    for k in listed.as_array().unwrap() {
+        assert_eq!(k["default"], k["name"] == "next", "{listed}");
+        assert_eq!(k["rotation"], serde_json::Value::Null, "{listed}");
+    }
+    let audited = audited_rows(&s, "main", "key rotation end");
+    assert_eq!(audited.len(), 1, "{audited:?}");
+    if have("apt-get") {
+        let (ok, said) = apt_with(&s, &rings[1].0);
+        assert!(ok && !said.contains("W: "), "{said}");
+        let (ok, said) = apt_with(&s, &rings[0].0);
+        assert!(!ok || said.contains("NO_PUBKEY"), "{said}");
+    }
+    s.cli(&["key", "delete", "main"]).unwrap();
+}

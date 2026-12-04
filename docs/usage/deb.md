@@ -59,6 +59,36 @@ repository after it. A labelled version keeps the old key's signature
 files are signed with (also `GET /api/v1/repos/<repo>/key`). With
 `sign=false` nothing is signed and clients use `[trusted=yes]`.
 
+### Rotating a key
+
+To move clients to a new key without a day when apt refuses the
+repository, rotate the old key to it:
+
+```sh
+pkgpod key generate next "Team packages <packages@example.invalid>"
+pkgpod key rotate main --to next --days 30   # --days: 1 to 365, 30 when not given
+pkgpod key list                              # main: rotating to next until <date>
+pkgpod key rotate main --cancel              # taken back: main signs alone again
+```
+
+For those days every deb repository main signs (by its `key` setting,
+or as the default) is published again with its Release files signed by
+both keys, in one `InRelease` and one `Release.gpg`, as Debian signs
+with each archive key in use: apt takes them with either key.
+`key.asc` holds both keys, and the Release names both in `Signed-By:`
+(apt reads it where the Release has `Valid-Until`, `valid_days`, and
+then takes the next Release only signed by one of them). Clients fetch
+the new `key.asc` meanwhile. When the days are over, next signs alone
+in main's place: it becomes the default where main was, and the key of
+each repository whose `key` named main (an audit row `key rotation
+end`), and what they sign is published again (the republish check, at
+start and hourly). A re-signed mirror is signed by both keys too, and
+its `key.asc` holds both (its Release, the upstream's, names none in
+`Signed-By:`). Other formats
+(rpm, arch, terraform) take one signature: they stay signed by main
+until the end, then by next. A key is in one rotation at a time, and
+neither key may be deleted while it runs.
+
 ## Settings
 
 Hosted, besides the [common ones](README.md#common-settings) and the

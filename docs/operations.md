@@ -126,7 +126,7 @@ What is in the database, and the commands that change it:
 |---|---|---|
 | Serving listeners | `pkgpod listener list\|set\|delete` | Server |
 | Storages | `pkgpod storage list\|set\|adopt\|delete` (see [A storage offline](#a-storage-offline)) | Server |
-| Signing keys | `pkgpod key list\|generate\|import\|default\|public\|delete` | Server |
+| Signing keys | `pkgpod key list\|generate\|import\|default\|public\|delete\|rotate` (see [deb](usage/deb.md#rotating-a-key)) | Server |
 | Download statistics kept | `pkgpod settings --downloads-days <n>` | Server |
 | Syncs at once per storage | `pkgpod settings --syncs-per-storage <n>` | Server, Storages |
 | Jobs and logs kept | `pkgpod settings --jobs-days <n>` | Server, Garbage collection |

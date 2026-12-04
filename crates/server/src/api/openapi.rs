@@ -1379,8 +1379,26 @@ fn schemas() -> Value {
                     ("default", boolean()),
                     // Its secret key file is not there: to be imported again.
                     ("missing", boolean()),
+                    (
+                        "rotation",
+                        or_null(object(
+                            "Its rotation to another key (pkgpod key rotate): until ends both sign its deb repositories' Release files, after it the other alone, in its place.",
+                            vec![
+                                ("to", text("The key that signs in its place at the end.")),
+                                ("ends", text_int("When it ends (Unix seconds).")),
+                            ],
+                            &["to", "ends"],
+                        )),
+                    ),
                 ],
-                &["name", "fingerprint", "uid", "default", "missing"],
+                &[
+                    "name",
+                    "fingerprint",
+                    "uid",
+                    "default",
+                    "missing",
+                    "rotation",
+                ],
             ),
         ),
         (
@@ -1969,6 +1987,20 @@ fn schemas() -> Value {
                 &[],
             ),
         ),
+        (
+            "KeyRotate",
+            object(
+                "",
+                vec![
+                    ("to", text("The key that signs in its place at the end.")),
+                    (
+                        "days",
+                        json!({"type": "integer", "minimum": 1, "maximum": crate::auth::keys::ROTATION_DAYS, "default": 30, "description": "The days both keys sign."}),
+                    ),
+                ],
+                &["to"],
+            ),
+        ),
     ];
     let mut m = Map::new();
     for (k, v) in s {
@@ -2404,6 +2436,11 @@ fn ops() -> Vec<Op> {
             .reply(200, "The paths, the earliest first.", sref("BlobSeen")),
         op("get", "/api/v1/doctor", "doctor", "What is wrong with the running server, each finding with what fixes it; nothing is fixed (server admin). The host and its data as pkgpod admin doctor reads them (the data directory, the database's schema and quick_check, the storages' marks, the disks, the signing keys and their expiry, the TLS files, the limit of open files, the admin-password file, the kernel's clock, the last runs, the settings), and what only the running server knows: its listeners' errors, jobs running long, whether proxies' and mirrors' upstreams answer a HEAD within 5 seconds (warnings only), password logins through a proxy trusted_proxies does not list, failing webhooks.")
             .reply(200, "The findings.", sref("Doctor")),
+        op("post", "/api/v1/keys/{name}/rotate", "key_rotate", "Rotate the key to another {to, days?} (server admin): for days (30) both keys sign the Release files of the deb repositories it signs (key.asc then holds both, the Release names both in Signed-By), then the other alone, as the default where this one was and as the key of the repositories that named this one. Other formats stay signed by this key until the end. A key is in one rotation at a time (409).")
+            .body("KeyRotate")
+            .reply(200, "The key, its rotation set.", sref("Key")),
+        op("delete", "/api/v1/keys/{name}/rotate", "key_rotate_cancel", "Take back the rotation of the key (server admin): it signs alone again.")
+            .empty(204, "Taken back."),
     ]
 }
 

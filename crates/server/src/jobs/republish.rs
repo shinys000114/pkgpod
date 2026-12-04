@@ -13,7 +13,12 @@
 //! makes no version (unless it lapses).
 //!
 //! The check runs as the server starts, every hour after, and after a
-//! key changes ([`soon`]).
+//! key changes ([`soon`]). It first ends the rotations of signing keys
+//! whose days are over ([`end_rotations`]): the next key takes the old
+//! one's place, as the default and in the `key` setting of each
+//! repository that named it. A rotation's start and end change the keys
+//! a deb repository signs with (both, then the next alone), so what they
+//! sign is published again.
 //!
 //! A republish the server stopped under (killed as it ran, out of
 //! memory say) is run again as one of its chain ([`super::STARTS`]),
@@ -29,9 +34,9 @@ use std::time::Duration;
 use pkgpod_base::now;
 use pkgpod_engine::{RepoInfo, Signer};
 use rusqlite::OptionalExtension;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::auth::keys::{get_state, set_state};
+use crate::auth::keys::{Rotation, ended, get_state, set_state};
 use crate::{App, Names, Result};
 
 /// The kind of the jobs.
@@ -55,10 +60,11 @@ pub(crate) fn lapses(created: i64, days: i64, now: i64) -> bool {
     now >= created.saturating_add(valid) - (valid / 2).min(MARGIN)
 }
 
-/// What tells apart the key repository `r` signs with now: an OpenPGP
-/// key's fingerprint (its `key` setting's, or the default's), the RSA
-/// key's name (apk), the usign key's number (ipk). None when it signs
-/// nothing, or its key cannot be read (its publish says why).
+/// What tells apart the key repository `r` signs with now: the OpenPGP
+/// keys' fingerprints (its `key` setting's, or the default's, and during
+/// its rotation the next key's too), the RSA key's name (apk), the usign
+/// key's number (ipk). None when it signs nothing, or its key cannot be
+/// read (its publish says why).
 pub(crate) fn key_now(app: &App, r: &RepoInfo) -> Option<String> {
     if !r.kind.versioned() {
         return None;
@@ -76,7 +82,8 @@ pub(crate) fn key_now(app: &App, r: &RepoInfo) -> Option<String> {
                 return None;
             }
             let key = Some(key.trim()).filter(|k| !k.is_empty());
-            app.keys.key_id(key).map(|f| format!("openpgp {f}"))
+            let f = app.keys.fingerprints(key);
+            (!f.is_empty()).then(|| format!("openpgp {}", f.join(",")))
         }
     }
 }
@@ -165,9 +172,58 @@ fn why(app: &App, r: &RepoInfo) -> Result<Option<String>> {
     })
 }
 
+/// Ends each rotation of a signing key whose days are over: the next
+/// key takes the old one's place, as the default where the old one was
+/// and in the `key` setting of each repository that named it; then the
+/// rotation goes. One that fails is tried again at the next check
+/// (meanwhile the next key signs alone, [`crate::auth::keys::Keys::signers`]).
+pub(crate) fn end_rotations(app: &App) {
+    let rotations = match app.keys.rotations() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("key rotations: {e}");
+            return;
+        }
+    };
+    for r in rotations.into_iter().filter(|r| ended(r.ends, now())) {
+        if let Err(e) = end_rotation(app, &r) {
+            tracing::warn!("key {}: the end of its rotation to {}: {e}", r.from, r.to);
+        }
+    }
+}
+
+fn end_rotation(app: &App, r: &Rotation) -> Result<()> {
+    let mut moved = Vec::new();
+    for repo in app.engine.repos()? {
+        let names = repo.settings.get("key").and_then(Value::as_str);
+        if names.map(str::trim) == Some(r.from.as_str()) {
+            app.engine
+                .update_settings(&repo.name, &json!({"key": r.to}))?;
+            moved.push(repo.name);
+        }
+    }
+    let default = app.keys.get(&r.from)?.default;
+    if default {
+        app.keys.set_default(&r.to)?;
+    }
+    app.keys.end_rotation(&r.from)?;
+    let mut detail = format!("{} signs in its place", r.to);
+    if default {
+        detail.push_str("; the default now");
+    }
+    if !moved.is_empty() {
+        detail.push_str(&format!("; the key of {}", moved.join(" ")));
+    }
+    app.auth
+        .audit("server", "key rotation end", &r.from, &detail);
+    tracing::info!("key {}: rotation ended, {detail}", r.from);
+    Ok(())
+}
+
 /// Checks every repository, and starts a republish of each that is to
 /// be published again.
 pub fn check(app: &Arc<App>) {
+    end_rotations(app);
     let repos = match app.engine.repos() {
         Ok(r) => r,
         Err(e) => {
@@ -344,6 +400,67 @@ mod tests {
         .unwrap();
         app.engine.republish(name, "test").unwrap();
         app.engine.repo(name).unwrap()
+    }
+
+    /// A key rotated to another: both sign deb Release files until its
+    /// end (one signature, where one is made, the old key's); then the
+    /// next alone, at once, and the check gives it the old key's place
+    /// (the default, the key a repository named) and ends the rotation.
+    #[test]
+    fn deb_key_rotation_signs_with_both_then_the_next_in_place() {
+        use crate::Error;
+        let (_d, app) = app();
+        let k = &app.keys;
+        for n in ["a", "b", "c"] {
+            k.generate(n, &format!("acme <{n}@example.invalid>"), false)
+                .unwrap();
+        }
+        let fpr = |n: &str| k.get(n).unwrap().fingerprint;
+        app.create_repo(
+            pkgpod_engine::NewRepo {
+                name: "own".into(),
+                format: "deb".into(),
+                kind: pkgpod_engine::Kind::Hosted,
+                storage: None,
+                settings: serde_json::json!({"key": "a"}),
+            },
+            "test",
+        )
+        .unwrap();
+        for (to, days) in [("a", 30), ("b", 0), ("b", 366), ("nope", 30)] {
+            assert!(k.rotate("a", to, days).is_err(), "{to} {days}");
+        }
+        let r = k.rotate("a", "b", 30).unwrap();
+        assert!(r.ends >= now() + 30 * 86400 - 60, "{r:?}");
+        // One rotation of a key at a time; neither goes meanwhile.
+        for (from, to) in [("a", "c"), ("b", "c"), ("c", "a")] {
+            let e = k.rotate(from, to, 30).unwrap_err();
+            assert!(matches!(e, Error::Conflict(_)), "{from} {to}: {e}");
+        }
+        for n in ["a", "b"] {
+            assert!(matches!(k.remove(n), Err(Error::Conflict(_))), "{n}");
+        }
+        assert_eq!(k.fingerprints(None), vec![fpr("a"), fpr("b")]);
+        assert_eq!(k.key_id(Some("a")), Some(fpr("a")));
+        assert_eq!(k.fingerprints(Some("c")), vec![fpr("c")]);
+        assert_eq!(k.get("a").unwrap().rotation, Some(r));
+        // Taken back: one signs again.
+        k.cancel_rotation("a").unwrap();
+        assert_eq!(k.fingerprints(None), vec![fpr("a")]);
+        assert!(k.cancel_rotation("a").is_err());
+        k.rotate("a", "b", 30).unwrap();
+        end_rotations(&app);
+        assert_eq!(k.rotations().unwrap().len(), 1, "not over yet");
+        // Over: the next alone, at once; then in the old one's place.
+        crate::auth::keys::set_setting(&app.db, "key_rotations", Some("a:b:1")).unwrap();
+        assert_eq!(k.fingerprints(None), vec![fpr("b")]);
+        assert_eq!(k.key_id(Some("a")), Some(fpr("b")));
+        end_rotations(&app);
+        assert!(k.rotations().unwrap().is_empty());
+        assert!(k.get("b").unwrap().default);
+        assert_eq!(app.engine.repo("own").unwrap().setting_str("key"), "b");
+        assert_eq!(k.fingerprints(Some("a")), vec![fpr("a")]);
+        k.remove("a").unwrap();
     }
 
     /// A republish the server stopped under three times (it was killed

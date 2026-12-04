@@ -484,6 +484,22 @@ pub enum KeyCmd {
     },
     /// Print the public key.
     Public { name: String },
+    /// Rotate a key to another: for some days both sign the Release
+    /// files of the deb repositories it signs (key.asc holds both), then
+    /// the other alone, in its place (the default where it was, the key
+    /// of the repositories that named it).
+    Rotate {
+        name: String,
+        /// The key that signs in its place at the end.
+        #[arg(long, required_unless_present = "cancel")]
+        to: Option<String>,
+        /// The days both sign.
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+        /// Take the rotation back: the key signs alone again.
+        #[arg(long, conflicts_with = "to")]
+        cancel: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1990,6 +2006,13 @@ pub fn run(
                                 (_, true) => "no secret key: import it".into(),
                                 (true, _) => "default".into(),
                                 _ => String::new(),
+                            } + &match k["rotation"].as_object() {
+                                Some(r) => format!(
+                                    " rotating to {} until {}",
+                                    s(&r["to"]),
+                                    when(r["ends"].as_i64())
+                                ),
+                                None => String::new(),
                             },
                         ]);
                     }
@@ -2073,6 +2096,29 @@ pub fn run(
                     "{}",
                     c.get_text(&format!("/api/v1/keys/{}/public", enc(&name)))?
                 );
+            }
+            KeyCmd::Rotate {
+                name,
+                to,
+                days,
+                cancel,
+            } => {
+                let at = format!("/api/v1/keys/{}/rotate", enc(&name));
+                if cancel {
+                    c.send(Method::DELETE, &at, &Value::Null)?;
+                    println!("key {name} signs alone again");
+                } else {
+                    let v = c.post(&at, &json!({"to": to, "days": days}))?;
+                    x.print(&v, |v| {
+                        let r = &v["rotation"];
+                        println!(
+                            "key {name} and {} sign until {}, then {} alone",
+                            s(&r["to"]),
+                            when(r["ends"].as_i64()),
+                            s(&r["to"])
+                        )
+                    });
+                }
             }
         },
         Cmd::Storage(st) => match st {

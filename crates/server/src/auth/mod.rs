@@ -1947,7 +1947,8 @@ pub(crate) fn audit_kind(action: &str) -> &'static str {
         "webhook" | "webhook remove" => "webhook",
         "trust rule" | "trust rule remove" | "trust token" | "trust pin" => "trust",
         "listener" | "listener delete" => "listener",
-        "key import" | "key generate" | "key default" | "key delete" => "key",
+        "key import" | "key generate" | "key default" | "key delete" | "key rotate"
+        | "key rotate cancel" | "key rotation end" => "key",
         "storage" | "storage delete" | "storage adopt" => "storage",
         "settings" | "gc" | "jobs pruned" | "audit pruned" | "disk" => "server",
         _ => "repo",

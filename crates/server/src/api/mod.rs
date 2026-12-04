@@ -20,6 +20,7 @@ pub(crate) mod history;
 pub(crate) mod labels;
 pub mod logins;
 pub mod openapi;
+pub(crate) mod rotation;
 pub mod secrets;
 pub(crate) mod storages;
 pub mod teams;
@@ -720,6 +721,10 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/cleanup", post(cleanup_all))
         .route("/api/v1/audit", get(audit))
         .route("/api/v1/blobs/{sha256}", get(blobs::blob))
+        .route(
+            "/api/v1/keys/{name}/rotate",
+            post(rotation::key_rotate).delete(rotation::key_rotate_cancel),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -2223,7 +2228,8 @@ pub(crate) async fn repo_key(
     blocking(&app, move |app| {
         let r = app.repo_for(&c, &repo, Role::Read)?;
         let key = Some(r.setting_str("key")).filter(|k| !k.is_empty());
-        let pk = app.keys.public_key(key)?;
+        // As its key.asc: both keys during a rotation of its key.
+        let pk = app.keys.public_keys(key)?;
         Ok(([(header::CONTENT_TYPE, "application/pgp-keys")], pk).into_response())
     })
     .await

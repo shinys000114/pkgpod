@@ -1765,8 +1765,8 @@ mod tests {
     /// The settings' list ties the API and a dump: every setting the API
     /// sets, set through it to a value not its default, is shown as set
     /// and nothing else is; every one a dump carries (the default
-    /// signing key's too) is taken in as it was and shown so. A setting
-    /// added to the list needs its value here.
+    /// signing key's and its rotation too) is taken in as it was and
+    /// shown so. A setting added to the list needs its value here.
     #[test]
     fn settings_every_one_goes_through_the_api_and_a_dump() {
         use crate::api::{Who, settings_get, settings_patch};
@@ -1817,9 +1817,12 @@ mod tests {
         };
         let d = tempfile::tempdir().unwrap();
         let old = super::super::tests::app(d.path());
-        old.keys
-            .generate("main", "Test <test@example.invalid>", false)
-            .unwrap();
+        for k in ["main", "next"] {
+            old.keys
+                .generate(k, "Test <test@example.invalid>", false)
+                .unwrap();
+        }
+        old.keys.rotate("main", "next", 30).unwrap();
         // The import blocks on a runtime of its own.
         let rt = tokio::runtime::Runtime::new().unwrap();
         let req = Change::of(set.clone()).unwrap();

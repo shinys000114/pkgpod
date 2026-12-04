@@ -844,6 +844,11 @@ fn openapi_describes_what_the_api_sends() {
         let armored = v.as_str().unwrap().contains("BEGIN PGP PUBLIC KEY");
         assert!(armored, "{public}: {v}");
     }
+    // A rotation of main to again, taken back before again goes.
+    let to = json!({"to": "again", "days": 7});
+    let v = a.ok("post", "/api/v1/keys/main/rotate", Some(to), 200);
+    assert_eq!(v["rotation"]["to"], "again", "{v}");
+    a.ok("delete", "/api/v1/keys/main/rotate", None, 204);
     a.ok("delete", "/api/v1/keys/again", None, 204);
     assert_eq!(a.get("/api/v1/storages")[0]["name"], "main");
     let extra = s.dir.path().join("extra-storage");

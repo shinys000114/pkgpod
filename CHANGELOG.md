@@ -551,7 +551,12 @@ Signing keys are kept by pkgpod itself: OpenPGP keys are generated
 --export-secret-keys --armor` writes them, with their passphrase) and
 kept in `<data_dir>/keys`; signing (InRelease, Release.gpg,
 repomd.xml.asc, pacman signatures) and checking upstream signatures run
-in process, without gpg. The console's key forms have a "Replace the
+in process, without gpg. `pkgpod key rotate NAME --to NEW [--days 30]`
+rotates a key: meanwhile deb Release files (hosted and re-signed
+mirrors) are signed by both keys, `key.asc` holds both and a hosted
+Release names both in `Signed-By:`; after the days the new key signs
+alone, as the default and the repositories' key where the old one was.
+The console's key forms have a "Replace the
 existing key" box and its keys table a "Delete although repositories
 sign with it" box, for what the CLI's `--replace` and `--force` do; a
 browser does not tick them again on reload.

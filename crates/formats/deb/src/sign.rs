@@ -2,14 +2,20 @@
 
 //! OpenPGP signing in process (rpgp): clearsigned `InRelease`, detached
 //! signatures (armored, as `Release.gpg` and `repomd.xml.asc`, or binary,
-//! as pacman's `.sig`), with SHA-512, never SHA-1.
+//! as pacman's `.sig`), with SHA-512, never SHA-1. A list of keys signs
+//! as one ([`Signer`] for `[K]`): each key's signature in the one file,
+//! as Debian signs a Release with each archive key in use, so a client
+//! that trusts any of them takes it (a key rotation's two).
 
+use std::borrow::Borrow;
+
+use pgp::armor::BlockType;
 use pgp::composed::{
     ArmorOptions, CleartextSignedMessage, Deserializable, DetachedSignature, KeyType,
     SecretKeyParamsBuilder, SignedPublicKey, SignedSecretKey,
 };
 use pgp::crypto::hash::HashAlgorithm;
-use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+use pgp::packet::{Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, Password, SigningKey, Timestamp};
 
@@ -181,23 +187,88 @@ impl PgpKey {
 
     /// A binary detached signature of `data`.
     pub fn detach_sign_binary(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        let sig = self
-            .config(SignatureType::Binary)?
+        DetachedSignature::new(self.signature(SignatureType::Binary, data)?)
+            .to_bytes()
+            .map_err(err)
+    }
+
+    /// Its signature of `data` (already normalized, for a text one).
+    fn signature(&self, typ: SignatureType, data: &[u8]) -> Result<Signature, Error> {
+        self.config(typ)?
             .sign(&self.signing_key(), &self.password(), data)
-            .map_err(err)?;
-        DetachedSignature::new(sig).to_bytes().map_err(err)
+            .map_err(err)
     }
 }
 
-impl Signer for PgpKey {
+/// Packets of a kind written one after the other: what one armored
+/// block holds of several signatures, or of several keys.
+struct Each<'a, T>(&'a [T]);
+
+impl<T: Serialize> Serialize for Each<'_, T> {
+    fn to_writer<W: std::io::Write>(&self, w: &mut W) -> pgp::errors::Result<()> {
+        self.0.iter().try_for_each(|x| x.to_writer(w))
+    }
+    fn write_len(&self) -> usize {
+        self.0.iter().map(Serialize::write_len).sum()
+    }
+}
+
+/// `items` in one armored block of `typ`.
+fn armored<T: Serialize>(items: &[T], typ: BlockType) -> Result<Vec<u8>, Error> {
+    let opts = ArmorOptions::default();
+    let mut out = Vec::new();
+    pgp::armor::write(
+        &Each(items),
+        typ,
+        &mut out,
+        opts.headers,
+        opts.include_checksum,
+    )
+    .map_err(err)?;
+    Ok(out)
+}
+
+/// The public keys of `keys`, armored in one block (as `gpg --export
+/// --armor` writes several): a keyring clients take whole.
+pub fn armored_public_keys<K: Borrow<PgpKey>>(keys: &[K]) -> Result<Vec<u8>, Error> {
+    match keys {
+        [one] => one.borrow().armored_public(),
+        _ => armored(
+            &keys
+                .iter()
+                .map(|k| SignedPublicKey::from(k.borrow().key.clone()))
+                .collect::<Vec<_>>(),
+            BlockType::PublicKey,
+        ),
+    }
+}
+
+/// The primary fingerprints of `keys` (as `Signed-By:` names them).
+pub fn fingerprints<K: Borrow<PgpKey>>(keys: &[K]) -> Vec<String> {
+    keys.iter().map(|k| k.borrow().fingerprint()).collect()
+}
+
+/// Each key of the list signs: one clearsigned message, one detached
+/// signature, holding a signature of each, in order.
+impl<K: Borrow<PgpKey>> Signer for [K] {
     fn clearsign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
         let text = std::str::from_utf8(data).map_err(|_| err("clearsigned text must be UTF-8"))?;
-        let msg = CleartextSignedMessage::new(
-            text,
-            self.config(SignatureType::Text)?,
-            &self.signing_key(),
-            &self.password(),
-        )
+        if self.is_empty() {
+            return Err(err("no key to sign with"));
+        }
+        // Each key signs the text as the message normalizes it.
+        let msg = CleartextSignedMessage::new_many(text, |normalized| {
+            self.iter()
+                .map(|k| {
+                    k.borrow()
+                        .signature(SignatureType::Text, normalized.as_bytes())
+                        .map_err(|e| pgp::errors::Error::Message {
+                            message: e.to_string(),
+                            backtrace: None,
+                        })
+                })
+                .collect()
+        })
         .map_err(err)?;
         Ok(msg
             .to_armored_string(ArmorOptions::default())
@@ -206,13 +277,28 @@ impl Signer for PgpKey {
     }
 
     fn detach_sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        let sig = self
-            .config(SignatureType::Binary)?
-            .sign(&self.signing_key(), &self.password(), data)
-            .map_err(err)?;
-        DetachedSignature::new(sig)
-            .to_armored_bytes(ArmorOptions::default())
-            .map_err(err)
+        if self.is_empty() {
+            return Err(err("no key to sign with"));
+        }
+        let sigs = self
+            .iter()
+            .map(|k| {
+                k.borrow()
+                    .signature(SignatureType::Binary, data)
+                    .map(DetachedSignature::new)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        armored(&sigs, BlockType::Signature)
+    }
+}
+
+impl Signer for PgpKey {
+    fn clearsign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        std::slice::from_ref(self).clearsign(data)
+    }
+
+    fn detach_sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        std::slice::from_ref(self).detach_sign(data)
     }
 }
 
@@ -243,6 +329,55 @@ mod tests {
         assert!(PgpKey::from_bytes(b"not a key", None).is_err());
         // Made here: no expiry.
         assert_eq!(k.expires(), None);
+    }
+
+    /// Two keys sign as one: each one's signature in the one InRelease
+    /// and the one Release.gpg, so a keyring of either checks them; the
+    /// public keys in one block, a keyring of both.
+    #[test]
+    fn two_keys_sign_as_one_deb() {
+        let a = PgpKey::generate("a <a@example.invalid>").unwrap();
+        let b = PgpKey::generate("b <b@example.invalid>").unwrap();
+        let both = [a.clone(), b.clone()];
+        let text = b"Origin: x\n- a dashed line\n";
+        let signed = both.clearsign(text).unwrap();
+        let sig = both.detach_sign(text).unwrap();
+        let (msg, _) =
+            CleartextSignedMessage::from_string(std::str::from_utf8(&signed).unwrap()).unwrap();
+        assert_eq!(msg.signatures().len(), 2);
+        assert_eq!(
+            signed
+                .windows(13)
+                .filter(|w| w == b"Hash: SHA512\n")
+                .count(),
+            1,
+            "{}",
+            String::from_utf8_lossy(&signed)
+        );
+        for k in [&a, &b] {
+            let ring = Keyring::from_bytes(&k.armored_public().unwrap()).unwrap();
+            assert_eq!(
+                verify_inrelease(&ring, &signed).unwrap(),
+                "Origin: x\n- a dashed line\n"
+            );
+            assert!(verify_detached(&ring, text, &sig).is_ok());
+            assert!(verify_detached(&ring, b"other", &sig).is_err());
+        }
+        let other = PgpKey::generate("c <c@example.invalid>").unwrap();
+        let ring = Keyring::from_bytes(&other.armored_public().unwrap()).unwrap();
+        assert!(verify_inrelease(&ring, &signed).is_err());
+        let public = armored_public_keys(&both).unwrap();
+        let (keys, _) = SignedPublicKey::from_armor_many(&public[..]).unwrap();
+        let fprs: Vec<String> = keys
+            .map(|k| k.unwrap().fingerprint().to_string().to_uppercase())
+            .collect();
+        assert_eq!(fprs, fingerprints(&both));
+        assert_eq!(
+            armored_public_keys(&[&a]).unwrap(),
+            a.armored_public().unwrap()
+        );
+        let none: [PgpKey; 0] = [];
+        assert!(none.clearsign(text).is_err() && none.detach_sign(text).is_err());
     }
 
     /// A key gpg made to expire in a day: its expiry, read from its

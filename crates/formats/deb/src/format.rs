@@ -1529,6 +1529,12 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let snapshots = snapshots(settings);
+    // The keys that sign, two during a rotation of the key.
+    let signed_by = if bool_of(settings, "sign") {
+        cx.signer.fingerprints(cx.key())
+    } else {
+        Vec::new()
+    };
     let inputs_of = |dist_state: &Digest| {
         json!({
             "generator": GENERATOR,
@@ -1538,7 +1544,7 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
             "sign": bool_of(settings, "sign"),
             "by_hash": bool_of(settings, "by_hash"),
             "valid_days": valid_days,
-            "key": cx.signer.key_id(cx.key()).unwrap_or_default(),
+            "key": signed_by.join(","),
             "snapshots": snapshots,
             "pool": layout.as_str(),
         })
@@ -1654,9 +1660,9 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
             Entry::Value { value: inputs },
         )?;
     }
-    // The key to check the signatures with, next to what it signs.
+    // The keys to check the signatures with, next to what they sign.
     if bool_of(settings, "sign")
-        && let Ok(k) = cx.signer.public_key(cx.key())
+        && let Ok(k) = cx.signer.public_keys(cx.key())
     {
         let (d, n) = cx.store.put_bytes(&k)?;
         view.put("key.asc", Entry::blob(d, n, Value::Null))?;
@@ -1721,6 +1727,15 @@ fn generate_dist(
         but_automatic_upgrades: def.but_automatic_upgrades,
         acquire_by_hash: bool_of(settings, "by_hash"),
         snapshots: snapshots.clone(),
+        // During a rotation: the keys that sign it, to take the next one
+        // signed by either (the old key's goes when the rotation ends).
+        signed_by: if bool_of(settings, "sign") {
+            Some(cx.signer.fingerprints(cx.key()))
+                .filter(|f| f.len() > 1)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
     };
     let mut archs: Vec<String> = def.architectures.clone();
     if archs.is_empty() {
@@ -1845,11 +1860,11 @@ fn generate_dist(
         let key = cx.key();
         out.push((
             "InRelease".into(),
-            cx.signer.clearsign(key, release.as_bytes())?,
+            cx.signer.clearsign_all(key, release.as_bytes())?,
         ));
         out.push((
             "Release.gpg".into(),
-            cx.signer.detach_sign(key, release.as_bytes())?,
+            cx.signer.detach_sign_all(key, release.as_bytes())?,
         ));
     }
     out.push(("Release".into(), release.into_bytes()));
