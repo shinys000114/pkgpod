@@ -506,15 +506,16 @@ fn cache_class_of_each_answer() {
 }
 
 /// An index's by-hash name stays served once a new version replaces the
-/// index, as Debian's archive keeps them: from the versions before the
-/// one asked of that were current within the last day, never a later
+/// index, as Debian's archive keeps them: from the versions kept before
+/// the one asked, however long ago they were replaced, never a later
 /// one's (through a label or a version number, that version's own and
-/// those before it). Nothing else is kept so: a file put beside the
-/// archive under a by-hash directory, a files repository's. Readers
-/// that fetch as apt does while uploads make versions get every index
-/// an InRelease they read lists, with that content.
+/// those before it); not once retention took them. Nothing else is
+/// kept so: a file put beside the archive under a by-hash directory, a
+/// files repository's. Readers that fetch as apt does while uploads
+/// make versions get every index an InRelease they read lists, with
+/// that content.
 #[test]
-fn cache_class_by_hash_kept_a_day_while_versions_change() {
+fn cache_class_by_hash_kept_with_its_versions_while_versions_change() {
     if !have("dpkg-deb") || !have("gpg") {
         return;
     }
@@ -576,21 +577,19 @@ fn cache_class_by_hash_kept_a_day_while_versions_change() {
     ] {
         assert_eq!(sha_of(&by_hash(&at, sha)).0, want, "{at} {sha}");
     }
-    // Kept while the version that listed it was current within the last
-    // day, however old it is.
-    let age = |cond: &str| {
-        let busy = "(SELECT id FROM repos WHERE name = 'busy')";
-        sql(
-            &s,
-            &format!(
-                "UPDATE versions SET created = created - 2 * 86400 WHERE repo = {busy} AND {cond}"
-            ),
-        );
-    };
-    age(&format!("seq < {second}"));
+    // Kept while a version that listed it is kept, however long ago it
+    // was replaced; not once retention took them.
+    let busy = "(SELECT id FROM repos WHERE name = 'busy')";
+    let aged = format!(
+        "UPDATE versions SET created = created - 2 * 86400,
+             replaced = replaced - 2 * 86400 WHERE repo = {busy}"
+    );
+    sql(&s, &aged);
     assert_eq!(sha_of(&by_hash("", &old)), (200, Some(old.clone())));
-    age(&format!("seq = {second}"));
-    assert_eq!(sha_of(&by_hash("", &old)).0, 404, "replaced two days ago");
+    s.cli(&["unlabel", "busy", "first"]).unwrap();
+    let taken = format!("DELETE FROM versions WHERE repo = {busy} AND seq < {second}");
+    sql(&s, &taken);
+    assert_eq!(sha_of(&by_hash("", &old)).0, 404, "its versions taken");
     assert_eq!(sha_of(&by_hash("", &new)).0, 200);
 
     // A file beside the archive under a by-hash directory, and a files
@@ -645,13 +644,14 @@ fn cache_class_by_hash_kept_a_day_while_versions_change() {
 /// An rpm repository's repodata, named by its content, stays served
 /// once a new version replaces it, as deb's by-hash names do: dnf reads
 /// repomd.xml, then the files it lists, and an upload may come in
-/// between. From the versions before the one asked of that were current
-/// within the last day, never a later one's (through a label or a
-/// version number, that version's own and those before it). Readers
-/// that fetch as dnf does while uploads make versions get every file a
-/// repomd.xml they read lists, with that content.
+/// between. From the versions kept before the one asked, however long
+/// ago they were replaced, never a later one's (through a label or a
+/// version number, that version's own and those before it); not once
+/// retention took them. Readers that fetch as dnf does while uploads
+/// make versions get every file a repomd.xml they read lists, with that
+/// content.
 #[test]
-fn cache_class_rpm_repodata_kept_a_day_while_versions_change() {
+fn cache_class_rpm_repodata_kept_with_its_versions_while_versions_change() {
     let s = Server::start();
     let tok = crate::formats::repo_token(&s, "rp -f rpm -s sign=false -s visibility=public");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/rpm/tests/fixtures");
@@ -716,21 +716,19 @@ fn cache_class_rpm_repodata_kept_a_day_while_versions_change() {
             assert_eq!(get(&at, name), want, "{at} {name}");
         }
     }
-    // Kept while the version that listed it was current within the last
-    // day, however old it is.
-    let age = |cond: &str| {
-        let rp = "(SELECT id FROM repos WHERE name = 'rp')";
-        sql(
-            &s,
-            &format!(
-                "UPDATE versions SET created = created - 2 * 86400 WHERE repo = {rp} AND {cond}"
-            ),
-        );
-    };
-    age(&format!("seq < {second}"));
+    // Kept while a version that listed it is kept, however long ago it
+    // was replaced; not once retention took them.
+    let rp = "(SELECT id FROM repos WHERE name = 'rp')";
+    let aged = format!(
+        "UPDATE versions SET created = created - 2 * 86400,
+             replaced = replaced - 2 * 86400 WHERE repo = {rp}"
+    );
+    sql(&s, &aged);
     assert_eq!(get("", &old[0]), 200);
-    age(&format!("seq = {second}"));
-    assert_eq!(get("", &old[0]), 404, "replaced two days ago");
+    s.cli(&["unlabel", "rp", "first"]).unwrap();
+    let taken = format!("DELETE FROM versions WHERE repo = {rp} AND seq < {second}");
+    sql(&s, &taken);
+    assert_eq!(get("", &old[0]), 404, "its versions taken");
     assert_eq!(get("", &new[0]), 200);
     // Not every name under repodata/: one not named by its content is
     // only the version's own.

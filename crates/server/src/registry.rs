@@ -86,10 +86,9 @@ pub(crate) trait TreeHooks: Send + Sync {
         Box::pin(async { None })
     }
     /// Whether a file at `rel` (a path of the tree) the version asked for
-    /// does not hold is served from a version before it that was current
-    /// within the last day ([`crate::serving`]'s `BY_HASH_KEPT`): a name
-    /// a client read in that version's index a moment ago, whose content
-    /// the name says.
+    /// does not hold is served from a version before it that is kept
+    /// ([`pkgpod_engine::Engine::held_before`]): a name a client read in
+    /// that version's index, whose content the name says.
     fn kept_from_earlier(&self, _rel: &str) -> bool {
         false
     }

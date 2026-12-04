@@ -3605,3 +3605,40 @@ fn resolve_at_finds_the_version_current_then() {
     assert!(gone.contains("no longer keeps"), "{gone}");
     assert_eq!(at(4000).unwrap(), 4);
 }
+
+/// A file a kept version before the one asked held, found through the
+/// record of paths: from the first such version on, never the asked
+/// one's or a later one's, a detached one's or one retention took;
+/// nothing for a path no version before held.
+#[test]
+fn held_before_finds_a_snapshot_s_file_through_the_record() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    for c in ["one", "two", "three"] {
+        upload(&e, "r", "f/a_1", c);
+    }
+    let r = e.repo("r").unwrap();
+    let held = |seq: i64| match e.held_before(&r, "f/a_1", seq).unwrap() {
+        Some(Entry::Blob { sha256, .. }) => Some(sha256),
+        _ => None,
+    };
+    let of = |c: &str| Some(Digest::of(c.as_bytes()));
+    assert_eq!(held(4), of("one"));
+    assert_eq!(held(2), None, "version 1 held none");
+    assert_eq!(e.held_before(&r, "f/none", 5).unwrap(), None);
+    e.db()
+        .write(|tx| tx.execute("DELETE FROM versions WHERE repo = ?1 AND seq = 2", [r.id]))
+        .unwrap();
+    assert_eq!(held(4), of("two"));
+    assert_eq!(held(3), None, "version 2 is gone");
+    e.db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE versions SET detached = 1 WHERE repo = ?1 AND seq = 3",
+                [r.id],
+            )
+        })
+        .unwrap();
+    assert_eq!(held(4), None, "version 3 is detached");
+    assert_eq!(held(5), of("three"));
+}

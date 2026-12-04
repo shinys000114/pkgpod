@@ -84,4 +84,31 @@ impl Engine {
         }
         Ok(out)
     }
+
+    /// The file at `path` in a version of repository `r` before version
+    /// `seq` that is kept now (not a detached one): looked for through
+    /// the record, from the first version that held a file there on (an
+    /// index's by-hash name: the versions after it seldom hold it).
+    /// None at once where no version before held a file there, as for
+    /// most paths asked; none where retention took every one that did,
+    /// as the record outlives them.
+    pub fn held_before(&self, r: &RepoInfo, path: &str, seq: i64) -> Result<Option<Entry>> {
+        let first: Option<i64> = self.db().read(|c| {
+            c.query_row(
+                "SELECT min(version) FROM seen WHERE repo = ?1 AND path = ?2 AND version < ?3",
+                params![r.id, path, seq],
+                |x| x.get(0),
+            )
+        })?;
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        let cond = format!("v.seq >= ?2 AND v.seq < {seq} AND NOT v.detached");
+        for v in self.versions_where(r.id, &cond, first)?.iter().rev() {
+            if let Some(e @ Entry::Blob { .. }) = self.objects().resolve(&v.served(), path)? {
+                return Ok(Some(e));
+            }
+        }
+        Ok(None)
+    }
 }

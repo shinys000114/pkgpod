@@ -657,3 +657,93 @@ fn deb_key_rotation_signs_with_both_then_the_next() {
     }
     s.cli(&["key", "delete", "main"]).unwrap();
 }
+
+/// The version numbers of `repo`, newest first.
+fn deb_seqs(s: &Server, repo: &str) -> Vec<i64> {
+    let v = s.json(&["versions", repo]);
+    let rows = v.as_array().unwrap();
+    rows.iter().map(|r| r["seq"].as_i64().unwrap()).collect()
+}
+
+/// A by-hash index of a version kept, asked for at the current address
+/// long after a newer one replaced it (apt read the older InRelease,
+/// or holds it), is found through the record of the paths each version
+/// held, by SHA256 and SHA512; not one of a later version than the one
+/// asked, nor a hash no version held, nor once retention took every
+/// version that held it.
+#[test]
+fn deb_snapshot_by_hash_of_an_older_version() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    main_key(&s);
+    repo(&s, "ppa -s visibility=public");
+    dist(&s, "ppa", "noble");
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    // The by-hash names of the index of binary-all, each algorithm's.
+    let by_hash = |at: &str| -> Vec<String> {
+        let (_, rel) = get(&s.url(&format!("/ppa/{at}dists/noble/Release")), None);
+        let mut out = Vec::new();
+        for algo in ["SHA256", "SHA512"] {
+            let table = rel.split(&format!("\n{algo}:\n")).nth(1).unwrap();
+            let line = table
+                .lines()
+                .take_while(|l| l.starts_with(' '))
+                .find(|l| l.ends_with(" main/binary-all/Packages"))
+                .unwrap();
+            let hash = line.split_whitespace().next().unwrap();
+            out.push(format!(
+                "/ppa/{at}dists/noble/main/binary-all/by-hash/{algo}/{hash}"
+            ));
+        }
+        out
+    };
+    let mut names = Vec::new();
+    for v in ["1.0", "2.0"] {
+        let deb = build_deb(&debs, "hello", v, "all", "xz", "");
+        s.cli(&["upload", "ppa", deb.to_str().unwrap()]).unwrap();
+        names.push(by_hash(""));
+    }
+    s.cli(&[
+        "label",
+        "ppa",
+        "first",
+        "-v",
+        &(deb_seqs(&s, "ppa")[0] - 1).to_string(),
+    ])
+    .unwrap();
+    // Made two days ago, the older replaced then: long past a day.
+    sql(
+        &s,
+        "UPDATE versions SET created = created - 172800,
+             replaced = replaced - 172800",
+    );
+    for p in names[0].iter().chain(&names[1]) {
+        let (st, body) = get(&s.url(p), None);
+        assert_eq!(st, 200, "{p}");
+        let v = if names[0].contains(p) { "1.0" } else { "2.0" };
+        assert!(body.contains(&format!("Version: {v}\n")), "{p}: {body}");
+    }
+    // Not a later version's at the label's address.
+    let later = names[1][0].replacen("/ppa/", "/ppa/@first/", 1);
+    assert_eq!(get(&s.url(&later), None).0, 404);
+    let earlier = names[0][0].replacen("/ppa/", "/ppa/@first/", 1);
+    assert_eq!(get(&s.url(&earlier), None).0, 200);
+    let none = format!(
+        "/ppa/dists/noble/main/binary-all/by-hash/SHA256/{}",
+        "0".repeat(64)
+    );
+    assert_eq!(get(&s.url(&none), None).0, 404);
+    // Retention took the older versions: their names are gone.
+    s.cli(&["unlabel", "ppa", "first"]).unwrap();
+    sql(
+        &s,
+        "DELETE FROM versions WHERE seq < (SELECT max(seq) FROM versions)",
+    );
+    for p in &names[0] {
+        assert_eq!(get(&s.url(p), None).0, 404, "{p}");
+    }
+    assert_eq!(get(&s.url(&names[1][0]), None).0, 200);
+}

@@ -337,7 +337,10 @@ Every change goes the same way:
 does not look like a version number or a time (`crate::check_label`)
 and moves only with `force`. A
 labelled version is served at `<address>/@<label>/` (npm:
-`<address>/-/label/<label>/`); a version number works there too. A
+`<address>/-/label/<label>/`); a version number works there too. An
+index's by-hash name not in the version asked is looked for in the
+kept versions before it through the `seen` table
+(`Engine::held_before`). A
 repository admin may protect a label (`labels.protected`,
 `Engine::set_label_protected`): `Engine::set_label` and
 `Engine::unlabel` refuse to move it, even forced, or remove it (a

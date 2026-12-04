@@ -28,9 +28,9 @@ kept for a year. Such a file stays served once a new version replaces
 it: dnf reads `repomd.xml`, then asks for the files it lists, and an
 upload may come in between. It is served from the version asked (the
 current one, or the one a label or a version number names,
-`@<label>/`) and from the versions before it that were current within
-the last day, never from a later one; after that it is not found
-(404).
+`@<label>/`) and from every version before it that is kept (each
+version's paths are recorded as it is made), never from a later one;
+once retention took them all, it is not found (404).
 
 ## Settings
 

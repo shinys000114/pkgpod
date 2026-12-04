@@ -481,8 +481,9 @@ key.pub, OCI manifests by tag, the tag and referrer lists and the
 catalog; what is named by its content (`by-hash`, rpm's
 `repodata/<sha256>-*`, hosted or mirrored) is kept for a year, and a
 by-hash name of an index, or an rpm repodata file, a hosted version
-replaced is served for a day more from the versions before the one
-asked, never a later one's.
+replaced is served from every kept version before the one asked
+(found through the record of each version's paths), never a later
+one's.
 Each answer's `Cache-Control` comes from its cache class
 (stored file, content-named, index, mirror tree, proxy copy, note,
 answer, error, personal); a mirror's files are kept by its own
