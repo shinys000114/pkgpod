@@ -12,7 +12,9 @@
 //! label's, a number's, a time's) are signed so too: the Release a
 //! version holds, without its `Valid-Until` (a snapshot does not
 //! expire), signed by the repository's key as it is now, so that a key
-//! rotated since is followed and no old key is needed.
+//! rotated since is followed and no old key is needed. So are a
+//! re-signed mirror's versions (one that keeps its syncs): the
+//! upstream's Release its version holds, checked against the keyring.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,9 @@ pub struct Resigner {
 
 /// Entries kept before the cache starts over (a few per dist and key).
 const KEEP: usize = 512;
+
+/// A dist's InRelease, Release and Release.gpg, those there.
+pub type ReleaseFiles<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>);
 
 /// The names served from a re-signed dist instead of the tree's.
 pub fn replaced(name: &str) -> bool {
@@ -90,29 +95,9 @@ impl Resigner {
         if let Some(s) = m.get(&k) {
             return Ok(Some(s.clone()));
         }
-        let kr = pkgpod_deb::verify::Keyring::from_bytes(keyring.trim().as_bytes())
-            .map_err(|e| Error::Invalid(format!("keyring: {e}")))?;
-        let bad = |e: pkgpod_deb::Error| {
-            Error::Invalid(format!(
-                "{}: the upstream's signature does not check: {e}",
-                dir.display()
-            ))
-        };
-        let text = match (&inrelease, &release, &gpg) {
-            (Some(ir), _, _) => pkgpod_deb::verify::verify_inrelease(&kr, ir)
-                .map_err(bad)?
-                .into_bytes(),
-            (None, Some(r), Some(g)) => {
-                pkgpod_deb::verify::verify_detached(&kr, r, g).map_err(bad)?;
-                r.clone()
-            }
-            _ => {
-                return Err(Error::Invalid(format!(
-                    "{}: Release without a signature",
-                    dir.display()
-                )));
-            }
-        };
+        let where_ = dir.display().to_string();
+        let files = (inrelease.as_deref(), release.as_deref(), gpg.as_deref());
+        let text = upstream_release(keyring, files, &where_)?;
         let inrelease = keys.clearsign_all(key, &text)?;
         let gpg = keys.detach_sign_all(key, &text)?;
         let s = Arc::new(Signed {
@@ -158,6 +143,57 @@ impl Resigner {
         Ok(s)
     }
 
+    /// The Release files of a dist of a re-signed mirror's version at a
+    /// snapshot address, from the upstream's the version holds
+    /// (`files`: its InRelease, Release and Release.gpg, those there),
+    /// checked against `keyring` as the tree's are (a version may have
+    /// been made before the keyring was set): without its `Valid-Until`,
+    /// signed with `key` as it is now, as a hosted version's are
+    /// ([`Resigner::snapshot`]). `None` where the dist has none; `what`
+    /// names it in an error.
+    pub fn mirror_snapshot(
+        &self,
+        keys: &Keys,
+        key: Option<&str>,
+        keyring: &str,
+        files: ReleaseFiles<'_>,
+        what: &str,
+    ) -> Result<Option<Arc<Signed>>> {
+        if files.0.is_none() && files.1.is_none() {
+            return Ok(None);
+        }
+        let fprs = keys.fingerprints(key);
+        let fpr = Some(fprs.join(","))
+            .filter(|f| !f.is_empty())
+            .ok_or_else(|| Error::Invalid("no signing key: add one, or turn resign off".into()))?;
+        let mut h = Digest::of(keyring.as_bytes()).hex();
+        for b in [files.0, files.1, files.2] {
+            h.push(':');
+            h.push_str(&b.map(|b| Digest::of(b).hex()).unwrap_or_default());
+        }
+        // Apart from the dists of trees, whose keys are their paths.
+        let k = (PathBuf::from("@snapshot"), h, fpr);
+        let mut m = self.signed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = m.get(&k) {
+            return Ok(Some(s.clone()));
+        }
+        let text = upstream_release(keyring, files, what)?;
+        let signed_by = if fprs.len() > 1 { fprs } else { Vec::new() };
+        let text = snapshot_release(&text, &signed_by);
+        let inrelease = keys.clearsign_all(key, &text)?;
+        let gpg = keys.detach_sign_all(key, &text)?;
+        let s = Arc::new(Signed {
+            release: text,
+            inrelease,
+            gpg,
+        });
+        if m.len() >= KEEP {
+            m.clear();
+        }
+        m.insert(k, s.clone());
+        Ok(Some(s))
+    }
+
     /// The armored public keys clients trust.
     pub fn public_key(&self, keys: &Keys, key: Option<&str>) -> Result<Arc<Vec<u8>>> {
         let fpr = Some(keys.fingerprints(key).join(","))
@@ -171,6 +207,33 @@ impl Resigner {
         m.insert(fpr, p.clone());
         Ok(p)
     }
+}
+
+/// The Release text of an upstream's dist (`files`: its InRelease,
+/// Release and Release.gpg, those there), its signature checked against
+/// `keyring` (armored); `what` names the dist in an error.
+fn upstream_release(keyring: &str, files: ReleaseFiles<'_>, what: &str) -> Result<Vec<u8>> {
+    let kr = pkgpod_deb::verify::Keyring::from_bytes(keyring.trim().as_bytes())
+        .map_err(|e| Error::Invalid(format!("keyring: {e}")))?;
+    let bad = |e: pkgpod_deb::Error| {
+        Error::Invalid(format!(
+            "{what}: the upstream's signature does not check: {e}"
+        ))
+    };
+    Ok(match files {
+        (Some(ir), _, _) => pkgpod_deb::verify::verify_inrelease(&kr, ir)
+            .map_err(bad)?
+            .into_bytes(),
+        (None, Some(r), Some(g)) => {
+            pkgpod_deb::verify::verify_detached(&kr, r, g).map_err(bad)?;
+            r.to_vec()
+        }
+        _ => {
+            return Err(Error::Invalid(format!(
+                "{what}: Release without a signature"
+            )));
+        }
+    })
 }
 
 /// A dist's Release text as a snapshot address serves it: without its

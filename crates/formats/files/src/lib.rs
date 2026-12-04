@@ -104,9 +104,10 @@ fn bool_of(v: &Value, k: &str) -> bool {
     }
 }
 
-/// Settings of a files mirror.
+/// Settings of a files mirror, then what every mirror keeps of its
+/// syncs ([`pkgpod_engine::settings::mirror_kept`]).
 pub fn mirror_settings() -> Vec<Field> {
-    vec![
+    let mut v = vec![
         Field::address(
             "source",
             Use::MirrorSource { format: "files" },
@@ -133,7 +134,9 @@ pub fn mirror_settings() -> Vec<Field> {
         ),
         Field::int("bwlimit", 0, "Bandwidth limit in KiB/s; 0: none.").at_most(u32::MAX as i64),
         Field::int("parallel", 4, "Listings and downloads at once (http).").at_most(1000),
-    ]
+    ];
+    v.extend(pkgpod_engine::settings::mirror_kept());
+    v
 }
 
 impl Files {

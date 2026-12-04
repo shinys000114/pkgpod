@@ -231,9 +231,10 @@ pub fn key_field() -> Field {
 }
 
 /// What every mirror is synced with, whatever its format: a schedule,
-/// pruning, bandwidth, parallel downloads.
+/// pruning, bandwidth, parallel downloads; and what it keeps of its
+/// syncs ([`mirror_kept`]).
 pub fn mirror_common() -> Vec<Field> {
-    vec![
+    let mut v = vec![
         Field::text(
             "schedule",
             "",
@@ -251,6 +252,39 @@ pub fn mirror_common() -> Vec<Field> {
         ),
         Field::int("bwlimit", 0, "Bandwidth limit in KiB/s; 0: none.").at_most(u32::MAX as i64),
         Field::int("parallel", 8, "Parallel downloads (http).").at_most(1000),
+    ];
+    v.extend(mirror_kept());
+    v
+}
+
+/// What every mirror keeps of its syncs, whatever its format: each
+/// sync's tree as a version where `versions` is on, and for how long;
+/// and how far behind its upstream it may fall before it is told as
+/// late. Formats whose mirrors have settings of their own add these.
+pub fn mirror_kept() -> Vec<Field> {
+    vec![
+        Field::bool(
+            "versions",
+            false,
+            "Keep each sync's tree as a version (its changed files linked into the repository's store): earlier syncs are served at @<number>/, @<label>/ and @<time>/, and are labelled, compared and kept as a hosted repository's versions are. The current files are served from the tree as before; a path's first segment that starts with @ is a version's address.",
+        ),
+        Field::int(
+            "keep_versions",
+            0,
+            "With versions: the newest versions kept whatever their age, besides labelled ones and the current one (0: none; keep_days alone decides).",
+        ),
+        Field::int(
+            "keep_days",
+            30,
+            "With versions: versions younger than this many days are kept.",
+        )
+        .at_most(DAYS),
+        Field::int(
+            "lag_alert_hours",
+            24,
+            "How far behind its upstream, in hours, a scheduled mirror may fall before it is told as late (0: never).",
+        )
+        .at_most(DAYS * 24),
     ]
 }
 
@@ -730,6 +764,20 @@ mod tests {
         assert!(check(&p, &json!({"metadata_minutes": -1})).is_err());
         assert!(check(&cleanup_fields(), &json!({"cleanup_unused_days": -1})).is_err());
         assert!(check(&mirror_common(), &json!({"bwlimit": -1})).is_err());
+        assert!(check(&mirror_common(), &json!({"keep_days": 36501})).is_err());
+    }
+
+    /// A mirror keeps no versions unless told; when told, by their age
+    /// alone (30 days). It is late a day behind its upstream.
+    #[test]
+    fn mirror_versions_are_off_and_kept_by_age() {
+        let v = check(&mirror_common(), &json!({})).unwrap();
+        assert_eq!(v["versions"], false);
+        assert_eq!(v["keep_versions"], 0);
+        assert_eq!(v["keep_days"], 30);
+        assert_eq!(v["lag_alert_hours"], 24);
+        let on = check(&mirror_common(), &json!({"versions": "true"})).unwrap();
+        assert_eq!(on["versions"], true);
     }
 
     /// A mirror's source and a proxy's upstream as the engine's fields

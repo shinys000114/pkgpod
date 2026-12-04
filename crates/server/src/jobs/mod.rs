@@ -11,6 +11,7 @@ pub(crate) mod cron;
 pub mod dump;
 pub mod import;
 pub(crate) mod mirror_pkgs;
+pub(crate) mod mirror_version;
 pub mod promote;
 pub mod republish;
 pub mod resign;
@@ -795,6 +796,8 @@ fn sync_job(
         return Err(Error::Invalid(format!("{} is not a mirror", r.name)));
     }
     app.disk.takes(&r.storage)?;
+    // A versioned mirror's sync that went well ends in a version.
+    let by = actor.to_string();
     start_again(
         app,
         names,
@@ -802,7 +805,10 @@ fn sync_job(
         "sync",
         actor,
         retry_of,
-        Box::new(|app, r, cancel, log| sync(app, r, cancel, log)),
+        Box::new(move |app, r, cancel, log| {
+            let synced = sync(app, r, cancel, log)?;
+            mirror_version::after_sync(app, r, synced, &by, cancel, log)
+        }),
     )
 }
 

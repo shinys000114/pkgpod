@@ -100,6 +100,10 @@ more; `max_delete` stops it when more would go. pacman uses the mirror
 as any other: `Server = <its address>$repo/os/$arch` first in
 `/etc/pacman.d/mirrorlist` (How to use gives the line).
 
+With `versions=true` its syncs are kept as versions, served at
+`@<n>/`, `@<label>/` and `@<time>/` ([Versions of a
+mirror](deb.md#versions-of-a-mirror)).
+
 ## Clients
 
 As the How to use tab gives them:

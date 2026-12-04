@@ -36,6 +36,10 @@ Mirror, besides `description`, `urls` and `visibility`:
 | `max_delete` | Most deletions | 10000 | Delete nothing when more files than this would go. |
 | `bwlimit` | Bandwidth limit | 0 | KiB/s; 0: none. |
 | `parallel` | Parallel | 4 | Listings and downloads at once (http). |
+| `versions` | Versions | false | Keep each sync's tree as a version, served at `@<n>/`, `@<label>/` and `@<time>/` (see [Versions of a mirror](#mirrors)). |
+| `keep_versions` | Versions to keep | 0 | With `versions`: the newest versions kept whatever their age, besides the labelled ones and the current one (0: none; `keep_days` alone decides). |
+| `keep_days` | Days to keep | 30 | With `versions`: versions younger than this many days are kept. |
+| `lag_alert_hours` | Lag alert hours | 24 | How far behind its upstream, in hours, a scheduled mirror may fall before it is told as late (0: never). |
 
 Group: `members`, `deploy`, `reserve`, `block`, `release`, `description`,
 `urls`, `visibility` (see [Groups](#groups)).
@@ -399,6 +403,25 @@ pkgpod sync isos --wait
 Files the upstream no longer has are deleted (`prune`, unless more
 than `max_delete` would go). Hidden files come along. Symbolic links in
 the received tree are served when they point inside it, not otherwise.
+
+With `versions=true`, each sync that went well is kept as a version: the
+files it changed are hard-linked into the repository's store (copied
+where the store is on another filesystem), and a sync that changed
+nothing makes none. The current files are served from the tree;
+earlier syncs from the store at `@<n>/`, `@<label>/` and `@<time>/`,
+with their files' times, labelled and kept as a hosted repository's
+versions are (`keep_versions`, default 0, and `keep_days`, default 30;
+a labelled one stays). The first version hashes every file once; the
+job's log says how far it got, and a sync stopped meanwhile goes on
+from there. See [Versions of a mirror](deb.md#versions-of-a-mirror) and
+[the disk it takes](../operations.md#versioned-mirrors).
+
+```sh
+pkgpod repo set isos versions=true keep_days=90
+pkgpod sync isos --wait                 # ...; version 1
+pkgpod label isos release-12
+curl -O https://pkg.example.org/isos/@release-12/netinst.iso
+```
 
 ## Imports
 

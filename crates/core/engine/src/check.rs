@@ -419,7 +419,7 @@ impl Engine {
         let mut seen: HashMap<String, HashSet<Digest>> = HashMap::new();
         let mut checked: HashSet<(String, Digest)> = HashSet::new();
         for r in self.repos()? {
-            if !r.kind.versioned() && r.kind != crate::Kind::Proxy {
+            if !r.makes_versions() && r.kind != crate::Kind::Proxy {
                 continue;
             }
             if offline.contains(&r.storage) {
@@ -451,7 +451,9 @@ impl Engine {
                 Err(crate::Error::NotFound(_)) => continue,
                 v => v?,
             };
-            if versions.is_empty() {
+            // A mirror that keeps versions has none before its first
+            // sync is read in, which may take hours.
+            if versions.is_empty() && r.kind != crate::Kind::Mirror {
                 note(&mut rep, format!("{}: no versions", r.name));
             }
             'versions: for v in &versions {
@@ -569,7 +571,7 @@ impl Engine {
         }
         let mut repos: HashMap<String, usize> = HashMap::new();
         for r in self.repos()? {
-            if r.kind.versioned() || r.kind == crate::Kind::Proxy {
+            if r.makes_versions() || r.kind == crate::Kind::Proxy {
                 *repos.entry(r.storage).or_default() += 1;
             }
         }
@@ -639,7 +641,7 @@ impl Engine {
                 }
                 continue;
             }
-            if !r.kind.versioned() {
+            if !r.makes_versions() {
                 continue;
             }
             let f = self.format(&r.format)?.clone();

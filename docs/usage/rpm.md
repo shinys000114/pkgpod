@@ -115,6 +115,10 @@ that synced well); `max_delete` stops it when more would go. dnf uses
 the mirror as upstream (`baseurl` its address and the repository's
 path), with the distribution's own key: How to use gives the file.
 
+With `versions=true` its syncs are kept as versions, served at
+`@<n>/`, `@<label>/` and `@<time>/` ([Versions of a
+mirror](deb.md#versions-of-a-mirror)).
+
 ## Clients
 
 As the How to use tab gives it for the group `el9`,

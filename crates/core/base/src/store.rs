@@ -318,8 +318,14 @@ fn sync_dir(dir: &Path) {
 
 /// Marks a blob stored again as new, so garbage collection keeps it for
 /// its grace period (a change that names it may not be committed yet).
+/// Not one with other names (a versioned mirror's file, linked from its
+/// received tree): its time is the tree file's too, which the mirror's
+/// engines compare with the upstream's.
 fn touch(p: &Path) {
-    if let Ok(f) = fs::File::options().append(true).open(p) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(f) = fs::File::options().append(true).open(p)
+        && f.metadata().is_ok_and(|m| m.nlink() == 1)
+    {
         let _ = f.set_modified(SystemTime::now());
     }
 }
@@ -380,6 +386,36 @@ mod tests {
             .set_modified(old)
             .unwrap();
         let (d, _) = s.put_owned(&src).unwrap();
+        let t = fs::metadata(s.path(&d)).unwrap().modified().unwrap();
+        assert!(t > SystemTime::now() - std::time::Duration::from_secs(60));
+    }
+
+    /// A blob linked from a versioned mirror's tree is the tree's file:
+    /// stored again, its time (the upstream's, which the mirror's rsync
+    /// compares) stays.
+    #[test]
+    fn a_mirror_linked_blob_keeps_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path().join("store"));
+        let tree = dir.path().join("tree-file");
+        fs::write(&tree, b"mirrored").unwrap();
+        let old = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs::File::options()
+            .append(true)
+            .open(&tree)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let d = Digest::of(b"mirrored");
+        fs::create_dir_all(s.path(&d).parent().unwrap()).unwrap();
+        fs::hard_link(&tree, s.path(&d)).unwrap();
+        assert!(s.keep(&d));
+        assert_eq!(s.put_bytes(b"mirrored").unwrap().0, d);
+        assert_eq!(fs::metadata(&tree).unwrap().modified().unwrap(), old);
+        // Alone in the store again (the tree's file replaced), it is
+        // touched as any.
+        fs::remove_file(&tree).unwrap();
+        assert!(s.keep(&d));
         let t = fs::metadata(s.path(&d)).unwrap().modified().unwrap();
         assert!(t > SystemTime::now() - std::time::Duration::from_secs(60));
     }

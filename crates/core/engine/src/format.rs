@@ -31,7 +31,8 @@ pub struct RepoInfo {
     pub storage_path: PathBuf,
     /// Settings with defaults filled in.
     pub settings: Value,
-    /// Id of the current version (`None` for mirrors).
+    /// Id of the current version (`None` for groups, proxies and
+    /// mirrors that never kept a version).
     pub current: Option<i64>,
     pub created: i64,
 }
@@ -39,6 +40,19 @@ pub struct RepoInfo {
 impl RepoInfo {
     pub fn store(&self) -> Store {
         Store::new(self.storage_path.join("store"))
+    }
+
+    /// Whether it is a mirror whose syncs are kept as versions (its
+    /// setting `versions`): its received tree is served as it is now,
+    /// its versions from its store ([`crate::Engine::commit_sync`]).
+    pub fn versioned_mirror(&self) -> bool {
+        self.kind == Kind::Mirror && self.setting_bool("versions")
+    }
+
+    /// Whether it makes versions now: a hosted repository, or a
+    /// versioned mirror ([`RepoInfo::versioned_mirror`]).
+    pub fn makes_versions(&self) -> bool {
+        self.kind.versioned() || self.versioned_mirror()
     }
 
     /// Where a mirror's received tree lies.

@@ -24,7 +24,8 @@ mod seen;
 mod storage;
 
 pub use engine::{
-    CatalogRow, Engine, Found, NewRepo, Origin, Outcome, PackageChange, Plan, Trust, Version,
+    CatalogRow, Engine, Ensure, Found, NewRepo, Origin, Outcome, PackageChange, Plan, Trust,
+    Version,
 };
 pub use engine::{Label, LabelKind, LabelSet};
 pub use format::{
@@ -109,8 +110,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Kind {
     /// Filled by uploads and operations (and imports); versioned.
     Hosted,
-    /// Follows an upstream; its received tree is served in place, with
-    /// no versions.
+    /// Follows an upstream; its received tree is served in place. Its
+    /// syncs are kept as versions only where it is told to
+    /// ([`RepoInfo::versioned_mirror`]).
     Mirror,
     /// Reads other repositories of its format (its members) in order;
     /// holds nothing itself.

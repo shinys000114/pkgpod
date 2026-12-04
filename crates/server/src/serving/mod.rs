@@ -1123,18 +1123,19 @@ pub(crate) fn routed(
 /// What a request to a repository's tree declares, in the server's
 /// words (the tree's clients read none of a format's): a read needs
 /// read; an upload (a PUT, pypi's POST) writes; each takes a leading
-/// label, version number or time (a mirror's tree has none: `@x` is a
-/// name there), so that an upload under one is refused before its body
-/// is taken in, as a labelled version is read only and a label not
-/// there is not found. Another DELETE or POST is a 405, told only to a
-/// caller with a role, as a read's rights are.
+/// label, version number or time (a mirror's tree has none, unless it
+/// keeps its syncs as versions: `@x` is a name there), so that an upload
+/// under one is refused before its body is taken in, as a labelled
+/// version is read only and a label not there is not found. Another
+/// DELETE or POST is a 405, told only to a caller with a role, as a
+/// read's rights are.
 fn tree_route(
     repo: &pkgpod_engine::RepoInfo,
     method: &Method,
     rel: &[String],
 ) -> pkgpod_proto::Route {
     use pkgpod_proto::{Need, Route, route::Words};
-    let label = if repo.kind == Kind::Mirror {
+    let label = if repo.kind == Kind::Mirror && !repo.versioned_mirror() {
         Label::None
     } else {
         Label::Leading
@@ -1416,7 +1417,10 @@ async fn tree(app: Arc<App>, at: At, req: Request) -> Response {
 
 /// A read of a repository's tree: a mirror's received tree, or
 /// `version` of another's (none: nothing to read), at a snapshot
-/// address (`snapshot`: a label's, a number's) or the current one.
+/// address (`snapshot`: a label's, a number's) or the current one. A
+/// versioned mirror's snapshot address reads its version from the
+/// store, its links followed (they name paths of its tree, whatever
+/// its format), counted as its tree's files are.
 async fn get(
     app: &Arc<App>,
     s: crate::Served,
@@ -1429,8 +1433,9 @@ async fn get(
     let head = req.method() == Method::HEAD;
     let query = req.uri().query().unwrap_or("").to_string();
     let dir_url = raw_path.ends_with('/');
+    let mirror = s.repo.kind == Kind::Mirror;
     let plain = app.registry.tree(&s.repo.format).plain;
-    if s.repo.kind == Kind::Mirror {
+    if mirror && !snapshot {
         if let Some(h) = app.registry.tree_hooks(&s.repo.format)
             && let Some(r) = h
                 .mirror_file(
@@ -1477,7 +1482,8 @@ async fn get(
     if files && let Some(ask) = history::asks(&query) {
         return history::asked(app, &s.repo, &rel_s, ask, req).await;
     }
-    let followed = if plain {
+    let links = plain || mirror;
+    let followed = if links {
         resolve_links(app.engine.objects(), &version.served(), &rel_s)
     } else {
         app.engine.objects().resolve(&version.served(), &rel_s)
@@ -1530,8 +1536,8 @@ async fn get(
                             std::time::UNIX_EPOCH + std::time::Duration::from_secs(t.max(0) as u64)
                         }),
                     }),
-                    // A files link, as what it points at.
-                    Entry::Ref { target } if plain => {
+                    // A files link (a mirror's), as what it points at.
+                    Entry::Ref { target } if links => {
                         match resolve_links(app.engine.objects(), &version.served(), target) {
                             Ok(Some(Entry::Dir { .. })) => Some(ListEntry {
                                 name: name.clone(),
@@ -1561,9 +1567,13 @@ async fn get(
             } else {
                 Default::default()
             };
-            let root =
+            // A mirror's version is listed as its tree is: no page.
+            let root = if mirror {
+                None
+            } else {
                 crate::console::root_of(app, &s, &version, &rel, raw_path, &query, req.headers())
-                    .await;
+                    .await
+            };
             listing_root(raw_path, entries, &query, head, &notes, &files_notes, root)
         }
         Entry::Blob { sha256, meta, .. } => {
@@ -1585,8 +1595,12 @@ async fn get(
             if files {
                 history::file_headers(&mut r, &rel_s, &meta);
             }
-            app.stats
-                .file(app, counts, &r, &s.repo, &rel_s, Some(&sha256));
+            if mirror {
+                app.stats.mirrored(counts, &r, &s.repo, &rel_s);
+            } else {
+                app.stats
+                    .file(app, counts, &r, &s.repo, &rel_s, Some(&sha256));
+            }
             r
         }
         _ => status(StatusCode::NOT_FOUND),
@@ -3395,6 +3409,24 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// A mirror that keeps its syncs as versions takes a leading label
+    /// as a hosted repository does (`@1/`, `@<label>/`, `@<time>/`); one
+    /// that does not reads `@x` as a name.
+    #[test]
+    fn rights_a_versioned_mirror_takes_a_leading_label() {
+        let reg = crate::registry::get();
+        let mut m = repo_of("m", "deb", Kind::Mirror);
+        let rel = segments("@1/dists").unwrap();
+        assert_eq!(routed(reg, &m, &Method::GET, &rel).1.label, Label::None);
+        m.settings = json!({"versions": true});
+        let (h, route) = routed(reg, &m, &Method::GET, &rel);
+        assert_eq!((which(h), route.label), ("tree", Label::Leading));
+        let put = segments("@1/a").unwrap();
+        let (_, route) = routed(reg, &m, &Method::PUT, &put);
+        let write = pkgpod_proto::Need::WRITE;
+        assert_eq!((route.need, route.label), (write, Label::Leading));
     }
 
     /// Every format's protocol declares its routes as they are answered

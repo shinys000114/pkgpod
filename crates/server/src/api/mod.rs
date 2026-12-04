@@ -1613,7 +1613,8 @@ pub(crate) struct TreeQ {
 }
 
 /// Entries of a directory: of a version's state (or served) tree, or of
-/// a mirror's received tree.
+/// a mirror's received tree (unless a version of one that keeps its
+/// syncs is asked for).
 pub fn tree_entries(
     app: &App,
     r: &RepoInfo,
@@ -1621,7 +1622,7 @@ pub fn tree_entries(
     version: Option<&str>,
     served: bool,
 ) -> Result<Vec<Value>> {
-    if r.kind == Kind::Mirror {
+    if r.kind == Kind::Mirror && version.is_none_or(str::is_empty) {
         let segs =
             crate::serving::segments(path).ok_or_else(|| Error::Invalid("bad path".into()))?;
         let tree = r.tree_dir();

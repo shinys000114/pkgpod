@@ -700,6 +700,21 @@ Operations:
   `pkgpod schedule pause` stops scheduled syncs until resumed. At most
   `syncs_per_storage` syncs (2) run at once on one storage; the others
   queue. A failed rsync pass reports rsync's first error line.
+- A mirror with `versions=true` keeps each sync that went well as a
+  version: the files the sync changed are hard-linked from its tree into
+  the repository's store (copied, and logged once, where the store is
+  on another filesystem or a union filesystem's branch), and the tree
+  is committed with the sync (and the upstream's archive serial) as its
+  origin; a sync that changed nothing makes none. The current files are
+  still served from the tree; earlier syncs from the store at `@<n>/`,
+  `@<label>/` and `@<time>/` (a re-signed deb mirror's Release files
+  signed with our key, without the upstream's `Valid-Until`), with
+  labels, diffs, retention (`keep_versions`, default 0: by age alone;
+  `keep_days`, 30) and the collection as for a hosted repository, which
+  never touches the tree. The first version hashes the whole tree once,
+  resumed by the next sync where a sync stopped, its progress in the
+  job's log; later ones read only the files that changed. A dump holds
+  no mirror's versions.
 - Jobs: syncs, imports and the server's republishes, one at a time per
   repository, each with a log (streamed live in the console, in
   backups); a job's id is never given again. Ended jobs older than

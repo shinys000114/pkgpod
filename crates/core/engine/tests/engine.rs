@@ -42,6 +42,7 @@ impl Format for Toy {
                 pkgpod_base::addr::Use::MirrorSource { format: "toy" },
                 "Where it mirrors from.",
             ));
+            v.extend(pkgpod_engine::settings::mirror_kept());
         }
         v
     }
@@ -4000,4 +4001,184 @@ fn hotfix_plan_is_a_detached_version_on_the_label() {
         matches!(&err, Error::Conflict(m) if m.contains("label prod of main names version 3 now")),
         "{err}"
     );
+}
+
+/// Toy mirror `name` that keeps its syncs as versions, as `settings`
+/// say beyond that.
+fn versioned_mirror(e: &Engine, name: &str, settings: Value) -> pkgpod_engine::RepoInfo {
+    let mut s = json!({"versions": true});
+    s.as_object_mut()
+        .unwrap()
+        .extend(settings.as_object().unwrap().clone());
+    e.create_repo(new_repo(name, "toy", Kind::Mirror, s), "test")
+        .unwrap()
+}
+
+/// The state tree an ingest of mirror `r`'s received tree would make
+/// of `files` (path, content), their blobs in its store.
+fn synced(e: &Engine, r: &pkgpod_engine::RepoInfo, files: &[(&str, &str)]) -> Digest {
+    let mut ed = Edit::new(e.objects(), pkgpod_engine::tree::empty());
+    for (p, body) in files {
+        let (d, n) = r.store().put_bytes(body.as_bytes()).unwrap();
+        ed.put(p, Entry::blob(d, n, Value::Null)).unwrap();
+    }
+    ed.finish().unwrap()
+}
+
+/// Commits `root` as mirror `name`'s sync on its current version, its
+/// missing blobs put back as `ensure` says; the new version's number.
+fn sync_version(
+    e: &Engine,
+    name: &str,
+    root: Digest,
+    serial: Option<&str>,
+    ensure: pkgpod_engine::Ensure<'_>,
+) -> pkgpod_engine::Result<Option<i64>> {
+    let r = e.repo(name).unwrap();
+    let base = e.current(&r).unwrap().map(|v| v.seq);
+    let v = e.commit_sync(
+        &r,
+        base,
+        root,
+        serial.map(String::from),
+        "synced",
+        "server",
+        ensure,
+    )?;
+    Ok(v.map(|v| v.seq))
+}
+
+/// A mirror that keeps versions makes one of each sync that changed its
+/// tree: current as a hosted one's are, from a sync (its upstream's
+/// serial), labelled and resolved alike, with no catalog. One that does
+/// not keep them is refused. A blob the store lost before the commit
+/// (garbage collection took it) is put back by the caller first.
+#[test]
+fn mirror_syncs_are_versions_where_it_keeps_them() {
+    let (_d, e) = engine();
+    let none: pkgpod_engine::Ensure<'_> = &|p, _| panic!("{p} was in the store");
+    let plain = e
+        .create_repo(new_repo("plain", "toy", Kind::Mirror, json!({})), "test")
+        .unwrap();
+    let root = synced(&e, &plain, &[("a.txt", "one")]);
+    let err = sync_version(&e, "plain", root, None, none).unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "{err}");
+    assert!(e.versions("plain").unwrap().is_empty());
+
+    let m = versioned_mirror(&e, "m", json!({}));
+    // An empty tree is no first version; none yet is no problem.
+    let empty = pkgpod_engine::tree::empty();
+    assert_eq!(sync_version(&e, "m", empty, None, none).unwrap(), None);
+    let rep = e.check(false).unwrap();
+    assert!(rep.ok(), "{:?}", rep.problems);
+    let one = synced(&e, &m, &[("a.txt", "one"), ("d/b.txt", "two")]);
+    assert_eq!(
+        sync_version(&e, "m", one, Some("2026120401"), none).unwrap(),
+        Some(1)
+    );
+    // Nothing changed: no version.
+    assert_eq!(
+        sync_version(&e, "m", one, Some("2026120402"), none).unwrap(),
+        None
+    );
+    let two = synced(&e, &m, &[("a.txt", "one"), ("d/b.txt", "three")]);
+    assert_eq!(sync_version(&e, "m", two, None, none).unwrap(), Some(2));
+    let vs = e.versions("m").unwrap();
+    assert_eq!(vs.iter().map(|v| v.seq).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(
+        vs[1].origin,
+        Origin::Sync {
+            serial: Some("2026120401".into())
+        }
+    );
+    assert_eq!(vs[0].origin, Origin::Sync { serial: None });
+    assert_eq!((vs[0].parent, vs[0].view), (Some(1), None));
+    let m = e.repo("m").unwrap();
+    assert_eq!(e.current(&m).unwrap().unwrap().seq, 2);
+    assert_eq!(e.catalog_count("m").unwrap(), 0);
+    // A time: the version current then; a label pins a sync.
+    assert_eq!(e.resolve_at("m", pkgpod_base::now()).unwrap().seq, 2);
+    e.label("m", "first", Some(1), "", false, "test").unwrap();
+    assert_eq!(e.resolve("m", "first").unwrap().seq, 1);
+    let diff = e.diff("m", 1, 2).unwrap();
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0].path, "d/b.txt");
+    // Neither changed nor rolled back by hand; checked as any.
+    assert!(e.plan_rollback("m", 1, "test").is_err());
+    let rep = e.check(true).unwrap();
+    assert!(rep.ok() && rep.blobs >= 3, "{rep:?}");
+
+    // A blob the store lost meanwhile: put back before the version is.
+    let three = synced(&e, &m, &[("a.txt", "one"), ("d/b.txt", "four")]);
+    let four = Digest::of(b"four");
+    m.store().remove(&four).unwrap();
+    let asked = std::sync::Mutex::new(Vec::new());
+    let store = m.store();
+    let ensure = |p: &str, d: &Digest| {
+        asked.lock().unwrap().push(p.to_string());
+        assert_eq!(*d, four);
+        store.put_bytes(b"four").map(|_| ()).map_err(Error::from)
+    };
+    assert_eq!(
+        sync_version(&e, "m", three, None, &ensure).unwrap(),
+        Some(3)
+    );
+    assert_eq!(*asked.lock().unwrap(), ["d/b.txt"]);
+    assert!(store.has(&four));
+    // Told not to keep them: no more versions.
+    e.update_settings("m", &json!({"versions": false})).unwrap();
+    let five = synced(&e, &m, &[("a.txt", "five")]);
+    assert!(sync_version(&e, "m", five, None, none).is_err());
+}
+
+/// A mirror's versions go by its retention (keep_days alone, labelled
+/// and current ones kept), and a collection frees the blobs only the
+/// versions it took named: never a file of its received tree, whose
+/// blob a version links, which loses only the store's name.
+#[test]
+fn mirror_retention_and_gc_free_only_old_versions_blobs() {
+    let (_d, e) = engine();
+    let m = versioned_mirror(&e, "m", json!({"keep_days": 0}));
+    let none: pkgpod_engine::Ensure<'_> = &|p, _| panic!("{p} was in the store");
+    let store = m.store();
+    // The received tree's file, linked into the store as its blob.
+    let tree = m.tree_dir();
+    std::fs::write(tree.join("b.txt"), "two").unwrap();
+    let two = Digest::of(b"two");
+    std::fs::create_dir_all(store.path(&two).parent().unwrap()).unwrap();
+    std::fs::hard_link(tree.join("b.txt"), store.path(&two)).unwrap();
+    let mut ed = Edit::new(e.objects(), pkgpod_engine::tree::empty());
+    let (one, n) = store.put_bytes(b"one").unwrap();
+    ed.put("a.txt", Entry::blob(one, n, Value::Null)).unwrap();
+    ed.put("b.txt", Entry::blob(two, 3, Value::Null)).unwrap();
+    let root = ed.finish().unwrap();
+    assert_eq!(sync_version(&e, "m", root, None, none).unwrap(), Some(1));
+    let next = synced(&e, &m, &[("a.txt", "one"), ("b.txt", "three")]);
+    assert_eq!(sync_version(&e, "m", next, None, none).unwrap(), Some(2));
+    let kept = synced(&e, &m, &[("a.txt", "one"), ("b.txt", "four")]);
+    assert_eq!(sync_version(&e, "m", kept, None, none).unwrap(), Some(3));
+    e.label("m", "pinned", None, "", false, "test").unwrap();
+    let last = synced(&e, &m, &[("a.txt", "one"), ("b.txt", "five")]);
+    assert_eq!(sync_version(&e, "m", last, None, none).unwrap(), Some(4));
+    // Each commit's retention took what it keeps no more.
+    let seqs: Vec<i64> = e.versions("m").unwrap().iter().map(|v| v.seq).collect();
+    assert_eq!(seqs, [4, 3]);
+    gc_age(&e, &store);
+    let rep = e.gc(Duration::ZERO, false).unwrap();
+    assert!(rep.blobs >= 2, "{rep:?}");
+    for (gone, body) in [
+        (true, "two"),
+        (true, "three"),
+        (false, "four"),
+        (false, "five"),
+    ] {
+        let d = Digest::of(body.as_bytes());
+        assert_eq!(store.has(&d), !gone, "{body}");
+    }
+    assert!(store.has(&one));
+    // The tree's file stays as it was.
+    assert_eq!(std::fs::read_to_string(tree.join("b.txt")).unwrap(), "two");
+    for v in e.versions("m").unwrap() {
+        e.objects().walk(&v.served(), "").unwrap();
+    }
 }

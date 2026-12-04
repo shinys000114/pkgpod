@@ -235,6 +235,10 @@ pub(crate) struct Detach {
     pub(crate) note: String,
 }
 
+/// Puts blob `sha256`, which a mirror's version names at `path` (of its
+/// received tree), into the mirror's store again ([`Engine::commit_sync`]).
+pub type Ensure<'a> = &'a dyn Fn(&str, &Digest) -> Result<()>;
+
 /// What an applied change did.
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
@@ -989,7 +993,67 @@ impl Engine {
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
-        let v = self.commit_locked(r, base, root, summary, actor, force, None, None, made)?;
+        let v = self.commit_locked(r, base, root, summary, actor, force, None, None, made, None)?;
+        drop(g);
+        if v.is_some() {
+            self.bump();
+            self.prune(r)?;
+        }
+        Ok(v)
+    }
+
+    /// Writes a version of versioned mirror `r`
+    /// ([`RepoInfo::versioned_mirror`]) with state `root`, the tree its
+    /// sync left as an ingest read it (its files' blobs put in its
+    /// store, their tree objects stored), if the mirror is still at
+    /// `base`: its origin a sync of the upstream's archive `serial`
+    /// where it says one. Nothing where `root` is the current version's.
+    /// The version is served as it is (no tree of the format's own is
+    /// published for it), and no catalog, names or files' versions are
+    /// written: a mirror's current files are its received tree's. It
+    /// becomes the current version as any does (the one before replaced,
+    /// rolling labels following), and retention runs.
+    ///
+    /// A linked blob keeps the time of the tree's file (an upstream's),
+    /// so garbage collection may take one an ingest put in its store
+    /// before its version names it: with the lock its removals wait for
+    /// held, each blob the change names that the store has not is put
+    /// there again by `ensure(path, sha256)`, before the version is
+    /// written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_sync(
+        &self,
+        r: &RepoInfo,
+        base: Option<i64>,
+        root: Digest,
+        serial: Option<String>,
+        summary: &str,
+        actor: &str,
+        ensure: Ensure<'_>,
+    ) -> Result<Option<Version>> {
+        if !r.versioned_mirror() {
+            return Err(Error::Invalid(format!(
+                "{} is no mirror that keeps versions (versions)",
+                r.name
+            )));
+        }
+        self.writable(r)?;
+        let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
+        let l = self.lock(r.id);
+        let g = l.lock().unwrap_or_else(|e| e.into_inner());
+        let made = Made::of(Origin::Sync { serial });
+        let v = self.commit_locked(
+            r,
+            base,
+            root,
+            summary,
+            actor,
+            false,
+            None,
+            None,
+            &made,
+            Some(ensure),
+        )?;
         drop(g);
         if v.is_some() {
             self.bump();
@@ -1010,7 +1074,9 @@ impl Engine {
     /// ([`crate::seen`]). It becomes the current version: the one before
     /// is replaced, and the rolling labels follow it; one `made` detaches
     /// is made on the version its label names instead, gets its own
-    /// label, and changes none of that, nor the catalog.
+    /// label, and changes none of that, nor the catalog. With `ensure`,
+    /// a versioned mirror's sync ([`Engine::commit_sync`]): the blobs it
+    /// names are put back where missing, and it is written lean.
     #[allow(clippy::too_many_arguments)]
     fn commit_locked(
         &self,
@@ -1023,6 +1089,7 @@ impl Engine {
         via: Option<&group::Via>,
         provenance: Option<&Value>,
         made: &Made,
+        ensure: Option<Ensure<'_>>,
     ) -> Result<Option<Version>> {
         // Re-read under the lock.
         let r = &{
@@ -1035,6 +1102,13 @@ impl Engine {
             }
             now
         };
+        let sync = ensure.is_some();
+        if sync && !r.versioned_mirror() {
+            return Err(Error::Conflict(format!(
+                "{} keeps no versions now (versions)",
+                r.name
+            )));
+        }
         let cur = self.current(r)?;
         // The version it is made on: the current one, or the one a
         // detached version's label names.
@@ -1066,36 +1140,63 @@ impl Engine {
             },
         };
         let prev_root = prev.as_ref().map(|v| v.root).unwrap_or_else(tree::empty);
-        if !force && prev.is_some() && prev_root == root {
+        // A sync that leaves an empty tree makes no first version either.
+        if !force && (prev.is_some() || sync) && prev_root == root {
             return Ok(None);
         }
         let store = r.store();
         let f = self.format(&r.format)?;
-        // A plan computed before a garbage collection may name what it
-        // has removed since (kept by no version, older than its grace
-        // period). Collections remove nothing while this commit runs:
-        // what is there stays.
-        if let Some(what) = self.objects.missing(&prev_root, &root, &|d| store.has(d))? {
-            return Err(Error::Conflict(format!(
-                "{}: the change names {what}, which garbage collection has removed since; compute the change again",
-                r.name
-            )));
-        }
-        // And what its new files reference (an OCI manifest's layers):
-        // a collection removes in rounds, so a manifest still there may
-        // have lost its layers to an earlier round.
-        let changes = self.objects.diff(&prev_root, &root)?;
-        for c in &changes {
-            let Some(e @ Entry::Blob { .. }) = &c.new else {
-                continue;
-            };
-            if let Some(d) = f.references(e, &store).into_iter().find(|d| !store.has(d)) {
-                return Err(Error::Conflict(format!(
-                    "{}: the change names blob {d} ({} references it), which garbage collection has removed since; compute the change again",
-                    r.name, c.path
-                )));
+        let changes = match ensure {
+            // Its tree objects were stored by the ingest, a moment ago:
+            // only a collection without a grace period takes them first.
+            // Its blobs may not all be there.
+            Some(ensure) => {
+                if let Some(what) = self.objects.missing(&prev_root, &root, &|_| true)? {
+                    return Err(Error::Conflict(format!(
+                        "{}: the sync's tree names {what}, which garbage collection has removed since; sync again",
+                        r.name
+                    )));
+                }
+                let changes = self.objects.diff(&prev_root, &root)?;
+                for c in &changes {
+                    if let Some(Entry::Blob { sha256, .. }) = &c.new
+                        && !store.has(sha256)
+                    {
+                        ensure(&c.path, sha256)?;
+                    }
+                }
+                changes
             }
-        }
+            None => {
+                // A plan computed before a garbage collection may name
+                // what it has removed since (kept by no version, older
+                // than its grace period). Collections remove nothing
+                // while this commit runs: what is there stays.
+                if let Some(what) = self.objects.missing(&prev_root, &root, &|d| store.has(d))? {
+                    return Err(Error::Conflict(format!(
+                        "{}: the change names {what}, which garbage collection has removed since; compute the change again",
+                        r.name
+                    )));
+                }
+                // And what its new files reference (an OCI manifest's
+                // layers): a collection removes in rounds, so a manifest
+                // still there may have lost its layers to an earlier
+                // round.
+                let changes = self.objects.diff(&prev_root, &root)?;
+                for c in &changes {
+                    let Some(e @ Entry::Blob { .. }) = &c.new else {
+                        continue;
+                    };
+                    if let Some(d) = f.references(e, &store).into_iter().find(|d| !store.has(d)) {
+                        return Err(Error::Conflict(format!(
+                            "{}: the change names blob {d} ({} references it), which garbage collection has removed since; compute the change again",
+                            r.name, c.path
+                        )));
+                    }
+                }
+                changes
+            }
+        };
         // A number is never given twice: the next is beyond a detached
         // version too (the newest by number is always kept).
         let last: i64 = self.db.read(|c| {
@@ -1112,16 +1213,21 @@ impl Engine {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let view = f.publish(&PublishCx {
-            repo: r,
-            store: &store,
-            objects: &self.objects,
-            root,
-            seq,
-            created,
-            signer: signer.as_ref(),
-            prev_view: prev.as_ref().and_then(|v| v.view),
-        })?;
+        // A mirror's version is served as its upstream made it.
+        let view = if sync {
+            None
+        } else {
+            f.publish(&PublishCx {
+                repo: r,
+                store: &store,
+                objects: &self.objects,
+                root,
+                seq,
+                created,
+                signer: signer.as_ref(),
+                prev_view: prev.as_ref().and_then(|v| v.view),
+            })?
+        };
         // A republish that publishes the same as now is no version.
         if let Some(c) = &prev
             && c.root == root
@@ -1220,6 +1326,11 @@ impl Engine {
                 }
             }
             crate::seen::record(tx, r.id, seq, created, served.as_deref().unwrap_or(&changes))?;
+            // A mirror's catalog, names and files' versions are none of
+            // its versions' (its packages are its received tree's).
+            if sync {
+                return Ok::<_, Error>(id);
+            }
             // The current version's alone: the files kept as versions,
             // and the catalog (what search, cleanup and downloads read).
             let current = made.detach.is_none();
@@ -1589,7 +1700,7 @@ impl Engine {
         let r = &self.still(r)?;
         let p = self.preview_of(r, actor, f)?;
         let v = self.commit_locked(
-            r, p.base, p.root, &p.summary, actor, false, via, provenance, &p.made,
+            r, p.base, p.root, &p.summary, actor, false, via, provenance, &p.made, None,
         )?;
         drop(g);
         if v.is_some() {
@@ -2667,14 +2778,17 @@ pub struct Found {
 
 /// A mirror's setting that a repository of another kind does not have
 /// (not one of its `fields`): refused as that, not as an unknown one.
+/// One a hosted repository has too (`keep_days`) is no mirror's alone.
 fn mirror_only(fields: &[Field], kind: Kind, given: &Value) -> Result<()> {
     if kind == Kind::Mirror {
         return Ok(());
     }
+    let hosted = settings::common(Kind::Hosted);
     let mirrors: Vec<&str> = settings::mirror_common()
         .iter()
         .map(|f| f.name)
         .chain(["source"])
+        .filter(|n| !hosted.iter().any(|f| f.name == *n))
         .collect();
     if let Some(k) = given
         .as_object()

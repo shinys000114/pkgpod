@@ -116,9 +116,10 @@ fn content_type(path: &str) -> Option<&'static str> {
     }
 }
 
-/// Settings of a deb mirror.
+/// Settings of a deb mirror, then what every mirror keeps of its syncs
+/// ([`pkgpod_engine::settings::mirror_kept`]).
 pub fn mirror_settings() -> Vec<Field> {
-    vec![
+    let mut v = vec![
         Field::address(
             "source",
             Use::MirrorSource { format: "deb" },
@@ -189,7 +190,9 @@ pub fn mirror_settings() -> Vec<Field> {
             false,
             "Take an upstream Release older than the one served (an upstream that went back on purpose); otherwise that dist fails (http).",
         ),
-    ]
+    ];
+    v.extend(pkgpod_engine::settings::mirror_kept());
+    v
 }
 
 /// Settings of one dist (`dists/<dist>/_dist`).

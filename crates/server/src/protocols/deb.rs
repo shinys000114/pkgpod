@@ -3,8 +3,9 @@
 //! deb's own answers in its repositories' trees: a re-signing mirror's
 //! Release files and key, signed with our key in place of the
 //! upstream's; a hosted repository's at its snapshot addresses, signed
-//! as it signs now and without an end of validity; and the by-hash
-//! names of a hosted repository's earlier indexes.
+//! as it signs now and without an end of validity, and a re-signing
+//! mirror's versions' so too; and the by-hash names of earlier
+//! indexes.
 
 use std::sync::Arc;
 
@@ -50,7 +51,8 @@ impl crate::registry::TreeHooks for Hooks {
 
     /// A hosted version's Release files and key at a snapshot address:
     /// apt takes the version for as long as it is kept, signed by the
-    /// key the repository has now ([`snapshot`]).
+    /// key the repository has now ([`snapshot`]); a re-signed mirror's
+    /// version's so too ([`mirror_snapshot`]).
     fn snapshot_file<'a>(
         &'a self,
         app: &'a Arc<App>,
@@ -61,12 +63,98 @@ impl crate::registry::TreeHooks for Hooks {
         inm: Option<String>,
     ) -> BoxFuture<'a, Option<Response>> {
         Box::pin(async move {
-            if repo.kind != Kind::Hosted {
-                return None;
+            match repo.kind {
+                Kind::Hosted => snapshot(app, repo, version, rel, head, inm).await,
+                Kind::Mirror if repo.setting_bool("resign") => {
+                    mirror_snapshot(app, repo, version, rel, head, inm).await
+                }
+                _ => None,
             }
-            snapshot(app, repo, version, rel, head, inm).await
         })
     }
+}
+
+/// Whether `rel` is a Release file of a dist re-signed mirror `repo`
+/// follows (`dists/<dist>/`, where a dist may have a slash), not a
+/// component's, nor one under a dot-name.
+fn followed_release(repo: &RepoInfo, rel: &[String]) -> bool {
+    let Some(name) = rel.last() else {
+        return false;
+    };
+    rel.len() >= 3
+        && rel[0] == "dists"
+        && crate::jobs::resign::replaced(name)
+        && !rel.iter().any(|s| s.starts_with('.'))
+        && {
+            let dist = rel[1..rel.len() - 1].join("/");
+            repo.settings["dists"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|d| d.as_str() == Some(dist.as_str())))
+        }
+}
+
+/// The files a re-signed mirror serves at a snapshot address of one of
+/// its versions (it keeps its syncs) in place of the version's: as
+/// [`resigned`] does in its tree, `key.asc`, the keys that sign now,
+/// and the Release files of the dists it follows, made of the
+/// upstream's the version holds (checked against its keyring), without
+/// `Valid-Until` and signed with its key as it is now, as a hosted
+/// version's are at such an address ([`snapshot`]). Never the
+/// upstream's signature: where signing fails, 503, as in its tree.
+async fn mirror_snapshot(
+    app: &Arc<App>,
+    repo: &RepoInfo,
+    version: &Version,
+    rel: &[String],
+    head: bool,
+    inm: Option<String>,
+) -> Option<Response> {
+    let name = rel.last()?.clone();
+    let is_key = rel.len() == 1 && name == "key.asc";
+    if !is_key && !followed_release(repo, rel) {
+        return None;
+    }
+    let key = Some(repo.setting_str("key").to_string()).filter(|k| !k.is_empty());
+    let keyring = repo.setting_str("keyring").to_string();
+    let dir = rel[..rel.len() - 1].join("/");
+    let what = format!("{} version {} {dir}", repo.name, version.seq);
+    let (app2, repo2, root) = (app.clone(), repo.clone(), version.served());
+    let body = tokio::task::spawn_blocking(move || -> crate::Result<Option<Vec<u8>>> {
+        if is_key {
+            let k = app2.resigner.public_key(&app2.keys, key.as_deref())?;
+            return Ok(Some(k.to_vec()));
+        }
+        // Its links followed: a dist may be one (stable, of a codename).
+        let read = |file: &str| -> crate::Result<Option<Vec<u8>>> {
+            let at = format!("{dir}/{file}");
+            match crate::serving::resolve_links(app2.engine.objects(), &root, &at)? {
+                Some(Entry::Blob { sha256, .. }) => Ok(Some(repo2.store().read(&sha256)?)),
+                _ => Ok(None),
+            }
+        };
+        let (inrelease, release, gpg) =
+            (read("InRelease")?, read("Release")?, read("Release.gpg")?);
+        let files = (inrelease.as_deref(), release.as_deref(), gpg.as_deref());
+        let signed =
+            app2.resigner
+                .mirror_snapshot(&app2.keys, key.as_deref(), &keyring, files, &what)?;
+        Ok(signed.map(|s| match name.as_str() {
+            "InRelease" => s.inrelease.clone(),
+            "Release.gpg" => s.gpg.clone(),
+            _ => s.release.clone(),
+        }))
+    })
+    .await;
+    let body = match body {
+        Ok(Ok(Some(b))) => b,
+        Ok(Ok(None)) => return Some(status(StatusCode::NOT_FOUND)),
+        Ok(Err(e)) => {
+            tracing::warn!("{}: re-signing a version: {e}", repo.name);
+            return Some(status(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        Err(_) => return Some(status(StatusCode::INTERNAL_SERVER_ERROR)),
+    };
+    Some(answer(repo, rel, body, head, inm, true))
 }
 
 /// The files a hosted deb repository serves at a snapshot address in
@@ -150,18 +238,8 @@ async fn resigned(
     let key = Some(repo.setting_str("key").to_string()).filter(|k| !k.is_empty());
     let keyring = repo.setting_str("keyring").to_string();
     let is_key = rel.len() == 1 && name == "key.asc";
-    // Only the Release files of the dists followed (dists/<dist>/, where
-    // a dist may have a slash), not a component's.
-    let in_dist = rel.len() >= 3
-        && rel[0] == "dists"
-        && crate::jobs::resign::replaced(&name)
-        && !rel.iter().any(|s| s.starts_with('.'))
-        && {
-            let dist = rel[1..rel.len() - 1].join("/");
-            repo.settings["dists"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|d| d.as_str() == Some(dist.as_str())))
-        };
+    // Only the Release files of the dists followed.
+    let in_dist = followed_release(repo, rel);
     if !is_key && !in_dist {
         return None;
     }

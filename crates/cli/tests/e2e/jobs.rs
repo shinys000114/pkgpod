@@ -3525,3 +3525,256 @@ fn http_mirror_logs_in_with_its_upstream_secret() {
     let e = s.cli_in(&set, "hello-token-1").unwrap_err();
     assert!(e.contains("no http(s) upstream"), "{e}");
 }
+
+/// `t` (unix seconds) as a time's address names it, `YYYYMMDDTHHMMSSZ`.
+fn mirror_time(t: i64) -> String {
+    let ts = jiff::Timestamp::from_second(t).unwrap();
+    ts.strftime("%Y%m%dT%H%M%SZ").to_string()
+}
+
+/// A deb mirror that keeps its syncs as versions: each sync that brought
+/// a change makes one, none where nothing changed (the trace it writes
+/// of each sync aside); the current files are its tree's, and `@1/`
+/// serves the first sync's from the store after the upstream changed
+/// them, as apt reads them; a time and a label name a sync. Re-signed,
+/// a version's Release files are signed with our key, without the
+/// upstream's Valid-Until. A mirror that keeps none is as before: `@1`
+/// is a name there.
+#[test]
+fn versioned_deb_mirror_serves_each_sync() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    key(&s, "main");
+    key(&s, "ours");
+    public_deb(&s, "up", "name=stable components=main");
+    s.pkgpod("repo set up valid_days=7");
+    upload_deb(&s, "up", "hello", "1.0", "amd64", "");
+    let (_, up_key) = get(&s.url("/up/key.asc"), None);
+    let keyring = format!("keyring={up_key}");
+    let source = s.url("/up/");
+    // Served where it is asked, so it writes a trace of each sync.
+    let spec = |name: &str, more: &str| {
+        let at = s.url(&format!("/{name}/"));
+        format!(
+            "{name} deb mirror source={source} dists=stable components=main visibility=public \
+             urls={at} {more}"
+        )
+    };
+    s.add_repo_with(
+        &spec("mir", "versions=true resign=true key=ours"),
+        &[&keyring],
+    );
+    s.add_repo_with(&spec("plain", ""), &[&keyring]);
+    let sync = |name: &str| s.pkgpod(&format!("sync {name} --wait"));
+    let out = sync("mir");
+    assert!(out.contains("; version 1"), "{out}");
+    let out = sync("plain");
+    assert!(!out.contains("version"), "{out}");
+    let read = |path: &str| get(&s.url(path), None);
+    let packages = "dists/stable/main/binary-amd64/Packages";
+    let first = read(&format!("/mir/{packages}")).1;
+    assert!(first.contains("Version: 1.0"), "{first}");
+
+    // A change upstream: the next version; none where nothing changed.
+    upload_deb(&s, "up", "hello", "1.1", "amd64", "");
+    let out = sync("mir");
+    assert!(out.contains("; version 2"), "{out}");
+    let out = sync("mir");
+    assert!(out.contains("nothing changed: no version"), "{out}");
+    let v = s.json(&["versions", "mir"]);
+    let seqs: Vec<i64> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, [2, 1], "{v}");
+    assert_eq!(v[0]["origin"]["kind"], "sync", "{v}");
+    let jobs = s.json(&["jobs", "mir"]);
+    assert_eq!(jobs[1]["report"]["version"], 2, "{jobs}");
+    // Its trace, written by each sync: in the tree, in no version.
+    let trace = "project/trace/127.0.0.1";
+    assert!(read(&format!("/mir/{trace}")).1.contains("Date:"));
+    assert_eq!(read(&format!("/mir/@2/{trace}")).0, 404);
+
+    // The tree now, the first sync from the store.
+    assert!(read(&format!("/mir/{packages}")).1.contains("Version: 1.1"));
+    assert_eq!(read(&format!("/mir/@1/{packages}")), (200, first.clone()));
+    let pool = "pool/main/h/hello/hello_{}_amd64.deb";
+    let deb = |v: &str| pool.replace("{}", v);
+    assert_eq!(read(&format!("/mir/{}", deb("1.1"))).0, 200);
+    assert_eq!(read(&format!("/mir/@1/{}", deb("1.1"))).0, 404);
+    assert_eq!(read(&format!("/mir/@1/{}", deb("1.0"))).0, 200);
+    // A time: the version current then; a label: the sync it names.
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 30 * 86400;
+    sql(
+        &s,
+        &format!(
+            "UPDATE versions SET created = {start} + seq * 3600,
+                 replaced = CASE WHEN replaced IS NULL THEN NULL
+                                 ELSE {start} + (seq + 1) * 3600 END
+             WHERE repo = (SELECT id FROM repos WHERE name = 'mir')"
+        ),
+    );
+    let then = mirror_time(start + 3600 + 60);
+    assert_eq!(
+        read(&format!("/mir/@{then}/{packages}")),
+        (200, first.clone())
+    );
+    s.pkgpod("label mir first --version 1");
+    assert_eq!(
+        read(&format!("/mir/@first/{packages}")),
+        (200, first.clone())
+    );
+
+    // Re-signed: the tree's Release keeps the upstream's end of
+    // validity; the first sync's is ours, and has none.
+    let (_, our_key) = read("/mir/key.asc");
+    assert!(read("/mir/dists/stable/Release").1.contains("Valid-Until"));
+    let (st, old) = read("/mir/@1/dists/stable/InRelease");
+    assert_eq!(st, 200);
+    assert!(old.contains("BEGIN PGP SIGNED MESSAGE"), "{old}");
+    assert!(!old.contains("Valid-Until"), "{old}");
+    let (st, rel) = read("/mir/@1/dists/stable/Release");
+    assert!(st == 200 && !rel.contains("Valid-Until"), "{rel}");
+    if have("apt-get") {
+        let lists = [format!("{} stable main", s.url("/mir/@1/"))];
+        let a = apt_dir(s.dir.path(), "apt-v1", Some(&our_key), &lists);
+        apt_ok(&a, &["update"]);
+        apt_ok(&a, &["download", "hello"]);
+        let got: Vec<String> = std::fs::read_dir(&a)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".deb"))
+            .collect();
+        assert_eq!(got, ["hello_1.0_amd64.deb"], "the first sync's");
+    }
+
+    // A mirror that keeps none: no versions, `@1` a name.
+    assert!(
+        s.json(&["versions", "plain"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(read(&format!("/plain/@1/{packages}")).0, 404);
+    assert!(
+        read(&format!("/plain/{packages}"))
+            .1
+            .contains("Version: 1.0")
+    );
+}
+
+/// A files mirror that keeps its syncs as versions: two syncs make two;
+/// `@1/` serves a file as the first sync had it (its time too) after the
+/// upstream changed it, and a label keeps that sync; retention drops a
+/// version neither labelled nor young, and a collection frees the blobs
+/// only it named, never a file of the received tree. One that keeps
+/// none is as before: no versions, its files linked nowhere.
+#[test]
+fn versioned_files_mirror_keeps_and_drops_syncs() {
+    use sha2::Digest as _;
+    use std::os::unix::fs::MetadataExt;
+    let s = Server::start();
+    // Its versions keep no blob the mirror's do not.
+    s.add_repo("src files visibility=public overwrite=true keep_versions=0 keep_days=0");
+    let tok = s.add_token("ci --repos src --write");
+    let put = |path: &str, body: &[u8]| {
+        let auth = Some(("token", tok.as_str()));
+        let (st, out) = put_as(&s.url(&format!("/src/{path}")), auth, body.to_vec());
+        assert_eq!(st, 201, "{path}: {out}");
+    };
+    put("iso/a.iso", b"one");
+    put("iso/b.iso", b"two");
+    let src = s.url("/src/");
+    s.add_repo(&format!(
+        "m files mirror source={src} visibility=public versions=true keep_days=0"
+    ));
+    s.add_repo(&format!(
+        "plain files mirror source={src} visibility=public"
+    ));
+    let sync = |name: &str| s.pkgpod(&format!("sync {name} --wait"));
+    let out = sync("m");
+    assert!(out.contains("; version 1"), "{out}");
+    s.pkgpod("label m first");
+    put("iso/b.iso", b"three");
+    let out = sync("m");
+    assert!(out.contains("; version 2"), "{out}");
+    let out = sync("m");
+    assert!(out.contains("nothing changed: no version"), "{out}");
+    let read = |path: &str| get(&s.url(path), None);
+    assert_eq!(read("/m/iso/b.iso").1, "three");
+    for at in ["@1", "@first"] {
+        assert_eq!(read(&format!("/m/{at}/iso/b.iso")), (200, "two".into()));
+    }
+    assert_eq!(read("/m/@2/iso/b.iso").1, "three");
+    let listing = read("/m/@1/iso/").1;
+    assert!(listing.contains("b.iso"), "{listing}");
+    let modified = |path: &str| {
+        let r = reqwest::blocking::Client::new()
+            .head(s.url(path))
+            .send()
+            .unwrap();
+        let lm = r.headers().get("last-modified").cloned();
+        lm.map(|v| v.to_str().unwrap().to_string())
+    };
+    let a = modified("/m/iso/a.iso");
+    assert!(a.is_some());
+    assert_eq!(modified("/m/@1/iso/a.iso"), a);
+
+    // A third change: version 2, neither labelled nor young, goes.
+    put("iso/b.iso", b"four");
+    let out = sync("m");
+    assert!(out.contains("; version 3"), "{out}");
+    let seqs: Vec<i64> = s
+        .json(&["versions", "m"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, [3, 1]);
+    let tree = s.dir.path().join("data/storages/main/trees/m");
+    std::fs::write(tree.join("by-hand.txt"), "left here").unwrap();
+    let before = tree_files(&tree);
+    s.cli(&["gc", "--grace-hours", "0"]).unwrap();
+    let blob = |body: &[u8]| {
+        let hex: String = sha2::Sha256::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let store = s.dir.path().join("data/storages/main/store");
+        store.join(&hex[..2]).join(hex)
+    };
+    assert!(!blob(b"three").exists(), "version 2's alone");
+    for kept in [b"one".as_slice(), b"two", b"four"] {
+        assert!(blob(kept).exists(), "{}", String::from_utf8_lossy(kept));
+    }
+    assert_eq!(tree_files(&tree), before, "the tree is left as it was");
+    assert_eq!(read("/m/@1/iso/b.iso").1, "two");
+    assert_eq!(read("/m/iso/b.iso").1, "four");
+
+    // One that keeps none: no versions, its files its tree's alone.
+    sync("plain");
+    let out = sync("plain");
+    assert!(!out.contains("version"), "{out}");
+    assert!(
+        s.json(&["versions", "plain"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(read("/plain/@1/iso/b.iso").0, 404);
+    let plain = s
+        .dir
+        .path()
+        .join("data/storages/main/trees/plain/iso/b.iso");
+    assert_eq!(std::fs::metadata(plain).unwrap().nlink(), 1);
+}

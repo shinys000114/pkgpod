@@ -2,9 +2,12 @@
 
 //! Retention and garbage collection.
 //!
-//! What stays: every version retention keeps, the trees they reach (state
-//! and served), the blobs those name, and what formats say those blobs
-//! reference; the blobs of files' versions ([`crate::history`]). Objects
+//! What stays: every version retention keeps (a versioned mirror's
+//! too), the trees they reach (state and served), the blobs those name,
+//! and what formats say those blobs reference; the blobs of files'
+//! versions ([`crate::history`]). A mirror's received tree is no part
+//! of it: only the store is swept, and a blob linked from a tree loses
+//! only its store's name. Objects
 //! and blobs younger than the grace period stay too, since a computed
 //! plan may name them before it is applied.
 //!
@@ -114,13 +117,13 @@ impl Engine {
         };
         // A dry run leaves retention's versions in place but counts them,
         // and what only they keep. A repository on a storage found
-        // offline keeps them: nothing is written there.
+        // offline keeps them: nothing is written there. A mirror's (one
+        // that keeps versions, or kept them until it was told not to)
+        // go as a hosted repository's.
         let mut pruned: HashSet<i64> = HashSet::new();
-        for r in self
-            .repos()?
-            .iter()
-            .filter(|r| r.kind.versioned() && self.offline(&r.storage).is_none())
-        {
+        for r in self.repos()?.iter().filter(|r| {
+            (r.kind.versioned() || r.kind == Kind::Mirror) && self.offline(&r.storage).is_none()
+        }) {
             if dry_run {
                 pruned.extend(self.prunable(r)?);
             } else {

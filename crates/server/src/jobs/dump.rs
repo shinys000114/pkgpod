@@ -13,7 +13,8 @@
 //! webhook deliveries, publish tokens, proxies' upstream secrets (given
 //! again after an import), versions before the current one and the
 //! labels on them (a protected one only when asked: the export is
-//! refused otherwise), the paths that held each blob (an import holds
+//! refused otherwise), a mirror's versions and labels (of one that keeps
+//! its syncs), the paths that held each blob (an import holds
 //! those of the tree it takes in), the OIDC tokens exchanged, login
 //! locks, the server's own markers; tokens, downloads and the audit log
 //! only when asked.
@@ -488,7 +489,8 @@ pub fn export(
         let mut st = c.prepare(
             "SELECT r.name, l.name, v.seq
              FROM labels l JOIN repos r ON r.id = l.repo JOIN versions v ON v.id = l.version
-             WHERE l.protected AND l.version IS NOT r.current ORDER BY r.name, l.name",
+             WHERE l.protected AND (l.version IS NOT r.current OR r.kind = 'mirror')
+             ORDER BY r.name, l.name",
         )?;
         let held: Vec<String> = st
             .query_map([], |x| {
@@ -502,8 +504,9 @@ pub fn export(
             .collect::<rusqlite::Result<_>>()?;
         if !held.is_empty() {
             return Err(Error::Conflict(format!(
-                "protected labels on versions before the current one, which a dump does not \
-                 hold: {}; unprotect them, or leave them out with --drop-protected-labels",
+                "protected labels on versions before the current one or a mirror's, which a \
+                 dump does not hold: {}; unprotect them, or leave them out with \
+                 --drop-protected-labels",
                 held.join(", ")
             )));
         }
@@ -622,8 +625,13 @@ pub fn export(
             [r.id],
             |x| x.get(0),
         )?;
+        // A mirror's versions are not in a dump: its received tree is
+        // served again where it is, and its next sync makes the first
+        // version after an import.
+        let mirror = r.kind == "mirror";
         let current = match r.current {
             None => None,
+            Some(_) if mirror => None,
             Some(id) => c
                 .query_row(
                     "SELECT seq, root, created, actor, summary, origin, checks
@@ -657,7 +665,13 @@ pub fn export(
             let mut q = st.query(rusqlite::params![r.id, r.current])?;
             while let Some(x) = q.next()? {
                 let (name, seq): (String, i64) = (x.get(0)?, x.get(4)?);
-                if x.get::<_, bool>(5)? {
+                if mirror {
+                    rep.warnings.push(format!(
+                        "{}: label {name} is on version {seq} of a mirror, whose versions are \
+                         not in a dump",
+                        r.name
+                    ));
+                } else if x.get::<_, bool>(5)? {
                     labels.push(json!({
                         "name": name,
                         "note": x.get::<_, String>(1)?,

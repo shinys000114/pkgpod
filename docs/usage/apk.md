@@ -100,6 +100,10 @@ and the indexes after them.
 when more would go. Clients list the mirror in `/etc/apk/repositories`
 (`<its address><branch>/<repo>`; How to use gives the lines).
 
+With `versions=true` its syncs are kept as versions, served at
+`@<n>/`, `@<label>/` and `@<time>/` ([Versions of a
+mirror](deb.md#versions-of-a-mirror)).
+
 ## Clients
 
 ```sh

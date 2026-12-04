@@ -632,7 +632,8 @@ when it is made (`pkgpod repo create <name> --storage <storage>`; by
 default `main`, in `<data_dir>/storages/main`). In a storage:
 
 - `store/`: the content store (the files of hosted repositories'
-  versions, proxies' caches);
+  versions, of the versions of mirrors that keep them, proxies'
+  caches);
 - `trees/<repo>/`: a mirror's received tree, served as it is;
 - `state/`: mirrors' state between syncs (`state/<repo>/`) and
   imports' staging (`state/.<id>.import/` and
@@ -770,6 +771,36 @@ log (a warning, an error at `refuse`), an audit row of the server
 and the webhook event `server` (subject `disk`; the same state again
 once a day at most; see [Webhooks](usage/README.md#webhooks)). A disk
 at the edge of a threshold is told each time it crosses it.
+
+### Versioned mirrors
+
+A mirror with `versions=true` ([Versions of a
+mirror](usage/deb.md#versions-of-a-mirror)) keeps each sync's files in
+its storage's `store/` as hard links of its tree's: a file the tree
+still holds takes its space once, in both. What a sync deletes or
+replaces stays in the store while a kept version names it, so the disk
+holds the mirror's tree plus what it changed within `keep_days` (30 by
+default; labelled versions for as long as they are labelled): for a
+Debian archive, a few GiB a day. The tree objects of its versions go
+into the database, a row per directory a sync changed (a first version
+writes the whole tree's, some tens of thousands for a Debian archive).
+`du` counts a linked file once per filesystem; `du -s trees/<repo>
+store` gives the two together.
+
+Hard links need the tree and the store on one filesystem. On two (a
+storage whose `trees/` is another mount), or a union filesystem
+(mergerfs) that keeps them on other branches, each file is copied into
+the store instead, taking its space twice; the job's log says so once
+per sync (`cannot be linked into the store`). Try a sync of a small
+mirror on that storage first.
+
+The first version of a large tree reads every file once (on disks,
+hours for a Debian archive): the job's log says how far it got every
+half minute, and a sync stopped meanwhile (a restart) goes on from
+there. The files of versioned mirrors are in the garbage collection's
+marks and the daily [scrub](#scrub), whose reads grow with them. The
+collection takes only the store's name of a linked file, never the
+tree's.
 
 ### A storage offline
 
@@ -1040,7 +1071,9 @@ files 0600). Rows are written by name, not by id:
 
 Left out on purpose: sessions, jobs and their logs, versions before the
 current one and labels on them (listed as warnings; a protected one
-stops the export, below), uploads under way
+stops the export, below), a mirror's versions and labels (of one that
+keeps its syncs: its tree is served again where it is, and its next
+sync makes a version), uploads under way
 and what formats keep of their repositories outside their versions
 (OCI's record of blobs uploaded before a manifest names them), webhook
 deliveries, proxies' upstream secrets and the key they are sealed
@@ -1050,9 +1083,10 @@ counting downloads, how far its webhooks have read): the new data
 makes its own, and the download counts taken in are whole from the
 first day they hold. A mirror's received tree stays in its storage.
 
-A protected label on a version before the current one would be lost
-too: the export refuses it, before it writes anything, and names each
-(`protected labels on versions before the current one ...: <repo>:
+A protected label on a version before the current one, or on a
+mirror's, would be lost too: the export refuses it, before it writes
+anything, and names each (`protected labels on versions before the
+current one or a mirror's ...: <repo>:
 label <name> on version <n>`). Unprotect them (`pkgpod label <repo>
 <name> --unprotect`), or let them go with `--drop-protected-labels`,
 which lists each as a warning (`<repo>: protected label <name> is on
@@ -1189,7 +1223,10 @@ that retention no longer keeps go, then the files nothing kept names;
 then a [scrub](#scrub).
 Retention, per hosted repository: `keep_versions` (50) versions besides
 the labelled ones and the current one, and those younger than
-`keep_days` (30). Files younger than a day stay, as a plan shown but not
+`keep_days` (30); per mirror that keeps versions, the same settings,
+`keep_versions` 0 by default (by age alone). A mirror's received tree
+is never collected: only the store is ([Versioned
+mirrors](#versioned-mirrors)). Files younger than a day stay, as a plan shown but not
 yet applied may name them. What a format keeps of a repository for a
 while (an OCI repository's record of a blob uploaded to it) goes once
 its time is past.

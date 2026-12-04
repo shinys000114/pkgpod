@@ -128,6 +128,10 @@ Mirror, besides `description`, `urls` and `visibility`:
 | `parallel` | Parallel | 8 | Parallel downloads (http). |
 | `ignore_missing` | Missing files allowed | none | Pool files the indexes list but upstream does not serve, accepted as missing. |
 | `allow_older` | Allow older | false | Take an upstream Release older than the one served (an upstream that went back on purpose); otherwise that dist fails (http). |
+| `versions` | Versions | false | Keep each sync's tree as a version, served at `@<n>/`, `@<label>/` and `@<time>/` (see [Versions of a mirror](#versions-of-a-mirror)). |
+| `keep_versions` | Versions to keep | 0 | With `versions`: the newest versions kept whatever their age, besides the labelled ones and the current one (0: none; `keep_days` alone decides). |
+| `keep_days` | Days to keep | 30 | With `versions`: versions younger than this many days are kept. |
+| `lag_alert_hours` | Lag alert hours | 24 | How far behind its upstream, in hours, a scheduled mirror may fall before it is told as late (0: never). |
 
 ## Creating a repository
 
@@ -426,7 +430,8 @@ published, `Valid-Until` too.
 ## Mirrors
 
 A mirror follows an upstream archive and serves what it received,
-in place; it has no versions and takes no uploads.
+in place; it takes no uploads, and keeps no versions unless told to
+([Versions of a mirror](#versions-of-a-mirror)).
 
 Over **http(s)**, it follows the Release files of the dists it is
 given, fetching what they list (`components`, `architectures`,
@@ -548,6 +553,57 @@ serves them again, and a change of key is followed without a sync.
 ```sh
 pkgpod repo set debian resign=true key=main
 ```
+
+### Versions of a mirror
+
+With `versions=true`, each sync that went well (over rsync, checked)
+is kept as a version, as a hosted repository's changes are: the files
+the sync changed are hard-linked from the mirror's tree into the
+repository's store, and the tree becomes the version, its origin the
+sync and the upstream's archive serial (`pkgpod versions`). A sync that
+changed nothing makes none. What the mirror writes of each sync, its
+trace and `_hierarchy`, is in no version.
+
+The current files are served from the tree as before. Earlier syncs
+are served from the store at the snapshot addresses a hosted
+repository has: `@<n>/` (a version's number), `@<label>/`, and
+`@<time>/` (`@20261101T000000Z/`, as `apt --snapshot` gives it, or
+`@20261101/`, sent to the number of the version current then). On such
+a mirror a path whose first part starts with `@` is a version's
+address. A re-signed mirror's earlier Release files are made as a
+hosted repository's are at those addresses: the upstream's Release the
+version holds, checked against the `keyring`, without its
+`Valid-Until`, signed with our key as it is now.
+
+```sh
+pkgpod repo set debian versions=true
+pkgpod sync debian --wait              # ...; version 1
+pkgpod label debian before-upgrade --note "the archive before the point release"
+echo 'deb [signed-by=/etc/apt/keyrings/debian.asc] https://pkg.example.org/debian/@before-upgrade/ bookworm main' | sudo tee /etc/apt/sources.list.d/debian-pinned.list
+```
+
+Labels, `pkgpod diff` (by path; a mirror's versions keep no package
+lists of their own) and retention are a hosted repository's:
+`keep_versions` (default 0: the count keeps none beyond the current one
+and the labelled ones) and `keep_days` (default 30). A mirror's version
+takes no upload, rollback or hotfix: what it holds is the upstream's.
+
+The first version reads the whole tree and hashes each file once:
+hours for a large archive on disks. The job's log says how far it got
+every half minute; a sync stopped meanwhile goes on from there the next
+time. After it, a sync reads only what changed: a file of the size and
+time its entry has is taken as it is, one the http engine fetched is
+known by its index's sum, and the rest is hashed. Where the store is on
+another filesystem than the tree (or a union filesystem keeps them on
+other branches), the files are copied instead, taking their space
+twice; the job's log says so once. See
+[the disk it takes](../operations.md#versioned-mirrors). A dump (`admin
+export`) holds no mirror's versions or labels: the tree is served again
+where it lies, and the next sync makes a version.
+
+Set back to `versions=false`, a mirror makes no more versions and `@`
+is a name again; those it kept go as retention lets them (not the last
+one, nor labelled ones).
 
 ### The Debian installer
 
