@@ -399,10 +399,71 @@ fn schemas() -> Value {
                             &[],
                         ),
                     ),
+                    ("origin", sref("Origin")),
+                    (
+                        "detached",
+                        text_bool(
+                            "Made beside the line of current ones (a hotfix on a label): never the current version; there only when true.",
+                        ),
+                    ),
+                    (
+                        "checks",
+                        any("What the checks of its tree found; there only once they ran."),
+                    ),
                 ],
                 &[
                     "seq", "root", "view", "parent", "created", "actor", "summary", "labels",
+                    "origin",
                 ],
+            ),
+        ),
+        (
+            "Origin",
+            object(
+                "Where a version came from: its kind, and what that names.",
+                vec![
+                    (
+                        "kind",
+                        json!({"type": "string", "enum": ["create", "upload", "change", "cleanup", "rollback", "promote", "republish", "import"], "description": "create: the repository's first, empty version; upload: an upload (the API, the console, a package client); change: an operation, a removal; cleanup: its cleanup rules; rollback: to its version `version`; promote: paths of repository `repo`, its version `version` (none from a mirror; neither to a caller who may not read `repo`); republish: published again; import: an import job's, or a dump's (`version` it was there, `was` where that came from)."}),
+                    ),
+                    ("repo", string()),
+                    ("version", integer()),
+                    ("was", sref("Origin")),
+                ],
+                &["kind"],
+            ),
+        ),
+        (
+            "BlobSeen",
+            object(
+                "Where a blob appeared, in the repositories the caller may read.",
+                vec![
+                    ("sha256", string()),
+                    (
+                        "seen",
+                        array(object(
+                            "A path of a repository's served trees that held it.",
+                            vec![
+                                ("repo", string()),
+                                ("format", string()),
+                                ("path", string()),
+                                ("version", text_int("The version that first held it there.")),
+                                ("added", text_int("When that version was made.")),
+                                ("current", text_bool("The current version holds it there.")),
+                                (
+                                    "versions",
+                                    json!({"type": "array", "items": integer(), "description": "The versions kept that hold it there, newest first."}),
+                                ),
+                                ("labels", text_strings("The labels of those versions.")),
+                            ],
+                            &[
+                                "repo", "format", "path", "version", "added", "current",
+                                "versions", "labels",
+                            ],
+                        )),
+                    ),
+                ],
+                &["sha256", "seen"],
             ),
         ),
         (
@@ -1597,6 +1658,12 @@ fn schemas() -> Value {
                     ),
                     ("note", string()),
                     ("force", text_bool("Move an existing label.")),
+                    (
+                        "rolling",
+                        text_bool(
+                            "Follow the current version at each commit (it names the current one); a label set without it is pinned.",
+                        ),
+                    ),
                 ],
                 &["name"],
             ),
@@ -1613,11 +1680,15 @@ fn schemas() -> Value {
                     (
                         "protected",
                         text_bool(
-                            "Neither moved nor removed until a repository admin unprotects it.",
+                            "Neither moved nor removed by hand until a repository admin unprotects it (a rolling one still follows).",
                         ),
                     ),
+                    (
+                        "kind",
+                        json!({"type": "string", "enum": ["pinned", "rolling"], "description": "pinned stays on its version; rolling follows the current one at each commit, until moved by hand."}),
+                    ),
                 ],
-                &["name", "version", "note", "created", "protected"],
+                &["name", "version", "note", "created", "protected", "kind"],
             ),
         ),
         (
@@ -2147,7 +2218,7 @@ fn ops() -> Vec<Op> {
             .reply(200, "The plan or what was done.", plan()),
         op("post", "/api/v1/repos/{repo}/republish", "republish", "Publish the current state again (new version).")
             .reply(200, "The new version.", sref("Republished")),
-        op("post", "/api/v1/repos/{repo}/labels", "label", "Label a version {name, version?, note?, force?}; a protected label is not moved (409).")
+        op("post", "/api/v1/repos/{repo}/labels", "label", "Label a version {name, version?, note?, force?, rolling?}; a protected label is not moved (409). The repository's label_path (a label after its first names only the version of the one before it: 409; only the first may be rolling) and label_note_required (a note needed) rule it.")
             .body("LabelCreate")
             .reply(200, "The labelled version.", sref("Version")),
         op("delete", "/api/v1/repos/{repo}/labels/{label}", "unlabel", "Remove a label (409 while it is protected).")
@@ -2329,6 +2400,8 @@ fn ops() -> Vec<Op> {
             .reply(200, "What happened to each: the job logs ((job logs)), the audit log ((audit log)), then each repository.", array(object("A repository's cleanup, or the job logs' or the audit log's.", vec![("repo", text("The repository; (job logs) or (audit log).")), ("state", text("applied, held, nothing, skipped or failed")), ("detail", string())], &["repo", "state", "detail"]))),
         op("get", "/api/v1/audit", "audit", "Recent changes (server admin).")
             .reply(200, "At most 500, newest first.", array(sref("AuditEntry"))),
+        op("get", "/api/v1/blobs/{sha256}", "blob", "Where and when the file of this sha256 appeared: each path of a repository's served trees that held it, from the version that first did, and the versions kept that hold it, in the repositories the caller may read (404 where none has).")
+            .reply(200, "The paths, the earliest first.", sref("BlobSeen")),
         op("get", "/api/v1/doctor", "doctor", "What is wrong with the running server, each finding with what fixes it; nothing is fixed (server admin). The host and its data as pkgpod admin doctor reads them (the data directory, the database's schema and quick_check, the storages' marks, the disks, the signing keys and their expiry, the TLS files, the limit of open files, the admin-password file, the kernel's clock, the last runs, the settings), and what only the running server knows: its listeners' errors, jobs running long, whether proxies' and mirrors' upstreams answer a HEAD within 5 seconds (warnings only), password logins through a proxy trusted_proxies does not list, failing webhooks.")
             .reply(200, "The findings.", sref("Doctor")),
     ]
@@ -2353,6 +2426,10 @@ fn path_param(path: &str, name: &str) -> (Value, &'static str) {
             "Operation name (the format's ops in GET /api/v1/formats).",
         ),
         "label" => (string(), "Label."),
+        "sha256" => (
+            string(),
+            "A file's sha256: 64 hex digits (sha256: before them taken too).",
+        ),
         "action" => (
             json!({"type": "string", "enum": ["pin", "unpin", "evict", "prefetch"]}),
             "What to do with the paths.",

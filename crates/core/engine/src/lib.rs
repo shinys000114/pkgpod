@@ -20,14 +20,16 @@ pub mod version;
 
 mod engine;
 mod gc;
+mod seen;
 mod storage;
 
-pub use engine::Label;
-pub use engine::{CatalogRow, Engine, Found, NewRepo, Outcome, Plan, Trust, Version};
+pub use engine::{CatalogRow, Engine, Found, NewRepo, Origin, Outcome, Plan, Trust, Version};
+pub use engine::{Label, LabelKind, LabelSet};
 pub use format::{Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload};
 pub use gc::{GRACE, GcReport, MAX_GRACE};
 pub use group::{Leave, Left, Listed, Via, read_members};
 pub use history::FileVersion;
+pub use seen::Seen;
 pub use storage::{Disk, DiskState, MARK, Storage, problem as storage_problem};
 pub use tree::{Change, Edit, Entry, Objects};
 
@@ -162,20 +164,86 @@ pub fn check_name(what: &str, s: &str) -> Result<()> {
 }
 
 /// Label names: letters, digits, `.`, `_`, `-`, `+`, starting with a
-/// letter or digit, at most 100 characters.
+/// letter or digit, at most 100 characters; not a version number (`12`,
+/// `v12`) nor a time ([`time_shaped`]), which a snapshot address reads
+/// as those.
 pub fn check_label(s: &str) -> Result<()> {
     let ok = !s.is_empty()
         && s.len() <= 100
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'));
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::Invalid(format!(
+    if !ok {
+        return Err(Error::Invalid(format!(
             "label {s:?}: use letters, digits, '.', '_', '-' and '+', starting with a letter or digit"
-        )))
+        )));
     }
+    if time_shaped(s) {
+        return Err(Error::Invalid(format!(
+            "label {s:?} looks like a time (YYYYMMDD or YYYYMMDDTHHMMSSZ)"
+        )));
+    }
+    if s.parse::<i64>().is_ok()
+        || s.strip_prefix('v')
+            .is_some_and(|n| n.parse::<i64>().is_ok())
+    {
+        return Err(Error::Invalid(format!(
+            "label {s:?} looks like a version number"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `s` has the shape of a time address, a real time or not:
+/// `YYYYMMDD` or `YYYYMMDDTHHMMSSZ` (UTC, as apt's `--snapshot` gives
+/// it).
+pub fn time_shaped(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    match b.len() {
+        8 => digits(0..8),
+        16 => digits(0..8) && b[8] == b'T' && digits(9..15) && b[15] == b'Z',
+        _ => false,
+    }
+}
+
+/// The time (unix seconds) a time address names
+/// ([`Engine::resolve_at`]): `YYYYMMDDTHHMMSSZ` that second (UTC),
+/// `YYYYMMDD` the last second of that day; none for other text or a
+/// date or time that does not exist.
+pub fn time_address(s: &str) -> Option<i64> {
+    if !time_shaped(s) {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s[r].parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(4..6)?, n(6..8)?);
+    let (h, min, sec) = if s.len() == 16 {
+        (n(9..11)?, n(11..13)?, n(13..15)?)
+    } else {
+        (23, 59, 59)
+    };
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=12).contains(&m) || !(1..=days).contains(&d) || h > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    Some(days_from_civil(y, m, d) * 86400 + h * 3600 + min * 60 + sec)
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar
+/// (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// A promote's summary: what it took, then where from, last
@@ -212,6 +280,52 @@ mod tests {
         let e = Kind::parse("import").unwrap_err().to_string();
         assert!(!e.contains("import,"), "{e}");
         assert!(serde_json::from_value::<Kind>(serde_json::json!("import")).is_err());
+    }
+
+    /// A label is refused where a snapshot address would read it as a
+    /// version number or a time; a time address reads as its second
+    /// (UTC), a day as its last.
+    #[test]
+    fn labels_shaped_like_numbers_or_times_are_refused() {
+        for ok in [
+            "stable",
+            "release-1",
+            "2026.11",
+            "20261101T0000Z",
+            "v1.2",
+            "1.0.0",
+        ] {
+            assert!(check_label(ok).is_ok(), "{ok}");
+        }
+        for (bad, why) in [
+            ("12", "version number"),
+            ("v12", "version number"),
+            ("20261101", "time"),
+            ("20261399", "time"),
+            ("20261101T000000Z", "time"),
+            ("99999999T999999Z", "time"),
+        ] {
+            let e = check_label(bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        assert_eq!(time_address("19700101T000000Z"), Some(0));
+        assert_eq!(time_address("19700101"), Some(86399));
+        assert_eq!(time_address("20240229T120000Z"), Some(1_709_208_000));
+        assert_eq!(time_address("20261101T000000Z"), Some(1_793_491_200));
+        assert_eq!(time_address("21000101"), Some(4_102_531_199));
+        for bad in [
+            "20230229",
+            "20261301",
+            "20261100",
+            "20261101T240000Z",
+            "20261101T006000Z",
+            "20261101T000060Z",
+            "2026110",
+            "20261101T000000",
+            "stable",
+        ] {
+            assert_eq!(time_address(bad), None, "{bad}");
+        }
     }
 
     /// Both promotes' summaries, from a versioned repository and from a

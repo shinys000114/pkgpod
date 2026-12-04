@@ -182,6 +182,10 @@ pub fn plan(app: &App, from: &RepoInfo, to: &str, pick: &MirrorPick, actor: &str
     let n = uploads.len();
     let (from_name, dist) = (from.name.clone(), pick.dist.clone());
     Ok(app.engine.preview(to, actor, |cx, e| {
+        e.set_origin(pkgpod_engine::Origin::Promote {
+            repo: Some(from_name.clone()),
+            version: None,
+        });
         for (comp, up) in &uploads {
             let comp = pick.component.clone().unwrap_or_else(|| comp.clone());
             f.ingest(

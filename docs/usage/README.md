@@ -606,6 +606,8 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `visibility` | Visibility | private | all | Who may read it without a grant: `public`, anyone without logging in; `internal`, every user who logs in; `private`, those granted read. The console sets it with a select. |
 | `keep_versions` | Versions to keep | 50 | hosted | Versions kept besides labelled ones and the current one. |
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
+| `label_path` | Label path | none | hosted | Labels a version goes through, in order (`dev,staging,prod`): each after the first names only the version of the one before it, and only the first may be rolling (see [Versions](#versions-labels-and-snapshots)). |
+| `label_note_required` | Label note required | false | hosted | A label is set only with a note (`--note`). |
 | `members` | Members | none | group | The repositories it reads, in order, hosted and mirror ones before proxies (see [Groups](#groups)). |
 | `deploy` | Publishes go to | none | group | Its first member, a hosted one, that what is published through the group goes to (npm, pypi, cargo, maven, go and files groups). |
 | `reserve` | Never from a proxy | none | group | Names (a `*` at the end matches the rest) that never come from a proxy member, published yet or not (see above). |
@@ -750,23 +752,60 @@ says so, before it is applied and with what was done: `warning: link
 <path> points at <target>, which is not there`.
 
 ```sh
-pkgpod versions ppa                   # number, time, who, labels, summary
-pkgpod labels ppa                     # labels, their versions, protected or not
+pkgpod versions ppa                   # number, time, who, origin, labels, summary
+pkgpod labels ppa                     # labels, their versions, kinds, protected or not
 pkgpod diff ppa 4                     # what changed from version 4 to the current one
 pkgpod diff ppa release-1 release-2   # between two labels (or numbers)
 pkgpod ls ppa dists/noble -v 4        # the state tree of version 4
 pkgpod ls ppa --served                # the tree clients are served
 ```
 
-A **label** names a version (letters, digits, `.`, `_`, `-`, `+`;
-`pkgpod label ppa release-1`, by default
+Each version keeps where it came from, its **origin** (`pkgpod
+versions`' ORIGIN, the API's `origin`, `{"kind": ...}` and what that
+names): `create` (the first, empty version), `upload` (the API, the
+console, a package client), `change` (an operation, a removal),
+`cleanup`, `rollback` to a version (`version`), `promote` from another
+repository (`repo`, and `version` unless it came from a mirror's
+dist), `republish`, `import` (an import job's; a dump's names the
+`version` it was and where that came from, `was`). As a promotion's
+summary does, its origin names the source only to those who may read
+it.
+
+A **label** names a version (letters, digits, `.`, `_`, `-`, `+`; not
+a number, `12` or `v12`, nor a time, `20261101` or `20261101T000000Z`,
+which addresses read as those; `pkgpod label ppa release-1`, by default
 the current one; `-v <version>` another, `--note` a note, `--force`
 moves an existing label; `pkgpod unlabel ppa release-1`; `pkgpod
-labels ppa` lists them). A repository admin may protect a label
+labels ppa` lists them). A label is **pinned**: it stays where it is
+put. One set with `--rolling` is **rolling**: it names the current
+version and follows each new one (an upload, a rollback, any change),
+until someone moves it by hand without `--rolling`, which pins it there
+(`pkgpod label ppa edge --rolling`; `@edge/` is then always the newest).
+Its moves send no `label` event: the version's own `version` event says
+it. A repository admin may protect a label
 (`pkgpod label ppa release-1 --protect`): until it is unprotected
 (`--unprotect`), no one moves it, even with `--force`, or removes it
-(409 `label release-1 is protected`); the audit log has who protected
-and unprotected it. A labelled version is kept whatever `keep_versions` says, and is served as it was
+(409 `label release-1 is protected`); a rolling one still follows the
+current version. The audit log has who protected
+and unprotected it.
+
+Two settings rule the labels set by hand. `label_path`, a list such as
+`dev,staging,prod`, is the way versions go: a label on it after the
+first names only the version the one before it names (409 `label prod
+follows staging on ppa's label_path (dev,staging,prod): staging names
+version 7`), so a version reaches `prod` only through `staging`, and
+only its first label may be rolling; labels not on it go anywhere.
+`label_note_required` asks a note (`--note`, why it moves) of each
+label set (400 without one).
+
+```sh
+pkgpod repo set ppa label_path=dev,staging,prod label_note_required=true
+pkgpod label ppa dev --rolling --note "every build"
+pkgpod label ppa staging --note "QA from today"     # dev's version
+pkgpod label ppa prod --force --note "release 2"    # staging's version
+```
+
+A labelled version is kept whatever `keep_versions` says, and is served as it was
 at its own address: `<address>@<label>/`, for example
 `https://pkg.example.org/ppa/@release-1/`. A version number works there
 too (`@12/`). Such an address is read only: an upload to it is refused
@@ -779,6 +818,20 @@ addresses (image names cannot carry them).
 A **rollback** makes a new version with the state of an old one:
 `pkgpod rollback ppa release-1` (a label or a number). Nothing is
 lost: the versions in between stay in the history.
+
+**Where a file appeared**: `pkgpod blob <sha256>` (`GET
+/api/v1/blobs/<sha256>`) lists each path of the repositories you may
+read that held the file with that SHA-256, from the version that first
+held it there and when, whether the current version holds it, and the
+versions kept that do, with their labels: which environments shipped
+this build. Every version's served tree is recorded as it is made
+(deb's pool and its indexes too), and the record stays after the
+file, the version or the label goes. A file no repository you may
+read has held is not found (404).
+
+```sh
+pkgpod blob 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+```
 
 Versions beyond `keep_versions` and older than `keep_days`, with
 content nothing else holds, are removed by the daily garbage
@@ -1401,7 +1454,7 @@ The main routes:
 | `GET /api/v1/formats` | Every format: kinds, settings per kind, operations. |
 | `GET, POST /api/v1/repos` | Repositories you may read; create one (`{name, format, kind, storage, settings}`, `settings.visibility` among them). A repository says its own `visibility`, and a group as it is read `effective_visibility`. |
 | `GET, PATCH, DELETE /api/v1/repos/<repo>` | One repository; change settings (`{settings: {...}}`, `{"settings": {"visibility": "internal"}}` too; a member's admin may take it out of a group, see groups above); delete. |
-| `GET /api/v1/repos/<repo>/versions`, `.../versions/<n>` | Versions; a CI deploy's `provenance` to a caller who logged in (trusted publishing). |
+| `GET /api/v1/repos/<repo>/versions`, `.../versions/<n>` | Versions, each with its `origin`; a CI deploy's `provenance` to a caller who logged in (trusted publishing). |
 | `GET /api/v1/repos/<repo>/diff?from=&to=` | What changed. |
 | `GET /api/v1/repos/<repo>/tree?path=&version=&served=1` | A directory of a version. |
 | `GET /api/v1/repos/<repo>/packages?q=`, `GET /api/v1/search?q=&repo=` | Packages (search: in the repositories you may read). |
@@ -1410,7 +1463,8 @@ The main routes:
 | `POST /api/v1/repos/<repo>/remove` | Remove paths (`{paths}`). |
 | `POST /api/v1/repos/<repo>/rollback` | `{version}`. |
 | `POST /api/v1/repos/<repo>/promote` | Copy `{from, version, paths}` into this repository; from a deb mirror `{from, dist, packages, components, architectures, into, component, replace}`. |
-| `GET, POST /api/v1/repos/<repo>/labels`, `PATCH, DELETE .../labels/<label>` | The labels (`{name, version, note, created, protected}`); label a version (`{name, version, note, force}`); protect or unprotect a label (`{protected}`, repository admins); remove a label. A protected label's move or removal is refused (409). |
+| `GET, POST /api/v1/repos/<repo>/labels`, `PATCH, DELETE .../labels/<label>` | The labels (`{name, version, note, created, protected, kind}`); label a version (`{name, version, note, force, rolling}`); protect or unprotect a label (`{protected}`, repository admins); remove a label. A protected label's move or removal is refused (409), and so is a move `label_path` does not allow. |
+| `GET /api/v1/blobs/<sha256>` | Where and when a file appeared, in the repositories you may read (`{sha256, seen: [{repo, format, path, version, added, current, versions, labels}]}`). |
 | `POST /api/v1/repos/<repo>/republish` | Publish the current state again (and let the server's republishes of it run again, if the server stopped during them three times). |
 | `POST /api/v1/repos/<repo>/sync`, `POST .../import` | Start a job; the reply names it (`{job}`). |
 | `GET /api/v1/jobs`, `.../repos/<repo>/jobs`, `.../jobs/<id>`, `.../jobs/<id>/log`, `POST .../jobs/<id>/cancel` | Jobs (a job with its log's end; `/log` the whole log). A job of a repository the caller may not read is answered as an id of no job. |

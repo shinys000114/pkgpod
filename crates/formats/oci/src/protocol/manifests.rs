@@ -224,6 +224,7 @@ pub(super) async fn put_manifest(cx: &Ctx, re: &str, req: Request) -> Response {
         // Into the repository the request found, not one made again
         // under its name since.
         let out = app.engine().change(&r, &actor, |_, e| {
+            e.set_origin(pkgpod_engine::Origin::Upload);
             for c in &parsed.children {
                 if e.get(&manifest_path(&image, c))?.is_none() {
                     return Err(pkgpod_engine::Error::NotFound(format!(

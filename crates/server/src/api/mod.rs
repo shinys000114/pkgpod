@@ -14,6 +14,7 @@
 //! /api/v1/plans/<id>/apply` applies it if the repository has not
 //! changed meanwhile.
 
+pub(crate) mod blobs;
 pub mod doctor;
 pub(crate) mod history;
 pub(crate) mod labels;
@@ -533,14 +534,40 @@ fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
 }
 
 /// Version `v` as caller `c` is shown it: its summary as
-/// [`shown_summary`] says; who made it and where a CI deploy came from
+/// [`shown_summary`] says, and where it came from as
+/// [`shown_origin`] says; who made it and where a CI deploy came from
 /// to logged-in readers only (an anonymous reader of a public
 /// repository is given "" and no provenance).
 pub(crate) fn shown_version(app: &App, c: &Caller, v: &mut pkgpod_engine::Version) {
     v.summary = shown_summary(app, c, &v.summary);
+    shown_origin(app, c, &mut v.origin);
     if c.is_anonymous() {
         v.actor = String::new();
         v.provenance = None;
+    }
+}
+
+/// Where a version came from, as caller `c` is shown it: a promote's
+/// source (an import's too, from a dump) only to who may read it, as
+/// [`shown_summary`] names it; to others, neither the repository nor
+/// its version.
+pub(crate) fn shown_origin(app: &App, c: &Caller, o: &mut pkgpod_engine::Origin) {
+    use pkgpod_engine::Origin;
+    match o {
+        Origin::Promote { repo, version } => {
+            let readable = c.is_admin()
+                || repo.as_deref().is_some_and(|n| {
+                    app.engine
+                        .repo(n)
+                        .is_ok_and(|r| crate::serving::role(app, c, &r).is_some())
+                });
+            if !readable {
+                *repo = None;
+                *version = None;
+            }
+        }
+        Origin::Import { was: Some(w), .. } => shown_origin(app, c, w),
+        _ => {}
     }
 }
 
@@ -692,6 +719,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/gc", post(gc))
         .route("/api/v1/cleanup", post(cleanup_all))
         .route("/api/v1/audit", get(audit))
+        .route("/api/v1/blobs/{sha256}", get(blobs::blob))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -2058,6 +2086,9 @@ pub(crate) struct LabelReq {
     pub(crate) note: String,
     #[serde(default)]
     pub(crate) force: bool,
+    /// Follows the current version at each commit.
+    #[serde(default)]
+    pub(crate) rolling: bool,
 }
 
 pub(crate) async fn label(
@@ -2073,18 +2104,29 @@ pub(crate) async fn label(
             Some(v) => Some(app.engine.resolve(&repo, v)?.seq),
             None => None,
         };
-        let (v, changed) =
-            app.engine
-                .label_changed(&repo, &req.name, seq, &req.note, req.force, c.name())?;
+        let kind = if req.rolling {
+            pkgpod_engine::LabelKind::Rolling
+        } else {
+            pkgpod_engine::LabelKind::Pinned
+        };
+        let how = pkgpod_engine::LabelSet {
+            version: seq,
+            note: &req.note,
+            force: req.force,
+            kind,
+        };
+        let (mut v, changed) = app.engine.set_label(&repo, &req.name, &how, c.name())?;
         // A forced move onto the version it names already: no row.
         if changed {
+            let rolling = if req.rolling { " (rolling)" } else { "" };
             app.auth.audit(
                 c.name(),
                 "label",
                 &repo,
-                &format!("{} -> {}", req.name, v.seq),
+                &format!("{} -> {}{rolling}", req.name, v.seq),
             );
         }
+        shown_version(app, &c, &mut v);
         Ok(Json(json!(v)))
     })
     .await

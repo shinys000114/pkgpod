@@ -178,7 +178,11 @@ place; the release freezes it, and later steps are only appended.
   its upstream generation; its id, AUTOINCREMENT, is never given
   again, so what holds one never finds another repository),
   `versions` (with where a deploy came from, when a CI's token made
-  it), `labels` (protected or not), `objects` (tree objects),
+  it; its `origin`; whether it is `detached` from the line of current
+  ones; when the next one `replaced` it; what its `checks` found),
+  `labels` (protected or not, pinned or rolling), `seen` (each path of
+  a repository's served trees that held each blob, from the version
+  that first did), `objects` (tree objects),
   `catalog`, `cache` (proxy caches, each row with the fetch it came
   from), `names` (every name a hosted repository has held, and those
   a group keeps of members that left it), `upstream_secrets` (what a
@@ -286,8 +290,13 @@ one, else the root.
 ## Versions, labels and changes
 
 A version (`pkgpod_engine::Version`) has a number in its repository
-(`seq`), its state root, its view, its parent, a time, an actor and a
-one-line summary. The repository's `current` points at one.
+(`seq`), its state root, its view, its parent, a time, an actor, a
+one-line summary and where it came from (`Origin`, said by the edit
+that made it: `Edit::set_origin`, a change unless said). The
+repository's `current` points at one. `Engine::resolve_at` finds the
+version that was current at a time: the newest made by then that is
+not detached, unless the one made after it, which retention took
+since, replaced it by then.
 
 Every change goes the same way:
 
@@ -315,21 +324,32 @@ Every change goes the same way:
    time, the store, the `Signer`, the previous view), and an error
    there refuses the version. A republish that gives the same root and
    view as now makes no version either. Then, in one transaction: the
-   version row, the repository's `current`, and the catalog rows of
-   the paths that changed (`Format::catalog`).
+   version row (with its origin), the repository's `current`, when the
+   version before was replaced, the rolling labels moved onto it, the
+   catalog rows of the paths that changed (`Format::catalog`), and the
+   paths of its served tree that hold a blob they had not held
+   (`seen`).
 4. **After.** The engine's generation counter is bumped (the server's
    caches of routes, repositories and labels follow it), and retention
    runs.
 
 **Labels** name a version (`pkgpod label <repo> <label>`); a label
-does not look like a version number and moves only with `force`. A
+does not look like a version number or a time (`crate::check_label`)
+and moves only with `force`. A
 labelled version is served at `<address>/@<label>/` (npm:
 `<address>/-/label/<label>/`); a version number works there too. A
 repository admin may protect a label (`labels.protected`,
-`Engine::set_label_protected`): `Engine::label` and `Engine::unlabel`
-refuse to move it, even forced, or remove it (a conflict, 409) until
-it is unprotected. A move writes the label's row anew, so webhooks see
-it; a forced move onto the version it names writes nothing.
+`Engine::set_label_protected`): `Engine::set_label` and
+`Engine::unlabel` refuse to move it, even forced, or remove it (a
+conflict, 409) until it is unprotected. A move writes the label's row
+anew, so webhooks see it; a forced move onto the version it names, of
+the same kind, writes nothing. A rolling label (`labels.kind`) is
+moved by each commit in place, its row kept (the version's event says
+it); one set by hand without `rolling` is pinned. `set_label` also
+holds the repository's `label_path` (a label after its first names
+the version of the one before it, and is not rolling) and
+`label_note_required`; `Engine::restore_label` puts a dump's labels
+back without asking them.
 
 **Retention** (`Engine::prune`) deletes versions that are not current,
 not labelled (protected or not), beyond `keep_versions` newest and

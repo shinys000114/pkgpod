@@ -249,6 +249,7 @@ pub(crate) async fn label(
         version: Some(form_get(&form, "version").to_string()).filter(|v| !v.is_empty()),
         note: form_get(&form, "note").to_string(),
         force: form_get(&form, "force") == "on",
+        rolling: form_get(&form, "rolling") == "on",
     };
     match api::label(State(app.clone()), v.who(), Path(repo.clone()), Json(req)).await {
         Ok(_) => to_tab(versions_part(State(app), v, Path(repo), headers).await),

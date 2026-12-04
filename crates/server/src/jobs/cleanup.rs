@@ -143,6 +143,7 @@ fn propose_files(app: &App, r: &RepoInfo, actor: &str) -> Result<Proposal> {
     let now = pkgpod_base::now();
     let mut removals = Vec::new();
     let plan = app.engine.preview(&r.name, actor, |_, e| {
+        e.set_origin(pkgpod_engine::Origin::Cleanup);
         // Links and what they point at, wherever they are (a top-level
         // `stable`).
         let links: Vec<(String, String)> = e
@@ -344,6 +345,7 @@ pub fn propose(app: &App, r: &RepoInfo, actor: &str) -> Result<Proposal> {
     let paths: Vec<String> = removals.iter().flat_map(|r| r.paths.clone()).collect();
     let f2 = f.clone();
     let plan = app.engine.preview(&r.name, actor, move |_, e| {
+        e.set_origin(pkgpod_engine::Origin::Cleanup);
         for p in &paths {
             // A row whose path went with an earlier one (a source
             // package's directory) is gone already.

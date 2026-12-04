@@ -55,6 +55,22 @@ CREATE TABLE versions (
     -- repository, workflow, ref, commit, run), in JSON; NULL when no
     -- such token made the version. Written with the version.
     provenance TEXT,
+    -- Where the version came from, a JSON object: its kind (create,
+    -- upload, change, cleanup, rollback, promote, republish, import)
+    -- and what that names (a rollback's version, a promote's
+    -- repository and version, a dump's version and where that came
+    -- from). Written with the version.
+    origin TEXT NOT NULL,
+    -- A version made beside the line of current ones (a hotfix on a
+    -- label): never current, so no time finds it.
+    detached INTEGER NOT NULL DEFAULT 0,
+    -- When the version made after it replaced it as the current one;
+    -- NULL while it is current (or never was): what was current at a
+    -- time is known while its version is kept, those after it gone.
+    replaced INTEGER,
+    -- What the checks of its tree found (its packages' dependencies),
+    -- in JSON; NULL until they ran.
+    checks TEXT,
     UNIQUE (repo, seq)
 );
 CREATE TABLE labels (
@@ -68,9 +84,26 @@ CREATE TABLE labels (
     -- A protected label is neither moved nor removed until a
     -- repository admin unprotects it.
     protected INTEGER NOT NULL DEFAULT 0,
+    -- pinned stays on its version; rolling follows the current one at
+    -- each commit, until it is moved by hand (then pinned).
+    kind TEXT NOT NULL DEFAULT 'pinned' CHECK (kind IN ('pinned', 'rolling')),
     UNIQUE (repo, name)
 );
 CREATE INDEX labels_version ON labels(version);
+-- Every path of a repository's served trees that held each blob, from
+-- the version that first held it there (its number, and when it was
+-- made) on; kept when the path, the version or the blob goes: where
+-- and when a blob appeared, and what a kept version's by-hash names
+-- were. Written by the engine as versions are committed.
+CREATE TABLE seen (
+    repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    sha256 BLOB NOT NULL,
+    version INTEGER NOT NULL,
+    added INTEGER NOT NULL,
+    PRIMARY KEY (repo, path, sha256)
+) WITHOUT ROWID;
+CREATE INDEX seen_sha ON seen(sha256);
 -- Tree objects; a directory of more than 512 entries is stored in parts.
 CREATE TABLE objects (
     id BLOB PRIMARY KEY,
@@ -278,16 +311,34 @@ mod tests {
         db.write(|tx| tx.execute("DELETE FROM repos WHERE name = 'hello'", []))
             .unwrap();
         assert_eq!(count("SELECT count(*) FROM names"), 0);
-        // A label is not protected, a version has no provenance, unless
-        // they are said.
+        // A label is not protected and pinned, a version has no
+        // provenance and no checks' results, is not detached and was
+        // not replaced, unless they are said; where it came from is
+        // always said.
         let cols = count(
             "SELECT count(*) FROM pragma_table_info('labels')
-             WHERE name = 'protected' AND dflt_value = '0' AND \"notnull\" = 1",
+             WHERE (name = 'protected' AND dflt_value = '0' AND \"notnull\" = 1)
+                OR (name = 'kind' AND dflt_value = '''pinned''' AND \"notnull\" = 1)",
         ) + count(
             "SELECT count(*) FROM pragma_table_info('versions')
-             WHERE name = 'provenance' AND dflt_value IS NULL AND \"notnull\" = 0",
+             WHERE (name IN ('provenance', 'checks', 'replaced')
+                    AND dflt_value IS NULL AND \"notnull\" = 0)
+                OR (name = 'detached' AND dflt_value = '0' AND \"notnull\" = 1)
+                OR (name = 'origin' AND dflt_value IS NULL AND \"notnull\" = 1)",
         );
-        assert_eq!(cols, 2);
+        assert_eq!(cols, 7);
+        // A blob's paths go with their repository.
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO repos (name, format, kind, storage, settings, created)
+                   VALUES ('acme', 'files', 'hosted', 'main', '{}', 1);
+                 INSERT INTO seen (repo, path, sha256, version, added)
+                   VALUES (last_insert_rowid(), 'hello.txt', x'00', 2, 1);
+                 DELETE FROM repos WHERE name = 'acme';",
+            )
+        })
+        .unwrap();
+        assert_eq!(count("SELECT count(*) FROM seen"), 0);
     }
 
     #[test]

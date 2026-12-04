@@ -11,7 +11,7 @@ use pkgpod_base::addr::{Address, Use};
 use pkgpod_base::db::Db;
 use pkgpod_base::{Digest, now};
 use rusqlite::{OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::format::{Cx, Format, PublishCx, RepoInfo, Signer, Upload};
@@ -41,6 +41,65 @@ pub struct Version {
     /// no such token made.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Value>,
+    /// Where it came from: what made it, and what that names.
+    pub origin: Origin,
+    /// Made beside the line of current ones (a hotfix on a label): it
+    /// never was the current version.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
+    /// What the checks of its tree found; none until they ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Value>,
+}
+
+/// Where a version came from ([`Version::origin`]), kept with it as
+/// JSON: `{"kind": ...}` and what its kind names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Origin {
+    /// The repository's first version, empty, made with it.
+    Create,
+    /// An upload: through the API, the console or a package client.
+    Upload,
+    /// An operation of its format, a removal, another change of its
+    /// tree.
+    Change,
+    /// A cleanup by its rules (daily, or asked for).
+    Cleanup,
+    /// A rollback to the state of its version `version`.
+    Rollback { version: i64 },
+    /// Paths promoted from repository `repo`: its version `version`, or
+    /// a mirror's dist (no version). Neither is shown to a caller who
+    /// may not read `repo`.
+    Promote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<i64>,
+    },
+    /// Published again as it was (a key or a setting changed).
+    Republish,
+    /// An import: a job's (an archive, a tree, images), or a dump's,
+    /// whose version was `version` where the dump was made and came
+    /// from `was`.
+    Import {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        was: Option<Box<Origin>>,
+    },
+}
+
+impl Origin {
+    fn json(&self) -> String {
+        serde_json::to_string(self).expect("an origin encodes")
+    }
+
+    /// Read as stored: one that does not read (a later build's kind)
+    /// is a change.
+    fn read(s: &str) -> Origin {
+        serde_json::from_str(s).unwrap_or(Origin::Change)
+    }
 }
 
 impl Version {
@@ -115,7 +174,10 @@ pub struct Plan {
     /// its format), so it is not applied to another made since under the
     /// same name (which may get the same id).
     #[serde(skip)]
-    pub(crate) origin: (i64, i64, String),
+    pub(crate) made_in: (i64, i64, String),
+    /// Where the version it makes comes from ([`Edit::set_origin`]).
+    #[serde(skip)]
+    pub(crate) origin: Origin,
     /// Versions of files it names ([`Edit::add_version`]), written as it
     /// is committed.
     #[serde(skip)]
@@ -535,6 +597,7 @@ impl Engine {
                     "repository created",
                     actor,
                     true,
+                    &Origin::Create,
                     &[],
                 )
                 .map(|_| ()),
@@ -597,6 +660,23 @@ impl Engine {
         mirror_only(&fields, r.kind, patch)?;
         let merged = settings::merge(&r.settings, patch);
         let (mut s, addrs) = settings::read(&fields, &merged)?;
+        // Only a label path's first label may be rolling.
+        let path: Vec<&str> = s
+            .get("label_path")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if path.len() > 1
+            && let Some(late) = self
+                .labels(name)?
+                .into_iter()
+                .find(|l| l.kind == LabelKind::Rolling && path[1..].contains(&l.name.as_str()))
+        {
+            return Err(Error::Invalid(format!(
+                "label {} of {name} is rolling: only the first label of label_path may be",
+                late.name
+            )));
+        }
         if r.kind == Kind::Group {
             // A member taken out takes the group's writes no more.
             group::drop_deploy_gone(&r.settings, &mut s);
@@ -685,12 +765,12 @@ impl Engine {
 
     // ---- versions ----
 
-    fn versions_where(&self, repo: i64, cond: &str, arg: i64) -> Result<Vec<Version>> {
+    pub(crate) fn versions_where(&self, repo: i64, cond: &str, arg: i64) -> Result<Vec<Version>> {
         let v = self.db.read(|c| {
             let mut st = c.prepare(&format!(
                 "SELECT v.id, v.seq, v.root, v.view, p.seq, v.created, v.actor, v.summary,
                         (SELECT group_concat(name, ' ') FROM labels l WHERE l.version = v.id),
-                        v.provenance
+                        v.provenance, v.origin, v.detached, v.checks
                  FROM versions v LEFT JOIN versions p ON p.id = v.parent
                  WHERE v.repo = ?1 AND {cond} ORDER BY v.seq DESC"
             ))?;
@@ -705,6 +785,7 @@ impl Engine {
                         .collect();
                     labels.sort();
                     let provenance: Option<String> = r.get(9)?;
+                    let checks: Option<String> = r.get(12)?;
                     Ok(Version {
                         id: r.get(0)?,
                         seq: r.get(1)?,
@@ -716,6 +797,9 @@ impl Engine {
                         summary: r.get(7)?,
                         labels,
                         provenance: provenance.and_then(|p| serde_json::from_str(&p).ok()),
+                        origin: Origin::read(&r.get::<_, String>(10)?),
+                        detached: r.get(11)?,
+                        checks: checks.and_then(|p| serde_json::from_str(&p).ok()),
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -782,6 +866,44 @@ impl Engine {
         )))
     }
 
+    /// The version of repository `name` that was current at `at` (unix
+    /// seconds; [`crate::time_address`] reads an address's time): the
+    /// newest made by then of those that became current (not a
+    /// detached one). None (not found) for a time in the future or
+    /// before its first version kept, or where the version current then
+    /// is kept no longer: retention took it, and the one found by then
+    /// was replaced before.
+    pub fn resolve_at(&self, name: &str, at: i64) -> Result<Version> {
+        let r = self.repo(name)?;
+        if at > now() {
+            return Err(Error::NotFound(format!(
+                "{name}: that time is in the future"
+            )));
+        }
+        let found: Option<(i64, Option<i64>)> = self.db.read(|c| {
+            c.query_row(
+                "SELECT id, replaced FROM versions
+                 WHERE repo = ?1 AND NOT detached AND created <= ?2
+                 ORDER BY seq DESC LIMIT 1",
+                params![r.id, at],
+                |x| Ok((x.get(0)?, x.get(1)?)),
+            )
+            .optional()
+        })?;
+        match found {
+            None => Err(Error::NotFound(format!(
+                "{name} keeps no version from that time or before"
+            ))),
+            Some((_, Some(replaced))) if replaced <= at => Err(Error::NotFound(format!(
+                "{name} no longer keeps the version current at that time"
+            ))),
+            Some((id, _)) => self
+                .versions_where(r.id, "v.id = ?2", id)?
+                .pop()
+                .ok_or_else(|| Error::NotFound(format!("{name} has no such version"))),
+        }
+    }
+
     fn current_root(&self, r: &RepoInfo) -> Result<(Option<i64>, Digest)> {
         Ok(match self.current(r)? {
             Some(v) => (Some(v.seq), v.root),
@@ -789,9 +911,9 @@ impl Engine {
         })
     }
 
-    /// Writes a version with state `root` if the repository is still at
-    /// `base` (a version number). Same root as now: nothing, unless
-    /// `force` (which republishes).
+    /// Writes a version with state `root`, which came from `origin`, if
+    /// the repository is still at `base` (a version number). Same root
+    /// as now: nothing, unless `force` (which republishes).
     #[allow(clippy::too_many_arguments)]
     fn commit(
         &self,
@@ -801,6 +923,7 @@ impl Engine {
         summary: &str,
         actor: &str,
         force: bool,
+        origin: &Origin,
         versions: &[(String, Entry)],
     ) -> Result<Option<Version>> {
         if !r.kind.versioned() {
@@ -814,7 +937,9 @@ impl Engine {
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
-        let v = self.commit_locked(r, base, root, summary, actor, force, None, None, versions)?;
+        let v = self.commit_locked(
+            r, base, root, summary, actor, force, None, None, origin, versions,
+        )?;
         drop(g);
         if v.is_some() {
             self.bump();
@@ -826,9 +951,13 @@ impl Engine {
     /// [`Engine::commit`] with the repository's lock held; `via`, a
     /// write through a group to its deploy member, guarded
     /// ([`group::Via`]): read with the lock held, checked in the
-    /// transaction that writes the version. `provenance` is written
-    /// with the version ([`Version::provenance`]), and the versions of
-    /// files it makes ([`crate::history`]), `versions` those it names.
+    /// transaction that writes the version. `provenance` and `origin`
+    /// are written with the version ([`Version::provenance`],
+    /// [`Version::origin`]), and the versions of files it makes
+    /// ([`crate::history`]), `versions` those it names; and the paths
+    /// of its served tree that hold a blob they had not held
+    /// ([`crate::seen`]). It becomes the current version: the one before
+    /// is replaced, and the rolling labels follow it.
     #[allow(clippy::too_many_arguments)]
     fn commit_locked(
         &self,
@@ -840,12 +969,13 @@ impl Engine {
         force: bool,
         via: Option<&group::Via>,
         provenance: Option<&Value>,
+        origin: &Origin,
         versions: &[(String, Entry)],
     ) -> Result<Option<Version>> {
         // Re-read under the lock.
         let r = &{
             let now = self.repo(&r.name)?;
-            if origin(&now) != origin(r) {
+            if made_in(&now) != made_in(r) {
                 return Err(Error::Conflict(format!(
                     "{} was deleted and made again meanwhile; compute the change again",
                     r.name
@@ -918,6 +1048,16 @@ impl Engine {
         }
         let guard = via.map(|v| self.guard_of(v, r)).transpose()?;
         let provenance = provenance.map(Value::to_string);
+        // What clients are served: where a format builds no tree of its
+        // own, the state's changes are its.
+        let prev_served = cur
+            .as_ref()
+            .map(Version::served)
+            .unwrap_or_else(tree::empty);
+        let served = match (cur.as_ref().and_then(|v| v.view), view) {
+            (None, None) => None,
+            _ => Some(self.objects.diff(&prev_served, &view.unwrap_or(root))?),
+        };
         let id = self.db.write(|tx| {
             // With the writer held, so no delete comes between (one by
             // another process included): the repository is still the
@@ -934,8 +1074,8 @@ impl Engine {
             }
             tx.execute(
                 "INSERT INTO versions (repo, seq, root, view, parent, created, actor, summary,
-                                       provenance)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                       provenance, origin)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     r.id,
                     seq,
@@ -945,7 +1085,8 @@ impl Engine {
                     created,
                     actor,
                     summary,
-                    provenance
+                    provenance,
+                    origin.json()
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -953,6 +1094,19 @@ impl Engine {
                 "UPDATE repos SET current = ?1 WHERE id = ?2",
                 params![id, r.id],
             )?;
+            if let Some(c) = &cur {
+                tx.execute(
+                    "UPDATE versions SET replaced = ?1 WHERE id = ?2",
+                    params![created, c.id],
+                )?;
+            }
+            // In place, their rows kept: the new version's own event
+            // says where they went.
+            tx.execute(
+                "UPDATE labels SET version = ?1, created = ?2 WHERE repo = ?3 AND kind = 'rolling'",
+                params![id, created, r.id],
+            )?;
+            crate::seen::record(tx, r.id, seq, created, served.as_deref().unwrap_or(&changes))?;
             // Before the catalog rows go: a file kept as a version came
             // in when its row says.
             crate::history::record(tx, r, &changes, versions, created)?;
@@ -1034,6 +1188,7 @@ impl Engine {
             &mut edit,
         )?;
         let versions = edit.take_versions();
+        let origin = edit.take_origin();
         let new = edit.finish()?;
         let changes = self.objects.diff(&root, &new)?;
         let warnings = dangling(&self.objects, &root, &new, &changes)?;
@@ -1044,7 +1199,8 @@ impl Engine {
             summary,
             changes,
             warnings,
-            origin: origin(r),
+            made_in: made_in(r),
+            origin,
             versions,
         })
     }
@@ -1078,7 +1234,7 @@ impl Engine {
     /// Applies a plan, if the repository has not changed since.
     pub fn apply(&self, plan: &Plan, actor: &str) -> Result<Outcome> {
         let r = self.repo(&plan.repo)?;
-        if origin(&r) != plan.origin {
+        if made_in(&r) != plan.made_in {
             return Err(Error::Conflict(format!(
                 "{} was deleted and made again since the change was computed; compute it again",
                 plan.repo
@@ -1091,6 +1247,7 @@ impl Engine {
             &plan.summary,
             actor,
             false,
+            &plan.origin,
             &plan.versions,
         )?;
         Ok(Outcome {
@@ -1154,6 +1311,7 @@ impl Engine {
             false,
             via,
             provenance,
+            &p.origin,
             &p.versions,
         )?;
         drop(g);
@@ -1196,7 +1354,8 @@ impl Engine {
                 summary: out.summary.clone(),
                 changes: out.changes.clone(),
                 warnings: out.warnings.clone(),
-                origin: origin(&r),
+                made_in: made_in(&r),
+                origin: Origin::Change,
                 versions: Vec::new(),
             };
             return Ok((plan, Some(out)));
@@ -1215,7 +1374,10 @@ impl Engine {
         actor: &str,
     ) -> Result<Outcome> {
         let f = self.format(&r.format)?.clone();
-        self.change(r, actor, |cx, e| f.ingest(cx, up, params, e))
+        self.change(r, actor, |cx, e| {
+            e.set_origin(Origin::Upload);
+            f.ingest(cx, up, params, e)
+        })
     }
 
     /// Checks a client's upload parameters to repository `r`, as its
@@ -1258,6 +1420,7 @@ impl Engine {
     pub fn plan_rollback(&self, name: &str, seq: i64, actor: &str) -> Result<Plan> {
         let v = self.version(name, seq)?;
         self.preview(name, actor, |_, e| {
+            e.set_origin(Origin::Rollback { version: seq });
             // Replace everything: the old root as the new one.
             for (n, _) in e.list("")? {
                 e.remove(&n)?;
@@ -1280,7 +1443,16 @@ impl Engine {
         let mut tries = 0;
         loop {
             let (base, root) = self.current_root(&r)?;
-            let res = self.commit(&r, base, root, "republished", actor, true, &[]);
+            let res = self.commit(
+                &r,
+                base,
+                root,
+                "republished",
+                actor,
+                true,
+                &Origin::Republish,
+                &[],
+            );
             if !matches!(res, Err(Error::Conflict(_))) || tries == 3 {
                 return res;
             }
@@ -1333,6 +1505,10 @@ impl Engine {
         let (src_store, dst_store) = (src.store(), dst.store());
         let f = self.format(&dst.format)?.clone();
         self.preview(to, actor, |_, e| {
+            e.set_origin(Origin::Promote {
+                repo: Some(from.to_string()),
+                version: Some(v.seq),
+            });
             f.check_copy(e, &picked)?;
             for (p, entry) in &picked {
                 if let Entry::Blob { sha256, .. } = entry {
@@ -1372,9 +1548,9 @@ impl Engine {
 
     // ---- labels ----
 
-    /// Names version `seq` (or the current one) `label`; an existing
-    /// label moves only with `force`, and a protected one not at all
-    /// ([`Engine::label_changed`]).
+    /// Names version `seq` (or the current one) `label`, pinned; an
+    /// existing label moves only with `force`, and a protected one not
+    /// at all ([`Engine::set_label`]).
     pub fn label(
         &self,
         name: &str,
@@ -1384,78 +1560,183 @@ impl Engine {
         force: bool,
         actor: &str,
     ) -> Result<Version> {
-        Ok(self.label_changed(name, label, seq, note, force, actor)?.0)
+        let how = LabelSet {
+            version: seq,
+            note,
+            force,
+            kind: LabelKind::Pinned,
+        };
+        Ok(self.set_label(name, label, &how, actor)?.0)
     }
 
-    /// [`Engine::label`], and whether it changed anything: a forced
-    /// move onto the version the label names already changes nothing,
-    /// its note included. A protected label is refused (a conflict),
-    /// forced or not.
-    pub fn label_changed(
+    /// Sets label `label` of repository `name` by hand, as `how` says,
+    /// and whether that changed anything: a forced move onto the version
+    /// the label names already, of the same kind, changes nothing, its
+    /// note included. A protected label is refused (a conflict), forced
+    /// or not. The repository's settings rule it: with
+    /// `label_note_required`, a note is needed; on its `label_path`, a
+    /// label after the first names only the version of the one before
+    /// it (a conflict otherwise), and only the first may be rolling. A
+    /// rolling label names the current version.
+    pub fn set_label(
         &self,
         name: &str,
         label: &str,
-        seq: Option<i64>,
-        note: &str,
-        force: bool,
+        how: &LabelSet,
         actor: &str,
     ) -> Result<(Version, bool)> {
         check_label(label)?;
-        if label.parse::<i64>().is_ok()
-            || label
-                .strip_prefix('v')
-                .is_some_and(|s| s.parse::<i64>().is_ok())
+        let r = self.repo(name)?;
+        if r.settings.get("label_note_required") == Some(&Value::Bool(true))
+            && how.note.trim().is_empty()
         {
             return Err(Error::Invalid(format!(
-                "label {label:?} looks like a version number"
+                "{name} needs a note with each label set (label_note_required)"
             )));
         }
-        let r = self.repo(name)?;
-        let v = match seq {
-            Some(s) => self.version(name, s)?,
-            None => self
-                .current(&r)?
-                .ok_or_else(|| Error::Invalid(format!("{name} has no versions")))?,
+        let path = r.setting_list("label_path");
+        let before = match path.iter().position(|l| l == label) {
+            Some(0) | None => None,
+            Some(_) if how.kind == LabelKind::Rolling => {
+                return Err(Error::Invalid(format!(
+                    "label {label} is on {name}'s label_path ({}) after its first: only {} may be rolling",
+                    path.join(","),
+                    path[0]
+                )));
+            }
+            Some(i) => Some(path[i - 1].as_str()),
         };
-        let changed = self.db.write(|tx| {
-            let exists: Option<(i64, bool)> = tx
+        let asked = match how.version {
+            Some(s) => Some(self.version(name, s)?),
+            None => None,
+        };
+        let (id, changed) = self.db.write(|tx| {
+            let current: Option<i64> = tx.query_row(
+                "SELECT current FROM repos WHERE id = ?1",
+                [r.id],
+                |x| x.get(0),
+            )?;
+            let id = match (&asked, current) {
+                (Some(v), Some(c)) if how.kind == LabelKind::Rolling && v.id != c => {
+                    return Err(Error::Invalid(format!(
+                        "a rolling label names the current version: leave out version {}",
+                        v.seq
+                    )));
+                }
+                (Some(v), _) => v.id,
+                (None, Some(c)) => c,
+                (None, None) => return Err(Error::Invalid(format!("{name} has no versions"))),
+            };
+            if let Some(b) = before {
+                let at: Option<i64> = tx
+                    .query_row(
+                        "SELECT version FROM labels WHERE repo = ?1 AND name = ?2",
+                        params![r.id, b],
+                        |x| x.get(0),
+                    )
+                    .optional()?;
+                if at != Some(id) {
+                    let on = match at {
+                        None => format!("{name} has no label {b}"),
+                        Some(at) => format!(
+                            "{b} names version {}",
+                            tx.query_row("SELECT seq FROM versions WHERE id = ?1", [at], |x| {
+                                x.get::<_, i64>(0)
+                            })?
+                        ),
+                    };
+                    return Err(Error::Conflict(format!(
+                        "label {label} follows {b} on {name}'s label_path ({}): {on}",
+                        path.join(",")
+                    )));
+                }
+            }
+            let exists: Option<(i64, bool, String)> = tx
                 .query_row(
-                    "SELECT version, protected FROM labels WHERE repo = ?1 AND name = ?2",
+                    "SELECT version, protected, kind FROM labels WHERE repo = ?1 AND name = ?2",
                     params![r.id, label],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            match exists {
-                Some((_, true)) => return Err(protected(label)),
-                Some(_) if !force => {
+            match &exists {
+                Some((_, true, _)) => return Err(protected(label)),
+                Some(_) if !how.force => {
                     return Err(Error::Conflict(format!(
                         "{name} already has a label {label}"
                     )));
                 }
-                Some((at, _)) if at == v.id => return Ok(false),
+                Some((at, _, kind)) if *at == id && *kind == how.kind.as_str() => {
+                    return Ok((id, false));
+                }
                 _ => {}
             }
             // A row of its own (a new id, never given again): webhooks
             // are sent the labels set since the last they were sent.
             tx.execute(
-                "INSERT OR REPLACE INTO labels (repo, name, version, created, actor, note, protected)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT OR REPLACE INTO labels (repo, name, version, created, actor, note, protected,
+                                                kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     r.id,
                     label,
-                    v.id,
+                    id,
                     now(),
                     actor,
-                    note,
-                    exists.is_some_and(|e| e.1)
+                    how.note,
+                    exists.is_some_and(|e| e.1),
+                    how.kind.as_str()
                 ],
             )?;
-            Ok(true)
+            Ok::<_, Error>((id, true))
         })?;
         if changed {
             self.bump();
         }
-        Ok((self.version(name, v.seq)?, changed))
+        let v = self
+            .versions_where(r.id, "v.id = ?2", id)?
+            .pop()
+            .ok_or_else(|| Error::Corrupt("label without version".into()))?;
+        Ok((v, changed))
+    }
+
+    /// Puts label `label` back on repository `name`'s current version as
+    /// a dump had it (`admin import`): of its kind, with its note, who
+    /// set it and when, protected or not. What rules a label set by
+    /// hand (the repository's label settings, [`Engine::set_label`]) is
+    /// not asked again; its name is.
+    pub fn restore_label(&self, name: &str, label: &Label, actor: &str) -> Result<()> {
+        check_label(&label.name)?;
+        let r = self.repo(name)?;
+        let id = r
+            .current
+            .ok_or_else(|| Error::Invalid(format!("{name} has no versions")))?;
+        self.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO labels (repo, name, version, created, actor, note, protected, kind)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        r.id,
+                        label.name,
+                        id,
+                        label.created,
+                        actor,
+                        label.note,
+                        label.protected,
+                        label.kind.as_str()
+                    ],
+                )
+            })
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(f, _)
+                    if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Error::Conflict(format!("{name} already has a label {}", label.name))
+                }
+                e => e.into(),
+            })?;
+        self.bump();
+        Ok(())
     }
 
     /// Removes label `label` of repository `name`; a protected one is
@@ -1522,7 +1803,7 @@ impl Engine {
         let r = self.repo(name)?;
         Ok(self.db.read(|c| {
             let mut st = c.prepare(
-                "SELECT l.name, v.seq, l.note, l.created, l.protected
+                "SELECT l.name, v.seq, l.note, l.created, l.protected, l.kind
                  FROM labels l JOIN versions v ON v.id = l.version
                  WHERE l.repo = ?1 ORDER BY l.name",
             )?;
@@ -1533,6 +1814,7 @@ impl Engine {
                     note: r.get(2)?,
                     created: r.get(3)?,
                     protected: r.get(4)?,
+                    kind: LabelKind::parse(&r.get::<_, String>(5)?),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -1576,6 +1858,22 @@ impl Engine {
             }
             Ok::<_, rusqlite::Error>(n)
         })?)
+    }
+
+    /// Sets what the checks of version `seq` of repository `repo` found
+    /// (a dump's, taken in again with its tree).
+    pub fn set_checks(&self, repo: &str, seq: i64, checks: &Value) -> Result<()> {
+        let r = self.repo(repo)?;
+        let n = self.db.write(|tx| {
+            tx.execute(
+                "UPDATE versions SET checks = ?3 WHERE repo = ?1 AND seq = ?2",
+                params![r.id, seq, checks.to_string()],
+            )
+        })?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("{repo} has no version {seq}")));
+        }
+        Ok(())
     }
 
     /// Sets when a repository was made (a dump's time, taken in again).
@@ -1803,7 +2101,6 @@ impl Engine {
     }
 }
 
-/// Which repository `r` is, beyond its name: see [`Plan`].
 /// Warnings a plan gives at most, before one that says how many more.
 const MAX_WARNINGS: usize = 100;
 
@@ -1852,7 +2149,8 @@ fn dangling(objs: &Objects, old: &Digest, new: &Digest, changes: &[Change]) -> R
     Ok(out)
 }
 
-fn origin(r: &RepoInfo) -> (i64, i64, String) {
+/// Which repository `r` is, beyond its name: see [`Plan`].
+fn made_in(r: &RepoInfo) -> (i64, i64, String) {
     (r.id, r.created, r.format.clone())
 }
 
@@ -1892,9 +2190,53 @@ pub struct Label {
     /// The number of the version it names.
     pub version: i64,
     pub note: String,
+    /// When it was set (a rolling label's: when it last followed).
     pub created: i64,
-    /// Neither moved nor removed until a repository admin unprotects it.
+    /// Neither moved nor removed by hand until a repository admin
+    /// unprotects it (a rolling one still follows the current version).
     pub protected: bool,
+    pub kind: LabelKind,
+}
+
+/// What a label does as versions are made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LabelKind {
+    /// Stays on the version it names.
+    #[default]
+    Pinned,
+    /// Follows the current version at each commit; moved by hand, it is
+    /// pinned (unless it is set rolling again).
+    Rolling,
+}
+
+impl LabelKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LabelKind::Pinned => "pinned",
+            LabelKind::Rolling => "rolling",
+        }
+    }
+
+    /// As stored (anything but `rolling` is pinned).
+    pub fn parse(s: &str) -> LabelKind {
+        if s == "rolling" {
+            LabelKind::Rolling
+        } else {
+            LabelKind::Pinned
+        }
+    }
+}
+
+/// How a label is set by hand ([`Engine::set_label`]).
+#[derive(Debug, Clone, Default)]
+pub struct LabelSet<'a> {
+    /// The number of the version it names; none: the current one.
+    pub version: Option<i64>,
+    pub note: &'a str,
+    /// Moves an existing label.
+    pub force: bool,
+    pub kind: LabelKind,
 }
 
 /// What a move or removal of protected label `label` is answered.

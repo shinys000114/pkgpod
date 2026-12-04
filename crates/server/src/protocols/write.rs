@@ -43,6 +43,15 @@ impl Writes for RequestWrites {
 
     fn change(&self, action: &str, f: Edits<'_>) -> pkgpod_engine::Result<Outcome> {
         let actor = self.caller.name();
+        // A package published, a file put: its version is an upload's.
+        let f: Edits<'_> = if matches!(action, "upload" | "publish") {
+            Box::new(move |cx, e| {
+                e.set_origin(pkgpod_engine::Origin::Upload);
+                f(cx, e)
+            })
+        } else {
+            f
+        };
         let provenance = self
             .caller
             .scope

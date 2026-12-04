@@ -10,7 +10,12 @@
 //! A repository holds again the names its tree has, as its commit of
 //! the tree goes in, then those the dump says it held (`names.jsonl`,
 //! none in a dump an older build made), each from when the old server
-//! first held it.
+//! first held it. That commit is an import's version, which names the
+//! version it was and where that came from, and keeps what its checks
+//! found; it holds the paths of its tree that held each blob, as of
+//! itself. Its labels come back on it as they were (pinned or rolling,
+//! protected or not, when set and by whom), whatever the repository's
+//! label settings ask of a label set by hand.
 //!
 //! The blobs a repository's tree names are put in its storage before
 //! the tree: kept when the store has them whole (and not marked damaged
@@ -41,7 +46,7 @@ use pkgpod_base::Digest;
 use pkgpod_base::addr::{Address, Use};
 use pkgpod_base::store::Store;
 use pkgpod_engine::cache::{CacheKind, CacheRow, Stamped};
-use pkgpod_engine::{Entry, Kind, NewRepo};
+use pkgpod_engine::{Entry, Kind, Label, LabelKind, NewRepo, Origin};
 use pkgpod_net::Reach;
 use rusqlite::{OptionalExtension, Transaction};
 use serde::Serialize;
@@ -1009,10 +1014,16 @@ fn import_repo(
             }
             out.entries = entries.len() as u64;
             if !entries.is_empty() {
-                let seq = r["current"]["seq"].as_i64().unwrap_or(0);
+                let cur = &r["current"];
+                let seq = cur["seq"].as_i64().unwrap_or(0);
+                let was = serde_json::from_value::<Origin>(cur["origin"].clone()).ok();
                 // The same tree as the empty one made with the repository
                 // is no new version, and no failure.
-                app.engine.change(&info, "import", |_, e| {
+                let made = app.engine.change(&info, "import", |_, e| {
+                    e.set_origin(Origin::Import {
+                        version: Some(seq),
+                        was: was.map(Box::new),
+                    });
                     for (p, entry) in entries {
                         e.put(&p, entry)?;
                     }
@@ -1020,6 +1031,11 @@ fn import_repo(
                         "imported from a dump by pkgpod {made_by} (was version {seq})"
                     ))
                 })?;
+                if let (Some(v), Some(checks)) = (made.version, cur.get("checks"))
+                    && !checks.is_null()
+                {
+                    app.engine.set_checks(name, v.seq, checks)?;
+                }
             }
             let n = app.engine.set_added(name, &added)?;
             if n != added.len() {
@@ -1044,18 +1060,19 @@ fn import_repo(
                 out.same_root = Some(v.root.hex() == root);
             }
             for l in rows(r, "labels") {
-                let label = text(l, "name")?;
-                app.engine.label(
-                    name,
-                    label,
-                    None,
-                    l.get("note").and_then(Value::as_str).unwrap_or(""),
-                    false,
-                    l.get("actor").and_then(Value::as_str).unwrap_or("import"),
-                )?;
-                if l.get("protected").and_then(Value::as_bool) == Some(true) {
-                    app.engine.set_label_protected(name, label, true)?;
-                }
+                let label = Label {
+                    name: text(l, "name")?.into(),
+                    version: 0,
+                    note: l.get("note").and_then(Value::as_str).unwrap_or("").into(),
+                    created: l
+                        .get("created")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_else(pkgpod_base::now),
+                    protected: l.get("protected").and_then(Value::as_bool) == Some(true),
+                    kind: LabelKind::parse(l.get("kind").and_then(Value::as_str).unwrap_or("")),
+                };
+                let actor = l.get("actor").and_then(Value::as_str).unwrap_or("import");
+                app.engine.restore_label(name, &label, actor)?;
             }
         }
         Kind::Proxy => {
@@ -1433,7 +1450,14 @@ mod tests {
                 .iter()
                 .map(|l| {
                     let f = |k: &str| l[k].clone();
-                    (f("name"), f("note"), f("actor"), f("protected"))
+                    (
+                        f("name"),
+                        f("note"),
+                        f("actor"),
+                        f("protected"),
+                        f("kind"),
+                        f("created"),
+                    )
                 })
                 .collect::<Vec<_>>()
         };
@@ -1444,6 +1468,35 @@ mod tests {
                 .unwrap()
                 .contains("(was version 4)")
         );
+        // An import's version: the one it was, and where that came from;
+        // what its checks found.
+        assert_eq!(
+            b["current"]["origin"],
+            json!({"kind": "import", "version": 4, "was": {"kind": "change"}})
+        );
+        assert_eq!(b["current"]["checks"], a["current"]["checks"]);
+        // The paths of the tree that held each blob, as of the version
+        // the import made.
+        let seq = b["current"]["seq"].as_i64().unwrap();
+        let seen: Vec<(String, String, i64)> = new
+            .engine
+            .seen(&Digest::of(b"hello"))
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.repo, s.path, s.version))
+            .collect();
+        assert_eq!(seen, [("tree".to_string(), "a/b/c.txt".to_string(), seq)]);
+        // The rolling label follows the import's next version.
+        let r = new.engine.repo("tree").unwrap();
+        new.engine
+            .change(&r, "test", |cx, e| {
+                let (sha, size) = cx.store.put_bytes(b"more")?;
+                e.put("more.txt", Entry::blob(sha, size, Value::Null))?;
+                Ok("put more.txt".into())
+            })
+            .unwrap();
+        let edge = new.engine.resolve("tree", "edge").unwrap().seq;
+        assert_eq!(edge, seq + 1);
         let keys = |p: &Path| json_file(&p.join("server.json"))["keys"].clone();
         assert_eq!(keys(&one), keys(&two));
         assert_eq!(
@@ -1626,7 +1679,10 @@ mod tests {
         let s = json_file(&one.join("server.json"));
         assert_eq!(s["team_members"][0]["role"], "admin");
         let r = json_file(&one.join("repos/tree/repo.json"));
-        assert_eq!(r["labels"][0]["protected"], true);
+        assert_eq!(
+            (&r["labels"][1]["name"], &r["labels"][1]["protected"]),
+            (&json!("now"), &json!(true))
+        );
 
         let new = open(&d.path().join("new"));
         let opt = ImportOptions {
@@ -1670,7 +1726,7 @@ mod tests {
         assert_eq!(a["team_members"], b["team_members"]);
         assert_eq!(a["webhooks"], b["webhooks"]);
         assert_eq!(
-            json_file(&two.join("repos/tree/repo.json"))["labels"][0]["protected"],
+            json_file(&two.join("repos/tree/repo.json"))["labels"][1]["protected"],
             true
         );
     }

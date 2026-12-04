@@ -207,7 +207,19 @@ Formats:
 Everywhere: versions of every hosted repository with labels
 (`@label` addresses; `-/label/<label>/` for npm; a repository's admins
 protect one, which then is neither moved nor removed, 409, until it is
-unprotected: `pkgpod label --protect`, `--unprotect`), diffs, rollback
+unprotected: `pkgpod label --protect`, `--unprotect`; a rolling label,
+`pkgpod label --rolling`, follows the current version at each commit
+until it is moved by hand; a repository's `label_path`, such as
+`dev,staging,prod`, lets a label after its first name only the version
+of the one before it, and `label_note_required` asks a note of each
+label set; a label shaped like a time, `20261101` or
+`20261101T000000Z`, is refused), each version with where it came from
+(`origin`: an upload, a change, a cleanup, a rollback to which
+version, a promotion from which repository and version, a republish,
+an import; in `pkgpod versions` and the versions API), where and when
+a file appeared (`GET /api/v1/blobs/<sha256>`, `pkgpod blob`: every
+path of the repositories you may read that held it, from which
+version, and the versions kept that hold it), diffs, rollback
 and promotion as previewed plans, which say which links (files links,
 OCI and npm tags) they leave pointing at nothing; repositories reached
 by their own host names and paths; users, teams, roles per repository
@@ -574,7 +586,11 @@ Operations:
   names that are missing or marked damaged by a check are listed, not
   carried, and it exits 1. A protected label
   on a version before the current one stops it, unless
-  `--drop-protected-labels` leaves the label out. `pkgpod admin
+  `--drop-protected-labels` leaves the label out. The current version
+  goes with where it came from and what its checks found, its labels
+  pinned or rolling; the import's version of it is an import's that
+  names the version it was and where that came from, and holds where
+  each of its files appeared as of itself. `pkgpod admin
   import <dir>` takes one into a new data directory: keys checked by
   fingerprint, the server's rows at once (every server setting read
   again as this build reads it, one it refuses or does not know left

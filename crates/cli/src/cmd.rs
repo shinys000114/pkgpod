@@ -1089,6 +1089,7 @@ pub fn run(
                     "VERSION".into(),
                     "WHEN".into(),
                     "BY".into(),
+                    "ORIGIN".into(),
                     "LABELS".into(),
                     "SUMMARY".into(),
                 ]];
@@ -1103,6 +1104,7 @@ pub fn run(
                         s(&e["seq"]),
                         when(e["created"].as_i64()),
                         s(&e["actor"]),
+                        origin_text(&e["origin"]),
                         labels.join(" "),
                         s(&e["summary"]),
                     ]);
@@ -1148,13 +1150,16 @@ pub fn run(
             version,
             note,
             force,
+            rolling,
             ..
         } => {
             let v = c.post(
                 &format!("/api/v1/repos/{}/labels", enc(&repo)),
-                &json!({"name": name, "version": version, "note": note, "force": force}),
+                &json!({"name": name, "version": version, "note": note, "force": force,
+                        "rolling": rolling}),
             )?;
-            x.print(&v, |v| println!("{name} -> version {}", s(&v["seq"])));
+            let kind = if rolling { ", rolling" } else { "" };
+            x.print(&v, |v| println!("{name} -> version {}{kind}", s(&v["seq"])));
         }
         Cmd::Labels { repo } => {
             let v = c.get(&format!("/api/v1/repos/{}/labels", enc(&repo)))?;
@@ -1162,6 +1167,7 @@ pub fn run(
                 let mut rows = vec![vec![
                     "LABEL".into(),
                     "VERSION".into(),
+                    "KIND".into(),
                     "WHEN".into(),
                     "PROTECTED".into(),
                     "NOTE".into(),
@@ -1170,6 +1176,7 @@ pub fn run(
                     rows.push(vec![
                         s(&e["name"]),
                         s(&e["version"]),
+                        s(&e["kind"]),
                         when(e["created"].as_i64()),
                         if e["protected"] == true { "yes" } else { "" }.into(),
                         s(&e["note"]),
@@ -2472,8 +2479,56 @@ pub fn run(
                 )
             });
         }
+        Cmd::Blob { sha256 } => {
+            let v = c.get(&format!("/api/v1/blobs/{}", enc(&sha256)))?;
+            x.print(&v, |v| {
+                println!("sha256:{}", s(&v["sha256"]));
+                let mut rows = vec![vec![
+                    "REPO".into(),
+                    "PATH".into(),
+                    "FIRST".into(),
+                    "WHEN".into(),
+                    "NOW".into(),
+                    "KEPT IN".into(),
+                    "LABELS".into(),
+                ]];
+                let list = |a: &Value| -> String {
+                    let v: Vec<String> = a.as_array().into_iter().flatten().map(s).collect();
+                    v.join(" ")
+                };
+                for e in v["seen"].as_array().into_iter().flatten() {
+                    rows.push(vec![
+                        s(&e["repo"]),
+                        s(&e["path"]),
+                        s(&e["version"]),
+                        when(e["added"].as_i64()),
+                        if e["current"] == true { "yes" } else { "" }.into(),
+                        list(&e["versions"]),
+                        list(&e["labels"]),
+                    ]);
+                }
+                table(rows);
+            });
+        }
     }
     Ok(())
+}
+
+/// Where a version came from, in a few words: its origin's kind and
+/// what that names (`promote from acme@3`, `rollback to 2`).
+fn origin_text(o: &Value) -> String {
+    let kind = s(&o["kind"]);
+    let at = |repo: &Value, v: &Value| match (repo.as_str(), v.as_i64()) {
+        (Some(r), Some(n)) => format!("{r}@{n}"),
+        (Some(r), None) => r.to_string(),
+        (None, _) => "a repository not shown".into(),
+    };
+    match kind.as_str() {
+        "rollback" => format!("rollback to {}", s(&o["version"])),
+        "promote" => format!("promote from {}", at(&o["repo"], &o["version"])),
+        "import" if o["version"].is_i64() => format!("import (was {})", s(&o["version"])),
+        _ => kind,
+    }
 }
 
 /// Prints a started job, or waits for it and prints its log.

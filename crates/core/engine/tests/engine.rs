@@ -14,7 +14,8 @@ use pkgpod_engine::secrets::SecretKind;
 use pkgpod_engine::settings::Field;
 use pkgpod_engine::tree::{Edit, Entry};
 use pkgpod_engine::{
-    Cx, Engine, Error, Format, Item, Kind, MARK, NewRepo, PublishCx, Trust, Upload,
+    Cx, Engine, Error, Format, Item, Kind, LabelKind, LabelSet, MARK, NewRepo, Origin, PublishCx,
+    Trust, Upload,
 };
 use serde_json::{Value, json};
 
@@ -936,29 +937,59 @@ fn labels_protect_refuses_moves_and_removal() {
     ));
 }
 
+/// Sets label `label` of `r` by hand: on version `seq` (None: the
+/// current one), with `note`, moved where it exists if `force`, of
+/// `kind`; the version it names and whether that changed anything.
+fn set(
+    e: &Engine,
+    label: &str,
+    seq: Option<i64>,
+    note: &str,
+    force: bool,
+    kind: LabelKind,
+) -> pkgpod_engine::Result<(i64, bool)> {
+    let how = LabelSet {
+        version: seq,
+        note,
+        force,
+        kind,
+    };
+    e.set_label("r", label, &how, "t").map(|(v, c)| (v.seq, c))
+}
+
 /// A forced move onto the version a label names changes nothing, its
-/// note included; a move elsewhere is a change.
+/// note included; a move elsewhere is a change, and so is one that
+/// makes it rolling.
 #[test]
 fn labels_protect_same_version_move_changes_nothing() {
     let (_d, e) = engine();
     hosted(&e, "r");
     upload(&e, "r", "f/a_1", "first");
-    let (v, changed) = e
-        .label_changed("r", "rel", None, "a note", false, "t")
-        .unwrap();
-    assert_eq!((v.seq, changed), (2, true));
-    let (v, changed) = e
-        .label_changed("r", "rel", None, "a note", true, "t")
-        .unwrap();
-    assert_eq!((v.seq, changed), (2, false));
-    let (_, changed) = e.label_changed("r", "rel", Some(2), "", true, "t").unwrap();
-    assert!(!changed);
+    let pinned = LabelKind::Pinned;
+    assert_eq!(
+        set(&e, "rel", None, "a note", false, pinned).unwrap(),
+        (2, true)
+    );
+    assert_eq!(
+        set(&e, "rel", None, "a note", true, pinned).unwrap(),
+        (2, false)
+    );
+    assert_eq!(
+        set(&e, "rel", Some(2), "", true, pinned).unwrap(),
+        (2, false)
+    );
     assert_eq!(e.labels("r").unwrap()[0].note, "a note");
     upload(&e, "r", "f/a_1", "second");
-    let (v, changed) = e
-        .label_changed("r", "rel", None, "another", true, "t")
-        .unwrap();
-    assert_eq!((v.seq, changed), (3, true));
+    assert_eq!(
+        set(&e, "rel", None, "another", true, pinned).unwrap(),
+        (3, true)
+    );
+    let rolling = LabelKind::Rolling;
+    assert_eq!(
+        set(&e, "rel", None, "another", true, rolling).unwrap(),
+        (3, true)
+    );
+    assert_eq!(e.labels("r").unwrap()[0].kind, rolling);
 }
 
 fn hosted_on(e: &Engine, name: &str, storage: &str) {
@@ -3248,4 +3279,329 @@ fn scrub_a_version_a_collection_removes_meanwhile_is_no_problem() {
     assert!(rep.ok(), "{:?}", rep.problems);
     // Of the four listed, the two whose trees went are not counted.
     assert!(rep.versions < 4, "{rep:?}");
+}
+
+/// Each version keeps where it came from: the repository's making, an
+/// upload, an operation, a rollback (to which version), a promotion
+/// (from which repository and version); an edit says its own. (A
+/// republish of the toy format publishes the same: no version.)
+#[test]
+fn origin_is_kept_with_each_version() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    hosted(&e, "testing");
+    upload(&e, "r", "f/a_1", "one");
+    upload(&e, "testing", "x/b_1", "b");
+    let (plan, _) = e
+        .op("r", "mark", &json!({"path": "m"}), "t", false)
+        .unwrap();
+    e.apply(&plan, "t").unwrap();
+    e.apply(&e.plan_rollback("r", 2, "t").unwrap(), "t")
+        .unwrap();
+    let p = e
+        .plan_promote("testing", Some(2), &["x/b_1".into()], "r", "t")
+        .unwrap();
+    e.apply(&p, "t").unwrap();
+    assert!(e.republish("r", "t").unwrap().is_none());
+    let r = e.repo("r").unwrap();
+    e.change(&r, "t", |_, ed| {
+        ed.set_origin(Origin::Import {
+            version: Some(9),
+            was: Some(Box::new(Origin::Upload)),
+        });
+        ed.put("imported", Entry::Value { value: json!(1) })?;
+        Ok("imported".into())
+    })
+    .unwrap();
+    let got: Vec<(i64, Origin)> = e
+        .versions("r")
+        .unwrap()
+        .into_iter()
+        .map(|v| (v.seq, v.origin))
+        .collect();
+    let promote = Origin::Promote {
+        repo: Some("testing".into()),
+        version: Some(2),
+    };
+    let import = Origin::Import {
+        version: Some(9),
+        was: Some(Box::new(Origin::Upload)),
+    };
+    assert_eq!(
+        got,
+        [
+            (6, import.clone()),
+            (5, promote.clone()),
+            (4, Origin::Rollback { version: 2 }),
+            (3, Origin::Change),
+            (2, Origin::Upload),
+            (1, Origin::Create),
+        ]
+    );
+    // As JSON: its kind, and what it names.
+    let v = serde_json::to_value(e.version("r", 5).unwrap()).unwrap();
+    assert_eq!(
+        v["origin"],
+        json!({"kind": "promote", "repo": "testing", "version": 2})
+    );
+    assert_eq!(
+        serde_json::to_value(&import).unwrap(),
+        json!({"kind": "import", "version": 9, "was": {"kind": "upload"}})
+    );
+    assert_eq!(v.get("detached"), None);
+    assert_eq!(v.get("checks"), None);
+    // The checks' results, when said.
+    e.set_checks("r", 5, &json!({"ok": true})).unwrap();
+    assert_eq!(e.version("r", 5).unwrap().checks, Some(json!({"ok": true})));
+    assert!(matches!(
+        e.set_checks("r", 99, &json!({})),
+        Err(Error::NotFound(_))
+    ));
+}
+
+/// Every path of a served tree that held a blob is kept, from the
+/// version that first held it there, after the file goes too; the
+/// versions kept that hold it are found.
+#[test]
+fn seen_keeps_where_and_when_a_blob_appeared() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    hosted(&e, "stable");
+    let one = Digest::of(b"one");
+    upload(&e, "r", "f/a_1", "one");
+    upload(&e, "r", "f/b_1", "two");
+    upload(&e, "r", "g/a_1", "one");
+    let p = e
+        .plan_promote("r", None, &["f/a_1".into()], "stable", "t")
+        .unwrap();
+    e.apply(&p, "t").unwrap();
+    e.apply(&e.plan_remove("r", &["f/a_1".into()], "t").unwrap(), "t")
+        .unwrap();
+    let seen: Vec<(String, String, i64)> = e
+        .seen(&one)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.repo, s.path, s.version))
+        .collect();
+    let mut want = vec![
+        ("r".to_string(), "f/a_1".to_string(), 2),
+        ("r".into(), "g/a_1".into(), 4),
+        ("stable".into(), "f/a_1".into(), 2),
+    ];
+    let mut got = seen.clone();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+    let r = e.repo("r").unwrap();
+    let held: Vec<i64> = e
+        .holding(&r, "f/a_1", &one)
+        .unwrap()
+        .iter()
+        .map(|v| v.seq)
+        .collect();
+    assert_eq!(held, [4, 3, 2]);
+    // The served tree's own files too: each index the format made.
+    let cur = e.current(&r).unwrap().unwrap();
+    let Some(Entry::Blob { sha256, .. }) = e.objects().resolve(&cur.served(), "_index").unwrap()
+    else {
+        panic!("no index")
+    };
+    let index = e.seen(&sha256).unwrap();
+    assert_eq!(
+        (index[0].path.as_str(), index[0].version),
+        ("_index", 5),
+        "{index:?}"
+    );
+    // A repository's go with it.
+    e.delete_repo("stable").unwrap();
+    assert_eq!(e.seen(&one).unwrap().len(), 2);
+}
+
+/// A rolling label follows the current version at each commit, through
+/// any change; moved by hand it is pinned and stays. A rolling label
+/// names the current version, and a protected one follows too.
+#[test]
+fn labels_rolling_follow_the_current_version_and_pin_when_moved() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    upload(&e, "r", "f/a_1", "one");
+    let rolling = LabelKind::Rolling;
+    assert_eq!(
+        set(&e, "edge", None, "", false, rolling).unwrap(),
+        (2, true)
+    );
+    upload(&e, "r", "f/a_1", "two");
+    let at = |l: &str| {
+        let all = e.labels("r").unwrap();
+        let x = all.iter().find(|x| x.name == l).unwrap().clone();
+        (x.version, x.kind)
+    };
+    assert_eq!(at("edge"), (3, rolling));
+    e.apply(&e.plan_rollback("r", 2, "t").unwrap(), "t")
+        .unwrap();
+    assert_eq!(at("edge"), (4, rolling));
+    assert_eq!(e.resolve("r", "edge").unwrap().seq, 4);
+    // On an older version: refused.
+    let e2 = set(&e, "edge", Some(3), "", true, rolling).unwrap_err();
+    assert!(e2.to_string().contains("leave out version 3"), "{e2}");
+    // Protected, it still follows.
+    e.set_label_protected("r", "edge", true).unwrap();
+    upload(&e, "r", "f/a_1", "three");
+    assert_eq!(at("edge"), (5, rolling));
+    e.set_label_protected("r", "edge", false).unwrap();
+    // Moved by hand: pinned where it was put.
+    assert_eq!(
+        set(&e, "edge", Some(3), "", true, LabelKind::Pinned).unwrap(),
+        (3, true)
+    );
+    upload(&e, "r", "f/a_1", "four");
+    assert_eq!(at("edge"), (3, LabelKind::Pinned));
+    let v = serde_json::to_value(&e.labels("r").unwrap()[0]).unwrap();
+    assert_eq!(v["kind"], "pinned");
+}
+
+/// A label path: each label after the first names only the version of
+/// the one before it, and only the first may be rolling (as set, and
+/// as the path is changed); labels off the path go anywhere. A note
+/// is needed where the repository says so.
+#[test]
+fn labels_path_and_required_notes() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    e.update_settings("r", &json!({"label_path": "dev, staging,prod"}))
+        .unwrap();
+    assert_eq!(
+        e.repo("r").unwrap().settings["label_path"],
+        json!(["dev", "staging", "prod"])
+    );
+    upload(&e, "r", "f/a_1", "one");
+    upload(&e, "r", "f/a_1", "two");
+    let pinned = LabelKind::Pinned;
+    let refused = |r: pkgpod_engine::Result<(i64, bool)>, why: &str| match r {
+        Err(e) => assert!(e.to_string().contains(why), "{e}"),
+        Ok(x) => panic!("not refused: {x:?}"),
+    };
+    refused(
+        set(&e, "staging", None, "", false, pinned),
+        "label staging follows dev on r's label_path (dev,staging,prod): r has no label dev",
+    );
+    assert_eq!(
+        set(&e, "dev", None, "", false, LabelKind::Rolling).unwrap(),
+        (3, true)
+    );
+    refused(
+        set(&e, "prod", None, "", false, pinned),
+        "r has no label staging",
+    );
+    refused(
+        set(&e, "staging", Some(2), "", false, pinned),
+        "dev names version 3",
+    );
+    assert_eq!(
+        set(&e, "staging", None, "", false, pinned).unwrap(),
+        (3, true)
+    );
+    // dev follows to 4, staging stays.
+    upload(&e, "r", "f/a_1", "three");
+    refused(
+        set(&e, "prod", None, "", false, pinned),
+        "staging names version 3",
+    );
+    assert_eq!(
+        set(&e, "prod", Some(3), "", false, pinned).unwrap(),
+        (3, true)
+    );
+    refused(
+        set(&e, "staging", None, "", true, LabelKind::Rolling),
+        "only dev may be rolling",
+    );
+    assert!(matches!(
+        set(&e, "staging", None, "", true, pinned),
+        Ok((4, true))
+    ));
+    // Off the path: anywhere.
+    assert_eq!(
+        set(&e, "other", Some(2), "", false, pinned).unwrap(),
+        (2, true)
+    );
+    // A path naming a rolling label after its first is refused, and so
+    // is one naming a label twice or a time.
+    let e2 = e
+        .update_settings("r", &json!({"label_path": ["prod", "dev"]}))
+        .unwrap_err();
+    assert!(e2.to_string().contains("label dev of r is rolling"), "{e2}");
+    for bad in [json!("a,a"), json!("20261101"), json!("12")] {
+        assert!(
+            e.update_settings("r", &json!({ "label_path": bad }))
+                .is_err(),
+            "{bad}"
+        );
+    }
+    // Notes required.
+    e.update_settings("r", &json!({"label_note_required": true, "label_path": []}))
+        .unwrap();
+    refused(
+        set(&e, "x", None, " ", false, pinned),
+        "r needs a note with each label set",
+    );
+    assert_eq!(set(&e, "x", None, "why", false, pinned).unwrap(), (4, true));
+    // Mirrors have neither setting.
+    let m = e.fields("toy", Kind::Mirror).unwrap();
+    assert!(!m.iter().any(|f| f.name.starts_with("label_")));
+}
+
+/// The version current at a time: the newest made by then, unless it
+/// was replaced by one retention took since; nothing before the first,
+/// in the future, or a detached version.
+#[test]
+fn resolve_at_finds_the_version_current_then() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    for c in ["one", "two", "three"] {
+        upload(&e, "r", "f/a_1", c);
+    }
+    let r = e.repo("r").unwrap();
+    // Each replaced as the next was made.
+    let replaced = |seq: i64| -> Option<i64> {
+        e.db()
+            .read(|c| {
+                c.query_row(
+                    "SELECT replaced FROM versions WHERE repo = ?1 AND seq = ?2",
+                    [r.id, seq],
+                    |x| x.get(0),
+                )
+            })
+            .unwrap()
+    };
+    assert!(replaced(3).is_some() && replaced(4).is_none());
+    let now = pkgpod_base::now();
+    assert_eq!(e.resolve_at("r", now).unwrap().seq, 4);
+    // Made at 1000, 2000, 3000 and 4000; version 3 detached.
+    e.db()
+        .write(|tx| {
+            tx.execute_batch(&format!(
+                "UPDATE versions SET created = seq * 1000,
+                     replaced = CASE seq WHEN 1 THEN 2000 WHEN 2 THEN 4000 END,
+                     detached = (seq = 3)
+                 WHERE repo = {}",
+                r.id
+            ))
+        })
+        .unwrap();
+    let at = |t: i64| e.resolve_at("r", t).map(|v| v.seq);
+    assert_eq!(at(1000).unwrap(), 1);
+    assert_eq!(at(1999).unwrap(), 1);
+    assert_eq!(at(2000).unwrap(), 2);
+    assert_eq!(at(3500).unwrap(), 2);
+    assert_eq!(at(4000).unwrap(), 4);
+    assert!(matches!(at(999), Err(Error::NotFound(_))));
+    assert!(matches!(at(now + 3600), Err(Error::NotFound(_))));
+    // Version 2 gone: what was current from 2000 to 4000 is not known.
+    e.db()
+        .write(|tx| tx.execute("DELETE FROM versions WHERE repo = ?1 AND seq = 2", [r.id]))
+        .unwrap();
+    assert_eq!(at(1999).unwrap(), 1);
+    let gone = at(3000).unwrap_err().to_string();
+    assert!(gone.contains("no longer keeps"), "{gone}");
+    assert_eq!(at(4000).unwrap(), 4);
 }

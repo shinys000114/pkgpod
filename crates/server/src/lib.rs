@@ -1902,6 +1902,7 @@ mod tests {
             version: None,
             note: String::new(),
             force: false,
+            rolling: false,
         };
         let write = api::label(
             State(app.clone()),

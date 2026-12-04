@@ -718,6 +718,8 @@ pub struct Edit<'a> {
     changed: bool,
     /// Versions of files named ([`Edit::add_version`]).
     versions: Vec<(String, Entry)>,
+    /// Where the version it makes comes from ([`Edit::set_origin`]).
+    origin: crate::Origin,
 }
 
 impl<'a> Edit<'a> {
@@ -727,7 +729,20 @@ impl<'a> Edit<'a> {
             root: Dir::clean(root),
             changed: false,
             versions: Vec::new(),
+            origin: crate::Origin::Change,
         }
+    }
+
+    /// Says where the version the edit makes comes from
+    /// ([`crate::Version::origin`]); unsaid, it is a change
+    /// ([`crate::Origin::Change`]).
+    pub fn set_origin(&mut self, origin: crate::Origin) {
+        self.origin = origin;
+    }
+
+    /// Where the version the edit makes comes from.
+    pub(crate) fn take_origin(&mut self) -> crate::Origin {
+        std::mem::replace(&mut self.origin, crate::Origin::Change)
     }
 
     /// Keeps `entry` (a file) as a version of the file at `path` that is

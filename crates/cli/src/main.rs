@@ -180,11 +180,15 @@ pub(crate) enum Cmd {
         force: bool,
         /// Protect the label (repository admins): it is neither moved
         /// nor removed until it is unprotected.
-        #[arg(long, conflicts_with_all = ["version", "note", "force", "unprotect"])]
+        #[arg(long, conflicts_with_all = ["version", "note", "force", "unprotect", "rolling"])]
         protect: bool,
         /// Unprotect a protected label (repository admins).
-        #[arg(long, conflicts_with_all = ["version", "note", "force"])]
+        #[arg(long, conflicts_with_all = ["version", "note", "force", "rolling"])]
         unprotect: bool,
+        /// Follow the current version at each commit (moved by hand
+        /// later without --rolling, it stays where it is put).
+        #[arg(long)]
+        rolling: bool,
     },
     /// The labels of a repository.
     Labels { repo: String },
@@ -439,6 +443,13 @@ pub(crate) enum Cmd {
         /// Keep what is younger than this.
         #[arg(long, default_value_t = 24)]
         grace_hours: u64,
+    },
+    /// Where and when a file (by its sha256) appeared: each path of the
+    /// repositories you may read that held it, from which version, and
+    /// the versions kept that hold it.
+    Blob {
+        /// 64 hex digits (sha256: before them taken too).
+        sha256: String,
     },
 }
 

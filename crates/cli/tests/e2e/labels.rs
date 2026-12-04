@@ -225,3 +225,255 @@ fn labels_protect_with_the_cli() {
     s.pkgpod("unlabel acme stable");
     assert_eq!(s.json(&["labels", "acme"]), json!([]));
 }
+
+/// A rolling label (`pkgpod label --rolling`) follows the current
+/// version at each upload and is served there; moved by hand without
+/// --rolling it is pinned and stays. A rolling label names the current
+/// version only; its setting is audited.
+#[test]
+fn labels_rolling_follow_uploads_and_pin_when_moved() {
+    let s = Server::start();
+    s.add_repo("acme files visibility=public");
+    s.upload_text("acme", "hello.txt", "hello");
+    let out = s.pkgpod("label acme edge --rolling");
+    assert_eq!(out.trim(), "edge -> version 2, rolling");
+    s.upload_text("acme", "hello-2.txt", "hello again");
+    let edge = |s: &Server| {
+        let v = s.json(&["labels", "acme"]);
+        (v[0]["version"].clone(), v[0]["kind"].clone())
+    };
+    assert_eq!(edge(&s), (json!(3), json!("rolling")));
+    assert_eq!(
+        get(&s.url("/acme/@edge/hello-2.txt"), None).1,
+        "hello again"
+    );
+    let row = s.pkgpod("labels acme");
+    assert!(
+        row.lines()
+            .any(|l| l.starts_with("edge") && l.contains(" rolling ")),
+        "{row}"
+    );
+    let e = s
+        .try_pkgpod("label acme edge --rolling --force -v 2")
+        .unwrap_err();
+    assert!(
+        e.contains("a rolling label names the current version"),
+        "{e}"
+    );
+    assert_eq!(
+        s.pkgpod("label acme edge --force -v 2").trim(),
+        "edge -> version 2"
+    );
+    s.upload_text("acme", "hello-3.txt", "and again");
+    assert_eq!(edge(&s), (json!(2), json!("pinned")));
+    assert_eq!(get(&s.url("/acme/@edge/hello-2.txt"), None).0, 404);
+    assert_eq!(
+        audited_rows(&s, "acme", "label"),
+        ["edge -> 2", "edge -> 2 (rolling)"]
+    );
+}
+
+/// A repository's label_path: a label after the first names only the
+/// version of the one before it (409 otherwise, naming why), and only
+/// the first may be rolling; label_note_required asks a note of each
+/// label set. Labels shaped like a time address are refused, as names
+/// and in the path.
+#[test]
+fn labels_path_refuses_a_skip_and_a_note_is_required() {
+    let s = Server::start();
+    s.add_repo("acme files label_path=dev,staging,prod label_note_required=true");
+    s.upload_text("acme", "hello.txt", "hello");
+    let e = s.try_pkgpod("label acme dev").unwrap_err();
+    assert!(e.contains("acme needs a note with each label set"), "{e}");
+    s.cli(&["label", "acme", "dev", "--note", "first build"])
+        .unwrap();
+    let skip = json!({"name": "prod", "note": "go"});
+    let pw = admin_password(&s);
+    let (st, v) = labels(&s, Method::POST, "", Some(("admin", &pw)), skip);
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(
+        v["error"],
+        "label prod follows staging on acme's label_path (dev,staging,prod): acme has no label staging"
+    );
+    s.cli(&["label", "acme", "staging", "--note", "tested"])
+        .unwrap();
+    s.upload_text("acme", "hello-2.txt", "hello again");
+    s.cli(&["label", "acme", "dev", "--force", "--note", "next"])
+        .unwrap();
+    let e = s
+        .cli(&["label", "acme", "prod", "--note", "go"])
+        .unwrap_err();
+    assert!(e.contains("staging names version 2"), "{e}");
+    let e = s
+        .cli(&[
+            "label",
+            "acme",
+            "staging",
+            "--force",
+            "--rolling",
+            "--note",
+            "x",
+        ])
+        .unwrap_err();
+    assert!(e.contains("only dev may be rolling"), "{e}");
+    s.cli(&["label", "acme", "prod", "-v", "2", "--note", "go"])
+        .unwrap();
+    let at: Vec<(String, i64)> = s
+        .json(&["labels", "acme"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["name"].as_str().unwrap().into(),
+                l["version"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        at,
+        [("dev".into(), 3), ("prod".into(), 2), ("staging".into(), 2)]
+    );
+    for name in ["20261101", "20261101T000000Z"] {
+        let e = s.cli(&["label", "acme", name, "--note", "x"]).unwrap_err();
+        assert!(e.contains("looks like a time"), "{name}: {e}");
+    }
+    let e = s
+        .try_pkgpod("repo set acme label_path=dev,20261101T000000Z")
+        .unwrap_err();
+    assert!(e.contains("looks like a time"), "{e}");
+}
+
+/// Each version says where it came from, in the versions API and
+/// `pkgpod versions`: the repository's making, an upload, a promotion
+/// (from which repository and version, only to who may read it), a
+/// rollback (to which version).
+#[test]
+fn labels_origin_is_recorded_for_upload_promote_and_rollback() {
+    let s = Server::start();
+    s.add_repo("acme files overwrite=true");
+    s.add_repo("stable files visibility=public");
+    s.upload_text("acme", "hello.txt", "hello");
+    s.pkgpod("promote acme stable hello.txt -y");
+    s.upload_text("acme", "hello.txt", "hello 2");
+    s.pkgpod("rollback acme 2 -y");
+    let origins = |repo: &str| -> Vec<Value> {
+        s.json(&["versions", repo])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["origin"].clone())
+            .collect()
+    };
+    assert_eq!(
+        origins("acme"),
+        [
+            json!({"kind": "rollback", "version": 2}),
+            json!({"kind": "upload"}),
+            json!({"kind": "upload"}),
+            json!({"kind": "create"}),
+        ]
+    );
+    assert_eq!(
+        origins("stable")[0],
+        json!({"kind": "promote", "repo": "acme", "version": 2})
+    );
+    let out = s.pkgpod("versions acme");
+    assert!(out.lines().next().unwrap().contains("ORIGIN"), "{out}");
+    assert!(
+        out.contains("rollback to 2") && out.contains("upload"),
+        "{out}"
+    );
+    let out = s.pkgpod("versions stable");
+    assert!(out.contains("promote from acme@2"), "{out}");
+    // Who may not read acme is not told it.
+    let r = send_as(
+        Method::GET,
+        &format!("{}/api/v1/repos/stable/versions", s.api),
+        Who::Anon,
+        "",
+    );
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v[0]["origin"], json!({"kind": "promote"}), "{v}");
+}
+
+/// `GET /api/v1/blobs/<sha256>` and `pkgpod blob`: each path of the
+/// repositories the caller may read that held a file, from which
+/// version and when, whether the current version holds it, the
+/// versions kept that do and their labels; 404 where none the caller
+/// reads has, 400 for what is no sha256.
+#[test]
+fn labels_blob_api_says_where_and_when_a_file_appeared() {
+    use sha2::Digest as _;
+    let s = Server::start();
+    s.add_repo("acme files overwrite=true");
+    s.add_repo("pub files visibility=public");
+    let sha: String = sha2::Sha256::digest(b"hello")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    s.upload_text("acme", "hello.txt", "hello");
+    s.pkgpod("label acme rel");
+    s.upload_text("acme", "hello.txt", "hello 2");
+    s.upload_text("pub", "dir/hello.txt", "hello");
+    let v = s.json(&["blob", &sha]);
+    assert_eq!(v["sha256"], sha.as_str());
+    let seen = v["seen"].as_array().unwrap();
+    assert_eq!(seen.len(), 2, "{v}");
+    let acme = seen.iter().find(|x| x["repo"] == "acme").unwrap();
+    for (k, want) in [
+        ("path", json!("hello.txt")),
+        ("format", json!("files")),
+        ("version", json!(2)),
+        ("current", json!(false)),
+        ("versions", json!([2])),
+        ("labels", json!(["rel"])),
+    ] {
+        assert_eq!(acme[k], want, "{k}: {acme}");
+    }
+    assert!(acme["added"].as_i64().unwrap() > 0);
+    let public = seen.iter().find(|x| x["repo"] == "pub").unwrap();
+    assert_eq!(
+        (&public["path"], &public["current"], &public["versions"]),
+        (&json!("dir/hello.txt"), &json!(true), &json!([2]))
+    );
+    let out = s.pkgpod(&format!("blob sha256:{sha}"));
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("acme") && l.contains("hello.txt") && l.ends_with("rel")),
+        "{out}"
+    );
+    // Anonymous: the public repository's only.
+    let blob = |who: Who, sha: &str| {
+        let r = send_as(
+            Method::GET,
+            &format!("{}/api/v1/blobs/{sha}", s.api),
+            who,
+            "",
+        );
+        (
+            r.status,
+            serde_json::from_str::<Value>(&r.body).unwrap_or(Value::Null),
+        )
+    };
+    let (st, v) = blob(Who::Anon, &sha);
+    assert_eq!(st, 200);
+    let repos: Vec<&Value> = v["seen"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| &x["repo"])
+        .collect();
+    assert_eq!(repos, [&json!("pub")]);
+    // Held only where the caller may not read, or nowhere: not there.
+    let only_acme: String = sha2::Sha256::digest(b"hello 2")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (st, v) = blob(Who::Anon, &only_acme);
+    assert_eq!(st, 404, "{v}");
+    let (st, _) = blob(Who::Anon, &"0".repeat(64));
+    assert_eq!(st, 404);
+    let (st, v) = blob(Who::Anon, "hello");
+    assert_eq!(st, 400, "{v}");
+}

@@ -19,6 +19,13 @@ use serde_json::{Value, json};
 use crate::jobs::Fetching;
 use crate::{App, Error, Result};
 
+/// Where the version an import job makes comes from: an import (its
+/// source is in its summary).
+const IMPORTED: pkgpod_engine::Origin = pkgpod_engine::Origin::Import {
+    version: None,
+    was: None,
+};
+
 /// What to import.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -475,6 +482,7 @@ fn fetch_and_take_in(
     let out = app
         .engine
         .change(r, actor, |cx, e| {
+            e.set_origin(IMPORTED);
             let have: BTreeSet<String> = pkgpod_deb::format::dists(e)?.into_keys().collect();
             for d in &plan {
                 // The dist as upstream has it (adding to what it has here).
@@ -698,6 +706,7 @@ fn take_in_tree(
     let out = app
         .engine
         .change(r, actor, |cx, e| {
+            e.set_origin(IMPORTED);
             for (path, mtime, up) in &ups {
                 f.ingest(
                     cx,
@@ -921,6 +930,7 @@ fn run_oci(
     let out = app
         .engine
         .change(r, actor, |_, e| {
+            e.set_origin(IMPORTED);
             for m in &manifests {
                 e.put(
                     &pkgpod_oci::manifest_path(&m.image, &m.digest),

@@ -55,14 +55,16 @@ pub struct Field {
     pub pattern: Option<Pattern>,
 }
 
-/// What each item of a list of package names may be.
+/// What each item of a list of names may be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pattern {
-    /// A name, or a prefix ending in `*` (`@acme/*`, `com.acme:*`):
-    /// a `*` anywhere else is refused.
+    /// A package name, or a prefix ending in `*` (`@acme/*`,
+    /// `com.acme:*`): a `*` anywhere else is refused.
     Prefix,
-    /// A name alone: a `*` is refused.
+    /// A package name alone: a `*` is refused.
     Exact,
+    /// A label's name ([`crate::check_label`]), each once.
+    Label,
 }
 
 impl Field {
@@ -129,6 +131,13 @@ impl Field {
     pub fn patterns(name: &'static str, help: &'static str) -> Field {
         Field {
             pattern: Some(Pattern::Prefix),
+            ..Field::list(name, help)
+        }
+    }
+    /// A list of label names, each once ([`Pattern::Label`]).
+    pub fn labels(name: &'static str, help: &'static str) -> Field {
+        Field {
+            pattern: Some(Pattern::Label),
             ..Field::list(name, help)
         }
     }
@@ -271,10 +280,24 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
             "Versions younger than this many days are kept too.",
         )
         .at_most(DAYS),
+        Field::labels(
+            "label_path",
+            "Labels a version goes through, in order (dev,staging,prod): each after the first names only the version of the one before it, and only the first may be rolling. Empty: labels go anywhere.",
+        ),
+        Field::bool(
+            "label_note_required",
+            false,
+            "A label is set only with a note (why it moves).",
+        ),
     ];
     if !kind.versioned() {
-        // Mirrors and groups have no versions to keep.
-        v.retain(|f| !matches!(f.name, "keep_versions" | "keep_days"));
+        // Mirrors and groups have no versions to keep or label.
+        v.retain(|f| {
+            !matches!(
+                f.name,
+                "keep_versions" | "keep_days" | "label_path" | "label_note_required"
+            )
+        });
     }
     if kind == crate::Kind::Proxy {
         // What it is a proxy of comes first.
@@ -420,13 +443,28 @@ pub fn read(fields: &[Field], v: &Value) -> Result<(Value, Addresses)> {
 /// Checks the items of list field `f`'s value `v`, package names, as
 /// `p` says they may be.
 fn check_patterns(f: &Field, p: Pattern, v: &Value) -> Result<()> {
-    for item in v.as_array().into_iter().flatten().filter_map(Value::as_str) {
+    let items: Vec<&str> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    for (i, &item) in items.iter().enumerate() {
         let bad = |why: &str| {
             Err(Error::Invalid(format!(
                 "setting {}: {item:?}: {why}",
                 f.name
             )))
         };
+        if p == Pattern::Label {
+            if let Err(e) = crate::check_label(item) {
+                return Err(Error::Invalid(format!("setting {}: {e}", f.name)));
+            }
+            if items[..i].contains(&item) {
+                return bad("a label is named once");
+            }
+            continue;
+        }
         if item.is_empty() || item.contains(char::is_whitespace) {
             return bad("a name has no blanks");
         }
@@ -435,6 +473,7 @@ fn check_patterns(f: &Field, p: Pattern, v: &Value) -> Result<()> {
             (Pattern::Prefix, Some(i)) if i + 1 == item.len() => {}
             (Pattern::Prefix, Some(_)) => return bad("a * only at the end, after a prefix"),
             (Pattern::Exact, Some(_)) => return bad("exact names only, no *"),
+            (Pattern::Label, _) => unreachable!("checked above"),
         }
     }
     Ok(())

@@ -952,6 +952,18 @@ fn openapi_describes_what_the_api_sends() {
     let v = a.get("/api/v1/repos/fh/history?path=m/x.txt");
     assert_eq!(len(&v["versions"]), 2, "{v}");
     assert_eq!(v["versions"][0]["current"], true, "{v}");
+    // Where a file appeared, by its sha256.
+    let two: String = {
+        use sha2::Digest as _;
+        let d = sha2::Sha256::digest(b"two");
+        d.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let v = a.get(&format!("/api/v1/blobs/{two}"));
+    assert_eq!(
+        (&v["seen"][0]["repo"], &v["seen"][0]["path"]),
+        (&json!("fh"), &json!("m/x.txt")),
+        "{v}"
+    );
     let v = a.ok(
         "delete",
         "/api/v1/repos/fh/history?path=m/x.txt&version=1",

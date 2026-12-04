@@ -13,9 +13,10 @@
 //! webhook deliveries, publish tokens, proxies' upstream secrets (given
 //! again after an import), versions before the current one and the
 //! labels on them (a protected one only when asked: the export is
-//! refused otherwise), the OIDC tokens exchanged, login locks, the
-//! server's own markers; tokens, downloads and the audit log only when
-//! asked.
+//! refused otherwise), the paths that held each blob (an import holds
+//! those of the tree it takes in), the OIDC tokens exchanged, login
+//! locks, the server's own markers; tokens, downloads and the audit log
+//! only when asked.
 //! A mirror's received tree stays where it is: a repository of the same
 //! name on the same storage serves it again.
 //!
@@ -35,12 +36,14 @@
 //! keys/ rsa/                the signing keys' files, as in the data directory
 //! storages.json             [{name, path}]
 //! repos/<name>/repo.json    format, kind, storage, settings, created,
-//!                           its upstream generation, current version,
-//!                           its labels (protected or not), the origins
-//!                           and kinds of its upstream secrets (not
-//!                           their values), the highest version numbers
-//!                           given at paths whose newest file version
-//!                           was deleted (history_seq: path, seq)
+//!                           its upstream generation, current version
+//!                           (where it came from: origin; what its
+//!                           checks found: checks), its labels
+//!                           (protected or not, pinned or rolling), the
+//!                           origins and kinds of its upstream secrets
+//!                           (not their values), the highest version
+//!                           numbers given at paths whose newest file
+//!                           version was deleted (history_seq: path, seq)
 //! repos/<name>/tree.jsonl   a line per entry of the current state tree
 //! repos/<name>/cache.jsonl  a proxy's cache, a line per row (with the
 //!                           fetch it came from: seq, gen)
@@ -337,6 +340,9 @@ pub const CARRIED: &[&str] = &[
     "file_history_seq",
 ];
 pub const LEFT_OUT: &[&str] = &[
+    // The paths that held each blob name versions a dump does not
+    // hold: the import's commit of the current tree writes its own.
+    "seen",
     "schema",
     "sessions",
     "jobs",
@@ -620,15 +626,21 @@ pub fn export(
             None => None,
             Some(id) => c
                 .query_row(
-                    "SELECT seq, root, created, actor, summary FROM versions WHERE id = ?1",
+                    "SELECT seq, root, created, actor, summary, origin, checks
+                     FROM versions WHERE id = ?1",
                     [id],
                     |x| {
+                        let json = |s: Option<String>| {
+                            s.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        };
                         Ok((
                             x.get::<_, i64>(0)?,
                             x.get::<_, Digest>(1)?,
                             x.get::<_, i64>(2)?,
                             x.get::<_, String>(3)?,
                             x.get::<_, String>(4)?,
+                            json(x.get(5)?).unwrap_or(Value::Null),
+                            json(x.get(6)?).unwrap_or(Value::Null),
                         ))
                     },
                 )
@@ -637,7 +649,8 @@ pub fn export(
         let mut labels = Vec::new();
         {
             let mut st = c.prepare(
-                "SELECT l.name, l.note, l.created, l.actor, v.seq, l.version IS ?2, l.protected
+                "SELECT l.name, l.note, l.created, l.actor, v.seq, l.version IS ?2, l.protected,
+                        l.kind
                  FROM labels l JOIN versions v ON v.id = l.version
                  WHERE l.repo = ?1 ORDER BY l.name",
             )?;
@@ -651,6 +664,7 @@ pub fn export(
                         "created": x.get::<_, i64>(2)?,
                         "actor": x.get::<_, String>(3)?,
                         "protected": x.get::<_, bool>(6)?,
+                        "kind": x.get::<_, String>(7)?,
                     }));
                 } else {
                     let protected = if x.get::<_, bool>(6)? {
@@ -693,13 +707,15 @@ pub fn export(
         )?;
         let cur = current
             .as_ref()
-            .map(|(seq, root, created, actor, summary)| {
+            .map(|(seq, root, created, actor, summary, origin, checks)| {
                 json!({
                     "seq": seq,
                     "root": root,
                     "created": created,
                     "actor": actor,
                     "summary": summary,
+                    "origin": origin,
+                    "checks": checks,
                 })
             });
         write_json(
@@ -1110,6 +1126,18 @@ pub(super) mod tests {
         app.engine
             .label("tree", "now", None, "the newest", false, "test")
             .unwrap();
+        // A rolling label, and what the checks of the current version
+        // found.
+        let rolling = pkgpod_engine::LabelSet {
+            kind: pkgpod_engine::LabelKind::Rolling,
+            ..Default::default()
+        };
+        app.engine
+            .set_label("tree", "edge", &rolling, "test")
+            .unwrap();
+        app.engine
+            .set_checks("tree", 4, &json!({"deps": "ok"}))
+            .unwrap();
 
         // A proxy's cache: a file and a miss.
         let n = pkgpod_engine::NewRepo {
@@ -1291,9 +1319,14 @@ pub(super) mod tests {
         assert_eq!(r["versions"], 4);
         assert_eq!(r["current"]["seq"], 4);
         assert_eq!(r["current"]["summary"], "put gone.txt");
+        assert_eq!(r["current"]["origin"], json!({"kind": "change"}));
+        assert_eq!(r["current"]["checks"], json!({"deps": "ok"}));
         assert_eq!(
             r["labels"],
-            json!([{"name": "now", "note": "the newest", "created": r["labels"][0]["created"], "actor": "test", "protected": false}])
+            json!([
+                {"name": "edge", "note": "", "created": r["labels"][0]["created"], "actor": "test", "protected": false, "kind": "rolling"},
+                {"name": "now", "note": "the newest", "created": r["labels"][1]["created"], "actor": "test", "protected": false, "kind": "pinned"},
+            ])
         );
         assert!(
             rep.warnings.iter().any(|w| w.contains("label old")),
@@ -1406,7 +1439,8 @@ pub(super) mod tests {
             rep.warnings
         );
         let r = json_file(&to.join("repos/tree/repo.json"));
-        assert_eq!(r["labels"].as_array().unwrap().len(), 1, "{r}");
+        // Those on the current version: now, edge.
+        assert_eq!(r["labels"].as_array().unwrap().len(), 2, "{r}");
     }
 
     /// A dump with links shares the store's files; it never falls back
