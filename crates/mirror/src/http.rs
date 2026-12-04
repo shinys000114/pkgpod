@@ -18,7 +18,8 @@ use serde::Serialize;
 use crate::cache::HashCache;
 use crate::fetch::{FetchError, Http, PART, join_url, sha256_file};
 use crate::release::{
-    PoolFile, Release, VARIANTS, decompress, packages_files, parseable, sources_files, variant_path,
+    Entry, ListedIndexes, PoolFile, Release, VARIANTS, decompress, diff_downloads, packages_files,
+    parseable, sources_files, variant_path,
 };
 use crate::{Error, retry_fs, safe_rel};
 
@@ -39,8 +40,11 @@ pub struct HttpMirror {
     /// With `sources`: a component whose Release lists no Sources is
     /// taken without (an import of what is there), rather than failed.
     pub sources_if_listed: bool,
-    /// Further index files to keep, as globs on paths relative to
-    /// `dists/<dist>/` (e.g. `*/i18n/*`, `Contents-*`).
+    /// Which index files of the Release are kept besides the package
+    /// lists.
+    pub indexes: Indexes,
+    /// Further files of the Release to keep, as globs on paths relative
+    /// to `dists/<dist>/` (e.g. `Contents-*` of every architecture).
     pub extras: Vec<String>,
     /// Trusted upstream keys; `None` mirrors without checking signatures.
     pub keyring: Option<Keyring>,
@@ -84,6 +88,7 @@ impl HttpMirror {
             udebs: false,
             sources: false,
             sources_if_listed: false,
+            indexes: Indexes::Packages,
             extras: vec![],
             keyring: None,
             ignore_missing: BTreeSet::new(),
@@ -94,6 +99,30 @@ impl HttpMirror {
             max_delete: 10_000,
             allow_older: false,
         })
+    }
+}
+
+/// Which of the files a dist's Release lists a mirror keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Indexes {
+    /// Every file it lists for the components and architectures chosen
+    /// ([`ListedIndexes`]): translations, Contents, dep11, cnf, pdiffs
+    /// (with the patches their Index lists), component Release files;
+    /// the debian-installer ones with `udebs`, the source ones with
+    /// `sources`.
+    All,
+    /// The package lists alone (Packages, Sources, their component
+    /// Release).
+    Packages,
+}
+
+impl Indexes {
+    pub fn parse(s: &str) -> Result<Indexes, Error> {
+        match s {
+            "all" => Ok(Indexes::All),
+            "packages" => Ok(Indexes::Packages),
+            _ => Err(Error::Config(format!("indexes {s:?}: all or packages"))),
+        }
     }
 }
 
@@ -280,7 +309,7 @@ fn run(
         let mut restarts = 0;
         loop {
             let _ = fs::remove_dir_all(&staging);
-            match stage_dist(m, ctx, dist, &staging) {
+            match stage_dist(m, ctx, cache, dist, &staging) {
                 Ok(Staging {
                     files,
                     indices,
@@ -583,12 +612,14 @@ pub(crate) fn release_of(
 /// An index group: (directory, base name, required).
 pub(crate) type IndexGroup = (String, &'static str, bool);
 
+/// The components and architectures of a dist chosen, and its index
+/// groups for them.
+pub(crate) type Chosen = (Vec<String>, Vec<String>, Vec<IndexGroup>);
+
 /// Index groups of a dist (directory, base name, required) for the
-/// selected components and architectures, and those architectures.
-pub(crate) fn index_groups(
-    m: &HttpMirror,
-    rel: &Release,
-) -> Result<(Vec<String>, Vec<IndexGroup>), DistErr> {
+/// selected components and architectures, and those components and
+/// architectures.
+pub(crate) fn index_groups(m: &HttpMirror, rel: &Release) -> Result<Chosen, DistErr> {
     let pick = |field: &str, want: &[String], what: &str| -> Result<Vec<String>, DistErr> {
         let listed = rel.list(field);
         if want.is_empty() {
@@ -636,12 +667,18 @@ pub(crate) fn index_groups(
             groups.push((format!("{c}/source"), "Sources", true));
         }
     }
-    Ok((archs, groups))
+    Ok((comps, archs, groups))
 }
 
 /// Fetches Release and the selected indices of `dist` into `staging`;
 /// returns the pool files they reference.
-fn stage_dist(m: &HttpMirror, ctx: &Ctx, dist: &str, staging: &Path) -> Result<Staging, DistErr> {
+fn stage_dist(
+    m: &HttpMirror,
+    ctx: &Ctx,
+    cache: &mut HashCache,
+    dist: &str,
+    staging: &Path,
+) -> Result<Staging, DistErr> {
     let base = join_url(&m.url, &format!("dists/{dist}")) + "/";
     let (rel, raw) = release_of(m, ctx, &base)?;
     let current = ctx.dest.join("dists").join(dist);
@@ -661,7 +698,7 @@ fn stage_dist(m: &HttpMirror, ctx: &Ctx, dist: &str, staging: &Path) -> Result<S
             date(served)
         )));
     }
-    let (_, groups) = index_groups(m, &rel)?;
+    let (comps, archs, groups) = index_groups(m, &rel)?;
     let mut todo: BTreeSet<String> = BTreeSet::new();
     for (dir, base_name, _) in &groups {
         for ext in VARIANTS {
@@ -674,6 +711,10 @@ fn stage_dist(m: &HttpMirror, ctx: &Ctx, dist: &str, staging: &Path) -> Result<S
         if rel.files.contains_key(&r) {
             todo.insert(r);
         }
+    }
+    if m.indexes == Indexes::All {
+        let all = ListedIndexes::new(&rel, &comps, &archs, m.udebs, m.sources);
+        todo.extend(rel.files.keys().filter(|p| all.wants(p)).cloned());
     }
     let patterns: Vec<glob::Pattern> = m
         .extras
@@ -689,9 +730,8 @@ fn stage_dist(m: &HttpMirror, ctx: &Ctx, dist: &str, staging: &Path) -> Result<S
     // Fetch them, in parallel; a listed file upstream does not serve is
     // absent. An index the current tree already has with the hash Release
     // lists is linked over instead of fetched again (it is re-hashed, not
-    // trusted).
+    // trusted, but where the hash cache knows it unchanged).
     fs::create_dir_all(staging).map_err(|e| DistErr::Fatal(e.to_string()))?;
-    let by_hash = rel.by_hash();
     let parse: BTreeSet<String> = groups
         .iter()
         .flat_map(|(dir, base_name, _)| {
@@ -701,133 +741,46 @@ fn stage_dist(m: &HttpMirror, ctx: &Ctx, dist: &str, staging: &Path) -> Result<S
                 .map(move |e| variant_path(dir, base_name, e))
         })
         .collect();
-    let items: Vec<&String> = todo.iter().collect();
-    // Directories first, one at a time: creating the same directories from
-    // several threads at once is racy on some FUSE filesystems (mergerfs).
+    let at = IndexFetch {
+        m,
+        ctx,
+        base: &base,
+        dist,
+        current: &current,
+        staging,
+        by_hash: rel.by_hash(),
+        parse: &parse,
+        cache: Mutex::new(cache),
+    };
+    let items: Vec<(String, Entry)> = todo
+        .iter()
+        .map(|p| (p.clone(), rel.files[p].clone()))
+        .collect();
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    for path in &items {
-        let parent = staging
-            .join(path)
-            .parent()
-            .expect("has parent")
-            .to_path_buf();
-        if by_hash {
-            for name in rel.files[*path].by_hash() {
-                let (family, _) = name.rsplit_once('/').expect("by-hash/<family>/<hash>");
-                dirs.insert(parent.join(family));
-            }
-        }
-        dirs.insert(parent);
-    }
-    for d in &dirs {
-        retry_fs(|| fs::create_dir_all(d))
-            .map_err(|e| DistErr::Fatal(format!("{}: {e}", d.display())))?;
-    }
-    let fetched = par_map(
-        &items,
-        m.parallel,
-        |path| -> Result<Option<(Vec<u8>, bool)>, DistErr> {
-            let entry = &rel.files[*path];
-            let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
-            let sep = if dir.is_empty() { "" } else { "/" };
-            let out = staging.join(path);
-            let mkdir = |p: &Path| {
-                retry_fs(|| fs::create_dir_all(p.parent().expect("has parent")))
-                    .map_err(|e| DistErr::Fatal(format!("{}: {e}", p.display())))
-            };
-            let write = |p: &Path, data: &[u8]| {
-                retry_fs(|| fs::write(p, data))
-                    .map_err(|e| DistErr::Fatal(format!("{}: {e}", p.display())))
-            };
-            // Under every hash Release lists and the file was checked by:
-            // apt asks for the strongest.
-            let by_hash_copy = |data_at: &Path| -> Result<(), DistErr> {
-                if by_hash {
-                    for name in entry.by_hash() {
-                        let bh = staging.join(format!("{dir}{sep}{name}"));
-                        mkdir(&bh)?;
-                        if fs::hard_link(data_at, &bh).is_err() {
-                            fs::copy(data_at, &bh)
-                                .map_err(|e| DistErr::Fatal(format!("{}: {e}", bh.display())))?;
-                        }
-                    }
-                }
-                Ok(())
-            };
-            let local = current.join(path);
-            if fs::metadata(&local).is_ok_and(|m| m.len() == entry.size)
-                && let Ok(data) = fs::read(&local)
-                && entry.matches(&data)
-            {
-                mkdir(&out)?;
-                // Link big files (no second copy); small ones are just
-                // written: a link saves nothing there, and some FUSE
-                // filesystems do not really link empty files.
-                if data.len() < (1 << 20) || fs::hard_link(&local, &out).is_err() {
-                    write(&out, &data)?;
-                }
-                by_hash_copy(&out)?;
-                return Ok(Some((data, true)));
-            }
-            let mut urls = vec![];
-            if by_hash {
-                urls.push(join_url(
-                    &base,
-                    &format!("{dir}{sep}by-hash/SHA256/{}", entry.sha256),
-                ));
-            }
-            urls.push(join_url(&base, path));
-            let mut data = None;
-            for url in &urls {
-                match ctx.http.get_retry(url, m.retries, ctx.cancel) {
-                    Ok(b) => {
-                        data = Some(b);
-                        break;
-                    }
-                    Err(FetchError::Missing(_)) => continue,
-                    Err(e) => return Err(fe(path, e)),
-                }
-            }
-            let Some(data) = data else { return Ok(None) };
-            if !entry.matches(&data) {
-                return Err(DistErr::Changed(format!("{path} does not match Release")));
-            }
-            mkdir(&out)?;
-            write(&out, &data)?;
-            by_hash_copy(&out)?;
-            Ok(Some((data, false)))
-        },
-    );
     let mut got: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut reused = 0;
-    let mut first_err = None;
-    for (path, r) in items.iter().zip(fetched) {
-        match r {
-            Ok(Some((data, was_reused))) => {
-                reused += usize::from(was_reused);
-                if parse.contains(*path) {
-                    got.insert((*path).clone(), data);
-                } else {
-                    got.insert((*path).clone(), Vec::new());
-                }
-            }
-            Ok(None) => {}
-            // Interrupted wins, then a change upstream (restart), then the rest.
-            Err(e) => {
-                let rank = |e: &DistErr| match e {
-                    DistErr::Interrupted => 0,
-                    DistErr::Changed(_) => 1,
-                    DistErr::Fatal(_) => 2,
-                };
-                if first_err.as_ref().is_none_or(|f| rank(&e) < rank(f)) {
-                    first_err = Some(e);
-                }
-            }
-        }
+    let mut reused = at.fetch(&items, &mut dirs, &mut got)?;
+    // The patches each pdiff Index lists, beside it: apt asks for them
+    // before the whole index.
+    let mut patches: Vec<(String, Entry)> = Vec::new();
+    for (path, _) in items.iter().filter(|(p, _)| got.contains_key(p)) {
+        let Some(dir) = path.strip_suffix("/Index").filter(|d| d.ends_with(".diff")) else {
+            continue;
+        };
+        let text = fs::read_to_string(staging.join(path))
+            .map_err(|e| DistErr::Fatal(format!("{path}: {e}")))?;
+        let listed = diff_downloads(&text).map_err(|e| DistErr::Fatal(format!("{path}: {e}")))?;
+        patches.extend(listed.into_iter().map(|(name, size, sha256)| {
+            let entry = Entry {
+                size,
+                sha256,
+                sha512: None,
+            };
+            (format!("{dir}/{name}"), entry)
+        }));
     }
-    if let Some(e) = first_err {
-        return Err(e);
-    }
+    // Those the Release lists as well came with it.
+    patches.retain(|(p, _)| !todo.contains(p));
+    reused += at.fetch(&patches, &mut dirs, &mut got)?;
 
     // Parse the best variant of every group.
     let mut files: BTreeMap<String, PoolFile> = BTreeMap::new();
@@ -877,7 +830,9 @@ fn stage_dist(m: &HttpMirror, ctx: &Ctx, dist: &str, staging: &Path) -> Result<S
     // The same indices again (every run stages the dist anew) keep all
     // there is: the previous generation is not dropped by a sync that
     // brought nothing new.
-    if by_hash && let Some(old) = &served {
+    if at.by_hash
+        && let Some(old) = &served
+    {
         let mut kept: Vec<PathBuf> = old
             .files
             .iter()
@@ -936,6 +891,222 @@ fn served_release(dir: &Path) -> Option<Release> {
         Err(_) => inrelease_text_unverified(&fs::read(dir.join("InRelease")).ok()?).ok()?,
     };
     Release::parse(&text).ok()
+}
+
+/// Where a dist's index files are fetched to, and how.
+struct IndexFetch<'a> {
+    m: &'a HttpMirror,
+    ctx: &'a Ctx<'a>,
+    /// The dist's URL.
+    base: &'a str,
+    dist: &'a str,
+    /// The dist as it is served now.
+    current: &'a Path,
+    staging: &'a Path,
+    by_hash: bool,
+    /// The package lists, read for their pool files (kept in memory);
+    /// the other files are streamed to the disk.
+    parse: &'a BTreeSet<String>,
+    cache: Mutex<&'a mut HashCache>,
+}
+
+impl IndexFetch<'_> {
+    /// Fetches `items` (paths under the dist and what they must be) into
+    /// the staging directory, in parallel, its directories added to
+    /// `dirs`; those upstream serves go into `got`, the package lists
+    /// with their bytes. Returns how many were taken over from the
+    /// current tree.
+    fn fetch(
+        &self,
+        items: &[(String, Entry)],
+        dirs: &mut BTreeSet<PathBuf>,
+        got: &mut BTreeMap<String, Vec<u8>>,
+    ) -> Result<usize, DistErr> {
+        // Directories first, one at a time: creating the same directories
+        // from several threads at once is racy on some FUSE filesystems
+        // (mergerfs).
+        let mut new: BTreeSet<PathBuf> = BTreeSet::new();
+        for (path, entry) in items {
+            let parent = self
+                .staging
+                .join(path)
+                .parent()
+                .expect("has parent")
+                .to_path_buf();
+            if self.by_hash {
+                for name in entry.by_hash() {
+                    let (family, _) = name.rsplit_once('/').expect("by-hash/<family>/<hash>");
+                    new.insert(parent.join(family));
+                }
+            }
+            new.insert(parent);
+        }
+        for d in new.difference(dirs) {
+            retry_fs(|| fs::create_dir_all(d))
+                .map_err(|e| DistErr::Fatal(format!("{}: {e}", d.display())))?;
+        }
+        dirs.extend(new);
+        let fetched = par_map(items, self.m.parallel, |(path, entry)| {
+            self.one(path, entry)
+        });
+        let mut reused = 0;
+        let mut first_err = None;
+        for ((path, _), r) in items.iter().zip(fetched) {
+            match r {
+                Ok(Some((data, was_reused))) => {
+                    reused += usize::from(was_reused);
+                    got.insert(path.clone(), data);
+                }
+                Ok(None) => {}
+                // Interrupted wins, then a change upstream (restart), then the rest.
+                Err(e) => {
+                    let rank = |e: &DistErr| match e {
+                        DistErr::Interrupted => 0,
+                        DistErr::Changed(_) => 1,
+                        DistErr::Fatal(_) => 2,
+                    };
+                    if first_err.as_ref().is_none_or(|f| rank(&e) < rank(f)) {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(reused),
+        }
+    }
+
+    /// One index file into the staging directory: its bytes (a package
+    /// list's; none of another) and whether it was taken over from the
+    /// current tree, or `None` when upstream does not serve it.
+    fn one(&self, path: &str, entry: &Entry) -> Result<Option<(Vec<u8>, bool)>, DistErr> {
+        let (m, ctx, staging) = (self.m, self.ctx, self.staging);
+        let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+        let sep = if dir.is_empty() { "" } else { "/" };
+        let out = staging.join(path);
+        let at = |p: &Path, e: std::io::Error| DistErr::Fatal(format!("{}: {e}", p.display()));
+        let mkdir = |p: &Path| {
+            retry_fs(|| fs::create_dir_all(p.parent().expect("has parent"))).map_err(|e| at(p, e))
+        };
+        let write = |p: &Path, data: &[u8]| retry_fs(|| fs::write(p, data)).map_err(|e| at(p, e));
+        let checked = |r: Result<bool, Error>| match r {
+            Ok(ok) => Ok(ok),
+            Err(Error::Interrupted) => Err(DistErr::Interrupted),
+            Err(e) => Err(DistErr::Fatal(format!("{path}: {e}"))),
+        };
+        // Under every hash Release lists and the file was checked by:
+        // apt asks for the strongest.
+        let by_hash_copy = |data_at: &Path| -> Result<(), DistErr> {
+            if self.by_hash {
+                for name in entry.by_hash() {
+                    let bh = staging.join(format!("{dir}{sep}{name}"));
+                    mkdir(&bh)?;
+                    if fs::hard_link(data_at, &bh).is_err() {
+                        fs::copy(data_at, &bh).map_err(|e| at(&bh, e))?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        // Link big files (no second copy); small ones are just written: a
+        // link saves nothing there, and some FUSE filesystems do not
+        // really link empty files.
+        let take_over = |local: &Path, data: Option<&[u8]>| -> Result<(), DistErr> {
+            mkdir(&out)?;
+            if entry.size >= (1 << 20) && fs::hard_link(local, &out).is_ok() {
+                return Ok(());
+            }
+            match data {
+                Some(d) => write(&out, d),
+                None => fs::copy(local, &out).map(drop).map_err(|e| at(&out, e)),
+            }
+        };
+        let mut urls = vec![];
+        if self.by_hash {
+            urls.push(join_url(
+                self.base,
+                &format!("{dir}{sep}by-hash/SHA256/{}", entry.sha256),
+            ));
+        }
+        urls.push(join_url(self.base, path));
+        let local = self.current.join(path);
+        let same_size = fs::metadata(&local).is_ok_and(|x| x.len() == entry.size);
+        if self.parse.contains(path) {
+            if same_size
+                && let Ok(data) = fs::read(&local)
+                && entry.matches(&data)
+            {
+                take_over(&local, Some(&data))?;
+                by_hash_copy(&out)?;
+                return Ok(Some((data, true)));
+            }
+            let mut data = None;
+            for url in &urls {
+                match ctx.http.get_retry(url, m.retries, ctx.cancel) {
+                    Ok(b) => {
+                        data = Some(b);
+                        break;
+                    }
+                    Err(FetchError::Missing(_)) => continue,
+                    Err(e) => return Err(fe(path, e)),
+                }
+            }
+            let Some(data) = data else { return Ok(None) };
+            if !entry.matches(&data) {
+                return Err(DistErr::Changed(format!("{path} does not match Release")));
+            }
+            mkdir(&out)?;
+            write(&out, &data)?;
+            by_hash_copy(&out)?;
+            return Ok(Some((data, false)));
+        }
+        // Another index (Contents, dep11 icons may be large): streamed,
+        // and a large one the cache knows unchanged is not read again (a
+        // small one is copied, not linked, so it is new each run).
+        let rel = format!("dists/{}/{path}", self.dist);
+        let cached = entry.size >= (1 << 20);
+        let known = same_size
+            && cached
+            && self.cache.lock().unwrap().get(&rel, &local) == Some(entry.sha256.as_str());
+        if same_size && (known || checked(entry.matches_file(&local, ctx.cancel))?) {
+            if cached && !known {
+                self.cache.lock().unwrap().put(&rel, &local, &entry.sha256);
+            }
+            take_over(&local, None)?;
+            by_hash_copy(&out)?;
+            return Ok(Some((Vec::new(), true)));
+        }
+        mkdir(&out)?;
+        let mut fetched = false;
+        for url in &urls {
+            match ctx
+                .http
+                .download(url, &out, entry.size, &entry.sha256, m.retries, ctx.cancel)
+            {
+                Ok(_) => {
+                    fetched = true;
+                    break;
+                }
+                Err(FetchError::Missing(_)) => continue,
+                // Not the size or hash Release lists.
+                Err(FetchError::Bad(why)) if !why.starts_with("HTTP ") => {
+                    return Err(DistErr::Changed(format!(
+                        "{path} does not match Release ({why})"
+                    )));
+                }
+                Err(e) => return Err(fe(path, e)),
+            }
+        }
+        if !fetched {
+            return Ok(None);
+        }
+        if entry.sha512.is_some() && !checked(entry.matches_file(&out, ctx.cancel))? {
+            return Err(DistErr::Changed(format!("{path} does not match Release")));
+        }
+        by_hash_copy(&out)?;
+        Ok(Some((Vec::new(), false)))
+    }
 }
 
 /// What [`stage_dist`] staged.

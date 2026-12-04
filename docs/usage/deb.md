@@ -113,8 +113,9 @@ Mirror, besides `description`, `urls` and `visibility`:
 | `components` | Components | all | Components; empty: all the Release lists. |
 | `architectures` | Architectures | all | Architectures; empty: all the Release lists. |
 | `sources` | Sources | false | Source packages too. |
-| `udebs` | Installer packages (udebs) | false | debian-installer packages too. |
-| `extras` | Extras | none | Further index files to keep (globs under `dists/<dist>/`, e.g. `*/i18n/*`). |
+| `udebs` | Installer packages (udebs) | false | debian-installer packages too, with their indexes (http). |
+| `indexes` | Indexes | all | Index files kept (http): `all`, every file the Release lists for the components and architectures (translations, Contents, dep11, cnf, pdiffs, component Release files); `packages`, the package lists alone. |
+| `extras` | Extras | none | Further files the Release lists to keep beyond `indexes` (globs under `dists/<dist>/`, e.g. `Contents-*` of every architecture). |
 | `keyring` | Keyring | empty | The upstream's public key(s), armored; the Release signature is checked against them. Empty: not checked. |
 | `resign` | Resign | false | Serve the Release files signed with our key instead of the upstream's (http sources with a keyring). |
 | `key` | Signing key | empty | Signing key when re-signing; empty: the server's default key. |
@@ -367,10 +368,22 @@ in place; it has no versions and takes no uploads.
 
 Over **http(s)**, it follows the Release files of the dists it is
 given, fetching what they list (`components`, `architectures`,
-`sources`, `udebs`, `extras` narrow or widen it). With a `keyring`, the
-Release signature is checked and every file against its index; a sync
-that fails leaves the served tree as it was. Without one, the job's log
-says the signature is not checked. Each index is checked against its
+`sources`, `udebs`, `indexes`, `extras` narrow or widen it). With
+`indexes=all` (the default) every index file the Release lists for
+the components and architectures chosen comes: the package lists and
+the component Release files, translations (`i18n/`), Contents
+(per component, and at the dist's root as Ubuntu has them), AppStream
+data (`dep11/`), command-not-found data (`cnf/`), and pdiffs (each
+`*.diff/Index` with the patches it lists for download, so apt updates
+by patch); those of an architecture not chosen do not, nor the
+debian-installer ones without `udebs` or the source ones without
+`sources`. `indexes=packages` keeps the package lists alone, and
+`extras` adds files the Release lists that `indexes` leaves out (by
+glob). A large index the current tree already has is linked over and,
+while the hash cache knows it unchanged, not read again. With a
+`keyring`, the Release signature is checked and every file against its
+index; a sync that fails leaves the served tree as it was. Without one,
+the job's log says the signature is not checked. Each index is checked against its
 Release's SHA256 and, when given, SHA512 and served under `by-hash/` by
 each, as apt asks by the strongest; a Release whose SHA512 table is
 malformed or gives a file another size than its SHA256 one, or whose
@@ -392,8 +405,8 @@ Over **rsync** (`rsync://host/module/`, or `host::module`), the whole
 tree is copied verbatim in two passes, as Debian mirrors do (pool files
 first, then the indexes, then deletions), with the `rsync` program on
 the server. What narrows an http mirror (`dists`, `components`,
-`architectures`, `sources`, `udebs`, `extras`) does not apply, nor do
-`keyring` and `resign`: the tree is not checked against a signature.
+`architectures`, `sources`, `udebs`, `indexes`, `extras`) does not
+apply, nor do `keyring` and `resign`: the tree is not checked against a signature.
 `prune`, `max_delete` and `bwlimit` do. The first pass takes nothing
 under `dists/` but by-hash files: every other index there comes with
 the Release that names it.
@@ -423,6 +436,34 @@ serves them again, and a change of key is followed without a sync.
 ```sh
 pkgpod repo set debian resign=true key=main
 ```
+
+### The Debian installer
+
+The installer (a netboot or netinst image installing from the mirror)
+needs `udebs=true`: the installer's packages and their
+`debian-installer/binary-<arch>/` indexes, with the component Release
+files and, of the `installer-<arch>/` directories, the checksum lists
+the Release names (`indexes=all`, the default). The installer images
+themselves are not in the Release and do not come. Point the installer
+at the mirror by its host and directory (`/<mirror>`), asked during the
+install or preseeded:
+
+```sh
+pkgpod repo set debian udebs=true indexes=all
+pkgpod sync debian --wait
+# preseed: d-i mirror/country string manual
+#          d-i mirror/http/hostname string pkg.example.org
+#          d-i mirror/http/directory string /debian
+```
+
+The installer checks the dist's Release signature with the keyring
+built into it (the upstream's archive keys), not one of the system it
+installs. A verbatim mirror (`resign` off) is trusted as the upstream
+is. A re-signed mirror is signed with our key, which the installer does
+not know: rebuild its initrd with the mirror's `key.asc` added to that
+keyring, or install from a verbatim mirror of the same upstream. The
+installed system's apt then needs the re-signed mirror's `key.asc`, as
+any client of it does ([Clients of a mirror](#clients-of-a-mirror)).
 
 ### Files gone upstream
 

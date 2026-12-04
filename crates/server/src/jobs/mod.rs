@@ -1611,6 +1611,8 @@ fn sync(
     m.architectures = list_of(r, "architectures");
     m.sources = r.setting_bool("sources");
     m.udebs = r.setting_bool("udebs");
+    m.indexes =
+        pkgpod_mirror::http::Indexes::parse(r.setting_str("indexes")).map_err(|e| e.to_string())?;
     m.extras = list_of(r, "extras");
     m.prune = r.setting_bool("prune");
     m.max_delete = int_of(r, "max_delete", 10_000).max(0) as usize;

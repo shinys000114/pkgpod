@@ -3,7 +3,10 @@
 //! Upstream `Release` files: fields and the SHA256 and SHA512 tables,
 //! which index files a selection needs, and reading package lists.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pkgpod_deb::control::{Paragraph, parse_paragraph, parse_paragraphs};
 use sha2::Digest as _;
@@ -27,6 +30,36 @@ impl Entry {
         data.len() as u64 == self.size
             && sha256_hex(data) == self.sha256
             && self.sha512.as_ref().is_none_or(|h| sha512_hex(data) == *h)
+    }
+
+    /// [`Entry::matches`] for the file at `path`, read as a stream (an
+    /// index may be large: Contents, dep11 icons), `cancel` checked as
+    /// it reads.
+    pub fn matches_file(&self, path: &Path, cancel: &AtomicBool) -> Result<bool, Error> {
+        if std::fs::metadata(path)?.len() != self.size {
+            return Ok(false);
+        }
+        let mut f = std::fs::File::open(path)?;
+        let (mut h256, mut h512) = (sha2::Sha256::new(), sha2::Sha512::new());
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Interrupted);
+            }
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h256.update(&buf[..n]);
+            if self.sha512.is_some() {
+                h512.update(&buf[..n]);
+            }
+        }
+        Ok(hex(&h256.finalize()) == self.sha256
+            && self
+                .sha512
+                .as_ref()
+                .is_none_or(|h| hex(&h512.finalize()) == *h))
     }
 
     /// Its by-hash names (`by-hash/<family>/<hash>`, relative to its
@@ -106,10 +139,106 @@ impl Release {
 }
 
 fn sha512_hex(data: &[u8]) -> String {
-    sha2::Sha512::digest(data)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect()
+    hex(&sha2::Sha512::digest(data))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Which files a dist's Release lists are its index files for the
+/// components and architectures chosen (`indexes=all`): every file under
+/// a chosen component, and at the dist's root, but one of an
+/// architecture not chosen (`binary-<arch>/`, `installer-<arch>/`, or
+/// `-<arch>` in its name: `Contents-<arch>`, `dep11/Components-<arch>`,
+/// `cnf/Commands-<arch>`), the debian-installer ones without udebs
+/// (`debian-installer/`, `installer-<arch>/`, `Contents-udeb-*`), and
+/// the source ones without sources (`source/`, `Contents-source`).
+/// What is left out is so by name, not by kind: a new kind of index
+/// under a component is taken.
+pub struct ListedIndexes {
+    comps: Vec<String>,
+    /// Architectures the dist has that were not chosen.
+    foreign: BTreeSet<String>,
+    udebs: bool,
+    sources: bool,
+}
+
+impl ListedIndexes {
+    /// For `rel`, the components `comps` and the architectures `archs`
+    /// chosen.
+    pub fn new(
+        rel: &Release,
+        comps: &[String],
+        archs: &[String],
+        udebs: bool,
+        sources: bool,
+    ) -> Self {
+        let mut foreign: BTreeSet<String> = rel.list("Architectures").into_iter().collect();
+        for p in rel.files.keys() {
+            for seg in p.split('/') {
+                if let Some(a) = seg.strip_prefix("binary-") {
+                    foreign.insert(a.to_string());
+                }
+            }
+        }
+        foreign.retain(|a| a != "all" && a != "source" && !archs.contains(a));
+        Self {
+            comps: comps.to_vec(),
+            foreign,
+            udebs,
+            sources,
+        }
+    }
+
+    /// Whether `path` (relative to `dists/<dist>/`) is taken.
+    pub fn wants(&self, path: &str) -> bool {
+        let rest = match self
+            .comps
+            .iter()
+            .find_map(|c| path.strip_prefix(c.as_str())?.strip_prefix('/'))
+        {
+            Some(r) => r,
+            // At the dist's root (Ubuntu's Contents-<arch>), not under
+            // another component.
+            None if !path.contains('/') => path,
+            None => return false,
+        };
+        let (dirs, name) = rest.rsplit_once('/').unwrap_or(("", rest));
+        for seg in dirs.split('/').filter(|s| !s.is_empty()) {
+            let arch = seg
+                .strip_prefix("binary-")
+                .or_else(|| seg.strip_prefix("installer-"));
+            if arch.is_some_and(|a| self.foreign.contains(a))
+                || (seg.starts_with("installer-") || seg == "debian-installer") && !self.udebs
+                || seg == "source" && !self.sources
+            {
+                return false;
+            }
+        }
+        // The name's words before its extensions: Contents-udeb-amd64,
+        // Components-amd64, icons-64x64@2, Translation-en.
+        let stem = name.split('.').next().unwrap_or(name);
+        !stem.split('-').any(|w| {
+            self.foreign.contains(w) || w == "udeb" && !self.udebs || w == "source" && !self.sources
+        })
+    }
+}
+
+/// The patches a pdiff `Index` (`Packages.diff/Index`) lists for
+/// download (`SHA256-Download:`): (file name in its directory, size,
+/// sha256). An Index of the older form, which lists none, gives none.
+pub fn diff_downloads(text: &str) -> Result<Vec<(String, u64, String)>, Error> {
+    let fields = parse_paragraph(text).map_err(|e| Error::Upstream(format!("diff Index: {e}")))?;
+    let table = fields.get("SHA256-Download").unwrap_or("");
+    let out = hash_table("SHA256-Download", table, 64)?;
+    for (name, _, _) in &out {
+        if name.contains('/') || name.starts_with('.') {
+            return Err(Error::Upstream(format!("diff Index: bad name {name:?}")));
+        }
+        safe_rel(name)?;
+    }
+    Ok(out)
 }
 
 /// The lines of a checksum table of Release: (path, size, hash in lower

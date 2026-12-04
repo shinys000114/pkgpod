@@ -903,3 +903,134 @@ fn local_write_errors_stop_the_run() {
     assert!(matches!(res, Err(Error::Io(_))), "{res:?}");
     ok(&e.run(&m));
 }
+
+/// With `indexes` all, a mirror keeps every file the Release lists for
+/// the components and architectures chosen (translations, Contents,
+/// dep11, cnf, pdiffs with the patches their Index lists, by-hash too),
+/// and none of another architecture or component, nor of udebs or
+/// sources when those are off; a second run takes them over unread
+/// from upstream. With packages, the package lists alone.
+#[test]
+fn http_mirror_indexes_all_takes_every_listed_index() {
+    use pkgpod_mirror::fetch::sha256_hex;
+    use pkgpod_mirror::http::Indexes;
+    let Some(e) = Env::new() else { return };
+    let a = e.up.deb("aa", "1.0", "amd64", "a");
+    e.up.publish(
+        "noble",
+        &["amd64", "arm64"],
+        &[("main", vec![a.clone()]), ("extra", vec![])],
+    );
+    let d = e.up.dist_dir("noble");
+    let gz = |t: &str| pkgpod_deb::index::gzip(t.as_bytes()).unwrap();
+    let put = |p: &str, b: &[u8]| {
+        std::fs::create_dir_all(d.join(p).parent().unwrap()).unwrap();
+        std::fs::write(d.join(p), b).unwrap();
+    };
+    // A pdiff: its Index names a patch to download.
+    let patch_name = "T-2026-12-04-0000.00-F-2026-12-03-0000.00.gz";
+    let patch = gz("1a\nPackage: aa\n.\n");
+    let index = format!(
+        "SHA256-Current: {} 10\nSHA256-Download:\n {} {} {patch_name}\n",
+        "0".repeat(64),
+        sha256_hex(&patch),
+        patch.len()
+    );
+    let wanted = [
+        "main/i18n/Translation-en",
+        "main/i18n/Translation-en.diff/Index",
+        "main/Contents-amd64.gz",
+        "main/Contents-all.gz",
+        "main/dep11/Components-amd64.yml.gz",
+        "main/dep11/icons-64x64.tar.gz",
+        "main/cnf/Commands-amd64.xz",
+        "main/binary-amd64/Packages.diff/Index",
+        "Contents-amd64.gz",
+    ];
+    let unwanted = [
+        "main/Contents-arm64.gz",
+        "main/Contents-udeb-amd64.gz",
+        "main/Contents-source.gz",
+        "main/dep11/Components-arm64.yml.gz",
+        "main/cnf/Commands-arm64.xz",
+        "main/binary-arm64/Packages.diff/Index",
+        "main/debian-installer/binary-amd64/Packages",
+        "main/source/Sources",
+        "main/installer-amd64/current/images/SHA256SUMS",
+        "extra/i18n/Translation-en",
+        "Contents-arm64.gz",
+    ];
+    for p in wanted.iter().chain(&unwanted) {
+        if p.ends_with(".diff/Index") {
+            put(p, index.as_bytes());
+        } else if *p == "main/Contents-amd64.gz" {
+            // Large: linked, and known by the hash cache.
+            let big: Vec<u8> = (0..3u32 << 19).map(|i| (i * 7 % 251) as u8).collect();
+            put(p, &big);
+        } else {
+            put(p, &gz(&format!("{p}\n")));
+        }
+    }
+    e.up.resign(
+        "noble",
+        &["amd64", "arm64"],
+        &["main", "extra"],
+        &Resign {
+            by_hash: true,
+            ..Default::default()
+        },
+    );
+    // The patches, which only their Index lists (not by hash upstream).
+    for p in wanted.iter().chain(&unwanted) {
+        if let Some(dir) = p.strip_suffix("/Index") {
+            put(&format!("{dir}/{patch_name}"), &patch);
+        }
+    }
+    let mut m = e.mirror(&["noble"]);
+    m.components = vec!["main".into()];
+    m.architectures = vec!["amd64".into()];
+    m.indexes = Indexes::All;
+    let r = e.run(&m);
+    ok(&r);
+    let patches = [
+        format!("main/i18n/Translation-en.diff/{patch_name}"),
+        format!("main/binary-amd64/Packages.diff/{patch_name}"),
+    ];
+    for p in wanted.iter().map(|p| p.to_string()).chain(patches.clone()) {
+        assert!(e.same(&format!("dists/noble/{p}")), "{p}");
+    }
+    let bh = format!(
+        "main/binary-amd64/Packages.diff/by-hash/SHA256/{}",
+        sha256_hex(&patch)
+    );
+    assert_eq!(read(&e.dest().join("dists/noble").join(bh)), patch);
+    for p in unwanted {
+        assert!(!e.dest().join("dists/noble").join(p).exists(), "{p}");
+    }
+    // Again: every index taken over from the tree, none asked upstream.
+    let asked = |e: &Env| e.srv.requests_for("dists/noble/main/Contents").len();
+    let before = asked(&e);
+    let r = e.run(&m);
+    ok(&r);
+    assert_eq!(r.dists[0].indices_reused, r.dists[0].indices, "{r:#?}");
+    assert_eq!(asked(&e), before);
+    let cache = String::from_utf8(read(&e.out.path().join("state/hashes.tsv"))).unwrap();
+    let known = cache
+        .lines()
+        .any(|l| l.ends_with("\tdists/noble/main/Contents-amd64.gz"));
+    assert!(known, "{cache}");
+    // A file not what Release lists is fetched again, whole.
+    std::fs::write(e.dest().join("dists/noble/main/Contents-amd64.gz"), "bad").unwrap();
+    ok(&e.run(&m));
+    assert!(e.same("dists/noble/main/Contents-amd64.gz"));
+
+    // The package lists alone: the rest goes with the next switch.
+    m.indexes = Indexes::Packages;
+    ok(&e.run(&m));
+    let left = tree(&e.dest().join("dists/noble"));
+    let ok = left.iter().all(|p| {
+        ["InRelease", "Release", "Release.gpg"].contains(&p.as_str())
+            || p.starts_with("main/binary-amd64/") && !p.contains(".diff")
+    });
+    assert!(ok, "{left:#?}");
+}

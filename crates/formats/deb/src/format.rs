@@ -134,10 +134,20 @@ pub fn mirror_settings() -> Vec<Field> {
             "Architectures; empty: all the Release lists.",
         ),
         Field::bool("sources", false, "Source packages too."),
-        Field::bool("udebs", false, "debian-installer packages too."),
+        Field::bool(
+            "udebs",
+            false,
+            "debian-installer packages too, with their indexes (http).",
+        ),
+        Field::choice(
+            "indexes",
+            vec!["all", "packages"],
+            "all",
+            "Index files kept (http): all, every file the Release lists for the components and architectures (translations, Contents, dep11, cnf, pdiffs, component Release files); packages, the package lists alone.",
+        ),
         Field::list(
             "extras",
-            "Further index files to keep (globs under dists/<dist>/, e.g. */i18n/*).",
+            "Further files the Release lists to keep beyond indexes (globs under dists/<dist>/, e.g. Contents-* of every architecture).",
         ),
         Field::long(
             "keyring",
