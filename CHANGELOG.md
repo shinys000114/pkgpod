@@ -51,6 +51,19 @@ scripts see (each is described below):
 - Behind a reverse proxy, set `trusted_proxies`: password logins lock
   for 15 minutes after more than ten failures in a row, by user alone
   where the setting does not say who the client is.
+- A label shaped like a time (`20261101`, `20261101T000000Z`), which an
+  address now reads as a time, is refused, and `admin import` does not
+  take in a repository whose dump has one: rename it before the export.
+- A deb repository's labelled versions are served without `Valid-Until`
+  and signed by its key as it is now, and a hosted one with an address
+  has a `Snapshots:` line in its Release files. An HTTP deb mirror
+  keeps every index file its Release lists (`indexes=all`), so its next
+  sync fetches more; `indexes=packages` is the old behaviour. An rsync
+  deb mirror is checked after its passes and may fail while its
+  upstream changes under it. A deb mirror's trace is in ftpsync's
+  fields.
+- The console's `/` is the Overview; the list of repositories is at
+  `/repos`.
 
 Formats:
 
@@ -89,7 +102,11 @@ Formats:
   Release files read again; while a check fails or they changed, the
   index pass runs again, at most twice, and then the sync fails. An
   HTTP mirror reads each InRelease again after the switch and runs
-  again (at most twice) when it changed. A mirror with an address
+  again (at most twice) when it changed (its `Date:` or the files it
+  lists; another signature of the same Release is no change). An
+  rsync mirror with `prune` off keeps the Release files upstream no
+  longer has, left out of the checks and warned of. A mirror with an
+  address
   writes ftpsync's trace after a sync that went well:
   `project/trace/<host>` (Date, Date-Started, the upstream's Archive
   serial, Creator, Running on host, Upstream-mirror by its host name
@@ -109,16 +126,23 @@ Formats:
   chosen when a hosted repository is made (another layout is refused
   later), puts each package one pool directory further, named by its
   sha256, so a package rebuilt under the same name gets a new address.
-  A change of a hosted repository (a plan, an upload, a promotion)
-  checks the `Depends` and `Pre-Depends` of the packages of the dists
-  it touches against those dists and the ones `deps_from` names (a
-  mirror of Debian, another hosted repository; `repo` or `repo/dist`),
-  as apt does (alternatives, version relations, `Provides`, `:any` and
-  architecture qualifiers and lists): the needs it leaves unmet that
-  were met before are warnings of its plan and its upload's answer,
-  refuse it with `deps_check=block` (`off` checks nothing), and what
-  was found is kept with the version (`checks.deps` in the versions
-  API).
+  A change of a hosted repository (a plan, an upload, a promotion, a
+  hotfix, an import, a rollback, a cleanup) checks the `Depends` and
+  `Pre-Depends` of the packages of the dists it touches against those
+  dists and the ones `deps_from` names (a mirror of Debian, another
+  hosted repository; `repo` or `repo/dist`), as apt does (alternatives,
+  version relations, `Provides`, `:any` and architecture qualifiers and
+  lists). A need it adds, unmet now where no package of that name and
+  architecture had it unmet before, is a warning of its plan and its
+  upload's answer (20 named, the rest counted) and refuses it with
+  `deps_check=block` (`off` checks nothing), but not an import, a
+  rollback or a cleanup, nor a change while a `deps_from` dist could not
+  be read or its maker may not read one. What was found is kept with the
+  version (`checks.deps` in the versions API: each dist's packages, how
+  many needs nothing meets and the first 20). A `deps_from` repository
+  is shown, and read by a check, only for who may read it: to others the
+  settings and the checks count it (`hidden`), and a change they make is
+  checked without it.
   A `.deb`'s files are read from its data.tar as it is uploaded and kept
   beside it in the store (not in the tree); each dist publishes
   `<component>/Contents-<arch>.gz` of them, listed in its Release, for
@@ -271,7 +295,8 @@ label set; a label shaped like a time, `20261101` or
 `20261101T000000Z`, is refused), each version with where it came from
 (`origin`: an upload, a change, a cleanup, a rollback to which
 version, a promotion from which repository and version, a republish,
-an import; in `pkgpod versions` and the versions API), where and when
+an import, a hotfix, a mirror's sync; in `pkgpod versions` and the
+versions API), where and when
 a file appeared (`GET /api/v1/blobs/<sha256>`, `pkgpod blob`: every
 path of the repositories you may read that held it, from which
 version, and the versions kept that hold it), hotfixes on a label
@@ -289,9 +314,9 @@ imports, as far as the caller reads), diffs by path or by package
 one side has and the other not), a version exported as one tar to
 serve with any web server where pkgpod is not (`pkgpod export
 REPO@LABEL -o x.tar`, `GET /api/v1/repos/<repo>/export?version=`, read:
-the tree its snapshot address serves, deb's Release files without
-`Valid-Until` signed by the key as it is now and `key.asc`, and
-`toc.json` first, each file's path, size and sha256), a repository's
+the tree its snapshot address serves, deb's Release files and
+`key.asc` as made there, and `toc.json` first, each file's path, size
+and sha256), a repository's
 signed state (`/.well-known/pkgpod/state/<repo>`, `GET
 /api/v1/repos/<repo>/state`: the version each label names and the
 current one, under a serial that grows with each change, valid a day,
@@ -311,7 +336,13 @@ the `pkgpod` command.
 Host pages: a host's root that no repository has lists the
 repositories there that the reader may read, how each stands and how to
 use it, under a title and Markdown a server admin gives it (`pkgpod
-host`, the console's Server page).
+host`, the console's Server page); its mirrors first, in a table of how
+each stands as `mirrors.json` has it, with links to that and to a deb
+mirror's traces. A hosted repository's own address shows its page to
+whoever may read it: what it is, how to use it (nothing of publishing,
+and for a public one nothing that asks for a token), its key, a deb
+repository's dists and what their Release files say, its packages 200
+at a time (by dist for deb), then its files.
 
 Trusted publishing: a CI job (GitHub Actions, or any OIDC issuer)
 logs in with its OIDC token, as a trust rule allows, for a token that
@@ -344,9 +375,10 @@ hands out the `pkgpod` command (`/cli/pkgpod`, `/cli/install.sh`, `GET
 workflow.
 
 Webhooks: new versions, labels and ended jobs (or only failed ones),
-and a proxy's source (its upstream or a fallback) that begins to fail
-or answers again (`upstream`: a `failing` an hour at most for each
-proxy, a `recovered` after each one sent), sent as JSON, a GitHub
+a proxy's source (its upstream or a fallback) that begins to fail or
+answers again (`upstream`: a `failing` an hour at most for each proxy,
+a `recovered` after each one sent), and a mirror that falls behind its
+upstream and catches up (`mirror-lag`, below), sent as JSON, a GitHub
 `repository_dispatch`, a Slack line, or a body of the hook's own
 (`template`: `{{event}}`, `{{repo}}`, `{{version}}`, `{{summary}}`,
 `{{actor}}`, `{{time}}`, `{{url}}` filled in, escaped where its
@@ -622,16 +654,39 @@ nosniff` and `Referrer-Policy: same-origin`, its pages also
 `__Host-pkgpod_session`, `Secure`, which no other host or plain http
 page can set in its place.
 
+Every console page has a side menu (a drawer on a narrow screen), a
+search box and what needs its viewer (a mirror whose sync failed, a
+token ending within a week; for server admins a disk past its warning,
+a storage offline, a failed collection, scrub or audit check, a
+failing webhook). Its first page is the Overview: quick links, today
+in one sentence, what needs you, the mirrors, the disks and the week's
+new versions; the repositories are listed at `/repos`, by kind, each
+with its status. Search finds a file by its sha256, as `pkgpod blob`.
+Mirrors (`/mirrors`) shows how each mirror stands, as a host's page.
+A package has a page (`/r/<repo>/p/<name>`): how to install it, its
+files and the versions that brought them, for deb what it depends on
+and what depends on it, and where it came from. The Versions tab, of
+mirrors that keep their syncs too, has the labels in a band (pinned or
+rolling, `label_path`'s first), the versions with their lineage, a
+hotfix marked not current, and one version in detail: how it was made
+and where that came from, its addresses, what it changed by package,
+its dependency check, Export and Label. How to use gives a deb
+repository's commands in ways to pick (step by step, one deb822 file,
+pinned to a snapshot by a time or a label) and the signing key's
+fingerprints; Server, Signing keys shows a running rotation, with
+Cancel rotation.
+
 Signing keys are kept by pkgpod itself: OpenPGP keys are generated
 (Ed25519) or imported (`pkgpod key import`, as `gpg
 --export-secret-keys --armor` writes them, with their passphrase) and
 kept in `<data_dir>/keys`; signing (InRelease, Release.gpg,
 repomd.xml.asc, pacman signatures) and checking upstream signatures run
 in process, without gpg. `pkgpod key rotate NAME --to NEW [--days 30]`
-rotates a key: meanwhile deb Release files (hosted and re-signed
-mirrors) and terraform providers' sums are signed by both keys (the
-registry lists both), every `key.asc` holds both and a hosted Release
-names both in `Signed-By:`; rpm and arch repositories stay signed by
+rotates a key: meanwhile deb Release files (hosted, at snapshot
+addresses too, and re-signed mirrors), terraform providers' sums (the
+registry lists both keys) and repositories' signed state are signed by
+both keys, every `key.asc` holds both and a deb Release names both in
+`Signed-By:`; rpm and arch repositories stay signed by
 the old key, their clients importing `key.asc` again meanwhile (`key
 list` says so); after the days the new key signs alone, as the default
 and the repositories' key where the old one was. A key in a rotation
@@ -759,10 +814,7 @@ Operations:
   the upstream's `Signed-By`, with which apt would refuse the next. A
   sync is exported as a hosted version is (`pkgpod export
   mirror@label`): its links as symbolic links, and a re-signed one's
-  Release files and `key.asc` as its snapshot address makes them. A
-  group pins such a mirror at a label (`members=isos@release-12`) as it
-  pins a hosted member: it reads that sync, files and listings, from
-  the store while the tree moves on, and the label stays while pinned.
+  Release files and `key.asc` as its snapshot address makes them.
   `pkgpod diff --packages` compares a deb mirror's syncs by the
   Packages and Sources each holds, of the components a change touched.
 - Jobs: syncs, imports and the server's republishes, one at a time per
@@ -965,12 +1017,14 @@ Operations:
   the caller's own rights on it, and takes no name new to it that the
   group has from another member unless the group reserves or releases
   it (npm 403, cargo 409, PyPI 400, Maven and Go 409). Without one,
-  publishing goes to a member. A hosted member listed `name@label` is
-  pinned at that label (not in OCI groups): the group reads it as of
-  the version the label names and follows the label where it moves;
-  the label must be there, the member is no deploy member, and the
-  label is not removed while a group pins it (409, naming the groups
-  the caller may read and counting the others).
+  publishing goes to a member. A hosted member, or a mirror that keeps
+  its syncs as versions, listed `name@label` is pinned at that label
+  (not in OCI groups): the group reads it as of the version the label
+  names (a mirror's sync from the store while its tree moves on) and
+  follows the label where it moves; the label must be there, the
+  member is no deploy member, and the label is not removed while a
+  group pins it (409, naming the groups the caller may read and
+  counting the others).
 - Proxy repositories (`-k proxy -s upstream=<registry>`): a registry's
   files fetched when asked for and kept (garbage collection keeps them),
   its metadata asked for again after `metadata_minutes` and served as it
