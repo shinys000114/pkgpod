@@ -785,8 +785,9 @@ it (a deb repository's in ways to pick: step by step, one deb822 file,
 pinned to a snapshot, the version current now by its time), with the
 signing key's fingerprint and `key.asc`, a deb repository's dists and
 what its Release files say (Origin, Label, Snapshots, Valid-Until,
-by-hash); its packages (a deb repository's by dist, from
-`?dist=<dist>`, which the commands then name too); then its files, as
+by-hash); its packages, 200 at a time (`?page=<n>`; a deb
+repository's by dist, from `?dist=<dist>`, which the commands then name
+too), read once for each version; then its files, as
 any directory's listing, with a files repository's `.HEADER.md` and
 `.FOOTER.md`. Nothing of publishing is on it, and for a public
 repository nothing that asks for a token. A label's address

@@ -83,6 +83,7 @@ dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; overflow-wrap: anywhere;
 .picks { display: flex; flex-wrap: wrap; gap: .3rem; font-size: 13px; }
 .picks a { border: 1px solid var(--line-strong); border-radius: 999px; padding: 0 .6rem; color: var(--fg); }
 .picks a[aria-current="true"] { background: var(--fg); border-color: var(--fg); color: var(--bg); }
+.card-foot .pages { display: inline-flex; gap: .8rem; margin-left: .8rem; }
 .repo { padding: .85rem 1.1rem; border-bottom: 1px solid var(--line); }
 .repo:last-child { border-bottom: 0; }
 .repo .top { display: flex; flex-wrap: wrap; gap: .4rem .6rem; align-items: baseline; }

@@ -38,9 +38,9 @@
   {% if p.pkgs.is_empty() %}<p class="empty">None here.</p>{% else %}
   <div class="table-wrap"><table>
     <thead><tr><th>{{ p.pkg_cols[0] }}</th><th>{{ p.pkg_cols[1] }}</th><th>{{ p.pkg_cols[2] }}</th>{% if p.show_size %}<th class="num">Size</th>{% endif %}</tr></thead>
-    <tbody>{% for k in p.pkgs %}<tr><td><b>{{ k.name }}</b></td><td class="mono">{{ k.version }}</td><td class="mono">{{ k.place }}</td>{% if p.show_size %}<td class="num">{{ k.size }}</td>{% endif %}</tr>{% endfor %}</tbody>
+    <tbody>{% for k in p.pkgs.iter() %}<tr><td><b>{{ k.name }}</b></td><td class="mono">{{ k.version }}</td><td class="mono">{{ k.place }}</td>{% if p.show_size %}<td class="num">{{ k.size }}</td>{% endif %}</tr>{% endfor %}</tbody>
   </table></div>{% endif %}
-  <div class="card-foot">{{ p.pkg_here }}{% if p.pkg_here != p.pkg_total %} of {{ p.pkg_total }}{% endif %}{% if p.pkg_here > p.pkgs.len() %}, the first {{ p.pkgs.len() }} shown{% endif %}</div>
+  <div class="card-foot">{{ p.pkg_here }}{% if p.pkg_here != p.pkg_total %} of {{ p.pkg_total }}{% endif %}{% if p.pkg_here > p.pkgs.len() %}, {{ p.pkg_from }}–{{ p.pkg_to }} shown{% endif %}{% if !p.prev.is_empty() || !p.next.is_empty() %}<nav class="pages" aria-label="Pages">{% if !p.prev.is_empty() %}<a href="{{ p.prev }}" rel="prev">Previous</a>{% endif %}{% if !p.next.is_empty() %}<a href="{{ p.next }}" rel="next">Next</a>{% endif %}</nav>{% endif %}</div>
 </section>
 {% endif %}
 <section class="card" id="files">
