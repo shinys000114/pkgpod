@@ -426,6 +426,12 @@ pub trait Format: Send + Sync {
         let _ = (edit, paths);
         Ok(())
     }
+    /// The architecture of the package a leaf of a state tree is a file
+    /// of, where the format says one (a package diff's column).
+    fn package_arch(&self, path: &str, entry: &Entry) -> Option<String> {
+        let _ = (path, entry);
+        None
+    }
     /// Checks the tree a change of a repository would make (a plan, an
     /// upload, any change that is previewed): what it finds is kept
     /// with the version, the problems the change adds are told with it,

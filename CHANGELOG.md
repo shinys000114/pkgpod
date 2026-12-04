@@ -267,7 +267,13 @@ version, and the versions kept that hold it), hotfixes on a label
 PATHS>`, `POST /api/v1/repos/<repo>/hotfix`: a version made on the
 label's version beside the current one, detached, labelled NEW, the
 current version and rolling labels left as they are; deb's
-`--with-deps` pulls the packages its dists then need), diffs, rollback
+`--with-deps` pulls the packages its dists then need), a version's
+lineage (`pkgpod versions --graph`, `GET
+/api/v1/repos/<repo>/lineage`: each version on its parent, with where
+it came from step by step across promotes, rollbacks, hotfixes and
+imports, as far as the caller reads), diffs by path or by package
+(`pkgpod diff --packages`, `diff?by=package`: each package's versions
+one side has and the other not), rollback
 and promotion as previewed plans, which say which links (files links,
 OCI and npm tags) they leave pointing at nothing; repositories reached
 by their own host names and paths; users, teams, roles per repository

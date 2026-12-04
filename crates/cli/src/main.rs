@@ -147,7 +147,15 @@ pub(crate) enum Cmd {
         served: bool,
     },
     /// Versions of a repository.
-    Versions { repo: String },
+    Versions {
+        repo: String,
+        /// As a graph: each version on the one it was made from (a
+        /// hotfix beside the current line), with where it came from,
+        /// step by step across repositories (promotes, rollbacks,
+        /// hotfixes, imports).
+        #[arg(long)]
+        graph: bool,
+    },
     /// The versions a files repository keeps of a file (where a
     /// file_history rule matches its path), newest first; or delete one.
     History {
@@ -163,6 +171,10 @@ pub(crate) enum Cmd {
         repo: String,
         from: String,
         to: Option<String>,
+        /// By package: for each package (and dist, component and
+        /// architecture), the versions one has and the other has not.
+        #[arg(long)]
+        packages: bool,
     },
     /// Name a version (default: the current one); protect or unprotect
     /// a label.

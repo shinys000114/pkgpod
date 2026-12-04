@@ -594,6 +594,69 @@ fn schemas() -> Value {
             ),
         ),
         (
+            "PackageDiff",
+            object(
+                "",
+                vec![
+                    ("from", integer()),
+                    ("to", integer()),
+                    (
+                        "packages",
+                        json!({"type": "array", "description": "At most 2000, by place, then package.", "items": object(
+                            "A package's change.",
+                            vec![
+                                ("place", text("Where its clients pick its versions from (deb: a dist's component and architecture); empty where the format has one place.")),
+                                ("package", string()),
+                                ("arch", nullable("string", "The architecture of its files, where the format says one (deb: source for a source package).")),
+                                ("old", text_strings("The versions from has and to has not, the oldest first.")),
+                                ("new", text_strings("The versions to has and from has not; a version on both sides was rebuilt (other content).")),
+                                ("change", json!({"type": "string", "enum": ["added", "removed", "changed"]})),
+                            ],
+                            &["place", "package", "arch", "old", "new", "change"],
+                        )}),
+                    ),
+                    ("total_packages", integer()),
+                ],
+                &["from", "to", "packages", "total_packages"],
+            ),
+        ),
+        (
+            "Lineage",
+            object(
+                "A repository's versions kept, with where each came from.",
+                vec![
+                    ("repo", string()),
+                    ("current", nullable("integer", "The current version.")),
+                    (
+                        "versions",
+                        array(json!({"allOf": [sref("Version"), object(
+                            "",
+                            vec![
+                                ("current", text_bool("It is the current version.")),
+                                (
+                                    "chain",
+                                    json!({"type": "array", "description": "Where it came from, step by step, across repositories: a promote's source version, a rollback's or a hotfix's version (or the version its files came from), and on (at most 20); a step into a repository the caller may not read ends it. A mirror's dist names its repository alone, a dump's import what it was (origin), a version kept no more has kept: false.", "items": object(
+                                        "A step.",
+                                        vec![
+                                            ("repo", string()),
+                                            ("version", integer()),
+                                            ("created", integer()),
+                                            ("summary", string()),
+                                            ("origin", sref("Origin")),
+                                            ("kept", boolean()),
+                                        ],
+                                        &[],
+                                    )}),
+                                ),
+                            ],
+                            &["current", "chain"],
+                        )]})),
+                    ),
+                ],
+                &["repo", "current", "versions"],
+            ),
+        ),
+        (
             "TreeEntry",
             object(
                 "An entry of a version's tree (file: size, sha256, meta; ref: target; value: value) or of a mirror's received tree (size, mtime).",
@@ -2127,10 +2190,11 @@ fn ops() -> Vec<Op> {
             .reply(200, "The versions.", array(sref("Version"))),
         op("get", "/api/v1/repos/{repo}/versions/{seq}", "version", "One version.")
             .reply(200, "The version.", sref("Version")),
-        op("get", "/api/v1/repos/{repo}/diff", "diff", "Changes between versions ?from=&to=.")
+        op("get", "/api/v1/repos/{repo}/diff", "versions_diff", "Changes between versions ?from=&to=, by path, or with ?by=package by package.")
             .query_required("from", "Number or label.")
             .query("to", string(), "Number or label; default: the current version.")
-            .reply(200, "The changes.", sref("Diff")),
+            .query("by", json!({"type": "string", "enum": ["path", "package"]}), "path (the default): the paths that changed; package: for each package and place, the versions one has and the other has not.")
+            .reply(200, "The changes.", json!({"anyOf": [sref("Diff"), sref("PackageDiff")]})),
         op("get", "/api/v1/repos/{repo}/tree", "tree", "Entries at ?path= of ?version= (label or number; served tree with ?served=1).")
             .query("path", string(), "The directory; default: the root.")
             .query("version", string(), "Number or label; default: the current version.")
@@ -2255,6 +2319,9 @@ fn ops() -> Vec<Op> {
             .apply()
             .body("Promote")
             .reply(200, "The plan or what was done.", plan()),
+        op("get", "/api/v1/repos/{repo}/lineage", "lineage", "The versions kept (or ?version= alone), newest first, each with its parent, whether it is current, and the chain of where it came from across promotes, rollbacks, hotfixes and imports.")
+            .query("version", string(), "Only this version: a number or label.")
+            .reply(200, "The lineage.", sref("Lineage")),
         op("post", "/api/v1/repos/{repo}/hotfix", "hotfix", "Plan a hotfix: a version made on the version label ?on= names, beside the current one (detached: the current version and the rolling labels stay), labelled ?as= (pinned, a new label, held to label_path and label_note_required) when applied. Its files: a JSON body {from, version?, paths} (paths of a hosted repository's version, which the caller reads), or uploaded as an upload's (a raw body or a form, with its params). ?with_deps=1 (deb) also pulls the packages that meet what its dists leave unmet, from that version, or for uploaded files from the current one.")
             .apply()
             .query_required("on", "The label whose version it is made on.")

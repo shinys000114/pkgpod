@@ -811,9 +811,11 @@ what its checks found (the versions API's `checks`).
 
 ```sh
 pkgpod versions ppa                   # number, time, who, origin, labels, summary
+pkgpod versions ppa --graph           # each on the one it was made from, where it came from
 pkgpod labels ppa                     # labels, their versions, kinds, protected or not
 pkgpod diff ppa 4                     # what changed from version 4 to the current one
 pkgpod diff ppa release-1 release-2   # between two labels (or numbers)
+pkgpod diff ppa 4 --packages          # by package: the versions one has and the other not
 pkgpod ls ppa dists/noble -v 4        # the state tree of version 4
 pkgpod ls ppa --served                # the tree clients are served
 ```
@@ -830,6 +832,28 @@ label, `label`, and the version it named, `version`; from another
 repository's version, `repo` and `from`, where its files came from
 one), `sync` (a mirror's). As a promotion's summary does, its origin
 names the source only to those who may read it.
+
+`pkgpod diff --packages` (the API's `diff?by=package`) compares two
+versions by package: for each package and the place its clients pick
+it from (deb: a dist's component and architecture), the versions the
+first has and the second has not (OLD) and the other way round (NEW),
+`added`, `removed` or `changed` (the same version on both sides was
+rebuilt with other content). `pkgpod versions --graph` (`GET
+/api/v1/repos/<repo>/lineage`) draws the versions kept, each on the one
+it was made from (a hotfix beside the current line), the current one
+and the detached ones marked, each with the chain of where it came
+from: a promote to the version it took (in the other repository), a
+rollback to the version it went back to, a hotfix to its label's
+version (or the version its files came from), and on from there; an
+import to what it was before the dump. The chain ends at a repository
+you may not read.
+
+```text
+* 5 [prod-fix] (detached) hotfix on prod (3) <- prod@3 promote from dev@5 <- dev@5 upload: ...
+| * 4 (current) rollback to 2 <- prod@2 change: rollback to version 2
+|/
+* 3 [prod] promote from dev@5 <- dev@5 upload: promoted 1 path(s) from dev version 5
+```
 
 A **label** names a version (letters, digits, `.`, `_`, `-`, `+`; not
 a number, `12` or `v12`, nor a time, `20261101` or `20261101T000000Z`,

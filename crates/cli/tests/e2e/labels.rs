@@ -759,3 +759,162 @@ fn plan_hotfix_on_a_label_is_detached_and_pulls_deps() {
         .unwrap_err();
     assert!(err.contains("acme has no label nothing"), "{err}");
 }
+
+/// A diff by package says, for each package and place, the versions one
+/// version has and the other has not; the graph of a repository's
+/// versions shows a hotfix beside the current line and where each
+/// version came from, step by step across repositories, as far as the
+/// caller may read.
+#[test]
+fn plan_package_diff_and_versions_graph() {
+    if !pkgpod_deb::testutil::have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    for r in ["dev", "prod"] {
+        s.mkrepo(&format!("{r} -f deb -s sign=false"));
+        s.cli(&[
+            "op",
+            r,
+            "dist-set",
+            "name=stable",
+            "components=main",
+            "architectures=amd64",
+            "-y",
+        ])
+        .unwrap();
+    }
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    let up = |repo: &str, name: &str, version: &str| {
+        let p = pkgpod_deb::testutil::build_deb(&debs, name, version, "amd64", "xz", "");
+        s.cli(&["upload", repo, p.to_str().unwrap()]).unwrap();
+    };
+    up("dev", "hello", "1.0.0");
+    up("dev", "libfoo", "1.0");
+    up("dev", "hello", "1.1.0");
+    s.cli(&["op", "dev", "remove", "packages=hello_1.0.0", "-y"])
+        .unwrap();
+
+    // By package: hello changed, libfoo added; the other way, removed.
+    let rows = |from: &str, to: &str| {
+        let v = s.json(&["diff", "dev", from, to, "--packages"]);
+        v["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} {} {} {} {:?} {:?}",
+                    p["change"].as_str().unwrap(),
+                    p["place"].as_str().unwrap(),
+                    p["arch"].as_str().unwrap(),
+                    p["package"].as_str().unwrap(),
+                    p["old"].as_array().unwrap(),
+                    p["new"].as_array().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows("3", "6"),
+        [
+            r#"changed stable/main amd64 amd64 hello [String("1.0.0")] [String("1.1.0")]"#,
+            r#"added stable/main amd64 amd64 libfoo [] [String("1.0")]"#,
+        ]
+    );
+    assert_eq!(
+        rows("4", "3"),
+        [r#"removed stable/main amd64 amd64 libfoo [String("1.0")] []"#]
+    );
+    let table = s.cli(&["diff", "dev", "3", "6", "--packages"]).unwrap();
+    let line = table
+        .lines()
+        .find(|l| l.contains("hello"))
+        .unwrap_or_default();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(
+        words,
+        [
+            "changed",
+            "amd64",
+            "hello",
+            "1.0.0",
+            "1.1.0",
+            "stable/main",
+            "amd64"
+        ],
+        "{table}"
+    );
+
+    // prod: promoted from dev's version 5, labelled, rolled back, and a
+    // hotfix on its label.
+    let path = "dists/stable/main/hello_1.1.0_amd64.deb";
+    s.cli(&["promote", "dev", "prod", path, "-v", "5", "-y"])
+        .unwrap();
+    s.cli(&["label", "prod", "prod"]).unwrap();
+    s.cli(&["rollback", "prod", "2", "-y"]).unwrap();
+    let fix = pkgpod_deb::testutil::build_deb(&debs, "hello", "1.1.1", "amd64", "xz", "");
+    s.cli(&[
+        "hotfix",
+        "prod",
+        "--on",
+        "prod",
+        "--as",
+        "prod-fix",
+        fix.to_str().unwrap(),
+        "-y",
+    ])
+    .unwrap();
+    let graph = s.cli(&["versions", "prod", "--graph"]).unwrap();
+    let lines: Vec<&str> = graph.lines().collect();
+    let starts = [
+        "* 5 [prod-fix] (detached) hotfix on prod (3) <- prod@3 promote from dev@5 <- dev@5 upload: hotfix prod-fix on prod (version 3): added hello 1.1.1",
+        "| * 4 (current) rollback to 2 <- prod@2 change: rollback to version 2",
+        "|/",
+        "* 3 [prod] promote from dev@5 <- dev@5 upload: promoted 1 path(s) from dev version 5",
+        "* 2 change: ",
+        "* 1 create: repository created",
+    ];
+    assert_eq!(lines.len(), starts.len(), "{graph}");
+    for (l, want) in lines.iter().zip(starts) {
+        assert!(l.starts_with(want), "{l:?} is not {want:?}:\n{graph}");
+    }
+    // The same as JSON: the lineage.
+    let v = s.json(&["versions", "prod", "--graph"]);
+    assert_eq!(v["current"], 4, "{v}");
+    let chain = &v["versions"][0]["chain"];
+    let steps: Vec<(String, i64)> = chain
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["repo"].as_str().unwrap().into(),
+                x["version"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(steps, [("prod".to_string(), 3), ("dev".to_string(), 5)]);
+
+    // To one who reads prod and not dev, the chain ends before dev.
+    s.add_user("reader", &[("prod", "read")]);
+    let r = reqwest::blocking::Client::new()
+        .get(format!(
+            "{}/api/v1/repos/prod/lineage?version=prod-fix",
+            s.api
+        ))
+        .basic_auth("reader", Some("reader-password"))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().unwrap();
+    let chain = &v["versions"][0]["chain"];
+    assert_eq!(chain.as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(chain[0]["origin"], json!({"kind": "promote"}), "{v}");
+    let text = v.to_string();
+    assert!(
+        !text.contains("\"dev\"") && !text.contains("from dev"),
+        "{v}"
+    );
+}

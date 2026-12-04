@@ -555,6 +555,14 @@ fn openapi_describes_what_the_api_sends() {
     assert_eq!(v["seq"], oldest);
     let v = a.get(&format!("/api/v1/repos/web/diff?from={oldest}"));
     assert!(len(&v["changes"]) > 0, "{v}");
+    let v = a.get(&format!("/api/v1/repos/web/diff?from={oldest}&by=package"));
+    if have("dpkg-deb") {
+        assert_eq!(v["packages"][0]["package"], "hello-api", "{v}");
+    }
+    let by = format!("/api/v1/repos/web/diff?from={oldest}&by=size");
+    assert_eq!(a.ok("get", &by, None, 400)["field"], "by");
+    let v = a.get("/api/v1/repos/web/lineage");
+    assert_eq!(v["versions"][0]["current"], true, "{v}");
     let v = a.get("/api/v1/repos/web/tree?path=");
     assert!(len(&v["entries"]) > 0, "{v}");
     let top = v["entries"][0]["name"].as_str().unwrap().to_string();

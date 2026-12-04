@@ -19,6 +19,7 @@ pub mod doctor;
 pub(crate) mod history;
 pub(crate) mod hotfix;
 pub(crate) mod labels;
+pub(crate) mod lineage;
 pub mod logins;
 pub mod openapi;
 pub(crate) mod rotation;
@@ -624,7 +625,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/schedules", get(schedules))
         .route("/api/v1/repos/{repo}/versions", get(versions))
         .route("/api/v1/repos/{repo}/versions/{seq}", get(version))
-        .route("/api/v1/repos/{repo}/diff", get(diff))
+        .route("/api/v1/repos/{repo}/diff", get(versions_diff))
         .route("/api/v1/repos/{repo}/tree", get(tree))
         .route(
             "/api/v1/repos/{repo}/history",
@@ -731,6 +732,7 @@ pub fn router() -> Router<Arc<App>> {
             post(rotation::key_rotate).delete(rotation::key_rotate_cancel),
         )
         .route("/api/v1/repos/{repo}/hotfix", post(hotfix::hotfix))
+        .route("/api/v1/repos/{repo}/lineage", get(lineage::lineage))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -1527,6 +1529,50 @@ pub(crate) async fn version(
 pub(crate) struct DiffQ {
     pub(crate) from: String,
     pub(crate) to: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ByQ {
+    /// path (the default) or package.
+    #[serde(default)]
+    by: Option<String>,
+}
+
+/// [`diff`] by path (the default), or by package (`?by=package`): for
+/// each package and the place its clients pick it from, the versions
+/// one version has and the other has not ([`pkgpod_engine::Engine::package_diff`]).
+pub(crate) async fn versions_diff(
+    State(app): St,
+    Who(c): Who,
+    Path(repo): Path<String>,
+    Query(q): Query<DiffQ>,
+    Query(by): Query<ByQ>,
+) -> Result<Json<Value>> {
+    match by.by.as_deref() {
+        None | Some("path") => diff(State(app), Who(c), Path(repo), Query(q)).await,
+        Some("package") => {
+            blocking(&app, move |app| {
+                let r = app.repo_for(&c, &repo, Role::Read)?;
+                let a = app.engine.resolve(&repo, &q.from)?;
+                let b = match &q.to {
+                    Some(t) => app.engine.resolve(&repo, t)?,
+                    None => app
+                        .engine
+                        .current(&r)?
+                        .ok_or_else(|| Error::NotFound("no current version".into()))?,
+                };
+                let rows = app.engine.package_diff(&repo, a.seq, b.seq)?;
+                Ok(Json(json!({
+                    "from": a.seq,
+                    "to": b.seq,
+                    "packages": rows.iter().take(MAX_CHANGES).collect::<Vec<_>>(),
+                    "total_packages": rows.len(),
+                })))
+            })
+            .await
+        }
+        Some(_) => Err(Error::field("by", "by: path or package")),
+    }
 }
 
 pub(crate) async fn diff(

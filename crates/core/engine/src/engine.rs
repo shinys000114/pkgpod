@@ -1850,6 +1850,69 @@ impl Engine {
         self.objects.diff(&va.root, &vb.root)
     }
 
+    /// The differences between two versions by package: for each
+    /// package and place its clients pick versions from
+    /// ([`Format::cleanup_place`]: a deb dist's component and
+    /// architecture), the versions version `a` has and `b` has not, and
+    /// the other way round; a version of the same number with other
+    /// content (a rebuild) is on both sides. By place, then package.
+    pub fn package_diff(&self, name: &str, a: i64, b: i64) -> Result<Vec<PackageChange>> {
+        let r = self.repo(name)?;
+        let f = self.format(&r.format)?.clone();
+        let changes = self.diff(name, a, b)?;
+        type Side = BTreeMap<String, Option<Digest>>;
+        let mut rows: BTreeMap<(String, String), (Option<String>, Side, Side)> = BTreeMap::new();
+        for c in &changes {
+            for (e, new) in [(&c.old, false), (&c.new, true)] {
+                let Some(e) = e else {
+                    continue;
+                };
+                let Some(it) = f.catalog(&c.path, e) else {
+                    continue;
+                };
+                let sha = match e {
+                    Entry::Blob { sha256, .. } => Some(*sha256),
+                    _ => None,
+                };
+                let key = (f.cleanup_place(&c.path, &it.extra), it.name);
+                let row = rows.entry(key).or_default();
+                row.0 = row.0.take().or_else(|| f.package_arch(&c.path, e));
+                if new { &mut row.2 } else { &mut row.1 }.insert(it.version, sha);
+            }
+        }
+        let mut out = Vec::new();
+        for ((place, package), (arch, old, new)) in rows {
+            // The same version, the same content: moved, not changed.
+            let differs =
+                |v: &String, sha: &Option<Digest>, there: &Side| there.get(v) != Some(sha);
+            let sorted = |side: &Side, other: &Side| {
+                let mut v: Vec<String> = side
+                    .iter()
+                    .filter(|(v, sha)| differs(v, sha, other))
+                    .map(|(v, _)| v.clone())
+                    .collect();
+                v.sort_by(|a, b| f.version_cmp(a, b));
+                v
+            };
+            let (gone, came) = (sorted(&old, &new), sorted(&new, &old));
+            let change = match (gone.is_empty(), came.is_empty()) {
+                (true, true) => continue,
+                (true, false) => "added",
+                (false, true) => "removed",
+                (false, false) => "changed",
+            };
+            out.push(PackageChange {
+                place,
+                package,
+                arch,
+                old: gone,
+                new: came,
+                change,
+            });
+        }
+        Ok(out)
+    }
+
     // ---- labels ----
 
     /// Names version `seq` (or the current one) `label`, pinned; an
@@ -2559,6 +2622,24 @@ pub struct LabelSet<'a> {
 /// What a move or removal of protected label `label` is answered.
 fn protected(label: &str) -> Error {
     Error::Conflict(format!("label {label} is protected"))
+}
+
+/// A package's change between two versions ([`Engine::package_diff`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PackageChange {
+    /// Where its clients pick its versions from (deb: a dist's component
+    /// and architecture); empty where the format has one place.
+    pub place: String,
+    pub package: String,
+    /// Of its files, where the format says one.
+    pub arch: Option<String>,
+    /// The versions the first version has and the second has not, the
+    /// oldest first.
+    pub old: Vec<String>,
+    /// The versions the second version has and the first has not.
+    pub new: Vec<String>,
+    /// added, removed or changed.
+    pub change: &'static str,
 }
 
 /// A catalog row of a current version.

@@ -1111,7 +1111,15 @@ pub fn run(
                 }
             });
         }
-        Cmd::Versions { repo } => {
+        Cmd::Versions { repo, graph: true } => {
+            let v = c.get(&format!("/api/v1/repos/{}/lineage", enc(&repo)))?;
+            x.print(&v, |v| {
+                for line in graph_lines(&v["versions"]) {
+                    println!("{line}");
+                }
+            });
+        }
+        Cmd::Versions { repo, graph: false } => {
             let v = c.get(&format!("/api/v1/repos/{}/versions", enc(&repo)))?;
             x.print(&v, |v| {
                 let mut rows = vec![vec![
@@ -1146,7 +1154,56 @@ pub fn run(
                 table(rows);
             });
         }
-        Cmd::Diff { repo, from, to } => {
+        Cmd::Diff {
+            repo,
+            from,
+            to,
+            packages: true,
+        } => {
+            let mut q = format!("from={}&by=package", enc(&from));
+            if let Some(t) = to {
+                q.push_str(&format!("&to={}", enc(&t)));
+            }
+            let v = c.get(&format!("/api/v1/repos/{}/diff?{q}", enc(&repo)))?;
+            x.print(&v, |v| {
+                println!("version {} -> {}", s(&v["from"]), s(&v["to"]));
+                let mut rows = vec![vec![
+                    "CHANGE".into(),
+                    "ARCH".into(),
+                    "PACKAGE".into(),
+                    "OLD".into(),
+                    "NEW".into(),
+                    "WHERE".into(),
+                ]];
+                let list = |a: &Value| strs(a).join(" ");
+                for p in v["packages"].as_array().into_iter().flatten() {
+                    rows.push(vec![
+                        s(&p["change"]),
+                        p["arch"].as_str().unwrap_or("").into(),
+                        s(&p["package"]),
+                        list(&p["old"]),
+                        list(&p["new"]),
+                        s(&p["place"]),
+                    ]);
+                }
+                if rows.len() == 1 {
+                    println!("no package changed");
+                    return;
+                }
+                table(rows);
+                let total = v["total_packages"].as_u64().unwrap_or(0);
+                let shown = v["packages"].as_array().map_or(0, Vec::len) as u64;
+                if total > shown {
+                    println!("... and {} more", total - shown);
+                }
+            });
+        }
+        Cmd::Diff {
+            repo,
+            from,
+            to,
+            packages: false,
+        } => {
             let mut q = format!("from={}", enc(&from));
             if let Some(t) = to {
                 q.push_str(&format!("&to={}", enc(&t)));
@@ -2622,6 +2679,93 @@ pub fn run(
     Ok(())
 }
 
+/// The lines of a graph of `versions` (a lineage's, newest first): a
+/// column for each line of versions, `*` on the version, `|` on the
+/// others, `/` where one joins the version it was made from; each
+/// version with its labels, where it came from step by step and its
+/// summary.
+fn graph_lines(versions: &Value) -> Vec<String> {
+    let list = versions.as_array().cloned().unwrap_or_default();
+    let kept: std::collections::HashSet<i64> =
+        list.iter().filter_map(|v| v["seq"].as_i64()).collect();
+    // What each column waits for: the version its line goes on to.
+    let mut cols: Vec<Option<i64>> = Vec::new();
+    let mut out = Vec::new();
+    let bar = |cols: &[Option<i64>], at: usize| -> String {
+        cols.iter()
+            .enumerate()
+            .map(|(i, c)| match (i == at, c) {
+                (true, _) => "* ",
+                (false, Some(_)) => "| ",
+                (false, None) => "  ",
+            })
+            .collect()
+    };
+    for v in &list {
+        let seq = v["seq"].as_i64().unwrap_or(0);
+        let waiting: Vec<usize> = (0..cols.len()).filter(|i| cols[*i] == Some(seq)).collect();
+        let at = match waiting.first() {
+            Some(i) => *i,
+            None => match cols.iter().position(Option::is_none) {
+                Some(i) => i,
+                None => {
+                    cols.push(None);
+                    cols.len() - 1
+                }
+            },
+        };
+        // The other lines that go on to it join it here.
+        if waiting.len() > 1 {
+            let mut line: Vec<char> = bar(&cols, usize::MAX).chars().collect();
+            for i in &waiting[1..] {
+                line[2 * i] = ' ';
+                line[2 * i - 1] = '/';
+                cols[*i] = None;
+            }
+            out.push(line.into_iter().collect::<String>().trim_end().to_string());
+            while cols.last() == Some(&None) {
+                cols.pop();
+            }
+        }
+        cols[at] = Some(seq);
+        let mut text = format!("{seq}");
+        let labels = strs(&v["labels"]);
+        if !labels.is_empty() {
+            text.push_str(&format!(" [{}]", labels.join(" ")));
+        }
+        if v["current"] == true {
+            text.push_str(" (current)");
+        }
+        if v["detached"] == true {
+            text.push_str(" (detached)");
+        }
+        text.push_str(&format!(" {}", origin_text(&v["origin"])));
+        for step in v["chain"].as_array().into_iter().flatten() {
+            text.push_str(" <- ");
+            text.push_str(
+                &match (step["version"].as_i64(), step["origin"].is_object()) {
+                    (Some(n), _) if step["kept"] == false => {
+                        format!("{}@{n} (not kept)", s(&step["repo"]))
+                    }
+                    (Some(n), true) => {
+                        format!("{}@{n} {}", s(&step["repo"]), origin_text(&step["origin"]))
+                    }
+                    (None, true) => format!("before the dump: {}", origin_text(&step["origin"])),
+                    _ => s(&step["repo"]),
+                },
+            );
+        }
+        text.push_str(&format!(": {}", s(&v["summary"])));
+        out.push(format!("{}{text}", bar(&cols, at)));
+        // On to the version it was made from, where it is kept.
+        cols[at] = v["parent"].as_i64().filter(|p| kept.contains(p));
+        while cols.last() == Some(&None) {
+            cols.pop();
+        }
+    }
+    out
+}
+
 /// Where a version came from, in a few words: its origin's kind and
 /// what that names (`promote from acme@3`, `rollback to 2`).
 fn origin_text(o: &Value) -> String {
@@ -3271,5 +3415,48 @@ mod tests {
         }
         let deb = json!({"format": "deb"});
         assert_eq!(download_name(&deb, &p(&["path=m/hello.img"]), f), None);
+    }
+
+    /// A graph's lines: a hotfix beside the current line joins the
+    /// version it was made on; a version whose parent is kept no more
+    /// ends its line; each says where it came from, step by step.
+    #[test]
+    fn plan_graph_lines_of_a_lineage() {
+        let v = |seq: i64, parent: Option<i64>, extra: Value| {
+            let mut v = json!({"seq": seq, "parent": parent, "labels": [], "summary": "s",
+                               "origin": {"kind": "upload"}, "chain": []});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v
+        };
+        let list = json!([
+            v(
+                6,
+                Some(3),
+                json!({"detached": true, "labels": ["prod-fix1"],
+                "origin": {"kind": "hotfix", "label": "prod", "version": 3},
+                "chain": [{"repo": "acme", "version": 3, "origin": {"kind": "upload"}}]})
+            ),
+            v(
+                5,
+                Some(4),
+                json!({"current": true,
+                "origin": {"kind": "promote", "repo": "dev", "version": 2},
+                "chain": [{"repo": "dev", "version": 2, "origin": {"kind": "upload"}}]})
+            ),
+            v(4, Some(3), json!({})),
+            v(3, Some(1), json!({"labels": ["prod"]})),
+        ]);
+        assert_eq!(
+            graph_lines(&list),
+            [
+                "* 6 [prod-fix1] (detached) hotfix on prod (3) <- acme@3 upload: s",
+                "| * 5 (current) promote from dev@2 <- dev@2 upload: s",
+                "| * 4 upload: s",
+                "|/",
+                "* 3 [prod] upload: s",
+            ]
+        );
     }
 }

@@ -23,7 +23,9 @@ mod gc;
 mod seen;
 mod storage;
 
-pub use engine::{CatalogRow, Engine, Found, NewRepo, Origin, Outcome, Plan, Trust, Version};
+pub use engine::{
+    CatalogRow, Engine, Found, NewRepo, Origin, Outcome, PackageChange, Plan, Trust, Version,
+};
 pub use engine::{Label, LabelKind, LabelSet};
 pub use format::{
     CheckCx, Checked, Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload,

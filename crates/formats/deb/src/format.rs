@@ -1507,6 +1507,14 @@ impl Format for Deb {
         publish(cx)
     }
 
+    /// A binary package's architecture; `source` for a source package.
+    fn package_arch(&self, path: &str, entry: &Entry) -> Option<String> {
+        if crate::source::split_path(path).is_some() {
+            return Some("source".into());
+        }
+        pkg_meta(entry).map(|(_, _, m)| m.architecture)
+    }
+
     /// Whether the packages of the dists a change touches find their
     /// dependencies ([`crate::deps`]).
     fn check(&self, cx: &pkgpod_engine::CheckCx) -> Result<Option<pkgpod_engine::Checked>> {
