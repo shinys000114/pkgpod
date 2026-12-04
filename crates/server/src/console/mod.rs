@@ -33,6 +33,7 @@ mod account;
 mod forms;
 pub(crate) mod login;
 mod overview;
+mod package;
 mod packages;
 mod people;
 mod plans;
@@ -54,6 +55,7 @@ pub(crate) use account::*;
 pub(crate) use forms::*;
 pub(crate) use login::*;
 pub(crate) use overview::*;
+pub(crate) use package::*;
 pub(crate) use packages::*;
 pub(crate) use people::*;
 pub(crate) use plans::*;
@@ -121,7 +123,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/usage", get(usage_part))
         .route("/r/{repo}/activity", get(activity_part))
         .route("/r/{repo}/file", get(file_download))
-        .route("/r/{repo}/pkg", get(pkg_detail))
+        .route("/r/{repo}/p/{*name}", get(package_page))
         .route("/c/r/{repo}/use-token", post(use_token))
         .route("/r/{repo}/actions", get(actions_part))
         .route("/c/repos", post(repo_create))
@@ -178,6 +180,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/server", get(server_page))
         .route("/admin/server/jobs", get(server_jobs))
         .route("/admin/server/logs", get(server_logs))
+        .route("/admin/server/status", get(server_status))
+        .route("/admin/server/doctor", get(server_doctor))
         .route("/admin/server/{tab}", get(server_tab))
         .route("/c/hosts/{host}", post(host_set))
         .route("/c/hosts/{host}/clear", post(host_clear))

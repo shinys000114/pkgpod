@@ -21,6 +21,12 @@ pub(crate) struct RepoPage {
     /// Who may read it, as enforced: public and internal are tagged.
     pub(crate) visibility: &'static str,
     pub(crate) description: String,
+    /// What signs it: the key's name; empty when it is not signed.
+    pub(crate) signed: String,
+    /// Its own page, for a public repository: its address.
+    pub(crate) public_url: String,
+    /// The viewer may upload here: the Upload button.
+    pub(crate) can_write: bool,
     pub(crate) stats: Vec<Stat>,
     pub(crate) urls: Vec<String>,
     pub(crate) routed_hint: bool,
@@ -56,7 +62,14 @@ pub(crate) struct UsePart {
     pub(crate) noun: &'static str,
     /// Dists to show the usage for, the one shown marked.
     pub(crate) dists: Vec<(String, bool)>,
-    pub(crate) usage: Vec<UseLine>,
+    /// The ways to use it ([`methods`]), and the lines beside them.
+    pub(crate) ways: Vec<Method>,
+    pub(crate) aside: Vec<UseLine>,
+    /// What signs it: the key's name, the fingerprints signing now.
+    pub(crate) key: Option<(String, Vec<String>)>,
+    pub(crate) key_url: String,
+    /// Its own page, for a public repository: its address.
+    pub(crate) public_url: String,
 }
 
 #[derive(Template)]
@@ -292,6 +305,24 @@ async fn repo_page_of(
             count.to_string(),
             "",
         ));
+        // Its labels, the newest version's first.
+        let (app2, name2) = (app.clone(), r.name.clone());
+        let labelled: Vec<(String, i64)> = tokio::task::spawn_blocking(move || {
+            let mut v = app2.engine.versions(&name2).unwrap_or_default();
+            v.sort_by_key(|v| std::cmp::Reverse(v.seq));
+            v.into_iter()
+                .flat_map(|v| v.labels.into_iter().map(move |l| (l, v.seq)))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        if let Some((first, seq)) = labelled.first() {
+            stats.push(stat(
+                "Labels",
+                format!("{} · {first} @{seq}", labelled.len()),
+                "",
+            ));
+        }
     }
     let (app2, name2) = (app.clone(), r.name.clone());
     let downloads = tokio::task::spawn_blocking(move || {
@@ -304,7 +335,8 @@ async fn repo_page_of(
     stats.push(stat("Your role", role.clone(), ""));
     let urls = strs(&info["settings"]["urls"]);
     let routed_hint = urls.is_empty();
-    let shown = vec![base_url(&app, &r, &urls, &host_of(&headers))];
+    let base = base_url(&app, &r, &urls, &host_of(&headers));
+    let shown = vec![base.clone()];
     let shown = if urls.is_empty() { shown } else { urls };
     let tabs = repo_tabs(&r, can_write, role_admin);
     let active = tabs.iter().find(|t| t.id == q.tab).unwrap_or(&tabs[0]);
@@ -318,6 +350,13 @@ async fn repo_page_of(
         kind: r.kind.as_str(),
         visibility: crate::serving::visibility(&app, &r).as_str(),
         description: r.setting_str("description").to_string(),
+        signed: signing_key(&app, &r).map(|k| k.0).unwrap_or_default(),
+        public_url: if crate::serving::visibility(&app, &r).is_public() {
+            base
+        } else {
+            String::new()
+        },
+        can_write: can_write && r.kind == Kind::Hosted,
         stats,
         urls: shown,
         routed_hint,

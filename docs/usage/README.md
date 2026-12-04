@@ -1555,21 +1555,44 @@ and for a team you are an admin of what it reaches and the buttons to
 change its members (a server admin has them in Users & teams);
 server admins also have Syncs & jobs (every repository's jobs,
 filtered), Users & teams (users, teams, grants on `*`) and Status, in
-sections: Overview (at a glance, recent changes), Jobs, Logs (the
-server's recent events), Listeners & hosts (serving listeners, host
-pages), Storage (storages, storage use, garbage collection, download
-statistics), Signing keys, and CI & webhooks (trusted publishing,
-webhooks).
+sections: Status, Jobs, Logs (the server's recent events), Listeners &
+hosts (serving listeners, host pages), Storage (storages, storage use,
+garbage collection, download statistics), Signing keys, CI & webhooks
+(trusted publishing, webhooks) and Audit log (who changed what, the
+newest 200). Status, drawn again every 15 seconds, has the jobs queued
+or running (each with its log and Stop), every check the server tells
+without asking anything outside (listeners, signing keys, each disk
+and storage, the last garbage collection, scrub and audit check, the
+clock, failed jobs, what was logged, the read caches), the worst first,
+each opening to what fixes it and where, and the jobs that ended last;
+Run every check runs what `pkgpod doctor` asks of the running server
+(the database read whole, TLS files, keys' expiry, upstreams).
 
-A repository's page has these tabs (which ones depends on its kind and
-your role):
+A package's page (`/r/<repository>/p/<name>`, from its name in
+Packages or Search; `?v=<version>` for another version) has how to
+install it (for deb: apt, this version, the `.deb` where it is
+served), what it says of itself (a deb package's description), every
+file of it with when it came in, by which version and who, its size,
+downloads and a download; for deb what it depends on and what depends
+on it, each linked where a repository you read has it; Details (where,
+size, SHA-256, the labels whose version holds it) and Where it came
+from (how its version was made, what a CI job's token said of it, and
+the fields the package states but nothing checks: Maintainer,
+Homepage).
+
+A repository's head says its format and kind, who may read it when not
+only those granted, and the key that signs it; Public page opens a
+public repository's own page, Upload (to who may write) its Upload &
+change tab; its figures have its version, contents, downloads, labels
+(how many, the newest) and your role. Its page has these tabs (which
+ones depends on its kind and your role):
 
 | Tab | What it does |
 | --- | --- |
-| Packages (Images for OCI, All files for files) | The current version's packages, filtered by name (a name with several files, versions or places folded under one row, which chooses them all); a package's details and downloads; Remove… and Promote… on the checked ones. A mirror's Packages come from its own indexes: a deb mirror's by dist, component and architecture, with promotion of the checked ones into a hosted repository; an RPM, Arch or Alpine mirror's by repository (as its settings name them, or as found in an rsync tree), each file linked where the mirror serves it. |
+| Packages (Images for OCI, All files for files) | The current version's packages, filtered by name (a name with several files, versions or places folded under one row, which chooses them all); a package's name opens its page; downloads; Remove… and Promote… on the checked ones. A mirror's Packages come from its own indexes: a deb mirror's by dist, component and architecture, with promotion of the checked ones into a hosted repository; an RPM, Arch or Alpine mirror's by repository (as its settings name them, or as found in an rsync tree), each file linked where the mirror serves it. |
 | Browse | The repository's tree, by directory. |
 | Versions | Versions and labels: compare two versions, label one, see its changes, roll back to it; protect or unprotect a label (repository admins); where a CI deploy came from, under who made it. |
-| How to use | The client commands for this repository with its address (for deb, per dist; rpm, per group; apk, per branch/repository; ipk, per feed); Make a token puts a token for this repository in them. |
+| How to use | The client commands for this repository with its address (for deb, per dist, in ways to pick: step by step, one deb822 file, pinned to a label, and publishing to who may write; rpm, per group; apk, per branch/repository; ipk, per feed); Make a token puts a token for this repository in them. The key that signs it (its name, the fingerprints signing now, `key.asc`) and, for a public repository, its page for people without an account. |
 | Activity | What was done to the repository since it was made, and by whom (writers): not what was done to a deleted repository of its name, nor to a user, team, webhook or trust rule of that name (those stay in the server's audit log). |
 | Upload & change | Upload files first (all in one version, with the format's upload fields; not for OCI and npm, whose clients publish); then Change, the format's operations (each previewed as a plan before it is applied); then Import (deb, files, oci) and Promote into another repository of the format. |
 | Sync | Mirrors: the source (to those who may write it), the next scheduled run, Sync now, recent jobs and their logs (a sync's summary and log to those who may write it). A job that found files gone upstream lists them and can allow them to be missing. |

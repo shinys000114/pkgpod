@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A package's page: one name of a hosted repository's catalog, at
+//! `/r/<repo>/p/<name>` (`?v=<version>` picks a version): how to
+//! install it, what it says of itself, its versions, what it depends on
+//! and what depends on it among the repositories the viewer reads, its
+//! details and where it came from.
+
+use super::*;
+
+/// A package page's address (each segment of the name encoded: a Go
+/// module's or a scoped npm package's has slashes).
+pub(crate) fn pkg_href(repo: &str, name: &str) -> String {
+    let segs: Vec<String> = name
+        .split('/')
+        .map(crate::serving::percent_encode)
+        .collect();
+    format!(
+        "/r/{}/p/{}",
+        crate::serving::percent_encode(repo),
+        segs.join("/")
+    )
+}
+
+/// A file of the package, a row of its Versions tab.
+pub struct PkgVersionRow {
+    pub version: String,
+    pub place: String,
+    pub size: String,
+    /// When it first came into the repository, by which version, who
+    /// made that version; empty where not known.
+    pub added: String,
+    pub seq: Option<i64>,
+    pub actor: String,
+    pub downloads: i64,
+    /// The file in the stored tree, to download.
+    pub file: String,
+    pub shown: bool,
+}
+
+/// One relation of a deb package (`hello-data (= 1.0)`), with where a
+/// package it names is, among the repositories the viewer reads.
+pub struct Relation {
+    pub field: &'static str,
+    pub text: String,
+    /// (address, words): the first package of each name found.
+    pub found: Vec<(String, String)>,
+}
+
+/// A package that names this one in its relations.
+pub struct UsedBy {
+    pub href: String,
+    pub name: String,
+    pub version: String,
+    pub repo: String,
+    pub relation: String,
+}
+
+#[derive(Template)]
+#[template(path = "package.html")]
+pub(crate) struct PackagePage {
+    pub(crate) s: Shell,
+    pub(crate) repo: String,
+    pub(crate) format: String,
+    pub(crate) format_title: String,
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) latest: bool,
+    /// Where the version shown is (a deb package's dists).
+    pub(crate) places: String,
+    pub(crate) signed: bool,
+    pub(crate) summary: String,
+    pub(crate) about: String,
+    pub(crate) published: String,
+    pub(crate) by: String,
+    pub(crate) seq: Option<i64>,
+    pub(crate) downloads: i64,
+    /// (version, what the choice says, chosen), newest first.
+    pub(crate) choices: Vec<(String, String, bool)>,
+    pub(crate) installs: Vec<Method>,
+    pub(crate) rows: Vec<PkgVersionRow>,
+    pub(crate) relations: Vec<Relation>,
+    pub(crate) used_by: Vec<UsedBy>,
+    /// Packages looked at for Used by, and whether that was all of them.
+    pub(crate) used_looked: usize,
+    pub(crate) used_all: bool,
+    pub(crate) details: Vec<(String, String)>,
+    pub(crate) labels: Vec<String>,
+    pub(crate) provenance: Vec<(String, String)>,
+    pub(crate) origin: String,
+    pub(crate) stated: Vec<(String, String)>,
+    /// The first file of the version shown, to download.
+    pub(crate) file: String,
+    /// Every field it was stored with: a deb package's control text, or
+    /// the format's metadata (its long values left out).
+    pub(crate) fields: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct PkgQ {
+    #[serde(default)]
+    pub(crate) v: String,
+}
+
+/// At most this many files in the Versions tab.
+const PKG_ROWS: usize = 200;
+
+/// At most this many packages read for Used by.
+const USED_BY_LOOK: usize = 3000;
+
+/// The deb relations shown, in order.
+const RELATIONS: [&str; 4] = ["Pre-Depends", "Depends", "Recommends", "Suggests"];
+
+/// The package names a deb relation field names (`a (>= 1) | b:any`).
+fn relation_names(field: &str) -> Vec<String> {
+    field
+        .split([',', '|'])
+        .filter_map(|alt| {
+            let n = alt
+                .trim()
+                .split(|c: char| c.is_whitespace() || c == '(' || c == '[' || c == '<')
+                .next()?;
+            let n = n.split(':').next()?;
+            (!n.is_empty()).then(|| n.to_string())
+        })
+        .collect()
+}
+
+/// A deb package's control fields, from a stored file's metadata.
+fn control_of(meta: &Value) -> Option<pkgpod_deb::control::Paragraph> {
+    pkgpod_deb::control::parse_paragraph(meta.get("control")?.as_str()?).ok()
+}
+
+/// A deb Description: its first line, and the rest as paragraphs (a
+/// line of ` .` between them).
+fn description(d: &str) -> (String, String) {
+    let mut lines = d.lines();
+    let first = lines.next().unwrap_or("").trim().to_string();
+    let rest: Vec<String> = lines
+        .map(|l| {
+            let t = l.trim();
+            if t == "." {
+                String::new()
+            } else {
+                t.to_string()
+            }
+        })
+        .collect();
+    (first, rest.join("\n").trim().to_string())
+}
+
+/// What an install line says, with this package's name for the
+/// placeholders of a format's usage.
+fn with_name(text: &str, name: &str) -> String {
+    let mut t = text.to_string();
+    for ph in [
+        "<package>",
+        "<project>",
+        "<crate>",
+        "<gem>",
+        "<chart>",
+        "<module>",
+        "<image>",
+    ] {
+        t = t.replace(ph, name);
+    }
+    t
+}
+
+/// A version's line in the format's own words, where it has one.
+fn this_version(format: &str, name: &str, version: &str) -> Option<String> {
+    Some(match format {
+        "rpm" => format!("sudo dnf install {name}-{version}"),
+        "pypi" => format!("pip install {name}=={version}"),
+        "npm" => format!("npm install {name}@{version}"),
+        "cargo" => format!("cargo add {name}@{version}"),
+        "gems" => format!("gem install {name} -v {version}"),
+        "apk" => format!("apk add {name}={version}"),
+        _ => return None,
+    })
+}
+
+pub(crate) async fn package_page(
+    State(app): St,
+    v: Viewer,
+    Path((repo, name)): Path<(String, String)>,
+    Query(q): Query<PkgQ>,
+    headers: HeaderMap,
+) -> Response {
+    let s = v.shell("repos");
+    let host = host_of(&headers);
+    let (app2, caller) = (app.clone(), v.caller.clone());
+    let res =
+        tokio::task::spawn_blocking(move || package_of(&app2, &caller, &repo, &name, &q.v, &host))
+            .await
+            .map_err(|_| Error::Invalid(panicked()))
+            .and_then(|x| x);
+    match res {
+        Ok(mut p) => {
+            p.s = s;
+            render(&p)
+        }
+        Err(e) => page_err(s, e),
+    }
+}
+
+/// The package page of `name` in `repo` as `caller` may see it, at
+/// version `want` (empty: the latest). Blocking.
+fn package_of(
+    app: &App,
+    caller: &Caller,
+    repo: &str,
+    name: &str,
+    want: &str,
+    host: &str,
+) -> Result<PackagePage> {
+    let r = app.repo_for(caller, repo, Role::Read)?;
+    let nothing = || Error::NotFound(format!("no package {name} in {repo}"));
+    if r.kind != Kind::Hosted {
+        return Err(nothing());
+    }
+    let objects = app.engine.objects();
+    let cur = app.engine.current(&r)?.ok_or_else(nothing)?;
+    let files: Vec<pkgpod_engine::Found> = app
+        .engine
+        .search(name, Some(&r.name), 100_000)?
+        .into_iter()
+        .filter(|f| f.name == name)
+        .collect();
+    if files.is_empty() {
+        return Err(nothing());
+    }
+    let mut versions = app.engine.package_versions(&r.name, name)?;
+    versions.reverse();
+    let latest = versions.first().cloned().unwrap_or_default();
+    let version = if versions.iter().any(|v| v == want) {
+        want.to_string()
+    } else {
+        latest.clone()
+    };
+    let deb = r.format == "deb";
+    // A deb file's place is `<dist>/<component> <arch>`.
+    let dist_of = |f: &pkgpod_engine::Found| -> String {
+        f.extra.split('/').next().unwrap_or("").to_string()
+    };
+    let places_of = |v: &str| -> String {
+        let mut p: Vec<String> = files
+            .iter()
+            .filter(|f| f.version == v)
+            .map(|f| if deb { dist_of(f) } else { f.extra.clone() })
+            .collect();
+        p.sort();
+        p.dedup();
+        p.join(", ")
+    };
+    let choices = versions
+        .iter()
+        .map(|v| {
+            let at = places_of(v);
+            let words = if at.is_empty() {
+                v.clone()
+            } else {
+                format!("{v} ({at})")
+            };
+            (v.clone(), words, *v == version)
+        })
+        .collect();
+    let _ = app.stats.flush(app);
+    let counts = crate::serving::stats::by_package(app, &r.name, 30).unwrap_or_default();
+    let downloads = counts
+        .iter()
+        .filter(|((n, _), _)| n == name)
+        .map(|(_, c)| *c)
+        .sum();
+    // When each file came into the repository: the first version whose
+    // served tree held its content.
+    let mut kept: std::collections::HashMap<i64, Option<pkgpod_engine::Version>> =
+        std::collections::HashMap::new();
+    let mut version_of = |seq: i64| -> Option<pkgpod_engine::Version> {
+        kept.entry(seq)
+            .or_insert_with(|| app.engine.version(&r.name, seq).ok())
+            .clone()
+    };
+    let mut rows = Vec::new();
+    // The version shown's first file: what the page says of it.
+    let mut shown: Option<(pkgpod_engine::Found, pkgpod_base::Digest, Value)> = None;
+    let mut first_seen: Option<(i64, i64, String)> = None;
+    for f in files.iter().take(PKG_ROWS) {
+        let blob = match objects.resolve(&cur.root, &f.path) {
+            Ok(Some(Entry::Blob { sha256, meta, .. })) => Some((sha256, meta)),
+            _ => None,
+        };
+        let seen = blob.as_ref().and_then(|(sha, _)| {
+            app.engine
+                .seen(sha)
+                .ok()?
+                .into_iter()
+                .find(|x| x.repo == r.name)
+        });
+        let made = seen.as_ref().and_then(|x| version_of(x.version));
+        if f.version == version
+            && shown.is_none()
+            && let Some((sha, meta)) = &blob
+        {
+            shown = Some((f.clone(), *sha, meta.clone()));
+            first_seen = seen.as_ref().map(|x| (x.version, x.added, x.path.clone()));
+        }
+        rows.push(PkgVersionRow {
+            version: f.version.clone(),
+            place: f.extra.clone(),
+            size: crate::serving::human(f.size),
+            added: seen
+                .as_ref()
+                .map(|x| when(Some(x.added)))
+                .unwrap_or_default(),
+            seq: seen.as_ref().map(|x| x.version),
+            actor: made.map(|m| m.actor).unwrap_or_default(),
+            downloads: counts
+                .get(&(name.to_string(), f.version.clone()))
+                .copied()
+                .unwrap_or(0),
+            file: f.path.clone(),
+            shown: f.version == version,
+        });
+    }
+    let fmt = app.engine.format(&r.format)?;
+    let signable = matches!(r.format.as_str(), "deb" | "rpm" | "arch");
+    let signed = signable && r.settings.get("sign").and_then(Value::as_bool) != Some(false);
+    let mut page = PackagePage {
+        s: Shell::anon(),
+        repo: r.name.clone(),
+        format: r.format.clone(),
+        format_title: fmt.title().to_string(),
+        name: name.to_string(),
+        version: version.clone(),
+        latest: version == latest,
+        places: places_of(&version),
+        signed,
+        summary: String::new(),
+        about: String::new(),
+        published: String::new(),
+        by: String::new(),
+        seq: None,
+        downloads,
+        choices,
+        installs: Vec::new(),
+        rows,
+        relations: Vec::new(),
+        used_by: Vec::new(),
+        used_looked: 0,
+        used_all: true,
+        details: Vec::new(),
+        labels: Vec::new(),
+        provenance: Vec::new(),
+        origin: String::new(),
+        stated: Vec::new(),
+        file: String::new(),
+        fields: String::new(),
+    };
+    let Some((f, sha, meta)) = shown else {
+        return Ok(page);
+    };
+    page.file = f.path.clone();
+    page.fields = match meta.get("control").and_then(Value::as_str) {
+        Some(c) => c.to_string(),
+        None => {
+            let mut m = meta.clone();
+            if let Some(o) = m.as_object_mut() {
+                o.retain(|_, v| v.to_string().len() < 4000);
+            }
+            serde_json::to_string_pretty(&m).unwrap_or_default()
+        }
+    };
+    // Who made the version it came in with, and from where.
+    if let Some((seq, added, served)) = &first_seen {
+        page.seq = Some(*seq);
+        page.published = when(Some(*added));
+        if let Some(made) = version_of(*seq) {
+            page.by = made.actor.clone();
+            if let Some(p) = made.provenance.as_ref().and_then(Value::as_object) {
+                page.provenance = p.iter().map(|(k, v)| (k.clone(), s(v))).collect();
+            }
+            page.origin = origin_words(app, caller, &made.origin);
+        }
+        // The labels whose version holds this very file.
+        let mut labels: Vec<String> = app
+            .engine
+            .holding(&r, served, &sha)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|v| v.labels)
+            .collect();
+        labels.sort();
+        labels.dedup();
+        page.labels = labels;
+    }
+    // What it says of itself.
+    let urls = r.setting_list("urls");
+    let base = base_url(app, &r, &urls, host);
+    let mut details = Vec::new();
+    if deb {
+        if let Some(c) = control_of(&meta) {
+            let (first, rest) = description(c.get("Description").unwrap_or(""));
+            page.summary = first;
+            page.about = rest;
+            for k in ["Maintainer", "Homepage"] {
+                if let Some(v) = c.get(k).filter(|v| !v.is_empty()) {
+                    page.stated.push((k.to_string(), v.to_string()));
+                }
+            }
+            for field in RELATIONS {
+                let Some(text) = c.get(field).filter(|t| !t.trim().is_empty()) else {
+                    continue;
+                };
+                for rel in text.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                    page.relations.push(Relation {
+                        field,
+                        text: rel.to_string(),
+                        found: found_where(app, caller, &r, &relation_names(rel)),
+                    });
+                }
+            }
+            if let Some(a) = c.get("Architecture") {
+                details.push(("Arch".to_string(), a.to_string()));
+            }
+            if let Some(i) = c
+                .get("Installed-Size")
+                .and_then(|i| i.trim().parse::<u64>().ok())
+            {
+                details.push(("Installed".to_string(), crate::serving::human(i * 1024)));
+            }
+            let section: Vec<&str> = ["Section", "Priority"]
+                .iter()
+                .filter_map(|k| c.get(k))
+                .collect();
+            if !section.is_empty() {
+                details.push(("Section".to_string(), section.join(" · ")));
+            }
+        }
+        let (used, looked, all) = used_by(app, caller, &r, name);
+        page.used_by = used;
+        page.used_looked = looked;
+        page.used_all = all;
+    } else {
+        for k in ["summary", "description"] {
+            if let Some(t) = meta
+                .get(k)
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                if page.summary.is_empty() {
+                    page.summary = t.lines().next().unwrap_or("").to_string();
+                } else if page.about.is_empty() {
+                    page.about = t.to_string();
+                }
+            }
+        }
+        for (k, label) in [
+            ("license", "License"),
+            ("homepage", "Homepage"),
+            ("author", "Author"),
+            ("maintainer", "Maintainer"),
+        ] {
+            if let Some(t) = meta
+                .get(k)
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                page.stated.push((label.to_string(), t.to_string()));
+            }
+        }
+    }
+    let mut at: Vec<String> = files
+        .iter()
+        .filter(|x| x.version == version)
+        .map(|x| x.extra.clone())
+        .collect();
+    at.dedup();
+    details.insert(0, ("Where".to_string(), at.join(", ")));
+    details.push(("Size".to_string(), crate::serving::human(f.size)));
+    details.push(("SHA-256".to_string(), sha.hex()));
+    page.details = details;
+    // How to install it.
+    let step = |label: &str, text: String| UseLine {
+        label: label.to_string(),
+        text,
+    };
+    let way = |id: &'static str, label: &'static str, steps: Vec<UseLine>| Method {
+        id,
+        label,
+        lead: String::new(),
+        steps,
+    };
+    if deb {
+        page.installs.push(way(
+            "apt",
+            "apt",
+            vec![step("Install", format!("sudo apt install {name}"))],
+        ));
+        page.installs.push(way(
+            "pin",
+            "This version",
+            vec![step(
+                "Install this version",
+                format!("sudo apt install {name}={version}"),
+            )],
+        ));
+        if let Some(p) = pool_path(app, &cur, &f, &sha, &meta) {
+            page.installs.push(way(
+                "file",
+                ".deb file",
+                vec![step("Download", format!("curl -fLO {base}{p}"))],
+            ));
+        }
+    } else {
+        let lines: Vec<UseLine> = usage(app, &r, &urls, host, "")
+            .into_iter()
+            .filter(|l| {
+                let w = l.label.to_lowercase();
+                w.starts_with("install") || w.starts_with("pull")
+            })
+            .map(|l| step(&l.label, with_name(&l.text, name)))
+            .collect();
+        if !lines.is_empty() {
+            page.installs.push(way("use", "Install", lines));
+        }
+        if let Some(t) = this_version(&r.format, name, &version) {
+            page.installs.push(way(
+                "pin",
+                "This version",
+                vec![step("Install this version", t)],
+            ));
+        }
+    }
+    Ok(page)
+}
+
+/// Where a deb file is served: its pool path in the current version's
+/// served tree, as the publish put it there.
+fn pool_path(
+    app: &App,
+    cur: &pkgpod_engine::Version,
+    f: &pkgpod_engine::Found,
+    sha: &pkgpod_base::Digest,
+    meta: &Value,
+) -> Option<String> {
+    use pkgpod_deb::pool::Layout;
+    let comp = f.path.strip_prefix("dists/")?.split('/').nth(1)?;
+    let get = |k: &str| meta.get(k).and_then(Value::as_str).unwrap_or("");
+    let (pkg, ver, arch) = (get("package"), get("version"), get("architecture"));
+    let source = Some(get("source")).filter(|s| !s.is_empty()).unwrap_or(pkg);
+    let view = cur.served();
+    let objects = app.engine.objects();
+    let layout = match objects.resolve(&view, "dists/_pool").ok()? {
+        Some(Entry::Value { value }) => value.as_str().and_then(Layout::parse),
+        _ => None,
+    }
+    .unwrap_or(Layout::Name);
+    let p = format!(
+        "{}/{pkg}_{}_{arch}.deb",
+        layout.dir(comp, source, &sha.hex()).ok()?,
+        pkgpod_deb::version::without_epoch(ver)
+    );
+    matches!(objects.resolve(&view, &p), Ok(Some(Entry::Blob { sha256, .. })) if sha256 == *sha)
+        .then_some(p)
+}
+
+/// The packages of `names` in the repositories `caller` reads, this
+/// repository's first: (address, `version in repo`), one per name.
+fn found_where(
+    app: &App,
+    caller: &Caller,
+    r: &pkgpod_engine::RepoInfo,
+    names: &[String],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for n in names {
+        let Ok(hits) = app.engine.search(n, None, 200) else {
+            continue;
+        };
+        let mut hits: Vec<_> = hits
+            .into_iter()
+            .filter(|h| h.name == *n && h.format == r.format)
+            .collect();
+        // This repository's first, then the newest version.
+        let f = app.engine.format(&r.format).ok();
+        hits.sort_by(|a, b| {
+            (a.repo != r.name)
+                .cmp(&(b.repo != r.name))
+                .then_with(|| match &f {
+                    Some(f) => f.version_cmp(&b.version, &a.version),
+                    None => std::cmp::Ordering::Equal,
+                })
+        });
+        let hit = hits.into_iter().find(|h| {
+            app.engine
+                .repo(&h.repo)
+                .is_ok_and(|o| crate::serving::role(app, caller, &o) >= Some(Role::Read))
+        });
+        if let Some(h) = hit {
+            let words = if h.repo == r.name {
+                format!("{} {} here", h.name, h.version)
+            } else {
+                format!("{} {} in {}", h.name, h.version, h.repo)
+            };
+            out.push((pkg_href(&h.repo, &h.name), words));
+        }
+    }
+    out
+}
+
+/// The deb packages of the hosted repositories `caller` reads whose
+/// relations name `name`; how many were looked at, and whether that was
+/// all of them ([`USED_BY_LOOK`]).
+fn used_by(
+    app: &App,
+    caller: &Caller,
+    r: &pkgpod_engine::RepoInfo,
+    name: &str,
+) -> (Vec<UsedBy>, usize, bool) {
+    let mut out = Vec::new();
+    let mut looked = 0;
+    let repos = app.engine.repos().unwrap_or_default();
+    let mut repos: Vec<_> = repos
+        .into_iter()
+        .filter(|o| o.format == r.format && o.kind == Kind::Hosted)
+        .filter(|o| crate::serving::role(app, caller, o) >= Some(Role::Read))
+        .collect();
+    repos.sort_by_key(|o| o.name != r.name);
+    for o in repos {
+        let Some(root) = app.engine.current(&o).ok().flatten().map(|v| v.root) else {
+            continue;
+        };
+        for f in app
+            .engine
+            .search("", Some(&o.name), USED_BY_LOOK)
+            .unwrap_or_default()
+        {
+            if looked >= USED_BY_LOOK {
+                return (out, looked, false);
+            }
+            looked += 1;
+            if f.name == name
+                || out
+                    .iter()
+                    .any(|u: &UsedBy| u.repo == o.name && u.name == f.name)
+            {
+                continue;
+            }
+            let Ok(Some(Entry::Blob { meta, .. })) = app.engine.objects().resolve(&root, &f.path)
+            else {
+                continue;
+            };
+            let Some(c) = control_of(&meta) else { continue };
+            let hit = RELATIONS.iter().find_map(|field| {
+                let text = c.get(field)?;
+                text.split(',')
+                    .map(str::trim)
+                    .find(|rel| relation_names(rel).iter().any(|n| n == name))
+                    .map(|rel| format!("{field}: {rel}"))
+            });
+            if let Some(relation) = hit {
+                out.push(UsedBy {
+                    href: pkg_href(&o.name, &f.name),
+                    name: f.name.clone(),
+                    version: f.version.clone(),
+                    repo: o.name.clone(),
+                    relation,
+                });
+            }
+        }
+    }
+    (out, looked, true)
+}
+
+/// Where a version came from, in words; a repository it names only to
+/// who may read it.
+fn origin_words(app: &App, caller: &Caller, o: &pkgpod_engine::Origin) -> String {
+    use pkgpod_engine::Origin;
+    let reads = |repo: &str| {
+        app.engine
+            .repo(repo)
+            .is_ok_and(|r| crate::serving::role(app, caller, &r) >= Some(Role::Read))
+    };
+    match o {
+        Origin::Create => "made with the repository".into(),
+        Origin::Upload => "an upload".into(),
+        Origin::Change => "a change of the repository".into(),
+        Origin::Cleanup => "a cleanup".into(),
+        Origin::Rollback { version } => format!("a rollback to @{version}"),
+        Origin::Promote { repo, version } => match (repo, version) {
+            (Some(p), Some(v)) if reads(p) => format!("promoted from {p} @{v}"),
+            (Some(p), None) if reads(p) => format!("promoted from {p}"),
+            _ => "promoted from another repository".into(),
+        },
+        Origin::Republish => "published again".into(),
+        Origin::Import { .. } => "an import".into(),
+        Origin::Hotfix {
+            label,
+            version,
+            repo,
+            ..
+        } => match repo {
+            Some(p) if reads(p) => format!("a hotfix on {label} (@{version}) from {p}"),
+            Some(_) => format!("a hotfix on {label} (@{version}) from another repository"),
+            None => format!("a hotfix on {label} (@{version})"),
+        },
+        Origin::Sync { .. } => "a mirror's sync".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_package_relations_and_addresses() {
+        assert_eq!(
+            relation_names("libc6 (>= 2.36) | libc6.1:any [amd64], hello-data (= 1.0)"),
+            ["libc6", "libc6.1", "hello-data"]
+        );
+        assert_eq!(relation_names(" "), Vec::<String>::new());
+        assert_eq!(pkg_href("npm", "@team/lib"), "/r/npm/p/@team/lib");
+        assert_eq!(pkg_href("web", "a b"), "/r/web/p/a%20b");
+        assert_eq!(
+            description("Says hello\n It greets.\n .\n Twice."),
+            ("Says hello".to_string(), "It greets.\n\nTwice.".to_string())
+        );
+    }
+}

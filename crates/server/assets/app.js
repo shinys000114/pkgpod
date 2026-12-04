@@ -528,11 +528,6 @@
       window.htmx.ajax("GET", url, "#ver-result");
       return;
     }
-    var close = ev.target.closest(".close-detail");
-    if (close) {
-      close.closest(".pkg-detail").remove();
-      return;
-    }
     // Sort a table by a column's text (sizes by their bytes).
     var th = ev.target.closest("table.sortable th");
     if (th && !th.classList.contains("pick")) {

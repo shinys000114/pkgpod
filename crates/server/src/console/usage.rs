@@ -1586,7 +1586,12 @@ pub(crate) fn use_render(
         }
         token_note = note;
     }
+    let (mut ways, aside) = methods(&r.format, usage);
     let role = crate::serving::role(app, caller, r);
+    // Publishing, a way of its own, to who may write here.
+    if role < Some(Role::Write) {
+        ways.retain(|w| w.id != "publish");
+    }
     render(&UsePart {
         repo: r.name.clone(),
         place: place.clone(),
@@ -1606,8 +1611,45 @@ pub(crate) fn use_render(
                 (d, on)
             })
             .collect(),
-        usage,
+        ways,
+        aside,
+        key: signing_key(app, r),
+        public_url: if crate::serving::visibility(app, r).is_public() {
+            base_url(app, r, &urls, host)
+        } else {
+            String::new()
+        },
+        key_url: format!("{}key.asc", base_url(app, r, &urls, host)),
     })
+}
+
+/// What signs a repository's indexes, as How to use names it: the
+/// key's name and the fingerprints of the keys that sign now (two
+/// during its rotation); none for a repository that is not signed.
+pub(crate) fn signing_key(app: &App, r: &pkgpod_engine::RepoInfo) -> Option<(String, Vec<String>)> {
+    let signs = match (r.format.as_str(), r.kind) {
+        ("deb" | "rpm" | "arch", Kind::Hosted) => {
+            r.settings.get("sign").and_then(Value::as_bool) != Some(false)
+        }
+        ("deb", Kind::Mirror) => r.setting_bool("resign"),
+        _ => false,
+    };
+    if !signs {
+        return None;
+    }
+    let named = Some(r.setting_str("key")).filter(|k| !k.is_empty());
+    let name = match named {
+        Some(k) => k.to_string(),
+        None => app.keys.list().ok()?.into_iter().find(|k| k.default)?.name,
+    };
+    let fprs = app
+        .keys
+        .signers(Some(&name))
+        .ok()?
+        .iter()
+        .map(|k| grouped(&k.fingerprint()))
+        .collect();
+    Some((name, fprs))
 }
 
 pub(crate) async fn use_part(

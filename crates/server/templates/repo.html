@@ -5,9 +5,13 @@
 {% block main %}
 <div class="page-head">
   <div class="title">
-    <h1>{{ name }} <span class="fmt fmt-{{ format }}">{{ format_title }}</span>{% if kind != "hosted" %}<span class="tag">{{ kind }}</span>{% endif %}{% if visibility != "private" %}<span class="tag">{{ visibility }}</span>{% endif %}</h1>
+    <h1>{{ name }} <span class="fmt fmt-{{ format }}">{{ format_title }}</span>{% if kind != "hosted" %}<span class="tag">{{ kind }}</span>{% endif %}{% if visibility != "private" %}<span class="tag">{{ visibility }}</span>{% endif %}{% if !signed.is_empty() %}<span class="tag st-ok">signed · {{ signed }}</span>{% endif %}</h1>
     {% if !description.is_empty() %}<p class="sub">{{ description }}</p>{% endif %}
   </div>
+  {% if !public_url.is_empty() || can_write %}<div class="actions">
+    {% if !public_url.is_empty() %}<a class="button" href="{{ public_url }}">Public page</a>{% endif %}
+    {% if can_write %}<a class="button primary" href="/r/{{ name }}?tab=actions">Upload</a>{% endif %}
+  </div>{% endif %}
 </div>
 <div class="stats">
   {% for st in stats %}<div class="stat"><span class="k">{{ st.label }}</span><span class="v{% if !st.state.is_empty() %} st-{{ st.state }}{% endif %}">{{ st.value }}</span></div>{% endfor %}

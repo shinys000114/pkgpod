@@ -4,10 +4,16 @@
 {% block main %}
 {% include "server_tabs.html" %}
 <div id="server-result"></div>
-{% if tab == "overview" %}
-<div class="stats glance">{% for g in glance %}<a class="stat" href="{{ g.href }}"{% if !g.remedy.is_empty() %} title="{{ g.remedy }}"{% endif %}><span class="k">{{ g.label }}</span><span class="v{% if !g.state.is_empty() %} st-{{ g.state }}{% endif %}">{{ g.value }}</span></a>{% endfor %}</div>
+{% if tab == "status" %}
+{{ status|safe }}
+<section class="card">
+  <div class="card-head"><h2>Every check</h2><span class="hint">what <code>pkgpod doctor</code> asks of the running server: also its database read whole, the TLS files, the keys' expiry and whether every upstream answers (a few seconds)</span>
+    <button type="button" hx-get="/admin/server/doctor" hx-target="#doctor" hx-indicator="#doctor">Run every check</button></div>
+  <div id="doctor"><p class="empty">Run when asked.</p></div>
+</section>
+{% else if tab == "audit" %}
 <div class="card">
-  <div class="card-head"><h2>Recent changes</h2><span class="hint">who changed what, the newest twenty (<code>GET /api/v1/audit</code> has 500)</span></div>
+  <div class="card-head"><h2>Audit log</h2><span class="hint">who changed what, the newest 200 (<code>GET /api/v1/audit</code> has 500)</span></div>
   <div class="table-wrap"><table class="changes"><thead><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr></thead><tbody>
   {% for a in audit %}<tr><td class="nowrap">{{ a.when }}</td><td class="nowrap">{{ a.actor }}</td><td class="nowrap">{{ a.action }}{% if !a.target.is_empty() %} <b>{{ a.target }}</b>{% endif %}</td><td class="detail muted"><div title="{{ a.detail }}">{{ a.detail }}</div></td></tr>{% endfor %}
   </tbody></table></div>

@@ -8,15 +8,32 @@
     {% if can_write %}<label class="check"><input type="checkbox" name="write"> may upload</label>{% endif %}
     <select name="days" aria-label="Expires"><option value="30">30 days</option><option value="90" selected>90 days</option><option value="365">a year</option><option value="0">never expires</option></select>
     <button type="submit">Make a token for {{ repo }}</button>
+    {% if !public_url.is_empty() %}<span class="muted small push-right">public: no token needed to read</span>{% endif %}
   </form>
   <div id="use-result" class="card-body results"></div>
   {% else %}<div class="card-body"><p class="notice">{{ token_note }}</p></div>{% endif %}
   {% if dists.len() > 1 %}<div class="card-body dist-switch"><span class="muted small">For the {{ noun }}</span>{% for (d, on) in dists %} <button type="button" class="link{% if on %} on{% endif %}" hx-get="/r/{{ repo }}/use?dist={{ d|urlencode }}" hx-target="#tab"{% if on %} aria-pressed="true"{% endif %}>{{ d }}</button>{% endfor %}</div>{% endif %}
   <div class="card-body use">
-  {% for u in usage %}<div class="use-step">
+  <div class="ways{% if ways.len() == 1 %} one{% endif %}"{% if ways.len() > 1 %} role="radiogroup" aria-label="How"{% endif %}>
+    {% if ways.len() > 1 %}{% for w in ways %}<input type="radio" name="way" id="use-way-{{ w.id }}"{% if loop.first %} checked{% endif %}><label for="use-way-{{ w.id }}">{{ w.label }}</label>{% endfor %}{% endif %}
+    {% for w in ways %}<div class="way">
+      {% if !w.lead.is_empty() %}<p class="muted">{{ w.lead }}</p>{% endif %}
+      {% for u in w.steps %}<div class="use-step">
+        <p class="use-label">{{ u.label }}</p>
+        <div class="code"><pre class="log">{{ u.text }}</pre><button class="copy" type="button" aria-label="Copy">Copy</button></div>
+      </div>{% endfor %}
+    </div>{% endfor %}
+  </div>
+  {% for u in aside %}<div class="use-step">
     <p class="use-label">{{ u.label }}</p>
     <div class="code"><pre class="log">{{ u.text }}</pre><button class="copy" type="button" aria-label="Copy">Copy</button></div>
   </div>{% endfor %}
-  {% if usage.is_empty() %}<p class="empty">Nothing to say for this repository yet.</p>{% endif %}
+  {% if ways.is_empty() && aside.is_empty() %}<p class="empty">Nothing to say for this repository yet.</p>{% endif %}
   </div>
+  {% if key.is_some() || !public_url.is_empty() %}
+  <div class="card-body use-key">
+    {% if let Some((name, fprs)) = key %}<span><span class="muted">Signing key</span> <b>{{ name }}</b> · {% for f in fprs %}<span class="mono">{{ f }}</span>{% if !loop.last %}, {% endif %}{% endfor %}</span> <a href="{{ key_url }}">key.asc</a>{% endif %}
+    {% if !public_url.is_empty() %}<span class="muted">Its page for people without an account: <a href="{{ public_url }}">{{ public_url }}</a></span>{% endif %}
+  </div>
+  {% endif %}
 </div>

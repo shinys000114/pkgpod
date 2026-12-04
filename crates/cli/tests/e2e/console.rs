@@ -622,7 +622,9 @@ fn server_sections_jobs_and_logs() {
         (r.status().as_u16(), r.text().unwrap())
     };
     for (p, has) in [
-        ("/admin/server", "Recent changes"),
+        ("/admin/server", "Every check"),
+        ("/admin/server/status", "Recent jobs"),
+        ("/admin/server/audit", "Audit log"),
         ("/admin/server/serving", "Serving listeners"),
         ("/admin/server/storage", "Garbage collection"),
         ("/admin/server/keys", "Signing keys"),
@@ -634,8 +636,12 @@ fn server_sections_jobs_and_logs() {
         assert!(st == 200 && body.contains(has), "{p}: {st} {body}");
     }
     let overview = ops.text("/admin/server");
-    let failed = r#"<a class="stat" href="/admin/server/jobs?state=failed">"#;
-    assert!(overview.contains(failed), "{overview}");
+    let failed = r#"<b>Syncs and imports</b><span class="check-text">0 running, 1 failed in the last day</span></summary><div class="check-more"><a href="/admin/server/jobs?state=failed">Jobs</a>"#;
+    let bad = r#"<details class="check check-bad"><summary><span class="dot" aria-hidden="true"></span><b>Syncs and imports</b>"#;
+    assert!(
+        overview.contains(failed) && overview.contains(bad),
+        "{overview}"
+    );
     let storage = ops.text("/admin/server/storage");
     let ok = !storage.contains("Trusted publishing");
     assert!(ok, "one section: {storage}");
@@ -1545,9 +1551,13 @@ fn console_packages_filter_download_details_bulk() {
     let csp = r.headers()["content-security-policy"].to_str().unwrap();
     assert!(csp.contains("img-src 'self' data: https: http:"), "{csp}");
     assert!(csp.contains("script-src 'self';"), "{csp}");
-    // Details: when it came, its digest.
-    let d = pk.text("/r/r/pkg?path=el9%2Fhello-rpm-1.0-1.noarch.rpm");
-    let details = d.contains("Came in") && d.contains("version 2 ·") && d.contains("SHA-256");
+    // Its page: when each file came, its digest; the list links it.
+    assert!(all.contains("href=\"/r/r/p/hello-rpm\""), "{all}");
+    let d = pk.text("/r/r/p/hello-rpm?v=1.0-1");
+    let details = d.contains("<span class=\"ver-big\">1.0-1</span>")
+        && d.contains("<th>Came in</th>")
+        && d.contains(">@2</a> · ")
+        && d.contains("<dt>SHA-256</dt>");
     assert!(details, "{d}");
     // Browse as served: each file's address to copy.
     let b = pk.text("/r/r/tree?path=el9/Packages");
@@ -1821,7 +1831,9 @@ fn console_frame_dark_phone_and_one_origin() {
         "/account",
         "/new",
         "/r/web",
+        "/r/web/p/hello.txt",
         "/admin/server",
+        "/admin/server/audit",
         "/admin/server/jobs",
     ] {
         let r = boss.get(p).send().unwrap();
@@ -1860,5 +1872,187 @@ fn console_frame_dark_phone_and_one_origin() {
                 "{p}"
             );
         }
+    }
+}
+
+/// A page's status and body, as a console session gets it.
+fn console_page(c: &Console, p: &str) -> (u16, String) {
+    let r = c.get(p).send().unwrap();
+    (r.status().as_u16(), r.text().unwrap())
+}
+
+/// A repository's How to use in ways to pick, with what signs it and
+/// its public page; a package's page from the catalog: how to install
+/// it, its versions, what it depends on and what depends on it among
+/// what the viewer reads, its details and where it came from. Each to
+/// who may read the repository, and nothing of another one it may not.
+#[test]
+fn console_repo_use_and_package_pages_for_their_viewers() {
+    let s = Server::start();
+    s.cli(&["key", "generate", "main", "acme <acme@example.invalid>"])
+        .unwrap();
+    s.add_repo("web deb visibility=public");
+    s.pkgpod("op web dist-set name=noble -y");
+    s.add_repo("hid deb sign=false");
+    s.pkgpod("op hid dist-set name=noble -y");
+    let built = |name: &str, version: &str, extra: &str| {
+        build_deb(s.dir.path(), name, version, "all", "gzip", extra)
+    };
+    if have("dpkg-deb") {
+        for (repo, deb) in [
+            (
+                "web",
+                built("hello", "1.0", "Depends: hello-data (>= 1.0), libc6\n"),
+            ),
+            (
+                "web",
+                built("hello", "1.1", "Depends: hello-data (>= 1.0), libc6\n"),
+            ),
+            ("web", built("hello-data", "1.0", "")),
+            ("hid", built("acme-tool", "0.1", "Depends: hello\n")),
+        ] {
+            s.pkgpod(&format!("upload {repo} {} -s dists=noble", deb.display()));
+        }
+    }
+    s.pkgpod("label web stable");
+    s.add_user("ann", &[("web", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let ann = Console::login(&s, "ann", "ann-password");
+    // The repository's head: signed, its public page, Upload to writers.
+    let head = boss.text("/r/web");
+    for want in [
+        "<span class=\"tag st-ok\">signed · main</span>",
+        ">Public page</a>",
+        "href=\"/r/web?tab=actions\">Upload</a>",
+        "<span class=\"k\">Labels</span><span class=\"v\">1 · stable @",
+    ] {
+        assert!(head.contains(want), "{want}: {head}");
+    }
+    let head = ann.text("/r/web");
+    assert!(!head.contains(">Upload</a>"), "{head}");
+    // How to use: the ways, each in the page; the key that signs.
+    let fpr = s.json(&["key", "list"])[0]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let used = boss.text("/r/web/use");
+    for want in [
+        "id=\"use-way-steps\" checked><label for=\"use-way-steps\">Step by step</label>",
+        "<label for=\"use-way-deb822\">deb822</label>",
+        "<label for=\"use-way-pin\">Pin a label</label>",
+        "<label for=\"use-way-publish\">Publish</label>",
+        "@stable/ noble main",
+        "Signing key</span> <b>main</b>",
+        &fpr[..4],
+        "/web/key.asc\">key.asc</a>",
+        "Its page for people without an account",
+    ] {
+        assert!(used.contains(want), "{want}: {used}");
+    }
+    let used = ann.text("/r/web/use");
+    assert!(!used.contains("use-way-publish"), "{used}");
+    if !have("dpkg-deb") {
+        return;
+    }
+    // The package's page: the latest, how to install it and this
+    // version, its .deb where it is served.
+    for (who, c) in [("boss", &boss), ("ann", &ann)] {
+        let (st, p) = console_page(c, "/r/web/p/hello");
+        assert_eq!(st, 200, "{who}: {p}");
+        for want in [
+            "<h1>hello <span class=\"ver-big\">1.1</span><span class=\"tag accent\">latest in noble</span>",
+            "<p class=\"sub\">test package hello</p>",
+            "sudo apt install hello</pre>",
+            "sudo apt install hello=1.1</pre>",
+            "/web/pool/main/h/hello/hello_1.1_all.deb</pre>",
+            "<option value=\"1.0\">1.0 (noble)</option>",
+            "<dt>Maintainer</dt>",
+            "<dt>SHA-256</dt>",
+            "<span class=\"tag\">stable</span>",
+            "<td class=\"mono\">hello-data (&#62;= 1.0)</td><td><a href=\"/r/web/p/hello-data\">hello-data 1.0 here</a></td>",
+            "not in a repository you read",
+            "an upload",
+            "<summary>Every field it was stored with</summary><pre class=\"log\">Package: hello\nVersion: 1.1\n",
+        ] {
+            assert!(p.contains(want), "{who}: {want}: {p}");
+        }
+        // What depends on it: only where the viewer reads.
+        let (_, data) = console_page(c, "/r/web/p/hello-data");
+        let ok = data.contains("<a href=\"/r/web/p/hello\"><b>hello</b></a>")
+            && data.contains("Depends: hello-data (&#62;= 1.0)");
+        assert!(ok, "{who}: {data}");
+        // hid's package names hello: shown to who reads hid.
+        assert_eq!(p.contains("acme-tool"), who == "boss", "{who}: {p}");
+    }
+    let (_, p) = console_page(&boss, "/r/web/p/hello?v=1.0");
+    let ok = p.contains("<span class=\"ver-big\">1.0</span>")
+        && !p.contains("latest in")
+        && p.contains("sudo apt install hello=1.0</pre>");
+    assert!(ok, "{p}");
+    // Used by names a package of another repository to who reads it.
+    let (_, hello) = console_page(&boss, "/r/hid/p/acme-tool");
+    assert!(
+        hello.contains("<a href=\"/r/web/p/hello\">hello 1.1 in web</a>"),
+        "{hello}"
+    );
+    // Not to who may not read the repository (as if it were not
+    // there), nor a name not there.
+    let (st, hid) = console_page(&ann, "/r/hid/p/acme-tool");
+    assert!(st == 404 && !hid.contains("test package"), "{st} {hid}");
+    assert_eq!(console_page(&ann, "/r/web/p/nothing").0, 404);
+    let anon = reqwest::blocking::Client::new()
+        .get(format!("{}/r/web/p/hello", s.api))
+        .send()
+        .unwrap();
+    assert!(anon.url().path().ends_with("/login"), "{}", anon.url());
+}
+
+/// The server's Status to server admins: the jobs running, every check
+/// it can tell without asking anything outside (each with what fixes
+/// it), the recent jobs, drawn again every 15 seconds; every check of
+/// doctor when asked; the audit log in a tab of its own. None of it to
+/// anyone else.
+#[test]
+fn console_server_status_checks_jobs_and_audit() {
+    let s = Server::start();
+    s.add_repo("mir deb mirror source=http://127.0.0.1:9/ dists=stable");
+    assert!(s.cli(&["sync", "mir", "--wait"]).is_err());
+    s.add_user("dev", &[("*", "admin")]);
+    let ops = Console::admin(&s, "ops");
+    let status = ops.text("/admin/server");
+    for want in [
+        "<a class=\"tab\" href=\"/admin/server\" aria-selected=\"true\">Status</a>",
+        "hx-get=\"/admin/server/status\" hx-trigger=\"every 15s\"",
+        "<span class=\"mark mark-bad\" aria-hidden=\"true\">!</span>",
+        "need attention</b>",
+        "<b>Listeners</b>",
+        "<b>Free in storage main",
+        "<b>Read cache</b>",
+        "<h2>Recent jobs</h2>",
+        "<b>sync mir</b>",
+        "<span class=\"badge bad\">failed</span>",
+        "hx-get=\"/admin/server/doctor\"",
+    ] {
+        assert!(status.contains(want), "{want}: {status}");
+    }
+    let part = ops.text("/admin/server/status");
+    let alone = part.trim_start().starts_with("<div id=\"status\"") && !part.contains("<aside");
+    assert!(alone, "{part}");
+    let doctor = ops.text("/admin/server/doctor");
+    let all = doctor.contains("<b>integrity</b>") && doctor.contains("<b>schema</b>");
+    assert!(all, "{doctor}");
+    let audit = ops.text("/admin/server/audit");
+    let ok = audit.contains("<h2>Audit log</h2>") && audit.contains("repo create");
+    assert!(ok, "{audit}");
+    let dev = Console::login(&s, "dev", "dev-password");
+    for p in [
+        "/admin/server",
+        "/admin/server/audit",
+        "/admin/server/status",
+        "/admin/server/doctor",
+    ] {
+        let (st, body) = console_page(&dev, p);
+        let refused = st == 403 || body.contains("server admin");
+        assert!(refused && !body.contains("check-text"), "{p}: {st} {body}");
     }
 }

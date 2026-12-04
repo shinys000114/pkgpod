@@ -615,9 +615,11 @@ pub(crate) fn picked_repos(form: &[(String, String)], every: bool) -> Result<Vec
 #[template(path = "server.html")]
 pub(crate) struct ServerPage {
     pub(crate) s: Shell,
-    /// The section shown: overview, serving, storage, keys, publishing.
+    /// The section shown: status, serving, storage, keys, publishing,
+    /// audit.
     pub(crate) tab: &'static str,
-    pub(crate) glance: Vec<Glance>,
+    /// The Status tab's part ([`StatusPart`]), drawn.
+    pub(crate) status: String,
     pub(crate) listener_prefill: String,
     pub(crate) listeners: Vec<ListenerRow>,
     pub(crate) keys: Vec<KeyRow>,
@@ -645,13 +647,281 @@ pub(crate) struct ServerPage {
     pub(crate) hosts: Vec<HostRow>,
 }
 
-/// The Server pages' sections other than the overview (jobs and logs
-/// have their own pages).
-pub(crate) const SERVER_TABS: [&str; 4] = ["serving", "storage", "keys", "publishing"];
+/// The Server pages' sections other than Status (jobs and logs have
+/// their own pages).
+pub(crate) const SERVER_TABS: [&str; 5] = ["serving", "storage", "keys", "publishing", "audit"];
 
 pub(crate) async fn server_page(State(app): St, v: Viewer, headers: HeaderMap) -> Response {
     let s = v.shell("server");
-    page(s, server_tab_page(app, v, headers, "overview").await)
+    page(s, server_tab_page(app, v, headers, "status").await)
+}
+
+/// One check of the Status tab: how it stands, in words, what fixes
+/// it and where that is done.
+pub struct Check {
+    pub name: String,
+    /// ok, warn, bad, run, or info.
+    pub state: &'static str,
+    pub text: String,
+    pub remedy: String,
+    pub href: String,
+    pub action: &'static str,
+}
+
+/// A job queued or running, as the Status tab shows it.
+pub struct JobCard {
+    pub id: i64,
+    pub kind: String,
+    pub repo: String,
+    pub state: String,
+    pub started: String,
+    pub actor: String,
+    /// How far its log says it got, in words; empty when it says not.
+    pub progress: String,
+}
+
+/// A recent job, a row of the Status tab.
+pub struct JobLine {
+    pub id: i64,
+    pub kind: String,
+    pub repo: String,
+    pub actor: String,
+    pub state: String,
+    pub started: String,
+    pub took: String,
+    pub summary: String,
+}
+
+/// The Status tab's part, drawn again every 15 seconds: the jobs
+/// running, the checks that read nothing from outside (doctor's quick
+/// ones, the listeners, keys, read caches, jobs and log), the recent
+/// jobs.
+#[derive(Template)]
+#[template(path = "server_status.html")]
+pub(crate) struct StatusPart {
+    pub(crate) running: Vec<JobCard>,
+    pub(crate) checks: Vec<Check>,
+    pub(crate) passing: usize,
+    /// bad, warn or ok: the worst of the checks.
+    pub(crate) worst: &'static str,
+    pub(crate) recent: Vec<JobLine>,
+    pub(crate) version: &'static str,
+    pub(crate) up: String,
+}
+
+/// Where a check's page is, in words.
+fn action_of(href: &str) -> &'static str {
+    match href.split('?').next().unwrap_or("") {
+        "/admin/server/serving" => "Listeners & hosts",
+        "/admin/server/keys" => "Signing keys",
+        "/admin/server/storage" => "Storage",
+        "/admin/server/jobs" => "Jobs",
+        "/admin/server/logs" => "Logs",
+        "/admin/server/publishing" => "CI & webhooks",
+        _ => "",
+    }
+}
+
+/// The checks of `items` (doctor's findings) as the Status tab lists
+/// them, each linked where it is seen whole.
+fn checks_of(items: Vec<crate::ops::doctor::Item>) -> Vec<Check> {
+    use crate::ops::doctor::Level;
+    items
+        .into_iter()
+        .map(|i| {
+            let href = match i.id.as_str() {
+                "disk" | "storage" | "gc" | "scrub" | "cache" => "/admin/server/storage",
+                "listener" | "tls" | "address" => "/admin/server/serving",
+                "key" => "/admin/server/keys",
+                "hooks" | "webhook" => "/admin/server/publishing",
+                "jobs" | "job" => "/admin/server/jobs",
+                _ => "",
+            };
+            Check {
+                name: match i.of.as_str() {
+                    "" => i.id.clone(),
+                    of => format!("{} {of}", i.id),
+                },
+                state: match i.level {
+                    Level::Ok => "ok",
+                    Level::Warn => "warn",
+                    Level::Fail => "bad",
+                },
+                text: i.said,
+                remedy: i.remedy.unwrap_or_default(),
+                action: action_of(href),
+                href: href.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// The Status tab's part. Blocking.
+pub(crate) fn status_part_of(app: &App) -> StatusPart {
+    let mut checks: Vec<Check> = server_glance(app, &listener_rows(app), &key_rows(app))
+        .into_iter()
+        .map(|g| Check {
+            name: g.label,
+            state: if g.state.is_empty() { "info" } else { g.state },
+            text: g.value,
+            remedy: g.remedy,
+            action: action_of(g.href),
+            href: g.href.to_string(),
+        })
+        .collect();
+    let mut cache = checks_of(crate::ops::cache::doctor(app));
+    for c in &mut cache {
+        c.name = c.name.replacen("cache", "Read cache", 1);
+    }
+    checks.extend(cache);
+    // The worst first, in the order they came.
+    let rank = |s: &str| match s {
+        "bad" => 0,
+        "warn" => 1,
+        _ => 2,
+    };
+    checks.sort_by_key(|c| rank(c.state));
+    let passing = checks.iter().filter(|c| rank(c.state) == 2).count();
+    let worst = match checks.first().map(|c| c.state) {
+        Some("bad") => "bad",
+        Some("warn") => "warn",
+        _ => "ok",
+    };
+    let f = crate::jobs::Filter {
+        state: Some("active".to_string()),
+        ..Default::default()
+    };
+    let running = crate::jobs::find(&app.db, &f, 20)
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .map(|j| JobCard {
+            progress: if j.state == "running" {
+                live_job(app, &j, false).at
+            } else {
+                String::new()
+            },
+            id: j.id,
+            kind: j.kind,
+            repo: j.repo,
+            state: j.state,
+            started: j
+                .started
+                .map(|t| ago(t, pkgpod_base::now()))
+                .unwrap_or_else(|| "not yet".into()),
+            actor: j.actor,
+        })
+        .collect();
+    let recent = crate::jobs::list(&app.db, None, 8)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|j| j.finished.is_some())
+        .map(|j| JobLine {
+            took: match (j.started, j.finished) {
+                (Some(a), Some(b)) if b >= a => took(b - a),
+                _ => String::new(),
+            },
+            started: when(j.started.or(Some(j.created))),
+            summary: j.summary.lines().next().unwrap_or("").to_string(),
+            id: j.id,
+            kind: j.kind,
+            repo: j.repo,
+            actor: j.actor,
+            state: j.state,
+        })
+        .collect();
+    StatusPart {
+        running,
+        passing,
+        worst,
+        checks,
+        recent,
+        version: pkgpod_base::version(),
+        up: took(pkgpod_base::now() - app.started),
+    }
+}
+
+/// The Status tab's part alone (what the tab asks for again every 15
+/// seconds), to server admins.
+pub(crate) async fn server_status(State(app): St, v: Viewer) -> Response {
+    if let Err(e) = app.require_admin(&v.caller) {
+        return err_part(e);
+    }
+    match tokio::task::spawn_blocking(move || status_part_of(&app)).await {
+        Ok(p) => render(&p),
+        Err(_) => msg(false, panicked()),
+    }
+}
+
+#[derive(Template)]
+#[template(path = "server_doctor.html")]
+pub(crate) struct DoctorPart {
+    pub(crate) checks: Vec<Check>,
+    pub(crate) passing: usize,
+}
+
+/// Every check of the running server, as `GET /api/v1/doctor` makes
+/// them (its database read whole, every upstream asked): when asked.
+pub(crate) async fn server_doctor(State(app): St, v: Viewer) -> Response {
+    if let Err(e) = app.require_admin(&v.caller) {
+        return err_part(e);
+    }
+    let mut checks = checks_of(crate::ops::doctor::running(&app).await);
+    checks.sort_by_key(|c| match c.state {
+        "bad" => 0,
+        "warn" => 1,
+        _ => 2,
+    });
+    render(&DoctorPart {
+        passing: checks.iter().filter(|c| c.state == "ok").count(),
+        checks,
+    })
+}
+
+/// The serving listeners as the Server page lists them, each with how
+/// it stands.
+pub(crate) fn listener_rows(app: &App) -> Vec<ListenerRow> {
+    crate::ops::listeners::list(&app.db)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| {
+            let running = app.listeners.is_running(&l.name);
+            let state = if running {
+                "running".to_string()
+            } else if app.listeners.is_starting(&l.name) {
+                "starting".into()
+            } else if let Some(e) = app.listeners.error(&l.name) {
+                format!("failed: {e}")
+            } else if !l.enabled {
+                "disabled".into()
+            } else {
+                "stopped".into()
+            };
+            ListenerRow {
+                serves: if l.cert.is_empty() { "http" } else { "https" }.into(),
+                name: l.name,
+                addr: l.addr,
+                state,
+                ok: running,
+            }
+        })
+        .collect()
+}
+
+/// The signing keys as the Server page lists them.
+pub(crate) fn key_rows(app: &App) -> Vec<KeyRow> {
+    app.keys
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|k| KeyRow {
+            name: k.name,
+            fingerprint: k.fingerprint,
+            uid: k.uid,
+            default: k.default,
+            missing: k.missing,
+        })
+        .collect()
 }
 
 pub(crate) async fn server_tab(
@@ -687,54 +957,29 @@ pub(crate) async fn server_tab_page(
             .collect::<serde_json::Map<String, Value>>(),
     )
     .expect("json");
-    let listeners: Vec<ListenerRow> = all
-        .into_iter()
-        .map(|l| {
-            let running = app.listeners.is_running(&l.name);
-            let state = if running {
-                "running".to_string()
-            } else if app.listeners.is_starting(&l.name) {
-                "starting".into()
-            } else if let Some(e) = app.listeners.error(&l.name) {
-                format!("failed: {e}")
-            } else if !l.enabled {
-                "disabled".into()
-            } else {
-                "stopped".into()
-            };
-            ListenerRow {
-                serves: if l.cert.is_empty() { "http" } else { "https" }.into(),
-                name: l.name,
-                addr: l.addr,
-                state,
-                ok: running,
-            }
-        })
-        .collect();
-    let keys: Vec<KeyRow> = app
-        .keys
-        .list()?
-        .into_iter()
-        .map(|k| KeyRow {
-            name: k.name,
-            fingerprint: k.fingerprint,
-            uid: k.uid,
-            default: k.default,
-            missing: k.missing,
-        })
-        .collect();
+    let listeners = listener_rows(&app);
+    let keys = key_rows(&app);
     let storages: Vec<(String, String)> = app
         .engine
         .storages()?
         .into_iter()
         .map(|(n, p)| (n, p.display().to_string()))
         .collect();
-    let audit: Vec<AuditRow> = if tab == "overview" {
-        app.auth.audit_log(20)?.iter().map(audit_row).collect()
+    let audit: Vec<AuditRow> = if tab == "audit" {
+        app.auth.audit_log(200)?.iter().map(audit_row).collect()
     } else {
         Vec::new()
     };
-    let glance = server_glance(&app, &listeners, &keys);
+    let status = if tab == "status" {
+        let app2 = app.clone();
+        let part = tokio::task::spawn_blocking(move || status_part_of(&app2))
+            .await
+            .map_err(|_| Error::Invalid(panicked()))?;
+        part.render()
+            .map_err(|e| Error::Invalid(format!("template: {e}")))?
+    } else {
+        String::new()
+    };
     let publishing = tab == "publishing";
     let trust = if publishing {
         trust_rows(&app, &v.caller, None)?
@@ -771,7 +1016,7 @@ pub(crate) async fn server_tab_page(
     Ok(render(&ServerPage {
         s: v.shell("server"),
         tab,
-        glance,
+        status,
         listener_prefill,
         listeners,
         keys,

@@ -82,7 +82,7 @@ fn runs_gc_kept_failed_or_not() {
     assert_eq!(failed["ok_time"], ok["time"], "{failed}");
     assert_eq!(failed["failed_time"], failed["time"], "{failed}");
     let page = Console::admin(&s, "root").text("/admin/server");
-    let shown = "Last garbage collection</span><span class=\"v st-bad\">";
+    let shown = "<details class=\"check check-bad\"><summary><span class=\"dot\" aria-hidden=\"true\"></span><b>Last garbage collection</b>";
     assert!(page.contains(shown), "{page}");
     assert!(page.contains(" · failed: "), "{page}");
 
@@ -1210,7 +1210,7 @@ fn doctor_cli_asks_a_server_admin_s_server_too() {
     );
     assert_eq!(bob.0, 403, "{}", bob.1);
 
-    // The console's overview has doctor's quick checks.
+    // The console's Status has doctor's quick checks.
     let page = ConsoleUser::login(&s, "admin", &admin_password(&s)).page("/admin/server");
     for label in [
         "Free in storage main and the data directory",
@@ -1219,7 +1219,7 @@ fn doctor_cli_asks_a_server_admin_s_server_too() {
         "Last audit check",
         "Clock",
     ] {
-        assert!(page.contains(&format!("{label}</span>")), "{label}: {page}");
+        assert!(page.contains(&format!("<b>{label}</b>")), "{label}: {page}");
     }
 }
 

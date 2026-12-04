@@ -7,7 +7,6 @@
       {% if !wheres.is_empty() %}<select id="pkg-at" name="at" aria-label="Where"><option value="">everywhere</option>{% for (w, on) in wheres %}<option{% if on %} selected{% endif %}>{{ w }}</option>{% endfor %}</select>{% endif %}
     </form>
   </div>
-  <div id="pkg-detail"></div>
 {% endif %}
   {% if groups.is_empty() %}<p class="empty">{% if !q.is_empty() || !at.is_empty() %}Nothing matches.{% else %}Nothing here yet{% if !show_repo %}: see How to use for uploading{% endif %}.{% endif %}</p>{% else %}
   <form id="pkg-pick" hx-target="#pkg-result">
@@ -19,13 +18,13 @@
     {% if g.rows.len() > 1 %}<tr class="pkg-sum">
       {% if can_write %}<td class="pick"><input type="checkbox" class="pick-group" aria-label="choose every file of {{ g.name }}"></td>{% endif %}
       {% if show_repo %}<td></td>{% endif %}
-      <td><button type="button" class="link pkg-toggle" aria-expanded="false"><span class="caret" aria-hidden="true"></span><b>{{ g.name }}</b></button></td>
+      <td><button type="button" class="link pkg-toggle" aria-expanded="false" aria-label="{{ g.name }}: its files"><span class="caret" aria-hidden="true"></span></button>{% if g.href.is_empty() %}<b>{{ g.name }}</b>{% else %}<a class="pkg-name" href="{{ g.href }}">{{ g.name }}</a>{% endif %}</td>
       {% if show_version %}<td class="muted">{{ g.versions }} version{% if g.versions != 1 %}s{% endif %}</td>{% endif %}<td class="muted">{{ g.rows.len() }} files</td>{% if show_size %}<td class="num muted">{{ g.size }}</td>{% endif %}{% if show_downloads %}<td class="num muted">{{ g.downloads }}</td>{% endif %}<td></td>
     </tr>{% endif %}
     {% for r in g.rows %}<tr{% if g.rows.len() > 1 %} class="pkg-child"{% endif %}>
       {% if can_write %}<td class="pick"><input type="checkbox" name="path" value="{{ r.path }}" aria-label="choose {{ r.name }} {{ r.version }}"></td>{% endif %}
       {% if show_repo %}<td><a href="/r/{{ r.repo }}">{{ r.repo }}</a></td>{% endif %}
-      <td class="name-cell">{% if show_repo %}<b>{{ r.name }}</b>{% else %}<button type="button" class="link pkg-name" hx-get="/r/{{ repo }}/pkg?path={{ r.file|urlencode }}" hx-target="#pkg-detail" title="Details">{{ r.name }}</button>{% endif %}</td>{% if show_version %}<td class="mono ver">{{ r.version }}</td>{% endif %}<td class="muted mono-wrap">{{ r.extra }}</td>{% if show_size %}<td class="num" data-sort="{{ r.bytes }}">{{ r.size }}</td>{% endif %}{% if show_downloads %}<td class="num">{{ r.downloads }}</td>{% endif %}
+      <td class="name-cell">{% if r.href.is_empty() %}<b>{{ r.name }}</b>{% else %}<a class="pkg-name" href="{{ r.href }}">{{ r.name }}</a>{% endif %}</td>{% if show_version %}<td class="mono ver">{{ r.version }}</td>{% endif %}<td class="muted mono-wrap">{{ r.extra }}</td>{% if show_size %}<td class="num" data-sort="{{ r.bytes }}">{{ r.size }}</td>{% endif %}{% if show_downloads %}<td class="num">{{ r.downloads }}</td>{% endif %}
       <td class="acts nowrap"><a href="/r/{% if show_repo %}{{ r.repo }}{% else %}{{ repo }}{% endif %}/file?path={{ r.file|urlencode }}" download title="Download">download</a></td>
     </tr>{% endfor %}
     {% if grouped %}</tbody>{% endif %}

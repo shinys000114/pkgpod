@@ -1,0 +1,96 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{% extends "base.html" %}
+{% block title %}{{ name }} · {{ repo }} · pkgpod{% endblock %}
+{% block crumb %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}">{{ repo }}</a><span class="sep" aria-hidden="true">/</span><a href="/r/{{ repo }}?tab=packages">Packages</a><span class="sep" aria-hidden="true">/</span><b>{{ name }}</b>{% endblock %}
+{% block main %}
+<div class="page-head">
+  <div class="title">
+    <h1>{{ name }} <span class="ver-big">{{ version }}</span>{% if latest %}<span class="tag accent">latest{% if !places.is_empty() %} in {{ places }}{% endif %}</span>{% endif %}{% if signed %}<span class="tag st-ok">signed</span>{% endif %}<span class="fmt fmt-{{ format }}">{{ format_title }}</span></h1>
+    {% if !summary.is_empty() %}<p class="sub">{{ summary }}</p>{% endif %}
+    <div class="meta">
+      {% if !published.is_empty() %}<span>Published <b>{{ published }}</b>{% if !by.is_empty() %} by <b>{{ by }}</b>{% endif %}{% if !provenance.is_empty() %} <span class="tag st-ok">from CI</span>{% endif %}</span>{% endif %}
+      {% if let Some(n) = seq %}<span>in version <a href="/r/{{ repo }}?tab=versions">@{{ n }}</a></span>{% endif %}
+      <span><b>{{ downloads }}</b> downloads in 30 days</span>
+    </div>
+  </div>
+  <div class="actions">
+    {% if choices.len() > 1 %}<form class="inline" method="get" action="">
+      <label class="muted small" for="pkg-v">Version</label>
+      <select id="pkg-v" name="v">{% for (v, words, on) in choices %}<option value="{{ v }}"{% if on %} selected{% endif %}>{{ words }}</option>{% endfor %}</select>
+      <button type="submit">Show</button>
+    </form>{% endif %}
+    {% if !file.is_empty() %}<a class="button" href="/r/{{ repo }}/file?path={{ file|urlencode }}" download>Download</a>{% endif %}
+  </div>
+</div>
+<div class="pkg-layout">
+<div class="pkg-main">
+  {% if !installs.is_empty() %}
+  <section class="card">
+    <div class="card-head"><h2>Install</h2></div>
+    <div class="card-body">
+      <div class="ways" role="radiogroup" aria-label="Install">
+        {% for w in installs %}<input type="radio" name="install" id="install-{{ w.id }}"{% if loop.first %} checked{% endif %}><label for="install-{{ w.id }}">{{ w.label }}</label>{% endfor %}
+        {% for w in installs %}<div class="way">
+          {% for st in w.steps %}<div class="code"><pre class="log">{{ st.text }}</pre><button class="copy" type="button" aria-label="Copy">Copy</button></div>{% endfor %}
+        </div>{% endfor %}
+      </div>
+      <p class="muted small">Not set up yet? <a href="/r/{{ repo }}?tab=use">Add the {{ repo }} repository first</a>.</p>
+    </div>
+  </section>
+  {% endif %}
+  <section class="card">
+    <div class="ways pkg-tabs" role="radiogroup" aria-label="{{ name }}">
+      <input type="radio" name="pkg-tab" id="pkg-tab-about" checked><label for="pkg-tab-about">About</label>
+      <input type="radio" name="pkg-tab" id="pkg-tab-versions"><label for="pkg-tab-versions">Versions <span class="count">{{ choices.len() }}</span></label>
+      {% if format == "deb" %}<input type="radio" name="pkg-tab" id="pkg-tab-deps"><label for="pkg-tab-deps">Depends on <span class="count">{{ relations.len() }}</span></label>
+      <input type="radio" name="pkg-tab" id="pkg-tab-used"><label for="pkg-tab-used">Used by <span class="count">{{ used_by.len() }}</span></label>{% endif %}
+      <div class="way">
+        {% if about.is_empty() && summary.is_empty() %}<p class="empty">It says nothing of itself.</p>{% else %}<div class="about">{% if !summary.is_empty() %}<p><b>{{ summary }}</b></p>{% endif %}{% if !about.is_empty() %}<p class="pre-line">{{ about }}</p>{% endif %}</div>{% endif %}
+      </div>
+      <div class="way">
+        <div class="table-wrap"><table>
+          <thead><tr><th>Version</th><th>Where</th><th>Came in</th><th>By</th><th class="num">Size</th><th class="num" title="Downloads in the last 30 days">Downloads</th><th></th></tr></thead>
+          <tbody>{% for r in rows %}<tr{% if r.shown %} class="on"{% endif %}><td class="mono">{{ r.version }}</td><td class="muted mono-wrap">{{ r.place }}</td><td class="nowrap">{% if let Some(n) = r.seq %}<a href="/r/{{ repo }}?tab=versions">@{{ n }}</a> · {% endif %}{{ r.added }}</td><td>{{ r.actor }}</td><td class="num">{{ r.size }}</td><td class="num">{{ r.downloads }}</td><td class="acts"><a href="/r/{{ repo }}/file?path={{ r.file|urlencode }}" download>download</a></td></tr>{% endfor %}</tbody>
+        </table></div>
+      </div>
+      {% if format == "deb" %}
+      <div class="way">
+        {% if relations.is_empty() %}<p class="empty">It depends on nothing.</p>{% else %}
+        <div class="table-wrap"><table>
+          <tbody>{% for x in relations %}<tr><td class="nowrap muted">{{ x.field }}</td><td class="mono">{{ x.text }}</td><td>{% for (href, words) in x.found %}<a href="{{ href }}">{{ words }}</a>{% if !loop.last %}, {% endif %}{% endfor %}{% if x.found.is_empty() %}<span class="muted">not in a repository you read</span>{% endif %}</td></tr>{% endfor %}</tbody>
+        </table></div>{% endif %}
+      </div>
+      <div class="way">
+        {% if used_by.is_empty() %}<p class="empty">No package you may read names it.</p>{% else %}
+        <div class="table-wrap"><table>
+          <tbody>{% for u in used_by %}<tr><td><a href="{{ u.href }}"><b>{{ u.name }}</b></a> <span class="mono muted">{{ u.version }}</span></td><td class="mono">{{ u.relation }}</td><td class="muted">{{ u.repo }}</td></tr>{% endfor %}</tbody>
+        </table></div>{% endif %}
+        {% if !used_all %}<p class="muted small card-body">Only the first {{ used_looked }} packages were looked at.</p>{% endif %}
+      </div>
+      {% endif %}
+    </div>
+  </section>
+</div>
+<div class="pkg-side">
+  <section class="card">
+    <div class="card-head"><h2>Details</h2></div>
+    <dl class="kv card-body">
+      {% for (k, v) in details %}<dt>{{ k }}</dt><dd{% if k == "SHA-256" %} class="mono-wrap"{% endif %}>{{ v }}</dd>{% endfor %}
+      <dt>Labels</dt><dd>{% if labels.is_empty() %}<span class="muted">none</span>{% else %}{% for l in labels %}<span class="tag">{{ l }}</span> {% endfor %}{% endif %}</dd>
+    </dl>
+    {% if !fields.is_empty() && fields != "null" %}<details class="card-body more"><summary>Every field it was stored with</summary><pre class="log">{{ fields }}</pre></details>{% endif %}
+  </section>
+  <section class="card">
+    <div class="card-head"><h2>Where it came from</h2></div>
+    <div class="card-body">
+      {% if !origin.is_empty() %}<p>{{ origin }}{% if !by.is_empty() %}, by {{ by }}{% endif %}</p>{% endif %}
+      {% if !provenance.is_empty() %}<p class="muted small"><span class="tag st-ok">from CI</span> as its job's token said</p>
+      <dl class="kv">{% for (k, v) in provenance %}<dt>{{ k }}</dt><dd class="mono-wrap">{{ v }}</dd>{% endfor %}</dl>{% endif %}
+      {% if !stated.is_empty() %}<p class="muted small">Stated in the package, not checked</p>
+      <dl class="kv">{% for (k, v) in stated %}<dt>{{ k }}</dt><dd class="mono-wrap">{{ v }}</dd>{% endfor %}</dl>{% endif %}
+      {% if origin.is_empty() && provenance.is_empty() && stated.is_empty() %}<p class="muted">Not known: it came before the versions kept.</p>{% endif %}
+    </div>
+  </section>
+</div>
+</div>
+{% endblock %}

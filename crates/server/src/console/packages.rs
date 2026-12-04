@@ -17,12 +17,16 @@ pub struct PkgRow {
     pub file: String,
     /// Downloads in the last 30 days, when shown.
     pub downloads: i64,
+    /// Its package's page; empty for none (a mirror's).
+    pub href: String,
 }
 
 /// The files of one package name, shown under one row when it has
 /// several (versions, dists, architectures).
 pub struct PkgGroup {
     pub name: String,
+    /// Its package's page (its first row's).
+    pub href: String,
     pub rows: Vec<PkgRow>,
     pub versions: usize,
     pub size: String,
@@ -39,6 +43,7 @@ pub(crate) fn pkg_groups(rows: Vec<PkgRow>, by_name: bool) -> Vec<PkgGroup> {
             Some(g) if by_name && g.name == r.name => g.rows.push(r),
             _ => out.push(PkgGroup {
                 name: r.name.clone(),
+                href: r.href.clone(),
                 rows: vec![r],
                 versions: 0,
                 size: String::new(),
@@ -163,6 +168,7 @@ pub(crate) fn pkg_rows(v: &Value) -> Vec<PkgRow> {
             path: package_path(&s(&h["path"])),
             file: s(&h["path"]),
             downloads: 0,
+            href: pkg_href(&s(&h["repo"]), &s(&h["name"])),
         })
         .collect()
 }
@@ -277,6 +283,7 @@ pub(crate) async fn mirror_index_packages(
                             .join("/")
                     ),
                     downloads: 0,
+                    href: String::new(),
                 })
                 .collect();
         }
@@ -395,6 +402,7 @@ pub(crate) async fn mirror_packages(
                     path: p.filename.clone(),
                     file: p.filename.clone(),
                     downloads: 0,
+                    href: String::new(),
                 })
                 .collect();
         }

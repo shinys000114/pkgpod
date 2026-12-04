@@ -74,7 +74,7 @@ pub(crate) struct RootPage {
 const ROOT_PKGS: usize = 200;
 
 /// A fingerprint in groups of four.
-fn grouped(fpr: &str) -> String {
+pub(crate) fn grouped(fpr: &str) -> String {
     fpr.as_bytes()
         .chunks(4)
         .map(|c| String::from_utf8_lossy(c).into_owned())
