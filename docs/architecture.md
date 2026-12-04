@@ -498,6 +498,13 @@ directory as the server starts, ordered by those times. The setting and
 the storages are read again every 2 seconds (`cache::watch`); one that
 does not read leaves each cache as it was.
 
+`cache::serve_file` also watches the body of every GET of a blob it
+answers, from a copy or not (`cache::Watched`): an answer that ends
+before the length it says is logged, a read error or a file ending
+short as a warning with the file and why (a copy so is dropped), a
+client gone as info, once a minute for each store
+(`serving::proxy::tell`).
+
 ## Mirrors
 
 A mirror (deb, rpm, arch, apk or files) follows an upstream: a sync

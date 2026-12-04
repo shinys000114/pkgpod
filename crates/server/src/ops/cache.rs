@@ -46,6 +46,9 @@
 //! cache is listed process-wide while it is used, so whatever serves a
 //! file (a format's protocol, a group, a proxy, a mirror) finds it by
 //! the file's path ([`serve_file`], [`tree`]), nothing passed down.
+//!
+//! [`serve_file`] reads every blob answered (from its copy or not), and
+//! logs an answer that ends before its end ([`Watched`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
@@ -65,6 +68,7 @@ use futures_util::StreamExt;
 use pkgpod_base::Digest;
 use pkgpod_base::db::Db;
 use pkgpod_engine::{Engine, Storage};
+use pkgpod_proto::rules::Failure;
 use sha2::Sha256;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -72,6 +76,7 @@ use tower_http::services::ServeFile;
 use crate::ops::disk::{self, Reader};
 use crate::ops::doctor::Item;
 use crate::ops::settings;
+use crate::serving::proxy::{self, Marks};
 use crate::{App, Error, Result};
 
 /// A file read again within this is copied in.
@@ -811,7 +816,8 @@ impl Read {
     }
 
     /// The copy is not to be used (its blob is not in the store any
-    /// more): dropped, with nothing said here.
+    /// more, or what read it says why it broke): dropped, with nothing
+    /// said here.
     fn dropped(&self) {
         self.area.drop_copy(&self.key);
     }
@@ -914,17 +920,165 @@ fn size_of(st: StatusCode, h: &HeaderMap) -> Option<u64> {
     }
 }
 
-/// `r`'s body, its bytes counted as the copy's; a read of it that fails
-/// drops the copy.
-fn counted(r: Response, read: Read) -> Response {
-    r.map(|b| {
-        Body::from_stream(b.into_data_stream().map(move |c| {
-            match &c {
-                Ok(d) => read.served(d.len()),
-                Err(_) => read.failed(),
+/// How an answer of a blob ended before its end ([`Watched`]).
+enum End {
+    /// Reading its file failed, so.
+    Failed(String),
+    /// Its file ended short of the length the answer says.
+    Short,
+    /// Its client left (the body dropped).
+    Left,
+}
+
+/// What clients that left answers of blobs were logged a moment ago, by
+/// the store their blob is in ([`Watched`]).
+fn left_marks() -> &'static Marks {
+    static M: LazyLock<Marks> = LazyLock::new(Default::default);
+    &M
+}
+
+/// A blob's bytes as they are sent to its client, which tell the
+/// server's log where the answer ends before its end: reading its file
+/// fails, its file ends short of the length said (each a warning, with
+/// the file and why: a copy in the read cache is dropped then), or its
+/// client goes (the body dropped before its end once bytes were asked
+/// of it; one dropped once all its length is sent is whole, as the
+/// server need not ask a body of a known length for its end), told as
+/// info once a minute for each store ([`proxy::tell`]), as any client
+/// can leave as often as it likes. A copy's bytes are counted as
+/// served.
+pub(crate) struct Watched<S> {
+    body: S,
+    /// What was asked: `GET <path>`.
+    what: String,
+    /// The file read, and the read of the copy it is, if one.
+    file: PathBuf,
+    copy: Option<Read>,
+    /// The store the blob is in (its directory): whose clients leaving
+    /// are told once a minute.
+    store: String,
+    sent: u64,
+    /// The length the answer says, if it says one.
+    len: Option<u64>,
+    polled: bool,
+    over: bool,
+}
+
+impl<S> Watched<S> {
+    /// It ends here, before its end, as `end` says.
+    fn cut(&mut self, end: End) {
+        self.over = true;
+        let at = match self.len {
+            Some(n) => format!("{} of {n} bytes", self.sent),
+            None => format!("{} bytes", self.sent),
+        };
+        if let End::Left = end {
+            let now = pkgpod_base::now();
+            let Some(untold) = proxy::tell(left_marks(), &self.store, Failure::Unanswered, now)
+            else {
+                return;
+            };
+            let more = match untold {
+                0 => String::new(),
+                n => format!(" ({n} more not logged since the last)"),
+            };
+            tracing::info!("{}: the client left after {at}{more}", self.what);
+            return;
+        }
+        let (file, dropped) = match &self.copy {
+            Some(c) => {
+                c.dropped();
+                let copy = format!("the read cache's copy {}", self.file.display());
+                (copy, "; the copy is dropped")
             }
-            c
-        }))
+            None => (self.file.display().to_string(), ""),
+        };
+        let why = match end {
+            End::Failed(e) => format!("reading {file}: {e}"),
+            _ => format!("{file} ended short of it"),
+        };
+        tracing::warn!("{}: the answer ended after {at}: {why}{dropped}", self.what);
+    }
+}
+
+impl<S, B, E> futures_util::Stream for Watched<S>
+where
+    S: futures_util::Stream<Item = std::result::Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    type Item = std::result::Result<B, E>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let me = self.get_mut();
+        if me.over {
+            return std::task::Poll::Ready(None);
+        }
+        me.polled = true;
+        let next = std::task::ready!(me.body.poll_next_unpin(cx));
+        match &next {
+            Some(Ok(b)) => {
+                let n = b.as_ref().len();
+                me.sent += n as u64;
+                if let Some(c) = &me.copy {
+                    c.served(n);
+                }
+            }
+            Some(Err(e)) => me.cut(End::Failed(e.to_string())),
+            None if me.len.is_some_and(|n| me.sent < n) => me.cut(End::Short),
+            None => me.over = true,
+        }
+        std::task::Poll::Ready(next)
+    }
+}
+
+impl<S> Drop for Watched<S> {
+    fn drop(&mut self) {
+        if self.polled && !self.over && self.len != Some(self.sent) {
+            self.cut(End::Left);
+        }
+    }
+}
+
+/// `r`, the answer to `what` (a GET) of blob file `file`, read from it
+/// or from the copy `copy` reads: an answer with a body has it
+/// [`Watched`].
+fn watched(r: Response, what: String, file: &Path, copy: Option<Read>) -> Response {
+    if !matches!(r.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+        return r;
+    }
+    let len = r
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    // <storage>/store/<ab>/<sha256>
+    let store = file
+        .ancestors()
+        .nth(2)
+        .unwrap_or(file)
+        .display()
+        .to_string();
+    let read = copy
+        .as_ref()
+        .and_then(Read::hit)
+        .unwrap_or(file)
+        .to_path_buf();
+    r.map(|b| {
+        Body::from_stream(Watched {
+            body: b.into_data_stream(),
+            what,
+            file: read,
+            copy,
+            store,
+            sent: 0,
+            len,
+            polled: false,
+            over: false,
+        })
     })
 }
 
@@ -934,15 +1088,21 @@ fn counted(r: Response, read: Read) -> Response {
 /// from the store; a copy that does not open, or of a blob not in the
 /// store any more, is dropped and the store answers (the caller makes
 /// its 404 the 500 of a blob lost). A GET answered from the store may
-/// have the blob copied in ([`Read::answered`]).
+/// have the blob copied in ([`Read::answered`]); one with a body is
+/// [`Watched`].
 pub async fn serve_file(file: &Path, req: Request) -> Response {
+    let get = req.method() == Method::GET;
+    let what = get.then(|| format!("GET {}", req.uri().path()));
+    let watch = |r: Response, copy: Option<Read>| match &what {
+        Some(w) => watched(r, w.clone(), file, copy),
+        None => r,
+    };
     let read = matches!(*req.method(), Method::GET | Method::HEAD)
         .then(|| blob(file))
         .flatten();
     let Some(read) = read else {
-        return plain(file, req).await;
+        return watch(plain(file, req).await, None);
     };
-    let get = req.method() == Method::GET;
     let mut req = req;
     if let Some(copy) = read.hit().map(Path::to_path_buf) {
         // A stat of the store's file, which its disk usually has in
@@ -957,11 +1117,7 @@ pub async fn serve_file(file: &Path, req: Request) -> Response {
             let st = r.status();
             if st != StatusCode::NOT_FOUND && !st.is_server_error() {
                 read.answered(get, st, true, None);
-                return if get && st.is_success() {
-                    counted(r, read)
-                } else {
-                    r
-                };
+                return watch(r, Some(read));
             }
             read.failed();
             req = Request::from_parts(again, Body::empty());
@@ -969,7 +1125,7 @@ pub async fn serve_file(file: &Path, req: Request) -> Response {
     }
     let r = plain(file, req).await;
     read.answered(get, r.status(), false, size_of(r.status(), r.headers()));
-    r
+    watch(r, None)
 }
 
 /// A storage's cache as the setting names it: in use, or why not (and
@@ -1945,5 +2101,112 @@ mod tests {
                 "read cache: the setting and the storages read again".into()
             )
         );
+    }
+
+    /// Answers of kept blobs that end before their end are logged: one
+    /// whose file ends short (the store's, or a copy's, which is
+    /// dropped) or does not read as a warning each time, with the file
+    /// and why; a client that leaves as info, once a minute for each
+    /// store. One read whole, a HEAD, or one never asked for its bytes
+    /// is not.
+    #[tokio::test]
+    async fn cache_kept_blob_answers_that_end_early_are_logged() {
+        let f = fixture(1, 1 << 20);
+        let log = Logged::default();
+        let _on = log.on();
+        // None of 2 MiB is copied in.
+        f.area().cap.store(10 * SMALL, Ordering::Relaxed);
+        let big =
+            |i: u32| -> Vec<u8> { (0..(2u32 << 20)).map(|b| ((b + i) % 251) as u8).collect() };
+        let n = 2usize << 20;
+
+        let whole = big(0);
+        let file = f.blob(&whole);
+        let r = ask(&file, &whole, Method::GET, "/h/whole.bin").await;
+        assert_eq!(drain(r).await, (whole.clone(), false));
+        let r = ask(&file, &whole, Method::HEAD, "/h/whole.bin").await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(drain(r).await, (Vec::new(), false));
+        drop(ask(&file, &whole, Method::GET, "/h/whole.bin").await);
+        assert_eq!(log.of("/h/whole.bin"), []);
+
+        // The store's file cut short as it is read.
+        let short = big(1);
+        let file = f.blob(&short);
+        let r = ask(&file, &short, Method::GET, "/h/short.bin").await;
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(n as u64 / 2)
+            .unwrap();
+        let (got, _) = drain(r).await;
+        assert_eq!(got.len(), n / 2);
+        let want = format!(
+            "GET /h/short.bin: the answer ended after {} of {n} bytes: {} ended short of it",
+            n / 2,
+            file.display()
+        );
+        assert_eq!(log.of("/h/short.bin"), [(tracing::Level::WARN, want)]);
+
+        // A copy cut short: dropped.
+        let small = b"hello 3.0.0".repeat(1000);
+        let file = f.blob(&small);
+        f.miss(&file, Instant::now());
+        let copy = f.copy_of(&small);
+        let r = ask(&file, &small, Method::GET, "/h/small.bin").await;
+        std::fs::File::options()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_len(100)
+            .unwrap();
+        let (got, _) = drain(r).await;
+        assert_eq!(got.len(), 100);
+        let want = format!(
+            "GET /h/small.bin: the answer ended after 100 of {} bytes: the read cache's copy {} ended short of it; the copy is dropped",
+            small.len(),
+            copy.display()
+        );
+        assert_eq!(log.of("/h/small.bin"), [(tracing::Level::WARN, want)]);
+        assert!(!copy.exists());
+        assert_eq!(f.held(), 0);
+
+        // A client that leaves, twice: told once.
+        let left = big(2);
+        let file = f.blob(&left);
+        let mut first = 0;
+        for _ in 0..2 {
+            let r = ask(&file, &left, Method::GET, "/h/left.bin").await;
+            let mut body = r.into_body().into_data_stream();
+            first = body.next().await.unwrap().unwrap().len();
+            assert!(first < n);
+        }
+        let want = format!("GET /h/left.bin: the client left after {first} of {n} bytes");
+        assert_eq!(log.of("/h/left.bin"), [(tracing::Level::INFO, want)]);
+
+        // A read that fails.
+        let body = futures_util::stream::iter([
+            Ok(axum::body::Bytes::from_static(b"hello")),
+            Err(std::io::Error::other("Input/output error")),
+        ]);
+        let w = Watched {
+            body,
+            what: "GET /h/failed.bin".into(),
+            file: file.clone(),
+            copy: None,
+            store: "acme".into(),
+            sent: 0,
+            len: Some(10),
+            polled: false,
+            over: false,
+        };
+        let got: Vec<_> = w.collect().await;
+        assert_eq!(got.len(), 2);
+        let want = format!(
+            "GET /h/failed.bin: the answer ended after 5 of 10 bytes: reading {}: Input/output error",
+            file.display()
+        );
+        assert_eq!(log.of("/h/failed.bin"), [(tracing::Level::WARN, want)]);
     }
 }

@@ -867,9 +867,10 @@ the storage file's), ranges, `HEAD`, `If-None-Match`,
 `If-Modified-Since` and `If-Range`. A copy that does not open is
 dropped and the storage answers; one that fails while it is read is
 dropped (that answer is cut, as a storage's failing disk would cut
-it). A blob is answered from its copy only while its file is in the
-store (the server looks for it first): the copy of a blob lost from the
-store is dropped, and the read answered as without a cache, a 500 with
+it, and logged: [a download ends early](#troubleshooting)). A blob is
+answered from its copy only while its file is in the store (the server
+looks for it first): the copy of a blob lost from the store is
+dropped, and the read answered as without a cache, a 500 with
 `<path>: <file> is missing from the store` in the log, as soon as it
 is asked rather than at the next scrub. A mirror's file gone from its
 tree is a 404 as ever: its copy is known by the file's size and time.
@@ -2112,6 +2113,19 @@ after N of M bytes` (info, at most one a minute for each proxy) is the
 client, or a proxy between it and the server (Caddy, Cloudflare),
 closing the connection: look there. With neither line, the server
 sent that answer whole.
+
+**A download ends early.** An answer of a file the server keeps (a
+hosted repository's file, a proxy's kept file, a registry's blob), from
+its storage or from the [read cache](#read-cache), that ends before its
+end is logged. `GET <path>: the answer ended after N of M bytes:
+reading <file>: <error>`, or `... <file> ended short of it`, is a
+warning, each time: the disk failing, or a file changed under the
+server (a copy in the read cache is dropped then: `; the copy is
+dropped`, and the next read is the storage's). `GET <path>: the client
+left after N of M bytes` (info, at most one a minute for each storage,
+with how many more were not logged) is the client, or a proxy between
+it and the server, closing the connection. With neither line, the
+server sent the answer whole.
 
 **Badges do not load.** The badges card shows the images from the
 repository's first address, or, without one, from the host the console
