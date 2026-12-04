@@ -337,7 +337,11 @@ Every change goes the same way:
 does not look like a version number or a time (`crate::check_label`)
 and moves only with `force`. A
 labelled version is served at `<address>/@<label>/` (npm:
-`<address>/-/label/<label>/`); a version number works there too. An
+`<address>/-/label/<label>/`); a version number works there too, and
+a time (`@20261101T000000Z/`) is sent (302) to the number of the
+version current then (`Engine::resolve_at`). At these snapshot
+addresses deb's Release files are signed anew by the key the
+repository has now, without `Valid-Until` (`jobs::resign`), and an
 index's by-hash name not in the version asked is looked for in the
 kept versions before it through the `seen` table
 (`Engine::held_before`). A
@@ -426,7 +430,8 @@ request (Host, path)
                    for the requests it claims (registry::Serve)
         PUT    ──> Engine::upload (write right)
         GET    ──> mirror: the file in trees/<repo>/
-                   else: current version or @<label>, its served tree,
+                   else: current version or @<label> (@<time>: 302
+                         to @<n>), its served tree,
                          a directory as a listing, a blob from the store
 ```
 

@@ -22,7 +22,8 @@ A pkgpod server answers on two kinds of addresses:
   `--cert` and `--key` for TLS; kept in the database, changed while the
   server runs): the repositories, as their clients read them. Uploads
   with `PUT`, client protocols (docker, helm's ChartMuseum API, ...),
-  snapshot addresses (`@<label>/`) and badges are here.
+  snapshot addresses (`@<label>/`, `@<n>/`, `@<time>/`) and badges are
+  here.
 
 A repository is reached by its own addresses (its `urls` setting, such
 as `https://pkg.example.org/ppa/`): a request goes to the repository
@@ -811,7 +812,13 @@ pkgpod label ppa prod --force --note "release 2"    # staging's version
 A labelled version is kept whatever `keep_versions` says, and is served as it was
 at its own address: `<address>@<label>/`, for example
 `https://pkg.example.org/ppa/@release-1/`. A version number works there
-too (`@12/`). Such an address is read only: an upload to it is refused
+too (`@12/`), and a time, `@YYYYMMDDTHHMMSSZ/` or `@YYYYMMDD/` (the
+end of that day, UTC), as `apt --snapshot` gives it: a read there is
+sent (302, asked again each time) to the same path at the number of
+the version current then (`@20261101/dists/noble/InRelease` to
+`@12/dists/noble/InRelease`); a time to come is now, and a time before
+the first version, or whose version retention took since, is not found
+(404). Such an address is read only: an upload to it is refused
 before its body is taken in (405; 404 where the label is not there;
 401 first to a caller who has not logged in).
 Mirrors, groups and proxies have no versions, so no such

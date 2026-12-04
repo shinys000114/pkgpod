@@ -97,10 +97,16 @@ Formats:
   A hosted repository with an address (`urls`) has `Snapshots:
   <first address>@@SNAPSHOTID@/` in its Release files, published again
   when its addresses change, for `apt update --snapshot` and deb822
-  `Snapshot:` without a client setting. `pool_layout=digest`, chosen
-  when a hosted repository is made (another layout is refused later),
-  puts each package one pool directory further, named by its sha256,
-  so a package rebuilt under the same name gets a new address.
+  `Snapshot:` without a client setting (apt 2.8 reads it where the
+  Release has an Origin or a Label). At a snapshot address (a label's,
+  a number's, a time's) a version's dist Release files are served
+  without `Valid-Until` and signed by the repository's key as it is
+  now (both keys during a rotation), and `key.asc` there is that key,
+  so a snapshot neither expires nor needs the key it was published
+  with; the current address is as published. `pool_layout=digest`,
+  chosen when a hosted repository is made (another layout is refused
+  later), puts each package one pool directory further, named by its
+  sha256, so a package rebuilt under the same name gets a new address.
 - **Files**: trees uploaded by path, each file with the modification
   time given (`mtime`, whole unix seconds up to the end of the year
   9999; another value is refused) or the upload's; links (`master/latest`) that
@@ -228,7 +234,11 @@ Formats:
   outcome told at the finalizing URL, retract and unretract.
 
 Everywhere: versions of every hosted repository with labels
-(`@label` addresses; `-/label/<label>/` for npm; a repository's admins
+(`@label` addresses, `@<n>` for a version's number, and `@<time>`,
+`@20261101T000000Z/` or `@20261101/` (the end of that UTC day), sent
+by a 302 to the number of the version current then, a time to come
+being now, one before the first version or whose version retention
+took not found; `-/label/<label>/` for npm; a repository's admins
 protect one, which then is neither moved nor removed, 409, until it is
 unprotected: `pkgpod label --protect`, `--unprotect`; a rolling label,
 `pkgpod label --rolling`, follows the current version at each commit

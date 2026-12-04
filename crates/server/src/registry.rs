@@ -11,7 +11,7 @@ use axum::http::Method;
 use axum::response::Response;
 use futures_util::future::BoxFuture;
 use pkgpod_engine::tree::Tree;
-use pkgpod_engine::{Engine, Format, Kind, RepoInfo};
+use pkgpod_engine::{Engine, Format, Kind, RepoInfo, Version};
 use pkgpod_proto::refuse::{Refuse, Server};
 use pkgpod_proto::route::Route;
 use pkgpod_proto::rules::{GroupRules, ProxyRules};
@@ -91,6 +91,21 @@ pub(crate) trait TreeHooks: Send + Sync {
     /// that version's index, whose content the name says.
     fn kept_from_earlier(&self, _rel: &str) -> bool {
         false
+    }
+    /// A file of `version` asked for at a snapshot address (a label's, a
+    /// version number's), answered in place of the one the version holds
+    /// (`inm`: the request's If-None-Match): one the format makes anew
+    /// for such an address.
+    fn snapshot_file<'a>(
+        &'a self,
+        _app: &'a Arc<App>,
+        _repo: &'a RepoInfo,
+        _version: &'a Version,
+        _rel: &'a [String],
+        _head: bool,
+        _inm: Option<String>,
+    ) -> BoxFuture<'a, Option<Response>> {
+        Box::pin(async { None })
     }
 }
 

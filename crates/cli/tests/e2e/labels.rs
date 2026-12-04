@@ -477,3 +477,108 @@ fn labels_blob_api_says_where_and_when_a_file_appeared() {
     let (st, v) = blob(Who::Anon, "hello");
     assert_eq!(st, 400, "{v}");
 }
+
+/// A time's address, `@YYYYMMDDTHHMMSSZ/` or `@YYYYMMDD/` (the end of
+/// that UTC day), sends a read (302, asked again each time) to the same
+/// path, its query kept, at the number of the version current then; its
+/// base path to that version's listing. A time to come is now; one
+/// before the first version, a date that is none, or a time whose
+/// version retention took, is not found. A write there is refused as at
+/// a label, and a caller who may not read is told no more than anywhere.
+#[test]
+fn labels_snapshot_time_addresses_send_to_the_version_then() {
+    let s = Server::start();
+    s.add_repo("acme files");
+    s.add_user("dev", &[("acme", "write")]);
+    for c in ["one", "two"] {
+        s.cli_upload_text("hello.txt", c, "acme -s replace=true");
+    }
+    // Versions 1, 2 and 3 made an hour apart, from a month ago on.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let start = (now - 30 * 86400) / 86400 * 86400;
+    sql(
+        &s,
+        &format!(
+            "UPDATE versions SET created = {start} + seq * 3600,
+                 replaced = CASE WHEN replaced IS NULL THEN NULL
+                                 ELSE {start} + (seq + 1) * 3600 END"
+        ),
+    );
+    let at = |t: i64| {
+        let ts = jiff::Timestamp::from_second(t).unwrap();
+        ts.strftime("%Y%m%dT%H%M%SZ").to_string()
+    };
+    let day = at(start)[..8].to_string();
+    let ask =
+        |who: Who, path: &str| send_as(Method::GET, &s.url(&format!("/acme/{path}")), who, "");
+    let dev = || Who::User("dev");
+    let sent = |path: &str, to: &str| {
+        let r = ask(dev(), path);
+        let want = (302, Some(to.to_string()), Some("private, no-cache".into()));
+        assert_eq!(
+            (r.status, r.h("location"), r.h("cache-control")),
+            want,
+            "{path}"
+        );
+    };
+    sent(
+        &format!("@{}/hello.txt", at(start + 2 * 3600)),
+        "/acme/@2/hello.txt",
+    );
+    sent(
+        &format!("@{}/hello.txt?x=1", at(start + 3 * 3600 - 1)),
+        "/acme/@2/hello.txt?x=1",
+    );
+    sent(
+        &format!("@{}/hello.txt", at(start + 3 * 3600)),
+        "/acme/@3/hello.txt",
+    );
+    sent(&format!("@{day}/hello.txt"), "/acme/@3/hello.txt");
+    sent("@99991231/hello.txt", "/acme/@3/hello.txt");
+    sent(&format!("@{}/", at(start + 2 * 3600)), "/acme/@2/");
+    sent(&format!("@{}", at(start + 2 * 3600)), "/acme/@2/");
+    // Followed: the file, the listing of the base path.
+    let read = |path: &str| {
+        get(
+            &s.url(&format!("/acme/{path}")),
+            Some(("dev", "dev-password")),
+        )
+    };
+    assert_eq!(
+        read(&format!("@{}/hello.txt", at(start + 2 * 3600))),
+        (200, "one".into())
+    );
+    assert_eq!(read(&format!("@{day}/hello.txt")), (200, "two".into()));
+    let (st, listing) = read(&format!("@{}/", at(start + 2 * 3600)));
+    assert!(
+        st == 200 && listing.contains("hello.txt"),
+        "{st}: {listing}"
+    );
+    // Not found: before the first version, no such date.
+    for path in [
+        format!("@{}/hello.txt", at(start + 3599)),
+        "@20261341/hello.txt".into(),
+    ] {
+        assert_eq!(ask(dev(), &path).status, 404, "{path}");
+    }
+    // Read only; the anonymous asked to log in first.
+    let t = at(start + 2 * 3600);
+    let put = send_as(
+        Method::PUT,
+        &s.url(&format!("/acme/@{t}/new.txt")),
+        dev(),
+        "x",
+    );
+    assert_eq!(put.status, 405, "{}", put.body);
+    assert_eq!(ask(Who::Anon, &format!("@{t}/hello.txt")).status, 401);
+    // Retention took version 2: what was current then is not known.
+    sql(&s, "DELETE FROM versions WHERE seq = 2");
+    assert_eq!(ask(dev(), &format!("@{t}/hello.txt")).status, 404);
+    sent(
+        &format!("@{}/hello.txt", at(start + 3 * 3600)),
+        "/acme/@3/hello.txt",
+    );
+}

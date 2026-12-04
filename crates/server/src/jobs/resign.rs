@@ -7,6 +7,12 @@
 //! a sync that switches a dist, or a change of key, is followed with no
 //! step of its own and no window where the upstream's signature shows.
 //! During a rotation of the key both keys sign, and `key.asc` has both.
+//!
+//! A hosted repository's versions at their snapshot addresses (a
+//! label's, a number's, a time's) are signed so too: the Release a
+//! version holds, without its `Valid-Until` (a snapshot does not
+//! expire), signed by the repository's key as it is now, so that a key
+//! rotated since is followed and no old key is needed.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,7 +31,10 @@ pub struct Signed {
     pub gpg: Vec<u8>,
 }
 
-/// Signatures and public keys made so far.
+/// Signatures and public keys made so far. A signature is kept by what
+/// it was made for (a mirror's dist directory, with the digests of its
+/// keyring and files; none for a stored Release, with its text's) and
+/// the fingerprints of the keys that made it.
 #[derive(Default)]
 pub struct Resigner {
     signed: Mutex<HashMap<(PathBuf, String, String), Arc<Signed>>>,
@@ -118,6 +127,37 @@ impl Resigner {
         Ok(Some(s))
     }
 
+    /// The Release files of a dist of a hosted repository's version at a
+    /// snapshot address, from the `release` the version holds: without
+    /// its `Valid-Until`, its `Signed-By` naming the keys that sign now
+    /// (during a rotation, as a version published now would), signed
+    /// with `key` as it is now ([`snapshot_release`]).
+    pub fn snapshot(&self, keys: &Keys, key: Option<&str>, release: &[u8]) -> Result<Arc<Signed>> {
+        let fprs = keys.fingerprints(key);
+        let fpr = Some(fprs.join(","))
+            .filter(|f| !f.is_empty())
+            .ok_or_else(|| Error::Invalid("no signing key".into()))?;
+        let k = (PathBuf::new(), Digest::of(release).hex(), fpr);
+        let mut m = self.signed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = m.get(&k) {
+            return Ok(s.clone());
+        }
+        let signed_by = if fprs.len() > 1 { fprs } else { Vec::new() };
+        let text = snapshot_release(release, &signed_by);
+        let inrelease = keys.clearsign_all(key, &text)?;
+        let gpg = keys.detach_sign_all(key, &text)?;
+        let s = Arc::new(Signed {
+            release: text,
+            inrelease,
+            gpg,
+        });
+        if m.len() >= KEEP {
+            m.clear();
+        }
+        m.insert(k, s.clone());
+        Ok(s)
+    }
+
     /// The armored public keys clients trust.
     pub fn public_key(&self, keys: &Keys, key: Option<&str>) -> Result<Arc<Vec<u8>>> {
         let fpr = Some(keys.fingerprints(key).join(","))
@@ -130,5 +170,77 @@ impl Resigner {
         let p = Arc::new(keys.public_keys(key)?);
         m.insert(fpr, p.clone());
         Ok(p)
+    }
+}
+
+/// A dist's Release text as a snapshot address serves it: without its
+/// `Valid-Until` line, and with `Signed-By` naming `signed_by` (none
+/// where it is empty) in place of the one it had, where a version
+/// published now has it (before `Architectures`, else before the first
+/// table of hashes, else last); the rest as it is, byte for byte. Both
+/// fields are one line each.
+pub fn snapshot_release(text: &[u8], signed_by: &[String]) -> Vec<u8> {
+    let field = |l: &[u8], name: &str| {
+        l.len() > name.len()
+            && l[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+            && l[name.len()] == b':'
+    };
+    let before = ["Architectures", "MD5Sum", "SHA1", "SHA256", "SHA512"];
+    let line = format!("Signed-By: {}\n", signed_by.join(","));
+    let mut put = signed_by.is_empty();
+    let mut out = Vec::with_capacity(text.len() + line.len());
+    for l in text.split_inclusive(|b| *b == b'\n') {
+        if field(l, "Valid-Until") || field(l, "Signed-By") {
+            continue;
+        }
+        if !put && before.iter().any(|f| field(l, f)) {
+            out.extend_from_slice(line.as_bytes());
+            put = true;
+        }
+        out.extend_from_slice(l);
+    }
+    if !put {
+        if out.last().is_some_and(|b| *b != b'\n') {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(line.as_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A snapshot's Release loses its Valid-Until and names the keys that
+    /// sign now, where a version published now would; the rest stays.
+    #[test]
+    fn snapshot_release_drops_valid_until() {
+        let text = "Origin: acme\nSuite: noble\nDate: Fri, 04 Dec 2026 00:00:00 UTC\n\
+                    Valid-Until: Fri, 11 Dec 2026 00:00:00 UTC\nAcquire-By-Hash: yes\n\
+                    Signed-By: AAAA,BBBB\nArchitectures: amd64\nComponents: main\n\
+                    SHA256:\n 0123 10 main/binary-amd64/Packages\n";
+        let none = String::from_utf8(snapshot_release(text.as_bytes(), &[])).unwrap();
+        assert_eq!(
+            none,
+            "Origin: acme\nSuite: noble\nDate: Fri, 04 Dec 2026 00:00:00 UTC\n\
+             Acquire-By-Hash: yes\nArchitectures: amd64\nComponents: main\n\
+             SHA256:\n 0123 10 main/binary-amd64/Packages\n"
+        );
+        let two = ["CCCC".to_string(), "DDDD".to_string()];
+        let both = String::from_utf8(snapshot_release(text.as_bytes(), &two)).unwrap();
+        assert_eq!(
+            both,
+            none.replace("Architectures:", "Signed-By: CCCC,DDDD\nArchitectures:")
+        );
+        // Without Architectures, before the first table; else last.
+        let short = "Suite: noble\nMD5Sum:\n 0123 10 Packages\n";
+        let got = String::from_utf8(snapshot_release(short.as_bytes(), &two)).unwrap();
+        assert_eq!(
+            got,
+            "Suite: noble\nSigned-By: CCCC,DDDD\nMD5Sum:\n 0123 10 Packages\n"
+        );
+        let bare = String::from_utf8(snapshot_release(b"Suite: noble", &two)).unwrap();
+        assert_eq!(bare, "Suite: noble\nSigned-By: CCCC,DDDD\n");
     }
 }

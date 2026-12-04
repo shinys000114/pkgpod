@@ -100,7 +100,7 @@ cleanup rules:
 | `origin` | Origin | empty | `Origin:` field of the Release files. |
 | `label` | Label | empty | `Label:` field of the Release files. |
 | `sign` | Sign | true | Sign the Release files (InRelease, Release.gpg). |
-| `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. The server publishes the repository again in the last day of that (the last half of it for 1 day); a labelled version lapses (see [Clients](#clients)). |
+| `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. The server publishes the repository again in the last day of that (the last half of it for 1 day); a snapshot address serves a version without it (see [Clients](#clients)). |
 | `by_hash` | By-hash indexes | true | Index files can be fetched by hash (`Acquire-By-Hash`). |
 | `pool_layout` | Pool layout | name | Where the pool puts a package, chosen when the repository is made (a later change is refused): `name`, `pool/<component>/<prefix>/<source>/<file>` as Debian has it; `digest`, one directory further, named by the package's sha256 (a source package's by its `.dsc`'s), so a package rebuilt under the same name gets a new address, which no cache on the way holds with the old content. |
 
@@ -338,30 +338,43 @@ Snapshots: https://pkg.example.org/ppa/@@SNAPSHOTID@/
 ```
 
 apt 2.7 and later read it for `apt update --snapshot <id>` and a
-deb822 `Snapshot: <id>`, with nothing set on the client: apt asks for
+deb822 `Snapshot: <id>`, with nothing set on the client, where the
+Release has an `Origin` or a `Label` (set `origin` or `label`: apt 2.8
+reads the line only then): after one `apt update`, apt asks for
 `@<id>/` (`@20261101T000000Z/`) under that address. A change of the
 addresses publishes the repository again with the new first one. One
 without an address (served at `/<name>/` of every listener) has no
 such line, as apt takes only an absolute address there.
 
-A labelled version, as it was when labelled:
+```sh
+sudo apt update --snapshot 20261101T000000Z
+sudo apt install --snapshot 20261101T000000Z <package>
+```
+
+A time's address, `@<YYYYMMDDTHHMMSSZ>/` or `@<YYYYMMDD>/` (the end of
+that day, UTC), is sent (302) to the number of the version that was
+current then, the rest of the path and the query kept
+(`@20261101T000000Z/dists/noble/InRelease` to
+`@12/dists/noble/InRelease`); a time to come is now. A time before the
+first version, or one whose version retention took since, is not found
+(404). A labelled version, as it was when labelled, at its label's
+address, or a version by its number (`@12/`):
 
 ```text
 deb [signed-by=/etc/apt/keyrings/ppa.asc] https://pkg.example.org/ppa/@release-1/ noble main
 ```
 
-It is served as it was published, its Release files too: the server
-publishes again only the current version, as a new one. So with
-`valid_days`, apt refuses a labelled version as expired once that many
-days have passed since the version was published (not since it was
-labelled); and after a key change, it is still signed with the old
-key, which its own `key.asc` (`@release-1/key.asc`) gives. A client
-that keeps reading one trusts that key, and past its date tells apt
-not to check it:
-
-```text
-deb [signed-by=/etc/apt/keyrings/ppa-release-1.asc check-valid-until=no] https://pkg.example.org/ppa/@release-1/ noble main
-```
+At these snapshot addresses (a label's, a number's, a time's) the
+version's packages and indexes are as published, but its dists'
+Release files are made for the address: the Release the version holds
+without `Valid-Until`, so it does not expire, signed by the
+repository's key as it is now (by both keys during a rotation, with
+`Signed-By` naming both), and `key.asc` there is that key. So after a
+key change a snapshot is signed by the new key, and a client trusts
+one key for the current address and every snapshot. A component's
+Release (`main/binary-amd64/Release`) stays as published, as the
+dist's Release lists it by its hash. The current address is served as
+published, `Valid-Until` too.
 
 ## Mirrors
 

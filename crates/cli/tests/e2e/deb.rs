@@ -665,6 +665,276 @@ fn deb_seqs(s: &Server, repo: &str) -> Vec<i64> {
     rows.iter().map(|r| r["seq"].as_i64().unwrap()).collect()
 }
 
+/// `t` (unix seconds) as a time's address names it, `YYYYMMDDTHHMMSSZ`.
+fn deb_snapshot_id(t: i64) -> String {
+    let ts = jiff::Timestamp::from_second(t).unwrap();
+    ts.strftime("%Y%m%dT%H%M%SZ").to_string()
+}
+
+/// Makes `repo`'s versions as if one was made an hour after the other,
+/// from a month ago on (version n at the returned time + n hours).
+fn deb_snapshot_hours(s: &Server, repo: &str) -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let start = (now - 30 * 86400) / 3600 * 3600;
+    sql(
+        s,
+        &format!(
+            "UPDATE versions SET created = {start} + seq * 3600,
+                 replaced = CASE WHEN replaced IS NULL THEN NULL
+                                 ELSE {start} + (seq + 1) * 3600 END
+             WHERE repo = (SELECT id FROM repos WHERE name = '{repo}')"
+        ),
+    );
+    start
+}
+
+/// `apt update --snapshot <time>` with nothing set on the client: apt
+/// reads the Snapshots line of the Release an update brought (apt 2.8
+/// reads it where the Release has an Origin or a Label), asks for
+/// `@<time>/` under the address, is sent to the number of the version
+/// current then, and takes it (signed now, without an end of
+/// validity), its by-hash indexes and its packages; the time a version
+/// after, that one.
+#[test]
+fn deb_snapshot_time_with_apt_and_no_client_setting() {
+    if !have("dpkg-deb") || !have("gpg") || !have("apt-get") {
+        return;
+    }
+    let s = Server::start();
+    main_key(&s);
+    let base = s.url("/team/ppa/");
+    let spec = format!("ppa -s urls={base} -s origin=acme -s visibility=public -s valid_days=1");
+    repo(&s, &spec);
+    dist(&s, "ppa", "noble");
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    let mut seqs = Vec::new();
+    for v in ["1.0", "2.0"] {
+        let deb = build_deb(&debs, "hello", v, "all", "xz", "");
+        s.cli(&["upload", "ppa", deb.to_str().unwrap()]).unwrap();
+        seqs.push(deb_seqs(&s, "ppa")[0]);
+    }
+    let start = deb_snapshot_hours(&s, "ppa");
+    let id = |seq: i64, past: i64| deb_snapshot_id(start + seq * 3600 + past);
+    let (one, two) = (id(seqs[0], 1800), id(seqs[1], 0));
+
+    let a = apt_state(
+        &s,
+        &[
+            "etc/keyrings",
+            "state/lists/partial",
+            "cache/archives/partial",
+        ],
+    );
+    let (_, key) = get(&format!("{base}key.asc"), None);
+    let kr = a.join("etc/keyrings/ppa.asc");
+    std::fs::write(&kr, key).unwrap();
+    let line = format!("deb [signed-by={}] {base} noble main\n", kr.display());
+    std::fs::write(a.join("etc/sources.list"), line).unwrap();
+    apt_ok(&a, &["update"]);
+    for (id, want) in [(&one, "1.0"), (&two, "2.0")] {
+        let (ok, said) = outcome(apt(&a, &["update", "--snapshot", id]));
+        assert!(ok && !said.contains("W: "), "{id}: {said}");
+        apt_ok(&a, &["download", "--snapshot", id, "hello"]);
+        let deb = a.join(format!("hello_{want}_all.deb"));
+        assert!(deb.is_file(), "{id}: hello {want} not fetched");
+        std::fs::remove_file(deb).unwrap();
+        // Read at the time's address, its by-hash index too.
+        let lists = std::fs::read_dir(a.join("state/lists")).unwrap();
+        let names: Vec<String> = lists
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let at = format!("_team_ppa_%40{id}_dists_noble_InRelease");
+        assert!(names.iter().any(|n| n.ends_with(&at)), "{names:?}");
+    }
+    let r = send_as(
+        reqwest::Method::GET,
+        &format!("{base}@{one}/dists/noble/InRelease"),
+        Who::Anon,
+        "",
+    );
+    let to = format!("/team/ppa/@{}/dists/noble/InRelease", seqs[0]);
+    assert_eq!((r.status, r.h("location")), (302, Some(to)));
+    // The current address is as published.
+    let (_, rel) = get(&format!("{base}dists/noble/Release"), None);
+    assert!(rel.contains("\nValid-Until: "), "{rel}");
+    let (_, rel) = get(&format!("{base}@{one}/dists/noble/Release"), None);
+    assert!(!rel.contains("Valid-Until"), "{rel}");
+}
+
+/// The primary fingerprints whose good signature gpgv finds on `files`
+/// (an InRelease; or Release.gpg and Release) with the keys of `ring`
+/// alone, in a gpg home of `home`.
+fn deb_signers(home: &Path, ring: &Path, files: &[&Path]) -> Vec<String> {
+    let o = Command::new("gpgv")
+        .arg("--homedir")
+        .arg(home)
+        .args(["--status-fd", "1", "--keyring"])
+        .arg(ring)
+        .args(files)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG "))
+        .filter_map(|l| l.split_whitespace().last().map(String::from))
+        .collect()
+}
+
+/// A label's address (and a version number's) serves the version's
+/// Release files without Valid-Until, signed by the repository's key as
+/// it is now: before a rotation by the old key, during it by both (with
+/// Signed-By naming both), after it by the next key alone, whose key.asc
+/// it gives, so apt takes it with the current key. The current address
+/// keeps what it published, Valid-Until too.
+#[test]
+fn deb_snapshot_label_is_signed_by_the_current_key() {
+    if !have("dpkg-deb") || !have("gpg") || !have("gpgv") {
+        return;
+    }
+    let mut s = Server::start();
+    main_key(&s);
+    let next = "pkgpod e2e next <next@example.invalid>";
+    s.cli(&["key", "generate", "next", next]).unwrap();
+    repo(&s, "ppa -s visibility=public -s valid_days=7");
+    dist(&s, "ppa", "noble");
+    let deb = build_deb(s.dir.path(), "hello", "1.0", "all", "xz", "");
+    s.cli(&["upload", "ppa", deb.to_str().unwrap()]).unwrap();
+    s.cli(&["label", "ppa", "rel1"]).unwrap();
+    let seq = deb_seqs(&s, "ppa")[0];
+    let keys = s.json(&["key", "list"]);
+    let fpr = |n: &str| {
+        let k = keys.as_array().unwrap().iter().find(|k| k["name"] == n);
+        k.unwrap()["fingerprint"].as_str().unwrap().to_string()
+    };
+    let (old, new) = (fpr("main"), fpr("next"));
+    let home = tempfile::Builder::new().prefix("gpgh").tempdir_in("/tmp");
+    let home = home.unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(home.path(), mode).unwrap();
+    let ring = |n: &str| {
+        let asc = s.dir.path().join(format!("{n}.asc"));
+        std::fs::write(&asc, s.cli(&["key", "public", n]).unwrap()).unwrap();
+        let gpg = s.dir.path().join(format!("{n}.gpg"));
+        let o = Command::new("gpg")
+            .arg("--homedir")
+            .arg(home.path())
+            .args(["--batch", "--yes", "--dearmor", "-o"])
+            .arg(&gpg)
+            .arg(&asc)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        (asc, gpg)
+    };
+    let rings = [ring("main"), ring("next")];
+    // Read across a start of the server: the same port.
+    let (base, dir) = (s.url("/ppa/"), s.dir.path().to_path_buf());
+    let fetched = |at: &str, name: &str| {
+        let (st, body) = get(&format!("{base}{at}dists/noble/{name}"), None);
+        assert_eq!(st, 200, "{at}{name}: {body}");
+        let p = dir.join(name);
+        std::fs::write(&p, &body).unwrap();
+        (p, body)
+    };
+    // Each way of reading it (InRelease; Release.gpg with Release):
+    // who signed it, for each key alone; and its Release text.
+    let signed = |at: &str| {
+        let ((ir, inrelease), (gpg, _), (rel, text)) = (
+            fetched(at, "InRelease"),
+            fetched(at, "Release.gpg"),
+            fetched(at, "Release"),
+        );
+        assert!(inrelease.contains(&text), "{at}: InRelease signs Release");
+        let by: Vec<[Vec<String>; 2]> = rings
+            .iter()
+            .map(|(_, r)| {
+                [
+                    deb_signers(home.path(), r, &[&ir]),
+                    deb_signers(home.path(), r, &[&gpg, &rel]),
+                ]
+            })
+            .collect();
+        (by, text)
+    };
+    let (none, one, two) = (Vec::new(), vec![old.clone()], vec![new.clone()]);
+    let (by, text) = signed("");
+    assert_eq!(
+        by,
+        [[one.clone(), one.clone()], [none.clone(), none.clone()]]
+    );
+    assert!(text.contains("\nValid-Until: "), "{text}");
+    for at in ["@rel1/".to_string(), format!("@{seq}/")] {
+        let (by, text) = signed(&at);
+        assert_eq!(
+            by,
+            [[one.clone(), one.clone()], [none.clone(), none.clone()]]
+        );
+        assert!(
+            !text.contains("Valid-Until") && !text.contains("Signed-By"),
+            "{text}"
+        );
+    }
+
+    // During a rotation: both, as a version published now.
+    s.cli(&["key", "rotate", "main", "--to", "next"]).unwrap();
+    let (by, text) = signed("@rel1/");
+    assert_eq!(by, [[one.clone(), one.clone()], [two.clone(), two.clone()]]);
+    assert!(
+        text.contains(&format!("\nSigned-By: {old},{new}\n")),
+        "{text}"
+    );
+    assert!(!text.contains("Valid-Until"), "{text}");
+
+    // Over: the next key alone, its key.asc at the label's address.
+    let ended = "UPDATE settings SET value = 'main:next:1' WHERE name = 'key_rotations'";
+    sql(&s, ended);
+    s.restart();
+    deb_until("published with the next key", || {
+        let (_, rel) = get(&format!("{base}dists/noble/Release"), None);
+        !rel.contains("Signed-By:")
+    });
+    let (by, text) = signed("@rel1/");
+    assert_eq!(
+        by,
+        [[none.clone(), none.clone()], [two.clone(), two.clone()]]
+    );
+    assert!(
+        !text.contains("Valid-Until") && !text.contains("Signed-By"),
+        "{text}"
+    );
+    let (st, key) = get(&format!("{base}@rel1/key.asc"), None);
+    assert_eq!(st, 200);
+    let next_key = s.cli(&["key", "public", "next"]).unwrap();
+    assert_eq!(key.trim(), next_key.trim());
+    // A component's Release is the version's, as its dist's lists it.
+    let comp = "dists/noble/main/binary-all/Release";
+    let (_, stored) = get(&format!("{base}{comp}"), None);
+    assert_eq!(get(&format!("{base}@rel1/{comp}"), None), (200, stored));
+    if have("apt-get") {
+        let a = apt_state(
+            &s,
+            &[
+                "etc/keyrings",
+                "state/lists/partial",
+                "cache/archives/partial",
+            ],
+        );
+        let line = format!(
+            "deb [signed-by={}] {base}@rel1/ noble main\n",
+            rings[1].0.display()
+        );
+        std::fs::write(a.join("etc/sources.list"), line).unwrap();
+        let (ok, said) = outcome(apt(&a, &["update"]));
+        assert!(ok && !said.contains("W: "), "{said}");
+        apt_ok(&a, &["download", "hello"]);
+        assert!(a.join("hello_1.0_all.deb").is_file());
+    }
+}
+
 /// A by-hash index of a version kept, asked for at the current address
 /// long after a newer one replaced it (apt read the older InRelease,
 /// or holds it), is found through the record of the paths each version

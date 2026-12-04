@@ -327,7 +327,9 @@ composer, terraform, whose uploads are PUTs), and share a shape:
   names what goes). While a disk is too full, the dispatch refuses a
   write to it that sends a body (507), but such a one. It takes a
   leading `@<label>` off `rel` where the route says so, for a caller
-  with a role (`serving::take_label`; a label's version is read-only),
+  with a role (`serving::take_label`; a label's version is read-only;
+  a read at a time, `@20261101/`, is sent to `@<n>/` of the version
+  current then before any handler runs),
   and hands `serve` the version and the label in `At`. Most pass an
   `Ask` (repository, version, `rel`, `base`, caller, and the caller's
   role where an answer depends on it: cargo's owners; npm's and

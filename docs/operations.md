@@ -919,8 +919,9 @@ by `server`, one at a time on each storage): what signed with the default signs 
 at once, and what a replaced key signed, with its new one. A deb
 repository with `valid_days` is published again the same way in the
 last day of its validity, so its current Release files never lapse; a
-labelled version keeps its own, which lapse, signed with the key it
-was signed with ([deb](usage/deb.md#clients)).
+version at a snapshot address (a label's, a number's, a time's) is
+served without `Valid-Until` and signed by the repository's key as it
+is now, when first asked for ([deb](usage/deb.md#clients)).
 `key delete` of a key that repositories sign with (by name, or as the
 default) answers 409 with their names; `--force` deletes it anyway. A
 secret key is kept in `<data_dir>/keys/<name>.asc` (mode 0600); the

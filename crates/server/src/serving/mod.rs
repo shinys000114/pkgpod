@@ -937,24 +937,79 @@ fn list_of(h: &HeaderMap, name: header::HeaderName) -> Option<String> {
 
 pub(crate) use pkgpod_proto::cache::inm_matches;
 
+/// What a leading `@` segment of a request named ([`take_label`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Named {
+    /// None was taken: the current version is asked.
+    Current,
+    /// A label, or a version number (`@12`, `@v12`).
+    Label,
+    /// A time (`@YYYYMMDDTHHMMSSZ`, `@YYYYMMDD` for the end of that UTC
+    /// day): the version current then, whose number a read is sent to.
+    Time,
+}
+
 /// Takes a leading `@<label>` segment off `rel`: the version to answer
-/// from, and whether a label named it; `None` for a label that is not
-/// there. Only for a caller with a role: for others the segment stays,
-/// and they are refused as for any of their requests, so whether a
-/// label is there is not told to them.
-pub(crate) fn take_label(
-    app: &App,
+/// from, and what named it; `None` for a label that is not there. A
+/// segment shaped like a time names the version current then
+/// ([`pkgpod_engine::Engine::resolve_at`]; a time to come, the one
+/// current now): none before the first version or where retention took
+/// the one current then, nor for a date that is no date (no label has
+/// a time's shape, and no version so high a number). Only for a caller
+/// with a role: for others the segment stays, and they are refused as
+/// for any of their requests, so whether a label is there is not told
+/// to them.
+pub(crate) async fn take_label(
+    app: &Arc<App>,
     served: &crate::Served,
     role: Option<Role>,
     rel: &mut Vec<String>,
-) -> Option<(Option<pkgpod_engine::Version>, bool)> {
+) -> Option<(Option<pkgpod_engine::Version>, Named)> {
     let label = rel.first().and_then(|f| f.strip_prefix('@'));
     let (Some(label), Some(_)) = (label, role) else {
-        return Some((served.current.clone(), false));
+        return Some((served.current.clone(), Named::Current));
     };
-    let v = app.labelled(&served.repo.name, label).ok()?;
+    let (v, named) = if pkgpod_engine::time_shaped(label) {
+        let at = pkgpod_engine::time_address(label)?.min(pkgpod_base::now());
+        let (app, name) = (app.clone(), served.repo.name.clone());
+        let v = tokio::task::spawn_blocking(move || app.engine.resolve_at(&name, at));
+        (v.await.ok()?.ok()?, Named::Time)
+    } else {
+        (app.labelled(&served.repo.name, label).ok()?, Named::Label)
+    };
     rel.remove(0);
-    Some((Some(v), true))
+    Some((Some(v), named))
+}
+
+/// The answer to a read at a time's address (`@<time>/<path>`, where
+/// the dispatch found `at.version` current then): a 302 to the same
+/// path, with its query, at that version's number, an absolute path on
+/// the host asked, so the scheme the client came by stays. Found again
+/// each time (no-cache), as a version to come, or retention, changes it.
+fn to_number(at: &At, req: &Request) -> Response {
+    let seq = at.version.as_ref().map_or(0, |v| v.seq);
+    let mut u = String::from("/");
+    for s in at.base.iter().map(|s| percent_encode(s)) {
+        u.push_str(&s);
+        u.push('/');
+    }
+    u.push_str(&format!("@{seq}/"));
+    let rest: Vec<String> = at.rel.iter().map(|s| percent_encode(s)).collect();
+    u.push_str(&rest.join("/"));
+    if !rest.is_empty() && at.raw_path.ends_with('/') {
+        u.push('/');
+    }
+    if let Some(q) = req.uri().query() {
+        u.push('?');
+        u.push_str(q);
+    }
+    let mut r = status(StatusCode::FOUND);
+    match HeaderValue::from_str(&u) {
+        Ok(v) => r.headers_mut().insert(header::LOCATION, v),
+        Err(_) => return status(StatusCode::BAD_REQUEST),
+    };
+    cache::set(r.headers_mut(), Class::Index, StatusCode::FOUND);
+    r
 }
 
 /// The repository's URL as the request reached it, ending in `/`, with
@@ -1068,11 +1123,11 @@ pub(crate) fn routed(
 /// What a request to a repository's tree declares, in the server's
 /// words (the tree's clients read none of a format's): a read needs
 /// read; an upload (a PUT, pypi's POST) writes; each takes a leading
-/// label (a mirror's tree has none: `@x` is a name there), so that an
-/// upload under one is refused before its body is taken in, as a
-/// labelled version is read only and a label not there is not found.
-/// Another DELETE or POST is a 405, told only to a caller with a role,
-/// as a read's rights are.
+/// label, version number or time (a mirror's tree has none: `@x` is a
+/// name there), so that an upload under one is refused before its body
+/// is taken in, as a labelled version is read only and a label not
+/// there is not found. Another DELETE or POST is a 405, told only to a
+/// caller with a role, as a read's rights are.
 fn tree_route(
     repo: &pkgpod_engine::RepoInfo,
     method: &Method,
@@ -1194,6 +1249,8 @@ fn read_through(
 /// proxy's or a group's write in its format's own for that path, where
 /// it has some: [`read_through`]), the refused request's body read first
 /// at every kind of repository ([`drained`]), as for a label not there.
+/// A read the gate lets on at a time's address is sent to the number
+/// of the version current then ([`to_number`]), whatever the format.
 pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Response {
     let method = req.method().clone();
     let (handler, route) = routed(app.registry, &at.served.repo, &method, &at.rel);
@@ -1233,13 +1290,14 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
     {
         role = Some(Role::Read);
     }
+    let mut named = Named::Current;
     if route.label == Label::Leading {
         let segment = at.rel.first().cloned();
-        let Some((version, labelled)) = take_label(&app, &at.served, role, &mut at.rel) else {
+        let Some((version, n)) = take_label(&app, &at.served, role, &mut at.rel).await else {
             return drained(req, status(StatusCode::NOT_FOUND)).await;
         };
-        at.version = version;
-        at.label = segment.filter(|_| labelled);
+        (at.version, named) = (version, n);
+        at.label = segment.filter(|_| named != Named::Current);
     }
     // A token that writes a files repository only under some paths
     // ([`crate::auth::Fence`]): its PUT there is a write where the URL's
@@ -1287,6 +1345,11 @@ pub(crate) async fn serve_repo(app: Arc<App>, mut at: At, req: Request) -> Respo
         {
             return Box::pin(crate::serving::group::from_write(app, at, req, r)).await;
         }
+        return drained(req, r).await;
+    }
+    // A read at a time: at the number of the version current then.
+    if named == Named::Time && matches!(method, Method::GET | Method::HEAD) {
+        let r = to_number(&at, &req);
         return drained(req, r).await;
     }
     // A repository on a storage found offline, or a group listing one.
@@ -1338,15 +1401,27 @@ async fn tree(app: Arc<App>, at: At, req: Request) -> Response {
     if method == Method::PUT {
         return put(app, at.served.repo, at.rel, at.caller, at.via, req).await;
     }
-    get(&app, at.served, at.version, at.rel, &at.raw_path, req).await
+    let snapshot = at.label.is_some();
+    get(
+        &app,
+        at.served,
+        at.version,
+        snapshot,
+        at.rel,
+        &at.raw_path,
+        req,
+    )
+    .await
 }
 
 /// A read of a repository's tree: a mirror's received tree, or
-/// `version` of another's (none: nothing to read).
+/// `version` of another's (none: nothing to read), at a snapshot
+/// address (`snapshot`: a label's, a number's) or the current one.
 async fn get(
     app: &Arc<App>,
     s: crate::Served,
     version: Option<pkgpod_engine::Version>,
+    snapshot: bool,
     rel: Vec<String>,
     raw_path: &str,
     req: Request,
@@ -1385,6 +1460,14 @@ async fn get(
     let hooks = app.registry.tree_hooks(&s.repo.format);
     if let Some(h) = hooks
         && let Some(r) = h.redirect(&rel, raw_path)
+    {
+        return r;
+    }
+    if snapshot
+        && let Some(h) = hooks
+        && let Some(r) = h
+            .snapshot_file(app, &s.repo, &version, &rel, head, inm_of(req.headers()))
+            .await
     {
         return r;
     }
@@ -3906,6 +3989,56 @@ mod tests {
                 None,
                 "GET /signed/a label Some(\"@first\") version Some(1)",
             ),
+            (
+                "a reader at a time: to the version's number",
+                r,
+                true,
+                Method::GET,
+                "@99991231/a",
+                302,
+                None,
+                "Found",
+            ),
+            (
+                "no role: the time stays, unread",
+                None,
+                false,
+                Method::GET,
+                "@99991231/a",
+                401,
+                Some(probe),
+                "probe Unauthenticated",
+            ),
+            (
+                "a time before the first version",
+                r,
+                true,
+                Method::GET,
+                "@19700101/a",
+                404,
+                None,
+                "Not Found",
+            ),
+            (
+                "a date that is none",
+                r,
+                true,
+                Method::GET,
+                "@20261341/a",
+                404,
+                None,
+                "Not Found",
+            ),
+            (
+                "a write at a time",
+                w,
+                true,
+                Method::PUT,
+                "@99991231/a",
+                405,
+                None,
+                "probe LabelReadOnly",
+            ),
         ];
         use std::sync::atomic::Ordering::SeqCst;
         let checked = &crate::registry::probe::SIGNED;
@@ -3961,6 +4094,84 @@ mod tests {
                 "{case}: signature looked at"
             );
         }
+    }
+
+    /// A read at a time's address is sent (302) to the same path, its
+    /// query kept, at the number of the version current then, a path on
+    /// the host asked; a time to come is now. Found again each time.
+    #[tokio::test]
+    async fn snapshot_time_addresses_send_to_the_version_s_number() {
+        let d = tempfile::tempdir().unwrap();
+        let app = App::open(crate::config::Config {
+            data_dir: d.path().join("data"),
+            ..Default::default()
+        })
+        .unwrap();
+        let new = |name: &str| pkgpod_engine::NewRepo {
+            name: name.into(),
+            format: crate::registry::probe::ID.into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({}),
+        };
+        app.engine.create_repo(new("pr"), "test").unwrap();
+        // Made at 1000 (1970-01-01T00:16:40Z).
+        let id = app.engine.repo("pr").unwrap().id;
+        app.engine
+            .db()
+            .write(|tx| tx.execute("UPDATE versions SET created = 1000 WHERE repo = ?1", [id]))
+            .unwrap();
+        let served = app.served("pr").unwrap();
+        let ask = |method: Method, base: &[&str], path: &str| {
+            let (p, _) = path.split_once('?').unwrap_or((path, ""));
+            let prefix: String = base.iter().map(|b| format!("/{b}")).collect();
+            let at = At {
+                version: served.current.clone(),
+                label: None,
+                served: served.clone(),
+                role: Some(Role::Read),
+                caller: Caller::anonymous(),
+                rel: segments(p).unwrap(),
+                base: base.iter().map(|b| b.to_string()).collect(),
+                route: None,
+                host: "h".into(),
+                raw_path: format!("{prefix}/{p}"),
+                via: None,
+            };
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("{prefix}/{path}"))
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let r = serve_repo(app, at, req).await;
+                let h = |k: header::HeaderName| {
+                    r.headers().get(k).map(|v| v.to_str().unwrap().to_string())
+                };
+                (
+                    r.status().as_u16(),
+                    h(header::LOCATION),
+                    h(header::CACHE_CONTROL),
+                )
+            }
+        };
+        let to = |l: &str| (302, Some(l.to_string()), Some("no-cache".to_string()));
+        let pr = ["pr"];
+        for (path, want) in [
+            ("@19700101T001640Z/a", "/pr/@1/a"),
+            ("@19700101/x/a%20b/?q=1&r", "/pr/@1/x/a%20b/?q=1&r"),
+            ("@99991231T235959Z", "/pr/@1/"),
+            ("@99991231/", "/pr/@1/"),
+        ] {
+            assert_eq!(ask(Method::GET, &pr, path).await, to(want), "{path}");
+        }
+        assert_eq!(ask(Method::HEAD, &pr, "@19700101/a").await, to("/pr/@1/a"));
+        let team = ["team", "pr"];
+        let deep = ask(Method::GET, &team, "@19700102/b").await;
+        assert_eq!(deep, to("/team/pr/@1/b"));
+        let (st, ..) = ask(Method::GET, &pr, "@19700101T001639Z/a").await;
+        assert_eq!(st, 404, "a second before the first version");
     }
 
     /// axum's Multipart, as the API reads forms, and

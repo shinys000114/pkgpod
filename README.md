@@ -124,7 +124,7 @@ password to `<data_dir>/admin-password`. Then, with the console at
 ```sh
 pkgpod login -u admin --admin      # a server admin's token, for 90 days
 pkgpod key generate main "Team packages <packages@example.org>"   # or: key import; 409 if main exists (--replace)
-pkgpod repo create ppa -s urls=https://ppa.example.org/
+pkgpod repo create ppa -s urls=https://ppa.example.org/ -s origin=Team
 pkgpod op ppa dist-set name=noble components=main -y
 pkgpod upload ppa hello_1.0_amd64.deb
 pkgpod token create apt --repos ppa      # a read token for apt
@@ -140,7 +140,12 @@ echo 'deb [signed-by=/etc/apt/keyrings/ppa.asc] https://ppa.example.org/ noble m
 
 Snapshots: `pkgpod label ppa release-1`, then
 `https://ppa.example.org/@release-1/` serves that version (npm
-repositories: `<address>/-/label/release-1/`).
+repositories: `<address>/-/label/release-1/`); `@12/` serves version
+12, and `@20261101T000000Z/` (or `@20261101/`, the end of that day)
+the version current then. apt finds them with `apt update --snapshot
+20261101T000000Z` and nothing set on the client, where the repository
+has an address and an `origin`, as above; a snapshot's Release files
+do not expire and are signed by the current key.
 
 Other formats are made the same way (`pkgpod repo create <name> -f
 files|oci|pypi|npm|cargo|go|apk|rpm|helm|maven|gems|arch|nuget|composer|conda|cran|pub|ipk|terraform|galaxy|conan|swift`); each repository's page in the console says how its
