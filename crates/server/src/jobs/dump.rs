@@ -38,7 +38,9 @@
 //!                           its upstream generation, current version,
 //!                           its labels (protected or not), the origins
 //!                           and kinds of its upstream secrets (not
-//!                           their values)
+//!                           their values), the highest version numbers
+//!                           given at paths whose newest file version
+//!                           was deleted (history_seq: path, seq)
 //! repos/<name>/tree.jsonl   a line per entry of the current state tree
 //! repos/<name>/cache.jsonl  a proxy's cache, a line per row (with the
 //!                           fetch it came from: seq, gen)
@@ -332,6 +334,7 @@ pub const CARRIED: &[&str] = &[
     "cache",
     "names",
     "file_history",
+    "file_history_seq",
 ];
 pub const LEFT_OUT: &[&str] = &[
     "schema",
@@ -342,10 +345,6 @@ pub const LEFT_OUT: &[&str] = &[
     "publish_tokens",
     "oidc_seen",
     "login_locks",
-    // The highest numbers of file versions deleted by hand where they
-    // were their path's newest: an import numbers on from the rows it
-    // carries.
-    "file_history_seq",
     // The server's own markers: the new data makes its own.
     "state",
     "upstream_secrets",
@@ -667,6 +666,19 @@ pub fn export(
                 }
             }
         }
+        // The highest number given at each path whose newest file
+        // version was deleted, which is not given again (a path may
+        // have no version left).
+        let mut history_seq = Vec::new();
+        each(
+            &c,
+            "SELECT path, seq FROM file_history_seq WHERE repo = ?1 ORDER BY path",
+            [r.id],
+            &mut |m| {
+                history_seq.push(Value::Object(m));
+                Ok(())
+            },
+        )?;
         // Its upstream secrets are not in a dump: which there were, so
         // that the import says to set them again.
         let mut secrets = Vec::new();
@@ -704,6 +716,7 @@ pub fn export(
                 "versions": versions,
                 "current": cur,
                 "labels": labels,
+                "history_seq": history_seq,
             }),
         )?;
         let mut need = |d: Digest, size: Option<u64>, path: &str| {

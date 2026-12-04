@@ -95,7 +95,8 @@ Formats:
   a version is a content and its download name (the same content
   uploaded under a new dated name is one); one that is not the
   current file is deleted by its number, as S3's DeleteObjectVersion
-  (`pkgpod history --rm`, the API's `DELETE .../history`);
+  (`pkgpod history --rm`, the API's `DELETE .../history`), its number
+  not given again (after a dump is taken in too);
   `<path>.sha256` and a directory's `SHA256SUMS` where no file is,
   through a group only where no member has a file of that name;
   `fold-dates` makes a tree of dated files versions of one file each.

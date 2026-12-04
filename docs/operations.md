@@ -1007,7 +1007,9 @@ files 0600). Rows are written by name, not by id:
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
   settings, its `visibility` among them, its upstream generation,
   current version, the labels on it, protected or not, the origins and
-  kinds of its upstream secrets; not whether its address is trusted:
+  kinds of its upstream secrets, the highest version number given at
+  each path whose newest file version was deleted, which is not given
+  again; not whether its address is trusted:
   every address an import takes in is), `tree.jsonl`
   (each entry of its current tree, with when it came in, which cleanup
   rules go by), for a proxy, `cache.jsonl` (each row with the fetch
@@ -1127,7 +1129,9 @@ copied and hashed; one its storage has cut short or marked damaged is
 written over with the good copy, and its mark dropped. Its tree becomes one new version (its summary says which
 version it was), with the times its files came in; the labels on it
 come along, a protected one protected, and the versions of its files
-(`history.jsonl`) as they were, numbers, names and times. Each repository holds again
+(`history.jsonl`) as they were, numbers, names and times, and the
+number a deleted newest version had is not given again. Each
+repository holds again
 the names the old server held, from when it first held them: those of
 `names.jsonl`, and those its tree has. A dump an older build made has
 no `names.jsonl`: a hosted repository taken from it holds the names

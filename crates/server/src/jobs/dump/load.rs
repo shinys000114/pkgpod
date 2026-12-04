@@ -1035,6 +1035,7 @@ fn import_repo(
                 }
                 Ok(())
             })?;
+            history_seq(app, &info, r)?;
             let now = app.engine.repo(name)?;
             if let (Some(v), Some(root)) = (
                 app.engine.current(&now)?,
@@ -1168,6 +1169,41 @@ fn file_history(
         return Ok(0);
     }
     Ok(app.engine.restore_history(name, &rows)? as u64)
+}
+
+/// Puts back the highest version numbers given at paths of repository
+/// `info` whose newest version was deleted (`history_seq` of its
+/// `repo.json` `r`), after its versions ([`file_history`], which drops
+/// those its commit wrote): a deleted version's number is not given
+/// again.
+fn history_seq(app: &App, info: &pkgpod_engine::RepoInfo, r: &Value) -> Result<()> {
+    let mut seqs = Vec::new();
+    for x in rows(r, "history_seq") {
+        let (Some(path), Some(seq)) = (
+            x.get("path").and_then(Value::as_str),
+            x.get("seq").and_then(Value::as_i64),
+        ) else {
+            return Err(Error::Invalid(format!(
+                "{}: history_seq: an entry without its path or number: {x}",
+                info.name
+            )));
+        };
+        seqs.push((path, seq));
+    }
+    if seqs.is_empty() {
+        return Ok(());
+    }
+    app.db.write(|tx| {
+        let mut ins = tx.prepare_cached(
+            "INSERT INTO file_history_seq (repo, path, seq) VALUES (?1, ?2, ?3)
+             ON CONFLICT (repo, path) DO UPDATE SET seq = max(seq, excluded.seq)",
+        )?;
+        for (path, seq) in &seqs {
+            ins.execute(rusqlite::params![info.id, path, seq])?;
+        }
+        Ok::<_, rusqlite::Error>(())
+    })?;
+    Ok(())
 }
 
 /// Takes in the names repository `r` has held, the lines of `p` (none
@@ -2557,6 +2593,83 @@ mod tests {
         for v in &was {
             assert!(store.has(&v.sha256), "{}: {}", v.path, v.seq);
         }
+    }
+
+    /// The highest number given at a path whose newest version was
+    /// deleted goes with a dump (`history_seq` in repo.json), one of a
+    /// path with no version left too: after the import the next version
+    /// there numbers on from it, and no deleted one's number is given
+    /// again.
+    #[test]
+    fn history_a_dump_carries_the_numbers_of_deleted_versions() {
+        fn up(app: &App, path: &str, body: &str) {
+            let r = app.engine.repo("storage").unwrap();
+            let (sha256, size) = r.store().put_bytes(body.as_bytes()).unwrap();
+            let up = pkgpod_engine::Upload {
+                sha256,
+                size,
+                filename: None,
+            };
+            let p = json!({ "path": path });
+            app.engine.upload(&r, &up, &p, "test").unwrap();
+        }
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        let n = NewRepo {
+            name: "storage".into(),
+            format: "files".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({"file_history": ["monthly/=0"]}),
+        };
+        old.engine.create_repo(n, "test").unwrap();
+        // hello.img in two versions, gone.img in one; both removed, then
+        // each newest version deleted.
+        up(&old, "monthly/hello.img", "hello 1");
+        up(&old, "monthly/hello.img", "hello 2");
+        up(&old, "monthly/gone.img", "gone 1");
+        let paths = ["monthly/hello.img".to_string(), "monthly/gone.img".into()];
+        let p = old.engine.plan_remove("storage", &paths, "test").unwrap();
+        old.engine.apply(&p, "test").unwrap();
+        let r = old.engine.repo("storage").unwrap();
+        old.engine
+            .delete_file_version(&r, "monthly/hello.img", 2)
+            .unwrap();
+        old.engine
+            .delete_file_version(&r, "monthly/gone.img", 1)
+            .unwrap();
+
+        let dump = d.path().join("dump");
+        let opt = ExportOptions {
+            blobs: Blobs::Copy,
+            ..all()
+        };
+        export(&old, &dump, opt, &mut |_| {}).unwrap();
+        assert_eq!(
+            json_file(&dump.join("repos/storage/repo.json"))["history_seq"],
+            json!([
+                {"path": "monthly/gone.img", "seq": 1},
+                {"path": "monthly/hello.img", "seq": 2},
+            ])
+        );
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &dump, &ImportOptions::default(), &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.repos[0].history, 1);
+        up(&new, "monthly/hello.img", "hello 3");
+        up(&new, "monthly/gone.img", "gone 2");
+        let seqs: Vec<(String, i64)> = new
+            .engine
+            .history_rows("storage")
+            .unwrap()
+            .into_iter()
+            .map(|v| (v.path, v.seq))
+            .collect();
+        let at = |p: &str, n| (format!("monthly/{p}"), n);
+        assert_eq!(
+            seqs,
+            [at("gone.img", 2), at("hello.img", 1), at("hello.img", 3)]
+        );
     }
 
     /// A line of names.jsonl without a name or its time leaves its
