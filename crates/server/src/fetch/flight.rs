@@ -227,8 +227,12 @@ impl Flight {
 }
 
 /// A flight's task's hold on it: however the task ends (aborted too),
-/// its end is published (a failure, where it has none), then it leaves
-/// the map, so that a request that comes after finds what it kept.
+/// it leaves the map, then its end is published (a failure, where it
+/// has none), both under the map's lock ([`Landing::land`]). A request
+/// that comes after finds no flight, so reads what it kept or starts
+/// its own; one that found it running follows it to its end. None
+/// follows a flight that already ended (one failed would answer it
+/// 502).
 pub(super) struct Landing {
     inner: Arc<Inner>,
     flight: Arc<Flight>,
@@ -237,6 +241,14 @@ pub(super) struct Landing {
 impl Landing {
     pub(super) fn new(inner: Arc<Inner>, flight: Arc<Flight>) -> Landing {
         Landing { inner, flight }
+    }
+
+    /// Takes the flight out of the map and ends it as `e`, unless it
+    /// ended already: whether it did now.
+    fn land(&self, e: End) -> bool {
+        let mut s = self.inner.shared();
+        s.remove(&self.flight);
+        self.flight.end(e)
     }
 }
 
@@ -251,8 +263,7 @@ fn stopped(inner: &Inner) -> Fault {
 
 impl Drop for Landing {
     fn drop(&mut self) {
-        self.flight.end(End::Failed(stopped(&self.inner)));
-        self.inner.shared().remove(&self.flight);
+        self.land(End::Failed(stopped(&self.inner)));
     }
 }
 
@@ -298,10 +309,9 @@ impl Ask {
 /// A flight's task: it fetches, then ends the flight with what came
 /// (a slow upstream that answered is asked again: its quiet ends).
 pub(super) async fn run(inner: Arc<Inner>, flight: Arc<Flight>, ask: Ask, landing: Landing) {
-    let _landing = landing;
     let end = fly(&inner, &flight, &ask).await;
     let answered = end.answered();
-    if flight.end(end) && answered && flight.late() {
+    if landing.land(end) && answered && flight.late() {
         inner.end_quiet(flight.key.repo, flight.key.generation);
     }
 }
@@ -914,7 +924,9 @@ impl Side {
     }
 }
 
-/// A side fetch's task's hold on it, as [`Landing`]'s.
+/// A side fetch's task's hold on it, as [`Landing`]'s: out of the map,
+/// then answered, so that none asks one already answered (a failure
+/// would be its answer too).
 pub(super) struct SideLanding {
     inner: Arc<Inner>,
     side: Arc<Side>,
@@ -924,11 +936,10 @@ impl SideLanding {
     pub(super) fn new(inner: Arc<Inner>, side: Arc<Side>) -> SideLanding {
         SideLanding { inner, side }
     }
-}
 
-impl Drop for SideLanding {
-    fn drop(&mut self) {
-        self.side.end(Err(stopped(&self.inner)));
+    /// Takes the side fetch out of the map and answers it with `r`,
+    /// unless it is answered already.
+    fn land(&self, r: SideAnswer) {
         let mut s = self.inner.shared();
         if s.sides
             .get(&self.side.key)
@@ -936,6 +947,13 @@ impl Drop for SideLanding {
         {
             s.sides.remove(&self.side.key);
         }
+        self.side.end(r);
+    }
+}
+
+impl Drop for SideLanding {
+    fn drop(&mut self) {
+        self.land(Err(stopped(&self.inner)));
     }
 }
 
@@ -948,7 +966,6 @@ pub(super) async fn run_side(
     limit: u64,
     landing: SideLanding,
 ) {
-    let _landing = landing;
     let r = tokio::time::timeout(WHOLE, side_fly(&inner, &side.key, &from, accept, limit))
         .await
         .unwrap_or_else(|_| {
@@ -961,7 +978,7 @@ pub(super) async fn run_side(
                 ),
             ))
         });
-    side.end(r);
+    landing.land(r);
 }
 
 async fn side_fly(
@@ -1045,6 +1062,52 @@ mod tests {
         assert!(!t.is_finished());
         h.abort();
         assert!(t.await.unwrap_err().is_cancelled());
+    }
+
+    /// A flight leaves the map before it ends, and a side fetch before
+    /// it is answered, under the map's lock, whether its task ends it or
+    /// is dropped: a request that looks at the map meanwhile finds it
+    /// running or not at all, never ended (it would follow a failure and
+    /// be answered 502 where it should start its own fetch).
+    #[test]
+    fn fetch_a_flight_leaves_the_map_before_it_ends() {
+        let c = super::super::Coordinator::new();
+        let inner = c.inner.clone();
+        for (n, landed) in [true, false].into_iter().enumerate() {
+            let key = Key::get(1, 0, format!("hello-{n}"));
+            let f = Arc::new(Flight::new(key.clone(), 1, true, true));
+            let x = Arc::new(Side::new(key.clone()));
+            {
+                let mut s = inner.shared();
+                let e = super::super::Entry {
+                    flight: f.clone(),
+                    subs: 1,
+                    detached: false,
+                };
+                s.flights.insert(key.clone(), e);
+                s.sides.insert(key.clone(), x.clone());
+            }
+            let flight = Landing::new(inner.clone(), f.clone());
+            let side = SideLanding::new(inner.clone(), x.clone());
+            // A request looking at the map meanwhile.
+            let looking = inner.shared();
+            let t = std::thread::spawn(move || {
+                if landed {
+                    flight.land(End::Missing);
+                    side.land(Ok(None));
+                } else {
+                    drop((flight, side));
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!f.ended(), "{landed}: ended in the map");
+            assert!(x.subscribe().borrow().is_none(), "{landed}: answered");
+            drop(looking);
+            t.join().unwrap();
+            assert!(f.ended() && x.subscribe().borrow().is_some());
+            let s = inner.shared();
+            assert!(!s.flights.contains_key(&key) && !s.sides.contains_key(&key));
+        }
     }
 
     #[test]
