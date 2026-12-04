@@ -2279,17 +2279,19 @@ stored, an error names the proxy and the path, and the next pull
 fetches it again.
 
 **A download ends early.** An answer of a file the server keeps (a
-hosted repository's file, a proxy's kept file, a registry's blob), from
-its storage or from the [read cache](#read-cache), that ends before its
-end is logged. `GET <path>: the answer ended after N of M bytes:
-reading <file>: <error>`, or `... <file> ended short of it`, is a
-warning, each time: the disk failing, or a file changed under the
-server (a copy in the read cache is dropped then: `; the copy is
-dropped`, and the next read is the storage's). `GET <path>: the client
-left after N of M bytes` (info, at most one a minute for each storage,
-with how many more were not logged) is the client, or a proxy between
-it and the server, closing the connection. With neither line, the
-server sent the answer whole.
+hosted repository's file, a proxy's kept file, a registry's blob) or of
+a mirror's file, from its storage or from the [read
+cache](#read-cache), that ends before its end is logged. `GET <path>:
+the answer ended after N of M bytes: reading <file>: <error>`, or `...
+<file> ended short of it`, is a warning, each time: the disk failing,
+or a file changed under the server (a kept file's copy in the read
+cache is dropped then: `; the copy is dropped`, and the next read is
+the storage's; a mirror's copy that fails or no longer has its size is
+dropped as well). `GET <path>: the client left after N of M bytes`
+(info, at most one a minute for each storage, or each mirror for a
+mirror's files, with how many more were not logged) is the client, or
+a proxy between it and the server, closing the connection. With
+neither line, the server sent the answer whole.
 
 **Badges do not load.** The badges card shows the images from the
 repository's first address, or, without one, from the host the console

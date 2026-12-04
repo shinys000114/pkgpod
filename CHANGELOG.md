@@ -896,9 +896,9 @@ Operations:
 - The server logs to standard output, coloured only on a terminal and
   without time stamps of its own when that is the journal; its newest
   events are kept for the console's Logs and `pkgpod logs`. A download
-  of a kept file that ends before its end says why there: a read error
-  or a file short of its length (a warning), or its client gone (info,
-  once a minute).
+  of a kept file or of a mirror's file that ends before its end says
+  why there: a read error or a file short of its length (a warning), or
+  its client gone (info, once a minute).
 - Download statistics: packages served whole to a GET are counted by
   repository, day, package and version (indexes, HEAD, 304 and resumed
   ranges are not; an image pull is a GET of the manifest its tag

@@ -2204,6 +2204,7 @@ async fn serve_mirror(
             used: std::sync::atomic::AtomicBool::new(false),
         }))
     });
+    let mirror = tree.display().to_string();
     let mut r = match ServeDir::with_backend(tree, MirrorFs(swap.clone()))
         .with_buf_chunk_size(256 << 10)
         .append_index_html_on_directories(false)
@@ -2213,10 +2214,14 @@ async fn serve_mirror(
         Ok(r) => r.map(Body::new),
         Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
     };
+    let mut read = real;
     if let Some(s) = &swap {
         let from_copy = s.used.load(std::sync::atomic::Ordering::Relaxed);
         s.read
             .answered(get, r.status(), from_copy, Some(s.meta.len()));
+        if from_copy && let Some(copy) = s.read.hit() {
+            read = copy.to_path_buf();
+        }
     }
     if timeless {
         r.headers_mut().remove(header::ETAG);
@@ -2239,6 +2244,12 @@ async fn serve_mirror(
         }
     }
     sandbox(r.headers_mut());
+    // Where its answer ends before its end, the log says so, as for a
+    // kept blob; the copy's bytes are counted (and a copy that fails
+    // dropped) as they are read ([`MirrorFile`]).
+    if get {
+        r = crate::ops::cache::watch_answer(r, format!("GET {raw_path}"), read, None, mirror);
+    }
     r
 }
 
@@ -4797,6 +4808,64 @@ mod tests {
             let h = vec![(header::IF_UNMODIFIED_SINCE, since.to_string())];
             assert_eq!(ask(false, h).await.0, st, "{since}");
         }
+    }
+
+    /// Answers of a mirror's files that end before their end are logged
+    /// as kept blobs' are: one whose file ends short as a warning, with
+    /// the file; a client that leaves as info, once a minute for each
+    /// mirror. One read whole, a HEAD, or one never read is not.
+    #[tokio::test]
+    async fn mirror_file_answers_that_end_early_are_logged() {
+        let log = crate::serving::proxy::tests::Logged::default();
+        let _on = log.on();
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().to_path_buf();
+        let n = 2usize << 20;
+        let big: Vec<u8> = (0..n).map(|b| (b % 251) as u8).collect();
+        for name in ["whole.deb", "short.deb", "left.deb"] {
+            std::fs::write(tree.join(name), &big).unwrap();
+        }
+        let ask = |name: &str, m: Method| {
+            let path = format!("/m/{name}");
+            let req = Request::builder().method(m).uri(&path);
+            let req = req.body(Body::empty()).unwrap();
+            let (tree, rel) = (tree.clone(), [name.to_string()]);
+            async move { serve_mirror(tree, &rel, &path, "deb", req).await }
+        };
+        let r = ask("whole.deb", Method::GET).await;
+        let got = axum::body::to_bytes(r.into_body(), usize::MAX).await;
+        assert_eq!(got.unwrap().len(), n);
+        let r = ask("whole.deb", Method::HEAD).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let got = axum::body::to_bytes(r.into_body(), usize::MAX).await;
+        assert!(got.unwrap().is_empty());
+        drop(ask("whole.deb", Method::GET).await);
+        assert_eq!(log.of("GET /m/whole.deb"), []);
+
+        // Its file cut short as it is read.
+        let r = ask("short.deb", Method::GET).await;
+        let file = tree.join("short.deb");
+        let f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.set_len(n as u64 / 2).unwrap();
+        let got = axum::body::to_bytes(r.into_body(), usize::MAX).await;
+        assert_eq!(got.unwrap().len(), n / 2);
+        let want = format!(
+            "GET /m/short.deb: the answer ended after {} of {n} bytes: {} ended short of it",
+            n / 2,
+            std::fs::canonicalize(&file).unwrap().display()
+        );
+        assert_eq!(log.of("GET /m/short.deb"), [(tracing::Level::WARN, want)]);
+
+        // A client that leaves, twice: told once.
+        let mut first = 0;
+        for _ in 0..2 {
+            let r = ask("left.deb", Method::GET).await;
+            let mut body = r.into_body().into_data_stream();
+            first = body.next().await.unwrap().unwrap().len();
+            assert!(first < n);
+        }
+        let want = format!("GET /m/left.deb: the client left after {first} of {n} bytes");
+        assert_eq!(log.of("GET /m/left.deb"), [(tracing::Level::INFO, want)]);
     }
 
     #[test]

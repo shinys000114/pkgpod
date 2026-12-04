@@ -930,8 +930,9 @@ enum End {
     Left,
 }
 
-/// What clients that left answers of blobs were logged a moment ago, by
-/// the store their blob is in ([`Watched`]).
+/// What clients that left answers of blobs (or of a mirror's files) were
+/// logged a moment ago, by the store their blob is in (or the mirror's
+/// tree) ([`Watched`]).
 fn left_marks() -> &'static Marks {
     static M: LazyLock<Marks> = LazyLock::new(Default::default);
     &M
@@ -944,9 +945,10 @@ fn left_marks() -> &'static Marks {
 /// client goes (the body dropped before its end once bytes were asked
 /// of it; one dropped once all its length is sent is whole, as the
 /// server need not ask a body of a known length for its end), told as
-/// info once a minute for each store ([`proxy::tell`]), as any client
-/// can leave as often as it likes. A copy's bytes are counted as
-/// served.
+/// info once a minute for each store, or mirror ([`proxy::tell`]), as
+/// any client can leave as often as it likes. A copy's bytes are
+/// counted as served. A mirror's file is watched so too
+/// ([`watch_answer`]).
 pub(crate) struct Watched<S> {
     body: S,
     /// What was asked: `GET <path>`.
@@ -954,8 +956,8 @@ pub(crate) struct Watched<S> {
     /// The file read, and the read of the copy it is, if one.
     file: PathBuf,
     copy: Option<Read>,
-    /// The store the blob is in (its directory): whose clients leaving
-    /// are told once a minute.
+    /// The store the blob is in (its directory), or the mirror's tree:
+    /// whose clients leaving are told once a minute.
     store: String,
     sent: u64,
     /// The length the answer says, if it says one.
@@ -1047,14 +1049,6 @@ impl<S> Drop for Watched<S> {
 /// or from the copy `copy` reads: an answer with a body has it
 /// [`Watched`].
 fn watched(r: Response, what: String, file: &Path, copy: Option<Read>) -> Response {
-    if !matches!(r.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
-        return r;
-    }
-    let len = r
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
     // <storage>/store/<ab>/<sha256>
     let store = file
         .ancestors()
@@ -1067,11 +1061,33 @@ fn watched(r: Response, what: String, file: &Path, copy: Option<Read>) -> Respon
         .and_then(Read::hit)
         .unwrap_or(file)
         .to_path_buf();
+    watch_answer(r, what, read, copy, store)
+}
+
+/// `r`, the answer to `what` (a GET) read from file `file` (or from the
+/// copy `copy` reads, which is `file` then): an answer with a body has
+/// it [`Watched`], its client leaving told once a minute for `store`
+/// (a store's directory, a mirror's tree).
+pub(crate) fn watch_answer(
+    r: Response,
+    what: String,
+    file: PathBuf,
+    copy: Option<Read>,
+    store: String,
+) -> Response {
+    if !matches!(r.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+        return r;
+    }
+    let len = r
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
     r.map(|b| {
         Body::from_stream(Watched {
             body: b.into_data_stream(),
             what,
-            file: read,
+            file,
             copy,
             store,
             sent: 0,
