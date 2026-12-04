@@ -1,0 +1,17 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+<div class="card-body">
+  <p><b class="mono-wrap">sha256:{{ sha256 }}</b></p>
+  <p class="muted small">Each path that held a file of this content, from the version that first held it there, and the versions kept that hold it: in the repositories you may read.</p>
+</div>
+<div class="table-wrap"><table class="blob-seen">
+  <thead><tr><th>Repository</th><th>Path</th><th>First in</th><th>Made</th><th>Now</th><th>Kept in</th><th>Labels</th></tr></thead>
+  <tbody>{% for b in rows %}<tr>
+    <td><a href="/r/{{ b.repo }}">{{ b.repo }}</a> <span class="fmt fmt-{{ b.format }}">{{ b.format }}</span></td>
+    <td class="mono-wrap">{{ b.path }}</td>
+    <td><a href="/r/{{ b.repo }}?tab=versions&amp;v={{ b.version }}">@{{ b.version }}</a></td>
+    <td class="nowrap">{{ b.added }}</td>
+    <td>{% if b.current %}<span class="tag accent">current</span>{% else %}<span class="muted">not current</span>{% endif %}</td>
+    <td>{% for n in b.versions %}<a href="/r/{{ b.repo }}?tab=versions&amp;v={{ n }}">@{{ n }}</a>{% if !loop.last %}, {% endif %}{% endfor %}{% if b.versions.is_empty() %}<span class="muted">none kept</span>{% endif %}</td>
+    <td>{% for l in b.labels %}<span class="tag">{{ l }}</span> {% endfor %}</td>
+  </tr>{% endfor %}</tbody>
+</table></div>

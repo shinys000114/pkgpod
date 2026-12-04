@@ -1631,7 +1631,11 @@ name, each with its contents, its status (a mirror's last sync and why
 it failed, an offline storage), its address and Copy and Open; server
 admins make new ones from its New repository page (a format and kind, a
 name, then the settings). Search finds
-packages across repositories. Schedules shows every mirror's schedule
+packages across repositories by part of their name, and a file by its
+sha256 (`sha256:` before it or not): each path of a repository you may
+read that held it, from which version and when, whether the current
+version holds it, and the versions kept that do with their labels (as
+`pkgpod blob`). Schedules shows every mirror's schedule
 on one page, with the syncs of the next day (see
 [operations](../operations.md#scheduled-mirror-syncs)). Account holds
 your tokens and password; Teams the teams you are in, with their roles,

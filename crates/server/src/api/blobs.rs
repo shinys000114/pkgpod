@@ -49,7 +49,9 @@ pub(crate) async fn blob(
                 "path": s.path,
                 "version": s.version,
                 "added": s.added,
-                "current": held.first().is_some_and(|v| Some(v.id) == r.current),
+                // Held by the current version (the newest that holds it
+                // may be a hotfix's, never current).
+                "current": held.iter().any(|v| Some(v.id) == r.current),
                 "versions": held.iter().map(|v| v.seq).collect::<Vec<_>>(),
                 "labels": labels,
             }));

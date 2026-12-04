@@ -2195,3 +2195,79 @@ fn console_use_pin_a_snapshot_by_time_or_label() {
         "{used}"
     );
 }
+
+/// Search finds a file by its sha256 (`sha256:` before it or not):
+/// each path that held it, from the version that first did, whether
+/// the current version holds it and the labels of those that do, in the
+/// repositories the viewer may read. One held only where the viewer may
+/// not read is not found.
+#[test]
+fn console_search_by_sha256() {
+    use sha2::Digest as _;
+    let s = Server::start();
+    s.add_repo("acme files overwrite=true");
+    s.add_repo("hush files");
+    s.upload_text("acme", "hello.txt", "hello");
+    s.pkgpod("label acme rel");
+    s.upload_text("acme", "hello.txt", "hello 2");
+    s.upload_text("hush", "secret.txt", "hello");
+    s.upload_text("hush", "only.txt", "only here");
+    s.add_user("rd", &[("acme", "read")]);
+    let rd = Console::login(&s, "rd", "rd-password");
+    let sha = |b: &[u8]| -> String {
+        sha2::Sha256::digest(b)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let hello = sha(b"hello");
+    let found = rd.text(&format!("/search/rows?q=sha256:{hello}"));
+    for want in [
+        &format!("sha256:{hello}"),
+        "<a href=\"/r/acme\">acme</a>",
+        "<td class=\"mono-wrap\">hello.txt</td>",
+        "<a href=\"/r/acme?tab=versions&amp;v=2\">@2</a>",
+        "<span class=\"muted\">not current</span>",
+        "<span class=\"tag\">rel</span>",
+    ] {
+        assert!(found.contains(want), "{want}: {found}");
+    }
+    assert!(
+        !found.contains("hush") && !found.contains("secret.txt"),
+        "{found}"
+    );
+    let adm = Console::admin(&s, "adm");
+    let all = adm.text(&format!("/search/rows?q={}", hello.to_uppercase()));
+    assert!(
+        all.contains("<a href=\"/r/hush\">hush</a>") && all.contains("secret.txt"),
+        "{all}"
+    );
+    let none = rd.text(&format!("/search/rows?q={}", sha(b"only here")));
+    assert!(
+        none.contains("No repository you may read has held a file of sha256:"),
+        "{none}"
+    );
+    let page = rd.text(&format!("/search?q={hello}"));
+    assert!(page.contains("or a file by its sha256"), "{page}");
+    // Held by the current version and by a hotfix made after it: in the
+    // current version still.
+    s.add_repo("fixed files");
+    s.upload_text("fixed", "tool.txt", "tool 1");
+    s.pkgpod("label fixed prod");
+    let fix = s.dir.path().join("fix.txt");
+    std::fs::write(&fix, "the fix").unwrap();
+    s.pkgpod(&format!(
+        "hotfix fixed --on prod --as prod-fix {} -y",
+        fix.display()
+    ));
+    let v = s.json(&["blob", &sha(b"tool 1")]);
+    assert_eq!(v["seen"][0]["current"], json!(true), "{v}");
+    let found = adm.text(&format!("/search/rows?q={}", sha(b"tool 1")));
+    assert!(
+        found.contains("<span class=\"tag accent\">current</span>"),
+        "{found}"
+    );
+    // A name is searched as before.
+    let names = rd.text("/search/rows?q=hello");
+    assert!(!names.contains("sha256:"), "{names}");
+}

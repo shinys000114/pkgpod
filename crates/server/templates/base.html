@@ -59,7 +59,7 @@
   <nav class="crumb" aria-label="Where you are">{% block crumb %}<b>{{ s.title() }}</b>{% endblock %}</nav>
   <form class="top-search" method="get" action="/search" role="search">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-    <input type="search" name="q" placeholder="Search packages" aria-label="Search packages" autocomplete="off" spellcheck="false">
+    <input type="search" name="q" placeholder="Search packages or a sha256" aria-label="Search packages or a sha256" autocomplete="off" spellcheck="false">
   </form>
   {% if !s.attention.is_empty() %}<a class="attn-pill{% if s.attention_bad() %} bad{% endif %}" href="/#attention">{{ s.attention.len() }} need{% if s.attention.len() == 1 %}s{% endif %} attention</a>{% endif %}
 </header>
