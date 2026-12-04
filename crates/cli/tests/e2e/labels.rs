@@ -918,3 +918,77 @@ fn plan_package_diff_and_versions_graph() {
         "{v}"
     );
 }
+
+/// A repository's signed state: what its labels name and its current
+/// version, checked with `pkgpod verify-state` against its key; its
+/// serial grows as a version comes and a label moves, and the earlier
+/// state is refused once a later serial was seen. The serving
+/// listener's `/.well-known/pkgpod/state/<repo>` is the same document,
+/// a private repository's to its readers alone.
+#[test]
+fn a_signed_state_verifies_and_its_serial_grows() {
+    let s = Server::start();
+    crate::formats::main_key(&s);
+    s.mkrepo("acme -f files");
+    s.upload_text("acme", "docs/readme.txt", "hello\n");
+    s.cli(&["label", "acme", "stable"]).unwrap();
+    let key = s.dir.path().join("acme.asc");
+    std::fs::write(&key, s.cli(&["key", "public", "main"]).unwrap()).unwrap();
+    let key = key.to_str().unwrap();
+    let v = s.json(&["verify-state", "acme", "--key", key]);
+    let one = v["serial"].as_i64().unwrap();
+    let current = v["current"]["version"].clone();
+    assert_eq!(v["labels"]["stable"]["version"], current, "{v}");
+    let out = s.cli(&["verify-state", "acme", "--key", key]).unwrap();
+    assert!(out.contains("stable"), "{out}");
+
+    // At the serving listener: not there to an anonymous caller, the
+    // same state to a reader.
+    let at = s.url("/.well-known/pkgpod/state/acme");
+    assert_eq!(get(&at, None).0, 404);
+    let tok = s.mktoken("reader --repos acme");
+    let (st, doc) = get(&at, Some(("token", &tok)));
+    assert_eq!(st, 200, "{doc}");
+    let file = s.dir.path().join("state-one.txt");
+    std::fs::write(&file, &doc).unwrap();
+    let file = file.to_str().unwrap();
+    let v = s.json(&["verify-state", "acme", "--key", key, "--file", file]);
+    assert_eq!(v["serial"], one, "{v}");
+
+    // A new version, the label moved to it: a higher serial, and the
+    // state before refused to whoever saw it.
+    s.upload_text("acme", "docs/news.txt", "acme 1.0.0\n");
+    s.cli(&["label", "acme", "stable", "--force"]).unwrap();
+    let floor = one.to_string();
+    let v = s.json(&["verify-state", "acme", "--key", key, "--serial", &floor]);
+    let two = v["serial"].as_i64().unwrap();
+    assert!(two > one, "{one} {two}");
+    assert_ne!(v["current"]["version"], current, "{v}");
+    assert_eq!(v["labels"]["stable"]["version"], v["current"]["version"]);
+    let floor = two.to_string();
+    let old = ["verify-state", "acme", "--key", key, "--file", file];
+    let e = s
+        .cli(&[&old[..], &["--serial", &floor]].concat())
+        .unwrap_err();
+    assert!(e.contains("older state"), "{e}");
+    // Not another repository's; not with another key.
+    let e = s
+        .cli(&["verify-state", "other", "--key", key, "--file", file])
+        .unwrap_err();
+    assert!(e.contains("not of other"), "{e}");
+    let who = "pkgpod e2e <other@example.invalid>";
+    s.cli(&["key", "generate", "other", who]).unwrap();
+    let theirs = s.dir.path().join("other.asc");
+    std::fs::write(&theirs, s.cli(&["key", "public", "other"]).unwrap()).unwrap();
+    let e = s
+        .cli(&["verify-state", "acme", "--key", theirs.to_str().unwrap()])
+        .unwrap_err();
+    assert!(e.contains("signature"), "{e}");
+
+    // A public repository's state is everyone's.
+    s.cli(&["repo", "set", "acme", "visibility=public"])
+        .unwrap();
+    let (st, doc) = get(&at, None);
+    assert_eq!(st, 200, "{doc}");
+    assert!(doc.contains("BEGIN PGP SIGNED MESSAGE"), "{doc}");
+}

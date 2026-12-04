@@ -2530,6 +2530,8 @@ fn ops() -> Vec<Op> {
         op("get", "/api/v1/repos/{repo}/export", "export", "A version as one tar, to serve elsewhere with any web server (read): its served tree as its snapshot address serves it (a hosted deb repository's dists' Release files without Valid-Until, signed by its key as it is now, and key.asc), toc.json first (the version, and each file's path, size and sha256 as the tar holds it). The header x-pkgpod-version says the version's number. 409 for a repository that keeps no versions (a group, a proxy, a mirror without them). A file of the store not read whole ends the answer in an error.")
             .query("version", string(), "A label, a version number or a time (YYYYMMDDTHHMMSSZ, YYYYMMDD: the version current then); default: the current version.")
             .reply_as(200, "The tar.", "application/x-tar", json!({"type": "string", "description": "A tar (POSIX, with GNU long names)."})),
+        op("get", "/api/v1/repos/{repo}/state", "repo_state", "The repository's signed state (read), as /.well-known/pkgpod/state/<repo> on the serving listeners serves it: JSON {type: pkgpod-state, repo, format, serial, issued, expires, current: {version, root}, labels: {<label>: {version, root}}} in an OpenPGP cleartext signature by the repository's key (both keys during a rotation). The serial grows with each change of the current version or the labels; a state is valid for a day and signed anew each hour. 404 for a group or a proxy, which keep no versions; 409 where no key signs.")
+            .reply_as(200, "The signed state.", "text/plain", json!({"type": "string", "description": "An OpenPGP cleartext-signed JSON document."})),
     ]
 }
 

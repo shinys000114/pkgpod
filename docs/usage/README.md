@@ -1008,6 +1008,51 @@ mkdir -p /srv/www/ppa && tar -xf ppa-prod.tar -C /srv/www/ppa
 cd /srv/www/ppa && jq -r '.files[] | "\(.sha256)  \(.path)"' toc.json | sha256sum -c --quiet
 ```
 
+### Signed state
+
+`/.well-known/pkgpod/state/<repo>`, on every serving listener (and
+`GET /api/v1/repos/<repo>/state`), is the repository's state signed
+with its key: which version each label names and which is current,
+each with `root`, the digest of the tree it serves, under a `serial`
+that grows with each change of them (the time of the change, in Unix
+seconds, or one more than the last), `issued` and `expires` a day
+later. It is JSON in an OpenPGP cleartext signature, as an InRelease
+is, by the repository's key (both keys during a rotation), and signed
+anew each hour, so one fetched is valid for 23 hours more at least.
+
+```text
+{
+  "type": "pkgpod-state",
+  "repo": "ppa",
+  "format": "deb",
+  "serial": 1764835200,
+  "issued": 1764838800,
+  "expires": 1764925200,
+  "current": {"version": 14, "root": "9f2c…"},
+  "labels": {"prod": {"version": 12, "root": "51ab…"}}
+}
+```
+
+A client that trusts the key and keeps the last serial it saw tells a
+current state from one held back or served again by a mirror or a
+cache in between: `pkgpod verify-state` checks the signature against a
+key you give (`--key`, the `key.asc` or `pkgpod key public` you kept),
+that the state is the repository's and has not expired, and with
+`--serial` that it is not older than one seen before; it prints what
+it says (`--json` the document) and exits 1 where it does not check.
+It asks the API, or checks a document fetched from a serving listener
+(`--file`, `-` for standard input). Who may read the repository reads
+its state; to others it is not there (404). A group or a proxy keeps
+no versions, so has no state (404); a repository no key signs has none
+either (409).
+
+```sh
+pkgpod key public main > ppa.asc            # once, kept
+pkgpod verify-state ppa --key ppa.asc
+curl -fsS https://pkg.example.org/.well-known/pkgpod/state/ppa \
+  | pkgpod verify-state ppa --key ppa.asc --file - --serial 1764835200
+```
+
 ## Users, tokens and rights
 
 Users log in to the console with a password; scripts and package
@@ -1681,6 +1726,7 @@ The main routes:
 | `POST /api/v1/repos/<repo>/promote` | Copy `{from, version, paths}` into this repository; from a deb mirror `{from, dist, packages, components, architectures, into, component, replace}`. |
 | `GET, POST /api/v1/repos/<repo>/labels`, `PATCH, DELETE .../labels/<label>` | The labels (`{name, version, note, created, protected, kind}`); label a version (`{name, version, note, force, rolling}`); protect or unprotect a label (`{protected}`, repository admins); remove a label. A protected label's move or removal is refused (409), and so is a move `label_path` does not allow, and the removal of a label a group pins its member at (naming the groups). |
 | `GET /api/v1/repos/<repo>/export?version=` | A version as a tar with its `toc.json` ([Offline export](#offline-export)). |
+| `GET /api/v1/repos/<repo>/state` | Its signed state ([Signed state](#signed-state)). |
 | `GET /api/v1/blobs/<sha256>` | Where and when a file appeared, in the repositories you may read (`{sha256, seen: [{repo, format, path, version, added, current, versions, labels}]}`). |
 | `POST /api/v1/repos/<repo>/republish` | Publish the current state again (and let the server's republishes of it run again, if the server stopped during them three times). |
 | `POST /api/v1/repos/<repo>/sync`, `POST .../import` | Start a job; the reply names it (`{job}`). |
@@ -1749,6 +1795,7 @@ wrong with the server, each finding with the command that fixes it
 | `history <repo> <path>` | The versions a files repository keeps of a file ([File versions](files.md#file-versions)). |
 | `versions`, `diff`, `label`, `labels`, `unlabel`, `rollback` | History (see above); `label --protect`, `--unprotect` (repository admins). |
 | `export <repo>[@<version>] -o <file>` | A version as a tar to serve elsewhere ([Offline export](#offline-export)). |
+| `verify-state <repo> --key <file>` | Check its signed state ([Signed state](#signed-state)). |
 | `promote <from> <to> <paths>...` | Copy paths of one repository into another of the same format (`-v` a version); from a deb mirror, packages of one dist (`--dist`). |
 | `search <query> [-r repo]` | Packages by name. |
 | `apply <plan>` | Apply a plan shown earlier. |

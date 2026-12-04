@@ -279,7 +279,12 @@ serve with any web server where pkgpod is not (`pkgpod export
 REPO@LABEL -o x.tar`, `GET /api/v1/repos/<repo>/export?version=`, read:
 the tree its snapshot address serves, deb's Release files without
 `Valid-Until` signed by the key as it is now and `key.asc`, and
-`toc.json` first, each file's path, size and sha256), rollback
+`toc.json` first, each file's path, size and sha256), a repository's
+signed state (`/.well-known/pkgpod/state/<repo>`, `GET
+/api/v1/repos/<repo>/state`: the version each label names and the
+current one, under a serial that grows with each change, valid a day,
+signed with its key; `pkgpod verify-state` checks it against a key
+you keep, and with `--serial` refuses an older one), rollback
 and promotion as previewed plans, which say which links (files links,
 OCI and npm tags) they leave pointing at nothing; repositories reached
 by their own host names and paths; users, teams, roles per repository

@@ -523,6 +523,30 @@ pub(crate) enum Cmd {
         #[arg(long, short)]
         output: PathBuf,
     },
+    /// Check a repository's signed state, the version each label names
+    /// and the current one under a serial that grows with each change:
+    /// its signature against a key you trust, that it is the
+    /// repository's, that it has not expired (a state is valid a day),
+    /// and with --serial that it is not older than one seen before.
+    /// Prints what it says; exits 1 where it does not check.
+    ///
+    /// pkgpod verify-state ppa --key ppa.asc --serial 1764835200
+    VerifyState {
+        repo: String,
+        /// The armored public key(s) to check its signature with: the
+        /// repository's key.asc, or what pkgpod key public printed, as
+        /// kept before (- for standard input).
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// The serial of a state seen before: an older one is refused.
+        #[arg(long, value_name = "N")]
+        serial: Option<i64>,
+        /// Check this document, as a serving listener gave it
+        /// (/.well-known/pkgpod/state/<repo>; - for standard input),
+        /// instead of asking the server's API.
+        #[arg(long, value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]

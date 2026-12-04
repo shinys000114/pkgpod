@@ -996,6 +996,13 @@ fn openapi_describes_what_the_api_sends() {
     let (st, _) = a.check(a.req("get", &export));
     assert_eq!(st, 200);
     a.ok("get", "/api/v1/repos/mir/export", None, 409);
+    // Its signed state.
+    let (st, v) = a.check(a.req("get", "/api/v1/repos/web/state"));
+    assert_eq!(st, 200, "{v}");
+    assert!(
+        v.as_str().unwrap().contains("BEGIN PGP SIGNED MESSAGE"),
+        "{v}"
+    );
 
     a.ok("delete", "/api/v1/repos/b", None, 204);
     a.ok("delete", "/api/v1/repos/mir?remove_tree=1", None, 204);

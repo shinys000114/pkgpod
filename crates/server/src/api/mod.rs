@@ -735,6 +735,10 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/v1/repos/{repo}/hotfix", post(hotfix::hotfix))
         .route("/api/v1/repos/{repo}/lineage", get(lineage::lineage))
         .route("/api/v1/repos/{repo}/export", get(export::export))
+        .route(
+            "/api/v1/repos/{repo}/state",
+            get(crate::serving::state::repo_state),
+        )
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

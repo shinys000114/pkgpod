@@ -2677,7 +2677,74 @@ pub fn run(
             }
         }
         Cmd::Export { repo, output } => export(&x, &repo, &output)?,
+        Cmd::VerifyState {
+            repo,
+            key,
+            serial,
+            file,
+        } => verify_state(&x, &repo, &key, serial, file.as_deref())?,
     }
+    Ok(())
+}
+
+/// `pkgpod verify-state`: the state of `repo` (from `file`, else the
+/// API) checked against the keys in `key`, and a serial floor.
+fn verify_state(
+    x: &Ctx,
+    repo: &str,
+    key: &std::path::Path,
+    serial: Option<i64>,
+    file: Option<&std::path::Path>,
+) -> Result<(), CliError> {
+    let read = |p: &std::path::Path| -> Result<Vec<u8>, CliError> {
+        if p.as_os_str() == "-" {
+            let mut b = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut b)
+                .map_err(|e| CliError::other(format!("standard input: {e}")))?;
+            return Ok(b);
+        }
+        std::fs::read(p).map_err(|e| CliError::usage(format!("{}: {e}", p.display())))
+    };
+    let keyring = read(key)?;
+    let doc = match file {
+        Some(f) => read(f)?,
+        None => {
+            x.c.get_text(&format!("/api/v1/repos/{}/state", enc(repo)))?
+                .into_bytes()
+        }
+    };
+    let now = pkgpod_base::now();
+    let v = pkgpod_server::serving::state::verify(&doc, &keyring, repo, now, serial)
+        .map_err(|e| CliError::other(format!("the state of {repo} does not check: {e}")))?;
+    x.print(&v, |v| {
+        println!(
+            "{}: state {}, signed {}, valid until {}",
+            s(&v["repo"]),
+            s(&v["serial"]),
+            when(v["issued"].as_i64()),
+            when(v["expires"].as_i64())
+        );
+        let root = |x: &Value| {
+            x["root"]
+                .as_str()
+                .map_or("-".into(), |r| r[..12.min(r.len())].to_string())
+        };
+        match v["current"].as_object() {
+            Some(_) => println!(
+                "current: version {} (tree {})",
+                s(&v["current"]["version"]),
+                root(&v["current"])
+            ),
+            None => println!("current: none"),
+        }
+        let mut rows = vec![vec!["LABEL".into(), "VERSION".into(), "TREE".into()]];
+        for (name, l) in v["labels"].as_object().into_iter().flatten() {
+            rows.push(vec![name.clone(), s(&l["version"]), root(l)]);
+        }
+        if rows.len() > 1 {
+            table(rows);
+        }
+    });
     Ok(())
 }
 
