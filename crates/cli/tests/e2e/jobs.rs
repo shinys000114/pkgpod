@@ -1164,7 +1164,7 @@ fn deb_mirror_of_a_hosted_repository() {
     assert!(offered, "{page}");
     // The list names each mirror's last sync and links its job; the
     // states it follows without reloading say the same.
-    let list = logs.text("/");
+    let list = logs.text("/repos");
     let named = list.contains(&format!("<a href=\"/jobs/{failed}\">sync failed · "));
     assert!(named, "{list}");
     let ok = list.contains("<a href=\"/jobs/") && list.contains(">synced · ");

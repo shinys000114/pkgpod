@@ -747,7 +747,7 @@ pub(crate) async fn repo_delete(
         Ok(_) => {
             let mut r = msg(true, "deleted");
             r.headers_mut()
-                .insert("HX-Redirect", HeaderValue::from_static("/"));
+                .insert("HX-Redirect", HeaderValue::from_static("/repos"));
             r
         }
         Err(e) => err_part(e),

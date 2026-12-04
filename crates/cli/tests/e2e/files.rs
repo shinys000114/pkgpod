@@ -242,7 +242,7 @@ fn files_proxy_shared_and_grouped() {
         "the upstream answers every file here"
     );
     // The repository list says what a proxy keeps and a group reads.
-    let home = Browser::admin(&s, "ops", "ops-password").page("/");
+    let home = Browser::admin(&s, "ops", "ops-password").page("/repos");
     assert!(home.contains(" files kept · "), "{home}");
     assert!(home.contains("2 members"), "{home}");
 }

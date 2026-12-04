@@ -1392,8 +1392,24 @@ pkgpod import images https://registry.example.org --image team/app:1.0 --platfor
 
 ## The web console
 
-The console is at the management listener's `/`. Its home page lists
-the repositories you may read, found by name, format or kind; server
+The console is at the management listener's `/`. Every page has the
+menu at the side (a drawer behind the top bar's button on a narrow
+screen), a search box in the top bar, and what needs you: under the
+menu and as a count in the top bar. What needs you is what you may
+read: a mirror whose last sync failed, your own tokens that end within
+a week; for server admins also a disk at its warning threshold, an
+offline storage, a failed garbage collection, scrub or audit check,
+and a webhook whose last delivery failed. Light or dark follows the
+system unless the theme button says otherwise (this browser only).
+
+Its first page, the Overview (`/`), has a search box, links to common
+tasks, today in one sentence (downloads, new versions and mirror syncs
+since 00:00 UTC), the whole list of what needs you, the mirrors with
+their last and next sync, the disks (server admins) and the versions
+made this week. Repositories (`/repos`) lists the repositories you may
+read, by kind (a tab each, with how many) and found by format or
+name, each with its contents, its status (a mirror's last sync and why
+it failed, an offline storage), its address and Copy and Open; server
 admins make new ones from its New repository page (a format and kind, a
 name, then the settings). Search finds
 packages across repositories. Schedules shows every mirror's schedule
@@ -1402,12 +1418,13 @@ on one page, with the syncs of the next day (see
 your tokens and password; Teams the teams you are in, with their roles,
 and for a team you are an admin of what it reaches and the buttons to
 change its members (a server admin has them in Users & teams);
-server admins also have Users & teams (users, teams, grants on `*`) and
-Server, in sections: Overview (at a glance, recent changes), Jobs (every
-repository's, filtered), Logs (the server's recent events), Listeners &
-hosts (serving listeners, host pages), Storage (storages, storage use,
-garbage collection, download statistics), Signing keys, and CI &
-webhooks (trusted publishing, webhooks).
+server admins also have Syncs & jobs (every repository's jobs,
+filtered), Users & teams (users, teams, grants on `*`) and Status, in
+sections: Overview (at a glance, recent changes), Jobs, Logs (the
+server's recent events), Listeners & hosts (serving listeners, host
+pages), Storage (storages, storage use, garbage collection, download
+statistics), Signing keys, and CI & webhooks (trusted publishing,
+webhooks).
 
 A repository's page has these tabs (which ones depends on its kind and
 your role):

@@ -32,6 +32,7 @@ type St = State<Arc<App>>;
 mod account;
 mod forms;
 pub(crate) mod login;
+mod overview;
 mod packages;
 mod people;
 mod plans;
@@ -51,6 +52,7 @@ mod versions;
 pub(crate) use account::*;
 pub(crate) use forms::*;
 pub(crate) use login::*;
+pub(crate) use overview::*;
 pub(crate) use packages::*;
 pub(crate) use people::*;
 pub(crate) use plans::*;
@@ -92,7 +94,8 @@ fn js_path() -> &'static str {
 
 pub fn router() -> Router<Arc<App>> {
     Router::new()
-        .route("/", get(index))
+        .route("/", get(overview_page))
+        .route("/repos", get(index))
         .route("/new", get(new_repo_page))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
@@ -253,6 +256,10 @@ async fn asset(body: &'static [u8], ty: &'static str) -> Response {
 pub struct Viewer {
     caller: Caller,
     s: Shell,
+    app: Arc<App>,
+    /// What needs the viewer ([`attention`]), read once, when a page's
+    /// frame is first drawn (never for a part, a poll or a change).
+    attn: std::sync::OnceLock<Vec<Notice>>,
 }
 
 /// What the page frame shows.
@@ -265,6 +272,9 @@ pub struct Shell {
     pub js: &'static str,
     pub section: &'static str,
     pub version: &'static str,
+    /// What needs the viewer, worst first: the sidebar's box, the top
+    /// bar's count, the Overview's card.
+    pub attention: Vec<Notice>,
 }
 
 impl Shell {
@@ -277,7 +287,42 @@ impl Shell {
             js: js_path(),
             section: "",
             version: pkgpod_base::version(),
+            attention: Vec::new(),
         }
+    }
+
+    /// The section's name, as the sidebar and the top bar say it.
+    pub fn title(&self) -> &'static str {
+        section_title(self.section)
+    }
+
+    /// Whether something that needs the viewer is bad (not a warning).
+    pub fn attention_bad(&self) -> bool {
+        self.attention.iter().any(|n| n.level == "bad")
+    }
+
+    /// The first few of [`Shell::attention`], for the sidebar.
+    pub fn attention_first(&self) -> &[Notice] {
+        &self.attention[..self.attention.len().min(SIDE_NOTICES)]
+    }
+}
+
+/// At most this many notices in the sidebar; the Overview has all.
+const SIDE_NOTICES: usize = 4;
+
+/// A section's name, as the sidebar says it.
+pub(crate) fn section_title(section: &str) -> &'static str {
+    match section {
+        "overview" => "Overview",
+        "repos" => "Repositories",
+        "search" => "Search",
+        "jobs" => "Syncs & jobs",
+        "schedules" => "Schedules",
+        "people" => "Users & teams",
+        "teams" => "Teams",
+        "account" => "Account & tokens",
+        "server" => "Server",
+        _ => "pkgpod",
     }
 }
 
@@ -321,12 +366,11 @@ impl FromRequestParts<Arc<App>> for Viewer {
                 user: user.name.clone(),
                 admin: user.admin,
                 csrf,
-                css: css_path(),
-                js: js_path(),
-                section: "",
-                version: pkgpod_base::version(),
+                ..Shell::anon()
             },
             caller,
+            app: app.clone(),
+            attn: std::sync::OnceLock::new(),
         })
     }
 }
@@ -336,8 +380,13 @@ impl Viewer {
         Who(self.caller.clone())
     }
     fn shell(&self, section: &'static str) -> Shell {
+        let attention = self
+            .attn
+            .get_or_init(|| attention(&self.app, &self.caller))
+            .clone();
         Shell {
             section,
+            attention,
             ..self.s.clone()
         }
     }
@@ -496,6 +545,61 @@ mod tests {
         let html = NotFoundPage { s }.render().unwrap();
         let link = format!("<a href=\"{}\">", env!("CARGO_PKG_REPOSITORY"));
         assert!(html.contains(&link), "no source link in:\n{html}");
+    }
+
+    /// The frame: the menu by role, what needs the viewer in the sidebar
+    /// and the top bar, a drawer button for narrow screens, a search
+    /// box; no inline style or script (the CSP refuses them).
+    #[test]
+    fn frame_menus_and_attention() {
+        let notice = Notice {
+            tag: "mirror",
+            level: "bad",
+            subject: "hello".into(),
+            text: "sync failed 2 min ago".into(),
+            short: "sync failed".into(),
+            href: "/jobs/7".into(),
+            action: "Open job",
+        };
+        let frame = |admin: bool, attention: Vec<Notice>| {
+            let s = Shell {
+                user: "ann".into(),
+                admin,
+                section: "repos",
+                attention,
+                ..Shell::anon()
+            };
+            ErrorPage {
+                s,
+                title: "Nothing here",
+                text: "no repository acme".into(),
+            }
+            .render()
+            .unwrap()
+        };
+        let admin = frame(true, vec![notice.clone()]);
+        for want in [
+            "<aside class=\"side\">",
+            "href=\"/repos\" aria-current=\"page\"",
+            "href=\"/admin/server/jobs\"",
+            "href=\"/admin/server\"",
+            "class=\"menu-btn\"",
+            "<form class=\"top-search\" method=\"get\" action=\"/search\"",
+            "<b>Repositories</b>",
+            "Needs attention · 1",
+            "<a class=\"attn-bad\" href=\"/jobs/7\">hello sync failed</a>",
+            "<a class=\"attn-pill bad\" href=\"/#attention\">1 needs attention</a>",
+        ] {
+            assert!(admin.contains(want), "{want}: {admin}");
+        }
+        let user = frame(false, Vec::new());
+        assert!(user.contains("href=\"/teams\""), "{user}");
+        for not in ["/admin/", "Needs attention", "attn-pill"] {
+            assert!(!user.contains(not), "{not}: {user}");
+        }
+        for page in [&admin, &user] {
+            assert!(!page.contains(" style=") && !page.contains("<script>"));
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
 {% extends "base.html" %}
 {% block title %}{{ name }} · pkgpod{% endblock %}
+{% block crumb %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><b>{{ name }}</b>{% endblock %}
 {% block main %}
 <div class="page-head">
   <div class="title">

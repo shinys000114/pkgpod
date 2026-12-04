@@ -2,6 +2,8 @@
 
 //! The repository list, and making a repository.
 
+use pkgpod_engine::RepoInfo;
+
 use super::*;
 
 // ---- repositories ----
@@ -15,17 +17,29 @@ pub struct RepoRow {
     pub updated: String,
     /// Each address in pieces that end at a '/', where it may break.
     pub urls: Vec<Vec<String>>,
+    /// The first address whole, to copy.
+    pub copy: String,
     /// Who may read it, as enforced: public, internal or private.
     pub visibility: String,
     pub description: String,
-    /// "12 packages", "3 tags"; for mirrors their last sync.
+    /// "12 packages", "3 tags"; a mirror's last good sync.
     pub content: String,
-    /// When a mirror's last sync started or ended.
+    /// When a mirror's last good sync ended.
     pub content_when: String,
+    /// Its state in words: a mirror's last sync, else ok or why not.
+    pub status: String,
+    /// When a mirror's last sync started or ended.
+    pub status_when: String,
     /// ok, bad, run: the state's colour; empty: none.
     pub state: String,
     /// A mirror's last sync job.
     pub job: Option<i64>,
+    /// Its state follows its syncs on the page (a mirror whose storage
+    /// is online).
+    pub follow: bool,
+    /// Why it is not ok: a failed sync's summary (as the viewer is shown
+    /// it), an offline storage; or nothing.
+    pub cause: String,
 }
 
 /// An address cut after each '/' past the scheme, so a narrow column
@@ -73,30 +87,40 @@ pub(crate) fn sync_words(
     (words.into(), when(at), colour.into())
 }
 
+/// Why sync job `j` of mirror `r` failed, as caller `c` is shown it
+/// ([`crate::jobs::whole_to`]): its summary, or nothing.
+pub(crate) fn sync_cause(app: &App, c: &Caller, r: &RepoInfo, j: &crate::jobs::Job) -> String {
+    if j.state == "failed" && crate::jobs::whole_to(app, c, r, &j.kind) {
+        j.summary.clone()
+    } else {
+        String::new()
+    }
+}
+
 /// The mirrors' sync states the viewer may read, by name, for the
 /// repository list to follow without reloading the page.
 pub(crate) async fn repo_syncs(State(app): St, v: Viewer) -> Result<Response> {
-    let list = json_of(api::repos(State(app.clone()), v.who()).await)?;
-    let mirrors: HashSet<String> = list
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["kind"] == "mirror")
-        .map(|r| s(&r["name"]))
-        .collect();
-    let app2 = app.clone();
-    let jobs = api::blocking(&app, move |_| crate::jobs::list(&app2.db, None, 500)).await?;
-    let mut out = serde_json::Map::new();
-    for j in jobs.iter().filter(|j| j.kind == "sync") {
-        if mirrors.contains(&j.repo) && !out.contains_key(&j.repo) {
-            let (content, at, state, job) = sync_state(Some(j));
+    let c = v.caller.clone();
+    let out = api::blocking(&app, move |app| {
+        let mut out = serde_json::Map::new();
+        for r in app.engine.repos()? {
+            if r.kind != Kind::Mirror || crate::serving::role(app, &c, &r).is_none() {
+                continue;
+            }
+            let Some(j) = last_sync(app, &r, None) else {
+                continue;
+            };
+            let cause = sync_cause(app, &c, &r, &j);
+            let (content, at, state, job) = sync_state(Some(&j));
             out.insert(
-                j.repo.clone(),
-                json!({"content": content, "when": at, "state": state, "job": job}),
+                r.name.clone(),
+                json!({"content": content, "when": at, "state": state, "job": job, "cause": cause}),
             );
         }
-    }
-    let mut r = axum::Json(Value::Object(out)).into_response();
+        Ok(Value::Object(out))
+    })
+    .await?;
+    let mut r = axum::Json(out).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(r)
@@ -156,9 +180,23 @@ pub(crate) struct IndexPage {
     pub(crate) s: Shell,
     /// Formats in the list (id, title), for its filter.
     pub(crate) present: Vec<(String, String)>,
-    /// Kinds in the list, for its filter.
-    pub(crate) kinds: Vec<String>,
+    /// Kinds in the list, their tabs' names and how many of each.
+    pub(crate) kinds: Vec<(String, String, usize)>,
     pub(crate) repos: Vec<RepoRow>,
+}
+
+/// A kind's tab on the list: `Hosted`, `Proxies`.
+pub(crate) fn kind_tab(kind: &str) -> String {
+    match kind {
+        "hosted" => "Hosted".into(),
+        "proxy" => "Proxies".into(),
+        k => {
+            let mut c = k.chars();
+            c.next().map_or(String::new(), |f| {
+                format!("{}{}s", f.to_uppercase(), c.as_str())
+            })
+        }
+    }
 }
 
 pub(crate) fn when(t: Option<i64>) -> String {
@@ -190,18 +228,36 @@ pub(crate) async fn index(st: St, v: Viewer, headers: HeaderMap) -> Response {
 
 async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Response> {
     let list = json_of(api::repos(State(app.clone()), v.who()).await)?;
-    let app2 = app.clone();
-    let (counts, cached, syncs) = api::blocking(&app, move |_| {
-        let counts = app2.engine.catalog_counts()?;
-        let cached = app2.engine.cache_counts()?;
-        // The last sync of each mirror.
+    let c = v.caller.clone();
+    let (counts, cached, syncs, offline) = api::blocking(&app, move |app| {
+        let counts = app.engine.catalog_counts()?;
+        let cached = app.engine.cache_counts()?;
+        // Each mirror's last sync, its last good one, and why the last
+        // failed, as the viewer is shown it.
         let mut syncs = HashMap::new();
-        for j in crate::jobs::list(&app2.db, None, 500)? {
-            if j.kind == "sync" {
-                syncs.entry(j.repo.clone()).or_insert(j);
+        for r in app.engine.repos()? {
+            if r.kind != Kind::Mirror || crate::serving::role(app, &c, &r).is_none() {
+                continue;
             }
+            let last = last_sync(app, &r, None);
+            let good = match &last {
+                Some(j) if j.state == "ok" => last.clone(),
+                _ => last_sync(app, &r, Some("ok")),
+            };
+            let cause = last
+                .as_ref()
+                .map(|j| sync_cause(app, &c, &r, j))
+                .unwrap_or_default();
+            syncs.insert(r.name.clone(), (last, good, cause));
         }
-        Ok((counts, cached, syncs))
+        // Storages offline, and why (said to server admins).
+        let offline: HashMap<String, String> = app
+            .engine
+            .storage_list()?
+            .into_iter()
+            .filter_map(|s| Some((s.name, s.offline?)))
+            .collect();
+        Ok((counts, cached, syncs, offline))
     })
     .await?;
     let host = host_of(&headers);
@@ -210,6 +266,7 @@ async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respo
         .formats()
         .map(|f| (f.id().to_string(), f.title().to_string()))
         .collect();
+    let admin = v.caller.is_admin();
     let repos: Vec<RepoRow> = list
         .as_array()
         .into_iter()
@@ -219,9 +276,13 @@ async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respo
             let format = s(&r["format"]);
             let kind = s(&r["kind"]);
             let n = counts.get(&name).copied().unwrap_or(0);
-
-            let (content, content_when, state, job) = if kind == "mirror" {
-                sync_state(syncs.get(&name))
+            let none = (None, None, String::new());
+            let (last, good, cause) = syncs.get(&name).unwrap_or(&none);
+            let (content, content_when) = if kind == "mirror" {
+                match good {
+                    Some(j) => ("last good sync".to_string(), when(j.finished)),
+                    None => ("no good sync yet".to_string(), String::new()),
+                }
             } else if kind == "proxy" {
                 // What it has fetched and kept: it has no catalog.
                 let text = match cached.get(&name) {
@@ -229,7 +290,7 @@ async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respo
                     Some((1, b)) => format!("1 file kept · {}", crate::serving::human(*b)),
                     Some((n, b)) => format!("{n} files kept · {}", crate::serving::human(*b)),
                 };
-                (text, String::new(), String::new(), None)
+                (text, String::new())
             } else if kind == "group" {
                 // Those the viewer may see, and the others.
                 let n = strs(&r["settings"]["members"]).len()
@@ -239,9 +300,40 @@ async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respo
                     1 => "1 member".to_string(),
                     n => format!("{n} members"),
                 };
-                (text, String::new(), String::new(), None)
+                (text, String::new())
             } else {
-                (count_words(&format, n), String::new(), String::new(), None)
+                (count_words(&format, n), String::new())
+            };
+            let (mut status, mut status_when, mut state, mut job) = if kind == "mirror" {
+                sync_state(last.as_ref())
+            } else {
+                ("ok".to_string(), String::new(), "ok".to_string(), None)
+            };
+            let mut cause = cause.clone();
+            let mut follow = kind == "mirror";
+            if let Some(why) = offline.get(&s(&r["storage"])) {
+                status = "storage offline".into();
+                status_when.clear();
+                state = "bad".into();
+                job = None;
+                follow = false;
+                cause = if admin {
+                    why.clone()
+                } else {
+                    "it answers 503 until a server admin brings its storage back".into()
+                };
+            }
+            let urls: Vec<String> = {
+                let u = strs(&r["settings"]["urls"]);
+                if u.is_empty() {
+                    // As its page shows it: on the first listener.
+                    match app.engine.repo(&name) {
+                        Ok(info) => vec![base_url(&app, &info, &[], &host)],
+                        Err(_) => vec![format!("/{name}/")],
+                    }
+                } else {
+                    u
+                }
             };
             RepoRow {
                 format_title: titles
@@ -251,28 +343,19 @@ async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respo
                 kind,
                 version: s(&r["version"]),
                 updated: when(r["updated"].as_i64()),
-                urls: {
-                    let u = strs(&r["settings"]["urls"]);
-                    if u.is_empty() {
-                        // As its page shows it: on the first listener.
-                        match app.engine.repo(&name) {
-                            Ok(info) => vec![base_url(&app, &info, &[], &host)],
-                            Err(_) => vec![format!("/{name}/")],
-                        }
-                    } else {
-                        u
-                    }
-                    .iter()
-                    .map(|u| url_pieces(u))
-                    .collect()
-                },
+                copy: urls.first().cloned().unwrap_or_default(),
+                urls: urls.iter().map(|u| url_pieces(u)).collect(),
                 // As it is read: a group's as its least open member.
                 visibility: s(r.get("effective_visibility").unwrap_or(&r["visibility"])),
                 description: s(&r["settings"]["description"]),
                 content,
                 content_when,
+                status,
+                status_when,
                 state,
                 job,
+                follow,
+                cause,
                 format,
                 name,
             }
@@ -285,9 +368,14 @@ async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respo
         .collect();
     present.sort_by_key(|a| a.1.to_lowercase());
     present.dedup();
-    let mut kinds: Vec<String> = repos.iter().map(|r| r.kind.clone()).collect();
-    kinds.sort_by_key(|k| kind_rank(k));
-    kinds.dedup();
+    let mut kinds: Vec<(String, String, usize)> = Vec::new();
+    for r in &repos {
+        match kinds.iter_mut().find(|k| k.0 == r.kind) {
+            Some(k) => k.2 += 1,
+            None => kinds.push((r.kind.clone(), kind_tab(&r.kind), 1)),
+        }
+    }
+    kinds.sort_by_key(|k| kind_rank(&k.0));
     Ok(render(&IndexPage {
         s: v.shell("repos"),
         present,

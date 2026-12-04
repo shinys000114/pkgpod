@@ -713,7 +713,7 @@ fn group_member_names_in_the_console() {
     for (name, sees) in [("gr", false), ("mr", true), ("ga", true)] {
         let con = ConsoleUser::login(&s, name, &format!("{name}-password"));
         let text = |p: &str| con.page(p);
-        let home = text("/");
+        let home = text("/repos");
         let counts = home.contains("2 members") && home.contains("1 member");
         assert!(counts, "{name}: {home}");
         for g in ["pkgs", "lone"] {

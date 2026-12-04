@@ -723,10 +723,10 @@ fn console_login_pages_and_csrf() {
         let r = ann.get(p).send().unwrap();
         (r.status().as_u16(), r.text().unwrap())
     };
-    let (st, home) = page("/");
+    let (st, home) = page("/repos");
     assert_eq!(st, 200);
     assert!(home.contains("href=\"/r/web\""), "{home}");
-    let pages = "/r/web /r/web/tree?path= /r/web/versions /r/web/settings /r/web/access \
+    let pages = "/ /r/web /r/web/tree?path= /r/web/versions /r/web/settings /r/web/access \
                  /r/web/packages /r/web/use /r/web/actions /r/web?tab=versions /search \
                  /account /admin/people /admin/server /new";
     for p in pages.split_whitespace() {
@@ -845,7 +845,7 @@ fn console_login_pages_and_csrf() {
         assert!(new.contains(says), "{says}");
     }
     // The list is the list; making one is a page of its own.
-    let list = ann.text("/");
+    let list = ann.text("/repos");
     let ok = list.contains(r#"href="/new""#) && !list.contains("apt checks");
     assert!(ok, "{list}");
     let rpm = std::fs::read(
@@ -1554,7 +1554,7 @@ fn console_packages_filter_download_details_bulk() {
     let copy = b.contains("/r/el9/Packages/hello-rpm-1.1-1.noarch.rpm");
     assert!(b.contains("copy address") && copy, "{b}");
     // The list can be searched; uploads take dropped files.
-    let home = pk.text("/");
+    let home = pk.text("/repos");
     let search = home.contains("id=\"repo-q\"") && home.contains("data-format=\"rpm\"");
     assert!(search, "{home}");
     assert!(
@@ -1659,4 +1659,206 @@ fn console_copy_access_usage_and_glance() {
             && usage.contains("saved by keeping each file once"),
         "{usage}"
     );
+}
+
+/// The Overview at `/` and the repository list at `/repos`, for a
+/// server admin and for a user who reads only some repositories: each
+/// sees what is theirs to see, and every page's frame says what needs
+/// them (a mirror's failed sync, a token about to end).
+#[test]
+fn console_overview_and_repos_for_an_admin_and_a_user() {
+    let s = Server::start();
+    s.add_repo("web files");
+    s.cli_upload_text("hello.txt", "hello", "web");
+    for m in ["mir", "hid"] {
+        s.add_repo(&format!(
+            "{m} deb mirror source=http://127.0.0.1:9/ dists=stable"
+        ));
+        assert!(s.cli(&["sync", m, "--wait"]).is_err(), "{m}");
+    }
+    s.add_user("ann", &[("web", "read"), ("mir", "read")]);
+    let boss = Console::admin(&s, "boss");
+    let ann = Console::login(&s, "ann", "ann-password");
+    let made = ann.send("/c/tokens", &[("name", "laptop"), ("expires_days", "3")]);
+    assert!(made.contains("Token made"), "{made}");
+    let page = |c: &Console, p: &str| {
+        let r = c.get(p).send().unwrap();
+        let st = r.status().as_u16();
+        let body = r.text().unwrap();
+        assert_eq!(st, 200, "{p}: {body}");
+        body
+    };
+    // A server admin: every mirror, the disks, the new versions.
+    let home = page(&boss, "/");
+    for want in [
+        "href=\"/\" aria-current=\"page\"",
+        "<h1>Overview</h1>",
+        "Today (UTC): ",
+        "id=\"attention\"",
+        "<b>mir</b> sync failed",
+        "<b>hid</b> sync failed",
+        "<h2>Mirrors</h2>",
+        "<h2>Storage</h2>",
+        "href=\"/r/web?tab=versions\">web @",
+        "href=\"/new\"",
+        "action=\"/search\"",
+    ] {
+        assert!(home.contains(want), "{want}: {home}");
+    }
+    let list = page(&boss, "/repos");
+    for want in [
+        "href=\"/repos\" aria-current=\"page\"",
+        "data-kind=\"\" aria-selected=\"true\">All <span class=\"count\">3</span>",
+        "data-kind=\"hosted\">Hosted <span class=\"count\">1</span>",
+        "data-kind=\"mirror\">Mirrors <span class=\"count\">2</span>",
+        "data-sync=\"hid\"",
+        ">sync failed · <span class=\"nowrap\">",
+        "no good sync yet",
+        "<span class=\"copy-src\" hidden>",
+        "<a class=\"button small\" href=\"/r/web\">Open</a>",
+    ] {
+        assert!(list.contains(want), "{want}: {list}");
+    }
+    // The frame of any page names what needs the viewer.
+    let search = page(&boss, "/search");
+    let told = search.contains("Needs attention · ")
+        && search.contains(">mir sync failed</a>")
+        && search.contains("need attention</a>");
+    assert!(told, "{search}");
+    // A plain user: the repositories it reads, its own token; nothing of
+    // the server's, nor of a mirror it does not read.
+    let home = page(&ann, "/");
+    for want in [
+        "<b>mir</b> sync failed",
+        "<b>laptop</b> your token ends in 3 days",
+        "href=\"/r/web?tab=versions\">web @",
+        "href=\"/teams\"",
+    ] {
+        assert!(home.contains(want), "{want}: {home}");
+    }
+    let list = page(&ann, "/repos");
+    for want in [
+        "href=\"/r/web\"",
+        "href=\"/r/mir\"",
+        "data-kind=\"mirror\">Mirrors <span class=\"count\">1</span>",
+    ] {
+        assert!(list.contains(want), "{want}: {list}");
+    }
+    let account = page(&ann, "/account");
+    let told = account.contains("Needs attention · 2") && account.contains("2 need attention");
+    assert!(told, "{account}");
+    for (p, body) in [("/", &home), ("/repos", &list), ("/account", &account)] {
+        for not in [
+            "<b>hid</b>",
+            "/r/hid",
+            "data-sync=\"hid\"",
+            "hid sync failed",
+            "/admin/",
+            "<h2>Storage</h2>",
+            "href=\"/new\"",
+        ] {
+            assert!(!body.contains(not), "{p}: {not}: {body}");
+        }
+    }
+}
+
+/// The console's frame and stylesheet: a dark theme (the system's, or
+/// as chosen), a drawer menu below 900px and pages that fit a phone; no
+/// page loads a script or a style from another origin, nor has one
+/// inline (the CSP would refuse it).
+#[test]
+fn console_frame_dark_phone_and_one_origin() {
+    let s = Server::start();
+    s.add_repo("web files");
+    s.cli_upload_text("hello.txt", "hello", "web");
+    let boss = Console::admin(&s, "boss");
+    let home = boss.text("/");
+    let linked = |attr: &str| {
+        let at = home
+            .split(attr)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{attr}: {home}"));
+        at.split('"').next().unwrap().to_string()
+    };
+    let (css, js) = (
+        linked("<link rel=\"stylesheet\" href=\""),
+        linked("</script>\n<script src=\""),
+    );
+    let fetch = |p: &str| {
+        let r = boss.get(p).send().unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{p}");
+        r.text().unwrap()
+    };
+    let style = fetch(&css);
+    for want in [
+        "@media (prefers-color-scheme: dark)",
+        ":root:not([data-theme=\"light\"])",
+        ":root[data-theme=\"dark\"]",
+        "@media (max-width: 900px)",
+        ".app.nav-open .side",
+        "@media (max-width: 600px)",
+        "@media (max-width: 640px)",
+    ] {
+        assert!(style.contains(want), "{want} not in the stylesheet");
+    }
+    for not in ["@import", "url(", "//"] {
+        let found = style
+            .lines()
+            .find(|l| l.contains(not) && !l.trim_start().starts_with("/*"));
+        assert!(found.is_none(), "{not}: {found:?}");
+    }
+    let script = fetch(&js);
+    assert!(script.contains("nav-open") && !script.contains("://"));
+    let anon = reqwest::blocking::Client::new();
+    let login = anon.get(format!("{}/login", s.api)).send().unwrap();
+    let login = (login.headers().clone(), login.text().unwrap());
+    let mut pages = vec![("/login".to_string(), login)];
+    for p in [
+        "/",
+        "/repos",
+        "/search",
+        "/schedules",
+        "/account",
+        "/new",
+        "/r/web",
+        "/admin/server",
+        "/admin/server/jobs",
+    ] {
+        let r = boss.get(p).send().unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{p}");
+        pages.push((p.to_string(), (r.headers().clone(), r.text().unwrap())));
+    }
+    for (p, (h, html)) in &pages {
+        let csp = h["content-security-policy"].to_str().unwrap();
+        let own = [
+            "default-src 'self'",
+            "script-src 'self'",
+            "style-src 'self'",
+        ];
+        assert!(own.iter().all(|x| csp.contains(x)), "{p}: {csp}");
+        let phone = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">";
+        assert!(html.contains(phone), "{p}: {html}");
+        for piece in html.split("<script").skip(1) {
+            assert!(
+                piece.starts_with(" src=\"/") && !piece.starts_with(" src=\"//"),
+                "{p}: {piece}"
+            );
+        }
+        for piece in html.split("<link").skip(1) {
+            let tag = piece.split('>').next().unwrap();
+            assert!(
+                tag.contains("href=\"/") && !tag.contains("href=\"//"),
+                "{p}: {tag}"
+            );
+        }
+        for not in [" style=", "src=\"http", "src=\"//", "@import"] {
+            assert!(!html.contains(not), "{p}: {not}: {html}");
+        }
+        if p != "/login" {
+            assert!(
+                html.contains("class=\"menu-btn\" aria-controls=\"menu\""),
+                "{p}"
+            );
+        }
+    }
 }

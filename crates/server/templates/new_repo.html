@@ -2,13 +2,14 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
 {% block title %}New repository · pkgpod{% endblock %}
+{% block crumb %}<a href="/repos">Repositories</a><span class="sep" aria-hidden="true">/</span><b>New repository</b>{% endblock %}
 {% block main %}
 <div class="page-head">
-  <div class="title"><h1>New repository</h1><p class="sub">Choose what it holds, then name it. <a href="/">Back to the repositories</a></p></div>
+  <div class="title"><h1>New repository</h1><p class="sub">Choose what it holds, then name it. <a href="/repos">Back to the repositories</a></p></div>
 </div>
 <div class="card" id="new">
   {% for k in kinds %}
-  <h3 class="chooser-kind">{{ k.title }} <span class="hint">{{ k.hint }}</span></h3>
+  <h3 class="chooser-kind" id="kind-{{ k.kind }}">{{ k.title }} <span class="hint">{{ k.hint }}</span></h3>
   <div class="card-body chooser">
   {% for f in k.formats %}
     <input type="radio" name="newrepo" id="new-{{ f.id }}-{{ f.kind }}" class="choice-input"{% if f.id == "deb" && f.kind == "hosted" %} checked{% endif %}>

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// The console's few behaviours: copy buttons, the open tab, and filling a
-// form in from what was picked (a dist's settings when its name is).
+// The console's few behaviours: the menu drawer, copy buttons, the open
+// tab, and filling a form in from what was picked (a dist's settings when
+// its name is).
 (function () {
   "use strict";
   // The theme: as the system has it, or as chosen here (this browser
@@ -26,6 +27,38 @@
   applyTheme(getTheme());
   document.addEventListener("DOMContentLoaded", function () {
     applyTheme(getTheme());
+  });
+  // The menu on a narrow screen: a drawer the top bar's button opens;
+  // a click beside it, a link in it, or Escape closes it.
+  function drawer(open) {
+    var app = document.querySelector(".app");
+    var btn = document.querySelector(".menu-btn");
+    if (!app || !btn) return;
+    app.classList.toggle("nav-open", open);
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+    var scrim = document.querySelector(".scrim");
+    if (scrim) scrim.hidden = !open;
+    if (open) {
+      var first = document.querySelector(".side .nav a");
+      if (first) first.focus();
+    }
+  }
+  document.addEventListener("click", function (ev) {
+    if (!ev.target.closest) return;
+    if (ev.target.closest(".menu-btn")) {
+      var app = document.querySelector(".app");
+      drawer(!(app && app.classList.contains("nav-open")));
+    } else if (ev.target.closest(".scrim") || ev.target.closest(".app.nav-open .side a")) {
+      drawer(false);
+    }
+  });
+  document.addEventListener("keydown", function (ev) {
+    var app = document.querySelector(".app.nav-open");
+    if (ev.key === "Escape" && app) {
+      drawer(false);
+      var btn = document.querySelector(".menu-btn");
+      if (btn) btn.focus();
+    }
   });
   // Tabs: arrow keys, Home and End move between them and open the one
   // reached.
@@ -268,7 +301,8 @@
   function filterRepos() {
     var q = document.getElementById("repo-q");
     var f = document.getElementById("repo-format");
-    var k = document.getElementById("repo-kind");
+    var tab = document.querySelector('.tabs.kinds .tab[aria-selected="true"]');
+    var k = tab ? tab.getAttribute("data-kind") : "";
     if (!q || !f) return;
     var words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
     var shown = 0, all = 0;
@@ -276,7 +310,7 @@
       all++;
       var text = (tr.getAttribute("data-find") || "").toLowerCase();
       var ok = (!f.value || tr.getAttribute("data-format") === f.value) &&
-        (!k || !k.value || tr.getAttribute("data-kind") === k.value) &&
+        (!k || tr.getAttribute("data-kind") === k) &&
         words.every(function (w) { return text.indexOf(w) >= 0; });
       tr.hidden = !ok;
       if (ok) shown++;
@@ -287,7 +321,7 @@
     if (c) c.textContent = shown === all ? "" : shown + " of " + all;
   }
   document.addEventListener("input", function (ev) {
-    if (ev.target.id === "repo-q" || ev.target.id === "repo-format" || ev.target.id === "repo-kind") filterRepos();
+    if (ev.target.id === "repo-q" || ev.target.id === "repo-format") filterRepos();
   });
   // Mirrors' sync states on the list follow the jobs: every 10 s while
   // one runs, every minute otherwise, not while the tab is hidden. Only
@@ -315,13 +349,23 @@
             td.setAttribute("data-shown", key);
             td.classList.remove("st-ok", "st-bad", "st-run");
             if (st.state) td.classList.add("st-" + st.state);
+            var dot = document.createElement("span");
+            dot.className = "dot" + (st.state ? " dot-" + st.state : "");
+            dot.setAttribute("aria-hidden", "true");
             var a = document.createElement("a");
             a.href = "/jobs/" + st.job;
             var at = document.createElement("span");
             at.className = "nowrap";
             at.textContent = st.when;
             a.append(st.content + " ", at);
-            td.replaceChildren(a);
+            var parts = [dot, a];
+            if (st.cause) {
+              var why = document.createElement("div");
+              why.className = "muted small cause";
+              why.textContent = st.cause;
+              parts.push(why);
+            }
+            td.replaceChildren.apply(td, parts);
           });
         })
         .catch(function () {})
@@ -333,7 +377,7 @@
     later();
   });
   document.addEventListener("change", function (ev) {
-    if (ev.target.id === "repo-format" || ev.target.id === "repo-kind") filterRepos();
+    if (ev.target.id === "repo-format") filterRepos();
   });
   // Files dropped on an upload form, listed; its progress while sent.
   function listFiles(input) {
@@ -524,6 +568,7 @@
         t.removeAttribute("aria-selected");
       });
       tab.setAttribute("aria-selected", "true");
+      if (tab.parentElement.classList.contains("kinds")) filterRepos();
     }
   });
 })();

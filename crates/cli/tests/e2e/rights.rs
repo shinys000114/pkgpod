@@ -687,7 +687,7 @@ fn visibility_surface_console_shows_how_it_is_read() {
             .map(|t| t[..t.find('<').unwrap()].to_string())
             .collect()
     };
-    let index = con.page("/");
+    let index = con.page("/repos");
     for (r, want) in [
         ("hello", &["public"][..]),
         ("lib", &["internal"]),
