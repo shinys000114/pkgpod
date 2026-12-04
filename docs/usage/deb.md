@@ -72,6 +72,10 @@ pkgpod key list                              # main: rotating to next until <dat
 pkgpod key rotate main --cancel              # taken back: main signs alone again
 ```
 
+In the console, Server, Signing keys shows a running rotation on the
+old key (the next key, the end, what each signs meanwhile) with Cancel
+rotation, and marks the next key with whose place it takes and when.
+
 For those days every deb repository main signs (by its `key` setting,
 or as the default) is published again with its Release files signed by
 both keys, in one `InRelease` and one `Release.gpg`, as Debian signs

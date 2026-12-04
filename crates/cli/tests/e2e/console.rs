@@ -260,6 +260,12 @@ fn console_changes_need_their_rights() {
     s.pkgpod("team add devs");
     s.cli(&["key", "generate", "k1", "K1 <k1@example.invalid>"])
         .unwrap();
+    // A rotation to take back, of keys nothing else names.
+    for k in ["r1", "r2"] {
+        let uid = format!("{k} <{k}@example.invalid>");
+        s.cli(&["key", "generate", k, &uid]).unwrap();
+    }
+    s.pkgpod("key rotate r1 --to r2");
     let keys = s.dir.path().join("data/keys");
     let k1 = std::fs::read_to_string(keys.join("k1.asc")).unwrap();
     let k1_pass = std::fs::read_to_string(keys.join("k1.pass")).unwrap_or_default();
@@ -392,6 +398,7 @@ fn console_changes_need_their_rights() {
             .with("passphrase", k1_pass),
         ch(ServerAdmin, "/c/keys/:name=k2/default", ""),
         ch(ServerAdmin, "/c/keys/:name=k3/delete", ""),
+        ch(ServerAdmin, "/c/keys/:name=r1/rotate/cancel", ""),
         ch(ServerAdmin, "/c/storages", "").form(&storage),
         ch(ServerAdmin, "/c/storages/:name=extra/delete", ""),
         ch(ServerAdmin, "/c/gc", "Would remove").form("dry_run=1"),
@@ -2643,5 +2650,70 @@ fn console_use_pins_a_versioned_mirror_with_apt() {
     assert!(
         part.contains("with How to use&#39;s Pin a snapshot setting"),
         "{part}"
+    );
+}
+
+/// The Signing keys tab shows a running rotation: on the old key the
+/// next one and the end, what each signs meanwhile, and Cancel; on the
+/// next key whose place it takes and when. A server admin's Cancel takes
+/// it back (the old key signs alone again), and the tab shows none; a
+/// second Cancel is told there is none. Who is no server admin sees no
+/// such tab.
+#[test]
+fn console_keys_rotation_shown_and_cancelled() {
+    let s = Server::start();
+    for k in ["main", "next"] {
+        let uid = format!("{k} <{k}@example.invalid>");
+        s.cli(&["key", "generate", k, &uid]).unwrap();
+    }
+    s.pkgpod("key rotate main --to next --days 30");
+    let kk = Console::admin(&s, "kk");
+    let keys = kk.text("/admin/server/keys");
+    let row = |page: &str, name: &str| -> String {
+        let at = page
+            .find(&format!("<tr><td><b>{name}</b>"))
+            .unwrap_or_else(|| panic!("{name}: {page}"));
+        page[at..at + page[at..].find("</tr>").unwrap()].to_string()
+    };
+    let main = row(&keys, "main");
+    for want in [
+        "<span class=\"tag warn\">rotating</span> to <b>next</b> until 20",
+        "both sign its deb and terraform repositories, its rpm and arch ones stay signed by main",
+        "hx-post=\"/c/keys/main/rotate/cancel\"",
+        ">cancel rotation</button>",
+    ] {
+        assert!(main.contains(want), "{want}: {main}");
+    }
+    let next = row(&keys, "next");
+    assert!(
+        next.contains("<span class=\"tag accent\">next key</span> of main, in its place from 20")
+            && !next.contains("rotate/cancel"),
+        "{next}"
+    );
+    s.add_user("rd", &[("*", "read")]);
+    let rd = Console::login(&s, "rd", "rd-password");
+    let (st, _) = console_page(&rd, "/admin/server/keys");
+    assert_eq!(st, 403);
+    // Taken back.
+    let r = kk.post("/c/keys/main/rotate/cancel").send().unwrap();
+    assert!(r.headers().contains_key("hx-refresh"), "{:?}", r.headers());
+    let listed = s.json(&["key", "list"]);
+    let main = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "main");
+    assert!(main.unwrap()["rotation"].is_null(), "{listed}");
+    let keys = kk.text("/admin/server/keys");
+    let (main, next) = (row(&keys, "main"), row(&keys, "next"));
+    assert!(
+        !main.contains("rotating") && !main.contains("rotate/cancel"),
+        "{main}"
+    );
+    assert!(!next.contains("next key"), "{next}");
+    let again = kk.send("/c/keys/main/rotate/cancel", &[]);
+    assert!(
+        again.contains("class=\"error\"") && again.contains("is not being rotated"),
+        "{again}"
     );
 }

@@ -371,6 +371,16 @@ pub struct KeyRow {
     pub uid: String,
     pub default: bool,
     pub missing: bool,
+    /// Its rotation, while one runs: the key that takes its place, and
+    /// when ([`crate::auth::keys::Rotation`]); empty for none.
+    pub rotates_to: String,
+    /// The key it takes the place of, at the end of that one's rotation;
+    /// empty for none.
+    pub rotates_from: String,
+    /// When the rotation it is in ends, and whether that is past (the
+    /// republish check, hourly, then puts the next key in its place).
+    pub rotation_ends: String,
+    pub rotation_over: bool,
 }
 
 pub struct AuditRow {
@@ -908,18 +918,35 @@ pub(crate) fn listener_rows(app: &App) -> Vec<ListenerRow> {
         .collect()
 }
 
-/// The signing keys as the Server page lists them.
+/// The signing keys as the Server page lists them, each with the
+/// rotation it is in (as the old key or the next one).
 pub(crate) fn key_rows(app: &App) -> Vec<KeyRow> {
-    app.keys
-        .list()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|k| KeyRow {
-            name: k.name,
-            fingerprint: k.fingerprint,
-            uid: k.uid,
-            default: k.default,
-            missing: k.missing,
+    let keys = app.keys.list().unwrap_or_default();
+    let now = pkgpod_base::now();
+    let from: Vec<(String, String, i64)> = keys
+        .iter()
+        .filter_map(|k| Some((k.name.clone(), k.rotation.as_ref()?)))
+        .map(|(n, r)| (n, r.to.clone(), r.ends))
+        .collect();
+    keys.into_iter()
+        .map(|k| {
+            let next = from.iter().find(|(_, to, _)| *to == k.name);
+            let ends = k.rotation.as_ref().map(|r| r.ends).or(next.map(|n| n.2));
+            KeyRow {
+                rotates_to: k
+                    .rotation
+                    .as_ref()
+                    .map(|r| r.to.clone())
+                    .unwrap_or_default(),
+                rotates_from: next.map(|n| n.0.clone()).unwrap_or_default(),
+                rotation_ends: when(ends),
+                rotation_over: ends.is_some_and(|e| crate::auth::keys::ended(e, now)),
+                name: k.name,
+                fingerprint: k.fingerprint,
+                uid: k.uid,
+                default: k.default,
+                missing: k.missing,
+            }
         })
         .collect()
 }

@@ -1679,7 +1679,8 @@ server admins also have Syncs & jobs (every repository's jobs,
 filtered), Users & teams (users, teams, grants on `*`) and Status, in
 sections: Status, Jobs, Logs (the server's recent events), Listeners &
 hosts (serving listeners, host pages), Storage (storages, storage use,
-garbage collection, download statistics), Signing keys, CI & webhooks
+garbage collection, download statistics), Signing keys (with a
+running rotation, and Cancel rotation), CI & webhooks
 (trusted publishing, webhooks) and Audit log (who changed what, the
 newest 200). Status, drawn again every 15 seconds, has the jobs queued
 or running (each with its log and Stop), every check the server tells

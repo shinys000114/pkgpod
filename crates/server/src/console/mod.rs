@@ -199,6 +199,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/keys", post(key_add))
         .route("/c/keys/{name}/default", post(key_default))
         .route("/c/keys/{name}/delete", post(key_delete))
+        .route("/c/keys/{name}/rotate/cancel", post(key_rotate_cancel))
         .route("/c/storages", post(storage_set))
         .route("/c/storages/{name}/delete", post(storage_delete))
         .route("/c/gc", post(gc))

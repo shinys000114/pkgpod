@@ -527,6 +527,19 @@ pub(crate) async fn key_default(State(app): St, v: Viewer, Path(name): Path<Stri
     }
 }
 
+/// Takes back the rotation of key `name` ([`api::rotation`]): it signs
+/// alone again, and what it signs is published again.
+pub(crate) async fn key_rotate_cancel(
+    State(app): St,
+    v: Viewer,
+    Path(name): Path<String>,
+) -> Response {
+    match api::rotation::key_rotate_cancel(State(app), v.who(), Path(name)).await {
+        Ok(_) => refresh(),
+        Err(e) => err_part(e),
+    }
+}
+
 pub(crate) async fn key_delete(
     State(app): St,
     v: Viewer,

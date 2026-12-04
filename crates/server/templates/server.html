@@ -115,12 +115,16 @@
   <div class="card-head"><h2>Signing keys</h2><span class="hint">repositories are signed with the default key unless their key setting names another</span></div>
   {% if keys.is_empty() %}<p class="empty">No keys: signed repositories cannot publish until one is added.</p>{% else %}
   <div class="table-wrap"><table><thead><tr><th>Name</th><th>Key</th><th></th></tr></thead><tbody>
-  {% for k in keys %}<tr><td><b>{{ k.name }}</b>{% if k.default %} <span class="tag accent">default</span>{% endif %}{% if k.missing %} <span class="tag st-bad">no secret key: import it again</span>{% endif %}</td><td>{{ k.uid }}<div class="mono small">{{ k.fingerprint }}</div></td>
+  {% for k in keys %}<tr><td><b>{{ k.name }}</b>{% if k.default %} <span class="tag accent">default</span>{% endif %}{% if k.missing %} <span class="tag st-bad">no secret key: import it again</span>{% endif %}
+    {% if !k.rotates_to.is_empty() %}<div class="key-rotation"><span class="tag warn">rotating</span> to <b>{{ k.rotates_to }}</b> until {{ k.rotation_ends }}{% if k.rotation_over %} <span class="muted small">over: the hourly republish check puts {{ k.rotates_to }} in its place</span>{% else %} <span class="muted small">both sign its deb and terraform repositories, its rpm and arch ones stay signed by {{ k.name }}; each key.asc holds both</span>{% endif %}</div>{% endif %}
+    {% if !k.rotates_from.is_empty() %}<div class="key-rotation"><span class="tag accent">next key</span> of {{ k.rotates_from }}, in its place from {{ k.rotation_ends }}</div>{% endif %}</td><td>{{ k.uid }}<div class="mono small">{{ k.fingerprint }}</div></td>
     <td class="acts nowrap"><a href="/api/v1/keys/{{ k.name|urlencode }}/public">public key</a>
+    {% if !k.rotates_to.is_empty() %}<button class="link danger" hx-post="/c/keys/{{ k.name|urlencode }}/rotate/cancel" hx-target="#server-result" hx-confirm="Take back the rotation of {{ k.name }} to {{ k.rotates_to }}? {{ k.name }} signs alone again, and what it signs is published again.">cancel rotation</button>{% endif %}
     {% if !k.default %}<button class="link" hx-post="/c/keys/{{ k.name|urlencode }}/default" hx-target="#server-result">make default</button>{% endif %}
     <button class="link danger" hx-post="/c/keys/{{ k.name|urlencode }}/delete" hx-include="#key-force" hx-target="#server-result" hx-confirm="Delete key {{ k.name }}? Its secret key is deleted; repositories signed with it cannot be signed again with it.">remove</button></td></tr>{% endfor %}
   </tbody></table></div>
-  <div class="card-body"><label class="check"><input type="checkbox" id="key-force" name="force" autocomplete="off"> Delete although repositories sign with it</label></div>
+  <div class="card-body"><label class="check"><input type="checkbox" id="key-force" name="force" autocomplete="off"> Delete although repositories sign with it</label>
+  <p class="muted small">To move clients to a new key without a day apt refuses: <span class="mono">pkgpod key rotate &lt;key&gt; --to &lt;next&gt; --days 30</span>; both sign until the end, then the next key takes its place.</p></div>
   {% endif %}
   <div class="card-body">
   <form class="inline" hx-post="/c/keys/generate" hx-target="#server-result">
