@@ -8,9 +8,10 @@
 //!   server stopped or running: the configuration file, the data
 //!   directory (its owner and modes), the database (it opens, its schema
 //!   is this build's, `quick_check`), the storages' marks, the disks,
-//!   the signing keys and their expiry, the TLS files, the listeners'
-//!   addresses (free, when the server is stopped), the limit of open
-//!   files, the admin-password file, the kernel's clock, the last
+//!   the signing keys and their expiry, what apt's signature policy
+//!   refuses of them and of every mirror's keyring, the TLS files, the
+//!   listeners' addresses (free, when the server is stopped), the limit
+//!   of open files, the admin-password file, the kernel's clock, the last
 //!   collections and checks, and the settings. It only reads, and opens
 //!   the database only as the data directory's owner (root's would leave
 //!   files the server cannot write).
@@ -164,6 +165,13 @@ fn chain(e: &dyn std::error::Error) -> String {
 fn date(t: i64) -> String {
     jiff::Timestamp::from_second(t)
         .map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|_| t.to_string())
+}
+
+/// Unix seconds as a day: `2026-12-03`.
+fn day(t: i64) -> String {
+    jiff::Timestamp::from_second(t)
+        .map(|t| t.strftime("%Y-%m-%d").to_string())
         .unwrap_or_else(|_| t.to_string())
 }
 
@@ -664,7 +672,11 @@ fn keys(k: &Keys, now: i64) -> Vec<Item> {
         );
         let default = if key.default { ", the default" } else { "" };
         let item = match k.expires(&key.name) {
-            Err(e) => Item::fail("key", format!("its secret key does not read: {e}"), again),
+            Err(e) => Item::fail(
+                "key",
+                format!("its secret key does not read: {e}"),
+                again.clone(),
+            ),
             Ok(Some(t)) if t <= now => Item::fail(
                 "key",
                 format!("expired on {}: clients refuse what it signs", date(t)),
@@ -680,6 +692,98 @@ fn keys(k: &Keys, now: i64) -> Vec<Item> {
             Ok(None) => Item::ok("key", format!("{}, no expiry{default}", key.fingerprint)),
         };
         out.push(item.of(&key.name));
+        // What of it apt's signature policy refuses, or will.
+        let ring = k
+            .public_key(Some(&key.name))
+            .ok()
+            .and_then(|b| pkgpod_deb::verify::Keyring::from_bytes(&b).ok());
+        for w in ring.map(|r| r.apt_policy(now)).unwrap_or_default() {
+            let fix = if w.resign {
+                format!(
+                    "give it new self-signatures in gpg (gpg --quick-set-expire {} 1y, and again with '*' for its subkeys: SHA-256 or better), then {again}",
+                    key.fingerprint
+                )
+            } else {
+                format!(
+                    "make another key (pkgpod key generate NEW UID) and move to it: pkgpod key rotate {} --to NEW",
+                    key.name
+                )
+            };
+            out.push(policy(&w, now, "key", fix).of(&key.name));
+        }
+    }
+    out
+}
+
+/// A finding of apt's signature policy ([`pkgpod_deb::verify::Weak`]):
+/// a failure once apt refuses it, a warning before.
+fn policy(w: &pkgpod_deb::verify::Weak, now: i64, id: &str, fix: String) -> Item {
+    if w.from <= now {
+        let since = match w.from {
+            0 => String::new(),
+            t => format!(" since {}", day(t)),
+        };
+        let said = format!("{}: {}: apt refuses what it signs{since}", w.key, w.what);
+        Item::fail(id, said, fix)
+    } else {
+        let said = format!(
+            "{}: {}: apt refuses what it signs from {}",
+            w.key,
+            w.what,
+            day(w.from)
+        );
+        Item::warn(id, said, fix)
+    }
+}
+
+/// Every mirror's `keyring` (the upstream's keys its syncs check, and
+/// apt on the clients of a mirror that does not sign again) by apt's
+/// signature policy: what it refuses, or will. Read from the database,
+/// the server running or not.
+fn keyrings(db: &Db, now: i64) -> Vec<Item> {
+    let rows: rusqlite::Result<Vec<(String, String)>> = db.read(|c| {
+        let mut st =
+            c.prepare("SELECT name, settings FROM repos WHERE kind = 'mirror' ORDER BY name")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    });
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => {
+            return vec![Item::fail(
+                "keyring",
+                format!("the mirrors do not read: {e}"),
+                "pkgpod admin check",
+            )];
+        }
+    };
+    let mut out = Vec::new();
+    let mut checked = 0;
+    for (name, settings) in rows {
+        let settings: Value = serde_json::from_str(&settings).unwrap_or_default();
+        let text = settings["keyring"].as_str().unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        checked += 1;
+        let fix = format!(
+            "the upstream's key: put its current key in the keyring (pkgpod repo set {name} keyring=\"$(cat KEY.asc)\"), or ask the upstream to replace it"
+        );
+        match pkgpod_deb::verify::Keyring::from_bytes(text.as_bytes()) {
+            Ok(ring) => out.extend(
+                ring.apt_policy(now)
+                    .iter()
+                    .map(|w| policy(w, now, "keyring", fix.clone()).of(&name)),
+            ),
+            Err(e) => {
+                out.push(Item::fail("keyring", format!("it does not read: {e}"), fix).of(&name))
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Item::ok(
+            "keyring",
+            format!("{checked} mirror keyring(s), none that apt's signature policy refuses"),
+        ));
     }
     out
 }
@@ -975,6 +1079,7 @@ pub fn offline(path: &Path) -> Vec<Item> {
     );
     let now = pkgpod_base::now();
     out.extend(keys(&k, now));
+    out.extend(keyrings(&db, now));
     out.extend(last_runs(&db, now));
     out.extend(stored_settings(&db));
     out
@@ -1190,6 +1295,7 @@ fn here(app: &App) -> Vec<Item> {
         )),
     }
     out.extend(keys(&app.keys, now));
+    out.extend(keyrings(&app.db, now));
     out.extend(last_runs(&app.db, now));
     out.extend(long_jobs(app, now));
     out.push(hooks(app));
@@ -1561,6 +1667,102 @@ mod tests {
         let items = offline(&cfg);
         assert_eq!(items.len(), 1, "{items:#?}");
         assert_eq!(items[0].level, Level::Fail);
+    }
+
+    /// `good`'s public key, armored, its self-signatures said to be
+    /// made with SHA-1 (the byte that names their digest changed: the
+    /// policy reads what a signature says, it checks none).
+    fn sha1_signed(good: &pkgpod_deb::sign::PgpKey) -> String {
+        use base64::Engine as _;
+        let mut b = good.binary_public().unwrap();
+        let (mut i, mut sigs) = (0, 0);
+        while i < b.len() {
+            // A new-format packet header: its tag, then its length.
+            assert_eq!(b[i] & 0xc0, 0xc0, "a new-format packet at {i}");
+            let tag = b[i] & 0x3f;
+            let (len, head) = match b[i + 1] {
+                l @ 0..=191 => (usize::from(l), 2),
+                l @ 192..=223 => (
+                    (usize::from(l) - 192) * 256 + usize::from(b[i + 2]) + 192,
+                    3,
+                ),
+                255 => {
+                    let n = u32::from_be_bytes(b[i + 2..i + 6].try_into().unwrap());
+                    (n as usize, 6)
+                }
+                l => panic!("a partial length {l}"),
+            };
+            if tag == 2 {
+                // Version 4: version, type, key algorithm, digest.
+                assert_eq!(b[i + head], 4);
+                b[i + head + 3] = 2;
+                sigs += 1;
+            }
+            i += head + len;
+        }
+        assert!(sigs > 0);
+        let text = base64::engine::general_purpose::STANDARD.encode(&b);
+        let lines: Vec<&str> = text
+            .as_bytes()
+            .chunks(64)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        format!(
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{}\n-----END PGP PUBLIC KEY BLOCK-----\n",
+            lines.join("\n")
+        )
+    }
+
+    /// A mirror's keyring whose key's self-signature is made with SHA-1
+    /// fails, apt refusing what that key signs since 2026-02-01, with
+    /// the mirror named and the fix, in both doctors; a key as pkgpod
+    /// makes one passes, the server's own too.
+    #[test]
+    fn doctor_fails_a_sha1_signed_mirror_keyring() {
+        let (_d, app, cfg) = data();
+        let good = pkgpod_deb::sign::PgpKey::generate("acme <acme@example.org>").unwrap();
+        let fine = String::from_utf8(good.armored_public().unwrap()).unwrap();
+        let old = sha1_signed(&good);
+        for (name, keyring) in [("good", fine), ("old", old)] {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "deb".into(),
+                kind: Kind::Mirror,
+                storage: None,
+                settings: json!({"source": "http://127.0.0.1:9/", "dists": ["x"], "keyring": keyring}),
+            };
+            app.engine.create_repo(n, "test").unwrap();
+        }
+        app.keys
+            .generate("main", "acme <acme@example.org>", false)
+            .unwrap();
+        let fpr = good.fingerprint();
+        let check = |items: &[Item]| {
+            let k = find(items, "keyring", "old");
+            assert_eq!(k.level, Level::Fail, "{k:?}");
+            let said = format!(
+                "{fpr}: its self-signature on user ID \"acme <acme@example.org>\" is made with SHA-1: apt refuses what it signs since 2026-02-01"
+            );
+            assert_eq!(k.said, said);
+            let fix = k.remedy.as_deref().unwrap();
+            assert!(fix.contains("pkgpod repo set old keyring="), "{fix}");
+            let other = items.iter().filter(|i| i.id == "keyring" && i.of != "old");
+            assert_eq!(other.count(), 0, "{items:#?}");
+            let keys = items.iter().filter(|i| i.id == "key" && i.of == "main");
+            assert!(keys.clone().all(|i| i.level == Level::Ok), "{items:#?}");
+            assert_eq!(keys.count(), 1, "{items:#?}");
+        };
+        let mut items = keyrings(&app.db, pkgpod_base::now());
+        items.extend(keys(&app.keys, pkgpod_base::now()));
+        check(&items);
+        check(&offline(&cfg));
+        // None refused: one line says how many were read.
+        app.engine.delete_repo("old").unwrap();
+        let items = keyrings(&app.db, pkgpod_base::now());
+        assert_eq!(items.len(), 1, "{items:#?}");
+        assert_eq!(items[0].level, Level::Ok);
+        let ok = "1 mirror keyring(s), none that apt's signature policy refuses";
+        assert_eq!(items[0].said, ok);
     }
 
     /// The running server's own: a storage whose mark went since it

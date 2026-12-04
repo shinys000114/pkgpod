@@ -1834,6 +1834,20 @@ checks:
   read), the key closed to others;
 - each signing key: its secret key file there and closed to others,
   and its expiry (a failure once expired, a warning within 30 days);
+- each signing key and each mirror's `keyring` by apt's signature
+  policy (apt 3.0 checks signatures with Sequoia and these cut-off
+  dates): a version 3 key or signature, a self-signature made with
+  SHA-1 or SHA-224 (from 2026-02-01), DSA (2024-02-01) and RSA under
+  2048 bits fail; ECDSA on a Brainpool curve (refused from 2028-02-01)
+  and RSA under 3072 bits (2030-02-01) are warnings until their date.
+  Only the key's own signatures count, the newest on each user ID and
+  binding each signing subkey: other keys' certifications, and subkeys
+  that do not sign, are none of apt's concern. A self-signature is
+  mended by new ones (`gpg --quick-set-expire <fingerprint> 1y`, and
+  again with `'*'` for the subkeys, then `pkgpod key import <name> FILE
+  --replace`); an algorithm only by another key ([`pkgpod key
+  rotate`](#signing-keys)). A mirror's keyring is the upstream's key:
+  put its current one in;
 - the last garbage collection, scrub and audit check: a failure when
   the last one failed or left problems (the scrub's: how many), a
   warning when the last went more than three days ago;

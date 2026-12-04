@@ -789,7 +789,10 @@ Operations:
   on the server's host, the server stopped or running (the
   configuration file, the data directory's owner and modes, the
   database, its schema and `quick_check`, the storages' marks, the
-  disks, signing keys and their expiry, TLS files, the listeners'
+  disks, signing keys and their expiry, signing keys and mirrors'
+  keyrings by apt's signature policy (SHA-1 self-signatures, SHA-224,
+  version 3 keys and DSA fail; Brainpool and RSA under 3072 bits warn
+  until apt refuses them in 2028 and 2030), TLS files, the listeners'
   addresses, the limit of open files, the kernel's clock, the last
   runs, the settings); `pkgpod doctor` from any host (the server
   reached and its certificate, the CLI's and the server's versions,
