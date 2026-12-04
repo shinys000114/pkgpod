@@ -1403,18 +1403,31 @@ A mirror's `schedule` setting says when it syncs, as cron: five fields
 (minute, hour, day of month, month, day of week) with lists, ranges,
 steps and names (`jan`, `mon`; 0 or 7 is Sunday), or `@hourly`,
 `@daily` (`@midnight`), `@weekly`, `@monthly`, `@yearly`
-(`@annually`). As in Vixie cron, when both day fields are restricted a
-day matches if either does. Empty: only when asked.
+(`@annually`). The day fields are read as Vixie cron reads them: when
+both are restricted a day matches if either does, and one that starts
+with `*` (`*/2` too) is not restricted, so `0 0 */2 * mon` runs on odd
+days that are Mondays. A step counts from its range's start in each
+month, day or hour (`*/2` in the day of month is the 1st, 3rd, ...,
+31st, then the 1st). A schedule that matches no day of any year (`0 0
+30 2 *`) is refused. Empty: only when asked.
 
 ```sh
 pkgpod repo set debian 'schedule=0 */6 * * *'
 pkgpod sync debian -w            # now, waiting and printing the log
 ```
 
-Schedules are read in the server's time zone, every minute. A mirror
-already syncing is not started again, and a time that passes while the
-server is down is not made up for. A mirror's status says when it syncs
-next.
+Schedules are read in the server's time zone, every minute, as Vixie
+cron reads them where the clock jumps. A time summer time skips runs
+at the first minute after (`30 2 * * *` at 03:00), once; a schedule on
+an interval (its minute or hour field starts with `*`) runs there only
+if that minute matches. A time the clock goes through twice, where
+summer time ends, runs the first time alone, but on an interval both
+times. A minute the scheduler came late for (a stalled machine, up to
+three hours) runs then, and a clock set back runs nothing again until
+it is past where it was; one set more than three hours either way runs
+from the minute it is set to. A mirror already syncing is not started
+again, and a time that passes while the server is down is not made up
+for. A mirror's status says when it syncs next, by the same rules.
 
 All mirrors' schedules are on one page, the console's **Schedules**:
 each mirror's schedule (edited in place, the next runs shown as it is

@@ -346,6 +346,9 @@ mod tests {
         let t = preview("0 */6 * * *", 2).unwrap();
         assert_eq!(t[1] - t[0], 6 * 3600);
         assert!(preview("0 25 * * *", 3).is_err());
-        assert_eq!(preview("0 0 30 2 *", 3).unwrap_err(), "it never runs");
+        assert_eq!(
+            preview("0 0 30 2 *", 3).unwrap_err(),
+            "no day of any year matches it, so it never runs"
+        );
     }
 }

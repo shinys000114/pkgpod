@@ -4186,3 +4186,41 @@ fn versioned_deb_mirror_diff_by_package() {
         "{table}"
     );
 }
+
+/// A schedule that matches no day of any year is refused wherever it is
+/// set (the CLI, a mirror's settings, the console's preview), and the
+/// mirror keeps none. Day fields are read as Vixie cron reads them: one
+/// that starts with `*` (`*/2`) is not restricted, so both must match.
+#[test]
+fn schedule_that_never_runs_is_refused() {
+    let s = Server::start();
+    s.add_repo("m deb mirror source=http://127.0.0.1:9/ dists=x");
+    let e = s.cli(&["schedule", "set", "m", "0 0 30 2 *"]).unwrap_err();
+    assert!(e.contains("never runs"), "{e}");
+    let e = s
+        .cli(&["repo", "set", "m", "schedule=0 0 31 4,6,9,11 *"])
+        .unwrap_err();
+    assert!(e.contains("never runs"), "{e}");
+    let r = s.json(&["repo", "show", "m"]);
+    let none = r["settings"]["schedule"].as_str().unwrap_or("").is_empty();
+    assert!(none, "{r}");
+    let ops = Console::admin(&s, "ops");
+    let pv = ops
+        .get("/c/schedules/preview")
+        .query(&[("schedule", "0 0 30 2 *")])
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert!(pv.contains("never runs"), "{pv}");
+
+    // An odd day that is a Monday.
+    s.cli(&["schedule", "set", "m", "0 0 */2 * mon"]).unwrap();
+    let v = s.json(&["schedule", "list"]);
+    let next = v["mirrors"][0]["next"].as_i64().unwrap();
+    let next = jiff::Timestamp::from_second(next)
+        .unwrap()
+        .to_zoned_datetime(jiff::tz::TimeZone::system());
+    assert_eq!(next.weekday(), jiff::civil::Weekday::Monday, "{next}");
+    assert_eq!(next.day() % 2, 1, "{next}");
+}

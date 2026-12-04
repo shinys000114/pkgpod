@@ -1725,54 +1725,57 @@ fn sync(
     Ok((rep.ok(), s, json!(rep)))
 }
 
-/// Starts scheduled syncs: every minute, the mirrors whose schedule
-/// matches the minute (in the server's time zone).
+/// Starts scheduled syncs: each minute, those of the mirrors whose
+/// schedules run in the minutes since the last it looked at, in the
+/// server's time zone ([`cron::window`]: a minute it came late for is
+/// not lost, and where the clock goes back what ran does not run
+/// again). It reads the database and starts the syncs off the
+/// runtime's threads ([`start_due`]).
 pub fn scheduler(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last = String::new();
+        let mut last = None;
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
-            let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
-            let minute = now.strftime("%Y-%m-%d %H:%M").to_string();
-            if minute == last {
-                continue;
-            }
-            last = minute;
-            if schedules_paused(&app) {
-                continue;
-            }
-            let Ok(repos) = app.engine.repos() else {
+            let Some((from, to)) = cron::window(last, jiff::Timestamp::now()) else {
                 continue;
             };
-            let mut due = Vec::new();
-            for r in repos.into_iter().filter(|r| r.kind == Kind::Mirror) {
-                let expr = r.setting_str("schedule").trim().to_string();
-                if expr.is_empty() {
-                    continue;
-                }
-                match crate::jobs::cron::Cron::parse(&expr) {
-                    Ok(c) if c.matches(now.datetime()) => due.push(r),
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("{}: schedule {expr:?}: {e}", r.name),
-                }
-            }
-            // Started with the names held, which a create or delete holds
-            // a while: on a thread that may wait.
-            let app2 = app.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for r in &due {
-                    scheduled_sync(&app2, r);
-                }
-            })
-            .await;
+            last = Some(to);
+            let app = app.clone();
+            let tz = jiff::tz::TimeZone::system();
+            let _ = tokio::task::spawn_blocking(move || start_due(&app, &tz, from, to)).await;
         }
     })
 }
 
+/// Starts the sync of each mirror whose schedule runs in a minute after
+/// `from` up to `to` (whole minutes; the wall clock of `tz`), once
+/// however many it runs in, unless the schedules are paused. Reads the
+/// settings and the repositories, and starts with the names held, which
+/// a create or delete holds a while: on a thread that may wait.
+fn start_due(app: &Arc<App>, tz: &jiff::tz::TimeZone, from: jiff::Timestamp, to: jiff::Timestamp) {
+    if schedules_paused(app) {
+        return;
+    }
+    let Ok(repos) = app.engine.repos() else {
+        return;
+    };
+    for r in repos.into_iter().filter(|r| r.kind == Kind::Mirror) {
+        let expr = r.setting_str("schedule").trim().to_string();
+        if expr.is_empty() {
+            continue;
+        }
+        match cron::Cron::parse(&expr) {
+            Ok(c) if c.first_run(tz, from, to).is_some() => scheduled_sync(app, &r),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("{}: schedule {expr:?}: {e}", r.name),
+        }
+    }
+}
+
 /// Starts the sync of mirror `r`, as the scheduler read it, whose
-/// schedule matches the minute: if it is still that mirror (not one made
-/// again under its name since). One its disk refuses is skipped, said
-/// in a line of the log; the next match tries again.
+/// schedule runs: if it is still that mirror (not one made again under
+/// its name since). One its disk refuses is skipped, said in a line of
+/// the log; its next run tries again.
 fn scheduled_sync(app: &Arc<App>, r: &RepoInfo) {
     if app.jobs.running(&r.name).is_none() {
         let names = app.hold_names();
@@ -1804,7 +1807,7 @@ pub fn next_run_at(app: &App, r: &RepoInfo) -> Option<jiff::ZonedDateTime> {
     if expr.is_empty() || schedules_paused(app) {
         return None;
     }
-    let c = crate::jobs::cron::Cron::parse(expr).ok()?;
+    let c = cron::Cron::parse(expr).ok()?;
     let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
     c.next_after(&now)
 }
@@ -3027,5 +3030,41 @@ mod tests {
             );
         }
         assert_eq!(trace_of(&repo(json!([])), &src("/srv/apt")), None);
+    }
+
+    /// The scheduler starts each mirror whose schedule runs in the
+    /// minutes it looks at, once however many it runs in (one it came
+    /// late for too), the others not; none while the schedules are
+    /// paused.
+    #[test]
+    fn scheduler_starts_each_mirror_due_once() {
+        let (_d, app) = app();
+        let at = |s: &str| {
+            format!("2026-12-04T{s}Z")
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+        };
+        let utc = jiff::tz::TimeZone::UTC;
+        let mirror = |name: &str, schedule: &str| {
+            let settings = json!({"source": "http://127.0.0.1:1/", "schedule": schedule});
+            made(&app, name, Kind::Mirror, settings)
+        };
+        let due = mirror("due", "2-4/2 12 * * *");
+        let later = mirror("later", "30 12 * * *");
+        let syncs = |r: &RepoInfo| list(&app.db, Some(r.id), 10).unwrap().len();
+        let paused = |on: Option<&str>| {
+            crate::auth::keys::set_setting(&app.db, "schedules_paused", on).unwrap()
+        };
+        paused(Some("1"));
+        start_due(&app, &utc, at("12:00:00"), at("12:05:00"));
+        assert_eq!((syncs(&due), syncs(&later)), (0, 0));
+        paused(None);
+        // 12:02 and 12:04: one sync.
+        start_due(&app, &utc, at("12:00:00"), at("12:05:00"));
+        all_ended(&app);
+        assert_eq!((syncs(&due), syncs(&later)), (1, 0));
+        start_due(&app, &utc, at("12:29:00"), at("12:30:00"));
+        all_ended(&app);
+        assert_eq!((syncs(&due), syncs(&later)), (1, 1));
     }
 }

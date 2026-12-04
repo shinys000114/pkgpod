@@ -724,8 +724,10 @@ Operations:
   within 10 s; an HTTP/2 connection that has sent nothing for 30 s is
   pinged and closed if it does not answer within ten minutes (a client
   reading a long download slowly answers late).
-- Mirrors sync when asked or on their `schedule` (cron; a step larger
-  than its field's range is refused). The console's Schedules page and
+- Mirrors sync when asked or on their `schedule` (cron, read as Vixie
+  cron reads it, where summer time begins and ends too; a step larger
+  than its field's range, or a schedule that matches no day of any
+  year, is refused). The console's Schedules page and
   `pkgpod schedule` show every mirror's schedule, next and last sync,
   and the syncs of the next 24 hours with what each will wait for;
   `pkgpod schedule pause` stops scheduled syncs until resumed. At most
