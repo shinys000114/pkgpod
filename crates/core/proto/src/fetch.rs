@@ -322,6 +322,114 @@ impl std::fmt::Debug for Follower {
     }
 }
 
+/// What a [`Watched`] tells of an answer that ended before its end: the
+/// line to log, and whether its client left (else it was cut off here).
+pub type Tell = Box<dyn Fn(&str, bool) + Send + Sync>;
+
+/// A file's bytes as a proxy sends them to its client while they are
+/// fetched ([`Follower`]'s), which tell the server's log where the
+/// answer ends before its end: an error (its fetch failed, or what came
+/// could not be read here), an end short of the length said, or its
+/// client gone (the body dropped before its end; one dropped once all
+/// its length is sent is whole, as the server need not ask a body of a
+/// known length for its end).
+pub struct Watched<S> {
+    body: S,
+    /// What was asked, and of which upstream.
+    what: String,
+    sent: u64,
+    /// The length the answer says, if it says one.
+    len: Option<u64>,
+    over: bool,
+    tell: Tell,
+}
+
+impl<S> Watched<S> {
+    /// `body`, the answer to `what` (what was asked, and of which
+    /// upstream), which says it is `len` bytes long, if it says: where
+    /// it ends before its end, `tell` is given the line to log, and
+    /// whether its client left (else it was cut off here).
+    pub fn new(
+        body: S,
+        what: String,
+        len: Option<u64>,
+        tell: impl Fn(&str, bool) + Send + Sync + 'static,
+    ) -> Watched<S> {
+        Watched {
+            body,
+            what,
+            sent: 0,
+            len,
+            over: false,
+            tell: Box::new(tell),
+        }
+    }
+
+    /// It ends here, before its end: `why`, or its client left (none).
+    fn cut(&mut self, why: Option<&str>) {
+        self.over = true;
+        let at = match self.len {
+            Some(n) => format!("{} of {n} bytes", self.sent),
+            None => format!("{} bytes", self.sent),
+        };
+        let (line, left) = match why {
+            Some(w) => (
+                format!("{}: the answer ended after {at}: {w}", self.what),
+                false,
+            ),
+            None => (format!("{}: the client left after {at}", self.what), true),
+        };
+        (self.tell)(&line, left);
+    }
+}
+
+/// Why a file's bytes stopped coming, of `e`, the error its follower
+/// ended with: how its fetch failed, where it says.
+fn why_cut(e: &std::io::Error) -> String {
+    match Broken::of(e) {
+        Some(Fault::Upstream(_, why)) => why.clone(),
+        Some(Fault::Here(f)) => format!("the server: {f} (logged where it failed)"),
+        None => format!("reading what came: {e}"),
+    }
+}
+
+impl<S, B> futures_util::Stream for Watched<S>
+where
+    S: futures_util::Stream<Item = std::io::Result<B>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    type Item = std::io::Result<B>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use futures_util::StreamExt;
+        let me = self.get_mut();
+        if me.over {
+            return std::task::Poll::Ready(None);
+        }
+        let next = std::task::ready!(me.body.poll_next_unpin(cx));
+        match &next {
+            Some(Ok(b)) => me.sent += b.as_ref().len() as u64,
+            Some(Err(e)) => me.cut(Some(&why_cut(e))),
+            None if me.len.is_some_and(|n| me.sent < n) => {
+                me.cut(Some("its fetch ended short of it"));
+            }
+            None => me.over = true,
+        }
+        std::task::Poll::Ready(next)
+    }
+}
+
+impl<S> Drop for Watched<S> {
+    fn drop(&mut self) {
+        if !self.over && self.len != Some(self.sent) {
+            self.cut(None);
+        }
+    }
+}
+
 /// An upstream, as the coordinator asks it: built on the server's
 /// egress rules (which addresses a proxy may reach), and a test's
 /// script in its tests. Async only, so that a fetch can be stopped.

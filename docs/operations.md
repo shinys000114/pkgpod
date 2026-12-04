@@ -2101,18 +2101,23 @@ allowed (`ignore_missing`) and the mirror syncs again. With the CLI,
 `pkgpod repo set <mirror> ignore_missing=<path>,<path>` sets the whole
 list: name the files allowed before too.
 
-**A pull through an OCI proxy fails with EOF.** A blob the proxy does
-not keep yet is sent to the client as it comes from the upstream. When
-the upstream's answer breaks off (or the blob turns out not of its
-digest), the client's answer is cut too, nothing is kept, and the next
-pull fetches it again; the server logs a warning, `<proxy>: GET
-<image>/blobs/<digest> from <upstream>: the answer ended after N of M
-bytes: <why>`, where `why` names where the bytes came from (a
+**A pull through an OCI proxy fails with EOF, or a download through a
+files proxy ends early.** A blob (or a file) the proxy does not keep
+yet is sent to the client as it comes from the upstream. When the
+upstream's answer breaks off (or a blob turns out not of its digest),
+the client's answer is cut too, nothing is kept, and the next request
+fetches it again; the server logs a warning each time, `<proxy>: GET
+<path> from <upstream>: the answer ended after N of M bytes: <why>`
+(an OCI proxy's path is `<image>/blobs/<digest>`; a range's reads `GET
+<path> (bytes A-B)`), where `why` names where the bytes came from (a
 registry's CDN, after its redirect) and the error. `... the client left
-after N of M bytes` (info, at most one a minute for each proxy) is the
-client, or a proxy between it and the server (Caddy, Cloudflare),
-closing the connection: look there. With neither line, the server
-sent that answer whole. A blob is sent whole once it is all there and
+after N of M bytes` (info) is the client, or a proxy between it and
+the server (Caddy, Cloudflare), closing the connection: look there.
+That line is logged at most once a minute for each proxy; the next one
+says how many clients left meanwhile (`(N more not logged since the
+last)`). So with neither line, the server sent that answer whole, or
+its client left less than a minute after another client of that proxy
+whose leaving was logged. A blob is sent whole once it is all there and
 of its digest, before it is stored, so a slow disk or database does not
 keep the client waiting for its last bytes; where it then cannot be
 stored, an error names the proxy and the path, and the next pull

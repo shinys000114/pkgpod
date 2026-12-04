@@ -30,21 +30,7 @@ impl Host for App {
     }
 
     fn answer_cut(&self, repo: &str, why: &str, left: bool) {
-        if !left {
-            tracing::warn!("{repo}: {}", why.escape_debug());
-            return;
-        }
-        static LEFT: std::sync::OnceLock<proxy::Marks> = std::sync::OnceLock::new();
-        let marks = LEFT.get_or_init(Default::default);
-        // One kind for every leaving.
-        let Some(untold) = proxy::tell(marks, repo, Failure::Unanswered, pkgpod_base::now()) else {
-            return;
-        };
-        let more = match untold {
-            0 => String::new(),
-            n => format!(" ({n} more not logged since the last)"),
-        };
-        tracing::info!("{repo}: {}{more}", why.escape_debug());
+        proxy::answer_cut(repo, why, left);
     }
 
     fn upstream(

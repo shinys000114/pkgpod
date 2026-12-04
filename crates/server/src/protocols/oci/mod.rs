@@ -122,6 +122,7 @@ mod tests {
     use pkgpod_engine::RepoInfo;
 
     use super::*;
+    use crate::serving::proxy::tests::Logged;
 
     fn segs(s: &str) -> Vec<String> {
         s.split('/').map(String::from).collect()
@@ -633,48 +634,6 @@ mod tests {
             got.extend_from_slice(&c.unwrap());
         }
         got
-    }
-
-    /// The server's log lines of every level, as [`Warned`] keeps its
-    /// warnings: each line's level and words.
-    ///
-    /// [`Warned`]: crate::serving::proxy::tests::Warned
-    #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<(tracing::Level, String)>>>);
-
-    impl Logged {
-        /// Keeps the lines logged on this thread while the guard lives.
-        fn on(&self) -> tracing::subscriber::DefaultGuard {
-            use tracing_subscriber::layer::SubscriberExt;
-            // Its subscriber kept for good, as Warned's is.
-            let _ = crate::serving::proxy::tests::Warned::default();
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
-        }
-
-        /// The lines that start with `prefix`.
-        fn of(&self, prefix: &str) -> Vec<(tracing::Level, String)> {
-            let all = self.0.lock().unwrap();
-            all.iter()
-                .filter(|l| l.1.starts_with(prefix))
-                .cloned()
-                .collect()
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
-        fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-            struct Message(String);
-            impl tracing::field::Visit for Message {
-                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
-                    if f.name() == "message" {
-                        self.0 = format!("{v:?}");
-                    }
-                }
-            }
-            let mut m = Message(String::new());
-            e.record(&mut m);
-            self.0.lock().unwrap().push((*e.metadata().level(), m.0));
-        }
     }
 
     /// A stand-in registry whose blobs of image `x/app` `blob` answers,

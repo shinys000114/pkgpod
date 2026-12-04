@@ -354,6 +354,31 @@ pub(crate) fn log_failed(repo: &str, kind: Failure, why: &str) {
     );
 }
 
+/// Logs that proxy `repo`'s answer of a file it sent as it came from
+/// its upstream ended before its end, as `why` says (which names the
+/// upstream, and may name its address; control characters escaped): a
+/// warning each time, as its client is cut off with no word of why;
+/// one whose client left (`left`), or a proxy between them, as info,
+/// once a while for each proxy ([`tell`]), as any caller can leave as
+/// often as it likes, with how many were not logged since the last.
+pub(crate) fn answer_cut(repo: &str, why: &str, left: bool) {
+    if !left {
+        tracing::warn!("{repo}: {}", why.escape_debug());
+        return;
+    }
+    static LEFT: OnceLock<Marks> = OnceLock::new();
+    let marks = LEFT.get_or_init(Default::default);
+    // One kind for every leaving.
+    let Some(untold) = tell(marks, repo, Failure::Unanswered, pkgpod_base::now()) else {
+        return;
+    };
+    let more = match untold {
+        0 => String::new(),
+        n => format!(" ({n} more not logged since the last)"),
+    };
+    tracing::info!("{repo}: {}{more}", why.escape_debug());
+}
+
 /// Proxy `repo`'s answer where its upstream could not be asked (not
 /// there, an error, or what it sent could not be used: `why`, of kind
 /// `kind`): its own 502, `<proxy>: its upstream could not be asked`,
@@ -895,7 +920,7 @@ async fn files_serve(app: Arc<App>, at: At, req: Request) -> Response {
             Ok(row) => files_kept(&app, &r, &a, row, req).await,
             Err(e) => e.answer(&r.name),
         },
-        Answer::Stream(f) => files_streamed(&app, &r, &a, f, req).await,
+        Answer::Stream(f) => files_streamed(&app, &r, &up.base, &a, f, req).await,
         Answer::Missing | Answer::Moved(_) => status(StatusCode::NOT_FOUND),
         Answer::Failed(f) => Failed::from(f).answer(&r.name),
     }
@@ -937,20 +962,21 @@ async fn files_kept(
     resp
 }
 
-/// A file the coordinator fetches for `a`, served as it arrives (`f`):
-/// whole, or the one part `req` asks for (unless its If-Range asks for
-/// the whole file), once its bytes are in; counted as a download. A
-/// part it cannot answer so (several, one past its end, of a length
-/// not said) is answered once the file is kept. A fetch that breaks off
-/// cuts the answer before its end, and is logged.
+/// A file the coordinator fetches for `a` from `upstream` (proxy `r`'s),
+/// served as it arrives (`f`): whole, or the one part `req` asks for
+/// (unless its If-Range asks for the whole file), once its bytes are
+/// in; counted as a download. A part it cannot answer so (several, one
+/// past its end, of a length not said) is answered once the file is
+/// kept. A fetch that breaks off cuts the answer before its end; every
+/// end before its end is logged ([`fetch::Watched`], [`answer_cut`]).
 async fn files_streamed(
     app: &Arc<App>,
     r: &RepoInfo,
+    upstream: &str,
     a: &Asked,
     f: Follower,
     req: Request,
 ) -> Response {
-    use futures_util::TryStreamExt;
     let hs = req.headers();
     let part = if hs.contains_key(header::RANGE) && !hs.contains_key(header::IF_RANGE) {
         match f.len.and_then(|len| Some((one_range(hs, len)?, len))) {
@@ -967,19 +993,21 @@ async fn files_streamed(
     };
     let counts = crate::serving::stats::counts(req.method(), req.headers());
     let (ct, lm) = (f.content_type.clone(), f.last_modified.clone());
-    let (body, length) = match part {
-        Some(((start, end), _)) => (f.range(start, Some(end)), Some(end - start + 1)),
+    let path = &a.path;
+    let (body, length, what) = match part {
+        Some(((start, end), _)) => (
+            f.range(start, Some(end)),
+            Some(end - start + 1),
+            format!("GET {path} (bytes {start}-{end}) from {upstream}"),
+        ),
         None => {
             let len = f.len;
-            (f.body(), len)
+            (f.body(), len, format!("GET {path} from {upstream}"))
         }
     };
     let repo = r.name.clone();
-    let body = body.inspect_err(move |e| {
-        if let Some(Fault::Upstream(kind, why)) = crate::fetch::Broken::of(e) {
-            log_failed(&repo, *kind, why);
-        }
-    });
+    let tell = move |line: &str, left: bool| answer_cut(&repo, line, left);
+    let body = fetch::Watched::new(body, what, length, tell);
     let mut out = Response::new(Body::from_stream(body));
     streamed_headers(out.headers_mut(), length, &ct, &lm);
     if let Some(((start, end), len)) = part {
@@ -2407,6 +2435,46 @@ pub(crate) mod tests {
         }
     }
 
+    /// The server's log lines of every level, as [`Warned`] keeps its
+    /// warnings: each line's level and words.
+    #[derive(Clone, Default)]
+    pub(crate) struct Logged(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl Logged {
+        /// Keeps the lines logged on this thread while the guard lives.
+        pub(crate) fn on(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt;
+            // Its subscriber kept for good, as Warned's is.
+            let _ = Warned::default();
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        /// The lines that start with `prefix`.
+        pub(crate) fn of(&self, prefix: &str) -> Vec<(tracing::Level, String)> {
+            let all = self.0.lock().unwrap();
+            all.iter()
+                .filter(|l| l.1.starts_with(prefix))
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+            }
+            let mut m = Message(String::new());
+            e.record(&mut m);
+            self.0.lock().unwrap().push((*e.metadata().level(), m.0));
+        }
+    }
+
     /// A warning logged on the thread of a [`Warned`] is seen even when
     /// another thread, with no subscriber, reached its call site first.
     #[test]
@@ -3135,5 +3203,162 @@ pub(crate) mod tests {
             shown.iter().all(|r| r["action"] != "cache prefetch"),
             "the deleted p's prefetch is in the new p's Activity: {shown:?}"
         );
+    }
+
+    /// What a client of the server reads of GET `path` (of `range`, if
+    /// given): the status, the length the answer says, the bytes it had,
+    /// and whether the body ended in an error.
+    async fn read_cut(
+        app: &Arc<App>,
+        path: &str,
+        range: Option<&str>,
+    ) -> (u16, Option<String>, Vec<u8>, bool) {
+        use futures_util::StreamExt;
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder()
+            .uri(path)
+            .header(header::HOST, "localhost");
+        if let Some(r) = range {
+            req = req.header(header::RANGE, r);
+        }
+        let resp = crate::serving::router(app.clone())
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let st = resp.status().as_u16();
+        let len = resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .map(|v| v.to_str().unwrap().to_string());
+        let mut body = resp.into_body().into_data_stream();
+        let mut got = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(c) = body.next().await {
+                match c {
+                    Ok(c) => got.extend_from_slice(&c),
+                    Err(_) => return true,
+                }
+            }
+            false
+        });
+        let broke = read.await.expect("the body ends");
+        (st, len, got, broke)
+    }
+
+    /// A file a files proxy sends as it comes that its upstream cuts off
+    /// (the connection closed short of the length it said) cuts its
+    /// client's answer off, and the server's log says so each time, of
+    /// a range too: the proxy, what was asked of which upstream, how far
+    /// it came, and why. Nothing is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_fetch_a_file_its_upstream_cuts_off_is_logged_each_time() {
+        use std::io::Write;
+        let log = Logged::default();
+        let _on = log.on();
+        let (_d, app) = app();
+        let body: Vec<u8> = (0..(256u32 << 10)).map(|i| (i % 251) as u8).collect();
+        let n = body.len();
+        let up = stub(move |_, _, c| {
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = c.write_all(&body[..n / 2]);
+        });
+        proxy_repo(&app, "fcut", "files", &up);
+        let (st, len, got, broke) = read_cut(&app, "/fcut/a.bin", None).await;
+        assert_eq!((st, len), (200, Some(n.to_string())));
+        assert!(
+            broke && got.len() <= n / 2,
+            "{} bytes, cut: {broke}",
+            got.len()
+        );
+        let (first, last) = (n - 100, n - 1);
+        let range = format!("bytes={first}-{last}");
+        let (st, _, part, broke) = read_cut(&app, "/fcut/a.bin", Some(&range)).await;
+        assert_eq!((st, part.len(), broke), (206, 0, true));
+        let want = [
+            format!(
+                "fcut: GET a.bin from {up}: the answer ended after {} of {n} bytes: {up}a.bin: ",
+                got.len()
+            ),
+            format!(
+                "fcut: GET a.bin (bytes {first}-{last}) from {up}: the answer ended after 0 of 100 bytes: {up}a.bin: "
+            ),
+        ];
+        let lines = log.of("fcut: ");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for ((level, line), want) in lines.iter().zip(&want) {
+            assert_eq!(*level, tracing::Level::WARN);
+            assert!(line.starts_with(want.as_str()), "{line}\nnot {want}");
+        }
+        assert!(app.engine.cache_get("fcut", "a.bin").unwrap().is_none());
+    }
+
+    /// A client that leaves a file a files proxy sends as it comes is
+    /// logged as info (its doing, or of a proxy between it and the
+    /// server), with how far it came, once a minute for each proxy; the
+    /// fetch goes on, and the file is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_fetch_a_client_that_leaves_a_file_is_logged_once_a_minute() {
+        use futures_util::StreamExt;
+        use std::io::Write;
+        use tower::ServiceExt;
+        let log = Logged::default();
+        let _on = log.on();
+        let (_d, app) = app();
+        let body: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
+        let n = body.len();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let up = stub(move |_, _, c| {
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = c.write_all(&body[..n / 2]);
+            let _ = c.flush();
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            let _ = c.write_all(&body[n / 2..]);
+        });
+        proxy_repo(&app, "fleft", "files", &up);
+        // Two clients leave, one after the other.
+        let mut left = Vec::new();
+        for _ in 0..2 {
+            let req = axum::http::Request::builder()
+                .uri("/fleft/a.bin")
+                .header(header::HOST, "localhost")
+                .body(Body::empty())
+                .unwrap();
+            let resp = crate::serving::router(app.clone())
+                .oneshot(req)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut b = resp.into_body().into_data_stream();
+            let mut got = 0;
+            while got < n / 4 {
+                let c = tokio::time::timeout(Duration::from_secs(10), b.next())
+                    .await
+                    .expect("the first half")
+                    .unwrap()
+                    .unwrap();
+                got += c.len();
+            }
+            drop(b);
+            left.push(got);
+        }
+        let want = format!(
+            "fleft: GET a.bin from {up}: the client left after {} of {n} bytes",
+            left[0]
+        );
+        assert_eq!(log.of("fleft: "), [(tracing::Level::INFO, want)]);
+        go.send(()).unwrap();
+        let t = std::time::Instant::now();
+        while app.engine.cache_get("fleft", "a.bin").unwrap().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(20), "not kept");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(log.of("fleft: ").len(), 1);
     }
 }

@@ -557,7 +557,14 @@ where a file is, `FallbackCx::get`) is held in memory, so it reads
 upstream. A files proxy renews its files as metadata (a file server
 replaces files under the same name), lists directories from the
 upstream's HTML listings, and streams a file not kept yet to the client as the
-coordinator stores it. In the engine, a change of a proxy's
+coordinator stores it. A file's answer streamed so that ends before its
+end (its fetch failed, what came could not be read, its length not
+reached) is logged as a warning each time, as its client is told
+nothing: the proxy, the path and its upstream, how far it came and
+why; one whose client (or a proxy between) left, as info, once a
+minute for each proxy (`proxy::answer_cut`, the stream
+`pkgpod_proto::fetch::Watched`), as an OCI proxy's blobs are (below).
+In the engine, a change of a proxy's
 upstream raises its `upstream_gen` in the same transaction, and each
 cache row records the fetch it came from: its
 place in order (`seq`, from `Engine::next_seq`, taken before the
@@ -662,7 +669,8 @@ not be read, its length not reached) is logged as a warning each time,
 as its client is told nothing: the proxy, the path and its upstream,
 how far it came and why, with where the bytes came from after the
 redirects (an origin, never a CDN's signed path); one whose client
-left, as info, once a minute for each proxy (`Host::answer_cut`). Its upstream is the
+left, as info, once a minute for each proxy (`Host::answer_cut`, the
+same as a files proxy's). Its upstream is the
 coordinator's `From::Via` port (`protocols/oci/upstream.rs`):
 pkgpod-mirror's async registry client on an Egress client at the
 reach of who set the address, logged in with the proxy's upstream
