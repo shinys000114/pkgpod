@@ -146,14 +146,15 @@ fn verbatim_subset_then_nothing_to_do() {
         .unwrap();
 
     // Second run: everything known, no pool request at all, and of the
-    // indices only the three Release files per dist are fetched again.
+    // indices only the three Release files per dist are fetched again,
+    // and InRelease once more at the end (unchanged).
     let before = e.srv.requests_for("pool/").len();
     let dists_before = e.srv.requests_for("dists/").len();
     let r = e.run(&m);
     ok(&r);
     assert_eq!((r.downloaded, r.deleted, r.would_delete), (0, 0, 0));
     assert_eq!(e.srv.requests_for("pool/").len(), before);
-    assert_eq!(e.srv.requests_for("dists/").len() - dists_before, 2 * 3);
+    assert_eq!(e.srv.requests_for("dists/").len() - dists_before, 2 * 4);
     assert!(
         r.dists.iter().all(|d| d.indices_reused == d.indices),
         "{r:#?}"
@@ -1033,4 +1034,84 @@ fn http_mirror_indexes_all_takes_every_listed_index() {
             || p.starts_with("main/binary-amd64/") && !p.contains(".diff")
     });
     assert!(ok, "{left:#?}");
+}
+
+/// Copies the tree `from` over `to` (as an upstream that updates).
+fn copy_over(from: &Path, to: &Path) {
+    let st = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(format!("{}/.", from.display()))
+        .arg(to)
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
+/// An http mirror reads each dist's InRelease again after it switched:
+/// changed meanwhile, the run goes again and the trace (with the
+/// upstream's serial and hierarchy) is written after it; changing on
+/// every run, the dist fails after two more runs and no trace is
+/// written.
+#[test]
+fn http_mirror_trace_and_inrelease_read_again() {
+    use pkgpod_mirror::trace::Trace;
+    let Some(e) = Env::new() else { return };
+    let a = e.up.deb("aa", "1.0", "amd64", "a");
+    let b = e.up.deb("bb", "1.0", "amd64", "b");
+    let states = e.out.path().join("states");
+    for (n, debs) in [vec![a.clone(), b.clone()], vec![a.clone()]]
+        .into_iter()
+        .enumerate()
+    {
+        e.up.publish("stable", &["amd64"], &[("main", debs)]);
+        let at = states.join(n.to_string());
+        std::fs::create_dir_all(&at).unwrap();
+        copy_over(&e.up.root, &at);
+    }
+    let traces = e.up.root.join("project/trace");
+    std::fs::create_dir_all(&traces).unwrap();
+    std::fs::write(traces.join("master"), "Archive serial: 2026120402\n").unwrap();
+    std::fs::write(traces.join("_hierarchy"), "master master up.example acme\n").unwrap();
+    let mut m = e.mirror(&["stable"]);
+    m.trace = Some(Trace {
+        host: "mirror.example".into(),
+        upstream: "up.example".into(),
+    });
+    // The upstream moves on once, as the first run switches.
+    let moved = AtomicBool::new(false);
+    let (root, next) = (e.up.root.clone(), states.join("0"));
+    let once = |l: &str| {
+        if l.ends_with("switched to the new indices") && !moved.swap(true, Ordering::Relaxed) {
+            copy_over(&next, &root);
+        }
+    };
+    let r = e.run_with(&m, &AtomicBool::new(false), &once).unwrap();
+    ok(&r);
+    assert_eq!((r.reruns, r.serial.as_deref()), (1, Some("2026120402")));
+    assert!(e.same("dists/stable/InRelease"));
+    assert!(e.same(&e.up.pool_of("main", &b)));
+    let trace = e.dest().join("project/trace");
+    let text = std::fs::read_to_string(trace.join("mirror.example")).unwrap();
+    assert!(text.contains("\nArchive serial: 2026120402\n"), "{text}");
+    assert!(text.contains("\nUpstream-mirror: up.example\n"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(trace.join("_hierarchy")).unwrap(),
+        "master master up.example acme\nmirror.example mirror.example mirror.example up.example\n"
+    );
+
+    // Moving on at every switch: failed after two more runs, no trace.
+    std::fs::remove_dir_all(&trace).unwrap();
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    let every = |l: &str| {
+        if l.ends_with("switched to the new indices") {
+            let i = (n.fetch_add(1, Ordering::Relaxed) + 1) % 2;
+            copy_over(&states.join(i.to_string()), &root);
+        }
+    };
+    let r = e.run_with(&m, &AtomicBool::new(false), &every).unwrap();
+    assert!(!r.ok(), "{r:#?}");
+    assert_eq!(r.reruns, 2, "{r:#?}");
+    let err = r.dists[0].error.as_deref().unwrap();
+    assert!(err.contains("changed upstream again"), "{err}");
+    assert!(!trace.exists());
 }

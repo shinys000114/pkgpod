@@ -12,14 +12,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pkgpod_base::addr::Address;
-use pkgpod_deb::verify::{Keyring, inrelease_text_unverified, verify_detached, verify_inrelease};
+use pkgpod_deb::verify::{Keyring, inrelease_text_unverified};
 use serde::Serialize;
 
 use crate::cache::HashCache;
 use crate::fetch::{FetchError, Http, PART, join_url, sha256_file};
 use crate::release::{
-    Entry, ListedIndexes, PoolFile, Release, VARIANTS, decompress, diff_downloads, packages_files,
-    parseable, sources_files, variant_path,
+    Entry, ListedIndexes, PoolFile, Release, ReleaseError, VARIANTS, checked_release, decompress,
+    diff_downloads, packages_files, parseable, sources_files, variant_path,
 };
 use crate::{Error, retry_fs, safe_rel};
 
@@ -48,6 +48,9 @@ pub struct HttpMirror {
     pub extras: Vec<String>,
     /// Trusted upstream keys; `None` mirrors without checking signatures.
     pub keyring: Option<Keyring>,
+    /// Writes `project/trace/<host>` and `_hierarchy` after a sync that
+    /// went well.
+    pub trace: Option<crate::trace::Trace>,
     /// Pool paths the indices reference but upstream does not serve
     /// (404/410) that are accepted as missing.
     pub ignore_missing: BTreeSet<String>,
@@ -91,6 +94,7 @@ impl HttpMirror {
             indexes: Indexes::Packages,
             extras: vec![],
             keyring: None,
+            trace: None,
             ignore_missing: BTreeSet::new(),
             parallel: 8,
             retries: 3,
@@ -169,6 +173,12 @@ pub struct SyncReport {
     pub would_delete: usize,
     pub brake: bool,
     pub warnings: Vec<String>,
+    /// How many times the run went again because the upstream's Release
+    /// files changed while it ran.
+    pub reruns: u32,
+    /// The upstream's archive serial, as its trace gave it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
 }
 
 impl SyncReport {
@@ -191,9 +201,10 @@ pub fn sync(m: &HttpMirror, ctx: &Ctx) -> Result<SyncReport, Error> {
     fs::create_dir_all(ctx.dest.join("dists"))?;
     let disk = MirrorFs::open(ctx.dest)?;
     clean_staging(&ctx.dest.join("dists"))?;
+    let started = time::OffsetDateTime::now_utc();
     let mut cache = HashCache::load(ctx.state_dir);
     let mut report = SyncReport::default();
-    let res = run(&m, ctx, &disk, &mut cache, &mut report);
+    let res = run_checked(&m, ctx, &disk, &mut cache, &mut report);
     // Keep what was learnt even when the run failed or was interrupted:
     // what the cache learnt since the run's flush (all of it, on a path
     // that stopped before that) is flushed by the save before the cache
@@ -204,7 +215,111 @@ pub fn sync(m: &HttpMirror, ctx: &Ctx) -> Result<SyncReport, Error> {
     let saved = cache.save(&disk);
     res?;
     saved?;
+    if report.ok()
+        && let Some(t) = &m.trace
+    {
+        // Best effort: an upstream without traces has no serial.
+        let get = |p: &str| {
+            let b = ctx
+                .http
+                .get_retry(&join_url(&m.url, p), m.retries, ctx.cancel);
+            b.ok().and_then(|b| String::from_utf8(b).ok())
+        };
+        report.serial = crate::trace::serial_names(&t.upstream)
+            .iter()
+            .find_map(|p| crate::trace::serial_of(&get(p)?));
+        let hierarchy = get(&format!(
+            "{}/{}",
+            crate::trace::DIR,
+            crate::trace::HIERARCHY
+        ));
+        t.write(
+            ctx.dest,
+            started,
+            report.serial.as_deref(),
+            hierarchy.as_deref(),
+        )?;
+    }
     Ok(report)
+}
+
+/// [`run`], then each dist's Release read from the upstream again: when
+/// one changed while the run went, the run goes again, at most
+/// [`crate::rsync::RERUNS`] times; a dist that changed after the last
+/// fails (it is served as the last run switched it).
+fn run_checked(
+    m: &HttpMirror,
+    ctx: &Ctx,
+    disk: &MirrorFs,
+    cache: &mut HashCache,
+    report: &mut SyncReport,
+) -> Result<(), Error> {
+    run(m, ctx, disk, cache, report)?;
+    for rerun in 1..=crate::rsync::RERUNS + 1 {
+        if !report.ok() {
+            return Ok(());
+        }
+        let changed = changed_upstream(m, ctx)?;
+        if changed.is_empty() {
+            return Ok(());
+        }
+        if rerun > crate::rsync::RERUNS {
+            for d in report
+                .dists
+                .iter_mut()
+                .filter(|d| changed.contains(&d.dist))
+            {
+                let why = format!(
+                    "its Release changed upstream again during the sync, after {} more runs; it is served as the last one switched it",
+                    crate::rsync::RERUNS
+                );
+                (ctx.log)(&format!("{}: FAILED: {why}", d.dist));
+                d.ok = false;
+                d.error = Some(why);
+            }
+            return Ok(());
+        }
+        (ctx.log)(&format!(
+            "{}: the upstream's Release changed during the sync; running again ({rerun} of {})",
+            changed.join(", "),
+            crate::rsync::RERUNS
+        ));
+        let before = std::mem::take(report);
+        run(m, ctx, disk, cache, report)?;
+        report.downloaded += before.downloaded;
+        report.downloaded_bytes += before.downloaded_bytes;
+        report.resumed += before.resumed;
+        report.replaced += before.replaced;
+        report.deleted += before.deleted;
+        report.warnings.splice(0..0, before.warnings);
+        report.reruns = rerun;
+    }
+    Ok(())
+}
+
+/// The dists whose Release the upstream serves now is not the one
+/// switched in (InRelease, else Release; one it no longer serves, or
+/// that cannot be read, too).
+fn changed_upstream(m: &HttpMirror, ctx: &Ctx) -> Result<Vec<String>, Error> {
+    let mut out = Vec::new();
+    for d in &m.dists {
+        let dir = ctx.dest.join("dists").join(d);
+        let name = if dir.join("InRelease").is_file() {
+            "InRelease"
+        } else {
+            "Release"
+        };
+        let url = join_url(&m.url, &format!("dists/{d}/{name}"));
+        let now = match ctx.http.get_retry(&url, m.retries, ctx.cancel) {
+            Ok(b) => Some(b),
+            Err(FetchError::Interrupted) => return Err(Error::Interrupted),
+            Err(_) => None,
+        };
+        if now.is_none() || now != fs::read(dir.join(name)).ok() {
+            out.push(d.clone());
+        }
+    }
+    Ok(out)
 }
 
 impl HttpMirror {
@@ -238,6 +353,9 @@ fn check_config(m: &mut HttpMirror) -> Result<(), Error> {
     }
     for p in &m.extras {
         glob::Pattern::new(p).map_err(|e| Error::Config(format!("extras pattern {p:?}: {e}")))?;
+    }
+    if let Some(t) = &m.trace {
+        t.validate()?;
     }
     m.parallel = m.parallel.max(1);
     Ok(())
@@ -563,39 +681,16 @@ pub(crate) fn release_of(
     let inrelease = get("InRelease")?;
     let release = get("Release")?;
     let gpg = get("Release.gpg")?;
-    let sig = |e: pkgpod_deb::Error| DistErr::Fatal(e.to_string());
-    let text = match (&m.keyring, &inrelease, &release, &gpg) {
-        (Some(k), Some(ir), _, _) => verify_inrelease(k, ir).map_err(sig)?,
-        (Some(k), None, Some(r), Some(g)) => {
-            verify_detached(k, r, g).map_err(sig)?;
-            String::from_utf8(r.clone())
-                .map_err(|_| DistErr::Fatal("Release is not UTF-8".into()))?
-        }
-        (Some(_), _, _, _) => {
-            return Err(DistErr::Fatal(
-                "neither InRelease nor Release + Release.gpg is available".into(),
-            ));
-        }
-        (None, _, Some(r), _) => String::from_utf8(r.clone())
-            .map_err(|_| DistErr::Fatal("Release is not UTF-8".into()))?,
-        (None, Some(ir), None, _) => inrelease_text_unverified(ir).map_err(sig)?,
-        (None, None, None, _) => return Err(DistErr::Fatal("no Release file".into())),
-    };
-    let rel = Release::parse(&text).map_err(|e| DistErr::Fatal(e.to_string()))?;
-    // Both forms served: they must describe the same files (a mismatch is
-    // an update in progress upstream).
-    if let (Some(_), Some(r)) = (&inrelease, &release) {
-        if let (Some(k), Some(g)) = (&m.keyring, &gpg) {
-            verify_detached(k, r, g).map_err(sig)?;
-        }
-        let other = std::str::from_utf8(r)
-            .ok()
-            .and_then(|t| Release::parse(t).ok())
-            .ok_or_else(|| DistErr::Fatal("Release cannot be read".into()))?;
-        if other.files != rel.files {
-            return Err(DistErr::Changed("InRelease and Release differ".into()));
-        }
-    }
+    let rel = checked_release(
+        m.keyring.as_ref(),
+        inrelease.as_deref(),
+        release.as_deref(),
+        gpg.as_deref(),
+    )
+    .map_err(|e| match e {
+        ReleaseError::Changed(why) => DistErr::Changed(why),
+        ReleaseError::Bad(why) => DistErr::Fatal(why),
+    })?;
     let mut raw = Vec::new();
     for (name, data) in [
         ("InRelease", inrelease),

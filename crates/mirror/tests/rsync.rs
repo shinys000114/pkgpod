@@ -11,11 +11,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Upstream, tree};
+use common::{Upstream, read, tree};
 use pkgpod_base::addr::{Address, Use};
 use pkgpod_deb::testutil::have;
+use pkgpod_deb::verify::Keyring;
 use pkgpod_mirror::Error;
-use pkgpod_mirror::rsync::{Ctx, Mode, RsyncMirror, RsyncReport, sync};
+use pkgpod_mirror::rsync::{Ctx, Mode, RERUNS, RsyncMirror, RsyncReport, sync};
+use pkgpod_mirror::trace::Trace;
 use pkgpod_net::{Allow, Egress, Lookup, Names, Reach, Refused};
 
 struct Daemon {
@@ -106,20 +108,46 @@ fn run(
     dest: &Path,
     cancel: &AtomicBool,
 ) -> (Result<RsyncReport, Error>, Vec<String>) {
+    run_hooked(m, dest, cancel, &|_| {})
+}
+
+/// [`run`], `hook` told each line of the log as it is written; the
+/// state directory beside `dest`.
+fn run_hooked(
+    m: &RsyncMirror,
+    dest: &Path,
+    cancel: &AtomicBool,
+    hook: &(dyn Fn(&str) + Sync),
+) -> (Result<RsyncReport, Error>, Vec<String>) {
     let lines = Mutex::new(Vec::new());
     let log = |l: &str| {
         eprintln!("rsync: {l}");
         lines.lock().unwrap().push(l.to_string());
+        hook(l);
     };
+    let state = dest.with_extension("state");
     let r = sync(
         m,
         &Ctx {
             dest,
+            state: Some(&state),
             cancel,
             log: &log,
         },
     );
     (r, lines.into_inner().unwrap())
+}
+
+/// The trace a test mirror writes.
+fn trace() -> Trace {
+    Trace {
+        host: "mirror.example".into(),
+        upstream: "up.example".into(),
+    }
+}
+
+fn keyring(up: &Upstream) -> Keyring {
+    Keyring::from_bytes(&up.key.public).unwrap()
 }
 
 /// A mirror of the daemon at `url`, run as the server runs one: against
@@ -149,6 +177,9 @@ fn without(mut t: Vec<String>, prefix: &str) -> Vec<String> {
     t
 }
 
+/// An apt mirror's two passes, checked with the upstream's keyring;
+/// the trace in ftpsync's fields (the upstream's archive serial from its
+/// master trace) and the hierarchy below the upstream's.
 #[test]
 fn apt_mode_two_passes_trace_and_deletes() {
     let Some(up) = Upstream::new() else { return };
@@ -164,15 +195,54 @@ fn apt_mode_two_passes_trace_and_deletes() {
         "busy",
     )
     .unwrap();
+    let traces = up.root.join("project/trace");
+    std::fs::create_dir_all(&traces).unwrap();
+    std::fs::write(
+        traces.join("master"),
+        "Fri Dec  4 00:00:00 UTC 2026\nArchive serial: 2026120401\n",
+    )
+    .unwrap();
+    std::fs::write(traces.join("_hierarchy"), "master master up.example acme\n").unwrap();
     let Some(d) = Daemon::start(&up.root) else {
         return;
     };
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("m");
     let mut m = mirror(&d.url, Mode::Apt);
-    m.trace_host = Some("mirror.example".into());
+    m.trace = Some(trace());
+    m.keyring = Some(keyring(&up));
     let (r, lines) = ok(&m, &dest);
     assert_eq!(r.passes.len(), 2);
+    assert_eq!((r.reruns, r.serial.as_deref()), (0, Some("2026120401")));
+    let text = std::fs::read_to_string(dest.join("project/trace/mirror.example")).unwrap();
+    let fields: Vec<&str> = text
+        .lines()
+        .skip(1)
+        .map(|l| l.split(':').next().unwrap())
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "Date",
+            "Date-Started",
+            "Archive serial",
+            "Creator",
+            "Running on host",
+            "Upstream-mirror"
+        ],
+        "{text}"
+    );
+    for line in [
+        "Archive serial: 2026120401",
+        "Running on host: mirror.example",
+        "Upstream-mirror: up.example",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}: {text}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dest.join("project/trace/_hierarchy")).unwrap(),
+        "master master up.example acme\nmirror.example mirror.example mirror.example up.example\n"
+    );
     assert_eq!(r.passes[0].stage, "payloads");
     // Pass 1 brings no index file; pass 2 does.
     let split = lines
@@ -196,6 +266,12 @@ fn apt_mode_two_passes_trace_and_deletes() {
     let mut expect = without(tree(&up.root), "Archive-Update-in-Progress-");
     expect.push("project/trace/mirror.example".into());
     expect.sort();
+    // Not received again: the hierarchy is this mirror's.
+    assert!(
+        std::fs::read_to_string(dest.join("project/trace/_hierarchy"))
+            .unwrap()
+            .ends_with("mirror.example up.example\n")
+    );
     assert_eq!(tree(&dest), expect);
     for f in tree(&up.root)
         .iter()
@@ -522,4 +598,129 @@ fn egress_rsync_runs_against_the_checked_address() {
         .filter(|k| !shell.contains(k))
         .collect();
     assert!(other.is_empty(), "{env}");
+}
+
+/// Copies the tree `from` over `to` (as an upstream that updates).
+fn copy_over(from: &Path, to: &Path) {
+    let st = Command::new("cp")
+        .arg("-a")
+        .arg(format!("{}/.", from.display()))
+        .arg(to)
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
+/// The upstream's InRelease changes after the index pass: read again,
+/// it is not the one received, so the index pass runs again and takes
+/// the new one, and the mirror's trace is written after that.
+#[test]
+fn apt_mirror_reruns_the_index_pass_when_inrelease_changes() {
+    let Some(up) = Upstream::new() else { return };
+    let a = up.deb("aa", "1.0", "amd64", "a");
+    let b = up.deb("bb", "1.0", "amd64", "b");
+    // The next state, kept aside; the upstream starts at the first.
+    up.publish(
+        "stable",
+        &["amd64"],
+        &[("main", vec![a.clone(), b.clone()])],
+    );
+    let next = up.dir.path().join("next");
+    std::fs::create_dir_all(&next).unwrap();
+    copy_over(&up.root, &next);
+    std::fs::remove_dir_all(&up.root).unwrap();
+    std::fs::create_dir_all(&up.root).unwrap();
+    up.publish("stable", &["amd64"], &[("main", vec![a.clone()])]);
+    let Some(d) = Daemon::start(&up.root) else {
+        return;
+    };
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("m");
+    let mut m = mirror(&d.url, Mode::Apt);
+    m.trace = Some(trace());
+    m.keyring = Some(keyring(&up));
+    let updated = AtomicBool::new(false);
+    let (root, next2) = (up.root.clone(), next.clone());
+    let hook = move |l: &str| {
+        if l.starts_with("rsync again") && !updated.swap(true, Ordering::Relaxed) {
+            copy_over(&next2, &root);
+        }
+    };
+    let (r, lines) = run_hooked(&m, &dest, &AtomicBool::new(false), &hook);
+    let r = r.unwrap();
+    assert!(r.ok, "{r:#?}");
+    assert_eq!(r.reruns, 1, "{r:#?}");
+    let stages: Vec<&str> = r.passes.iter().map(|p| p.stage.as_str()).collect();
+    assert_eq!(stages, ["payloads", "indexes", "indexes"]);
+    let said = lines.iter().any(|l| {
+        l.starts_with("running the index pass again (1 of 2): dists/stable/InRelease changed")
+    });
+    assert!(said, "{lines:#?}");
+    assert_eq!(
+        read(&dest.join("dists/stable/InRelease")),
+        read(&next.join("dists/stable/InRelease"))
+    );
+    assert!(dest.join(up.pool_of("main", &b)).is_file());
+    assert!(dest.join("project/trace/mirror.example").is_file());
+}
+
+/// A check that keeps failing (an index upstream that is not what its
+/// Release lists, a signature by another key, a pool file received
+/// that is not what its index lists) ends the sync failed after the
+/// index pass ran again twice, and writes no trace.
+#[test]
+fn apt_mirror_failed_check_ends_failed_without_a_trace() {
+    let Some(up) = Upstream::new() else { return };
+    let a = up.deb("aa", "1.0", "amd64", "a");
+    up.publish("stable", &["amd64"], &[("main", vec![a.clone()])]);
+    let Some(d) = Daemon::start(&up.root) else {
+        return;
+    };
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("m");
+    let mut m = mirror(&d.url, Mode::Apt);
+    m.trace = Some(trace());
+    m.keyring = Some(keyring(&up));
+    let failed = |m: &RsyncMirror, why: &str| {
+        let (r, _) = run(m, &dest, &AtomicBool::new(false));
+        let r = r.unwrap();
+        assert!(!r.ok, "{r:#?}");
+        assert_eq!(r.reruns, RERUNS, "{r:#?}");
+        assert_eq!(r.passes.len(), 2 + RERUNS as usize, "{r:#?}");
+        let err = r.error.clone().unwrap();
+        assert!(err.contains(why), "{err}");
+        assert!(r.checks.iter().any(|c| c.contains(why)), "{r:#?}");
+        assert!(!dest.join("project/trace/mirror.example").exists());
+        assert!(!dest.join("project/trace/_hierarchy").exists());
+    };
+    // An index that is not what the Release lists.
+    let packages = up.dist_dir("stable").join("main/binary-amd64/Packages.gz");
+    let good = read(&packages);
+    std::fs::write(&packages, b"not the index").unwrap();
+    failed(
+        &m,
+        "dists/stable/main/binary-amd64/Packages.gz is not what its Release lists",
+    );
+    std::fs::write(&packages, &good).unwrap();
+    // Signed by a key the keyring does not hold.
+    let Some(other) = pkgpod_deb::testutil::TestKey::new() else {
+        return;
+    };
+    m.keyring = Some(Keyring::from_bytes(&other.public).unwrap());
+    failed(&m, "dists/stable: ");
+    m.keyring = Some(keyring(&up));
+    ok(&m, &dest);
+    assert!(dest.join("project/trace/mirror.example").is_file());
+    // A pool file received that is not what its index lists.
+    for f in ["mirror.example", "_hierarchy"] {
+        std::fs::remove_file(dest.join("project/trace").join(f)).unwrap();
+    }
+    let pa = up.pool_of("main", &a);
+    // A new file: the one there is a link of the deb built.
+    std::fs::remove_file(up.root.join(&pa)).unwrap();
+    std::fs::write(up.root.join(&pa), b"another aa").unwrap();
+    failed(&m, &format!("{pa} is not what its index lists"));
+    // Without a keyring the signature is not checked, the hashes are.
+    m.keyring = None;
+    failed(&m, "is not what its index lists");
 }

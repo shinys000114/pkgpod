@@ -1412,6 +1412,20 @@ less than two do. `pkgpod settings --syncs-per-storage 0` lifts the
 limit; a change applies to syncs already waiting. A queued sync can be
 cancelled like a running one.
 
+A deb mirror with an address (`urls`) writes Debian's trace files after
+each sync that went well: `project/trace/<host of its first address>`,
+in ftpsync's fields (the upstream's archive serial, its host name
+alone), and `project/trace/_hierarchy`; mirror checkers and mirrors
+that sync from this one read them, and a failed sync leaves the last
+good one's ([Debian](usage/deb.md#traces)). An rsync deb mirror is
+checked after its passes (the upstream's signature with a `keyring`,
+the indexes, the pool files received) and runs its index pass again
+at most twice while a check fails or the upstream changed meanwhile;
+then it ends failed. An upstream that is updating as the sync runs
+can so fail a sync now and then: the next one takes it. The first
+checked sync of a large rsync mirror reads its whole index tree once
+(after that, the hash cache in `state/<mirror>/` knows it).
+
 ## Jobs and their logs
 
 Syncs, imports and the server's republishes (signing keys below) are

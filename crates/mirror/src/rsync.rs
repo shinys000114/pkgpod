@@ -4,21 +4,41 @@
 //!
 //! `apt` mode is the two-pass sync Debian mirrors use: pass 1 copies
 //! everything but the indices (new pool files land before any index refers
-//! to them), pass 2 copies the indices and deletes what upstream dropped,
-//! then a `project/trace/<host>` file is written. `tree` mode is one pass
-//! with deletes, for plain trees such as cloud images.
+//! to them), pass 2 copies the indices and deletes what upstream dropped.
+//! rsync writes in place, so after it the upstream's Release files are
+//! read again (they must be those received) and the tree is checked:
+//! each dist's Release (its signature, with a keyring), the index files
+//! against it, the pool files received against the indices. While they
+//! changed meanwhile, or a check fails, pass 2 runs again, at most
+//! [`RERUNS`] times. Then, with a trace set,
+//! `project/trace/<host>` and `_hierarchy` are written ([`crate::trace`]).
+//! `tree` mode is one pass with deletes, for plain trees such as cloud
+//! images.
 
-use std::io::{BufRead, BufReader, Read};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pkgpod_base::addr::RsyncAddr;
+use pkgpod_deb::verify::Keyring;
 use pkgpod_net::RsyncTarget;
 use serde::Serialize;
 
 use crate::Error;
+use crate::cache::HashCache;
+use crate::fetch::sha256_file;
+use crate::http::MirrorFs;
+use crate::release::{
+    ReleaseError, VARIANTS, checked_release, decompress, packages_files, parseable, sources_files,
+};
+use crate::trace::{self, Trace};
+
+/// How many times pass 2 runs again while the checks after it fail.
+pub const RERUNS: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -50,8 +70,12 @@ pub struct RsyncMirror {
     /// Bandwidth limit in KiB/s (`--bwlimit`).
     pub bwlimit: Option<u32>,
     pub excludes: Vec<String>,
-    /// Writes `project/trace/<host>` after an `apt` sync.
-    pub trace_host: Option<String>,
+    /// Writes `project/trace/<host>` and `_hierarchy` after an `apt`
+    /// sync that went well.
+    pub trace: Option<Trace>,
+    /// The upstream's keys: an `apt` sync checks each dist's Release
+    /// signature against them (None: not checked).
+    pub keyring: Option<Keyring>,
     /// The source the log and the report name, in place of the address
     /// rsync is run against and the directory it writes (None: those).
     /// What rsync says of that address is said of the source's host:
@@ -75,7 +99,8 @@ impl RsyncMirror {
             io_timeout: 900,
             bwlimit: None,
             excludes: vec![],
-            trace_host: None,
+            trace: None,
+            keyring: None,
             shown: None,
         }
     }
@@ -102,16 +127,14 @@ impl RsyncMirror {
             .replace(&ip.to_string(), &name)
     }
 
-    /// Checks the trace host. The source is a daemon's by its type: no
-    /// `host:path` that would run a remote shell, no leading `-` that
+    /// Checks the trace's hosts. The source is a daemon's by its type:
+    /// no `host:path` that would run a remote shell, no leading `-` that
     /// would be an option.
     pub fn validate(&self) -> Result<(), Error> {
-        if let Some(h) = &self.trace_host
-            && (h.is_empty() || h.contains('/') || h.starts_with('.'))
-        {
-            return Err(Error::Config(format!("invalid trace host {h:?}")));
+        match &self.trace {
+            Some(t) => t.validate(),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -125,6 +148,10 @@ pub struct Pass {
     /// rsync's first error lines, which say why it failed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    /// The files it received (relative to the tree), as rsync itemized
+    /// them.
+    #[serde(skip)]
+    pub received: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -136,10 +163,21 @@ pub struct RsyncReport {
     /// rsync stopped deleting at max_delete.
     pub brake: bool,
     pub warnings: Vec<String>,
+    /// How many times pass 2 ran again after the checks.
+    pub reruns: u32,
+    /// What the last checks found wrong (none: the tree is checked).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    /// The upstream's archive serial, as its trace gave it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
 }
 
 pub struct Ctx<'a> {
     pub dest: &'a Path,
+    /// Private state (the hash cache, a scratch directory), outside the
+    /// served tree; None: no cache, scratch in the tree, hidden.
+    pub state: Option<&'a Path>,
     pub cancel: &'a AtomicBool,
     pub log: &'a (dyn Fn(&str) + Sync),
 }
@@ -180,12 +218,13 @@ fn exit_meaning(code: i32) -> &'static str {
 }
 
 /// Mirrors `m` into `ctx.dest`. `Err` for configuration problems and
-/// interruption; a failed rsync run is reported.
+/// interruption; a failed rsync run, or checks that fail, are reported.
 pub fn sync(m: &RsyncMirror, ctx: &Ctx) -> Result<RsyncReport, Error> {
     m.validate()?;
+    let started = time::OffsetDateTime::now_utc();
     std::fs::create_dir_all(ctx.dest)?;
     // The run's flush goes through a handle opened before rsync writes.
-    let disk = crate::http::MirrorFs::open(ctx.dest)?;
+    let disk = MirrorFs::open(ctx.dest)?;
     remove_update_markers(ctx.dest, ctx.log);
     let mut report = RsyncReport::default();
     let temp: Vec<String> = TEMP_EXCLUDES
@@ -218,87 +257,524 @@ pub fn sync(m: &RsyncMirror, ctx: &Ctx) -> Result<RsyncReport, Error> {
             }
             first.extend(excludes.iter().map(|e| format!("--exclude={e}")));
             let mut second = temp.clone();
-            if let Some(h) = &m.trace_host {
-                second.push(format!("--exclude=project/trace/{h}"));
+            if let Some(t) = &m.trace {
+                // This mirror's own: neither replaced nor deleted.
+                second.push(format!("--exclude=/{}/{}", trace::DIR, t.host));
+                second.push(format!("--exclude=/{}/{}", trace::DIR, trace::HIERARCHY));
             }
             vec![("payloads", first, false), ("indexes", second, m.delete)]
         }
     };
-    for (stage, extra, delete) in passes {
-        (ctx.log)(&match &m.shown {
-            Some(s) => format!("rsync {stage}: {s}"),
-            None => format!("rsync {stage}: {} -> {}", m.source(), ctx.dest.display()),
-        });
-        let pass = run_pass(m, ctx, stage, &extra, delete)?;
-        let code = pass.exit_code;
-        report.passes.push(pass);
-        // Pool files on disk before the indices that name them arrive.
-        if matches!(code, 0 | 24) && stage == "payloads" {
-            disk.flush()?;
-        }
-        match code {
-            0 => {}
-            24 => report.warnings.push(format!(
-                "{stage}: some source files vanished during the transfer"
-            )),
-            25 => {
-                report.brake = true;
-                report.error = Some(format!(
-                    "{stage}: rsync stopped deleting at max_delete ({}); the tree may hold files upstream dropped",
-                    m.max_delete
-                ));
-                return Ok(report);
-            }
-            c => {
-                // The cause is in rsync's first error line ("rsync exited
-                // 23" alone does not say which file, or why).
-                let why = report
-                    .passes
-                    .last()
-                    .and_then(|p| p.errors.first())
-                    .map(|e| format!(": {e}"))
-                    .unwrap_or_default();
-                report.error = Some(format!(
-                    "{stage}: rsync exited {c} ({}){why}",
-                    exit_meaning(c)
-                ));
-                return Ok(report);
-            }
+    for (stage, extra, delete) in &passes {
+        if !pass(m, ctx, &disk, stage, extra, *delete, &mut report)? {
+            return Ok(report);
         }
     }
-    if m.mode == Mode::Apt
-        && let Some(h) = &m.trace_host
-    {
-        let trace = ctx.dest.join("project/trace").join(h);
-        let now = time::OffsetDateTime::now_utc();
-        let fmt = time::macros::format_description!(
-            "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]"
-        );
-        // A new file renamed into place: never rewrite the old inode (it
-        // may be shared, e.g. a hard link of another tree) and never leave
-        // a half-written trace.
-        let at = |e: std::io::Error| {
-            Error::Io(std::io::Error::new(
-                e.kind(),
-                format!("{}: {e}", trace.display()),
-            ))
+    if m.mode == Mode::Apt {
+        let mut cache = ctx.state.map(HashCache::load);
+        let (_, again, delete) = &passes[1];
+        let checked = checked(m, ctx, &disk, cache.as_mut(), again, *delete, &mut report);
+        // What the cache learnt is kept, whatever the checks said.
+        let saved = cache.as_mut().map_or(Ok(()), |c| {
+            c.retain(|rel| ctx.dest.join(rel).is_file());
+            c.save(&disk)
+        });
+        let upstream_hierarchy = match checked? {
+            Checked::Failed => return Ok(report),
+            Checked::Ok(h) => h,
         };
-        std::fs::create_dir_all(trace.parent().expect("has parent")).map_err(at)?;
-        let tmp = trace.with_file_name(format!(".{h}.pkgpod-tmp-{}", std::process::id()));
-        std::fs::write(&tmp, format!("{}\n", now.format(fmt).expect("formats")))
-            .and_then(|()| {
-                std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o644))
-            })
-            .and_then(|()| std::fs::rename(&tmp, &trace))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                at(e)
-            })?;
+        saved?;
+        if let Some(t) = &m.trace {
+            report.serial = trace::tree_serial(ctx.dest, &t.upstream);
+            t.write(
+                ctx.dest,
+                started,
+                report.serial.as_deref(),
+                upstream_hierarchy.as_deref(),
+            )?;
+        }
     }
     remove_partials(ctx.dest, ctx.log);
     remove_update_markers(ctx.dest, ctx.log);
     report.ok = true;
     Ok(report)
+}
+
+/// Runs one pass of rsync into the tree and records it in `report`;
+/// `Ok(false)` when it failed (the report says why).
+fn pass(
+    m: &RsyncMirror,
+    ctx: &Ctx,
+    disk: &MirrorFs,
+    stage: &str,
+    extra: &[String],
+    delete: bool,
+    report: &mut RsyncReport,
+) -> Result<bool, Error> {
+    (ctx.log)(&match &m.shown {
+        Some(s) => format!("rsync {stage}: {s}"),
+        None => format!("rsync {stage}: {} -> {}", m.source(), ctx.dest.display()),
+    });
+    let pass = run_pass(m, ctx, stage, extra, delete, ctx.dest, None)?;
+    let code = pass.exit_code;
+    report.passes.push(pass);
+    // Pool files on disk before the indices that name them arrive.
+    if matches!(code, 0 | 24) && stage == "payloads" {
+        disk.flush()?;
+    }
+    match code {
+        0 => {}
+        24 => report.warnings.push(format!(
+            "{stage}: some source files vanished during the transfer"
+        )),
+        25 => {
+            report.brake = true;
+            report.error = Some(format!(
+                "{stage}: rsync stopped deleting at max_delete ({}); the tree may hold files upstream dropped",
+                m.max_delete
+            ));
+            return Ok(false);
+        }
+        c => {
+            // The cause is in rsync's first error line ("rsync exited
+            // 23" alone does not say which file, or why).
+            let why = report
+                .passes
+                .last()
+                .and_then(|p| p.errors.first())
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
+            report.error = Some(format!(
+                "{stage}: rsync exited {c} ({}){why}",
+                exit_meaning(c)
+            ));
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// What the checks after an apt sync's passes came to.
+enum Checked {
+    /// The tree is checked; the upstream's hierarchy, as read again
+    /// with its Release files (with a trace set).
+    Ok(Option<String>),
+    /// They failed, after the reruns: the report says why.
+    Failed,
+}
+
+/// Reads the upstream's Release files again after an apt tree's passes
+/// ([`read_again`]) and checks the tree ([`check_tree`]); while those
+/// changed meanwhile or a check fails, runs pass 2 (`again`) once more,
+/// at most [`RERUNS`] times.
+fn checked(
+    m: &RsyncMirror,
+    ctx: &Ctx,
+    disk: &MirrorFs,
+    mut cache: Option<&mut HashCache>,
+    again: &[String],
+    delete: bool,
+    report: &mut RsyncReport,
+) -> Result<Checked, Error> {
+    // Pool files found good in this run, as they were then: not read
+    // again by a rerun's checks while unchanged.
+    let mut verified: Verified = HashMap::new();
+    for rerun in 0..=RERUNS {
+        if rerun > 0 {
+            report.reruns = rerun;
+            if !pass(m, ctx, disk, "indexes", again, delete, report)? {
+                return Ok(Checked::Failed);
+            }
+        }
+        let received: HashSet<&str> = report
+            .passes
+            .iter()
+            .flat_map(|p| p.received.iter().map(String::as_str))
+            .collect();
+        // First, while it is quick to: checking a large tree may take
+        // long, and an upstream that moved on meanwhile is no fault of
+        // the tree.
+        let again = read_again(m, ctx, &release_files(ctx.dest))?;
+        let mut problems: Vec<String> = again.error.into_iter().collect();
+        let mut stale = Vec::new();
+        for f in again.changed {
+            problems.push(format!("{f} changed upstream during the sync"));
+            stale.push(f);
+        }
+        if problems.is_empty() {
+            (ctx.log)("checking the Release files, the indexes and the pool files received");
+            let found = check_tree(m, ctx, &received, cache.as_deref_mut(), &mut verified)?;
+            (problems, stale) = (found.problems, found.stale);
+        }
+        if problems.is_empty() {
+            (ctx.log)("checked: the tree is what its Release files list");
+            report.checks.clear();
+            return Ok(Checked::Ok(again.hierarchy));
+        }
+        for p in problems.iter().take(10) {
+            (ctx.log)(&format!("check: {p}"));
+        }
+        if problems.len() > 10 {
+            (ctx.log)(&format!("check: and {} more", problems.len() - 10));
+        }
+        let first = problems[0].clone();
+        report.checks = problems;
+        // Received again by the rerun, or by the next sync after one
+        // that failed (they are in no later run's files received).
+        mark_stale(ctx, &stale);
+        if rerun == RERUNS {
+            report.error = Some(format!(
+                "the checks after the sync failed, and again after the index pass ran {RERUNS} more times: {first}"
+            ));
+            (ctx.log)("no trace written: the tree is not what its Release files list");
+            return Ok(Checked::Failed);
+        }
+        (ctx.log)(&format!(
+            "running the index pass again ({} of {RERUNS}): {first}",
+            rerun + 1
+        ));
+    }
+    unreachable!("the last rerun returns")
+}
+
+/// Marks the files `stale` (relative to the tree) as rsync's quick check
+/// takes for changed (their time set to 1970), so that the next pass
+/// receives them again even where size and time are the upstream's,
+/// and checks them; they stay in place and served until then.
+fn mark_stale(ctx: &Ctx, stale: &[String]) {
+    let marked = stale
+        .iter()
+        .filter(|p| {
+            std::fs::File::options()
+                .write(true)
+                .open(ctx.dest.join(p))
+                .and_then(|f| f.set_modified(std::time::UNIX_EPOCH))
+                .is_ok()
+        })
+        .count();
+    if marked > 0 {
+        (ctx.log)(&format!("{marked} file(s) to be received again"));
+    }
+}
+
+/// The dists under `dists/`: each directory with an InRelease or a
+/// Release (not looked into further: its components' Release files
+/// are under it), found up to three levels down; links are not followed
+/// (one names a dist found where it points).
+fn find_dists(dists: &Path) -> Vec<String> {
+    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.')
+                || name == "by-hash"
+                || !e.file_type().is_ok_and(|t| t.is_dir())
+            {
+                continue;
+            }
+            let r = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let p = e.path();
+            if p.join("InRelease").is_file() || p.join("Release").is_file() {
+                out.push(r);
+            } else if depth > 0 {
+                walk(&p, &r, depth - 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dists, "", 2, &mut out);
+    out.sort();
+    out
+}
+
+/// Pool files found good in a run: their size and time then.
+type Verified = HashMap<String, (u64, Option<std::time::SystemTime>)>;
+
+/// The Release files of the dists in the tree `dest`.
+fn release_files(dest: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in find_dists(&dest.join("dists")) {
+        for name in ["InRelease", "Release", "Release.gpg"] {
+            let at = format!("dists/{d}/{name}");
+            if dest.join(&at).is_file() {
+                out.push(at);
+            }
+        }
+    }
+    out
+}
+
+/// What [`check_tree`] found.
+struct Found {
+    /// What is wrong.
+    problems: Vec<String>,
+    /// The files that are not what was listed (to receive again).
+    stale: Vec<String>,
+}
+
+/// Checks an apt tree as rsync left it: each dist's Release files (the
+/// signature against the keyring, when there is one; InRelease and
+/// Release alike), every index file there that its Release lists, and
+/// the files `received` in this run that its package lists name.
+fn check_tree(
+    m: &RsyncMirror,
+    ctx: &Ctx,
+    received: &HashSet<&str>,
+    cache: Option<&mut HashCache>,
+    verified: &mut Verified,
+) -> Result<Found, Error> {
+    let cache = Mutex::new(cache);
+    let verified = Mutex::new(verified);
+    // A pool file received: read but where it was found good in this run
+    // and is unchanged since (the cache does not keep pool files: an
+    // rsync mirror's would hold its whole tree).
+    let pooled = |rel: &str, size: u64, sha256: &str| -> Result<bool, Error> {
+        let full = ctx.dest.join(rel);
+        let Ok(meta) = std::fs::metadata(&full) else {
+            return Ok(false);
+        };
+        let stamp = (meta.len(), meta.modified().ok());
+        if meta.len() != size {
+            return Ok(false);
+        }
+        if verified.lock().unwrap().get(rel) == Some(&stamp) {
+            return Ok(true);
+        }
+        let ok = sha256_file(&full, ctx.cancel)? == sha256;
+        if ok {
+            verified.lock().unwrap().insert(rel.to_string(), stamp);
+        }
+        Ok(ok)
+    };
+    // Known unchanged by the cache, else read (and then known).
+    let hashed = |rel: &str, size: u64, sha256: &str| -> Result<bool, Error> {
+        let full = ctx.dest.join(rel);
+        if std::fs::metadata(&full).map(|x| x.len()).ok() != Some(size) {
+            return Ok(false);
+        }
+        let known = cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|c| c.get(rel, &full).map(String::from));
+        if known.as_deref() == Some(sha256) {
+            return Ok(true);
+        }
+        let h = sha256_file(&full, ctx.cancel)?;
+        if let Some(c) = cache.lock().unwrap().as_mut() {
+            c.put(rel, &full, &h);
+        }
+        Ok(h == sha256)
+    };
+    let mut problems = Vec::new();
+    let mut stale = Vec::new();
+    // Package lists checked: (path in the tree, its variant, Sources).
+    let mut lists: Vec<(String, &str, bool)> = Vec::new();
+    for d in find_dists(&ctx.dest.join("dists")) {
+        let dir = ctx.dest.join("dists").join(&d);
+        let mut files: [Option<Vec<u8>>; 3] = Default::default();
+        let names = ["InRelease", "Release", "Release.gpg"];
+        for (i, name) in names.iter().enumerate() {
+            match std::fs::read(dir.join(name)) {
+                Ok(b) => files[i] = Some(b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let [ir, r, gpg] = &files;
+        let rel = match checked_release(
+            m.keyring.as_ref(),
+            ir.as_deref(),
+            r.as_deref(),
+            gpg.as_deref(),
+        ) {
+            Ok(rel) => rel,
+            Err(ReleaseError::Changed(why) | ReleaseError::Bad(why)) => {
+                problems.push(format!("dists/{d}: {why}"));
+                let there = names.iter().zip(&files).filter(|(_, f)| f.is_some());
+                stale.extend(there.map(|(n, _)| format!("dists/{d}/{n}")));
+                continue;
+            }
+        };
+        // (directory, base name) -> the variants checked.
+        let mut groups: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+        for (path, entry) in &rel.files {
+            let at = format!("dists/{d}/{path}");
+            // A file listed but not shipped (an uncompressed variant).
+            if !ctx.dest.join(&at).is_file() {
+                continue;
+            }
+            // By its SHA512 too where the Release lists one (not cached).
+            let ok = match entry.sha512 {
+                None => hashed(&at, entry.size, &entry.sha256)?,
+                Some(_) => entry.matches_file(&ctx.dest.join(&at), ctx.cancel)?,
+            };
+            if !ok {
+                problems.push(format!("{at} is not what its Release lists"));
+                stale.push(at);
+                continue;
+            }
+            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+            for base in ["Packages", "Sources"] {
+                if let Some(ext) = name
+                    .strip_prefix(base)
+                    .and_then(|r| r.strip_prefix('.').or(r.is_empty().then_some("")))
+                    .filter(|e| parseable(e))
+                {
+                    groups.entry((dir, base)).or_default().push(ext);
+                }
+            }
+        }
+        for ((dir, base), exts) in groups {
+            let ext = VARIANTS
+                .iter()
+                .find(|v| exts.contains(v))
+                .expect("a parseable variant");
+            let name = if ext.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}.{ext}")
+            };
+            let at = if dir.is_empty() {
+                format!("dists/{d}/{name}")
+            } else {
+                format!("dists/{d}/{dir}/{name}")
+            };
+            lists.push((at, ext, base == "Sources"));
+        }
+    }
+    // The pool files received, as the checked package lists name them
+    // (others, which none names, are not checked).
+    let pool: HashSet<&str> = received
+        .iter()
+        .copied()
+        .filter(|p| !p.starts_with("dists/"))
+        .collect();
+    if pool.is_empty() {
+        return Ok(Found { problems, stale });
+    }
+    let mut want: HashMap<String, (u64, String)> = HashMap::new();
+    for (at, ext, sources) in &lists {
+        let data = std::fs::read(ctx.dest.join(at))?;
+        let listed = decompress(ext, &data).and_then(|t| {
+            if *sources {
+                sources_files(&t)
+            } else {
+                packages_files(&t)
+            }
+        });
+        let listed = match listed {
+            Ok(l) => l,
+            Err(e) => {
+                problems.push(format!("{at}: {e}"));
+                continue;
+            }
+        };
+        for f in listed
+            .into_iter()
+            .filter(|f| pool.contains(f.path.as_str()))
+        {
+            let this = (f.size, f.sha256);
+            match want.get(&f.path) {
+                Some(w) if *w != this => {
+                    problems.push(format!("{} is listed with other content in {at}", f.path))
+                }
+                Some(_) => {}
+                None => {
+                    want.insert(f.path, this);
+                }
+            }
+        }
+    }
+    let items: Vec<(&String, &(u64, String))> = want.iter().collect();
+    let results = crate::http::par_map(&items, 4, |(p, (size, sha256))| {
+        pooled(p, *size, sha256).map(|ok| (!ok).then_some(*p))
+    });
+    let mut bad = Vec::new();
+    for r in results {
+        if let Some(p) = r? {
+            bad.push(p.clone());
+        }
+    }
+    bad.sort();
+    problems.extend(
+        bad.iter()
+            .map(|p| format!("{p} is not what its index lists")),
+    );
+    stale.extend(bad);
+    Ok(Found { problems, stale })
+}
+
+/// What [`read_again`] found.
+#[derive(Default)]
+struct Again {
+    /// The Release files that differ upstream now, or are gone there.
+    changed: Vec<String>,
+    /// The upstream's hierarchy (with a trace).
+    hierarchy: Option<String>,
+    /// Why they could not be read again.
+    error: Option<String>,
+}
+
+/// Reads the dists' Release files (`files`) from the upstream again
+/// into a scratch directory, with its `_hierarchy` when there is a
+/// trace.
+fn read_again(m: &RsyncMirror, ctx: &Ctx, files: &[String]) -> Result<Again, Error> {
+    let hierarchy = format!("{}/{}", trace::DIR, trace::HIERARCHY);
+    let mut asked: Vec<&str> = files.iter().map(String::as_str).collect();
+    if m.trace.is_some() {
+        asked.push(&hierarchy);
+    }
+    if asked.is_empty() {
+        return Ok(Again::default());
+    }
+    let scratch = ctx
+        .state
+        .unwrap_or(ctx.dest)
+        .join(format!(".pkgpod-tmp-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch)?;
+    (ctx.log)("rsync again: the upstream's Release files");
+    let list: String = asked.iter().map(|p| format!("{p}\n")).collect();
+    let pass = run_pass(
+        m,
+        ctx,
+        "again",
+        &["--files-from=-".to_string()],
+        false,
+        &scratch,
+        Some(list),
+    );
+    let read = |p: &str| std::fs::read(scratch.join(p)).ok();
+    let out = pass.map(|pass| match pass.exit_code {
+        // 23: one asked for is not there (a hierarchy, often).
+        0 | 23 | 24 => Again {
+            changed: files
+                .iter()
+                .filter(|f| read(f) != std::fs::read(ctx.dest.join(f)).ok())
+                .cloned()
+                .collect(),
+            hierarchy: read(&hierarchy)
+                .and_then(|b| String::from_utf8(b).ok())
+                .filter(|_| m.trace.is_some()),
+            error: None,
+        },
+        c => Again {
+            error: Some(format!(
+                "the upstream's Release files could not be read again: rsync exited {c} ({})",
+                exit_meaning(c)
+            )),
+            ..Default::default()
+        },
+    });
+    let _ = std::fs::remove_dir_all(&scratch);
+    out
 }
 
 /// Removes rsync's partial-dirs under `dest` after a run that completed.
@@ -345,12 +821,16 @@ fn remove_update_markers(dest: &Path, log: &(dyn Fn(&str) + Sync)) {
     }
 }
 
+/// Runs rsync from the source into `to` (the tree, or a scratch
+/// directory), with `input` on its standard input (`--files-from=-`).
 fn run_pass(
     m: &RsyncMirror,
     ctx: &Ctx,
     stage: &str,
     extra: &[String],
     delete: bool,
+    to: &Path,
+    input: Option<String>,
 ) -> Result<Pass, Error> {
     // The environment is PATH alone: no RSYNC_PROXY, RSYNC_CONNECT_PROG
     // or RSYNC_RSH takes it elsewhere than its source, no RSYNC_PASSWORD
@@ -398,8 +878,12 @@ fn run_pass(
     }
     cmd.args(extra)
         .arg(m.source())
-        .arg(format!("{}/", ctx.dest.display()))
-        .stdin(Stdio::null())
+        .arg(format!("{}/", to.display()))
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Its own process group: rsync forks a receiver that holds the pipes
@@ -411,18 +895,31 @@ fn run_pass(
     // A huge sync should be the first thing the OOM killer takes, not the
     // server (best effort; raising the score needs no privilege).
     let _ = std::fs::write(format!("/proc/{}/oom_score_adj", child.id()), "500");
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        // A few lines: written whole before rsync reads its output.
+        let _ = stdin.write_all(text.as_bytes());
+    }
 
     let mut pass = Pass {
         stage: stage.into(),
         ..Default::default()
     };
-    let stats = std::sync::Mutex::new(Vec::<String>::new());
-    let errors = std::sync::Mutex::new(Vec::<String>::new());
+    let stats = Mutex::new(Vec::<String>::new());
+    let errors = Mutex::new(Vec::<String>::new());
+    let received = Mutex::new(Vec::<String>::new());
     let code = std::thread::scope(|s| -> Result<i32, Error> {
         let pump = |r: Box<dyn Read + Send>, err: bool| {
-            let (stats, errors) = (&stats, &errors);
+            let (stats, errors, received) = (&stats, &errors, &received);
             s.spawn(move || {
                 for line in BufReader::new(r).lines().map_while(Result::ok) {
+                    // A file received: ">f" and nine more flags, a space,
+                    // its path.
+                    if !err
+                        && line.starts_with(">f")
+                        && let Some(path) = line.get(12..).filter(|_| line.get(11..12) == Some(" "))
+                    {
+                        received.lock().unwrap().push(path.to_string());
+                    }
                     let line = m.said(line);
                     if line.starts_with("Number of ")
                         || line.starts_with("Total transferred file size")
@@ -449,6 +946,7 @@ fn run_pass(
     })?;
     pass.exit_code = code;
     pass.errors = errors.into_inner().unwrap();
+    pass.received = received.into_inner().unwrap();
     for line in stats.into_inner().unwrap() {
         let num = |l: &str| -> u64 {
             // "Number of deleted files: 2 (reg: 1, dir: 1)"

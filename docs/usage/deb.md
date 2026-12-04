@@ -116,7 +116,7 @@ Mirror, besides `description`, `urls` and `visibility`:
 | `udebs` | Installer packages (udebs) | false | debian-installer packages too, with their indexes (http). |
 | `indexes` | Indexes | all | Index files kept (http): `all`, every file the Release lists for the components and architectures (translations, Contents, dep11, cnf, pdiffs, component Release files); `packages`, the package lists alone. |
 | `extras` | Extras | none | Further files the Release lists to keep beyond `indexes` (globs under `dists/<dist>/`, e.g. `Contents-*` of every architecture). |
-| `keyring` | Keyring | empty | The upstream's public key(s), armored; the Release signature is checked against them. Empty: not checked. |
+| `keyring` | Keyring | empty | The upstream's public key(s), armored; the Release signature is checked against them, over http before a dist switches, over rsync after the passes (a sync that fails the check fails). Empty: not checked. |
 | `resign` | Resign | false | Serve the Release files signed with our key instead of the upstream's (http sources with a keyring). |
 | `key` | Signing key | empty | Signing key when re-signing; empty: the server's default key. |
 | `schedule` | Schedule | empty | When to sync, as cron (`0 */6 * * *`); empty: only when asked. |
@@ -391,7 +391,11 @@ InRelease and Release differ in either, is refused. A Release older
 (by its `Date:`) than the one served is not taken unless `allow_older`
 is set, and a pool file upstream rebuilt under the same name is put in
 place only when its dist switches. The by-hash files of the Release a
-switch replaces are kept until the next one.
+switch replaces are kept until the next one. Once every dist switched,
+each one's InRelease (else Release) is read from the upstream again:
+where one changed while the sync ran, the sync runs again, at most
+twice, and a dist still changing then fails (served as the last run
+switched it).
 
 ```sh
 pkgpod repo create debian -k mirror \
@@ -406,10 +410,22 @@ tree is copied verbatim in two passes, as Debian mirrors do (pool files
 first, then the indexes, then deletions), with the `rsync` program on
 the server. What narrows an http mirror (`dists`, `components`,
 `architectures`, `sources`, `udebs`, `indexes`, `extras`) does not
-apply, nor do `keyring` and `resign`: the tree is not checked against a signature.
-`prune`, `max_delete` and `bwlimit` do. The first pass takes nothing
-under `dists/` but by-hash files: every other index there comes with
-the Release that names it.
+apply, nor does `resign`; `keyring`, `prune`, `max_delete` and
+`bwlimit` do. The first pass takes nothing under `dists/` but by-hash
+files: every other index there comes with the Release that names it.
+
+rsync writes into the served tree, so after the passes the upstream's
+Release files are read again (they must be those received) and the
+tree is checked: each dist's Release files (their signature with a
+`keyring`; InRelease and Release must list the same files), every
+index file there against its Release, and each pool file received in
+this sync against the package lists that name it. Where they changed
+meanwhile, or a check fails, the index pass runs again (the files that
+failed are received again), at most twice; still failing, the sync ends
+failed (its status and badge show it, a `job-failed` webhook goes) and
+no trace is written, and the tree is served as rsync left it. Index files the hash cache knows unchanged
+are not read again; pool files are read only when received (the first
+sync reads the whole tree).
 
 A `file:///` address of a directory on the server (kept as its path,
 `/srv/apt/`) is read as an http source is: it needs `dists`, and may be
@@ -423,6 +439,31 @@ copies a changed file over, and a source moved to another upstream may
 have other builds under the same names. A cache that kept the old file
 would fail apt's hash check. Only the indexes' by-hash names
 (`by-hash/<algorithm>/<hash>`) are kept for a year.
+
+### Traces
+
+A mirror with an address (`urls`) writes, after each sync that went
+well (and over rsync was checked), `project/trace/<host>` (the host of
+its first address) as ftpsync does, which mirror checkers and the
+mirrors that sync from this one read, and `project/trace/_hierarchy`:
+the upstream's hierarchy, then this mirror's line (`<trace> <mirror>
+<host> <upstream>`).
+
+```text
+Fri Dec  4 10:05:07 2026
+Date: Fri, 04 Dec 2026 10:05:07 +0000
+Date-Started: Fri, 04 Dec 2026 09:00:00 +0000
+Archive serial: 2026120401
+Creator: pkgpod 0.1.0
+Running on host: pkg.example.org
+Upstream-mirror: deb.example.org
+```
+
+`Archive serial` is the upstream's (from its `project/trace/master`,
+else its trace named after its host; left out when it has none) and is
+in the sync's report (`serial`); `Upstream-mirror` is the upstream's
+host name alone, as the trace is public. A sync that fails writes
+neither file: the trace dates the last sync that went well.
 
 ### Re-signing
 

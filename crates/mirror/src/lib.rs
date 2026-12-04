@@ -21,6 +21,7 @@ pub mod rpm;
 pub mod rsync;
 #[cfg(test)]
 pub(crate) mod testing;
+pub mod trace;
 
 use std::fs;
 use std::path::Path;

@@ -3371,3 +3371,100 @@ fn d6_actor_and_import_log_shown_to_logged_in_readers() {
     let part = console.text("/r/copy/jobs");
     assert!(part.contains(">admin<") && part.contains(summary), "{part}");
 }
+
+/// A deb mirror's trace: after a sync that went well, over http and
+/// over rsync, `project/trace/<its first address's host>` in ftpsync's
+/// fields (the upstream named by its host alone) and `_hierarchy` below
+/// the upstream's. An rsync mirror checks what it received (the
+/// signature against its keyring, the indexes, the pool files); one
+/// that keeps failing the check ends failed after the index pass ran
+/// again twice, and writes no trace.
+#[test]
+fn deb_mirror_trace_and_rsync_checks() {
+    if !have("dpkg-deb") || !have("gpg") || !have("rsync") {
+        return;
+    }
+    let s = Server::start();
+    key(&s, "main");
+    public_deb(&s, "up", "name=stable components=main");
+    upload_deb(&s, "up", "hello", "1.0", "amd64", "");
+    let (_, key) = get(&s.url("/up/key.asc"), None);
+    let keyring = format!("keyring={key}");
+    let spec = format!(
+        "src deb mirror source={} dists=stable urls=http://src.example.org/src/",
+        s.url("/up/")
+    );
+    s.add_repo_with(&spec, &[&keyring]);
+    s.pkgpod("sync src --wait");
+    let trees = s.dir.path().join("data/storages/main/trees");
+    let read = |p: &str| std::fs::read_to_string(trees.join(p)).unwrap_or_default();
+    let text = read("src/project/trace/src.example.org");
+    for line in [
+        "Running on host: src.example.org",
+        "Upstream-mirror: 127.0.0.1",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}: {text}");
+    }
+    let fields: Vec<&str> = text
+        .lines()
+        .skip(1)
+        .map(|l| l.split(':').next().unwrap())
+        .collect();
+    let want = [
+        "Date",
+        "Date-Started",
+        "Creator",
+        "Running on host",
+        "Upstream-mirror",
+    ];
+    assert_eq!(fields, want, "{text}");
+    let src_line = "src.example.org src.example.org src.example.org 127.0.0.1\n";
+    assert_eq!(read("src/project/trace/_hierarchy"), src_line);
+
+    // Over rsync, from a copy of that tree.
+    let up = s.dir.path().join("rsync-up");
+    std::fs::create_dir_all(&up).unwrap();
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(format!("{}/.", trees.join("src").display()))
+        .arg(&up)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let d = RsyncDaemon::start(&up);
+    let spec = format!(
+        "rs deb mirror source={} urls=http://rs.example.org/rs/",
+        d.url
+    );
+    s.add_repo_with(&spec, &[&keyring]);
+    s.pkgpod("sync rs --wait");
+    let text = read("rs/project/trace/rs.example.org");
+    assert!(text.contains("\nUpstream-mirror: 127.0.0.1\n"), "{text}");
+    let rs_line = "rs.example.org rs.example.org rs.example.org 127.0.0.1\n";
+    assert_eq!(
+        read("rs/project/trace/_hierarchy"),
+        format!("{src_line}{rs_line}")
+    );
+    let jobs = s.json(&["jobs", "rs"]);
+    assert_eq!(jobs[0]["report"]["reruns"], 0, "{jobs}");
+    let log = s.json(&["job", &jobs[0]["id"].to_string()])["log"].to_string();
+    assert!(
+        log.contains("checked: the tree is what its Release files list"),
+        "{log}"
+    );
+
+    // An index upstream that is not what its Release lists.
+    std::fs::remove_file(trees.join("rs/project/trace/rs.example.org")).unwrap();
+    let packages = up.join("dists/stable/main/binary-amd64/Packages.gz");
+    std::fs::remove_file(&packages).unwrap();
+    std::fs::write(&packages, "not the index").unwrap();
+    assert!(s.try_pkgpod("sync rs --wait").is_err());
+    let jobs = s.json(&["jobs", "rs"]);
+    assert_eq!(jobs[0]["state"], "failed", "{jobs}");
+    let summary = jobs[0]["summary"].as_str().unwrap();
+    let said = summary.contains("the index pass ran again 2 time(s)")
+        && summary.contains("Packages.gz is not what its Release lists");
+    assert!(said, "{summary}");
+    assert_eq!(jobs[0]["report"]["reruns"], 2, "{jobs}");
+    assert!(!trees.join("rs/project/trace/rs.example.org").exists());
+}

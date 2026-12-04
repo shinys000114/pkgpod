@@ -151,7 +151,7 @@ pub fn mirror_settings() -> Vec<Field> {
         ),
         Field::long(
             "keyring",
-            "The upstream's public key(s), armored; the Release signature is checked against them. Empty: not checked.",
+            "The upstream's public key(s), armored; the Release signature is checked against them, over http before a dist switches, over rsync after the passes (a sync that fails the check fails). Empty: not checked.",
         ),
         Field::bool(
             "resign",
@@ -1052,7 +1052,7 @@ impl Format for Deb {
         }
         if !http {
             return Err(Error::Invalid(
-                "resign needs an http(s) source or a directory on the server: an rsync tree is copied as it is, without its signature checked".into(),
+                "resign needs an http(s) source or a directory on the server: an rsync tree is served as rsync writes it, before its signature is checked".into(),
             ));
         }
         if settings["keyring"].as_str().unwrap_or("").trim().is_empty() {

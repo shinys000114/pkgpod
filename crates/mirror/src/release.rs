@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pkgpod_deb::control::{Paragraph, parse_paragraph, parse_paragraphs};
+use pkgpod_deb::verify::{Keyring, inrelease_text_unverified, verify_detached, verify_inrelease};
 use sha2::Digest as _;
 
 use crate::fetch::sha256_hex;
@@ -136,6 +137,64 @@ impl Release {
             .get("Acquire-By-Hash")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes"))
     }
+}
+
+/// Why a dist's Release files are not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseError {
+    /// InRelease and Release differ: an update in progress upstream.
+    Changed(String),
+    /// A signature that does not check, or a Release that cannot be
+    /// read.
+    Bad(String),
+}
+
+/// The Release of a dist from its files as the upstream serves them
+/// (each there or not): InRelease's when there is one, else Release.
+/// With a `keyring`, the one taken is checked against it (Release by
+/// Release.gpg), and Release by Release.gpg as well when both are
+/// there; both forms served must list the same files.
+pub fn checked_release(
+    keyring: Option<&Keyring>,
+    inrelease: Option<&[u8]>,
+    release: Option<&[u8]>,
+    gpg: Option<&[u8]>,
+) -> Result<Release, ReleaseError> {
+    let sig = |e: pkgpod_deb::Error| ReleaseError::Bad(e.to_string());
+    let utf8 = |r: &[u8]| {
+        String::from_utf8(r.to_vec()).map_err(|_| ReleaseError::Bad("Release is not UTF-8".into()))
+    };
+    let text = match (keyring, inrelease, release, gpg) {
+        (Some(k), Some(ir), _, _) => verify_inrelease(k, ir).map_err(sig)?,
+        (Some(k), None, Some(r), Some(g)) => {
+            verify_detached(k, r, g).map_err(sig)?;
+            utf8(r)?
+        }
+        (Some(_), _, _, _) => {
+            return Err(ReleaseError::Bad(
+                "neither InRelease nor Release + Release.gpg is available".into(),
+            ));
+        }
+        (None, _, Some(r), _) => utf8(r)?,
+        (None, Some(ir), None, _) => inrelease_text_unverified(ir).map_err(sig)?,
+        (None, None, None, _) => return Err(ReleaseError::Bad("no Release file".into())),
+    };
+    let rel = Release::parse(&text).map_err(|e| ReleaseError::Bad(e.to_string()))?;
+    // Both forms served: they must describe the same files (a mismatch is
+    // an update in progress upstream).
+    if let (Some(_), Some(r)) = (inrelease, release) {
+        if let (Some(k), Some(g)) = (keyring, gpg) {
+            verify_detached(k, r, g).map_err(sig)?;
+        }
+        let other = std::str::from_utf8(r)
+            .ok()
+            .and_then(|t| Release::parse(t).ok())
+            .ok_or_else(|| ReleaseError::Bad("Release cannot be read".into()))?;
+        if other.files != rel.files {
+            return Err(ReleaseError::Changed("InRelease and Release differ".into()));
+        }
+    }
+    Ok(rel)
 }
 
 fn sha512_hex(data: &[u8]) -> String {

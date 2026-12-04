@@ -82,7 +82,18 @@ Formats:
   Contents, dep11, cnf, pdiffs with the patches their Index lists,
   component Release files, the debian-installer ones with `udebs`);
   `indexes=packages` keeps the package lists alone. The usage guide
-  says how to run the Debian installer from a mirror.
+  says how to run the Debian installer from a mirror. An rsync mirror
+  is checked after its two passes (the signature against `keyring`,
+  which rsync mirrors now take; the index files against their Release;
+  the pool files received against the indexes) and the upstream's
+  Release files read again; while a check fails or they changed, the
+  index pass runs again, at most twice, and then the sync fails. An
+  HTTP mirror reads each InRelease again after the switch and runs
+  again (at most twice) when it changed. A mirror with an address
+  writes ftpsync's trace after a sync that went well:
+  `project/trace/<host>` (Date, Date-Started, the upstream's Archive
+  serial, Creator, Running on host, Upstream-mirror by its host name
+  alone) and `project/trace/_hierarchy`.
   A hosted repository with an address (`urls`) has `Snapshots:
   <first address>@@SNAPSHOTID@/` in its Release files, published again
   when its addresses change, for `apt update --snapshot` and deb822

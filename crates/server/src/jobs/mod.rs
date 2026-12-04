@@ -1198,6 +1198,37 @@ fn trace_host(r: &RepoInfo) -> Option<String> {
     })
 }
 
+/// What a Debian-style mirror's trace names: its host (as
+/// [`trace_host`] has it) and the upstream's host name alone (the trace
+/// is public: no path, port or user). None without an address.
+fn trace_of(r: &RepoInfo, source: &Address) -> Option<pkgpod_mirror::trace::Trace> {
+    let upstream = match source {
+        Address::Http(a) => a.host().to_string(),
+        Address::Rsync(a) => a.host().to_string(),
+        Address::Local(_) | Address::Registry(_) => "unknown".into(),
+    };
+    Some(pkgpod_mirror::trace::Trace {
+        host: trace_host(r)?,
+        upstream,
+    })
+}
+
+/// A deb mirror's upstream keys, as its `keyring` setting holds them
+/// (None, logged, when it is empty).
+fn keyring_of(
+    r: &RepoInfo,
+    log: &(dyn Fn(&str) + Sync),
+) -> std::result::Result<Option<pkgpod_deb::verify::Keyring>, String> {
+    let keyring = r.setting_str("keyring").trim();
+    if keyring.is_empty() {
+        log("no keyring: the upstream's signature is not checked");
+        return Ok(None);
+    }
+    pkgpod_deb::verify::Keyring::from_bytes(keyring.as_bytes())
+        .map(Some)
+        .map_err(|e| format!("keyring: {e}"))
+}
+
 fn int_of(r: &RepoInfo, k: &str, d: i64) -> i64 {
     r.settings.get(k).and_then(Value::as_i64).unwrap_or(d)
 }
@@ -1334,10 +1365,14 @@ fn source_of(r: &RepoInfo) -> std::result::Result<Address, String> {
 /// What an rsync run did, in a line.
 fn rsync_summary(rep: &pkgpod_mirror::rsync::RsyncReport) -> String {
     format!(
-        "{} file(s) transferred ({}), {} deleted{}",
+        "{} file(s) transferred ({}), {} deleted{}{}",
         rep.passes.iter().map(|p| p.files_transferred).sum::<u64>(),
         crate::serving::human(rep.passes.iter().map(|p| p.bytes_transferred).sum()),
         rep.passes.iter().map(|p| p.files_deleted).sum::<u64>(),
+        match rep.reruns {
+            0 => String::new(),
+            n => format!(", the index pass ran again {n} time(s)"),
+        },
         rep.error
             .as_deref()
             .map(|e| format!("; {e}"))
@@ -1380,7 +1415,12 @@ pub(crate) fn fetch_tree(
             m.max_delete = o.max_delete;
             m.bwlimit = o.bwlimit;
             m.excludes = o.excludes.clone();
-            let ctx = pkgpod_mirror::rsync::Ctx { dest, cancel, log };
+            let ctx = pkgpod_mirror::rsync::Ctx {
+                dest,
+                state: None,
+                cancel,
+                log,
+            };
             let rep = pkgpod_mirror::rsync::sync(&m, &ctx).map_err(interrupted)?;
             return Ok((rep.ok, rsync_summary(&rep), json!(rep)));
         }
@@ -1482,10 +1522,12 @@ fn sync(
             m.max_delete = int_of(r, "max_delete", 10_000).max(0) as usize;
             m.bwlimit = bwlimit;
             if r.format == "deb" {
-                m.trace_host = trace_host(r);
+                m.trace = trace_of(r, &source);
+                m.keyring = keyring_of(r, log)?;
             }
             let ctx = pkgpod_mirror::rsync::Ctx {
                 dest: &dest,
+                state: Some(&state),
                 cancel,
                 log,
             };
@@ -1619,15 +1661,8 @@ fn sync(
     m.parallel = int_of(r, "parallel", 8).clamp(1, 64) as usize;
     m.ignore_missing = list_of(r, "ignore_missing").into_iter().collect();
     m.allow_older = r.setting_bool("allow_older");
-    let keyring = r.setting_str("keyring").trim();
-    if !keyring.is_empty() {
-        m.keyring = Some(
-            pkgpod_deb::verify::Keyring::from_bytes(keyring.as_bytes())
-                .map_err(|e| format!("keyring: {e}"))?,
-        );
-    } else {
-        log("no keyring: the upstream's signature is not checked");
-    }
+    m.keyring = keyring_of(r, log)?;
+    m.trace = trace_of(r, &source);
     let rep = pkgpod_mirror::http::sync(&m, &ctx).map_err(interrupted)?;
     let mut s = format!(
         "{} file(s) downloaded ({}), {} deleted",
@@ -1643,6 +1678,12 @@ fn sync(
             "; {}: {}",
             d.dist,
             d.error.as_deref().unwrap_or("failed")
+        ));
+    }
+    if rep.reruns > 0 {
+        s.push_str(&format!(
+            "; ran again {} time(s): the upstream changed meanwhile",
+            rep.reruns
         ));
     }
     if !rep.missing_upstream.is_empty() {
@@ -2939,5 +2980,22 @@ mod tests {
             trace_host(&repo(json!(["not a url", "http://b.example/"]))).as_deref(),
             Some("b.example")
         );
+        // The upstream by its host name alone: no user, port or path.
+        let src = |t: &str| Address::parse(t, Use::MirrorSource { format: "deb" }).unwrap();
+        for (source, upstream) in [
+            (
+                "rsync://acme@Deb.Example.org:8873/debian/",
+                "deb.example.org",
+            ),
+            ("https://deb.example.org:8443/debian/", "deb.example.org"),
+            ("/srv/apt", "unknown"),
+        ] {
+            let t = trace_of(&r, &src(source)).unwrap();
+            assert_eq!(
+                (t.host.as_str(), t.upstream.as_str()),
+                ("mirror.example.org", upstream)
+            );
+        }
+        assert_eq!(trace_of(&repo(json!([])), &src("/srv/apt")), None);
     }
 }
