@@ -654,6 +654,14 @@ Operations:
   proxies' caching go on. The storage list gives each storage's
   `used`, `free` and `state`, and the console's overview one figure
   per filesystem (the data directory's too).
+- Read cache: a storage on slow disks may have one on a faster disk
+  (`pkgpod settings --storage-cache hdd=/var/cache/pkgpod:500`). Blobs
+  and mirrors' tree files read twice within 10 minutes (under 1 MiB, at
+  once) are copied there in the background and answered from there
+  alike; a blob only while it is in the store, so one lost from it is
+  still a 500. It stays under its size and leaves 5% of its disk free,
+  dropping the least recently used first, in an order of use that
+  outlives a restart. `/metrics` and doctor show each cache.
 - The last garbage collection (daily or `pkgpod gc`, not a dry run),
   the last scrub and the last check of the audit log are kept, failed
   or not: when, how long, `ok`, `problems` (a broken chain, files

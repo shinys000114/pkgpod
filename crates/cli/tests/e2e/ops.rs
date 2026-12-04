@@ -1569,7 +1569,8 @@ fn every_answer(s: &Server, paths: &[&str]) -> Vec<(String, Seen)> {
 /// way of asking; a mirror file a sync changes is never answered from
 /// the old copy; a copy gone is dropped and the storage answers; what
 /// the cache holds is read again as the server starts. Its counts are in
-/// /metrics, its state in doctor.
+/// /metrics, its state in doctor. A file gone from the storage is never
+/// answered from its copy.
 #[test]
 fn cache_answers_files_and_mirror_trees_alike_from_its_copies() {
     let mut s = Server::start();
@@ -1660,6 +1661,24 @@ fn cache_answers_files_and_mirror_trees_alike_from_its_copies() {
         said.starts_with(&want) && said.contains("100% of 1 reads"),
         "{said}"
     );
+
+    // A file gone from the storage is answered as without a cache: a
+    // mirror's 404, a blob lost from the store the 500 of a lost blob,
+    // its copy dropped.
+    std::fs::remove_file(hdd.join("trees/m/big.bin")).unwrap();
+    assert_eq!(get(&s.url("/m/big.bin"), None).0, 404);
+    assert_eq!(get(&s.url("/h/hello.txt"), None).0, 200);
+    until("hello.txt copied", || metric(&s, entries) == Some(held + 1));
+    let lost = tree_files(&hdd.join("store"))
+        .into_iter()
+        .find(|f| std::fs::read(&f.0).unwrap() == b"hello 1.0.0\n")
+        .expect("hello.txt's blob")
+        .0;
+    std::fs::remove_file(lost).unwrap();
+    for _ in 0..2 {
+        assert_eq!(get(&s.url("/h/hello.txt"), None).0, 500);
+    }
+    assert_eq!(metric(&s, entries), Some(held));
 }
 
 /// `storage_cache` is checked as it is set; a cache the server cannot

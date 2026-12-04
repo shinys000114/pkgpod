@@ -835,7 +835,10 @@ disk); the server makes `blobs/`, `tree/` and `tmp/` in it, closed to
 others (private repositories' files are copied there too). A storage
 named once, each its own directory. The server reads the setting and
 the storages again every 2 seconds: a cache named, changed or taken
-out is used, or not, from then on, without a restart.
+out is used, or not, from then on, without a restart. When the setting
+or the storages do not read (the database failing), each cache stays
+as it was, and the log says so once (`read cache: ... does not read`)
+and again when they read.
 
 What it copies:
 
@@ -864,14 +867,22 @@ the storage file's), ranges, `HEAD`, `If-None-Match`,
 `If-Modified-Since` and `If-Range`. A copy that does not open is
 dropped and the storage answers; one that fails while it is read is
 dropped (that answer is cut, as a storage's failing disk would cut
-it).
+it). A blob is answered from its copy only while its file is in the
+store (the server looks for it first): the copy of a blob lost from the
+store is dropped, and the read answered as without a cache, a 500 with
+`<path>: <file> is missing from the store` in the log, as soon as it
+is asked rather than at the next scrub. A mirror's file gone from its
+tree is a 404 as ever: its copy is known by the file's size and time.
 
 The cache stays under its size and leaves 5% of its filesystem free
 (besides its size: other files there may grow), dropping the least
 recently used copies first, before a copy and every 2 seconds. What it
 holds is kept in memory and read from the directory again as the
-server starts, the oldest file first: a read the cache answers writes
-nothing. Leftovers of copies a stop cut are removed then. A storage
+server starts, the least recently used first by the copies'
+modification times: a read the cache answers sets its copy's time to
+now, at most once an hour for each copy, and writes nothing else, so
+the order of use outlives a restart (to within an hour). Leftovers of
+copies a stop cut are removed then. A storage
 offline or removed has its cache not used (its copies stay); a cache
 taken out of the setting keeps its directory as it is: remove it by
 hand.

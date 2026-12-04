@@ -26,21 +26,26 @@
 //! from it alike (validators, ranges, conditional requests: a tree
 //! file's are the storage file's). A copy that does not open or read is
 //! dropped, and the read falls back to the storage when nothing of it
-//! was sent.
+//! was sent. A blob is answered from its copy only while its store file
+//! is there (a stat): the copy of one lost from the store is dropped
+//! and the read answered as the store does, as is a tree file's, whose
+//! key is the storage file's size and time.
 //!
 //! It stays under its size and leaves [`FREE_PERCENT`] of its
 //! filesystem free, dropping the least recently used first. What it
-//! holds and their order of use are kept in memory, read from the
-//! directory again as the server starts (by the files' times): a hit
-//! writes nothing.
+//! holds and their order of use are kept in memory, and read from the
+//! directory again as the server starts, by the files' modification
+//! times: a hit sets its copy's to now, at most once every [`STAMP`]
+//! for each (no other write), so the order of use outlives a restart.
 //!
 //! The directory must be there, the server's to write, on another
 //! filesystem than the storage's. The setting and the storages are read
 //! again every [`EVERY`] ([`watch`]): a storage offline or removed has
-//! its cache not used, its files left in place. Each storage's cache is
-//! listed process-wide while it is used, so whatever serves a file (a
-//! format's protocol, a group, a proxy, a mirror) finds it by the file's
-//! path ([`serve_file`], [`tree`]), nothing passed down.
+//! its cache not used, its files left in place; a setting or a storage
+//! list that does not read leaves every cache as it was. Each storage's
+//! cache is listed process-wide while it is used, so whatever serves a
+//! file (a format's protocol, a group, a proxy, a mirror) finds it by
+//! the file's path ([`serve_file`], [`tree`]), nothing passed down.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
@@ -89,6 +94,10 @@ const SEEN: usize = 1 << 16;
 
 /// How often the setting and the storages are read again.
 pub const EVERY: Duration = Duration::from_secs(2);
+
+/// A hit sets its copy's modification time at most this often: the
+/// last use the next start orders the copies by.
+pub const STAMP: Duration = Duration::from_secs(3600);
 
 /// What a copy reads and writes at once.
 const CHUNK: usize = 1 << 20;
@@ -192,16 +201,17 @@ pub fn check(items: &[&str]) -> Result<Option<String>> {
     Ok((!all.is_empty()).then(|| all.join(", ")))
 }
 
-/// `storage_cache` as stored.
-fn wanted(db: &Db) -> Vec<Want> {
-    settings::STORAGE_CACHE
-        .text(db)
+/// `storage_cache` as stored; an error when it does not read (which is
+/// not "no cache").
+fn wanted(db: &Db) -> Result<Vec<Want>> {
+    let stored = crate::auth::keys::get_setting(db, settings::STORAGE_CACHE.name)?;
+    Ok(stored
         .map(|t| {
             t.split(',')
                 .filter_map(|i| Want::parse(i.trim()).ok())
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// What a cached file is: a blob, or a tree file.
@@ -269,6 +279,9 @@ fn stat_of(m: &std::fs::Metadata) -> (u64, (i64, i64)) {
 struct Slot {
     size: u64,
     tick: u64,
+    /// Its last use as its copy's modification time says it (unix
+    /// seconds): set again by a hit [`STAMP`] after.
+    used: i64,
 }
 
 /// What a cache holds, by key, and in their order of use.
@@ -288,7 +301,9 @@ struct Index {
 }
 
 impl Index {
-    fn put(&mut self, k: Key, size: u64) {
+    /// `k`'s copy of `size` bytes, its modification time `used`, the
+    /// most recently used.
+    fn put(&mut self, k: Key, size: u64, used: i64) {
         self.forget(&k);
         self.tick += 1;
         self.lru.insert(self.tick, k);
@@ -297,19 +312,26 @@ impl Index {
             Slot {
                 size,
                 tick: self.tick,
+                used,
             },
         );
         self.bytes += size;
     }
 
-    /// `k`'s size, used now.
-    fn touch(&mut self, k: &Key) -> Option<u64> {
+    /// `k`'s size, used at `now` (unix seconds); and whether its copy's
+    /// time is to be set to now: [`STAMP`] after it was last set, or
+    /// set ahead of the clock.
+    fn touch(&mut self, k: &Key, now: i64) -> Option<(u64, bool)> {
         let s = self.slots.get_mut(k)?;
         self.lru.remove(&s.tick);
         self.tick += 1;
         s.tick = self.tick;
         self.lru.insert(self.tick, *k);
-        Some(s.size)
+        let stamp = now < s.used || now - s.used >= STAMP.as_secs() as i64;
+        if stamp {
+            s.used = now;
+        }
+        Some((s.size, stamp))
     }
 
     fn forget(&mut self, k: &Key) -> Option<u64> {
@@ -402,17 +424,30 @@ impl Area {
         self.want.dir.join(k.rel())
     }
 
-    /// `k`'s copy and its size, if it holds one; used now.
+    /// `k`'s copy and its size, if it holds one; used now, which its
+    /// copy's modification time keeps for the next start ([`STAMP`]).
     fn lookup(&self, k: &Key) -> Option<(PathBuf, u64)> {
-        let size = lock(&self.index).touch(k)?;
-        Some((self.path(k), size))
+        let (size, stamp) = lock(&self.index).touch(k, pkgpod_base::now())?;
+        let p = self.path(k);
+        if stamp {
+            // A copy gone is found as it is opened.
+            let _ =
+                std::fs::File::open(&p).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        }
+        Some((p, size))
+    }
+
+    /// Drops `k`'s copy, with nothing said.
+    fn drop_copy(&self, k: &Key) -> PathBuf {
+        lock(&self.index).forget(k);
+        let p = self.path(k);
+        let _ = std::fs::remove_file(&p);
+        p
     }
 
     /// Drops `k`: its copy failed. Told in the log once a minute at most.
     fn failed(&self, k: &Key) {
-        lock(&self.index).forget(k);
-        let p = self.path(k);
-        let _ = std::fs::remove_file(&p);
+        let p = self.drop_copy(k);
         let now = pkgpod_base::now() as u64;
         let last = self.said.load(Ordering::Relaxed);
         if now.saturating_sub(last) >= 60
@@ -550,7 +585,7 @@ impl Area {
             ix.reserved = ix.reserved.saturating_sub(job.size);
             match r {
                 Ok(()) => {
-                    ix.put(job.key, job.size);
+                    ix.put(job.key, job.size, pkgpod_base::now());
                     true
                 }
                 Err(e) => {
@@ -644,9 +679,10 @@ impl Area {
         r
     }
 
-    /// Reads what its directory holds into its index, the oldest first
-    /// by the files' times, after removing what copies left in `tmp/`;
-    /// then it is used.
+    /// Reads what its directory holds into its index, the least
+    /// recently used first by the files' modification times (a hit's,
+    /// [`STAMP`], else its copy's), after removing what copies left in
+    /// `tmp/`; then it is used.
     fn load(&self) {
         if let Ok(rd) = std::fs::read_dir(self.want.dir.join("tmp")) {
             for e in rd.flatten() {
@@ -686,8 +722,8 @@ impl Area {
         found.sort_by_key(|f| f.0);
         {
             let mut ix = lock(&self.index);
-            for (_, k, len) in found {
-                ix.put(k, len);
+            for ((secs, _), k, len) in found {
+                ix.put(k, len, secs);
             }
         }
         self.trim();
@@ -772,6 +808,12 @@ impl Read {
     /// The copy did not open or read: dropped.
     pub fn failed(&self) {
         self.area.failed(&self.key);
+    }
+
+    /// The copy is not to be used (its blob is not in the store any
+    /// more): dropped, with nothing said here.
+    fn dropped(&self) {
+        self.area.drop_copy(&self.key);
     }
 
     /// `n` bytes of the copy were read to answer.
@@ -887,10 +929,12 @@ fn counted(r: Response, read: Read) -> Response {
 }
 
 /// ServeFile's answer to `req` of blob file `file`: from its copy in
-/// its storage's cache when there is one (the same answer: the caller
-/// sets the validators and the type), else from the store; a copy that
-/// does not open is dropped and the store answers. A GET answered from
-/// the store may have the blob copied in ([`Read::answered`]).
+/// its storage's cache when there is one and the store file is there
+/// (the same answer: the caller sets the validators and the type), else
+/// from the store; a copy that does not open, or of a blob not in the
+/// store any more, is dropped and the store answers (the caller makes
+/// its 404 the 500 of a blob lost). A GET answered from the store may
+/// have the blob copied in ([`Read::answered`]).
 pub async fn serve_file(file: &Path, req: Request) -> Response {
     let read = matches!(*req.method(), Method::GET | Method::HEAD)
         .then(|| blob(file))
@@ -900,21 +944,28 @@ pub async fn serve_file(file: &Path, req: Request) -> Response {
     };
     let get = req.method() == Method::GET;
     let mut req = req;
-    if let Some(copy) = read.hit() {
-        let (parts, body) = req.into_parts();
-        let again = parts.clone();
-        let r = plain(copy, Request::from_parts(parts, body)).await;
-        let st = r.status();
-        if st != StatusCode::NOT_FOUND && !st.is_server_error() {
-            read.answered(get, st, true, None);
-            return if get && st.is_success() {
-                counted(r, read)
-            } else {
-                r
-            };
+    if let Some(copy) = read.hit().map(Path::to_path_buf) {
+        // A stat of the store's file, which its disk usually has in
+        // memory: else the copy would answer for a blob lost from the
+        // store, which only a scrub would see.
+        if tokio::fs::metadata(file).await.is_err() {
+            read.dropped();
+        } else {
+            let (parts, body) = req.into_parts();
+            let again = parts.clone();
+            let r = plain(&copy, Request::from_parts(parts, body)).await;
+            let st = r.status();
+            if st != StatusCode::NOT_FOUND && !st.is_server_error() {
+                read.answered(get, st, true, None);
+                return if get && st.is_success() {
+                    counted(r, read)
+                } else {
+                    r
+                };
+            }
+            read.failed();
+            req = Request::from_parts(again, Body::empty());
         }
-        read.failed();
-        req = Request::from_parts(again, Body::empty());
     }
     let r = plain(file, req).await;
     read.answered(get, r.status(), false, size_of(r.status(), r.headers()));
@@ -993,6 +1044,9 @@ pub struct ReadCache {
     counts: Mutex<BTreeMap<String, Arc<Counts>>>,
     /// Reads the filesystem a path is on: a test's own, else statvfs.
     reader: RwLock<Option<Reader>>,
+    /// The setting or the storages did not read when last asked (and
+    /// that was logged).
+    unread: AtomicBool,
 }
 
 impl ReadCache {
@@ -1017,16 +1071,28 @@ impl ReadCache {
     /// Reads `storage_cache` and the storages again: a cache new or
     /// changed is checked and its directory read (in the background), one
     /// no longer named, or whose storage changed or went offline, is not
-    /// used any more. Blocking.
+    /// used any more. When either does not read, every cache stays as it
+    /// was (logged once, until they read again). Blocking.
     pub fn configure(&self, app: &App) {
-        let storages = match app.engine.storage_list() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("read cache: the storages do not read: {e}");
-                return;
-            }
+        let read = match app.engine.storage_list() {
+            Ok(s) => wanted(&app.db)
+                .map(|w| (w, s))
+                .map_err(|e| format!("storage_cache does not read: {e}")),
+            Err(e) => Err(format!("the storages do not read: {e}")),
         };
-        self.apply(&wanted(&app.db), &storages, &app.engine);
+        match read {
+            Ok((wants, storages)) => {
+                if self.unread.swap(false, Ordering::Relaxed) {
+                    tracing::info!("read cache: the setting and the storages read again");
+                }
+                self.apply(&wants, &storages, &app.engine);
+            }
+            Err(why) => {
+                if !self.unread.swap(true, Ordering::Relaxed) {
+                    tracing::warn!("read cache: {why}; each cache is kept as it was");
+                }
+            }
+        }
     }
 
     fn apply(&self, wants: &[Want], storages: &[Storage], engine: &Arc<Engine>) {
@@ -1449,6 +1515,99 @@ mod tests {
         fn held(&self) -> usize {
             lock(&self.area().index).slots.len()
         }
+
+        /// Where the copy of blob `data` is (there or not), not used.
+        fn copy_of(&self, data: &[u8]) -> PathBuf {
+            let key = Key {
+                class: Class::Blob,
+                hash: Digest::of(data).0,
+            };
+            self.dir.join(key.rel())
+        }
+
+        /// The cache set up again, as the server starts: what its
+        /// directory holds read.
+        fn restart(&self) {
+            let none: Vec<Want> = Vec::new();
+            let storages = self.app.engine.storage_list().unwrap();
+            self.app
+                .read_cache
+                .apply(&none, &storages, &self.app.engine);
+            self.app.read_cache.configure(&self.app);
+            self.wait(|| self.area().ready.load(Ordering::Acquire));
+        }
+    }
+
+    /// `p`'s modification time set to `ago` before now.
+    fn set_mtime(p: &Path, ago: Duration) {
+        let at = std::time::SystemTime::now() - ago;
+        std::fs::File::open(p).unwrap().set_modified(at).unwrap();
+    }
+
+    fn mtime(p: &Path) -> std::time::SystemTime {
+        std::fs::metadata(p).unwrap().modified().unwrap()
+    }
+
+    /// The log lines of every level logged on this thread while
+    /// [`Logged::on`]'s guard lives, as `Warned` keeps warnings.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl Logged {
+        fn on(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt;
+            // Its subscriber kept for good, as Warned's is.
+            let _ = crate::serving::proxy::tests::Warned::default();
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        /// The lines that contain `part`.
+        fn of(&self, part: &str) -> Vec<(tracing::Level, String)> {
+            let all = self.0.lock().unwrap();
+            all.iter().filter(|l| l.1.contains(part)).cloned().collect()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+            }
+            let mut m = Message(String::new());
+            e.record(&mut m);
+            self.0.lock().unwrap().push((*e.metadata().level(), m.0));
+        }
+    }
+
+    /// The answer to `method` of `path`, blob file `file` of `data`, as
+    /// a hosted files repository's.
+    async fn ask(file: &Path, data: &[u8], method: Method, path: &str) -> Response {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let sha = Digest::of(data);
+        crate::serving::serve_blob(file, &sha, "hello.bin", None, true, req).await
+    }
+
+    /// `r`'s body read to its end: its bytes, and whether it ended in an
+    /// error.
+    async fn drain(r: Response) -> (Vec<u8>, bool) {
+        let mut body = r.into_body().into_data_stream();
+        let mut got = Vec::new();
+        while let Some(c) = body.next().await {
+            match c {
+                Ok(c) => got.extend_from_slice(&c),
+                Err(_) => return (got, true),
+            }
+        }
+        (got, false)
     }
 
     /// A small blob is copied in on its first read, a larger one on its
@@ -1667,6 +1826,124 @@ mod tests {
                 .iter()
                 .filter_map(Weak::upgrade)
                 .all(|a| !a.root.starts_with(d.path()))
+        );
+    }
+
+    /// A hit sets its copy's modification time, at most once an hour,
+    /// and the cache set up again orders its copies by those times: an
+    /// entry read after another one outlives it under eviction after a
+    /// restart, though it was copied in before it.
+    #[test]
+    fn cache_last_use_survives_a_restart() {
+        let f = fixture(1, 1 << 20);
+        let t = Instant::now();
+        let (a, b) = (b"hello 1.0.0", b"hello 2.0.0");
+        let (fa, fb) = (f.blob(a), f.blob(b));
+        f.miss(&fa, t);
+        f.miss(&fb, t);
+        let (ca, cb) = (f.copy_of(a), f.copy_of(b));
+        let hour = Duration::from_secs(3600);
+        set_mtime(&ca, 3 * hour);
+        set_mtime(&cb, 2 * hour);
+        f.restart();
+        // a, copied first, read last: its time is now.
+        assert!(blob(&fa).unwrap().hit().is_some());
+        let now = std::time::SystemTime::now();
+        assert!(mtime(&ca) > now - Duration::from_secs(60));
+        // Read again within the hour: nothing written.
+        set_mtime(&ca, Duration::from_secs(600));
+        let set = mtime(&ca);
+        assert!(blob(&fa).unwrap().hit().is_some());
+        assert_eq!(mtime(&ca), set);
+
+        f.restart();
+        f.area().cap.store(a.len() as u64, Ordering::Relaxed);
+        f.app.read_cache.trim();
+        assert_eq!(f.held(), 1);
+        assert!(ca.exists() && !cb.exists());
+        assert!(blob(&fa).unwrap().hit().is_some());
+        assert!(blob(&fb).unwrap().hit().is_none());
+    }
+
+    /// A blob whose store file is gone is not answered from its copy:
+    /// the copy is dropped, and the answer is the 500 of a blob lost
+    /// from the store, with its error line, as without a cache.
+    #[tokio::test]
+    async fn cache_blob_lost_from_the_store_answers_500() {
+        let f = fixture(1, 1 << 20);
+        let log = Logged::default();
+        let _on = log.on();
+        let data = b"hello 1.0.0";
+        let file = f.blob(data);
+        f.miss(&file, Instant::now());
+        assert_eq!(f.held(), 1);
+        let r = ask(&file, data, Method::GET, "/h/hello.bin").await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(drain(r).await, (data.to_vec(), false));
+        assert_eq!(f.app.read_cache.report()[0].hits, 1);
+
+        std::fs::remove_file(&file).unwrap();
+        for _ in 0..2 {
+            let r = ask(&file, data, Method::GET, "/h/hello.bin").await;
+            assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        assert_eq!(f.held(), 0);
+        assert!(!f.copy_of(data).exists());
+        let lost = format!("hello.bin: {} is missing from the store", file.display());
+        let lines = log.of(&lost);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|l| l.0 == tracing::Level::ERROR));
+        assert_eq!(log.of("read cache"), []);
+    }
+
+    /// A setting that does not read keeps every cache as it was (logged
+    /// once, and once that it reads again), not as "no cache".
+    #[test]
+    fn cache_setting_read_error_keeps_the_caches() {
+        let f = fixture(1, 1 << 20);
+        let log = Logged::default();
+        let _on = log.on();
+        let b = f.blob(b"hello 1.0.0");
+        f.miss(&b, Instant::now());
+        let before = f.area();
+        let rename = |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            f.app
+                .db
+                .write::<_, rusqlite::Error>(|tx| tx.execute_batch(&sql))
+                .unwrap();
+        };
+        rename("settings", "settings_away");
+        for _ in 0..3 {
+            f.app.read_cache.configure(&f.app);
+        }
+        assert!(Arc::ptr_eq(&before, &f.area()));
+        assert!(!before.retired.load(Ordering::Acquire));
+        assert!(blob(&b).unwrap().hit().is_some());
+        let said = log.of("read cache: ");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].0, tracing::Level::WARN);
+        assert!(
+            said[0]
+                .1
+                .starts_with("read cache: storage_cache does not read: ")
+                && said[0].1.ends_with("; each cache is kept as it was"),
+            "{}",
+            said[0].1
+        );
+
+        rename("settings_away", "settings");
+        f.app.read_cache.configure(&f.app);
+        f.app.read_cache.configure(&f.app);
+        assert!(Arc::ptr_eq(&before, &f.area()));
+        let said = log.of("read cache: ");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(
+            said[1],
+            (
+                tracing::Level::INFO,
+                "read cache: the setting and the storages read again".into()
+            )
         );
     }
 }

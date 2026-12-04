@@ -465,6 +465,39 @@ everyone may read (a private or internal repository, a group with a
 member that is not public, a request with credentials) is made
 `private` with `Vary: Authorization` (`serving::private`).
 
+### Read cache
+
+A storage may have a read cache on a faster disk (`ops/cache.rs`,
+setting `storage_cache`: `<storage>=<dir>:<GiB>`), between the files of
+the storage and whatever serves them: every blob answered goes through
+`cache::serve_file` (`serving::serve_tagged`, so every format's stored
+files, a proxy's kept ones and an OCI registry's blobs), and a mirror's
+tree file through `serve_mirror`'s file system (`cache::tree`). Each
+storage's cache in use is listed process-wide and found by the file's
+path, nothing passed down.
+
+A blob's copy is keyed by its sha256 (good for as long as anything
+names it); a tree file's by the storage's id, the file's real path,
+size and modification time to the nanosecond, so a sync that changes
+the file never has the old copy served. A blob is answered from its
+copy only while its store file is there (a stat): the copy of a blob
+lost from the store is dropped, and the answer is the store's (the 500
+of a lost blob). A tree file is looked up only after it is found and
+stat'ed in the tree.
+
+A file fills in on its second GET within ten minutes, at once when
+smaller than 1 MiB, never when larger than a tenth of the cache: the
+answer is the storage's, and the copy is made after it by two threads
+of their own (at most 256 waiting), into `tmp/`, checked (a blob by its
+sha256, a tree file by its size and time before and after), synced and
+renamed into place. The cache evicts the least recently used under its
+size and to leave 5% of its filesystem free. Its index (keys, sizes,
+order of use) is in memory; a hit sets its copy's modification time at
+most once an hour (`cache::STAMP`), and the index is rebuilt from the
+directory as the server starts, ordered by those times. The setting and
+the storages are read again every 2 seconds (`cache::watch`); one that
+does not read leaves each cache as it was.
+
 ## Mirrors
 
 A mirror (deb, rpm, arch, apk or files) follows an upstream: a sync
