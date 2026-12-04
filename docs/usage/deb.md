@@ -72,6 +72,7 @@ cleanup rules:
 | `sign` | Sign | true | Sign the Release files (InRelease, Release.gpg). |
 | `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. The server publishes the repository again in the last day of that (the last half of it for 1 day); a labelled version lapses (see [Clients](#clients)). |
 | `by_hash` | By-hash indexes | true | Index files can be fetched by hash (`Acquire-By-Hash`). |
+| `pool_layout` | Pool layout | name | Where the pool puts a package, chosen when the repository is made (a later change is refused): `name`, `pool/<component>/<prefix>/<source>/<file>` as Debian has it; `digest`, one directory further, named by the package's sha256 (a source package's by its `.dsc`'s), so a package rebuilt under the same name gets a new address, which no cache on the way holds with the old content. |
 
 Mirror, besides `description`, `urls` and `visibility`:
 
@@ -108,7 +109,11 @@ pkgpod repo create ppa -s urls=https://pkg.example.org/ppa/ -s origin=Team
 pkgpod op ppa dist-set name=noble components=main,contrib -y
 ```
 
-`-f deb` and `-k hosted` are the defaults of `repo create`.
+`-f deb` and `-k hosted` are the defaults of `repo create`. The pool
+layout is chosen there and kept: `-s pool_layout=digest` puts each
+package under its sha256 (see [Settings](#settings)); `repo set`
+refuses another layout later, as clients, caches and mirrors keep the
+addresses they were given.
 
 ## Dists and components
 

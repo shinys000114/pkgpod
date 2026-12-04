@@ -634,3 +634,66 @@ fn dist_set_keeps_the_architectures_of_what_the_dist_holds() {
     let rel = String::from_utf8(f.served("dists/noble/Release").unwrap()).unwrap();
     assert!(rel.contains("Architectures: amd64 all\n"), "{rel}");
 }
+
+/// A repository made with `pool_layout=digest` puts each package one
+/// directory further, named by its sha256; the layout stays the one a
+/// repository was first published with: a change fails at its publish
+/// (which the server takes back).
+#[test]
+fn deb_pool_layout_by_digest_chosen_once() {
+    let Some(f) = fx() else { return };
+    f.op("dist-set", json!({"name": "noble"})).unwrap();
+    let refused = |repo: &str, layout: &str| {
+        f.e.update_settings(repo, &json!({"pool_layout": layout}))
+            .unwrap();
+        let err = f.e.republish(repo, "t").unwrap_err();
+        let said = err.to_string();
+        assert!(
+            matches!(err, Error::Invalid(_)) && said.contains("pool_layout"),
+            "{said}"
+        );
+    };
+    refused("ppa", "digest");
+    assert!(
+        f.e.update_settings("ppa", &json!({"pool_layout": "x"}))
+            .is_err()
+    );
+
+    f.e.create_repo(
+        NewRepo {
+            name: "dig".into(),
+            format: "deb".into(),
+            kind: Kind::Hosted,
+            storage: None,
+            settings: json!({"pool_layout": "digest"}),
+        },
+        "t",
+    )
+    .unwrap();
+    f.e.op("dig", "dist-set", &json!({"name": "noble"}), "t", true)
+        .unwrap();
+    let hello = build_deb(f.dir.path(), "hello", "1.0-1", "amd64", "xz", "");
+    let r = f.e.repo("dig").unwrap();
+    let (sha256, size) = r.store().put_file(&hello).unwrap();
+    let up = Upload {
+        sha256,
+        size,
+        filename: None,
+    };
+    f.e.upload(&r, &up, &json!({}), "t").unwrap();
+    let served = |path: &str| {
+        let r = f.e.repo("dig").unwrap();
+        let v = f.e.current(&r).unwrap().unwrap();
+        match f.e.objects().resolve(&v.served(), path).unwrap() {
+            Some(Entry::Blob { sha256, .. }) => Some(r.store().read(&sha256).unwrap()),
+            _ => None,
+        }
+    };
+    let pk = served("dists/noble/main/binary-amd64/Packages").unwrap();
+    let pk = String::from_utf8(pk).unwrap();
+    let at = format!("pool/main/h/hello/{}/hello_1.0-1_amd64.deb", sha256.hex());
+    assert!(pk.contains(&format!("Filename: {at}\n")), "{pk}");
+    assert_eq!(served(&at).unwrap(), std::fs::read(&hello).unwrap());
+    assert!(served("pool/main/h/hello/hello_1.0-1_amd64.deb").is_none());
+    refused("dig", "name");
+}

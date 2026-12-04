@@ -400,3 +400,88 @@ fn deb_release_snapshots_follow_the_urls() {
     dist(&s, "plain", "noble");
     assert_eq!(release(&s.url("/plain/")), None);
 }
+
+/// A repository made with `pool_layout=digest`: its packages, binary
+/// and source, one directory further, named by their sha256 (a source
+/// package's by its .dsc's), where apt finds them. The layout is the
+/// one it was made with: a change is refused, and the setting stays.
+#[test]
+fn deb_pool_layout_by_digest() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    main_key(&s);
+    repo(&s, "dig -s pool_layout=digest -s visibility=public");
+    dist(&s, "dig", "noble");
+    let work = s.dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let deb = build_deb(&work, "hello", "1.0", "all", "xz", "");
+    s.cli(&["upload", "dig", deb.to_str().unwrap()]).unwrap();
+    let sha = |p: &Path| pkgpod_deb::hash::hash_bytes(&std::fs::read(p).unwrap()).sha256;
+    let at = format!("/dig/pool/main/h/hello/{}/hello_1.0_all.deb", sha(&deb));
+    let (_, pk) = get(&s.url("/dig/dists/noble/main/binary-all/Packages"), None);
+    let listed = format!("Filename: {}\n", &at["/dig/".len()..]);
+    assert!(pk.contains(&listed), "{pk}");
+    assert_eq!(get(&s.url(&at), None).0, 200);
+    let classic = "/dig/pool/main/h/hello/hello_1.0_all.deb";
+    assert_eq!(get(&s.url(classic), None).0, 404);
+    let dsc = write_source(
+        &work.join("src"),
+        "1.0-1",
+        &[
+            ("hello_1.0.orig.tar.gz", b"upstream source\n"),
+            ("hello_1.0-1.debian.tar.xz", b"packaging\n"),
+        ],
+    );
+    s.cli(&["upload", "dig", dsc.to_str().unwrap()]).unwrap();
+    let dir = format!("pool/main/h/hello/{}", sha(&dsc));
+    let (_, sources) = get(&s.url("/dig/dists/noble/main/source/Sources"), None);
+    assert!(
+        sources.contains(&format!("Directory: {dir}\n")),
+        "{sources}"
+    );
+    let orig = s.url(&format!("/dig/{dir}/hello_1.0.orig.tar.gz"));
+    assert_eq!(get(&orig, None).0, 200);
+
+    if have("apt-get") {
+        let a = apt_state(
+            &s,
+            &[
+                "etc/keyrings",
+                "state/lists/partial",
+                "cache/archives/partial",
+            ],
+        );
+        let (_, key) = get(&s.url("/dig/key.asc"), None);
+        let kr = a.join("etc/keyrings/k.asc");
+        std::fs::write(&kr, key).unwrap();
+        let base = s.url("/dig/");
+        let line = format!(
+            "deb [signed-by={k}] {base} noble main\ndeb-src [signed-by={k}] {base} noble main\n",
+            k = kr.display()
+        );
+        std::fs::write(a.join("etc/sources.list"), line).unwrap();
+        apt_ok(&a, &["update"]);
+        apt_ok(&a, &["download", "hello"]);
+        apt_ok(&a, &["source", "--download-only", "hello"]);
+        for f in [
+            "hello_1.0_all.deb",
+            "hello_1.0-1.dsc",
+            "hello_1.0.orig.tar.gz",
+        ] {
+            assert!(a.join(f).is_file(), "{f} not fetched");
+        }
+    }
+
+    let e = s
+        .cli(&["repo", "set", "dig", "pool_layout=name"])
+        .unwrap_err();
+    assert!(
+        e.contains("pool_layout is chosen when the repository is made"),
+        "{e}"
+    );
+    let shown = s.json(&["repo", "show", "dig"]);
+    assert_eq!(shown["settings"]["pool_layout"], "digest", "{shown}");
+    assert_eq!(get(&s.url(&at), None).0, 200);
+}

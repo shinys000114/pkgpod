@@ -80,7 +80,10 @@ Formats:
   way). A hosted repository with an address (`urls`) has `Snapshots:
   <first address>@@SNAPSHOTID@/` in its Release files, published again
   when its addresses change, for `apt update --snapshot` and deb822
-  `Snapshot:` without a client setting.
+  `Snapshot:` without a client setting. `pool_layout=digest`, chosen
+  when a hosted repository is made (another layout is refused later),
+  puts each package one pool directory further, named by its sha256,
+  so a package rebuilt under the same name gets a new address.
 - **Files**: trees uploaded by path, each file with the modification
   time given (`mtime`, whole unix seconds up to the end of the year
   9999; another value is refused) or the upload's; links (`master/latest`) that

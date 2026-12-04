@@ -22,7 +22,10 @@
 //! ```
 //!
 //! A dist whose state and inputs did not change keeps the indexes (and
-//! the signature) of the previous version.
+//! the signature) of the previous version. With `pool_layout=digest` a
+//! package's pool directory has one more level, its sha256
+//! ([`Layout::Digest`]); `dists/_pool` (a value) keeps the layout the
+//! repository was published with, which a later publish holds to.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,7 +44,7 @@ use crate::hash::{Hashes, hash_bytes};
 use crate::index::{
     IndexFile, IndexPackage, ReleaseMeta, component_release, gzip, packages_text, release_text, xz,
 };
-use crate::pool::pool_dir;
+use crate::pool::{Layout, pool_dir};
 use crate::version;
 
 /// Bumped when the published layout changes, so no dist is reused from a
@@ -1074,6 +1077,12 @@ impl Format for Deb {
                 true,
                 "Index files can be fetched by hash (Acquire-By-Hash).",
             ),
+            Field::choice(
+                "pool_layout",
+                Layout::NAMES.to_vec(),
+                Layout::NAMES[0],
+                "Where the pool puts a package, chosen when the repository is made: name, pool/<component>/<prefix>/<source>/<file> (as Debian); digest, one directory further named by its sha256, so a package rebuilt under the same name gets a new address.",
+            ),
         ]
     }
 
@@ -1493,11 +1502,28 @@ struct Pkg {
     size: u64,
 }
 
+/// Where the view keeps the pool layout it was published with.
+const POOL_MARK: &str = "dists/_pool";
+
 fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
     let objs = cx.objects;
     let mut state = Edit::new(objs, cx.root);
     let defs = dists(&mut state)?;
     let settings = &cx.repo.settings;
+    let layout = Layout::parse(str_of(settings, "pool_layout")).unwrap_or(Layout::Name);
+    // The layout stays the one the repository was first published with:
+    // what clients, caches and mirrors of it were given stays where it
+    // was. A change of the setting fails here, and is taken back.
+    if let Some(prev) = cx.prev_view
+        && let Some(Entry::Value { value }) = objs.resolve(&prev, POOL_MARK)?
+        && value != json!(layout.as_str())
+    {
+        return Err(Error::Invalid(format!(
+            "pool_layout is chosen when the repository is made: {} keeps {}",
+            cx.repo.name,
+            value.as_str().unwrap_or_default()
+        )));
+    }
     let valid_days = settings
         .get("valid_days")
         .and_then(Value::as_i64)
@@ -1514,9 +1540,16 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
             "valid_days": valid_days,
             "key": cx.signer.key_id(cx.key()).unwrap_or_default(),
             "snapshots": snapshots,
+            "pool": layout.as_str(),
         })
     };
     let mut view = Edit::new(objs, pkgpod_engine::tree::empty());
+    view.put(
+        POOL_MARK,
+        Entry::Value {
+            value: json!(layout.as_str()),
+        },
+    )?;
     for (name, def) in &defs {
         let Some(Entry::Dir { id: dist_state }) = state.get(&format!("dists/{name}"))? else {
             continue;
@@ -1547,7 +1580,7 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
             let control = parse_paragraph(&m.control)?;
             let pool = format!(
                 "{}/{}_{}_{}.deb",
-                pool_dir(comp, &m.source)?,
+                layout.dir(comp, &m.source, &sha256.hex())?,
                 m.package,
                 version::without_epoch(&m.version),
                 m.architecture
@@ -1580,7 +1613,7 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
                 return Err(Error::Invalid(format!("dist {name}: {p}")));
             }
             let (_, m) = crate::source::dsc_of(files).expect("checked");
-            let pool = pool_dir(comp, &m.source)?;
+            let pool = layout.dir(comp, &m.source, &m.dsc.sha256)?;
             for (f, x) in files {
                 if let Entry::Blob { sha256, size, .. } = x {
                     view.put(
