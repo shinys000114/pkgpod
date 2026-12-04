@@ -3273,6 +3273,13 @@ pub(crate) mod tests {
             "{} bytes, cut: {broke}",
             got.len()
         );
+        // The first fetch ends a little after its client is cut off: a
+        // request before that follows it, failed, and is answered 502.
+        let t = std::time::Instant::now();
+        while app.fetch.census().flights > 0 {
+            assert!(t.elapsed() < Duration::from_secs(20), "its fetch goes on");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let (first, last) = (n - 100, n - 1);
         let range = format!("bytes={first}-{last}");
         let (st, _, part, broke) = read_cut(&app, "/fcut/a.bin", Some(&range)).await;
