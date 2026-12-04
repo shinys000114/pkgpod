@@ -198,10 +198,12 @@ index it names, as Debian's archive keeps them: apt reads `InRelease`,
 then asks by hash for the indexes it lists, and an upload may come in
 between, or a client still holds an older one. It is served from the
 version asked (the current one, or the one a label or a version
-number names, `@<label>/`) and from every version before it that is
-kept, never from a later one: each version's paths are recorded as it
-is made, so the server finds the versions that held the name. Once
-retention took them all, it is not found (404).
+number names, `@<label>/`) and from a version before it that is kept,
+never from a later one: each version's paths are recorded as it is
+made, so the server finds the first version that held the name and
+looks in the 50 kept versions from it on (a request costs that much
+at most, however many versions are kept). Once retention took the
+versions that held it, it is not found (404).
 
 ```sh
 pkgpod upload ppa hello_1.0_amd64.deb -s dists=noble

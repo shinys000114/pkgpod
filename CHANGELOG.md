@@ -523,9 +523,9 @@ key.pub, OCI manifests by tag, the tag and referrer lists and the
 catalog; what is named by its content (`by-hash`, rpm's
 `repodata/<sha256>-*`, hosted or mirrored) is kept for a year, and a
 by-hash name of an index, or an rpm repodata file, a hosted version
-replaced is served from every kept version before the one asked
-(found through the record of each version's paths), never a later
-one's.
+replaced is served from the kept versions before the one asked
+(found through the record of each version's paths: the 50 from the
+first that held it), never a later one's.
 Each answer's `Cache-Control` comes from its cache class
 (stored file, content-named, index, mirror tree, proxy copy, note,
 answer, error, personal); a mirror's files are kept by its own
@@ -930,7 +930,8 @@ Operations:
   pinned at that label (not in OCI groups): the group reads it as of
   the version the label names and follows the label where it moves;
   the label must be there, the member is no deploy member, and the
-  label is not removed while a group pins it (409, naming the groups).
+  label is not removed while a group pins it (409, naming the groups
+  the caller may read and counting the others).
 - Proxy repositories (`-k proxy -s upstream=<registry>`): a registry's
   files fetched when asked for and kept (garbage collection keeps them),
   its metadata asked for again after `metadata_minutes` and served as it

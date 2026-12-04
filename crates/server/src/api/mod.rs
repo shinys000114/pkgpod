@@ -2426,6 +2426,9 @@ pub(crate) async fn label(
     .await
 }
 
+/// Removes a label. One a group pins is refused, naming the pinning
+/// groups the caller may read and counting the others: a writer of the
+/// member is not told of a group it has no role on.
 pub(crate) async fn unlabel(
     State(app): St,
     Who(c): Who,
@@ -2434,7 +2437,11 @@ pub(crate) async fn unlabel(
     blocking(&app, move |app| {
         let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
-        app.engine.unlabel(&repo, &l)?;
+        let sees = |g: &str| {
+            app.served(g)
+                .is_ok_and(|s| crate::serving::role(app, &c, &s.repo).is_some())
+        };
+        app.engine.unlabel_shown(&repo, &l, &sees)?;
         app.auth.audit(c.name(), "unlabel", &repo, &l);
         Ok(StatusCode::NO_CONTENT)
     })

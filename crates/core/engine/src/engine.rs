@@ -2320,8 +2320,21 @@ impl Engine {
     /// (`name@label` in its members, [`crate::group::member_entry`]),
     /// naming the groups: the group reads the member as of that label.
     pub fn unlabel(&self, name: &str, label: &str) -> Result<()> {
+        self.unlabel_shown(name, label, &|_| true)
+    }
+
+    /// [`Engine::unlabel`] for a caller who is told of the groups
+    /// `sees` says it may read: the refusal names those and counts the
+    /// others, whose names are not the caller's to learn. `sees` is
+    /// asked once the write is over, never under it.
+    pub fn unlabel_shown(
+        &self,
+        name: &str,
+        label: &str,
+        sees: &dyn Fn(&str) -> bool,
+    ) -> Result<()> {
         let r = self.repo(name)?;
-        self.db.write(|tx| {
+        let pinned = self.db.write(|tx| {
             let p: Option<bool> = tx
                 .query_row(
                     "SELECT protected FROM labels WHERE repo = ?1 AND name = ?2",
@@ -2334,24 +2347,26 @@ impl Engine {
                 Some(true) => Err(protected(label)),
                 Some(false) => {
                     let groups = group::pinning(tx, &r.name, label)?;
-                    if !groups.is_empty() {
-                        let (s, its) = match groups.len() {
-                            1 => ("", "its"),
-                            _ => ("s", "their"),
-                        };
-                        return Err(Error::Conflict(format!(
-                            "label {label} of {name} is pinned by group{s} {}: take {name}@{label} out of {its} members first",
-                            groups.join(", ")
-                        )));
+                    if groups.is_empty() {
+                        tx.execute(
+                            "DELETE FROM labels WHERE repo = ?1 AND name = ?2",
+                            params![r.id, label],
+                        )?;
                     }
-                    tx.execute(
-                        "DELETE FROM labels WHERE repo = ?1 AND name = ?2",
-                        params![r.id, label],
-                    )?;
-                    Ok(())
+                    Ok(groups)
                 }
             }
         })?;
+        if !pinned.is_empty() {
+            let n = pinned.len();
+            let (shown, hidden): (Vec<String>, Vec<String>) =
+                pinned.into_iter().partition(|g| sees(g));
+            let its = if n == 1 { "its" } else { "their" };
+            return Err(Error::Conflict(format!(
+                "label {label} of {name} is pinned by {}: take {name}@{label} out of {its} members first",
+                group::pinned_by(&shown, hidden.len()),
+            )));
+        }
         self.bump();
         Ok(())
     }

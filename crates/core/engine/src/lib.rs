@@ -34,7 +34,7 @@ pub use format::{
 pub use gc::{GRACE, GcReport, MAX_GRACE};
 pub use group::{Leave, Left, Listed, Via, read_members};
 pub use history::FileVersion;
-pub use seen::Seen;
+pub use seen::{HELD_WALK, Seen};
 pub use storage::{Disk, DiskState, MARK, Storage, problem as storage_problem};
 pub use tree::{Change, Edit, Entry, Objects};
 

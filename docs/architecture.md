@@ -343,8 +343,8 @@ version current then (`Engine::resolve_at`). At these snapshot
 addresses deb's Release files are signed anew by the key the
 repository has now, without `Valid-Until` (`jobs::resign`), and an
 index's by-hash name not in the version asked is looked for in the
-kept versions before it through the `seen` table
-(`Engine::held_before`). A
+kept versions before it through the `seen` table, the 50 from the
+first that held it on (`Engine::held_before`, `HELD_WALK`). A
 repository admin may protect a label (`labels.protected`,
 `Engine::set_label_protected`): `Engine::set_label` and
 `Engine::unlabel` refuse to move it, even forced, or remove it (a

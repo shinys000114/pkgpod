@@ -2633,3 +2633,49 @@ fn group_pinned_npm_member_and_oci_groups() {
         "{e}"
     );
 }
+
+/// A label groups pin, removed by a writer of the member: refused (409)
+/// whoever asks, naming only the pinning groups the writer may read and
+/// counting the others, whose names are not its to learn; the label
+/// stays. A server admin is told every group.
+#[test]
+fn group_pin_unlabel_names_only_groups_the_writer_reads() {
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create h -f files
+         repo create h2 -f files",
+    );
+    upload_text(&s, "h", "a.txt", "one");
+    cli_ok(&s, "label h stable");
+    cli_each(
+        &s,
+        "repo create hidden-g -f files -k group -s members=h@stable
+         repo create seen-g -f files -k group -s members=h@stable,h2",
+    );
+    add_users(&s, &["w"]);
+    cli_each(
+        &s,
+        "grant set h user:w write
+         grant set seen-g user:w read",
+    );
+    let del = "/api/v1/repos/h/labels/stable";
+    let refused = |who: As| {
+        let (st, v, _) = call(&s, Method::DELETE, del, who, Value::Null);
+        assert_eq!(st, 409, "{v}");
+        v["error"].as_str().unwrap().to_string()
+    };
+    let w = As::User("w", "w-password");
+    let said = "label stable of h is pinned by group seen-g and 1 other group: \
+                take h@stable out of their members first";
+    assert_eq!(refused(w), said);
+    cli_ok(&s, "grant revoke seen-g user:w");
+    let said = "label stable of h is pinned by 2 groups: take h@stable out of their members first";
+    assert_eq!(refused(w), said);
+    let pw = admin_password(&s);
+    let said = "label stable of h is pinned by groups hidden-g, seen-g: \
+                take h@stable out of their members first";
+    assert_eq!(refused(As::User("admin", &pw)), said);
+    let labels = s.json(&["labels", "h"]);
+    assert!(labels.to_string().contains("stable"), "{labels}");
+}

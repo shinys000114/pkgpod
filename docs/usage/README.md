@@ -422,7 +422,10 @@ it.
 A label a group pins is not removed: `pkgpod unlabel` (and `DELETE
 .../labels/<label>`) is refused with 409, `label <label> of <name> is
 pinned by group <group>: take <name>@<label> out of its members
-first`, naming every group that pins it. Moving it is not refused.
+first`, naming every group that pins it which the caller may read
+(`... by group <group> and 2 other groups`, `... by 2 groups`): a
+writer of the member is not told the name of a group it has no role
+on. Moving it is not refused.
 Everything else about a pinned member is as for any member: who may
 add it and see it, the group's visibility (its member's), leaving the
 group (its admin takes `<name>@<label>` out as any member), a delete

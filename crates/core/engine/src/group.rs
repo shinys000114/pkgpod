@@ -153,6 +153,23 @@ pub(crate) fn leave_all(
     Ok(left)
 }
 
+/// The groups that pin a label, as a refusal to remove it names them
+/// ([`Engine::unlabel_shown`]): those `shown` by name, the `hidden`
+/// others (groups the caller may not read) by their count alone.
+pub(crate) fn pinned_by(shown: &[String], hidden: usize) -> String {
+    let groups = |n: usize| if n == 1 { "group" } else { "groups" };
+    match (shown.len(), hidden) {
+        (0, h) => format!("{h} {}", groups(h)),
+        (n, 0) => format!("{} {}", groups(n), shown.join(", ")),
+        (n, h) => format!(
+            "{} {} and {h} other {}",
+            groups(n),
+            shown.join(", "),
+            groups(h)
+        ),
+    }
+}
+
 /// The groups, by name, that pin repository `repo` at its label `label`
 /// (list `repo@label`), read in `tx`: while there are any, the label
 /// is not removed ([`Engine::unlabel`]).

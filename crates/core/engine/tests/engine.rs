@@ -2400,7 +2400,26 @@ fn group_check_pins_a_hosted_member_at_its_label() {
     let want =
         "label stable of h is pinned by groups g, g2: take h@stable out of their members first";
     assert_eq!(err.to_string(), want);
+    // To a caller who may not read some of them: those counted, not
+    // named; the label stays.
+    for (sees, by) in [
+        ("g", "group g and 1 other group"),
+        ("", "2 groups"),
+        ("g g2", "groups g, g2"),
+    ] {
+        let seen = |g: &str| sees.split(' ').any(|s| s == g);
+        let err = e.unlabel_shown("h", "stable", &seen).unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+        let want = format!(
+            "label stable of h is pinned by {by}: take h@stable out of their members first"
+        );
+        assert_eq!(err.to_string(), want);
+    }
+    assert_eq!(e.resolve("h", "stable").unwrap().seq, 2);
     e.update_settings("g2", &json!({"members": ["h"]})).unwrap();
+    let err = e.unlabel_shown("h", "stable", &|_| false).unwrap_err();
+    let want = "label stable of h is pinned by 1 group: take h@stable out of its members first";
+    assert_eq!(err.to_string(), want);
     let err = e.unlabel("h", "stable").unwrap_err().to_string();
     let want = "label stable of h is pinned by group g: take h@stable out of its members first";
     assert_eq!(err, want);
@@ -3800,6 +3819,44 @@ fn held_before_finds_a_snapshot_s_file_through_the_record() {
         .unwrap();
     assert_eq!(held(4), None, "version 3 is detached");
     assert_eq!(held(5), of("three"));
+}
+
+/// A path's earlier file is looked for in the first `HELD_WALK` kept
+/// versions from the one that first held it, no further: retention took
+/// that one, the path came back after many versions without it, and an
+/// asked version past the bound finds nothing (a request costs that many
+/// reads at most), one within it the file.
+#[test]
+fn held_before_looks_in_a_bounded_number_of_versions() {
+    let (_d, e) = engine();
+    hosted(&e, "r");
+    assert_eq!(upload(&e, "r", "f/a_1", "one"), Some(2));
+    let back = |seq: i64| {
+        let plan = e.plan_rollback("r", seq, "t").unwrap();
+        e.apply(&plan, "t").unwrap().version.unwrap().seq
+    };
+    assert_eq!(back(1), 3);
+    let walk = pkgpod_engine::HELD_WALK;
+    for i in 0..walk + 5 {
+        upload(&e, "r", &format!("g/b_{i}"), "other");
+    }
+    // The same file at the path again: the record keeps version 2.
+    let again = back(2);
+    let r = e.repo("r").unwrap();
+    e.db()
+        .write(|tx| tx.execute("DELETE FROM versions WHERE repo = ?1 AND seq = 2", [r.id]))
+        .unwrap();
+    let held = |seq: i64| e.held_before(&r, "f/a_1", seq).unwrap().is_some();
+    assert!(!held(again + 1), "past the bound");
+    // Within it (the path's first holder kept), found at once.
+    let r2 = "s";
+    hosted(&e, r2);
+    upload(&e, r2, "f/a_1", "one");
+    for i in 0..walk + 5 {
+        upload(&e, r2, &format!("g/b_{i}"), "other");
+    }
+    let s = e.repo(r2).unwrap();
+    assert!(e.held_before(&s, "f/a_1", walk + 10).unwrap().is_some());
 }
 
 /// What a format's checks find of a change is kept with its version and

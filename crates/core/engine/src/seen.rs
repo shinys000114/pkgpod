@@ -87,28 +87,44 @@ impl Engine {
 
     /// The file at `path` in a version of repository `r` before version
     /// `seq` that is kept now (not a detached one): looked for through
-    /// the record, from the first version that held a file there on (an
-    /// index's by-hash name: the versions after it seldom hold it).
-    /// None at once where no version before held a file there, as for
-    /// most paths asked; none where retention took every one that did,
-    /// as the record outlives them.
+    /// the record, in the [`HELD_WALK`] kept versions from the first
+    /// that held a file there on (an index's by-hash name is held from
+    /// that one until the index changes). None at once where no version
+    /// before held a file there, as for most paths asked; none where
+    /// retention took every one that did, as the record outlives them,
+    /// or where none of those it looks in holds it: an anonymous request
+    /// costs that many reads at most, however many versions are kept.
     pub fn held_before(&self, r: &RepoInfo, path: &str, seq: i64) -> Result<Option<Entry>> {
-        let first: Option<i64> = self.db().read(|c| {
-            c.query_row(
+        let served: Vec<Digest> = self.db().read(|c| {
+            let first: Option<i64> = c.query_row(
                 "SELECT min(version) FROM seen WHERE repo = ?1 AND path = ?2 AND version < ?3",
                 params![r.id, path, seq],
                 |x| x.get(0),
-            )
+            )?;
+            let Some(first) = first else {
+                return Ok::<_, rusqlite::Error>(Vec::new());
+            };
+            let mut st = c.prepare_cached(
+                "SELECT root, view FROM versions
+                 WHERE repo = ?1 AND seq >= ?2 AND seq < ?3 AND NOT detached
+                 ORDER BY seq LIMIT ?4",
+            )?;
+            st.query_map(params![r.id, first, seq, HELD_WALK], |x| {
+                match x.get::<_, Option<Digest>>(1)? {
+                    Some(view) => Ok(view),
+                    None => x.get(0),
+                }
+            })?
+            .collect()
         })?;
-        let Some(first) = first else {
-            return Ok(None);
-        };
-        let cond = format!("v.seq >= ?2 AND v.seq < {seq} AND NOT v.detached");
-        for v in self.versions_where(r.id, &cond, first)?.iter().rev() {
-            if let Some(e @ Entry::Blob { .. }) = self.objects().resolve(&v.served(), path)? {
+        for root in served {
+            if let Some(e @ Entry::Blob { .. }) = self.objects().resolve(&root, path)? {
                 return Ok(Some(e));
             }
         }
         Ok(None)
     }
 }
+
+/// How many kept versions [`Engine::held_before`] looks in at most.
+pub const HELD_WALK: i64 = 50;
