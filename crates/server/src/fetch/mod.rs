@@ -17,11 +17,15 @@
 //! A file is written to a spool as it arrives, which every request that
 //! wants it follows (the one that started it too), the bytes that would
 //! end it (any, where a digest is expected) held back until it is known
-//! whole, of the length and the digest the upstream said, and kept: a
-//! follower of the whole file whose fetch fails gets an error before
-//! its last byte, never a clean end. A range ends once its bytes are
-//! in: one that ends before what is held back ends before the file is
-//! checked whole. A document is answered once it is kept. Where something kept is asked for again,
+//! whole, of the length and the digest the upstream said: a follower of
+//! the whole file whose fetch fails gets an error before its last byte,
+//! never a clean end. A request that sends the file on as it reads it
+//! (an OCI blob's) has its end then, as it is stored ([`Ends::Checked`]:
+//! a slow disk or commit leaves its client no idle wait); one that
+//! serves it from the store after, once it is kept. A range ends once
+//! its bytes are in: one that ends before what is held back ends before
+//! the file is checked whole. A document is answered once it is kept.
+//! Where something kept is asked for again,
 //! a request waits a few seconds for the upstream, then is answered with
 //! what is kept, while the flight goes on and keeps what comes; the
 //! proxy's upstream is then not asked for a minute. Where what is kept
@@ -119,6 +123,24 @@ pub struct SourceChange {
     pub origin: Option<String>,
     /// It began to fail; else it answered again.
     pub failing: bool,
+}
+
+/// Where the follower of a file a request is answered with ends
+/// ([`Coordinator::lookup_as`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ends {
+    /// Once the file is stored: kept, or not for a newer row or another
+    /// upstream (its bytes in the store all the same). For a request
+    /// that serves it from the store after.
+    Stored,
+    /// Once it is all written and right (of the length and the digest
+    /// the upstream said), while it is stored, whatever the store does
+    /// after: for a request that sends it on as it reads it, whose
+    /// client is not left waiting on the disk and the database for its
+    /// last bytes. Where a digest is expected, those are held back
+    /// until then; a file of the length said but no digest holds back
+    /// its last chunk until then, else nothing.
+    Checked,
 }
 
 /// What a guarded commit did.
@@ -508,8 +530,15 @@ impl Coordinator {
     /// file's headers), then what is kept is answered, the flight going
     /// on; and at once while the proxy is quiet or the flight is known
     /// slow. Else a document is answered once kept (or why not), a file
-    /// once the upstream said what it sends, as it arrives.
+    /// once the upstream said what it sends, as it arrives, its end once
+    /// it is stored ([`Ends::Stored`]).
     pub async fn lookup(&self, want: Want) -> Answer {
+        self.lookup_as(want, Ends::Stored).await
+    }
+
+    /// The answer to `want`, as [`Coordinator::lookup`] gives it, a
+    /// file's follower ending as `ends` says.
+    pub async fn lookup_as(&self, want: Want, ends: Ends) -> Answer {
         let inner = &self.inner;
         let key = want.key.clone();
         let mut have = want.have.clone();
@@ -591,7 +620,7 @@ impl Coordinator {
                 return Answer::Stale(stale.expect("a stale wait"));
             }
         };
-        inner.answer(sub, stale, p).await
+        inner.answer(sub, stale, p, ends).await
     }
 
     /// What a lookup of `want` does next, as the map is: answer, join
@@ -984,7 +1013,8 @@ impl Inner {
 
     /// A follower of flight `f` went: the last of one of no cap on the
     /// whole ([`uncapped`]) leaves it detached, and aborted where too
-    /// many are.
+    /// many are; but one whole and being stored, which ends on its own
+    /// (its followers that sent it on had it whole).
     fn leave(&self, f: &Arc<Flight>) {
         let stop = {
             let mut g = self.shared();
@@ -997,7 +1027,8 @@ impl Inner {
                 return;
             };
             e.subs -= 1;
-            if e.subs > 0 || !f.uncapped || f.ended() {
+            // One whole and being stored ends on its own.
+            if e.subs > 0 || !f.uncapped || f.ended() || f.checked() {
                 return;
             }
             let repo = f.key.repo;
@@ -1021,8 +1052,9 @@ impl Inner {
     }
 
     /// The answer of flight `sub` follows, as it is now (`p`), what is
-    /// kept being `stale` where it is to be served if the flight fails.
-    async fn answer(&self, sub: Sub, stale: Option<CacheRow>, p: Progress) -> Answer {
+    /// kept being `stale` where it is to be served if the flight fails;
+    /// a file's follower ending as `ends` says.
+    async fn answer(&self, sub: Sub, stale: Option<CacheRow>, p: Progress, ends: Ends) -> Answer {
         let end = match p.end {
             Some(end) => end,
             None => {
@@ -1032,7 +1064,7 @@ impl Inner {
                 let Some(spool) = d.spool.clone() else {
                     return Answer::Failed(stopping());
                 };
-                let read = follow::Reader::new(sub, spool, p.attempt);
+                let read = follow::Reader::new(sub, spool, p.attempt, ends);
                 return Answer::Stream(Follower::new(
                     d.len,
                     d.content_type.clone(),

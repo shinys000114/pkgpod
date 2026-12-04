@@ -756,7 +756,7 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
         "op -f oci -k proxy -s {upstream} -s visibility=public"
     ));
     let anon = Reg::of(&s, None);
-    for p in [
+    let asked = [
         "app/manifests/1.0.0".to_string(),
         "app/manifests/latest".to_string(),
         "app/manifests/multi".to_string(),
@@ -766,10 +766,12 @@ fn oci_pin_a_proxy_tag_reaches_what_it_names() {
         format!("app/blobs/{l1}"),
         format!("app/blobs/{l2}"),
         format!("app/blobs/{l3}"),
-    ] {
+    ];
+    for p in &asked {
         let r = reg_ask(&anon, Method::GET, &format!("/v2/op/{p}"), None);
         assert_eq!(r.status, 200, "{p}: {}", r.body);
     }
+    cached_all(&s, "op", &asked.iter().collect::<Vec<_>>());
     // The image's manifest by its digest is named by the later tag.
     let cache = s.json(&["cache", "op"]);
     let by_digest = format!("app/manifests/{d1}");
@@ -879,9 +881,11 @@ fn oci_pin_shared_config_and_layers_stay_pinned_while_another_tag_reaches_them()
     let (m_1, m_2, m_ix) = (tag(&d1), tag(&d2), tag(&dix));
     let blob = |d: &str| format!("app/blobs/{d}");
     let (b_cfg, b_sh, b_1, b_2) = (blob(&cfg), blob(&shared), blob(&l1), blob(&l2));
-    for p in [&t1, &t2, &tm, &b_cfg, &b_sh, &b_1, &b_2] {
+    let pulled = [&t1, &t2, &tm, &b_cfg, &b_sh, &b_1, &b_2];
+    for p in pulled {
         pull(p);
     }
+    cached_all(&s, "op", &pulled);
     let pinned = || -> Vec<String> {
         let cache = s.json(&["cache", "op"]);
         let mut v: Vec<String> = cache["rows"]
@@ -2569,6 +2573,34 @@ fn oci_upstream_caps_a_manifest_and_a_token_reply() {
     assert!(kept.iter().all(|p| p.starts_with("fit/")), "{rows}");
 }
 
+/// Waits until proxy `repo`'s cache lists each of `paths`, and returns
+/// its rows: a blob (or a manifest by digest) fetched as it is sent is
+/// kept just after its client had it whole.
+fn cached_all(s: &Server, repo: &str, paths: &[&String]) -> Value {
+    let t = std::time::Instant::now();
+    loop {
+        let rows = s.json(&["cache", repo])["rows"].clone();
+        let have: Vec<&str> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["path"].as_str())
+            .collect();
+        let missing: Vec<&&String> = paths
+            .iter()
+            .filter(|p| !have.contains(&p.as_str()))
+            .collect();
+        if missing.is_empty() {
+            return rows;
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "not kept: {missing:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// What a stand-in registry was asked: each request's method, path and
 /// Authorization (empty if none).
 type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
@@ -2629,7 +2661,8 @@ fn stand_in_heard(
 /// the HEAD alone (the whole blob was fetched for it), and answers its
 /// length and digest; nothing is kept. One the upstream has not is a
 /// 404 (its error's code read from a GET of it, the HEAD's having no
-/// body). A GET then fetches and keeps it.
+/// body). A GET then fetches and keeps it (once it is stored, which
+/// may be after its client had it whole).
 #[test]
 fn oci_fetch_a_head_of_a_blob_not_kept_asks_its_upstream_for_the_head() {
     let s = Server::start();
@@ -2661,7 +2694,7 @@ fn oci_fetch_a_head_of_a_blob_not_kept_asks_its_upstream_for_the_head() {
     // A GET fetches it, then it is kept.
     let r = send_as(Method::GET, &s.url(&p), Who::Anon, "");
     assert_eq!((r.status, r.body.as_bytes()), (200, layer.as_slice()));
-    let rows = s.json(&["cache", "op"])["rows"].clone();
+    let rows = cached_all(&s, "op", &[&format!("app/blobs/{d}")]);
     let paths: Vec<&str> = rows
         .as_array()
         .unwrap()

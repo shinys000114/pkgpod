@@ -206,7 +206,10 @@ pub trait Host: pkgpod_proto::host::Host {
     fn cached(&self, repo: i64, path: &str) -> Result<Option<CacheRow>, pkgpod_proto::Failed>;
     /// The answer to `want`, through the server's fetch coordinator:
     /// what is kept, or the one fetch of its key, which requests follow
-    /// and which goes on when they leave.
+    /// and which goes on when they leave. A file it streams ends once
+    /// it is all there and of its digest, as it is stored, not once it
+    /// is: what reads it sends it on (or keeps it in memory), and does
+    /// not read it from the store after.
     fn lookup(&self, want: fetch::Want) -> futures_util::future::BoxFuture<'_, fetch::Answer>;
     /// Answers a request for blob `sha` at `file` as stored files are
     /// served (ranges, validators).

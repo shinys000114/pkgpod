@@ -5,7 +5,9 @@
 //! keeps what it answers: a file written to a spool as it arrives,
 //! hashed as it is written, the bytes that would end it held back from
 //! its followers until it is whole, of the length and digest the
-//! upstream said, and kept; a 304 renews what was validated; a 404 is
+//! upstream said (then a follower that sends it on reads it to its end
+//! while it is stored, [`super::Ends::Checked`]), and kept (then every
+//! other follower); a 304 renews what was validated; a 404 is
 //! kept as a miss, but where what is kept is pinned, which it renews
 //! instead (a pinned file stays while the upstream has it no more). A
 //! file whose digest is expected comes from the proxy's fallbacks in
@@ -80,6 +82,11 @@ pub(super) struct Progress {
     /// let one end, held back until the end says whether they are
     /// right ([`hold`]).
     pub(super) verified: u64,
+    /// The file is all written and right, of the length and the digest
+    /// the upstream said, and is being stored: a follower that sends it
+    /// on reads it to its end, whatever the store does after
+    /// ([`super::Ends::Checked`]).
+    pub(super) checked: bool,
     pub(super) end: Option<End>,
 }
 
@@ -189,6 +196,7 @@ impl Flight {
             p.decided = None;
             p.written = 0;
             p.verified = 0;
+            p.checked = false;
             p.lost = Some(why);
         });
     }
@@ -202,6 +210,19 @@ impl Flight {
             p.written = written;
             p.verified = verified;
         });
+    }
+
+    /// Its file is all written and right ([`Progress::checked`]): what
+    /// it held back is still held from the followers that wait for it
+    /// to be stored.
+    fn check(&self) {
+        self.tx.send_modify(|p| p.checked = true);
+    }
+
+    /// Whether its file is checked and being stored: it ends on its
+    /// own, whether a request follows it or not.
+    pub(super) fn checked(&self) -> bool {
+        self.tx.borrow().checked
     }
 }
 
@@ -501,9 +522,12 @@ async fn send(
     }
 }
 
-/// The server's failure to store what came, logged here.
-fn here(e: pkgpod_base::Error) -> Fault {
-    tracing::error!("a fetch could not be stored: {e}");
+/// The server's failure to store what came for `named` (the proxy and
+/// the path), logged here: where it failed after the file was checked,
+/// its followers that send it on had it whole, and the next request
+/// fetches it again.
+fn here(named: &str, e: pkgpod_base::Error) -> Fault {
+    tracing::error!("{named}: what came could not be stored: {e}");
     Fault::Here(Failed { full: e.full() })
 }
 
@@ -521,11 +545,14 @@ fn not_its_digest(url: &str) -> End {
     ))
 }
 
-/// The digest a file must have, other than its sha256 (the store's),
-/// hashed as it is written.
+/// The digest a file must have, hashed as it is written, so that it is
+/// known right before it is stored (a sha256 too, which the store
+/// hashes again as it names the file).
 enum Hash {
     None,
     Sha1(sha1::Sha1, String),
+    /// Of a digest that is none (not one written right), never right.
+    Sha256(sha2::Sha256, Option<Digest>),
     Sha512(sha2::Sha512, Vec<u8>),
 }
 
@@ -534,8 +561,9 @@ impl Hash {
         use sha2::Digest as _;
         match e {
             Some(Expect::Sha1(h)) => Hash::Sha1(sha1::Sha1::new(), h.clone()),
+            Some(Expect::Sha256(h)) => Hash::Sha256(sha2::Sha256::new(), h.parse().ok()),
             Some(Expect::Sha512(b)) => Hash::Sha512(sha2::Sha512::new(), b.clone()),
-            _ => Hash::None,
+            None => Hash::None,
         }
     }
 
@@ -544,6 +572,7 @@ impl Hash {
         match self {
             Hash::None => {}
             Hash::Sha1(h, _) => h.update(b),
+            Hash::Sha256(h, _) => h.update(b),
             Hash::Sha512(h, _) => h.update(b),
         }
     }
@@ -555,18 +584,21 @@ impl Hash {
             Hash::Sha1(h, want) => {
                 pkgpod_base::digest::hex(&h.finalize()).eq_ignore_ascii_case(want.trim())
             }
+            Hash::Sha256(h, want) => want == Some(Digest(h.finalize().into())),
             Hash::Sha512(h, want) => h.finalize().as_slice() == want.as_slice(),
         }
     }
 }
 
 /// Whether the chunk that brought a file to `n` bytes is held back from
-/// its followers until the file is kept: where a digest is expected
-/// (every chunk may be the last, and a follower must not end on bytes
-/// that turn out wrong), and where it is the last of the length the
-/// upstream said (a client stops reading there, and is answered only
-/// once it is kept). Else a follower reads all there is: a fetch that
-/// stalls holds none back from those reading it as it comes.
+/// its followers until the file is whole and right: where a digest is
+/// expected (every chunk may be the last, and a follower must not end
+/// on bytes that turn out wrong), and where it is the last of the
+/// length the upstream said (a client stops reading there). Then, a
+/// follower that sends it on has it as it is stored, and the others
+/// once it is kept ([`super::Ends`]). Else a follower reads all there
+/// is: a fetch that stalls holds none back from those reading it as it
+/// comes.
 fn hold(ask: &Ask, len: Option<u64>, n: u64) -> bool {
     ask.expect.is_some() || len.is_some_and(|l| n >= l)
 }
@@ -684,12 +716,15 @@ async fn ask_of(
         return too_large(&url, ask.limit);
     }
     let repo = key.repo;
+    // The proxy and the path, for the log.
+    let named = format!("{}: {}", inner.backend.name(repo), key.path);
+    let named2 = named.clone();
     let spooled = inner
         .blocking(move |b| {
             let store = b.store(repo).map_err(Fault::Here)?;
-            let inc = store.incoming().map_err(here)?;
+            let inc = store.incoming().map_err(|e| here(&named2, e))?;
             let spool = std::fs::File::open(inc.path())
-                .map_err(|e| here(pkgpod_base::Error::io(inc.path(), e)))?;
+                .map_err(|e| here(&named2, pkgpod_base::Error::io(inc.path(), e)))?;
             Ok((store, inc, spool))
         })
         .await;
@@ -734,7 +769,7 @@ async fn ask_of(
             return too_large(&url, ask.limit);
         }
         if let Err(e) = inc.write_all(&chunk) {
-            return End::Failed(here(pkgpod_base::Error::io(inc.path(), e)));
+            return End::Failed(here(&named, pkgpod_base::Error::io(inc.path(), e)));
         }
         hash.update(&chunk);
         flight.wrote(n, if hold(ask, len, n) { before } else { n });
@@ -751,20 +786,19 @@ async fn ask_of(
     if !hash.matches() {
         return not_its_digest(&url);
     }
+    // Whole and right: nothing after this may fail as the upstream's
+    // (a source that failed is followed by the next, its followers cut
+    // off), and a follower that sends it on reads it to its end now,
+    // while it is stored (a slow disk or commit leaves its client no
+    // idle wait for its last bytes).
+    flight.check();
     let (sha, size) = match inner
-        .blocking(move |_| store.commit(inc, None).map_err(here))
+        .blocking(move |_| store.commit(inc, None).map_err(|e| here(&named, e)))
         .await
     {
         Ok(x) => x,
         Err(f) => return End::Failed(f),
     };
-    // Not kept where it is not what was expected: the stored blob goes
-    // at the next collection.
-    if let Some(Expect::Sha256(want)) = &ask.expect
-        && want.parse::<Digest>().ok() != Some(sha)
-    {
-        return not_its_digest(&url);
-    }
     let row = CacheRow {
         path: key.path.clone(),
         kind: ask.kind,
@@ -1025,8 +1059,14 @@ mod tests {
             (Some(Expect::Sha1("00".repeat(20))), false),
             (Some(Expect::Sha512(sha512.clone())), true),
             (Some(Expect::Sha512(vec![0; 64])), false),
-            // The store's own: checked once it is kept.
-            (Some(Expect::Sha256("00".repeat(32))), true),
+            // Before it is stored, as an OCI digest or bare.
+            (
+                Some(Expect::Sha256(format!("sha256:{}", Digest::of(body).hex()))),
+                true,
+            ),
+            (Some(Expect::Sha256(Digest::of(body).hex())), true),
+            (Some(Expect::Sha256("00".repeat(32))), false),
+            (Some(Expect::Sha256("not a digest".into())), false),
         ] {
             let mut h = Hash::of(e.as_ref());
             h.update(&body[..5]);

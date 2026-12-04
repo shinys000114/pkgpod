@@ -330,6 +330,19 @@ mod tests {
             .map(|sha| format!("sha256:{}", sha.hex()))
     }
 
+    /// What proxy `r` keeps at `path` once its fetch kept it: a blob's
+    /// client has it whole before it is stored. None after 10 s.
+    async fn kept_soon(app: &Arc<crate::App>, r: &RepoInfo, path: &str) -> Option<String> {
+        let t = std::time::Instant::now();
+        loop {
+            let k = kept(app, r, path).await;
+            if k.is_some() || t.elapsed() > std::time::Duration::from_secs(10) {
+                return k;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// Requests for a tag while it is fetched again share that fetch:
     /// each would hold a connection while the registry is slow. Each is
     /// answered with what is kept once it waited a while.
@@ -498,7 +511,7 @@ mod tests {
             .unwrap();
         assert_eq!(b.as_ref(), layer.as_slice());
         assert_eq!(asked.lock().unwrap().len(), 2);
-        assert_eq!(kept(&app, &r, &p).await, Some(d));
+        assert_eq!(kept_soon(&app, &r, &p).await, Some(d));
     }
 
     /// A blob not kept is sent to its client as it arrives, not once it
@@ -520,7 +533,8 @@ mod tests {
         let mut body = axum::body::Body::new(resp.into_body()).into_data_stream();
         let mut got = Vec::new();
         let half = layer.len() / 2;
-        // The last chunk written is held back until the blob is whole.
+        // The last chunk written is held back until the blob is whole
+        // and of its digest.
         while got.len() < half / 2 {
             let b = tokio::time::timeout(std::time::Duration::from_secs(10), body.next())
                 .await
@@ -585,13 +599,13 @@ mod tests {
         assert_eq!((st, cr.as_deref()), (206, Some("bytes 100-149/200")));
         assert_eq!(got, &layer[100..150]);
         assert_eq!(asked.lock().unwrap().len(), 1);
-        // Kept now: as a blob kept is served.
+        // From the fetch or, once kept, as a blob kept is served.
         let (st, cr, got) = get("bytes=-10").await;
         assert_eq!((st, cr.as_deref()), (206, Some("bytes 190-199/200")));
         assert_eq!(got, &layer[190..]);
         assert_eq!(asked.lock().unwrap().len(), 1);
         let p = format!("app/blobs/{d}");
-        assert_eq!(kept(&app, &r, &p).await, Some(d.clone()));
+        assert_eq!(kept_soon(&app, &r, &p).await, Some(d.clone()));
         // Not kept, a range past its end: the whole blob.
         oci_proxy(&app, "orange2", &up);
         assert_eq!(one_past(&app, "orange2", &d).await, layer);
@@ -834,7 +848,104 @@ mod tests {
         assert_eq!((st, len, broke), (200, None, false));
         assert!(got == whole, "{} bytes", got.len());
         assert_eq!(log.of("ocdn: "), []);
-        assert_eq!(kept(&app, &r, &p).await, Some(d));
+        assert_eq!(kept_soon(&app, &r, &p).await, Some(d));
+    }
+
+    /// A blob fetched as it is sent is sent whole once it is all there
+    /// and of its digest, before it is stored: a slow database (its one
+    /// writer held here) leaves its client no wait for its last bytes.
+    /// A client that has it and asks again meanwhile follows the fetch,
+    /// and is told it has it (304). It is kept once the database lets
+    /// it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oci_fetch_a_blob_is_sent_whole_before_it_is_stored() {
+        use crate::serving::proxy::tests::app;
+        use std::io::Write;
+        let (_d, app) = app();
+        let (body, d) = layer();
+        let n = body.len();
+        let up = blob_stub(move |c| {
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = c.write_all(&body);
+        });
+        let r = oci_proxy(&app, "oslowdb", &up);
+        let p = format!("app/blobs/{d}");
+        // The database's writer, held until told.
+        let (held, hold) = std::sync::mpsc::channel::<()>();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let db = app.engine.db().clone();
+        let writer = std::thread::spawn(move || {
+            db.write(|_| -> Result<(), rusqlite::Error> {
+                held.send(()).unwrap();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(60));
+                Ok(())
+            })
+            .unwrap();
+        });
+        hold.recv().unwrap();
+        let (whole, _) = layer();
+        let (st, len, got, broke) = read_all(&app, &r, &p).await;
+        assert_eq!((st, len, broke), (200, Some(n.to_string()), false));
+        assert!(got == whole, "{} bytes", got.len());
+        assert_eq!(kept(&app, &r, &p).await, None, "kept with its writer held");
+        let path = format!("/v2/oslowdb/{p}");
+        let segs: Vec<String> = path[4..].split('/').map(String::from).collect();
+        let etag = format!("\"{}\"", d.trim_start_matches("sha256:"));
+        let req = http::Request::get(path)
+            .header(http::header::IF_NONE_MATCH, etag.as_str())
+            .body(pkgpod_proto::body::empty())
+            .unwrap();
+        let caller = crate::protocols::who(&app, &crate::auth::Caller::anonymous());
+        let names = app.routes().unwrap();
+        let resp = handle(app.clone(), caller, "localhost", names, &segs, req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp.headers()["etag"], etag.as_str());
+        assert_eq!(app.fetch.census().flights, 1, "its fetch ended");
+        go.send(()).unwrap();
+        writer.join().unwrap();
+        assert_eq!(kept_soon(&app, &r, &p).await, Some(d));
+    }
+
+    /// A blob not of its digest is cut off before its last bytes, though
+    /// it is sent as it comes: its client never takes it as whole. The
+    /// log says why; nothing is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oci_fetch_a_blob_not_of_its_digest_is_cut_and_logged() {
+        use crate::serving::proxy::tests::app;
+        use std::io::Write;
+        let log = Logged::default();
+        let _on = log.on();
+        let (_d, app) = app();
+        let (body, _) = layer();
+        let d = digest(b"hello");
+        let n = body.len();
+        let up = blob_stub(move |c| {
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = c.write_all(&body);
+        });
+        let r = oci_proxy(&app, "owrong", &up);
+        let p = format!("app/blobs/{d}");
+        let (st, len, got, broke) = read_all(&app, &r, &p).await;
+        assert_eq!((st, len), (200, Some(n.to_string())));
+        assert!(broke && got.len() < n, "{} bytes, cut: {broke}", got.len());
+        let lines = log.of("owrong: ");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let want = format!(
+            "owrong: GET {p} from {up}: the answer ended after {} of {n} bytes: ",
+            got.len()
+        );
+        assert_eq!(lines[0].0, tracing::Level::WARN);
+        assert!(lines[0].1.starts_with(&want), "{}", lines[0].1);
+        assert!(lines[0].1.contains("its digest is not"), "{}", lines[0].1);
+        assert_eq!(kept(&app, &r, &p).await, None);
     }
 
     /// A client that leaves before the end of a blob it is sent as it

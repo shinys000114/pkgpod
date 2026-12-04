@@ -59,7 +59,9 @@ impl Host for App {
     }
 
     fn lookup(&self, want: fetch::Want) -> BoxFuture<'_, fetch::Answer> {
-        Box::pin(self.fetch.lookup(want))
+        // A blob is sent on as it comes, and a manifest by digest read
+        // whole into memory: neither is read from the store after.
+        Box::pin(self.fetch.lookup_as(want, crate::fetch::Ends::Checked))
     }
 
     fn serve_blob(

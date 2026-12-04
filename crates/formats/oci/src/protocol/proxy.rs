@@ -242,8 +242,11 @@ impl<S> Drop for Watched<S> {
 /// it: whole, or the one range they name once its bytes are in; its
 /// length, if the upstream said it, its ETag as the blob kept is served
 /// with (a client that has it asks again with it), and its bytes (a
-/// HEAD's none). A fetch that fails ends the body before its end, and
-/// any end before it is logged ([`Watched`]).
+/// HEAD's none). Each chunk is sent once the next is in, and the last
+/// once the blob is all there and of its digest, as it is stored (a
+/// slow disk or commit does not leave the client waiting for it). A
+/// fetch that fails, or a blob not of its digest, ends the body before
+/// its end, and any end before it is logged ([`Watched`]).
 fn streamed(
     app: &Arc<dyn Host>,
     r: &RepoInfo,
@@ -253,13 +256,22 @@ fn streamed(
     head: bool,
     h: &http::HeaderMap,
 ) -> Response {
+    let etag = format!("\"{}\"", d.hex());
+    // A client that has it, by its ETag (its digest, which names these
+    // bytes alone), is told so while it is still fetched, as it is once
+    // kept.
+    if inm_names(h, &etag) {
+        let mut resp = reply(StatusCode::NOT_MODIFIED);
+        set(&mut resp, "ETag", &etag);
+        return blob_reply(resp, d);
+    }
     let range = f.len.and_then(|n| one_range(h, n).map(|r| (r, n)));
     let st = match range {
         Some(_) => StatusCode::PARTIAL_CONTENT,
         None => StatusCode::OK,
     };
     let mut resp = reply(st);
-    set(&mut resp, "ETag", &format!("\"{}\"", d.hex()));
+    set(&mut resp, "ETag", &etag);
     set(&mut resp, "Accept-Ranges", "bytes");
     let up = r
         .settings

@@ -340,6 +340,8 @@ struct Fake {
     holds: Mutex<HashMap<String, Arc<Gate>>>,
     /// A read of the path reads, then stops (once).
     read_holds: Mutex<HashMap<String, Arc<Gate>>>,
+    /// A commit of the path fails (the database's failure).
+    fails: Mutex<Vec<String>>,
     stub: Arc<Stub>,
     /// The upstreams made, by proxy and generation.
     made: Mutex<Vec<(i64, i64)>>,
@@ -359,6 +361,7 @@ impl Fake {
             log: Mutex::default(),
             holds: Mutex::default(),
             read_holds: Mutex::default(),
+            fails: Mutex::default(),
             stub,
             made: Mutex::default(),
             deny: Mutex::default(),
@@ -487,6 +490,9 @@ impl Backend for Fake {
         rows: &[CacheRow],
     ) -> Result<Kept, Failed> {
         Fake::pass(&self.holds, &rows[0].path);
+        if self.fails.lock().unwrap().contains(&rows[0].path) {
+            return Err(Failed { full: false });
+        }
         let k = if self.generation_of(repo) != Some(generation) {
             Kept::Changed
         } else {
@@ -1465,6 +1471,129 @@ async fn fetch_a_range_ends_before_the_digest_is_checked() {
     assert_eq!(w.stub.gets(), 1);
     w.settle().await;
     assert!(w.fake.get(1, "hello.tgz").is_none());
+    w.assert_empty();
+}
+
+/// A file whose digest is expected (an OCI blob) is sent to the end by
+/// a follower that sends it on ([`Ends::Checked`]) once it is all there
+/// and of its digest, before it is stored and kept: a slow commit does
+/// not leave its client waiting for its last bytes. A follower that
+/// serves it from the store after ([`Ends::Stored`]) ends once it is
+/// kept. One not of its digest still ends both in an error, short of
+/// its last chunk, and nothing is kept.
+#[tokio::test(start_paused = true)]
+async fn fetch_a_checked_file_ends_before_it_is_kept() {
+    let w = world();
+    let blob = body(150_000);
+    let path = "v2/acme/blobs/x";
+    let mut want = file(path);
+    want.expect = Some(Expect::Sha256(Digest::of(&blob).hex()));
+    w.stub
+        .queue([Reply::parts(&blob, 50_000, Duration::from_millis(10))]);
+    let gate = w.fake.hold(path);
+    let sent = stream(w.c.lookup_as(w.have(want.clone()), Ends::Checked).await);
+    let stored = tokio::spawn(all(stream(w.ask(want.clone()).await)));
+    // Read whole while its commit cannot end.
+    assert_eq!(all(sent).await.unwrap(), blob);
+    gate.reached().await;
+    assert!(w.fake.get(1, path).is_none(), "kept before its commit");
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!stored.is_finished(), "a follower of the store ended first");
+    // Another that comes meanwhile follows the same fetch to its end.
+    let late = stream(w.c.lookup_as(w.have(want.clone()), Ends::Checked).await);
+    assert_eq!(all(late).await.unwrap(), blob);
+    gate.open();
+    assert_eq!(stored.await.unwrap().unwrap(), blob);
+    w.settle().await;
+    assert!(w.fake.get(1, path).is_some());
+    assert_eq!(w.stub.gets(), 1);
+
+    // Not of its digest: cut before its last chunk, though it is sent on.
+    let path = "v2/acme/blobs/y";
+    let mut want = file(path);
+    want.expect = Some(Expect::Sha256(Digest::of(b"hello").hex()));
+    w.stub
+        .queue([Reply::parts(&blob, 50_000, Duration::from_millis(10))]);
+    let sent = stream(w.c.lookup_as(w.have(want.clone()), Ends::Checked).await);
+    let mut s = sent.body();
+    let mut got = 0;
+    let e = loop {
+        match s.next().await.expect("an error, not a clean end") {
+            Ok(c) => got += c.len(),
+            Err(e) => break e,
+        }
+    };
+    assert!(got < blob.len(), "{got} bytes");
+    let why = Broken::of(&e).expect("why");
+    assert!(
+        matches!(why, Fault::Upstream(Failure::Digest, _)),
+        "{why:?}"
+    );
+    w.settle().await;
+    assert!(w.fake.get(1, path).is_none());
+    w.assert_empty();
+}
+
+/// A file checked whole whose store or commit then fails: a follower
+/// that sent it on had it whole, one that would serve it from the
+/// store gets the server's failure; nothing is kept, and the next
+/// request fetches it again.
+#[tokio::test(start_paused = true)]
+async fn fetch_a_checked_file_not_kept_was_sent_whole() {
+    let w = world();
+    let blob = body(150_000);
+    let path = "v2/acme/blobs/z";
+    let mut want = file(path);
+    want.expect = Some(Expect::Sha256(Digest::of(&blob).hex()));
+    w.fake.fails.lock().unwrap().push(path.to_string());
+    w.stub
+        .queue([Reply::parts(&blob, 50_000, Duration::from_millis(10))]);
+    let sent = stream(w.c.lookup_as(w.have(want.clone()), Ends::Checked).await);
+    let stored = stream(w.ask(want.clone()).await);
+    let (sent, stored) = tokio::join!(all(sent), all(stored));
+    assert_eq!(sent.unwrap(), blob);
+    let e = stored.expect_err("a clean end");
+    assert!(matches!(Broken::of(&e), Some(Fault::Here(_))), "{e}");
+    w.settle().await;
+    assert!(w.fake.get(1, path).is_none());
+    w.fake.fails.lock().unwrap().clear();
+    w.stub.queue([Reply::ok(&blob)]);
+    assert_eq!(w.body_of(w.ask(want).await).await, blob);
+    assert_eq!(w.stub.gets(), 2);
+    w.settle().await;
+    w.assert_empty();
+}
+
+/// Files checked whole and being stored that no request follows any
+/// more (their followers sent them on and left) are neither counted
+/// as fetches left to go on nor stopped past that cap: each is kept.
+#[tokio::test(start_paused = true)]
+async fn fetch_checked_files_left_are_kept_past_the_cap() {
+    let w = world();
+    let n = DETACHED_PER_REPO + 2;
+    let blobs: Vec<Vec<u8>> = (0..n).map(|i| body(10_000 + i)).collect();
+    let mut gates = Vec::new();
+    for (i, b) in blobs.iter().enumerate() {
+        let path = format!("v2/acme/blobs/{i}");
+        let mut want = file(&path);
+        want.expect = Some(Expect::Sha256(Digest::of(b).hex()));
+        w.stub.queue([Reply::ok(b)]);
+        let gate = w.fake.hold(&path);
+        let sent = stream(w.c.lookup_as(w.have(want), Ends::Checked).await);
+        assert_eq!(&all(sent).await.unwrap(), b);
+        gates.push(gate);
+    }
+    // Each still being stored.
+    let census = w.c.census();
+    assert_eq!((census.flights, census.detached), (n, 0));
+    drop(gates);
+    w.settle().await;
+    for i in 0..n {
+        let path = format!("v2/acme/blobs/{i}");
+        assert!(w.fake.get(1, &path).is_some(), "{path} not kept");
+    }
     w.assert_empty();
 }
 

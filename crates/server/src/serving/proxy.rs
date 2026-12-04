@@ -531,8 +531,9 @@ async fn get(
 
 /// A file the coordinator fetches for `a`, followed to its end: its
 /// row, as it is served from the store (its bytes are there once its
-/// follower ends cleanly, kept or not: a later fetch's row kept first,
-/// or its upstream changed meanwhile, as it was asked of the old one).
+/// follower, of [`crate::fetch::Ends::Stored`], ends cleanly, kept or
+/// not: a later fetch's row kept first, or its upstream changed
+/// meanwhile, as it was asked of the old one).
 async fn whole(a: &Asked, f: Follower) -> std::result::Result<CacheRow, Failed> {
     use futures_util::StreamExt;
     use sha2::Digest as _;

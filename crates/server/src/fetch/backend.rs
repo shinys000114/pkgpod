@@ -146,8 +146,14 @@ struct Wired {
 
 /// The server's failure `e` as a fetch is told it (logged here).
 fn failed(e: impl Into<crate::Error>) -> Failed {
+    failed_at("a proxy's fetch", e)
+}
+
+/// The server's failure `e` at `named` (what it failed at), as a fetch
+/// is told it (logged here).
+fn failed_at(named: &str, e: impl Into<crate::Error>) -> Failed {
     let e = e.into();
-    tracing::error!("a proxy's fetch: {e}");
+    tracing::error!("{named}: {e}");
     Failed {
         full: e.status() == http::StatusCode::INSUFFICIENT_STORAGE,
     }
@@ -183,9 +189,10 @@ impl Wired {
     }
 
     /// Proxy `repo` kept a file: its least recently used unpinned files
-    /// go while its files take more than its `max_mib`, before any
-    /// follower reads the file's end (a fetch no request follows any
-    /// more included).
+    /// go while its files take more than its `max_mib`, before a
+    /// follower that waits for it to be stored reads the file's end (a
+    /// fetch no request follows any more included; one that sends it
+    /// on may have had it all, [`super::Ends::Checked`]).
     fn shrink(&self, app: &App, repo: i64) -> Result<(), Failed> {
         let r = self.repo(app, repo)?;
         let mib = r
@@ -244,10 +251,15 @@ impl Backend for Wired {
             return Ok(Kept::Kept);
         };
         let app = self.app()?;
+        // Named in the log: a file's client may have had it whole, and
+        // be told nothing of it.
         let c = app
             .engine
             .cache_commit(repo, generation, seq, row, also)
-            .map_err(failed)?;
+            .map_err(|e| {
+                let named = format!("{}: {}: could not be kept", self.name(repo), row.path);
+                failed_at(&named, e)
+            })?;
         // A document kept with a file (an OCI tag with its manifest)
         // grows the proxy too.
         if c == Commit::Kept && rows.iter().any(|r| r.kind == CacheKind::File) {

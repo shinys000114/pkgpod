@@ -2112,7 +2112,11 @@ registry's CDN, after its redirect) and the error. `... the client left
 after N of M bytes` (info, at most one a minute for each proxy) is the
 client, or a proxy between it and the server (Caddy, Cloudflare),
 closing the connection: look there. With neither line, the server
-sent that answer whole.
+sent that answer whole. A blob is sent whole once it is all there and
+of its digest, before it is stored, so a slow disk or database does not
+keep the client waiting for its last bytes; where it then cannot be
+stored, an error names the proxy and the path, and the next pull
+fetches it again.
 
 **A download ends early.** An answer of a file the server keeps (a
 hosted repository's file, a proxy's kept file, a registry's blob), from

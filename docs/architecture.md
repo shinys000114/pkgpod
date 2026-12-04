@@ -600,8 +600,19 @@ kept for an upstream the proxy left. A file is written to a spool as
 it arrives and followed by every request that wants it, the chunk
 that would end it (each, where a digest is expected; else the one that
 completes the length the upstream said) held back until its length and
-digest are checked and it is kept, so that a follower of the whole file
-whose fetch fails gets an error, never a clean end. A range is answered
+digest are checked, so that a follower of the whole file whose fetch
+fails gets an error, never a clean end. The digest expected (a sha256
+too) is hashed as the file is written, so it is checked in memory
+before the file is stored. A request that sends the file on as it
+reads it (an OCI blob's, `fetch::Ends::Checked`) has its end then,
+while the file is stored (fsync, then the commit): a slow disk or
+database leaves its client no idle wait for its last bytes (Cloudflare
+in front closes an origin connection idle for 100 s). A failure to
+store it after is logged as an error with the proxy and the path, and
+the next request fetches it again; a flight whose file is checked goes
+on to be stored though no request follows it any more. Every other
+follower (`Ends::Stored`, one that serves the file from the store after)
+has its end once the file is kept. A range is answered
 from the spool once its bytes are in: one that ends before the chunk
 held back ends cleanly before the file's digest is checked, even where
 the file then turns out not of it (not kept; the next request fetches
@@ -643,13 +654,15 @@ registry's port): a manifest by tag is a document, kept with the
 manifest at its digest in one commit; a manifest by digest and a blob
 are files, checked against their digest as they arrive; a blob not
 kept is streamed to its requests, and a HEAD of one is asked upstream
-as a HEAD and kept nowhere. A blob's answer streamed so that ends
-before its end (its fetch failed, what came could not be read, its
-length not reached) is logged as a warning each time, as its client
-is told nothing: the proxy, the path and its upstream, how far it came
-and why, with where the bytes came from after the redirects (an
-origin, never a CDN's signed path); one whose client left, as info,
-once a minute for each proxy (`Host::answer_cut`). Its upstream is the
+as a HEAD and kept nowhere. A blob streamed so is sent whole once it
+is all there and of its digest, as it is stored (`Ends::Checked`); one
+not of its digest is cut off before its last bytes. A blob's answer
+streamed so that ends before its end (its fetch failed, what came could
+not be read, its length not reached) is logged as a warning each time,
+as its client is told nothing: the proxy, the path and its upstream,
+how far it came and why, with where the bytes came from after the
+redirects (an origin, never a CDN's signed path); one whose client
+left, as info, once a minute for each proxy (`Host::answer_cut`). Its upstream is the
 coordinator's `From::Via` port (`protocols/oci/upstream.rs`):
 pkgpod-mirror's async registry client on an Egress client at the
 reach of who set the address, logged in with the proxy's upstream
