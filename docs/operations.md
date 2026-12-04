@@ -1000,7 +1000,9 @@ files 0600). Rows are written by name, not by id:
 - `server.json`: users with their password hashes, teams and members
   (each a member or an admin of the team), grants, trust rules,
   webhooks with their secrets and templates, host pages, settings,
-  listeners, badge tokens, keys; API tokens with `--tokens`;
+  listeners, badge tokens, keys; API tokens with `--tokens` (their
+  hashes, which an import takes in: each works with its secret as
+  before);
 - `keys/` and `rsa/`: the signing keys' files;
 - `storages.json`, and per repository `repos/<name>/repo.json` (its
   settings, its `visibility` among them, its upstream generation,
@@ -1088,7 +1090,17 @@ transaction (each setting read again as this pkgpod reads it, as
 `pkgpod settings` would set it: a value it refuses is left out, and so
 is a setting it does not know, each with a warning), then each
 repository, whole or not at all, then the grants on them (one on a
-repository not taken in is left out, with a warning). A repository's
+repository not taken in is left out, with a warning), then the API
+tokens of a dump made with `--tokens` (`<n> API token(s) taken in`):
+each as it was kept, its user, name, role, entries, expiry and times,
+and its hash, so that it works with its secret as before (an expired
+one stays expired). An entry is read as `token create` reads it: one
+it refuses, or of a repository not taken in, is dropped (`API token
+<name> of <user> drops entry <entry>: why`), and a token left with
+none of its entries is left out (it would name every repository of its
+user), as is one of a user not in the dump and one a trust rule gave
+(a CI job exchanges its OIDC token again once the rule is made again),
+each with a warning. A repository's
 `"public": true` or `false`, which the development builds before the
 schema baseline wrote in place of `visibility`, is taken as
 `visibility` `public` or `private`, with a warning (`<repo>: setting
@@ -1125,7 +1137,8 @@ longer had, and those a group kept of a member that left it, are lost
 prints, per repository, whether its tree is the one exported, then
 runs the check `admin check` runs. What it does not take in is
 printed to make again: trust rules, as the `pkgpod trust add` commands
-that make them, how many API tokens to make anew, and each proxy's
+that make them, how many API tokens to make anew (of a dump made
+without `--tokens`), and each proxy's
 upstream secret as the `pkgpod repo secret ... set` command that sets
 it.
 
@@ -1829,10 +1842,12 @@ at the end:
    storages still to adopt, or `listener_failed` for a serving
    listener that could not listen (`pkgpod listener list` says why).
    A 503 is the database: see the server's log.
-4. Act as a server admin: an import takes no token in, so make one on
-   the host for a server admin there is, short-lived, and use it for
-   the steps below (or log in with the user's password: `pkgpod login
-   -u <user> --admin`; the old server's users log in with theirs):
+4. Act as a server admin: with a token of role admin a dump made with
+   `--tokens` brought (it works as before), or else, as an import of a
+   dump without them takes no token in, make one on the host for a
+   server admin there is, short-lived, and use it for the steps below
+   (or log in with the user's password: `pkgpod login -u <user>
+   --admin`; the old server's users log in with theirs):
 
    ```sh
    export PKGPOD_TOKEN=$(sudo -u pkgpod pkgpod admin token --user <user> --admin --expires 1)
@@ -2114,9 +2129,11 @@ too.
 token a plain `pkgpod login` saves writes at most, a server admin's
 too, and so does a repository admin's for its settings and grants: log
 in with `pkgpod login --admin`. A token from before a move to new data
-is refused (401): `admin import` takes no token in, and one of an
-older shape fails its checksum. Log in again, or make it anew (on the
-host without the password: `pkgpod admin token`).
+is refused (401) when the dump was made without `--tokens` (`admin
+import` takes in only the tokens a dump carries), or the entries it
+had were all dropped, or it is of an older shape (it fails its
+checksum). Log in again, or make it anew (on the host without the
+password: `pkgpod admin token`).
 
 **More detail.** `PKGPOD_LOG=pkgpod=debug` in the unit's environment
 (`systemctl edit pkgpod`) logs more.

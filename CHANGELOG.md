@@ -15,10 +15,10 @@ scripts see (each is described below):
   `pkgpod login` saves writes at most, and only a token of role admin
   does an admin's work, of the server or of a repository's settings
   and grants. Console sessions are as they were.
-- Tokens made before are not taken in by `admin import`, and one of
-  their shape is refused: a token is `pkgpod_` and 36 base62
-  characters, the last six a checksum. Make CI and client tokens
-  anew.
+- A token of an older shape is refused: a token is `pkgpod_` and 36
+  base62 characters, the last six a checksum. Make such CI and client
+  tokens anew; `admin import` takes in those a dump made with
+  `--tokens` carries, which then work as before.
 - Webhook receivers check the new signature: `X-Pkgpod-Signature-256`
   is the HMAC of `<X-Pkgpod-Timestamp>.<body>`, no longer of the body
   alone, and a delivery says when it was sent.
@@ -582,8 +582,12 @@ Operations:
   written over with a good copy; its `"public": true` or `false`
   of a development build taken as `visibility` `public` or `private`,
   with a warning), each tree reported the same as
-  exported or not; trust rules and tokens are made again, as it
-  prints. A dump carries the package names each repository has held
+  exported or not; trust rules are made again, as it prints, and so
+  are API tokens unless the dump carries them (`--tokens`): those it
+  carries are taken in, each working with its secret as before (an
+  entry of a repository not taken in dropped, a token left with none
+  of its entries left out, each said). A dump carries the package
+  names each repository has held
   (`names.jsonl`), so that a group still keeps them from its proxies
   after the import; one an older build made has none, and is taken
   in as before. The import ends by naming each storage the server will

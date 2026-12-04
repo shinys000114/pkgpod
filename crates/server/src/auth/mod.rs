@@ -1988,6 +1988,49 @@ pub(crate) fn insert_token(
     Ok((token, tx.last_insert_rowid()))
 }
 
+/// A token as a dump keeps it, which an import puts back
+/// ([`insert_kept_token`]).
+pub(crate) struct KeptToken {
+    /// Its user's id here.
+    pub user: i64,
+    pub name: String,
+    /// The sha256 of its secret, as kept: the secret works as before.
+    pub hash: pkgpod_base::Digest,
+    pub kind: TokenKind,
+    /// Its entries as they are kept ([`scope_entry`]); empty: all the
+    /// user's repositories.
+    pub repos: Vec<String>,
+    pub role: Role,
+    pub expires: Option<i64>,
+    pub created: i64,
+    pub used: Option<i64>,
+}
+
+/// Puts token `t` in `tx` as a dump kept it. False when a token of its
+/// hash is here already.
+pub(crate) fn insert_kept_token(
+    tx: &rusqlite::Transaction,
+    t: &KeptToken,
+) -> rusqlite::Result<bool> {
+    let n = tx.execute(
+        "INSERT INTO tokens (user, name, hash, kind, rule, repos, role, expires, created, used)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT (hash) DO NOTHING",
+        params![
+            t.user,
+            t.name,
+            t.hash,
+            t.kind.as_str(),
+            t.kind.rule(),
+            serde_json::to_string(&t.repos).expect("list"),
+            t.role.as_str(),
+            t.expires,
+            t.created,
+            t.used,
+        ],
+    )?;
+    Ok(n == 1)
+}
+
 /// Makes a publisher token for a rule without a user in `tx`, which
 /// deploys from where `claims` say ([`Scope::provenance`]); returns it
 /// (shown once).

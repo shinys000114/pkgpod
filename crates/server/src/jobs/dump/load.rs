@@ -4,7 +4,8 @@
 //! order things depend on each other: storages, signing keys, the
 //! server's rows (in one transaction, before any repository), then the
 //! repositories, each whole or not at all, groups after their members,
-//! then the grants on them (a repository's by its id here).
+//! then the grants on them (a repository's by its id here) and the API
+//! tokens of a dump made with `--tokens` (whose entries name them).
 //!
 //! A repository holds again the names its tree has, as its commit of
 //! the tree goes in, then those the dump says it held (`names.jsonl`,
@@ -15,9 +16,11 @@
 //! the tree: kept when the store has them whole (and not marked damaged
 //! by a check), else taken from the dump's `blobs/` or the stores
 //! given, hard-linked or else copied (and hashed on the way); one there
-//! cut short or marked is written over with the copy. Trust rules, API tokens and proxies' upstream
-//! secrets are not taken in: they are made again, and the import says
-//! what to make.
+//! cut short or marked is written over with the copy. Trust rules (and
+//! the tokens they gave) and proxies' upstream secrets are not taken
+//! in: they are made again, and the import says what to make. API
+//! tokens are taken in from a dump made with `--tokens`, else made
+//! again too.
 //!
 //! Every address the dump holds is read again first, as this pkgpod
 //! reads addresses: one it refuses stops the import before anything is
@@ -83,6 +86,8 @@ pub struct ImportReport {
     pub failed: Vec<(String, String)>,
     /// What to make again by hand.
     pub remake: Vec<String>,
+    /// API tokens taken in (of a dump made with `--tokens`).
+    pub tokens: usize,
     /// Repositories taken in whose address (a mirror's source, a
     /// proxy's upstream) is, or resolves to, one on an internal network
     /// that `upstream_allow` does not list: `repo: setting address`.
@@ -482,11 +487,9 @@ pub fn import(
         rep.remake
             .push(trust_command(r).unwrap_or_else(|_| format!("the trust rule {r}")));
     }
-    let tokens = dump["counts"]["tokens"]
-        .as_u64()
-        .unwrap_or_default()
-        .max(rows(&server, "tokens").len() as u64);
-    if tokens > 0 {
+    // A dump made without --tokens holds none: say how many to make.
+    let tokens = dump["counts"]["tokens"].as_u64().unwrap_or_default();
+    if server.get("tokens").is_none() && tokens > 0 {
         rep.remake.push(format!(
             "{tokens} API token(s) of the old server are not taken in: make new ones (pkgpod token create)"
         ));
@@ -526,6 +529,10 @@ pub fn import(
     }
     let n = grants(app, &server, &mut rep.warnings)?;
     log(&format!("{n} grant(s) taken in"));
+    if server.get("tokens").is_some() {
+        rep.tokens = take_tokens(app, &server, &mut rep.warnings)?;
+        log(&format!("{} API token(s) taken in", rep.tokens));
+    }
 
     match internal(app, &addrs.fetched, &rep.repos) {
         Ok(v) => rep.internal = v,
@@ -760,6 +767,139 @@ fn grants(app: &App, server: &Value, warnings: &mut Vec<String>) -> Result<usize
         }
         Ok::<_, Error>(n)
     })
+}
+
+/// Takes in the API tokens of a dump made with `--tokens`, after the
+/// repositories their entries name: each as the old server kept it,
+/// its hash (its secret works as before), user (by name), name, kind,
+/// role, entries and times; an expired one stays expired. An entry is
+/// read as `token create` reads it, and one this build refuses, or of a
+/// repository not taken in, is dropped (a warning each). Left out, with
+/// a warning each: a token a trust rule gave (the rule is made again),
+/// one whose user is not here, one this build cannot read, and one
+/// left with no entry of those it had (it would name every repository
+/// of its user). How many it took in.
+fn take_tokens(app: &App, server: &Value, warnings: &mut Vec<String>) -> Result<usize> {
+    app.db.write(|tx| {
+        let (mut n, mut given) = (0, 0);
+        for t in rows(server, "tokens") {
+            if t.get("kind").and_then(Value::as_str) == Some("trust") {
+                given += 1;
+                continue;
+            }
+            let who = format!(
+                "API token {} of {}",
+                t.get("name").and_then(Value::as_str).unwrap_or("?"),
+                t.get("user").and_then(Value::as_str).unwrap_or("?")
+            );
+            let mut dropped = Vec::new();
+            let k = match kept_token(tx, t, &mut dropped)? {
+                Ok(k) => k,
+                Err(why) => {
+                    warnings.push(format!("{who} is left out: {why}"));
+                    continue;
+                }
+            };
+            for d in dropped {
+                warnings.push(format!("{who} drops entry {d}"));
+            }
+            if crate::auth::insert_kept_token(tx, &k)? {
+                n += 1;
+            } else {
+                warnings.push(format!(
+                    "{who} is left out: a token of its hash is here already"
+                ));
+            }
+        }
+        if given > 0 {
+            warnings.push(format!(
+                "{given} token(s) trust rules gave are not taken in: a CI job exchanges its OIDC token again once its rule is made again"
+            ));
+        }
+        Ok::<_, Error>(n)
+    })
+}
+
+/// Token row `t` of a dump as this build keeps it, the entries it
+/// dropped in `dropped` (each with why); or why it is left out.
+fn kept_token(
+    tx: &Transaction,
+    t: &Value,
+    dropped: &mut Vec<String>,
+) -> Result<std::result::Result<crate::auth::KeptToken, String>> {
+    use crate::auth::{Role, TokenKind};
+    let s = |k: &str| t.get(k).and_then(Value::as_str);
+    let Some(user) = s("user") else {
+        return Ok(Err("it names no user".into()));
+    };
+    let found = tx
+        .query_row("SELECT id FROM users WHERE name = ?1", [user], |r| r.get(0))
+        .optional()?;
+    let Some(user_id) = found else {
+        return Ok(Err(format!("its user {user} is not in the dump")));
+    };
+    let name = s("name").unwrap_or_default().trim();
+    if name.is_empty() {
+        return Ok(Err("it has no name".into()));
+    }
+    let Some(hash) = s("hash").and_then(|h| h.parse().ok()) else {
+        return Ok(Err("its hash is not a sha256".into()));
+    };
+    let kind = match s("kind") {
+        Some("user") => TokenKind::User,
+        Some("login") => TokenKind::Login,
+        k => return Ok(Err(format!("its kind {k:?} is not one this pkgpod knows"))),
+    };
+    let Some(role) = s("role").and_then(|r| Role::parse(r).ok()) else {
+        return Ok(Err(format!(
+            "its role {:?} is not one this pkgpod knows",
+            s("role")
+        )));
+    };
+    let Some(created) = t.get("created").and_then(Value::as_i64) else {
+        return Ok(Err("it says not when it was made".into()));
+    };
+    let Some(had) = s("repos").and_then(|r| serde_json::from_str::<Vec<String>>(r).ok()) else {
+        return Ok(Err("its repositories are not a list".into()));
+    };
+    let mut repos: Vec<String> = Vec::new();
+    for e in &had {
+        let e = match crate::auth::scope_entry(e) {
+            Ok(e) => e,
+            // It names the entry.
+            Err(why) => {
+                dropped.push(why.to_string());
+                continue;
+            }
+        };
+        let repo = crate::auth::entry_repo(&e);
+        let there = tx
+            .query_row("SELECT 1 FROM repos WHERE name = ?1", [repo], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !there {
+            dropped.push(format!("{e}: its repository was not taken in"));
+        } else if !repos.contains(&e) {
+            repos.push(e);
+        }
+    }
+    if !had.is_empty() && repos.is_empty() {
+        return Ok(Err(format!(
+            "none of its entries is left ({})",
+            std::mem::take(dropped).join("; ")
+        )));
+    }
+    Ok(Ok(crate::auth::KeptToken {
+        user: user_id,
+        name: name.to_string(),
+        hash,
+        kind,
+        repos,
+        role,
+        expires: t.get("expires").and_then(Value::as_i64),
+        created,
+        used: t.get("used").and_then(Value::as_i64),
+    }))
 }
 
 /// A grant's subject as the dump names it: `user:x` or `team:y`.
@@ -1166,16 +1306,17 @@ mod tests {
         );
         // The first admin of the new data is the old one now.
         assert!(!new_dir.join("admin-password").exists());
-        assert_eq!(rep.remake.len(), 3, "{:?}", rep.remake);
+        assert_eq!(rep.remake.len(), 2, "{:?}", rep.remake);
         assert_eq!(
             rep.remake[0],
             "pkgpod trust add ci --issuer https://issuer.example.invalid --audience aud \
              --claim ref=main --repos tree --minutes 15"
         );
-        assert!(rep.remake[1].starts_with("1 API token(s)"));
+        // The token, taken in.
+        assert_eq!(rep.tokens, 1);
         // The proxy's upstream secret is set again: none was taken in.
         assert_eq!(
-            rep.remake[2],
+            rep.remake[1],
             "pkgpod repo secret prox set basic --user USER --origin http://127.0.0.1:10 \
              (its upstream secret is not in a dump)"
         );
@@ -1210,12 +1351,12 @@ mod tests {
             "listeners",
             "badge_tokens",
             "keys",
+            "tokens",
         ] {
             assert_eq!(a[k], b[k], "{k}");
         }
         // Made again, not taken in.
         assert_eq!(b["trust_rules"], json!([]));
-        assert_eq!(b["tokens"], json!([]));
         assert_eq!(
             lines(&one.join("downloads.jsonl")),
             lines(&two.join("downloads.jsonl"))
@@ -1273,6 +1414,155 @@ mod tests {
             std::fs::read(one.join("rsa/server.secret")).unwrap(),
             new.keys.url_secret().unwrap()
         );
+    }
+
+    /// The API tokens of a dump made with --tokens are taken in after
+    /// the repositories: each works with its secret as before, for its
+    /// user, with its entries (a prefix entry as it was) and its times;
+    /// an expired one stays expired. An entry of a repository not taken
+    /// in, or one this build refuses, is dropped; a token left with
+    /// none, a trust rule's, one of a user not in the dump and one of a
+    /// hash here already are left out. Each is said.
+    #[test]
+    fn dump_tokens_are_taken_in_and_work_with_their_secrets() {
+        use crate::auth::{Role, TokenKind};
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        seed(&old, d.path());
+        let make = |name: &str, repos: &[&str], role, expires| {
+            let repos: Vec<String> = repos.iter().map(|r| r.to_string()).collect();
+            let (secret, _) = old
+                .auth
+                .create_token("alice", name, &repos, role, expires, TokenKind::User)
+                .unwrap();
+            secret
+        };
+        let pre = make("pre", &["tree:monthly/", "prox"], Role::Write, None);
+        let late = make("late", &["tree"], Role::Read, Some(1));
+        let one = d.path().join("one");
+        export(&old, &one, all(), &mut |_| {}).unwrap();
+        // Rows of a token of each case left: the seed's token (laptop)
+        // with another name, user, kind, entries or hash.
+        let sj = one.join("server.json");
+        let mut server = json_file(&sj);
+        let laptop = server["tokens"][0].clone();
+        assert_eq!(laptop["name"], "laptop");
+        let row = |name: &str, user: &str, kind: &str, repos: &str, hash: &str| {
+            let mut r = laptop.clone();
+            for (k, v) in [
+                ("name", name),
+                ("user", user),
+                ("kind", kind),
+                ("repos", repos),
+                ("hash", hash),
+            ] {
+                r[k] = v.into();
+            }
+            r
+        };
+        let h = |c: &str| c.repeat(64);
+        let more = [
+            row(
+                "part",
+                "alice",
+                "user",
+                r#"["tree","gone","tree"]"#,
+                &h("a"),
+            ),
+            row("gone", "alice", "user", r#"["gone:monthly/"]"#, &h("b")),
+            row("bad", "alice", "user", r#"["tree:../x"]"#, &h("c")),
+            row("x", "bob", "user", "[]", &h("d")),
+            row("ci", "alice", "trust", r#"["tree"]"#, &h("e")),
+            row(
+                "again",
+                "alice",
+                "login",
+                "[]",
+                laptop["hash"].as_str().unwrap(),
+            ),
+        ];
+        server["tokens"].as_array_mut().unwrap().extend(more);
+        std::fs::write(&sj, serde_json::to_vec(&server).unwrap()).unwrap();
+
+        let new = open(&d.path().join("new"));
+        let opt = ImportOptions {
+            blobs_from: vec![d.path().join("data/storages/main/store")],
+            ..Default::default()
+        };
+        let rep = import(&new, &one, &opt, &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.tokens, 4, "laptop, pre, late, part");
+        let w = &rep.warnings;
+        assert_eq!(w.len(), 6, "{w:?}");
+        assert_eq!(
+            w[0],
+            "API token part of alice drops entry gone: its repository was not taken in"
+        );
+        assert_eq!(
+            w[1],
+            "API token gone of alice is left out: none of its entries is left \
+             (gone:monthly/: its repository was not taken in)"
+        );
+        assert!(
+            w[2].starts_with(
+                "API token bad of alice is left out: none of its entries is left (tree:../x: "
+            ) && !w[2].contains("tree:../x: tree:../x"),
+            "{w:?}"
+        );
+        assert_eq!(
+            w[3],
+            "API token x of bob is left out: its user bob is not in the dump"
+        );
+        assert_eq!(
+            w[4],
+            "API token again of alice is left out: a token of its hash is here already"
+        );
+        assert!(
+            w[5].starts_with("1 token(s) trust rules gave are not taken in"),
+            "{w:?}"
+        );
+        assert!(
+            !rep.remake.iter().any(|m| m.contains("API token")),
+            "{:?}",
+            rep.remake
+        );
+
+        // As they were, times too (before a use sets one).
+        let rows = |a: &App| {
+            let mut v: Vec<_> = a
+                .auth
+                .tokens(Some("alice"))
+                .unwrap()
+                .into_iter()
+                .map(|t| {
+                    (
+                        t.name, t.kind, t.repos, t.role, t.expires, t.created, t.used,
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let mut was = rows(&old);
+        was.push((
+            "part".into(),
+            "user".into(),
+            vec!["tree".into()],
+            Role::Read,
+            None,
+            laptop["created"].as_i64().unwrap(),
+            None,
+        ));
+        was.sort();
+        assert_eq!(rows(&new), was);
+        // Each works with its secret, its entries as they were; the
+        // expired one does not.
+        let c = new.auth.token(&pre).expect("pre works");
+        let scope = c.scope.as_ref().unwrap();
+        assert_eq!(scope.repos, ["tree:monthly/", "prox"]);
+        assert_eq!(scope.role, Role::Write);
+        assert_eq!(c.fence("tree").unwrap().prefixes(), ["monthly/"]);
+        assert!(new.auth.token(&late).is_none(), "late has expired");
     }
 
     /// A team's admins, a protected label and a template hook come

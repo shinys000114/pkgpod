@@ -3055,6 +3055,90 @@ fn dump_names_go_over_with_their_times() {
     assert!(out.contains(&said), "{out}");
 }
 
+/// Every API token of the data in `data_dir` as it is kept, a JSON
+/// array a token: user, name, hash, kind, entries, role, expires,
+/// created, used.
+fn token_rows(data_dir: &Path) -> Vec<String> {
+    let c = rusqlite::Connection::open(data_dir.join("pkgpod.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    let mut st = c
+        .prepare(
+            "SELECT json_array(u.name, t.name, hex(t.hash), t.kind, t.repos, t.role, t.expires,
+                               t.created, t.used)
+             FROM tokens t JOIN users u ON u.id = t.user ORDER BY u.name, t.name",
+        )
+        .unwrap();
+    st.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A dump made with --tokens carries the API tokens and the import
+/// takes them in as they were (hashes, entries, times): on the new
+/// server a token works with its secret as on the old one, a prefix
+/// token writes only under its prefix, and an expired one stays
+/// refused.
+#[test]
+fn dump_tokens_go_over_and_work_with_their_secrets() {
+    let mut s = Server::start();
+    s.add_repo("storage files");
+    upload_text(&s, "storage", "top.txt", "top");
+    let read = s.add_token("reader --repos storage");
+    let pre = s.add_token("ci --repos storage:monthly/ --write");
+    let late = s.add_token("late --repos storage --expires-days 1");
+    sql(&s, "UPDATE tokens SET expires = 1 WHERE name = 'late'");
+    let top = s.url("/storage/top.txt");
+    assert_eq!(get(&top, None).0, 401);
+    assert_eq!(get(&top, Some(("token", &read))), (200, "top".into()));
+    assert_eq!(get(&top, Some(("token", &late))).0, 401);
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let old = s.dir.path().join("data");
+    let was = token_rows(&old);
+    assert_eq!(was.len(), 4, "the CLI's login token and three: {was:?}");
+    let dump = s.dir.path().join("dump");
+    let (ok, out) = s.admin(&["export", dump.to_str().unwrap(), "--tokens"]);
+    assert!(ok, "{out}");
+
+    let (cfg2, d2, mport) = elsewhere(&s, "taken");
+    let old_main = old.join("storages/main/store");
+    let (ok, out) = admin_of(
+        &cfg2,
+        &[
+            "import",
+            dump.to_str().unwrap(),
+            "--blobs-from",
+            old_main.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("\n4 API token(s) taken in\n"), "{out}");
+    assert!(!out.contains("API token(s) of the old server"), "{out}");
+    assert!(!out.contains("warning:"), "{out}");
+    assert_eq!(token_rows(&d2), was);
+
+    // Served from the new data, on the old serving port.
+    s.api = format!("http://127.0.0.1:{mport}");
+    s.child = serve(&cfg2, Stdio::inherit());
+    s.wait_api();
+    s.wait_listening(s.serve_port, Some("default"));
+    assert_eq!(get(&top, Some(("token", &read))), (200, "top".into()));
+    assert_eq!(get(&top, Some(("token", &late))).0, 401);
+    let put = |path: &str| {
+        let url = s.url(&format!("/storage/{path}"));
+        put_with(&url, ("token", &pre), format!("put {path}"))
+    };
+    let (st, body) = put("monthly/hello.txt");
+    assert_eq!(st, 201, "{body}");
+    let (st, body) = put("hello.txt");
+    assert_eq!(st, 403, "{body}");
+    assert!(
+        body.contains("this token may write only under storage:monthly/"),
+        "{body}"
+    );
+}
+
 /// A proxy's upstream generation goes up when a change of its settings
 /// changes its upstream, and only then; a dump carries it, and each
 /// cache row with the fetch it came from.

@@ -539,10 +539,11 @@ enum AdminCmd {
     },
     /// Take a dump (from admin export) into a new data directory: the
     /// configured one, with no database yet, the server not running on
-    /// it. Repositories are taken in whole or not at all; trust rules
-    /// and API tokens are made again (it prints what to make). Exits 1 if
-    /// a repository could not be taken in or the check after it finds
-    /// problems.
+    /// it. Repositories are taken in whole or not at all, then the API
+    /// tokens the dump has (export --tokens); trust rules, and API
+    /// tokens otherwise, are made again (it prints what to make). Exits
+    /// 1 if a repository could not be taken in or the check after it
+    /// finds problems.
     Import {
         /// The dump's directory.
         from: PathBuf,
