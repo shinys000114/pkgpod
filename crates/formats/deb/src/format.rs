@@ -1502,6 +1502,7 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
         .get("valid_days")
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let snapshots = snapshots(settings);
     let inputs_of = |dist_state: &Digest| {
         json!({
             "generator": GENERATOR,
@@ -1512,6 +1513,7 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
             "by_hash": bool_of(settings, "by_hash"),
             "valid_days": valid_days,
             "key": cx.signer.key_id(cx.key()).unwrap_or_default(),
+            "snapshots": snapshots,
         })
     };
     let mut view = Edit::new(objs, pkgpod_engine::tree::empty());
@@ -1606,7 +1608,7 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
             view.put(&format!("dists/{name}"), old)?;
             continue;
         }
-        let gen_dist = generate_dist(cx, name, def, &pkgs, &srcs, valid_days)?;
+        let gen_dist = generate_dist(cx, name, def, &pkgs, &srcs, valid_days, &snapshots)?;
         for (rel, data) in gen_dist {
             let (d, n) = cx.store.put_bytes(&data)?;
             view.put(
@@ -1635,6 +1637,17 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
     Ok(Some(view.finish()?))
 }
 
+/// The `Snapshots:` field of a repository's Release files: its first
+/// address (`urls`), where `@<time>/` serves the version that was
+/// current then, with `@SNAPSHOTID@` for apt to fill in. None without
+/// an address: apt takes only an absolute one, and a repository served
+/// at `/<name>/` of every listener has none of its own.
+fn snapshots(settings: &Value) -> Option<String> {
+    let first = settings.get("urls")?.as_array()?.first()?.as_str()?;
+    let sep = if first.ends_with('/') { "" } else { "/" };
+    Some(format!("{first}{sep}@@SNAPSHOTID@/"))
+}
+
 /// The files of `dists/<name>/`, relative to it.
 fn generate_dist(
     cx: &PublishCx,
@@ -1643,6 +1656,7 @@ fn generate_dist(
     pkgs: &[Pkg],
     srcs: &[Src],
     valid_days: i64,
+    snapshots: &Option<String>,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let settings = &cx.repo.settings;
     let pick = |own: &str, repo: &str| {
@@ -1673,6 +1687,7 @@ fn generate_dist(
         not_automatic: def.not_automatic,
         but_automatic_upgrades: def.but_automatic_upgrades,
         acquire_by_hash: bool_of(settings, "by_hash"),
+        snapshots: snapshots.clone(),
     };
     let mut archs: Vec<String> = def.architectures.clone();
     if archs.is_empty() {

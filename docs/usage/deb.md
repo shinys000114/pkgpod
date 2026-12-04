@@ -292,6 +292,20 @@ echo 'deb-src [signed-by=/etc/apt/keyrings/ppa.asc] https://pkg.example.org/ppa/
 Not signed (`sign=false`): `[trusted=yes]` in place of `[signed-by=...]`
 (`Trusted: yes` in deb822).
 
+A repository with an address (`urls`) says in its Release files where
+it is found as it was at a time, at its first address:
+
+```text
+Snapshots: https://pkg.example.org/ppa/@@SNAPSHOTID@/
+```
+
+apt 2.7 and later read it for `apt update --snapshot <id>` and a
+deb822 `Snapshot: <id>`, with nothing set on the client: apt asks for
+`@<id>/` (`@20261101T000000Z/`) under that address. A change of the
+addresses publishes the repository again with the new first one. One
+without an address (served at `/<name>/` of every listener) has no
+such line, as apt takes only an absolute address there.
+
 A labelled version, as it was when labelled:
 
 ```text

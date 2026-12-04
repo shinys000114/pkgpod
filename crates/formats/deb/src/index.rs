@@ -93,6 +93,10 @@ pub struct ReleaseMeta {
     /// Index files can also be fetched by their sha256 and sha512
     /// (`by-hash/`).
     pub acquire_by_hash: bool,
+    /// Where apt finds this archive as it was at a time (`apt
+    /// --snapshot`, deb822 `Snapshot:`): an absolute address in which
+    /// apt puts the snapshot's id for `@SNAPSHOTID@`.
+    pub snapshots: Option<String>,
 }
 
 impl ReleaseMeta {
@@ -109,6 +113,7 @@ impl ReleaseMeta {
             not_automatic: false,
             but_automatic_upgrades: false,
             acquire_by_hash: false,
+            snapshots: None,
         }
     }
 }
@@ -177,6 +182,9 @@ pub fn release_text(
     }
     if meta.acquire_by_hash {
         p.set("Acquire-By-Hash", "yes");
+    }
+    if let Some(s) = &meta.snapshots {
+        p.set("Snapshots", s.clone());
     }
     p.set("Architectures", architectures.join(" "));
     p.set("Components", components.join(" "));
@@ -308,6 +316,15 @@ mod tests {
         let amd = text.find("main/binary-amd64/Packages").unwrap();
         let arm = text.find("main/binary-arm64/Packages").unwrap();
         assert!(amd < arm, "files sorted by path");
+        assert!(!text.contains("Snapshots:"), "{text}");
+        meta.snapshots = Some("https://h.example.org/ppa/@@SNAPSHOTID@/".into());
+        let text = release_text(&meta, &["amd64".into()], &["main".into()], &[]);
+        assert!(
+            text.contains(
+                "\nSnapshots: https://h.example.org/ppa/@@SNAPSHOTID@/\nArchitectures: amd64\n"
+            ),
+            "{text}"
+        );
         assert_eq!(
             component_release(&meta, "main", "arm64"),
             "Origin: o\nLabel: l\nArchive: noble\nSuite: noble\nCodename: noble\nArchitecture: arm64\nComponent: main\n"

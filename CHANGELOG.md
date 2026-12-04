@@ -77,7 +77,10 @@ Formats:
   strongest; a Release whose SHA512 table is malformed or gives a file
   another size than its SHA256 one, or whose InRelease and Release
   differ in either, is refused (imports read Release files the same
-  way).
+  way). A hosted repository with an address (`urls`) has `Snapshots:
+  <first address>@@SNAPSHOTID@/` in its Release files, published again
+  when its addresses change, for `apt update --snapshot` and deb822
+  `Snapshot:` without a client setting.
 - **Files**: trees uploaded by path, each file with the modification
   time given (`mtime`, whole unix seconds up to the end of the year
   9999; another value is refused) or the upload's; links (`master/latest`) that

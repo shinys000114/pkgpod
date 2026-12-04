@@ -362,3 +362,41 @@ fn a_key_from_gpg_is_imported_and_signs() {
     gpgv.arg("--keyring").arg(&ring).arg(&inrelease);
     succeeded(outcome(gpgv.output().unwrap()));
 }
+
+/// A repository with addresses names where apt finds it as it was at a
+/// time (`Snapshots:`, `@SNAPSHOTID@` for apt to fill in), at its first
+/// address, signed with the rest; a change of the addresses publishes
+/// it again with the new one, and one without any names none.
+#[test]
+fn deb_release_snapshots_follow_the_urls() {
+    if !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    main_key(&s);
+    let (one, two) = (s.url("/team/ppa/"), s.url("/other/ppa/"));
+    let urls = format!("urls={one},{}", s.url("/third/ppa/"));
+    repo(&s, &format!("ppa -s {urls} -s visibility=public"));
+    dist(&s, "ppa", "noble");
+    let release = |base: &str| {
+        let (st, text) = get(&format!("{base}dists/noble/Release"), None);
+        assert_eq!(st, 200, "{base}: {text}");
+        let (_, signed) = get(&format!("{base}dists/noble/InRelease"), None);
+        assert!(signed.contains(&text), "InRelease signs the same: {signed}");
+        text.lines()
+            .find_map(|l| l.strip_prefix("Snapshots: "))
+            .map(String::from)
+    };
+    assert_eq!(release(&one), Some(format!("{one}@@SNAPSHOTID@/")));
+    s.cli(&["repo", "set", "ppa", &format!("urls={two}")])
+        .unwrap();
+    assert_eq!(release(&two), Some(format!("{two}@@SNAPSHOTID@/")));
+    let v = s.json(&["versions", "ppa"]);
+    assert_eq!(v[0]["summary"], "republished", "{v}");
+    // No address: served at /<name>/ of every listener, none to name.
+    s.cli(&["repo", "set", "ppa", "urls="]).unwrap();
+    assert_eq!(release(&s.url("/ppa/")), None);
+    repo(&s, "plain -s visibility=public");
+    dist(&s, "plain", "noble");
+    assert_eq!(release(&s.url("/plain/")), None);
+}
