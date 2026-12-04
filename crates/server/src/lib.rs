@@ -942,6 +942,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     let counts = stats::writer(app.clone());
     let failed = auth::failed_writer(app.clone());
     let hooks = webhooks::worker(app.clone());
+    let lag = serving::mirrors::watch(app.clone());
     let disks = ops::disk::watch(app.clone());
     let caches = ops::cache::watch(app.clone());
     let daily = ops::daily::spawn(app.clone());
@@ -991,6 +992,7 @@ pub async fn run(app: Arc<App>) -> Result<(), String> {
     republish.abort();
     daily.abort();
     hooks.abort();
+    lag.abort();
     disks.abort();
     caches.abort();
     // Meanwhile the jobs stop (a sync's rsync with it), up to JOBS_STOP:

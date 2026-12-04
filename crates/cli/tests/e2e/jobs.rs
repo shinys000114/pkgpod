@@ -3778,3 +3778,69 @@ fn versioned_files_mirror_keeps_and_drops_syncs() {
         .join("data/storages/main/trees/plain/iso/b.iso");
     assert_eq!(std::fs::metadata(plain).unwrap().nlink(), 1);
 }
+
+/// A host's mirrors.json, after a sync: tunasync's fields of each
+/// mirror the caller may read, its size as the sync measured its tree
+/// (the job's report says what the sync took), its upstream's host
+/// alone to an anonymous caller and the whole address to a server
+/// admin; a private mirror only to who may read it.
+#[test]
+fn mirror_status_json_after_a_sync() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    key(&s, "main");
+    public_deb(&s, "up", "name=stable components=main");
+    upload_deb(&s, "up", "hello", "1.0", "amd64", "");
+    let (_, key) = get(&s.url("/up/key.asc"), None);
+    let keyring = format!("keyring={key}");
+    let source = s.url("/up/");
+    let spec = format!("mir deb mirror source={source} dists=stable visibility=public");
+    s.add_repo_with(&spec, &[&keyring]);
+    s.add_repo("acme deb mirror source=http://acme.example.org/debian/ dists=stable");
+    s.pkgpod("sync mir --wait");
+    let jobs = s.json(&["jobs", "mir"]);
+    let m = &jobs[0]["report"]["measure"];
+    let measured = m["seconds"].is_u64()
+        && m["samples"].as_u64() >= Some(1)
+        && m["tree_files"].as_u64() > Some(0)
+        && m["tree_bytes"].as_u64() > Some(0);
+    assert!(measured, "{jobs}");
+    let log = s.json(&["job", &jobs[0]["id"].to_string()])["log"].to_string();
+    assert!(log.contains("measured: "), "{log}");
+
+    let url = s.url("/.well-known/pkgpod/mirrors.json");
+    let (st, body) = get(&url, None);
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+    let mir = &v[0];
+    assert_eq!(mir["name"], "mir", "{v}");
+    assert_eq!(mir["status"], "success", "{v}");
+    assert_eq!(mir["path"], "/mir/", "{v}");
+    assert_eq!(mir["upstream"], "127.0.0.1", "{v}");
+    assert_eq!(mir["size_bytes"], m["tree_bytes"], "{v}");
+    assert!(
+        mir["last_update_ts"].is_i64() && mir["last_update"].is_string(),
+        "{v}"
+    );
+    assert_eq!(mir["last_ended_ts"], mir["last_update_ts"], "{v}");
+    for k in ["next_schedule", "next_schedule_ts", "behind"] {
+        assert!(mir[k].is_null(), "{k}: {v}");
+    }
+    assert!(!body.contains("/up/") && !body.contains("acme"), "{body}");
+
+    let pw = admin_password(&s);
+    let (_, body) = get(&url, Some(("admin", pw.as_str())));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let names: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["acme", "mir"], "{v}");
+    assert_eq!(v[0]["status"], "none", "{v}");
+    assert_eq!(v[1]["upstream"], source.as_str(), "{v}");
+}

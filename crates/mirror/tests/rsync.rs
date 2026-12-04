@@ -724,3 +724,33 @@ fn apt_mirror_failed_check_ends_failed_without_a_trace() {
     m.keyring = None;
     failed(&m, "is not what its index lists");
 }
+
+/// One file of the source read for the mirror status's lag watch: its
+/// bytes, none where there is no such file, a refused path or a source
+/// that does not answer an error.
+#[test]
+fn mirror_status_reads_one_file_of_the_source() {
+    let up = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(up.path().join("project/trace")).unwrap();
+    let trace = "Date: Fri, 04 Dec 2026 01:05:07 +0000\nArchive serial: 2026120401\n";
+    std::fs::write(up.path().join("project/trace/master"), trace).unwrap();
+    let Some(d) = Daemon::start(up.path()) else {
+        return;
+    };
+    let m = mirror(&d.url, Mode::Apt);
+    let scratch = tempfile::tempdir().unwrap();
+    let read = |rel: &str| pkgpod_mirror::rsync::read_file(&m, rel, scratch.path());
+    let got = read("project/trace/master").unwrap();
+    assert_eq!(got.as_deref(), Some(trace.as_bytes()));
+    assert_eq!(read("project/trace/gone").unwrap(), None);
+    assert!(read("../etc/passwd").is_err());
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+    drop(d);
+    let mut gone = m.clone();
+    gone.connect_timeout = 2;
+    assert!(read_with(&gone, scratch.path()).is_err());
+}
+
+fn read_with(m: &RsyncMirror, scratch: &Path) -> Result<Option<Vec<u8>>, Error> {
+    pkgpod_mirror::rsync::read_file(m, "project/trace/master", scratch)
+}

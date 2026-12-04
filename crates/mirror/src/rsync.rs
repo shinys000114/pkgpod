@@ -998,3 +998,46 @@ fn wait(child: &mut Child, cancel: &AtomicBool) -> Result<i32, Error> {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// One file of the source, `rel` below it, read for a check between
+/// syncs (where the upstream stands): its bytes, or None where the
+/// source has no such file. It goes through `scratch` (made, and the
+/// file removed after), rsync held to the mirror's timeouts.
+pub fn read_file(m: &RsyncMirror, rel: &str, scratch: &Path) -> Result<Option<Vec<u8>>, Error> {
+    crate::safe_rel(rel)?;
+    std::fs::create_dir_all(scratch)?;
+    let to = scratch.join("read");
+    let _ = std::fs::remove_file(&to);
+    let source = m.source();
+    let sep = if source.ends_with('/') { "" } else { "/" };
+    let out = m
+        .source
+        .command(&m.rsync)
+        .args(["--no-motd", "--times", "--no-perms"])
+        .arg(format!("--timeout={}", m.io_timeout))
+        .arg(format!("--contimeout={}", m.connect_timeout))
+        .arg(format!("{source}{sep}{rel}"))
+        .arg(&to)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| Error::Config(format!("running {}: {e}", m.rsync.display())))?;
+    let read = match out.status.code() {
+        Some(0) => Ok(Some(std::fs::read(&to)?)),
+        // No such file (or another file error: told as none).
+        Some(23) => Ok(None),
+        c => {
+            let c = c.unwrap_or(20);
+            let said = String::from_utf8_lossy(&out.stderr);
+            let first = said.lines().map(|l| m.said(l.to_string())).next();
+            Err(Error::Upstream(format!(
+                "rsync exited {c} ({}){}",
+                exit_meaning(c),
+                first.map(|l| format!(": {l}")).unwrap_or_default()
+            )))
+        }
+    };
+    let _ = std::fs::remove_file(&to);
+    read
+}

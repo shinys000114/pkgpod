@@ -808,6 +808,17 @@ Operations:
   state at once (the last one sent is the state now) and the same
   state again once a UTC day at most, so a chat or push hook hears of
   them without Prometheus.
+- Mirror status: `/.well-known/pkgpod/mirrors.json` on every serving
+  listener lists the host's mirrors the caller may read in tunasync's
+  fields (status, last update, last start and end, next schedule, size,
+  upstream), the upstream's host name alone below Write. An hourly lag
+  watch asks each deb mirror with a schedule where its upstream stands
+  (its trace's archive serial, one file over rsync or a GET, else its
+  dists' Release dates): `pkgpod_mirror_behind_seconds`, the `behind`
+  field, and a `mirror-lag` webhook event past the mirror's
+  `lag_alert_hours` (24) and once it caught up. A sync's report
+  `measure`s it: how long, its tree's files and bytes, and the memory
+  peaks of the server, its cgroup and its rsync while it ran.
 - Health and readiness without a login: `/healthz` and `/readyz` on the
   management listener, `/.well-known/pkgpod/healthz` and `readyz` on
   every serving listener. readyz is 503 while the server stops or its

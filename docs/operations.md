@@ -1532,6 +1532,33 @@ sync as stopped, and its Jobs filter has stopped jobs and republishes.
 `/metrics` has each repository's stopped jobs and the jobs that ran
 them again (`pkgpod_jobs_stopped`, `pkgpod_jobs_retried`).
 
+### Measuring a large sync
+
+A sync measures what it takes, for sizing the machine before a large
+mirror's first sync, or a mirror's versions turned on: its report
+(`pkgpod job <id> --json`, `GET /api/v1/jobs/<id>`) has `measure`, and
+its log a `measured:` line:
+
+- `seconds` it ran, and `samples`: memory is read every five seconds;
+- `rss_peak`: the most resident memory of the server's process,
+  `cgroup_anon_peak` and `cgroup_file_peak`: of its cgroup's (the
+  unit's, cgroup v2) anonymous memory and page cache. These are the
+  whole server's while the sync ran: other jobs and requests count
+  too, so measure a first sync alone;
+- `children_rss_peak`: the most its own processes held together
+  (rsync and the receiver it forks), read from
+  `/proc/<pid>/task/<tid>/children`;
+- `tree_files` and `tree_bytes`: the mirror's tree after a sync that
+  ran to its end (failed or not), its regular files and their bytes.
+  The tree is walked once more for it, mostly from the cache rsync
+  just filled. The mirror status's `size` is the last good sync's.
+
+A value that cannot be read (not Linux, cgroup v1, no
+`CONFIG_PROC_CHILDREN`) is left out. For a first sync of a large
+mirror: pause the schedules, let nothing else run, sync it with
+`pkgpod sync <name> -w`, then read the job's `measure` and `df` for the
+disk; `/metrics` shows the process and cgroup memory as it goes.
+
 ## The audit log
 
 Every change is a row of the audit log: when, who, what and to what.
@@ -1607,7 +1634,11 @@ What the server guards by itself is under [Disk space](#disk-space),
   `pkgpod_repository_offline` (1 while its storage, or a group's a
   member's, is offline: it answers 503);
 - `pkgpod_mirror_sync_ok` (1 if the last finished sync went well),
-  `pkgpod_mirror_last_success_timestamp_seconds`;
+  `pkgpod_mirror_last_success_timestamp_seconds`,
+  `pkgpod_mirror_behind_seconds` (how long a deb mirror's upstream has
+  been ahead of it, 0 when it is not, as the [lag
+  watch](#mirror-status-and-lag) last found; a mirror it could not
+  compare has none);
 - `pkgpod_jobs_stopped` and `pkgpod_jobs_retried` (a repository's jobs
   kept that the server stopped under, and that ran one again);
 - `pkgpod_proxy_cache_bytes`;
@@ -1682,6 +1713,7 @@ Worth an alert: `pkgpod_disk_state{state="warn"}` or `"refuse"` at 1,
 `pkgpod_storage_offline` at 1, `pkgpod_run_outcome{outcome="ok"}` at 0
 or `pkgpod_run_last_success_timestamp_seconds` more than two days old,
 `pkgpod_audit_chain_broken` at 1, `pkgpod_mirror_sync_ok` at 0,
+`pkgpod_mirror_behind_seconds` past a day,
 `pkgpod_storage_cache_up` at 0, and a rising
 `pkgpod_requests_rejected_total`.
 
@@ -1970,6 +2002,45 @@ right to read the repository a badge is not found (404), answered as
 one of a repository that is not there and kept by no shared cache
 (`private, no-cache`, `Vary: Authorization`). A repository's Badges
 card in the console gives each badge's Markdown.
+
+### Mirror status and lag
+
+Every serving listener answers `/.well-known/pkgpod/mirrors.json` on
+any host: the host's mirrors, in the fields of tunasync's status JSON
+(mirror sites build their status pages from it), an array of:
+
+| Field | What |
+| --- | --- |
+| `name`, `format`, `path` | The mirror, and its address on the host (`/debian/`). |
+| `status` | Its last sync: `success`, `failed` (or cancelled), `syncing`, `pre-syncing` (queued, or to run again as the server starts), `none` (never synced). |
+| `last_update`, `last_update_ts` | When its last good sync ended: `2026-12-04 09:00:00 +0000`, and Unix seconds. |
+| `last_started`, `last_ended` (`_ts`) | When its last sync started, and when one last ended, well or not. |
+| `next_schedule` (`_ts`) | When its schedule syncs it next (null: no schedule, or schedules paused). |
+| `size`, `size_bytes` | Its tree as its last good sync [measured](#measuring-a-large-sync) it: `1.2 TiB`. |
+| `upstream` | Its source's host name (no path, port or user); the whole address to who may write the mirror. |
+| `behind` | Seconds its upstream has been ahead of it (0: it is not), as the lag watch last found; null where not known. |
+| `offline`, `is_master` | Its storage is offline (it answers 503); always true. |
+
+Times without a value are null. It lists the mirrors with an address on
+that host, or, where the caller may read none of those, the mirrors
+without an address, as the host's page lists repositories; of those,
+the ones the caller may read (anonymous callers: the public ones). An
+anonymous answer may be kept by a shared cache but is revalidated
+(`Vary: Authorization`); one with credentials is private.
+
+The lag watch asks, every hour (the first time a minute after the
+start), each deb mirror with a `schedule` where its upstream stands,
+as a sync fetches from it: the `Archive serial` of the upstream's
+trace (`project/trace/master`, else the one its host wrote), one file
+read over rsync or with a GET, compared with the trace in the mirror's
+tree; without traces, each dist's Release `Date`. A mirror whose
+upstream has a newer state is behind since that state was made (as it
+says; else since the watch found it). Once that is longer than the
+mirror's `lag_alert_hours` (default 24; 0: never told), a `mirror-lag`
+webhook event (`behind`) goes to the webhooks that take it, once, and
+another (`caught-up`) once it is not behind any more. An upstream that
+does not answer leaves what was found before. A mirror without a
+schedule, synced only when asked, is not asked about.
 
 ### Logs and the overview
 

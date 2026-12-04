@@ -13,8 +13,10 @@
 //! rests it; and one that answers again after, `recovered`) and
 //! `server` (the server's own alerts: a disk past a threshold or below
 //! them again, a scrub's problems, a failed garbage collection;
-//! [`server_event`]). A hook takes some of them, for all repositories
-//! or some; `server` only a hook of every repository.
+//! [`server_event`]) and `mirror-lag` (a mirror behind its upstream
+//! past its `lag_alert_hours`, `behind`, and `caught-up` after;
+//! [`mirror_lag`]). A hook takes some of them, for all repositories or
+//! some; `server` only a hook of every repository.
 //!
 //! A hook's kind says how a delivery is sent:
 //!
@@ -74,6 +76,7 @@ pub const EVENTS: &[&str] = &[
     "job-failed",
     "upstream",
     "server",
+    "mirror-lag",
 ];
 pub const KINDS: &[&str] = &["json", "github", "slack", "template"];
 /// What a template may hold, each as `{{name}}`.
@@ -705,6 +708,17 @@ fn server_event_at(app: &App, alert: Alert, summary: &str, now: i64) -> Result<u
     })
 }
 
+/// Tells what the mirror lag watch found of mirror `repo` (payload
+/// `payload`, its `time` when it was found) to the active hooks made
+/// by then that take `mirror-lag`, of every repository or of it: queued
+/// at once, sent with the watch's next round. How many hooks it was
+/// queued for.
+pub fn mirror_lag(app: &App, repo: &str, payload: &Value) -> Result<usize> {
+    let e = Event::at("mirror-lag", repo, payload.clone());
+    let to = fan_out(app, std::slice::from_ref(&e), None)?;
+    Ok(to.first().map_or(0, Vec::len))
+}
+
 /// A ping to one hook, delivered with the next round.
 pub fn ping(app: &App, name: &str) -> Result<i64> {
     let id = hook_id(app, name)?;
@@ -1181,6 +1195,12 @@ fn summary(p: &Value) -> String {
         "job" => format!("{} {}: {}", s("kind"), s("state"), s("summary")),
         "ping" => format!("pkgpod webhook {}: ping", s("hook")),
         "upstream" => format!("upstream {}: {}", s("origin"), s("state")),
+        "mirror-lag" if s("state") == "behind" => format!(
+            "{} hours behind its upstream (lag_alert_hours: {})",
+            p["behind"].as_i64().unwrap_or(0) / 3600,
+            p["limit"].as_i64().unwrap_or(0) / 3600
+        ),
+        "mirror-lag" => "caught up with its upstream".to_string(),
         "server" if !s("summary").is_empty() => s("summary"),
         "server" => format!("pkgpod: {} {}", s("subject"), s("state")),
         e => format!("pkgpod: {e}"),

@@ -1291,6 +1291,7 @@ kind changed are not sent where it goes now: they fail, and
 | `job-failed` | Only one that did not end well. |
 | `upstream` | A proxy's source, its upstream or a fallback, began to fail (`failing`), or answers again after (`recovered`). |
 | `server` | The server's own alerts, of no repository: a disk at or past a threshold or below them again, a scrub that found damaged or missing files, a garbage collection that failed. For webhooks of every repository only. |
+| `mirror-lag` | A deb mirror with a schedule whose upstream has been ahead of it for longer than its `lag_alert_hours` (default 24): `behind`, once; `caught-up` once it is not behind any more ([Mirror status and lag](../operations.md#mirror-status-and-lag)). |
 
 | Kind | Sends |
 | --- | --- |
@@ -1306,9 +1307,11 @@ current version: see [Versions](#versions-labels-and-snapshots)),
 `kind`, `state`, `summary`; for an upstream `origin`
 (`https://host[:port]`) and `state`, nothing of the file asked;
 for a `server` event no `repo`, but `subject`, `state` and `summary`
-(below).
-Events other than `upstream` and `server` are taken from what the
-server records, so none is missed whatever caused it. A webhook is sent what happens from
+(below); for a `mirror-lag` `state`, `behind` and `limit` (seconds),
+`since` (Unix seconds), `serial` and `upstream_serial` (the archive
+serials, where traces give them).
+Events other than `upstream`, `server` and `mirror-lag` are taken from
+what the server records, so none is missed whatever caused it. A webhook is sent what happens from
 the second it is made on, never what happened before, however late the
 server reads it. A delivery that fails is tried again after 1, 5 and 30
 minutes and 2 hours, and deliveries are kept 30 days.
@@ -1349,7 +1352,7 @@ placeholders filled in:
 
 | Placeholder | Filled with |
 | --- | --- |
-| `{{event}}` | The event: `version`, `label`, `job`, `job-failed`, `upstream`, `server`, or `ping` for `webhook ping`. |
+| `{{event}}` | The event: `version`, `label`, `job`, `job-failed`, `upstream`, `server`, `mirror-lag`, or `ping` for `webhook ping`. |
 | `{{repo}}` | The repository; empty for a ping and a `server` event. |
 | `{{version}}` | A version's or a label's version number; else empty. |
 | `{{summary}}` | What happened, in a few words: a version's summary, `label rel-1 on version 3`, `sync failed: <why>`, `upstream https://host: failing`, `garbage collection failed: <why>`, `pkgpod webhook <name>: ping`. |

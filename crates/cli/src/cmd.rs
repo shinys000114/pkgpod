@@ -351,7 +351,8 @@ pub enum WebhookCmd {
         /// version, label, job, job-failed, upstream (a proxy's source
         /// failing, or answering again), server (a disk filling, a
         /// failed garbage collection, a scrub's problems; not with
-        /// --repos).
+        /// --repos), mirror-lag (a mirror behind its upstream past its
+        /// lag_alert_hours, and caught up after).
         #[arg(long, value_delimiter = ',', required = true)]
         events: Vec<String>,
         /// Only these repositories (default: all).

@@ -27,6 +27,7 @@ pub(crate) mod fallback;
 pub mod group;
 pub(crate) mod history;
 pub mod hosts;
+pub mod mirrors;
 pub mod proxy;
 pub mod stats;
 pub mod status;
@@ -663,6 +664,9 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         })
         .await
         .unwrap_or_else(|_| status(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+    if let Some(r) = mirrors::answer(&app, &caller, &host, &path, &method).await {
+        return r;
     }
     if claimed {
         let rest = path[1..].to_vec();

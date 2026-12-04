@@ -12,11 +12,14 @@
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
-use pkgpod_engine::Kind;
+use pkgpod_engine::{Kind, RepoInfo};
+use serde_json::{Value, json};
 
 use crate::api::Who;
 use crate::ops::disk::{DiskState, Fs, Reading};
@@ -202,6 +205,18 @@ pub fn text(app: &App, caller: &crate::auth::Caller) -> Result<String> {
                 &[("repo", name)],
                 t,
             );
+        }
+    }
+    o.help(
+        "pkgpod_mirror_behind_seconds",
+        "gauge",
+        "How long a mirror's upstream has been ahead of it (0: it is not), as the hourly lag watch last found; a deb mirror with a schedule only.",
+    );
+    let lags = crate::serving::mirrors::lags(app);
+    let now = pkgpod_base::now();
+    for r in repos.iter().filter(|r| r.kind == Kind::Mirror) {
+        if let Some(b) = lags.get(&r.id).and_then(|l| l.behind(now)) {
+            o.line("pkgpod_mirror_behind_seconds", &[("repo", &r.name)], b);
         }
     }
     let stops = crate::jobs::stops(&app.db)?;
@@ -623,17 +638,9 @@ fn process(o: &mut Out, proc: &Path, cgroup: &Path) {
             o.line(name, &[], v);
         }
     }
-    let at = std::fs::read_to_string(proc.join("cgroup")).unwrap_or_default();
-    let Some(rel) = cgroup_path(&at) else {
+    let Some((anon, file)) = cgroup_memory(proc, cgroup) else {
         return;
     };
-    let stat = cgroup
-        .join(rel.trim().trim_start_matches('/'))
-        .join("memory.stat");
-    let Ok(stat) = std::fs::read_to_string(stat) else {
-        return;
-    };
-    let (anon, file) = memory_stat(&stat);
     for (name, help, v) in [
         (
             "pkgpod_cgroup_memory_anon_bytes",
@@ -651,6 +658,229 @@ fn process(o: &mut Out, proc: &Path, cgroup: &Path) {
             o.line(name, &[], v);
         }
     }
+}
+
+/// The anonymous memory and page cache of the cgroup (v2, mounted at
+/// `cgroup`) of the process `proc` is of: None where it does not read.
+fn cgroup_memory(proc: &Path, cgroup: &Path) -> Option<(Option<u64>, Option<u64>)> {
+    let at = std::fs::read_to_string(proc.join("cgroup")).ok()?;
+    let rel = cgroup_path(&at)?;
+    let stat = cgroup
+        .join(rel.trim().trim_start_matches('/'))
+        .join("memory.stat");
+    Some(memory_stat(&std::fs::read_to_string(stat).ok()?))
+}
+
+/// The resident memory (bytes) of the processes thread `tid` of this
+/// process started, and of theirs, as `proc` (`/proc`) says: a sync's
+/// rsync and the receiver it forks. None where `/proc` lists no
+/// children (a kernel without CONFIG_PROC_CHILDREN).
+fn children_rss(proc: &Path, tid: &str) -> Option<u64> {
+    let first = proc.join("self/task").join(tid).join("children");
+    let mut todo: Vec<String> = std::fs::read_to_string(first)
+        .ok()?
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut sum = 0;
+    while let Some(pid) = todo.pop() {
+        if !seen.insert(pid.clone()) {
+            continue;
+        }
+        let dir = proc.join(&pid);
+        let status = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
+        sum += proc_status(&status).0.unwrap_or(0);
+        for t in std::fs::read_dir(dir.join("task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Ok(c) = std::fs::read_to_string(t.path().join("children")) {
+                todo.extend(c.split_whitespace().map(String::from));
+            }
+        }
+    }
+    Some(sum)
+}
+
+/// How often [`measured`] samples memory while a sync runs.
+const SAMPLE: Duration = Duration::from_secs(5);
+
+/// The most memory found while a job ran (bytes), sample by sample.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Peaks {
+    samples: u64,
+    /// The server's resident memory.
+    rss: Option<u64>,
+    /// The job's own child processes' (rsync's).
+    children: Option<u64>,
+    /// The server's cgroup's anonymous memory and page cache.
+    anon: Option<u64>,
+    file: Option<u64>,
+}
+
+impl Peaks {
+    /// One sample, `proc` being `/proc`, `cgroup` cgroup v2's mount,
+    /// `tid` the job's thread.
+    fn sample(&mut self, proc: &Path, cgroup: &Path, tid: Option<&str>) {
+        let up = |peak: &mut Option<u64>, v: Option<u64>| {
+            if let Some(v) = v {
+                *peak = Some(peak.map_or(v, |p| p.max(v)));
+            }
+        };
+        let me = proc.join("self");
+        let status = std::fs::read_to_string(me.join("status")).unwrap_or_default();
+        up(&mut self.rss, proc_status(&status).0);
+        up(&mut self.children, tid.and_then(|t| children_rss(proc, t)));
+        let (anon, file) = cgroup_memory(&me, cgroup).unwrap_or_default();
+        up(&mut self.anon, anon);
+        up(&mut self.file, file);
+        self.samples += 1;
+    }
+}
+
+/// Samples memory every [`SAMPLE`] on a thread of its own until it is
+/// stopped or dropped (a job that panics drops it).
+struct Sampler {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<Peaks>>,
+}
+
+impl Sampler {
+    fn start(tid: Option<String>) -> Sampler {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("measure".into())
+            .spawn(move || {
+                let mut p = Peaks::default();
+                loop {
+                    p.sample(Path::new("/proc"), Path::new(CGROUP), tid.as_deref());
+                    match rx.recv_timeout(SAMPLE) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => return p,
+                    }
+                }
+            })
+            .ok();
+        Sampler {
+            stop: Some(tx),
+            thread,
+        }
+    }
+
+    fn stop(mut self) -> Peaks {
+        self.stop.take();
+        self.thread
+            .take()
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The regular files under `root` and their bytes, links not followed;
+/// None once `cancel` is set.
+fn tree_size(root: &Path, cancel: &AtomicBool) -> Option<(u64, u64)> {
+    let (mut files, mut bytes) = (0, 0);
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(e.path()),
+                Ok(t) if t.is_file() => {
+                    if let Ok(m) = e.metadata() {
+                        files += 1;
+                        bytes += m.len();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some((files, bytes))
+}
+
+/// Runs job `work` of kind `kind` on repository `r`; a sync measured as
+/// it runs (to size a large first sync, D17): its report gets
+/// `measure`, said in its log too: `seconds` it took, the peaks of
+/// memory sampled every five seconds (`samples`) while it ran, of the
+/// whole server (`rss_peak`, its cgroup's `cgroup_anon_peak` and
+/// `cgroup_file_peak`: other jobs running then count too) and of its
+/// own child processes (`children_rss_peak`: rsync), each left out
+/// where it does not read; and after one that ended, the mirror's tree:
+/// `tree_files` and `tree_bytes`. Other kinds run as they are.
+pub fn measured(
+    kind: &str,
+    r: &RepoInfo,
+    cancel: &AtomicBool,
+    log: &(dyn Fn(&str) + Sync),
+    work: impl FnOnce() -> std::result::Result<(bool, String, Value), String>,
+) -> std::result::Result<(bool, String, Value), String> {
+    if kind != "sync" {
+        return work();
+    }
+    // The job's thread: rsync is its child.
+    let tid = std::fs::read_link("/proc/thread-self")
+        .ok()
+        .and_then(|p| p.file_name()?.to_str().map(String::from));
+    let started = Instant::now();
+    let sampler = Sampler::start(tid);
+    let res = work();
+    let peaks = sampler.stop();
+    let mut m = json!({"seconds": started.elapsed().as_secs(), "samples": peaks.samples});
+    for (k, v) in [
+        ("rss_peak", peaks.rss),
+        ("children_rss_peak", peaks.children),
+        ("cgroup_anon_peak", peaks.anon),
+        ("cgroup_file_peak", peaks.file),
+    ] {
+        if let Some(v) = v {
+            m[k] = json!(v);
+        }
+    }
+    let tree = match (&res, r.kind) {
+        (Ok(_), Kind::Mirror) => tree_size(&r.tree_dir(), cancel),
+        _ => None,
+    };
+    if let Some((files, bytes)) = tree {
+        m["tree_files"] = json!(files);
+        m["tree_bytes"] = json!(bytes);
+    }
+    let h = |k: &str| m[k].as_u64().map_or("-".to_string(), crate::serving::human);
+    let mut line = format!(
+        "measured: {} s; memory at most: the server {}, its rsync {}, the cgroup's anonymous {} and page cache {}",
+        m["seconds"],
+        h("rss_peak"),
+        h("children_rss_peak"),
+        h("cgroup_anon_peak"),
+        h("cgroup_file_peak")
+    );
+    if let Some((files, bytes)) = tree {
+        line.push_str(&format!(
+            "; the tree {} in {files} files",
+            crate::serving::human(bytes)
+        ));
+    }
+    log(&line);
+    res.map(|(ok, s, mut rep)| {
+        if !rep.is_object() {
+            rep = json!({});
+        }
+        rep["measure"] = m;
+        (ok, s, rep)
+    })
 }
 
 pub async fn metrics(State(app): State<Arc<App>>, Who(c): Who) -> Result<Response> {
@@ -831,5 +1061,82 @@ mod tests {
             "{m}"
         );
         assert!(!m.contains("resident") && !m.contains("cgroup"), "{m}");
+    }
+
+    /// A sync is measured as it runs: its report gets `measure` (how
+    /// long, the memory peaks, the tree's files and bytes) and its log
+    /// a line; one that failed to run keeps its error; a job of another
+    /// kind runs as it is.
+    #[test]
+    fn mirror_status_a_sync_is_measured() {
+        use serde_json::json;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let n = pkgpod_engine::NewRepo {
+            name: "m".into(),
+            format: "files".into(),
+            kind: Kind::Mirror,
+            storage: None,
+            settings: json!({"source": "http://127.0.0.1:9/"}),
+        };
+        let r = app
+            .engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap();
+        let tree = r.tree_dir();
+        std::fs::create_dir_all(tree.join("a/b")).unwrap();
+        std::fs::write(tree.join("a/one"), "hello").unwrap();
+        std::fs::write(tree.join("a/b/two"), "1.0").unwrap();
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
+        let log = |l: &str| lines.lock().unwrap().push(l.to_string());
+        let cancel = AtomicBool::new(false);
+        let done = || Ok((true, "done".to_string(), json!({"pool_files": 2})));
+        let (ok, said, rep) = measured("sync", &r, &cancel, &log, done).unwrap();
+        assert!(ok && said == "done", "{said}");
+        assert_eq!(rep["pool_files"], 2, "{rep}");
+        let m = &rep["measure"];
+        assert_eq!((&m["tree_files"], &m["tree_bytes"]), (&json!(2), &json!(8)));
+        assert!(
+            m["seconds"].is_u64() && m["samples"].as_u64() >= Some(1),
+            "{m}"
+        );
+        if Path::new("/proc/self/status").exists() {
+            assert!(m["rss_peak"].as_u64() > Some(0), "{m}");
+        }
+        let said = lines.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        let line = &said[0];
+        assert!(line.starts_with("measured: ") && line.ends_with("; the tree 8 B in 2 files"));
+        let other = || Ok((true, "imported".to_string(), Value::Null));
+        let (_, _, rep) = measured("import", &r, &cancel, &log, other).unwrap();
+        assert_eq!(rep, Value::Null);
+        let failed = measured("sync", &r, &cancel, &log, || Err("no source".into()));
+        assert_eq!(failed.unwrap_err(), "no source");
+        assert!(!lines.lock().unwrap()[1].contains("the tree"), "{lines:?}");
+    }
+
+    /// The memory of a job's processes is that of each process its
+    /// thread started and of theirs, as /proc lists them; none where
+    /// /proc lists no children.
+    #[test]
+    fn mirror_status_children_rss_follows_the_job_s_processes() {
+        let d = tempfile::tempdir().unwrap();
+        let proc = d.path();
+        let put = |p: &str, text: &str| {
+            let at = proc.join(p);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        };
+        put("self/task/7/children", "100 ");
+        put("100/status", "Name:\trsync\nVmRSS:\t   1000 kB\n");
+        put("100/task/100/children", "101");
+        put("101/status", "Name:\trsync\nVmRSS:\t    500 kB\n");
+        put("101/task/101/children", "");
+        assert_eq!(children_rss(proc, "7"), Some(1500 * 1024));
+        assert_eq!(children_rss(proc, "8"), None);
+        let mut p = Peaks::default();
+        p.sample(proc, &proc.join("cgroup"), Some("7"));
+        put("100/status", "VmRSS:\t   10 kB\n");
+        p.sample(proc, &proc.join("cgroup"), Some("7"));
+        assert_eq!((p.samples, p.children), (2, Some(1500 * 1024)));
     }
 }

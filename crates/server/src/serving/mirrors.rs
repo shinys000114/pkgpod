@@ -1,0 +1,986 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A host's mirrors and how each stands: `/.well-known/pkgpod/mirrors.json`
+//! on every serving listener, in the fields of tunasync's status JSON
+//! (mirror sites build their status pages from it), and the rows the
+//! host page's table shows ([`rows`]).
+//!
+//! A mirror's upstream is shown whole to who may write it, as
+//! everywhere else; to the others, the host name alone (no path, port
+//! or user), as its trace names it.
+//!
+//! The lag watch ([`watch`]) asks each deb mirror that has a schedule,
+//! every hour, where its upstream stands: the archive serial of its
+//! trace (`project/trace/master`, else the one its host wrote), one file
+//! read by rsync or a GET; without traces, the `Date` of each dist's
+//! Release. Where that is not what its tree holds, the mirror is behind
+//! since the upstream's state was made; past `lag_alert_hours` (24 by
+//! default, 0: never told) a `mirror-lag` webhook event says so, and
+//! another once it caught up. `pkgpod_mirror_behind_seconds` and the
+//! `behind` field say how long.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::response::Response;
+use pkgpod_base::addr::{Address, Use};
+use pkgpod_engine::{Kind, RepoInfo};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::auth::Caller;
+use crate::routes::{Hit, Table};
+use crate::{App, Result};
+
+/// The path the status JSON is served at, at a host's root.
+pub const PATH: [&str; 3] = [".well-known", "pkgpod", "mirrors.json"];
+
+/// How often the lag watch asks the upstreams.
+pub const LAG_EVERY: Duration = Duration::from_secs(3600);
+
+/// `lag_alert_hours` where a mirror does not set it.
+pub const LAG_ALERT_HOURS: i64 = 24;
+
+/// One mirror as a host lists it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Mirror {
+    pub name: String,
+    pub format: String,
+    /// Its address on the host: `/debian/`.
+    pub path: String,
+    /// tunasync's word for its last sync: `success`, `failed`,
+    /// `syncing`, `pre-syncing` (queued, or to run again as the server
+    /// starts) or `none` (never synced).
+    pub status: &'static str,
+    /// When its last good sync ended (Unix seconds).
+    pub last_update: Option<i64>,
+    /// When its last sync started.
+    pub last_started: Option<i64>,
+    /// When its last sync ended, well or not.
+    pub last_ended: Option<i64>,
+    /// When its schedule syncs it next.
+    pub next_schedule: Option<i64>,
+    /// The bytes of its tree, as its last good sync measured them.
+    pub size: Option<u64>,
+    /// Its source, whole to who may write it, else its host alone; empty
+    /// for a directory on the server.
+    pub upstream: String,
+    /// How long its upstream has been ahead of it, as the lag watch
+    /// last found (0: not ahead; None: not known).
+    pub behind: Option<i64>,
+    /// Its storage is offline: it answers 503.
+    pub offline: bool,
+}
+
+impl Mirror {
+    /// As tunasync's status JSON has a mirror: each time as text
+    /// (`2026-12-04 09:00:00 +0000`) and as Unix seconds (`_ts`), null
+    /// where there is none; the size as text (`1.2 GiB`), and
+    /// pkgpod's own fields beside.
+    pub fn json(&self) -> Value {
+        let mut v = json!({
+            "name": self.name,
+            "is_master": true,
+            "status": self.status,
+            "upstream": self.upstream,
+            "size": self.size.map(crate::serving::human),
+            "size_bytes": self.size,
+            "format": self.format,
+            "path": self.path,
+            "behind": self.behind,
+            "offline": self.offline,
+        });
+        for (k, t) in [
+            ("last_update", self.last_update),
+            ("last_started", self.last_started),
+            ("last_ended", self.last_ended),
+            ("next_schedule", self.next_schedule),
+        ] {
+            v[k] = json!(t.map(text_time));
+            v[format!("{k}_ts")] = json!(t);
+        }
+        v
+    }
+}
+
+/// Unix seconds as tunasync writes a time: `2026-12-04 09:00:00 +0000`.
+fn text_time(t: i64) -> String {
+    jiff::Timestamp::from_second(t)
+        .map(|t| t.strftime("%Y-%m-%d %H:%M:%S +0000").to_string())
+        .unwrap_or_default()
+}
+
+/// tunasync's word for a sync's state.
+fn word(state: Option<&str>) -> &'static str {
+    match state {
+        None => "none",
+        Some("ok") => "success",
+        Some("running") => "syncing",
+        Some("queued" | "stopped") => "pre-syncing",
+        Some(_) => "failed",
+    }
+}
+
+/// Mirror `r`'s source as `caller` is shown it: whole to who may write
+/// it, else its host name alone; empty for a directory on the server.
+pub fn upstream_shown(app: &App, caller: &Caller, r: &RepoInfo) -> String {
+    let source = r.setting_str("source").trim();
+    if crate::serving::sees_upstream(app, caller, r) {
+        return source.to_string();
+    }
+    upstream_host(r, source)
+}
+
+/// The host name of mirror `r`'s source `source` (no port, path or
+/// user); empty for a directory on the server.
+fn upstream_host(r: &RepoInfo, source: &str) -> String {
+    match Address::parse(source, Use::MirrorSource { format: &r.format }) {
+        Ok(Address::Http(a)) => a.host().to_string(),
+        Ok(Address::Rsync(a)) => a.host().to_string(),
+        Ok(Address::Registry(a)) => a.root().host().to_string(),
+        Ok(Address::Local(_)) | Err(_) => String::new(),
+    }
+}
+
+/// Mirror `r` (reached at `path` on the host) as `caller` is shown it,
+/// with its lag as `lags` has it, at `now`.
+pub fn mirror(
+    app: &App,
+    caller: &Caller,
+    r: &RepoInfo,
+    path: &str,
+    lags: &BTreeMap<i64, Lag>,
+    now: i64,
+) -> Result<Mirror> {
+    let syncs: Vec<_> = crate::jobs::list(&app.db, Some(r.id), 50)?
+        .into_iter()
+        .filter(|j| j.kind == "sync")
+        .collect();
+    let ok = syncs.iter().find(|j| j.state == "ok");
+    Ok(Mirror {
+        name: r.name.clone(),
+        format: r.format.clone(),
+        path: path.to_string(),
+        status: word(syncs.first().map(|j| j.state.as_str())),
+        last_update: ok.and_then(|j| j.finished),
+        last_started: syncs.iter().find_map(|j| j.started),
+        last_ended: syncs.iter().find_map(|j| j.finished),
+        next_schedule: crate::jobs::next_run_at(app, r).map(|t| t.timestamp().as_second()),
+        size: ok.and_then(|j| j.report["measure"]["tree_bytes"].as_u64()),
+        upstream: upstream_shown(app, caller, r),
+        behind: lags.get(&r.id).and_then(|l| l.behind(now)),
+        offline: crate::api::storages::offline(app, r),
+    })
+}
+
+/// Where repository `repo` is reached on `host`: `/<its address's
+/// path>/` there, else `/<repo>/` (one without an address).
+fn path_on(table: &Table, host: &str, repo: &str) -> String {
+    let at = |segs: &[String]| match segs {
+        [] => "/".to_string(),
+        s => format!("/{}/", s.join("/")),
+    };
+    table
+        .routes
+        .iter()
+        .filter(|r| r.repo == repo)
+        .find(|r| reached(table, host, r.prefix(), repo))
+        .map_or_else(|| format!("/{repo}/"), |r| at(r.prefix()))
+}
+
+/// Whether `prefix` on `host` reaches `repo` there, at that prefix.
+fn reached(table: &Table, host: &str, prefix: &[String], repo: &str) -> bool {
+    matches!(table.route(host, prefix), Hit::Repo { repo: r, base, .. } if r == repo && base == prefix)
+}
+
+/// The mirrors of `list` (path segment, repository: what a host page
+/// lists) that `caller` may read, as rows, by name.
+pub fn rows(app: &App, caller: &Caller, host: &str, list: &[(String, String)]) -> Vec<Mirror> {
+    let Ok(table) = app.routes() else {
+        return Vec::new();
+    };
+    let lags = lags(app);
+    let now = pkgpod_base::now();
+    let mut out: Vec<Mirror> = Vec::new();
+    for (_, repo) in list {
+        if out.iter().any(|m| &m.name == repo) {
+            continue;
+        }
+        let Ok(s) = app.served(repo) else { continue };
+        let r = &s.repo;
+        if r.kind != Kind::Mirror || crate::serving::role(app, caller, r).is_none() {
+            continue;
+        }
+        let path = path_on(&table, host, repo);
+        if let Ok(m) = mirror(app, caller, r, &path, &lags, now) {
+            out.push(m);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// The mirrors of `host` that `caller` may read: those with an address
+/// on it, or, where the caller may read nothing with one, those
+/// without an address, as the host's page lists repositories (it tells
+/// nothing of addresses the caller may not read).
+pub fn on_host(app: &App, caller: &Caller, host: &str) -> Result<Vec<Mirror>> {
+    let table = app.routes()?;
+    let readable = |repo: &str| {
+        app.served(repo)
+            .is_ok_and(|s| crate::serving::role(app, caller, &s.repo).is_some())
+    };
+    let mut here: Vec<(String, String)> = table
+        .routes
+        .iter()
+        .filter(|r| reached(&table, host, r.prefix(), &r.repo))
+        .map(|r| (r.prefix().join("/"), r.repo.clone()))
+        .collect();
+    here.sort();
+    here.dedup();
+    if !here.iter().any(|(_, r)| readable(r)) {
+        here = table
+            .unrouted
+            .iter()
+            .filter(|u| reached(&table, host, std::slice::from_ref(*u), u))
+            .map(|u| (u.clone(), u.clone()))
+            .collect();
+    }
+    Ok(rows(app, caller, host, &here))
+}
+
+/// Answers `GET /.well-known/pkgpod/mirrors.json` (and HEAD): the
+/// host's mirrors the caller may read ([`on_host`]), as tunasync's
+/// status JSON (an array). None for any other request. Kept from shared
+/// caches unless anonymous (it then lists public mirrors alone), and
+/// revalidated: a sync changes it.
+pub async fn answer(
+    app: &Arc<App>,
+    caller: &Caller,
+    host: &str,
+    path: &[String],
+    method: &Method,
+) -> Option<Response> {
+    let hit = path.len() == PATH.len() && path.iter().zip(PATH).all(|(a, b)| a == b);
+    if !hit || !matches!(*method, Method::GET | Method::HEAD) {
+        return None;
+    }
+    let (app2, c, h) = (app.clone(), caller.clone(), host.to_string());
+    let listed = tokio::task::spawn_blocking(move || on_host(&app2, &c, &h)).await;
+    let shared = caller.user.is_none();
+    let (st, body, ct) = match listed {
+        Ok(Ok(list)) => {
+            let v: Vec<Value> = list.iter().map(Mirror::json).collect();
+            let body = serde_json::to_string_pretty(&v).unwrap_or_default() + "\n";
+            (StatusCode::OK, body, "application/json")
+        }
+        Ok(Err(e)) => {
+            if e.status().is_server_error() {
+                tracing::error!("{e}");
+            }
+            (
+                e.status(),
+                format!("{}\n", e.told()),
+                "text/plain; charset=utf-8",
+            )
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal error\n".to_string(),
+            "text/plain; charset=utf-8",
+        ),
+    };
+    let mut r = Response::new(Body::from(body));
+    *r.status_mut() = st;
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    let class = if st.is_success() {
+        pkgpod_proto::cache::Class::Index
+    } else {
+        pkgpod_proto::cache::Class::Error
+    };
+    pkgpod_proto::cache::set(h, class, st);
+    crate::serving::sandbox(h);
+    if shared {
+        // Another caller is shown more.
+        h.append(header::VARY, HeaderValue::from_static("Authorization"));
+    } else {
+        crate::serving::private(&mut r);
+    }
+    Some(r)
+}
+
+// ---- the lag watch ----
+
+/// Where an archive stands: the archive serial its trace gives and when
+/// that was made, or, without a trace, each dist's Release `Date`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// Unix seconds, by what they date: `trace`, or a dist's name.
+    #[serde(default)]
+    pub dates: BTreeMap<String, i64>,
+}
+
+/// How a mirror's archive is compared with its upstream's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// The trace its upstream writes (`project/trace/master`, or its
+    /// host's).
+    Trace,
+    /// Each dist's Release `Date`.
+    Release,
+}
+
+/// What the lag watch last found of a mirror.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lag {
+    /// When it last asked the upstream.
+    pub checked: i64,
+    /// The mirror's tree then.
+    #[serde(default)]
+    pub ours: Option<Mark>,
+    /// The upstream then.
+    #[serde(default)]
+    pub upstream: Option<Mark>,
+    /// Since when the upstream has been ahead (None: it is not): when
+    /// the state it is in was made, as it says (else when the watch first
+    /// found it so).
+    #[serde(default)]
+    pub since: Option<i64>,
+    /// Whether a `mirror-lag` event said it is behind, and no other
+    /// since.
+    #[serde(default)]
+    pub told: bool,
+    /// Why the upstream could not be asked, the last time.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl Lag {
+    /// How long the upstream has been ahead at `now` (0: it is not),
+    /// once the watch could compare them.
+    pub fn behind(&self, now: i64) -> Option<i64> {
+        self.upstream.as_ref()?;
+        Some(self.since.map_or(0, |s| (now - s).max(0)))
+    }
+}
+
+/// Where the watch keeps what it found (in `state`), by repository id.
+const KEPT: &str = "mirrors.lag";
+
+/// What the lag watch last found, by mirror id.
+pub fn lags(app: &App) -> BTreeMap<i64, Lag> {
+    crate::auth::keys::get_state(&app.db, KEPT)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn keep(app: &App, all: &BTreeMap<i64, Lag>) -> Result<()> {
+    let text = serde_json::to_string(all).expect("json");
+    crate::auth::keys::set_state(&app.db, KEPT, Some(&text))
+}
+
+/// Mirror `r`'s `lag_alert_hours` in seconds (0: never told).
+fn alert_after(r: &RepoInfo) -> i64 {
+    let hours = r
+        .settings
+        .get("lag_alert_hours")
+        .and_then(Value::as_i64)
+        .unwrap_or(LAG_ALERT_HOURS);
+    hours.max(0) * 3600
+}
+
+/// Whether the watch asks about mirror `r`: a deb mirror with a
+/// schedule (one synced only when asked is behind on purpose).
+fn watched(r: &RepoInfo) -> bool {
+    r.kind == Kind::Mirror && r.format == "deb" && !r.setting_str("schedule").trim().is_empty()
+}
+
+/// A file of an archive, by its path below the archive's root: None
+/// where there is no such file.
+type Read<'a> = dyn Fn(&str) -> std::result::Result<Option<Vec<u8>>, String> + 'a;
+
+/// `rel` under directory `root`: None where it is not there.
+fn read_under(root: &Path, rel: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+    match std::fs::read(root.join(rel)) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{rel}: {e}")),
+    }
+}
+
+/// The `Date:` of a trace's or a Release's text, in Unix seconds
+/// (RFC 2822; `UTC` and `GMT` as `+0000`).
+fn date_field(text: &str) -> Option<i64> {
+    let d = text.lines().find_map(|l| l.strip_prefix("Date:"))?.trim();
+    let d = [" UTC", " GMT", " UT"]
+        .iter()
+        .find_map(|z| d.strip_suffix(z))
+        .map_or_else(|| d.to_string(), |b| format!("{b} +0000"));
+    jiff::fmt::rfc2822::parse(&d)
+        .ok()
+        .map(|z| z.timestamp().as_second())
+}
+
+/// The trace of the archive `read` reads, among those whose serial is
+/// its upstream's (`upstream`: the upstream's host).
+fn trace_mark(read: &Read, upstream: &str) -> std::result::Result<Option<Mark>, String> {
+    for p in pkgpod_mirror::trace::serial_names(upstream) {
+        if let Some(b) = read(&p)? {
+            let text = String::from_utf8_lossy(&b);
+            let mut m = Mark {
+                serial: pkgpod_mirror::trace::serial_of(&text),
+                ..Default::default()
+            };
+            if let Some(d) = date_field(&text) {
+                m.dates.insert("trace".into(), d);
+            }
+            if m.serial.is_some() || !m.dates.is_empty() {
+                return Ok(Some(m));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Each of `dists`' Release `Date` in the archive `read` reads (its
+/// InRelease where it has no Release).
+fn release_mark(read: &Read, dists: &[String]) -> std::result::Result<Option<Mark>, String> {
+    let mut m = Mark::default();
+    for d in dists {
+        let text = match read(&format!("dists/{d}/Release"))? {
+            Some(b) => String::from_utf8_lossy(&b).into_owned(),
+            None => match read(&format!("dists/{d}/InRelease"))? {
+                Some(b) => match pkgpod_deb::verify::inrelease_text_unverified(&b) {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                },
+                None => continue,
+            },
+        };
+        if let Some(t) = date_field(&text) {
+            m.dates.insert(d.clone(), t);
+        }
+    }
+    Ok((!m.dates.is_empty()).then_some(m))
+}
+
+/// The dists mirror `r` follows: its `dists`, else those its tree has.
+fn dists_of(r: &RepoInfo) -> Vec<String> {
+    let set = r.setting_list("dists");
+    if !set.is_empty() {
+        return set;
+    }
+    let mut found: Vec<String> = std::fs::read_dir(r.tree_dir().join("dists"))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().join("Release").is_file())
+                .filter_map(|e| e.file_name().to_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
+}
+
+/// Where mirror `r`'s tree stands, and how it is to be compared: by
+/// the upstream's trace where the tree has it, else by its dists'
+/// Release files.
+fn our_mark(r: &RepoInfo, upstream: &str) -> Option<(By, Mark)> {
+    let tree = r.tree_dir();
+    let read = |rel: &str| read_under(&tree, rel);
+    if let Ok(Some(m)) = trace_mark(&read, upstream) {
+        return Some((By::Trace, m));
+    }
+    release_mark(&read, &dists_of(r))
+        .ok()
+        .flatten()
+        .map(|m| (By::Release, m))
+}
+
+/// When the state `up` says was made, if it is ahead of `ours`: Some
+/// (with when it was made, where it says) or None.
+fn ahead(up: &Mark, ours: &Mark) -> Option<Option<i64>> {
+    if let (Some(a), Some(b)) = (&up.serial, &ours.serial) {
+        // ftpsync's serials are YYYYMMDDNN: a later one sorts after.
+        let newer = a.len() > b.len() || (a.len() == b.len() && a > b);
+        return newer.then(|| up.dates.values().copied().max());
+    }
+    let newer: Vec<i64> = up
+        .dates
+        .iter()
+        .filter(|(k, d)| ours.dates.get(*k).is_none_or(|o| *d > o))
+        .map(|(_, d)| *d)
+        .collect();
+    (!newer.is_empty()).then(|| newer.into_iter().min())
+}
+
+/// Asks mirror `r`'s upstream where it stands (`by`, `dists`; its
+/// trace names `upstream`), as a sync of it fetches: through the
+/// server's Egress at the mirror's reach, with its upstream secret.
+fn upstream_mark(
+    app: &App,
+    r: &RepoInfo,
+    by: By,
+    upstream: &str,
+) -> std::result::Result<Option<Mark>, String> {
+    let source = crate::jobs::source_of(r)?;
+    let out = crate::jobs::Fetching::of_mirror(app, r)?;
+    let dists = dists_of(r);
+    let mark = |read: &Read| match by {
+        By::Trace => trace_mark(read, upstream),
+        By::Release => release_mark(read, &dists),
+    };
+    match &source {
+        Address::Http(a) => {
+            out.check(a.host())?;
+            let http = out.http(Some(a))?;
+            let base = a.to_string();
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let read = |rel: &str| {
+                let url = pkgpod_mirror::fetch::join_url(&base, rel);
+                match http.get(&url, &never) {
+                    Ok(b) => Ok(Some(b)),
+                    Err(pkgpod_mirror::fetch::FetchError::Missing(_)) => Ok(None),
+                    Err(e) => Err(format!("{rel}: {e}")),
+                }
+            };
+            mark(&read)
+        }
+        Address::Rsync(a) => {
+            let mut m = out.rsync(a, pkgpod_mirror::rsync::Mode::Apt, &|_| {})?;
+            // A file or two: not a sync's patience.
+            m.io_timeout = 60;
+            let scratch = r
+                .storage_path
+                .join("state")
+                .join(&r.name)
+                .join(".pkgpod-lag");
+            let read = |rel: &str| {
+                pkgpod_mirror::rsync::read_file(&m, rel, &scratch).map_err(|e| e.to_string())
+            };
+            let got = mark(&read);
+            let _ = std::fs::remove_dir_all(&scratch);
+            got
+        }
+        Address::Local(dir) => {
+            let root = dir.path().to_path_buf();
+            mark(&|rel: &str| read_under(&root, rel))
+        }
+        Address::Registry(_) => Err("the source: not a mirror's".into()),
+    }
+}
+
+/// What the watch finds of mirror `r` at `now`, `was` what it found
+/// before.
+fn check(app: &App, r: &RepoInfo, was: &Lag, now: i64) -> Lag {
+    let upstream = upstream_host(r, r.setting_str("source").trim());
+    let Some((by, ours)) = our_mark(r, &upstream) else {
+        // Nothing to compare (never synced): not known.
+        return Lag {
+            checked: now,
+            ..Default::default()
+        };
+    };
+    let up = match upstream_mark(app, r, by, &upstream) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return Lag {
+                checked: now,
+                error: Some("the upstream has no trace or Release files to compare".into()),
+                ..was.clone()
+            };
+        }
+        Err(e) => {
+            // What it found before stands.
+            return Lag {
+                checked: now,
+                error: Some(e),
+                ..was.clone()
+            };
+        }
+    };
+    let since = match ahead(&up, &ours) {
+        None => None,
+        // Still behind the tree it was behind with: since then.
+        Some(_) if was.since.is_some() && was.ours.as_ref() == Some(&ours) => was.since,
+        Some(made) => Some(made.filter(|t| *t <= now).unwrap_or(now)),
+    };
+    Lag {
+        checked: now,
+        ours: Some(ours),
+        upstream: Some(up),
+        since,
+        told: was.told,
+        error: None,
+    }
+}
+
+/// The `mirror-lag` event `lag` calls for, `was` what was found before:
+/// `behind` once it is behind past `lag_alert_hours`, `caught-up` once
+/// it is not behind after that. Marks it told, or not.
+fn tell(app: &App, r: &RepoInfo, lag: &mut Lag, now: i64) -> Result<usize> {
+    let limit = alert_after(r);
+    let behind = lag.behind(now);
+    let state = match behind {
+        Some(b) if limit > 0 && b >= limit && !lag.told => "behind",
+        Some(0) if lag.told => "caught-up",
+        _ => return Ok(0),
+    };
+    lag.told = state == "behind";
+    let serial = |m: &Option<Mark>| m.as_ref().and_then(|m| m.serial.clone());
+    let payload = json!({"event": "mirror-lag", "repo": r.name, "state": state,
+        "behind": behind, "limit": limit, "since": lag.since,
+        "serial": serial(&lag.ours), "upstream_serial": serial(&lag.upstream), "time": now});
+    crate::ops::webhooks::mirror_lag(app, &r.name, &payload)
+}
+
+/// One round of the watch at `now`: each deb mirror with a schedule
+/// asked, one after another; what it found kept, and told. Blocking.
+pub fn check_all(app: &App, now: i64) -> Result<()> {
+    let mirrors: Vec<RepoInfo> = app.engine.repos()?.into_iter().filter(watched).collect();
+    let mut all = lags(app);
+    all.retain(|id, _| mirrors.iter().any(|r| r.id == *id));
+    for r in &mirrors {
+        let was = all.get(&r.id).cloned().unwrap_or_default();
+        let mut lag = check(app, r, &was, now);
+        if let Err(e) = tell(app, r, &mut lag, now) {
+            tracing::warn!("mirror lag of {}: {e}", r.name);
+        }
+        all.insert(r.id, lag);
+    }
+    keep(app, &all)
+}
+
+/// Runs the lag watch: a round a minute after the start, then every
+/// [`LAG_EVERY`], until the server stops.
+pub fn watch(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            let a = app.clone();
+            let round =
+                tokio::task::spawn_blocking(move || check_all(&a, pkgpod_base::now())).await;
+            match round {
+                Ok(Err(e)) => tracing::warn!("mirror lag: {e}"),
+                Err(e) => tracing::warn!("mirror lag: {e}"),
+                Ok(Ok(())) => {}
+            }
+            tokio::time::sleep(LAG_EVERY).await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serving::proxy::tests::{app, get, reply, stub};
+
+    /// A deb mirror `name` of `source`, public, made by a server admin.
+    fn deb_mirror(app: &App, name: &str, source: &str, more: Value) -> RepoInfo {
+        let mut settings = json!({"source": source, "dists": ["stable"], "visibility": "public"});
+        for (k, v) in more.as_object().unwrap() {
+            settings[k] = v.clone();
+        }
+        let n = pkgpod_engine::NewRepo {
+            name: name.into(),
+            format: "deb".into(),
+            kind: Kind::Mirror,
+            storage: None,
+            settings,
+        };
+        app.engine
+            .create_repo_as(n, "test", pkgpod_engine::Trust::Admin)
+            .unwrap()
+    }
+
+    /// A Release dated `date`.
+    fn release(date: &str) -> String {
+        format!("Origin: acme\nSuite: stable\nDate: {date}\nSHA256:\n")
+    }
+
+    /// A sync of `r` that ended `state` at `at`, its report `report`.
+    fn synced(app: &App, r: &RepoInfo, state: &str, at: i64, report: Value) {
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO jobs (repo, kind, state, actor, created, started, finished, summary, report)
+                     VALUES (?1, 'sync', ?2, 'test', ?3, ?3, ?4, '', ?5)",
+                    rusqlite::params![r.id, state, at - 60, at, report.to_string()],
+                )
+            })
+            .unwrap();
+    }
+
+    /// The host's mirrors.json: tunasync's fields of each public mirror;
+    /// the upstream's host alone to an anonymous caller, never its path
+    /// or user, nor a private mirror; whole to a server admin, with the
+    /// private one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mirror_status_json_hides_the_upstream_path_from_readers() {
+        let (_d, app) = app();
+        let src = "http://deb.example.org:8080/debian/";
+        let m = deb_mirror(&app, "debian", src, json!({"schedule": "0 */6 * * *"}));
+        deb_mirror(
+            &app,
+            "secret",
+            "http://acme.example.org/x/",
+            json!({"visibility": "private"}),
+        );
+        let report = json!({"measure": {"tree_bytes": 3u64 << 30}});
+        synced(&app, &m, "ok", 1_764_838_800, report);
+        synced(&app, &m, "running", 1_764_860_400, Value::Null);
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE jobs SET finished = NULL WHERE state = 'running'",
+                    [],
+                )
+            })
+            .unwrap();
+        let (st, body) = get(&app, "/.well-known/pkgpod/mirrors.json").await;
+        assert_eq!(st, 200);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
+        let d = &v[0];
+        for (k, want) in [
+            ("name", json!("debian")),
+            ("status", json!("syncing")),
+            ("last_update", json!("2025-12-04 09:00:00 +0000")),
+            ("last_update_ts", json!(1_764_838_800)),
+            ("last_started", json!("2025-12-04 14:59:00 +0000")),
+            ("last_ended", json!("2025-12-04 09:00:00 +0000")),
+            ("size", json!("3.0 GiB")),
+            ("size_bytes", json!(3u64 << 30)),
+            ("upstream", json!("deb.example.org")),
+            ("path", json!("/debian/")),
+            ("behind", Value::Null),
+            ("offline", json!(false)),
+        ] {
+            assert_eq!(d[k], want, "{k}: {d}");
+        }
+        assert!(d["next_schedule_ts"].is_i64(), "{d}");
+        for hidden in ["8080", "deb.example.org/", "secret", "acme"] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+
+        // A server admin sees the source whole, and the private mirror.
+        let admin = app.auth.users().unwrap().into_iter().next().unwrap();
+        let caller = Caller {
+            user: Some(admin),
+            scope: None,
+        };
+        let all = on_host(&app, &caller, "localhost").unwrap();
+        let names: Vec<&str> = all.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["debian", "secret"]);
+        assert_eq!(all[0].upstream, src);
+        assert_eq!(all[1].status, "none");
+        assert_eq!(all[1].json()["last_update"], Value::Null);
+    }
+
+    /// The answer's caching: revalidated, for anonymous callers kept
+    /// apart from those with credentials; HEAD as GET.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mirror_status_json_is_revalidated_and_varies_on_the_caller() {
+        let (_d, app) = app();
+        let anon = Caller::anonymous();
+        let path: Vec<String> = PATH.iter().map(|s| s.to_string()).collect();
+        let r = answer(&app, &anon, "localhost", &path, &Method::HEAD)
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let h = r.headers();
+        assert_eq!(h[header::CONTENT_TYPE], "application/json");
+        assert_eq!(h[header::VARY], "Authorization");
+        let cc = h[header::CACHE_CONTROL].to_str().unwrap();
+        assert!(!cc.contains("private"), "{cc}");
+        let admin = app.auth.users().unwrap().into_iter().next().unwrap();
+        let caller = Caller {
+            user: Some(admin),
+            scope: None,
+        };
+        let r = answer(&app, &caller, "localhost", &path, &Method::GET)
+            .await
+            .unwrap();
+        let cc = r.headers()[header::CACHE_CONTROL].to_str().unwrap();
+        assert!(cc.contains("private"), "{cc}");
+        assert!(
+            answer(&app, &anon, "localhost", &path, &Method::POST)
+                .await
+                .is_none()
+        );
+        assert!(
+            answer(&app, &anon, "localhost", &path[..2], &Method::GET)
+                .await
+                .is_none()
+        );
+    }
+
+    /// Release dates compare dist by dist; serials as ftpsync writes
+    /// them.
+    #[test]
+    fn mirror_status_marks_compare() {
+        let m = |serial: Option<&str>, dates: &[(&str, i64)]| Mark {
+            serial: serial.map(String::from),
+            dates: dates.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+        };
+        let ours = m(None, &[("a", 10), ("b", 20)]);
+        assert_eq!(ahead(&m(None, &[("a", 10), ("b", 20)]), &ours), None);
+        assert_eq!(
+            ahead(&m(None, &[("a", 15), ("b", 20)]), &ours),
+            Some(Some(15))
+        );
+        assert_eq!(ahead(&m(None, &[("a", 5), ("b", 20)]), &ours), None);
+        let ours = m(Some("2026120401"), &[("trace", 10)]);
+        assert_eq!(ahead(&m(Some("2026120401"), &[("trace", 10)]), &ours), None);
+        let up = m(Some("2026120402"), &[("trace", 30)]);
+        assert_eq!(ahead(&up, &ours), Some(Some(30)));
+        assert_eq!(ahead(&ours, &up), None);
+        assert_eq!(
+            date_field("x\nDate: Fri, 04 Dec 2026 01:05:07 UTC\n"),
+            Some(1_796_346_307)
+        );
+        assert_eq!(
+            date_field("Date: Fri, 04 Dec 2026 01:05:07 +0000\n"),
+            Some(1_796_346_307)
+        );
+    }
+
+    /// A deb mirror whose upstream's Release is newer than its own is
+    /// behind since the upstream's was made: the metric says how long,
+    /// and past lag_alert_hours (24) a mirror-lag event goes to the
+    /// hooks that take it, once; once the tree is the upstream's again,
+    /// caught-up. A mirror without a schedule is not asked; an upstream
+    /// not reached leaves what was found.
+    #[test]
+    fn mirror_status_lag_metric_and_mirror_lag_webhook() {
+        use crate::ops::webhooks;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let day = |t: i64| {
+            jiff::Timestamp::from_second(t)
+                .unwrap()
+                .strftime("%a, %d %b %Y %H:%M:%S UTC")
+                .to_string()
+        };
+        let (_d, app) = app();
+        let now = pkgpod_base::now();
+        let made = now - 25 * 3600;
+        let upstream_date = Arc::new(Mutex::new(day(made)));
+        let failing = Arc::new(AtomicBool::new(false));
+        let (served, fails) = (upstream_date.clone(), failing.clone());
+        let up = stub(move |_, path, c| match path {
+            _ if fails.load(Ordering::Relaxed) => reply(c, "503 Unavailable", b""),
+            "/dists/stable/Release" => {
+                let body = release(&served.lock().unwrap());
+                reply(c, "200 OK", body.as_bytes());
+            }
+            _ => reply(c, "404 Not Found", b""),
+        });
+        let r = deb_mirror(&app, "debian", &up, json!({"schedule": "0 */6 * * *"}));
+        deb_mirror(&app, "byhand", &up, json!({}));
+        let tree = r.tree_dir().join("dists/stable");
+        std::fs::create_dir_all(&tree).unwrap();
+        // Ours: a day and a half older than the upstream's.
+        let ours = |t: i64| std::fs::write(tree.join("Release"), release(&day(t))).unwrap();
+        ours(made - 36 * 3600);
+        let hook = |name: &str, events: &[&str]| webhooks::Hook {
+            name: name.into(),
+            url: "http://127.0.0.1:9/hook".into(),
+            kind: "json".into(),
+            secret: None,
+            has_secret: false,
+            events: events.iter().map(|e| e.to_string()).collect(),
+            repos: Vec::new(),
+            active: true,
+            template: String::new(),
+            content_type: String::new(),
+            created: 0,
+            last: None,
+        };
+        webhooks::put_hook(&app, hook("lag", &["mirror-lag"])).unwrap();
+        webhooks::put_hook(&app, hook("jobs", &["job", "version"])).unwrap();
+        check_all(&app, now).unwrap();
+        let lag = &lags(&app)[&r.id];
+        assert_eq!(lag.since, Some(made), "{lag:?}");
+        assert_eq!(lag.behind(now), Some(25 * 3600));
+        assert_eq!(
+            lags(&app).len(),
+            1,
+            "the mirror without a schedule is not asked"
+        );
+        let admin = app.auth.users().unwrap().into_iter().next().unwrap();
+        let caller = Caller {
+            user: Some(admin),
+            scope: None,
+        };
+        // The metric, as of when it is read.
+        let m = crate::ops::metrics::text(&app, &caller).unwrap();
+        let behind: Vec<(&str, i64)> = m
+            .lines()
+            .filter_map(|l| l.strip_prefix("pkgpod_mirror_behind_seconds{repo=\""))
+            .map(|l| {
+                let (repo, v) = l.split_once("\"} ").unwrap();
+                (repo, v.parse().unwrap())
+            })
+            .collect();
+        assert_eq!(behind.len(), 1, "{m}");
+        assert_eq!(behind[0].0, "debian");
+        assert!((25 * 3600..25 * 3600 + 60).contains(&behind[0].1), "{m}");
+        let sent = webhooks::deliveries(&app, "lag", 10).unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let p = &sent[0]["payload"];
+        let said = (
+            &p["event"],
+            &p["repo"],
+            &p["state"],
+            &p["behind"],
+            &p["limit"],
+        );
+        let want = (
+            &json!("mirror-lag"),
+            &json!("debian"),
+            &json!("behind"),
+            &json!(25 * 3600),
+            &json!(24 * 3600),
+        );
+        assert_eq!(said, want, "{p}");
+        assert_eq!(p["since"], made, "{p}");
+        assert!(webhooks::deliveries(&app, "jobs", 10).unwrap().is_empty());
+        // Told once.
+        check_all(&app, now + 3600).unwrap();
+        assert_eq!(webhooks::deliveries(&app, "lag", 10).unwrap().len(), 1);
+        // The tree synced to the upstream's: caught up, told so.
+        ours(made);
+        check_all(&app, now + 7200).unwrap();
+        assert_eq!(lags(&app)[&r.id].behind(now + 7200), Some(0));
+        let sent = webhooks::deliveries(&app, "lag", 10).unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["payload"]["state"], "caught-up");
+        // The upstream moves on: behind since its new Release, not told
+        // before a day.
+        let later = now + 3 * 3600;
+        *upstream_date.lock().unwrap() = day(later);
+        check_all(&app, later + 600).unwrap();
+        let lag = &lags(&app)[&r.id];
+        assert_eq!(lag.since, Some(later));
+        assert_eq!(lag.behind(later + 600), Some(600));
+        assert_eq!(webhooks::deliveries(&app, "lag", 10).unwrap().len(), 2);
+        // An upstream that does not answer: what was found stands, and
+        // why is kept.
+        failing.store(true, Ordering::Relaxed);
+        check_all(&app, later + 1200).unwrap();
+        let lag = &lags(&app)[&r.id];
+        assert_eq!(lag.since, Some(later), "{lag:?}");
+        assert!(lag.error.as_deref().unwrap().contains("503"), "{lag:?}");
+    }
+}

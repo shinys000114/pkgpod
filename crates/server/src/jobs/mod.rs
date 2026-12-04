@@ -1099,7 +1099,9 @@ pub(crate) fn start_again(
                         )
                     });
             }
-            let res = work(&app2, &r, &cancel, &log);
+            let res = crate::ops::metrics::measured(&kind2, &r, &cancel, &log, || {
+                work(&app2, &r, &cancel, &log)
+            });
             drop(ticket);
             match res {
                 Ok((true, s, rep)) => ("ok", s, rep),
@@ -1271,7 +1273,7 @@ impl Fetching {
     /// lists. The flag is read with the source it is about: a sync
     /// whose source was changed after it was started (as it waited for
     /// a slot, say) fails.
-    fn of_mirror(app: &App, r: &RepoInfo) -> std::result::Result<Fetching, String> {
+    pub(crate) fn of_mirror(app: &App, r: &RepoInfo) -> std::result::Result<Fetching, String> {
         let now: Option<(String, bool)> = app
             .db
             .read(|c| {
@@ -1351,7 +1353,7 @@ impl Fetching {
     /// here, rsync run against the address. A sync's log names that
     /// address; an import's names the source alone, and the address
     /// goes to the server's log.
-    fn rsync(
+    pub(crate) fn rsync(
         &self,
         src: &RsyncAddr,
         mode: Mode,
@@ -1381,7 +1383,7 @@ pub(crate) fn block_on<F: std::future::Future>(f: F) -> std::result::Result<F::O
 }
 
 /// A mirror's source, as its format reads it.
-fn source_of(r: &RepoInfo) -> std::result::Result<Address, String> {
+pub(crate) fn source_of(r: &RepoInfo) -> std::result::Result<Address, String> {
     let text = r.setting_str("source").trim().to_string();
     if text.is_empty() {
         return Err("the mirror has no source".into());
