@@ -600,10 +600,11 @@ fn egress_rsync_runs_against_the_checked_address() {
     assert!(other.is_empty(), "{env}");
 }
 
-/// Copies the tree `from` over `to` (as an upstream that updates).
+/// Copies the tree `from` over `to` (as an upstream that updates: the
+/// files it writes are new, the times now).
 fn copy_over(from: &Path, to: &Path) {
     let st = Command::new("cp")
-        .arg("-a")
+        .arg("-R")
         .arg(format!("{}/.", from.display()))
         .arg(to)
         .status()
@@ -692,15 +693,24 @@ fn apt_mirror_failed_check_ends_failed_without_a_trace() {
         assert!(r.checks.iter().any(|c| c.contains(why)), "{r:#?}");
         assert!(!dest.join("project/trace/mirror.example").exists());
         assert!(!dest.join("project/trace/_hierarchy").exists());
+        r
     };
-    // An index that is not what the Release lists.
-    let packages = up.dist_dir("stable").join("main/binary-amd64/Packages.gz");
+    // An index that is not what the Release lists. Marked stale, it is
+    // a second before the upstream's time (not 1970: the read cache and
+    // ETags key on length and time), so each rerun receives it again.
+    let rel = "dists/stable/main/binary-amd64/Packages.gz";
+    let packages = up.root.join(rel);
     let good = read(&packages);
     std::fs::write(&packages, b"not the index").unwrap();
-    failed(
-        &m,
-        "dists/stable/main/binary-amd64/Packages.gz is not what its Release lists",
-    );
+    let then = std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+    let f = std::fs::File::options().write(true).open(&packages);
+    f.unwrap().set_modified(then).unwrap();
+    let r = failed(&m, &format!("{rel} is not what its Release lists"));
+    let reruns = &r.passes[2..];
+    assert!(reruns.iter().all(|p| p.received.iter().any(|f| f == rel)));
+    let marked = std::fs::metadata(dest.join(rel)).unwrap().modified();
+    let marked = marked.unwrap().duration_since(std::time::UNIX_EPOCH);
+    assert_eq!(marked.unwrap().as_secs(), 1_577_836_799);
     std::fs::write(&packages, &good).unwrap();
     // Signed by a key the keyring does not hold.
     let Some(other) = pkgpod_deb::testutil::TestKey::new() else {
@@ -722,7 +732,8 @@ fn apt_mirror_failed_check_ends_failed_without_a_trace() {
     failed(&m, &format!("{pa} is not what its index lists"));
     // Without a keyring the signature is not checked, the hashes are.
     m.keyring = None;
-    failed(&m, "is not what its index lists");
+    let r = failed(&m, "is not what its index lists");
+    assert!(r.passes[2..].iter().all(|p| p.received.contains(&pa)));
 }
 
 /// One file of the source read for the mirror status's lag watch: its

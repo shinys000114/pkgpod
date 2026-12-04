@@ -438,23 +438,42 @@ fn checked(
 }
 
 /// Marks the files `stale` (relative to the tree) as rsync's quick check
-/// takes for changed (their time set to 1970), so that the next pass
-/// receives them again even where size and time are the upstream's,
-/// and checks them; they stay in place and served until then.
+/// takes for changed, so that the next pass receives them again even
+/// where size and time are the upstream's, and checks them; they stay in
+/// place and served until then. See [`stale_time`].
 fn mark_stale(ctx: &Ctx, stale: &[String]) {
+    let now = std::time::SystemTime::now();
     let marked = stale
         .iter()
         .filter(|p| {
-            std::fs::File::options()
-                .write(true)
-                .open(ctx.dest.join(p))
-                .and_then(|f| f.set_modified(std::time::UNIX_EPOCH))
-                .is_ok()
+            let f = std::fs::File::options().write(true).open(ctx.dest.join(p));
+            f.and_then(|f| {
+                let t = f.metadata()?.modified()?;
+                f.set_modified(stale_time(t, now))
+            })
+            .is_ok()
         })
         .count();
     if marked > 0 {
         (ctx.log)(&format!("{marked} file(s) to be received again"));
     }
+}
+
+/// The time a file of time `t` is marked stale with, at `now`: a second
+/// earlier (rsync compares whole seconds, and the upstream's copy, as
+/// received or newer, is not that old) with the nanoseconds of now. Each
+/// marking is so another time to the read cache and ServeDir's ETag
+/// (both keyed by length and time), where one fixed time let two files
+/// of one length pass for each other; and the file received after it is
+/// newer, so a client that took the marked one and asks If-Modified-Since
+/// is sent it.
+fn stale_time(t: std::time::SystemTime, now: std::time::SystemTime) -> std::time::SystemTime {
+    let epoch = std::time::UNIX_EPOCH;
+    let secs = t.duration_since(epoch).map_or(0, |d| d.as_secs());
+    let nanos = now.duration_since(epoch).map_or(0, |d| d.subsec_nanos());
+    // One of 1970's first second or before: a second after it instead.
+    let secs = if secs == 0 { 1 } else { secs - 1 };
+    epoch + Duration::new(secs, nanos)
 }
 
 /// The dists under `dists/`: each directory with an InRelease or a
@@ -1040,4 +1059,29 @@ pub fn read_file(m: &RsyncMirror, rel: &str, scratch: &Path) -> Result<Option<Ve
     };
     let _ = std::fs::remove_file(&to);
     read
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+
+    /// A stale file is marked a second before its time, with the
+    /// nanoseconds of the marking: two markings of files of one time are
+    /// two times, neither the upstream's in whole seconds.
+    #[test]
+    fn mirror_stale_time_is_a_second_back_with_the_markings_nanoseconds() {
+        let t = UNIX_EPOCH + Duration::new(1_577_836_800, 5);
+        let now = UNIX_EPOCH + Duration::new(1_800_000_000, 123);
+        assert_eq!(
+            stale_time(t, now),
+            UNIX_EPOCH + Duration::new(1_577_836_799, 123)
+        );
+        let later = now + Duration::from_nanos(1);
+        assert_ne!(stale_time(t, now), stale_time(t, later));
+        for t in [UNIX_EPOCH, UNIX_EPOCH - Duration::from_secs(60)] {
+            assert_eq!(stale_time(t, now), UNIX_EPOCH + Duration::new(1, 123));
+        }
+    }
 }
