@@ -15,7 +15,7 @@
 //! `tree` mode is one pass with deletes, for plain trees such as cloud
 //! images.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -379,8 +379,10 @@ enum Checked {
 /// at most [`RERUNS`] times. What the mirror's excludes leave out is
 /// never received, and not checked; nor, where pass 2 does not `delete`,
 /// are Release files the upstream no longer has (a dist it dropped, a
-/// Release and Release.gpg it serves no more beside InRelease): kept as
-/// they are, they are told in a warning.
+/// Release and Release.gpg it serves no more beside InRelease), or files
+/// a check found stale that the rerun did not receive again (an index
+/// the Release lists that the upstream no longer ships, an old copy of
+/// it here): kept as they are, they are told in a warning.
 fn checked(
     m: &RsyncMirror,
     ctx: &Ctx,
@@ -394,11 +396,23 @@ fn checked(
     // Pool files found good in this run, as they were then: not read
     // again by a rerun's checks while unchanged.
     let mut verified: Verified = HashMap::new();
+    // Marked stale by the last round's checks; those of them the rerun
+    // after did not receive again, without deletes: gone upstream, kept.
+    let mut marked: Vec<String> = Vec::new();
+    let mut unshipped: BTreeSet<String> = BTreeSet::new();
     for rerun in 0..=RERUNS {
         if rerun > 0 {
             report.reruns = rerun;
             if !pass(m, ctx, disk, "indexes", again, delete, report)? {
                 return Ok(Checked::Failed);
+            }
+            if !delete {
+                let got: HashSet<&str> = report
+                    .passes
+                    .last()
+                    .map(|p| p.received.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                unshipped.extend(marked.drain(..).filter(|f| !got.contains(f.as_str())));
             }
         }
         let received: HashSet<&str> = report
@@ -430,7 +444,9 @@ fn checked(
         }
         if problems.is_empty() {
             (ctx.log)("checking the Release files, the indexes and the pool files received");
-            let skip = |rel: &str| kept.contains(rel) || excluded(excludes, rel);
+            let skip = |rel: &str| {
+                kept.contains(rel) || unshipped.contains(rel) || excluded(excludes, rel)
+            };
             let found = check_tree(
                 m,
                 ctx,
@@ -442,14 +458,24 @@ fn checked(
             (problems, stale) = (found.problems, found.stale);
         }
         if problems.is_empty() {
-            if !kept.is_empty() {
-                let mut kept: Vec<String> = kept.into_iter().collect();
-                kept.sort();
+            let mut kept: Vec<String> = kept.into_iter().collect();
+            kept.sort();
+            let unshipped: Vec<String> = unshipped.into_iter().collect();
+            for (files, what) in [
+                (kept, "Release file(s) the upstream no longer has"),
+                (
+                    unshipped,
+                    "file(s) not as listed that the upstream no longer has",
+                ),
+            ] {
+                if files.is_empty() {
+                    continue;
+                }
                 let w = format!(
-                    "{} Release file(s) the upstream no longer has are kept (prune is off) and not checked: {}{}",
-                    kept.len(),
-                    kept.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
-                    if kept.len() > 5 { ", ..." } else { "" }
+                    "{} {what} are kept (prune is off) and not checked: {}{}",
+                    files.len(),
+                    files.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                    if files.len() > 5 { ", ..." } else { "" }
                 );
                 (ctx.log)(&w);
                 report.warnings.push(w);
@@ -469,6 +495,7 @@ fn checked(
         // Received again by the rerun, or by the next sync after one
         // that failed (they are in no later run's files received).
         mark_stale(ctx, &stale);
+        marked = stale;
         if rerun == RERUNS {
             report.error = Some(format!(
                 "the checks after the sync failed, and again after the index pass ran {RERUNS} more times: {first}"
@@ -737,7 +764,7 @@ fn check_tree(
     let pool: HashSet<&str> = received
         .iter()
         .copied()
-        .filter(|p| !p.starts_with("dists/"))
+        .filter(|p| !p.starts_with("dists/") && !skip(p))
         .collect();
     if pool.is_empty() {
         return Ok(Found { problems, stale });

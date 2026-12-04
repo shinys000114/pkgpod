@@ -3453,6 +3453,20 @@ fn deb_mirror_trace_and_rsync_checks() {
         "{log}"
     );
 
+    // An index the Release lists that the upstream no longer ships, an
+    // old copy of it here: not received again by the rerun, so kept
+    // (prune is off), told and not checked, where it failed every sync.
+    let plain = "dists/stable/main/binary-amd64/Packages";
+    assert!(up.join(plain).is_file());
+    std::fs::remove_file(up.join(plain)).unwrap();
+    std::fs::write(trees.join("rs").join(plain), "an old index").unwrap();
+    s.pkgpod("sync rs --wait");
+    let jobs = s.json(&["jobs", "rs"]);
+    assert_eq!(jobs[0]["state"], "ok", "{jobs}");
+    assert_eq!(jobs[0]["report"]["reruns"], 1, "{jobs}");
+    let warned = format!("are kept (prune is off) and not checked: {plain}");
+    assert!(jobs[0]["report"].to_string().contains(&warned), "{jobs}");
+
     // An index upstream that is not what its Release lists.
     std::fs::remove_file(trees.join("rs/project/trace/rs.example.org")).unwrap();
     let packages = up.join("dists/stable/main/binary-amd64/Packages.gz");

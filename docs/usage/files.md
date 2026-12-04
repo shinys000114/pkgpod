@@ -392,7 +392,8 @@ A mirror copies a directory of a file server and serves it where it is
 received. Over rsync (`rsync://`, `host::module`; the `rsync` program on
 the server) it is one pass with deletions; over HTTP it reads the
 directory listings, fetches what is new or changed, and on the next
-sync fetches nothing that did not change.
+sync fetches nothing that did not change (a local file whose time no
+HTTP date can say, left by an rsync sync, is fetched again).
 
 ```sh
 pkgpod repo create isos -f files -k mirror -s source=https://files.example.org/isos/ \

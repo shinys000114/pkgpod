@@ -644,9 +644,11 @@ no trace is written, and the tree is served as rsync left it. Index files the ha
 are not read again; pool files are read only when received (the first
 sync reads the whole tree). With `prune` off, the Release files the
 upstream no longer has (a dist it dropped, a Release and Release.gpg it
-no longer serves beside InRelease) are kept as they are and left out of
-the checks, and the sync's report warns of them; with `prune` on, the
-sync deletes them.
+no longer serves beside InRelease), and the files a check found wrong
+that the index pass run again did not receive (an index the Release
+lists that the upstream no longer ships), are kept as they are and
+left out of the checks, and the sync's report warns of them; with
+`prune` on, the sync deletes them.
 
 A `file:///` address of a directory on the server (kept as its path,
 `/srv/apt/`) is read as an http source is: it needs `dists`, and may be
