@@ -120,9 +120,8 @@ groups::` runs one module.
 are one table over formats: index documents revalidated by ETag, and a
 tree that cannot be read answering 500.
 
-`Server::start()` makes a temporary directory, takes two free ports
-(never the same one twice in a process: tests run in parallel), writes a
-configuration there (`data_dir`, the management listener on the first
+`Server::start()` makes a temporary directory, takes two ports of
+`free_port()`'s (below), writes a configuration there (`data_dir`, the management listener on the first
 port, `log = "warn"`) and starts `pkgpod serve`. It waits until the
 server itself listens on the first port (another program may hold a
 port given out, and answer in its place) and answers `/api/v1/status`,
@@ -135,6 +134,18 @@ CLI, the second with `--json`), `s.url(path)` (the serving listener) and
 `s.api` (the management listener). `s.restart()` starts the server again
 on the same data, nothing cached, and waits for both listeners the same
 way. The server is killed when `Server` is dropped.
+
+A port a test's server or stand-in listens on later (a listener set
+with `listener set`, say), or finds nothing at (`dead_port()`), comes
+from `free_port()`, never from the system: a port it picked for a bind
+to port 0 and was given back may go to the next socket that asks (a
+stand-in upstream of another test, the near end of a connection, a test
+run beside this one) before the server binds it. `free_port()` takes
+ports from outside `ip_local_port_range` (from 10000 up to it), 200 at
+a time: a test process owns a block while it holds the abstract unix
+socket `pkgpod-e2e-ports-<first port>`, so test runs beside each other
+never share a port, and a port something listens on is passed over. A
+stand-in that binds port 0 and keeps its listener needs none of this.
 
 Tests that need a tool on the host (`dpkg-deb`, `gpg`, `apt-get`,
 `rsync`, `npm`, `go`, `cargo`, `python3`, `docker`, ...) check for it

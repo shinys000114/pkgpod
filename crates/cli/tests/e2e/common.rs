@@ -10,24 +10,126 @@ use std::time::{Duration, Instant};
 use pkgpod_deb::testutil::{have, require_tools};
 use serde_json::{Value, json};
 
-/// A port nothing listens on, never handed out twice in this process:
-/// tests run in parallel, and the system may give a port just released
-/// to the next asker, so two servers of two tests could otherwise share
-/// one and each test talk to the other's.
+/// A port nothing listens on, this test's alone: no other test, of this
+/// process or another one, is given it while this process runs.
+///
+/// A port the system picked (a bind to port 0) and was given back is no
+/// such port: until the server under test binds it, the system may give
+/// it to any socket that asks for one (a stand-in upstream of another
+/// test, the near end of a connection, a test of another process), and
+/// the server then cannot listen there, or another answers in its place.
+/// So the ports come from outside the range the system picks from
+/// ([`system_ports`]), a block of [`PORT_BLOCK`] at a time: a process
+/// owns a block while it holds the abstract unix socket named for it,
+/// which no other process can bind until this one exits. A port
+/// something listens on (another program, a server a killed run left
+/// behind) is passed over.
 pub(crate) fn free_port() -> u16 {
-    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    struct Ports {
+        /// The sockets of the blocks this process owns.
+        held: Vec<std::os::unix::net::UnixListener>,
+        next: u32,
+        end: u32,
+    }
+    static PORTS: std::sync::Mutex<Ports> = std::sync::Mutex::new(Ports {
+        held: Vec::new(),
+        next: 0,
+        end: 0,
+    });
+    let mut p = PORTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
-        let p = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut g = GIVEN.lock().unwrap();
-        if !g.contains(&p) {
-            g.push(p);
-            return p;
+        if p.next == p.end {
+            let (first, socket) = claim_port_block(p.end);
+            p.held.push(socket);
+            (p.next, p.end) = (first, first + PORT_BLOCK);
+        }
+        let port = p.next as u16;
+        p.next += 1;
+        if bindable(port) {
+            return port;
         }
     }
+}
+
+/// How many ports a test process owns at a time (see [`free_port`]).
+const PORT_BLOCK: u32 = 200;
+
+/// The range the system picks a port from when asked for any
+/// (`ip_local_port_range`), both ends included.
+fn system_ports() -> (u32, u32) {
+    let r = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range");
+    let r: Vec<u32> = r
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    match r[..] {
+        [lo, hi] => (lo, hi),
+        _ => (32768, 60999),
+    }
+}
+
+/// The abstract unix socket that holds the block of ports `first` starts.
+fn port_block_name(first: u32) -> std::os::unix::net::SocketAddr {
+    use std::os::linux::net::SocketAddrExt;
+    let name = format!("pkgpod-e2e-ports-{first}");
+    std::os::unix::net::SocketAddr::from_abstract_name(name).unwrap()
+}
+
+/// The first block of ports past `after` (0: the first there is) that no
+/// other process owns, owned from now on: its first port and the socket
+/// that holds it. The blocks lie below the range the system picks ports
+/// from, at 10000 and up, or above it when there is no room below; each
+/// starts at a multiple of [`PORT_BLOCK`].
+fn claim_port_block(after: u32) -> (u32, std::os::unix::net::UnixListener) {
+    let (lo, hi) = system_ports();
+    let (start, end) = if lo >= 10000 + 4 * PORT_BLOCK {
+        (10000, lo)
+    } else {
+        (hi + 1, 65536)
+    };
+    let mut first = after.max(start).div_ceil(PORT_BLOCK) * PORT_BLOCK;
+    while first + PORT_BLOCK <= end {
+        if let Ok(l) = std::os::unix::net::UnixListener::bind_addr(&port_block_name(first)) {
+            return (first, l);
+        }
+        first += PORT_BLOCK;
+    }
+    panic!("other test processes own every block of ports from {start} to {end}");
+}
+
+/// Whether a listener on the loopback may take `port`: nothing listens
+/// there (on 127.0.0.1, every IPv4 address, or ::1).
+fn bindable(port: u16) -> bool {
+    use std::net::TcpListener;
+    let v4 = TcpListener::bind(("127.0.0.1", port)).is_ok();
+    let v6 = TcpListener::bind(("::1", port));
+    v4 && !v6.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+/// The ports tests listen on: none from the range the system picks
+/// from, none twice, nothing listening on them, and each one's block
+/// owned by this process, so that no other process gives it out.
+#[test]
+fn ports_for_test_listeners_are_this_process_own() {
+    let (lo, hi) = system_ports();
+    // More than a block holds.
+    let ports: Vec<u16> = (0..=PORT_BLOCK).map(|_| free_port()).collect();
+    let mut seen = std::collections::HashSet::new();
+    for &p in &ports {
+        assert!(!(lo..=hi).contains(&u32::from(p)), "{p} is in {lo}-{hi}");
+        assert!(seen.insert(p), "{p} given out twice");
+        assert!(bindable(p), "something listens on {p}");
+        let first = u32::from(p) / PORT_BLOCK * PORT_BLOCK;
+        let other = std::os::unix::net::UnixListener::bind_addr(&port_block_name(first));
+        let held = other.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+        assert!(held, "the block of {p} is not held");
+    }
+    // A port something listens on is passed over.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    assert!(!bindable(taken.local_addr().unwrap().port()));
 }
 
 /// Whether process `pid` itself listens on 127.0.0.1:`port`. That a
@@ -597,13 +699,11 @@ pub(crate) fn validate(doc: &Value, schema: &Value, v: &Value, at: &str) -> Resu
     Ok(())
 }
 
-/// A port nothing listens on.
+/// A port nothing listens on, nor will while the test runs: one of
+/// [`free_port`]'s, which no other test is given. (A port the system
+/// picked and was given back may be the next stand-in upstream's.)
 pub(crate) fn dead_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    free_port()
 }
 
 /// A project page in PEP 691 JSON, as a PyPI upstream serves it.
