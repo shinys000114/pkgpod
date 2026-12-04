@@ -578,7 +578,10 @@ well (and over rsync was checked), `project/trace/<host>` (the host of
 its first address) as ftpsync does, which mirror checkers and the
 mirrors that sync from this one read, and `project/trace/_hierarchy`:
 the upstream's hierarchy, then this mirror's line (`<trace> <mirror>
-<host> <upstream>`).
+<host> <upstream>`). Of the upstream's hierarchy only lines of four
+names (letters, digits and `.-_:`) are taken, at most 32, and none of
+a text over 64 KiB; an rsync sync never copies the upstream's files
+of those names over the mirror's own.
 
 ```text
 Fri Dec  4 10:05:07 2026

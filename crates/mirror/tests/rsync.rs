@@ -179,7 +179,8 @@ fn without(mut t: Vec<String>, prefix: &str) -> Vec<String> {
 
 /// An apt mirror's two passes, checked with the upstream's keyring;
 /// the trace in ftpsync's fields (the upstream's archive serial from its
-/// master trace) and the hierarchy below the upstream's.
+/// master trace) and the hierarchy below the upstream's (its lines of
+/// four names); neither pass receives this mirror's own trace files.
 #[test]
 fn apt_mode_two_passes_trace_and_deletes() {
     let Some(up) = Upstream::new() else { return };
@@ -202,7 +203,8 @@ fn apt_mode_two_passes_trace_and_deletes() {
         "Fri Dec  4 00:00:00 UTC 2026\nArchive serial: 2026120401\n",
     )
     .unwrap();
-    std::fs::write(traces.join("_hierarchy"), "master master up.example acme\n").unwrap();
+    let hierarchy = "master master up.example acme\n<html>Not Found</html>\n";
+    std::fs::write(traces.join("_hierarchy"), hierarchy).unwrap();
     let Some(d) = Daemon::start(&up.root) else {
         return;
     };
@@ -261,8 +263,11 @@ fn apt_mode_two_passes_trace_and_deletes() {
     let old = out.path().join("old-trace");
     std::fs::hard_link(&trace, &old).unwrap();
     std::thread::sleep(Duration::from_millis(1100));
-    ok(&m, &dest);
+    let (r, _) = ok(&m, &dest);
     assert_ne!(std::fs::read(&trace).unwrap(), std::fs::read(&old).unwrap());
+    let own = ["project/trace/mirror.example", "project/trace/_hierarchy"];
+    let theirs = |p: &pkgpod_mirror::rsync::Pass| !p.received.iter().any(|f| own.contains(&&**f));
+    assert!(r.passes.iter().all(theirs), "{r:#?}");
     let mut expect = without(tree(&up.root), "Archive-Update-in-Progress-");
     expect.push("project/trace/mirror.example".into());
     expect.sort();

@@ -236,10 +236,17 @@ pub fn sync(m: &RsyncMirror, ctx: &Ctx) -> Result<RsyncReport, Error> {
     let disk = MirrorFs::open(ctx.dest)?;
     remove_update_markers(ctx.dest, ctx.log);
     let mut report = RsyncReport::default();
-    let temp: Vec<String> = TEMP_EXCLUDES
+    let mut temp: Vec<String> = TEMP_EXCLUDES
         .iter()
         .map(|e| format!("--exclude={e}"))
         .collect();
+    if let Some(t) = &m.trace {
+        // This mirror's own, in either pass: neither replaced (pass 1
+        // copied the upstream's hierarchy over ours, served until the
+        // end, and kept by a sync that failed) nor deleted.
+        temp.push(format!("--exclude=/{}/{}", trace::DIR, t.host));
+        temp.push(format!("--exclude=/{}/{}", trace::DIR, trace::HIERARCHY));
+    }
     let passes: Vec<(&str, Vec<String>, bool)> = match m.mode {
         Mode::Tree => vec![("tree", temp.clone(), m.delete)],
         Mode::Apt | Mode::Rpm | Mode::Arch | Mode::Apk => {
@@ -265,13 +272,7 @@ pub fn sync(m: &RsyncMirror, ctx: &Ctx) -> Result<RsyncReport, Error> {
                 );
             }
             first.extend(excludes.iter().map(|e| format!("--exclude={e}")));
-            let mut second = temp.clone();
-            if let Some(t) = &m.trace {
-                // This mirror's own: neither replaced nor deleted.
-                second.push(format!("--exclude=/{}/{}", trace::DIR, t.host));
-                second.push(format!("--exclude=/{}/{}", trace::DIR, trace::HIERARCHY));
-            }
-            vec![("payloads", first, false), ("indexes", second, m.delete)]
+            vec![("payloads", first, false), ("indexes", temp, m.delete)]
         }
     };
     for (stage, extra, delete) in &passes {
@@ -842,7 +843,11 @@ fn read_again(m: &RsyncMirror, ctx: &Ctx, files: &[String]) -> Result<Again, Err
         // said of each; else one could not be read.
         0 | 23 | 24 if absent <= pass.missing => {
             let mut again = Again {
-                hierarchy: read(&hierarchy)
+                // Not read at all where it is too long to be one.
+                hierarchy: std::fs::metadata(scratch.join(&hierarchy))
+                    .is_ok_and(|f| f.len() <= trace::MAX_HIERARCHY)
+                    .then(|| read(&hierarchy))
+                    .flatten()
                     .and_then(|b| String::from_utf8(b).ok())
                     .filter(|_| m.trace.is_some()),
                 ..Default::default()

@@ -25,6 +25,11 @@ pub struct Trace {
 pub const DIR: &str = "project/trace";
 /// The chain of mirrors, beside the traces.
 pub const HIERARCHY: &str = "_hierarchy";
+/// The most of an upstream's hierarchy taken: a chain of mirrors is a
+/// few lines, and a longer text is none (an error page, say).
+pub const MAX_HIERARCHY: u64 = 64 << 10;
+/// The most of its lines kept.
+const MAX_HIERARCHY_LINES: usize = 32;
 
 impl Trace {
     /// Refuses a host that is no file name of the trace directory.
@@ -107,20 +112,40 @@ impl Trace {
 
     /// The hierarchy: the upstream's lines (but any of this mirror's,
     /// in a loop or left from before), then this mirror's:
-    /// `<trace file> <mirror> <host> <upstream>`.
+    /// `<trace file> <mirror> <host> <upstream>`. The file is public:
+    /// of the upstream's text, only lines of four names are taken
+    /// ([`hierarchy_line`]), at most [`MAX_HIERARCHY_LINES`], and none
+    /// of a text longer than [`MAX_HIERARCHY`].
     pub fn hierarchy(&self, upstream: &str) -> String {
         let mut s = String::new();
-        for line in upstream.lines().map(str::trim_end) {
-            let theirs = line.split_whitespace().next() != Some(self.host.as_str());
-            if !line.trim().is_empty() && theirs {
-                s.push_str(line);
-                s.push('\n');
-            }
+        let too_long = upstream.len() as u64 > MAX_HIERARCHY;
+        let upstream = if too_long { "" } else { upstream };
+        let theirs = upstream
+            .lines()
+            .filter_map(hierarchy_line)
+            .filter(|f| f[0] != self.host);
+        for fields in theirs.take(MAX_HIERARCHY_LINES) {
+            s.push_str(&fields.join(" "));
+            s.push('\n');
         }
         let h = &self.host;
         s.push_str(&format!("{h} {h} {h} {}\n", self.upstream));
         s
     }
+}
+
+/// The fields of a hierarchy's `line`: four names (a trace file's, a
+/// mirror's, a host's, its upstream's), each of letters, digits and
+/// `.-_:` (a host name or an address), at most 255 long; None for any
+/// other line.
+fn hierarchy_line(line: &str) -> Option<Vec<&str>> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let name = |f: &&str| {
+        f.len() <= 255
+            && f.chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c))
+    };
+    (fields.len() == 4 && fields.iter().all(name)).then_some(fields)
 }
 
 /// The `Archive serial:` a trace file's text gives.
@@ -208,7 +233,8 @@ mod tests {
     }
 
     /// The hierarchy is the upstream's, then this mirror's line; a line
-    /// of its own the upstream had (a loop) is not repeated.
+    /// of its own the upstream had (a loop) is not repeated, and of the
+    /// upstream's text only lines of four names are taken.
     #[test]
     fn mirror_trace_hierarchy() {
         let up = "deb.example.org deb.example.org deb.example.org ftp-master\n\
@@ -227,6 +253,26 @@ mod tests {
             read(HIERARCHY),
             "mirror.example.org mirror.example.org mirror.example.org deb.example.org\n"
         );
+        // Of the upstream's text, lines of four names alone: no page,
+        // no other line, none of a text too long to be a hierarchy.
+        let ours = "mirror.example.org mirror.example.org mirror.example.org deb.example.org\n";
+        let line = "deb.example.org deb.example.org 192.0.2.1 ftp-master\n";
+        let page = format!(
+            "<html><body>Not Found</body></html>\n\
+             {line}\
+             a b c\na b c d e\na b c d<e>\n{} b c d\n",
+            "a".repeat(256)
+        );
+        assert_eq!(t().hierarchy(&page), format!("{line}{ours}"));
+        let tabs = "deb.example.org\tdeb.example.org  deb.example.org ftp-master \r\n";
+        assert_eq!(
+            t().hierarchy(tabs),
+            format!("deb.example.org deb.example.org deb.example.org ftp-master\n{ours}")
+        );
+        let many = line.repeat(40);
+        assert_eq!(t().hierarchy(&many), format!("{}{ours}", line.repeat(32)));
+        let long = line.repeat(MAX_HIERARCHY as usize / line.len() + 1);
+        assert_eq!(t().hierarchy(&long), ours);
         for host in ["", "a/b", ".x", "_hierarchy", "a b"] {
             let bad = Trace {
                 host: host.into(),
