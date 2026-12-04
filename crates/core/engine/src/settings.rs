@@ -346,7 +346,7 @@ pub fn common(kind: crate::Kind) -> Vec<Field> {
     if kind == crate::Kind::Group {
         v.insert(0, Field::list(
             "members",
-            "Repositories of the same format it reads, in this order, hosted and mirror ones before proxies: for each package, the first that has it answers alone.",
+            "Repositories of the same format it reads, in this order, hosted and mirror ones before proxies: for each package, the first that has it answers alone. A hosted one given as name@label is read as of the version its label names, and follows the label where it is moved (not in oci groups).",
         ));
         v.insert(1, Field::text(
             "deploy",

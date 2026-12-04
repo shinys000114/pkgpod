@@ -1740,7 +1740,9 @@ impl Engine {
     }
 
     /// Removes label `label` of repository `name`; a protected one is
-    /// refused (a conflict).
+    /// refused (a conflict), and so is one a group pins its member at
+    /// (`name@label` in its members, [`crate::group::member_entry`]),
+    /// naming the groups: the group reads the member as of that label.
     pub fn unlabel(&self, name: &str, label: &str) -> Result<()> {
         let r = self.repo(name)?;
         self.db.write(|tx| {
@@ -1755,6 +1757,17 @@ impl Engine {
                 None => Err(Error::NotFound(format!("{name} has no label {label}"))),
                 Some(true) => Err(protected(label)),
                 Some(false) => {
+                    let groups = group::pinning(tx, &r.name, label)?;
+                    if !groups.is_empty() {
+                        let (s, its) = match groups.len() {
+                            1 => ("", "its"),
+                            _ => ("s", "their"),
+                        };
+                        return Err(Error::Conflict(format!(
+                            "label {label} of {name} is pinned by group{s} {}: take {name}@{label} out of {its} members first",
+                            groups.join(", ")
+                        )));
+                    }
                     tx.execute(
                         "DELETE FROM labels WHERE repo = ?1 AND name = ?2",
                         params![r.id, label],

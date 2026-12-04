@@ -397,6 +397,12 @@ impl Format for Oci {
         true
     }
 
+    /// The registry reads a group's members' current versions (it has
+    /// no label addresses yet): no member is pinned at a label.
+    fn pins(&self) -> bool {
+        false
+    }
+
     /// An image's name (its path in the repository).
     fn name_key(&self, name: &str) -> Option<String> {
         Some(name.to_string())

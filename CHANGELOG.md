@@ -865,7 +865,11 @@ Operations:
   the caller's own rights on it, and takes no name new to it that the
   group has from another member unless the group reserves or releases
   it (npm 403, cargo 409, PyPI 400, Maven and Go 409). Without one,
-  publishing goes to a member.
+  publishing goes to a member. A hosted member listed `name@label` is
+  pinned at that label (not in OCI groups): the group reads it as of
+  the version the label names and follows the label where it moves;
+  the label must be there, the member is no deploy member, and the
+  label is not removed while a group pins it (409, naming the groups).
 - Proxy repositories (`-k proxy -s upstream=<registry>`): a registry's
   files fetched when asked for and kept (garbage collection keeps them),
   its metadata asked for again after `metadata_minutes` and served as it

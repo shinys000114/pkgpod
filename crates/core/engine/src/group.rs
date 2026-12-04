@@ -23,13 +23,36 @@
 //! no name new to the member that the group has from another member,
 //! unless the group reserves or releases it. A member that leaves the
 //! group stops being its deploy member.
+//!
+//! A member is listed by its repository's name, or pinned at one of its
+//! labels (`name@label`, [`member_entry`]): a hosted member, of a format
+//! whose groups pin ([`crate::Format::pins`]), with that label. The
+//! group then reads it as of the version the label names, and follows
+//! the label where it is moved; the label is not removed while a group
+//! pins it ([`pinning`]). Whatever reads a member as a repository (its
+//! rights, its visibility, its leaving the group) reads the name.
 
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
 use crate::engine::Engine;
 use crate::format::{Format, RepoInfo};
-use crate::{Error, Kind, Result};
+use crate::{Error, Kind, Result, check_label};
+
+/// A group's member as its `members` list names it: the repository's
+/// name, and the label it is pinned at where the entry is
+/// `name@label` (neither a repository's name nor a label holds an `@`).
+pub fn member_entry(m: &str) -> (&str, Option<&str>) {
+    match m.split_once('@') {
+        Some((name, label)) => (name, Some(label)),
+        None => (m, None),
+    }
+}
+
+/// The repository a group's member entry names ([`member_entry`]).
+pub fn member_repo(m: &str) -> &str {
+    member_entry(m).0
+}
 
 /// What a group keeps of a member that leaves it, taken out by a change
 /// of its settings or deleted.
@@ -76,16 +99,20 @@ pub(crate) fn taken_out(
     if leave == Leave::Release {
         return Ok(());
     }
+    // By repository: a member pinned, moved to another label or let go
+    // of one stays in the group.
     let now = listed(now);
-    for m in listed(was).iter().filter(|m| !now.contains(m)) {
+    let stays = |m: &str| now.iter().any(|n| member_repo(n) == m);
+    let was = listed(was);
+    for m in was.iter().map(|m| member_repo(m)).filter(|m| !stays(m)) {
         keep_names(tx, group, m)?;
     }
     Ok(())
 }
 
-/// Takes repository `member` out of every group that lists it (of any
-/// format: one taken in from a dump may), each keeping what `leave`
-/// says, in `tx`; the groups it left.
+/// Takes repository `member` out of every group that lists it, pinned
+/// at a label or not (of any format: one taken in from a dump may),
+/// each keeping what `leave` says, in `tx`; the groups it left.
 pub(crate) fn leave_all(
     tx: &Transaction,
     member: &str,
@@ -102,13 +129,16 @@ pub(crate) fn leave_all(
         let Some(o) = s.as_object_mut() else {
             continue;
         };
-        if !members.iter().any(|m| m == member) {
+        if !members.iter().any(|m| member_repo(m) == member) {
             continue;
         }
         if leave == Leave::Keep {
             keep_names(tx, id, member)?;
         }
-        let kept: Vec<String> = members.into_iter().filter(|m| m != member).collect();
+        let kept: Vec<String> = members
+            .into_iter()
+            .filter(|m| member_repo(m) != member)
+            .collect();
         o.insert("members".into(), Value::from(kept));
         // It no longer takes the group's writes.
         if o.get("deploy").and_then(Value::as_str) == Some(member) {
@@ -121,6 +151,25 @@ pub(crate) fn leave_all(
         left.push(Left { id, name });
     }
     Ok(left)
+}
+
+/// The groups, by name, that pin repository `repo` at its label `label`
+/// (list `repo@label`), read in `tx`: while there are any, the label
+/// is not removed ([`Engine::unlabel`]).
+pub(crate) fn pinning(tx: &Transaction, repo: &str, label: &str) -> rusqlite::Result<Vec<String>> {
+    let entry = format!("{repo}@{label}");
+    let groups: Vec<(String, String)> = tx
+        .prepare("SELECT name, settings FROM repos WHERE kind = 'group' ORDER BY name")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(groups
+        .into_iter()
+        .filter(|(_, s)| {
+            let s: Value = serde_json::from_str(s).unwrap_or(Value::Null);
+            listed(&s).contains(&entry)
+        })
+        .map(|(name, _)| name)
+        .collect())
 }
 
 /// What a list of members [`Engine::check_group`] checks is.
@@ -143,18 +192,23 @@ impl Engine {
     /// Checks group `group` of `format` as it is to list `members`, as
     /// `listed` says what that list is:
     /// - `format` has groups ([`crate::Format::groups`]);
-    /// - a member is not the group itself, is there, is of `format` and
-    ///   is not a group;
+    /// - a member is not the group itself, is there, is of `format`, is
+    ///   not a group and is listed once (a change that adds one listed
+    ///   already, pinned or not, is refused);
+    /// - a member pinned at a label (`name@label`, [`member_entry`]) is
+    ///   hosted, of a format whose groups pin ([`crate::Format::pins`]),
+    ///   and has that label (a list taken in from a dump whose label is
+    ///   not there is read without it, as a member not there);
     /// - no proxy comes before a hosted or mirror member: such a list
     ///   is refused, naming both, not reordered (a group asks its
     ///   hosted and mirror members first, so a public registry's
     ///   package never answers for a name they have);
     /// - its deploy member (`deploy`, none if empty) is of a format
     ///   whose groups take one ([`crate::Format::deploys`]), its first
-    ///   member, there and hosted: what is published through the group
-    ///   is then what the group answers. A list taken in from a dump is
-    ///   not refused for it: one that is not so is read as none
-    ///   ([`Engine::deploy_of`]).
+    ///   member, there, hosted and not pinned at a label: what is
+    ///   published through the group is then what the group answers.
+    ///   A list taken in from a dump is not refused for it: one that is
+    ///   not so is read as none ([`Engine::deploy_of`]).
     ///
     /// Its name patterns (`reserve`, `block`, `release`) are checked as
     /// its settings are read ([`crate::settings::Pattern`]).
@@ -186,7 +240,8 @@ impl Engine {
             Listed::Changed(b) => b,
             Listed::Imported => &[],
         };
-        for m in members.iter().filter(|m| !before.contains(m)) {
+        for entry in members.iter().filter(|m| !before.contains(m)) {
+            let (m, label) = member_entry(entry);
             if m == group {
                 return Err(Error::Invalid(format!("{group} cannot be its own member")));
             }
@@ -208,6 +263,34 @@ impl Engine {
                     "{m} is a group: groups are not members"
                 )));
             }
+            if matches!(listed, Listed::Changed(_))
+                && members.iter().filter(|o| member_repo(o) == m).count() > 1
+            {
+                return Err(Error::Invalid(format!(
+                    "{m} is listed more than once: list a repository once, pinned at a label or not"
+                )));
+            }
+            let Some(label) = label else {
+                continue;
+            };
+            if !self.format(format)?.pins() {
+                return Err(Error::Invalid(format!(
+                    "{entry}: {format} groups pin no member at a label (yet): list {m}"
+                )));
+            }
+            if r.kind != Kind::Hosted {
+                return Err(Error::Invalid(format!(
+                    "{entry}: {m} is a {} repository: only a hosted member is pinned at a label",
+                    r.kind.as_str()
+                )));
+            }
+            check_label(label)?;
+            if !self.labels(m)?.iter().any(|l| l.name == label) {
+                if matches!(listed, Listed::Imported) {
+                    continue;
+                }
+                return Err(Error::NotFound(format!("{m} has no label {label}")));
+            }
         }
         if matches!(listed, Listed::Imported) {
             return Ok(());
@@ -217,6 +300,7 @@ impl Engine {
         let kinds: Vec<Option<Kind>> = members
             .iter()
             .map(|m| {
+                let m = member_repo(m);
                 let r = self.repo(m).ok()?;
                 (r.format == format && r.kind != Kind::Group && m != group).then_some(r.kind)
             })
@@ -278,6 +362,13 @@ impl Engine {
             return Err(Error::Invalid(format!(
                 "deploy: {format} groups have no deploy member, and take no writes (those of {} do)",
                 have.join(", ")
+            )));
+        }
+        if let Some((m, Some(label))) = members.first().map(|m| member_entry(m))
+            && m == deploy
+        {
+            return Err(Error::Invalid(format!(
+                "deploy: {deploy} is pinned at its label {label}: what is published through the group goes to its current version, which the group does not answer; list it without the label, or set no deploy member"
             )));
         }
         if members.first().map(String::as_str) != Some(deploy) {
@@ -342,10 +433,13 @@ pub fn deploy_setting(settings: &Value) -> &str {
 
 /// A change of group settings, from `was` (as stored) to `now`, that
 /// takes out its deploy member and sets no other: the group's writes no
-/// longer go to it, as a member deleted leaves no deploy behind.
+/// longer go to it, as a member deleted leaves no deploy behind. One
+/// pinned at a label is not taken out: the change is refused for it
+/// ([`Engine::check_group`]).
 pub(crate) fn drop_deploy_gone(was: &Value, now: &mut Value) {
     let d = deploy_setting(now).to_string();
-    if !d.is_empty() && deploy_setting(was) == d && !listed(now).contains(&d) {
+    if !d.is_empty() && deploy_setting(was) == d && !listed(now).iter().any(|m| member_repo(m) == d)
+    {
         now["deploy"] = Value::from("");
     }
 }
@@ -401,7 +495,7 @@ impl Engine {
         if self.deploy_of(&g).map(|d| d.id) != Some(member.id) {
             return Err(gone());
         }
-        let ms = read_members(&g, |m| self.repo(m).ok(), |r| r);
+        let ms = read_members(&g, |m, _| self.repo(m).ok(), |r| r);
         Ok(Guard {
             hosted: ms
                 .iter()
@@ -508,22 +602,25 @@ pub(crate) fn listed(settings: &Value) -> Vec<String> {
 }
 
 /// The members group `g` reads, in the order it asks them, of those it
-/// lists, each found by `look` (`None` for one not there) and `info`
-/// its repository: those there, of its format and not groups, the
-/// hosted and mirror ones first, then the proxies, each in the list's
-/// order. A change of the list is checked ([`Engine::check_group`]);
-/// one taken in from a dump is read so, as is one whose member was
-/// deleted.
+/// lists, each found by `look` of its repository's name and the label
+/// it is pinned at ([`member_entry`]; `None` for one not there, or for
+/// a label it has not: a pinned member is read as of that label or not
+/// at all) and `info` its repository: those there, of its format and
+/// not groups, the hosted and mirror ones first, then the proxies, each
+/// in the list's order. A change of the list is checked
+/// ([`Engine::check_group`]); one taken in from a dump is read so, as
+/// is one whose member was deleted.
 pub fn read_members<T>(
     g: &RepoInfo,
-    look: impl Fn(&str) -> Option<T>,
+    look: impl Fn(&str, Option<&str>) -> Option<T>,
     info: impl Fn(&T) -> &RepoInfo,
 ) -> Vec<T> {
     let mut v: Vec<T> = g
         .setting_list("members")
         .iter()
-        .filter(|m| **m != g.name)
-        .filter_map(|m| look(m))
+        .map(|m| member_entry(m))
+        .filter(|(m, _)| *m != g.name)
+        .filter_map(|(m, label)| look(m, label))
         .filter(|m| {
             let r = info(m);
             r.format == g.format && r.kind != Kind::Group
@@ -571,12 +668,21 @@ mod tests {
             repo("p2", "files", Kind::Proxy),
             repo("h2", "files", Kind::Hosted),
         ];
-        let look = |m: &str| there.iter().find(|r| r.name == m).cloned();
+        let look = |m: &str, _: Option<&str>| there.iter().find(|r| r.name == m).cloned();
         let read: Vec<String> = read_members(&g, look, |r| r)
             .into_iter()
             .map(|r| r.name)
             .collect();
         assert_eq!(read, ["h1", "m1", "h2", "p1", "p2"]);
+    }
+
+    /// An entry is a repository's name, pinned at a label after an `@`.
+    #[test]
+    fn group_check_member_entry_splits_a_pin() {
+        assert_eq!(member_entry("hello"), ("hello", None));
+        assert_eq!(member_entry("hello@stable"), ("hello", Some("stable")));
+        assert_eq!(member_entry("hello@"), ("hello", Some("")));
+        assert_eq!(member_repo("hello@stable"), "hello");
     }
 
     #[test]

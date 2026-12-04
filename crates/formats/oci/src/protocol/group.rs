@@ -33,8 +33,14 @@ pub(super) async fn group(
     target: Target,
     req: Request,
 ) -> Response {
-    // Hosted members before proxies, as the group asks them.
-    let members = pkgpod_engine::read_members(&g, |m| app.engine().repo(m).ok(), |r| r);
+    // Hosted members before proxies, as the group asks them; one
+    // pinned at a label (an OCI group takes none: one a dump listed) is
+    // not read, rather than read as of its current version.
+    let look = |m: &str, label: Option<&str>| match label {
+        None => app.engine().repo(m).ok(),
+        Some(_) => None,
+    };
+    let members = pkgpod_engine::read_members(&g, look, |r| r);
     let method = req.method().clone();
     let by_digest = match &target {
         Target::Blob(_) => true,

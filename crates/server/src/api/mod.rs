@@ -1385,8 +1385,11 @@ pub(crate) fn patch_held(
                 "; address no longer trusted"
             });
         }
+        // By repository: one pinned at a label stays a member.
         let now = r.setting_list("members");
-        if req.release && r0.setting_list("members").iter().any(|m| !now.contains(m)) {
+        let repo_of = pkgpod_engine::group::member_repo;
+        let stays = |m: &str| now.iter().any(|n| repo_of(n) == repo_of(m));
+        if req.release && r0.setting_list("members").iter().any(|m| !stays(m)) {
             detail.push_str("; the names of members taken out released");
         }
         app.auth.audit(c.name(), "repo settings", repo, &detail);

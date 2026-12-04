@@ -56,7 +56,7 @@ pub(crate) fn offline(app: &App, r: &RepoInfo) -> bool {
     app.engine.offline(&r.storage).is_some()
         || r.kind == Kind::Group
             && r.setting_list("members").iter().any(|m| {
-                app.served(m)
+                app.served(pkgpod_engine::group::member_repo(m))
                     .is_ok_and(|s| app.engine.offline(&s.repo.storage).is_some())
             })
 }

@@ -209,7 +209,7 @@ asking a later entry about them: the group then refuses them 403.
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | Go repositories it reads, hosted ones before proxies. |
+| `members` | none | Go repositories it reads, hosted ones before proxies; `<name>@<label>` reads a hosted one as of its label (see [Pinning a member at a label](README.md#pinning-a-member-at-a-label)). |
 | `deploy` | none | Its first member, hosted, that uploads (a `PUT` of a module's zip at `upload`) through the group go to. |
 | `reserve`, `block`, `release` | none | Module paths kept from its proxies (`example.com/acme/*`), answered by none, and given back to them (see [Names a group keeps](README.md#names-a-group-keeps)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |

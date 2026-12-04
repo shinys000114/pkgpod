@@ -85,7 +85,7 @@ pkgpod repo set npm-all 'reserve=@acme/*' deploy=js
 
 | Setting | |
 | --- | --- |
-| `members` | The repositories it reads: hosted and mirror ones first, then proxies. |
+| `members` | The repositories it reads: hosted and mirror ones first, then proxies; a hosted one as `<name>@<label>` is pinned at that label (see [Pinning a member at a label](#pinning-a-member-at-a-label)). |
 | `reserve` | Names, or prefixes ending in `*`, that never come from a proxy member, published yet or not. |
 | `block` | Names or prefixes no member answers. |
 | `release` | Exact names that come from a proxy member again, though the group holds or reserves them. |
@@ -385,6 +385,57 @@ as a publish of them would, and a name it held before the export and
 no longer had, and the names a group kept of a member that left it,
 are lost. Reserve the ones that matter.
 
+#### Pinning a member at a label
+
+A hosted member listed as `<name>@<label>` is **pinned** at that
+label: the group reads it as of the version the label names, not its
+current one, so a team's group serves the release it labelled while the
+member takes new uploads.
+
+```sh
+pkgpod label js stable                       # the version to serve
+pkgpod repo set npm-all members=js@stable,npmjs
+pkgpod label js stable -v 12 --force         # the group follows the label
+```
+
+What the member has as of that version is what the group has of it:
+a package published since is not there (the next member is asked for
+it, as for a name the member has not; a name the member has held is
+still kept from proxies), one removed since still is, and listings,
+searches and pypi's project list are of that version. A move of the
+label (`--force`, or a rolling label following each new version) moves
+the group with it at once.
+
+The label must be there when the member is listed (404, `<name> has no
+label <label>`), on a hosted member (400, `<name>@<label>: <name> is a
+mirror repository: only a hosted member is pinned at a label`; a
+mirror or a proxy has no versions), and a repository is listed once,
+pinned or not (400, `<name> is listed more than once: ...`). OCI groups
+pin no member (400, `<name>@<label>: oci groups pin no member at a
+label (yet): list <name>`): the registry reads a member's current
+version. A pinned member is no deploy member (400, `deploy: <name> is
+pinned at its label <label>: ...`): what is published through the
+group would go to its current version, which the group does not
+answer; set `deploy=` empty with the pin, or list the member without
+it.
+
+A label a group pins is not removed: `pkgpod unlabel` (and `DELETE
+.../labels/<label>`) is refused with 409, `label <label> of <name> is
+pinned by group <group>: take <name>@<label> out of its members
+first`, naming every group that pins it. Moving it is not refused.
+Everything else about a pinned member is as for any member: who may
+add it and see it, the group's visibility (its member's), leaving the
+group (its admin takes `<name>@<label>` out as any member), a delete
+of the repository (it leaves the group), and the names the group
+keeps: a member pinned, moved to another label or let go of its pin
+stays a member, and keeps no names with the group as one taken out
+does. A dump holds the labels of each repository's current version
+only: `admin import` takes in a pin of a label on the current version
+as it was (the member's labels come in before its groups), and keeps
+one of a label the dump does not hold in the list, reading the group
+without that member, with a warning, `<group>: its member <name> has
+no label <label>: it is read without it`.
+
 #### Publishing through a group
 
 Without a deploy member, nothing is uploaded to a group: a caller who
@@ -612,7 +663,7 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
 | `label_path` | Label path | none | hosted | Labels a version goes through, in order (`dev,staging,prod`): each after the first names only the version of the one before it, and only the first may be rolling (see [Versions](#versions-labels-and-snapshots)). |
 | `label_note_required` | Label note required | false | hosted | A label is set only with a note (`--note`). |
-| `members` | Members | none | group | The repositories it reads, in order, hosted and mirror ones before proxies (see [Groups](#groups)). |
+| `members` | Members | none | group | The repositories it reads, in order, hosted and mirror ones before proxies; `<name>@<label>` pins a hosted one at its label (see [Groups](#groups)). |
 | `deploy` | Publishes go to | none | group | Its first member, a hosted one, that what is published through the group goes to (npm, pypi, cargo, maven, go and files groups). |
 | `reserve` | Never from a proxy | none | group | Names (a `*` at the end matches the rest) that never come from a proxy member, published yet or not (see above). |
 | `block` | Blocked | none | group | Names (a `*` at the end matches the rest) no member answers; listings and searches leave them out. |
@@ -791,7 +842,10 @@ it. A repository admin may protect a label
 (`--unprotect`), no one moves it, even with `--force`, or removes it
 (409 `label release-1 is protected`); a rolling one still follows the
 current version. The audit log has who protected
-and unprotected it.
+and unprotected it. A label a group pins its member at
+(`<repo>@<label>` in its `members`, see [Groups](#pinning-a-member-at-a-label))
+is not removed either while it does (409, naming the groups); moved,
+the group follows it.
 
 Two settings rule the labels set by hand. `label_path`, a list such as
 `dev,staging,prod`, is the way versions go: a label on it after the
@@ -1490,7 +1544,7 @@ The main routes:
 | `POST /api/v1/repos/<repo>/remove` | Remove paths (`{paths}`). |
 | `POST /api/v1/repos/<repo>/rollback` | `{version}`. |
 | `POST /api/v1/repos/<repo>/promote` | Copy `{from, version, paths}` into this repository; from a deb mirror `{from, dist, packages, components, architectures, into, component, replace}`. |
-| `GET, POST /api/v1/repos/<repo>/labels`, `PATCH, DELETE .../labels/<label>` | The labels (`{name, version, note, created, protected, kind}`); label a version (`{name, version, note, force, rolling}`); protect or unprotect a label (`{protected}`, repository admins); remove a label. A protected label's move or removal is refused (409), and so is a move `label_path` does not allow. |
+| `GET, POST /api/v1/repos/<repo>/labels`, `PATCH, DELETE .../labels/<label>` | The labels (`{name, version, note, created, protected, kind}`); label a version (`{name, version, note, force, rolling}`); protect or unprotect a label (`{protected}`, repository admins); remove a label. A protected label's move or removal is refused (409), and so is a move `label_path` does not allow, and the removal of a label a group pins its member at (naming the groups). |
 | `GET /api/v1/blobs/<sha256>` | Where and when a file appeared, in the repositories you may read (`{sha256, seen: [{repo, format, path, version, added, current, versions, labels}]}`). |
 | `POST /api/v1/repos/<repo>/republish` | Publish the current state again (and let the server's republishes of it run again, if the server stopped during them three times). |
 | `POST /api/v1/repos/<repo>/sync`, `POST .../import` | Start a job; the reply names it (`{job}`). |

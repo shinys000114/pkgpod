@@ -492,7 +492,12 @@ pkgpod repo set all-tools 'reserve=tools/*' 'block=tools/old/*'
 ```
 
 A token for the group alone reads through it. It has no labelled
-versions. With a deploy member (`deploy`, its first member, hosted),
+versions, but a member listed `tools@stable` is pinned at its label
+`stable`: the group reads it as of that version and follows the label
+where it is moved ([Pinning a member at a
+label](README.md#pinning-a-member-at-a-label)). A file's versions
+(`?versions`, `?version=`) through it are the member's, as at
+`tools/@stable/`. With a deploy member (`deploy`, its first member, hosted),
 an upload to the group goes to that member, with your own rights on it
 (a token that names both): `curl -u token:<token> -T tool-1.0.tar.gz
 https://pkg.example.org/all-tools/tool/1.0/tool-1.0.tar.gz`. A files

@@ -236,7 +236,7 @@ is not left out of it, but answers nothing).
 
 | Setting | Default | |
 |---------|---------|-|
-| `members` | none | Maven repositories it reads, hosted ones before proxies. |
+| `members` | none | Maven repositories it reads, hosted ones before proxies; `<name>@<label>` reads a hosted one as of its label (see [Pinning a member at a label](README.md#pinning-a-member-at-a-label)). |
 | `deploy` | none | Its first member, hosted, that `mvn deploy` through the group goes to. |
 | `reserve`, `block`, `release` | none | Names kept from its proxies (`com.acme:*`), answered by none, and given back to them (see [Names a group keeps](README.md#names-a-group-keeps)). |
 | `description`, `urls`, `visibility` | | As for hosted repositories. |

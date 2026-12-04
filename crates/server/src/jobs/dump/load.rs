@@ -1264,20 +1264,42 @@ fn held_names(app: &App, r: &pkgpod_engine::RepoInfo, p: &Path) -> Result<()> {
 
 /// What the import says of group `g` taken in, where it is read other
 /// than its list says: each member not there, which it reads without
-/// (one of the dump that was not taken in, or not in it), and the
-/// order it reads them in where that is not the list's (a proxy listed
-/// before a hosted or mirror member is asked after them).
+/// (one of the dump that was not taken in, or not in it; one pinned at
+/// a label the import did not take in, as a dump holds the labels of
+/// current versions alone), and the order it reads them in where that
+/// is not the list's (a proxy listed before a hosted or mirror member
+/// is asked after them). Its members' labels are taken in before it:
+/// groups come after every other repository.
 fn group_read(app: &App, g: &pkgpod_engine::RepoInfo) -> Vec<String> {
     let name = &g.name;
     let listed = g.setting_list("members");
-    let read: Vec<String> = pkgpod_engine::read_members(g, |m| app.engine.repo(m).ok(), |r| r)
+    let look = |m: &str, label: Option<&str>| {
+        let r = app.engine.repo(m).ok()?;
+        let entry = match label {
+            None => m.to_string(),
+            Some(l) => {
+                let labels = app.engine.labels(m).ok()?;
+                labels
+                    .iter()
+                    .any(|x| x.name == l)
+                    .then(|| format!("{m}@{l}"))?
+            }
+        };
+        Some((entry, r))
+    };
+    let read: Vec<String> = pkgpod_engine::read_members(g, look, |(_, r)| r)
         .into_iter()
-        .map(|r| r.name)
+        .map(|(entry, _)| entry)
         .collect();
     let mut out: Vec<String> = listed
         .iter()
         .filter(|m| !read.contains(m))
-        .map(|m| format!("{name}: its member {m} is not there: it is read without it"))
+        .map(|m| match pkgpod_engine::group::member_entry(m) {
+            (n, Some(l)) if app.engine.repo(n).is_ok() => {
+                format!("{name}: its member {n} has no label {l}: it is read without it")
+            }
+            _ => format!("{name}: its member {m} is not there: it is read without it"),
+        })
         .collect();
     let kept: Vec<&String> = listed.iter().filter(|m| read.contains(m)).collect();
     if kept.iter().zip(&read).any(|(a, b)| *a != b) {
@@ -2456,6 +2478,82 @@ mod tests {
             ]
         );
         assert!(new.engine.repo("gn").is_err() && new.engine.repo("gg").is_err());
+    }
+
+    /// A group's members pinned at labels come back pinned: the members'
+    /// labels are taken in before the group (groups come after every
+    /// other repository), so a pin of a label on its member's current
+    /// version is as it was, and still keeps the label from being
+    /// removed. One on an older version, which a dump does not hold
+    /// (the export says so), is kept and read without, the import says.
+    #[test]
+    fn group_pin_comes_back_from_a_dump() {
+        let d = tempfile::tempdir().unwrap();
+        let old = super::super::tests::app(d.path());
+        let make = |name: &str, kind, settings: Value| {
+            let n = NewRepo {
+                name: name.into(),
+                format: "files".into(),
+                kind,
+                storage: None,
+                settings,
+            };
+            old.engine.create_repo(n, "test").unwrap()
+        };
+        let put = |r: &pkgpod_engine::RepoInfo, path: &str, body: &'static [u8]| {
+            old.engine
+                .change(r, "test", |cx, e| {
+                    let (sha, size) = cx.store.put_bytes(body)?;
+                    e.put(path, Entry::blob(sha, size, json!({})))?;
+                    Ok(format!("put {path}"))
+                })
+                .unwrap();
+        };
+        let h = make("h", Kind::Hosted, json!({}));
+        let h2 = make("h2", Kind::Hosted, json!({}));
+        put(&h, "a.txt", b"one");
+        old.engine
+            .label("h", "stable", None, "", false, "test")
+            .unwrap();
+        put(&h2, "b.txt", b"one");
+        old.engine
+            .label("h2", "old", None, "", false, "test")
+            .unwrap();
+        put(&h2, "b.txt", b"two");
+        let err = make_err(&old, json!({"members": ["h@stable", "h2@old", "h2"]}));
+        assert!(err.starts_with("h2 is listed more than once"), "{err}");
+        make("g", Kind::Group, json!({"members": ["h@stable", "h2@old"]}));
+        let dump = d.path().join("dump");
+        let opt = ExportOptions {
+            blobs: Blobs::Copy,
+            ..all()
+        };
+        let rep = export(&old, &dump, opt, &mut |_| {}).unwrap();
+        let said = "h2: label old is on version 2, not the current one: it is not in the dump";
+        assert!(rep.warnings.iter().any(|w| w == said), "{:?}", rep.warnings);
+        let new = open(&d.path().join("new"));
+        let rep = import(&new, &dump, &Default::default(), &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        let g = new.engine.repo("g").unwrap();
+        assert_eq!(g.setting_list("members"), ["h@stable", "h2@old"]);
+        let said = "g: its member h2 has no label old: it is read without it";
+        assert!(rep.warnings.iter().any(|w| w == said), "{:?}", rep.warnings);
+        let v = new.engine.resolve("h", "stable").unwrap();
+        assert_eq!(Some(v.id), new.engine.repo("h").unwrap().current);
+        let err = new.engine.unlabel("h", "stable").unwrap_err();
+        assert!(matches!(err, pkgpod_engine::Error::Conflict(_)), "{err:?}");
+    }
+
+    /// The error of making files group `gx` with `settings` in `app`.
+    fn make_err(app: &App, settings: Value) -> String {
+        let n = NewRepo {
+            name: "gx".into(),
+            format: "files".into(),
+            kind: Kind::Group,
+            storage: None,
+            settings,
+        };
+        app.engine.create_repo(n, "test").unwrap_err().to_string()
     }
 
     /// The names each repository has held come back as the old server

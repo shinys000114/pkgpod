@@ -323,6 +323,15 @@ pub trait Format: Send + Sync {
     fn deploys(&self) -> bool {
         false
     }
+    /// Whether a group of this format may pin a hosted member at one of
+    /// its labels (`name@label` in its `members`), to read it as of the
+    /// version the label names ([`crate::group::member_entry`]): a
+    /// format whose groups the server reads through its members' served
+    /// versions. One whose groups read their members' current versions
+    /// themselves (OCI's registry) may not.
+    fn pins(&self) -> bool {
+        self.groups()
+    }
     /// The canonical key of package `name`, as its catalog rows name it
     /// ([`Item::name`]): one for each package its clients take as the
     /// same (a pypi project's PEP 503 name), the same a group's rules

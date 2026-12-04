@@ -2295,7 +2295,7 @@ fn group_check_takes_an_imported_list_as_it_is_read() {
     imported("gi", &["px", "gone", "h", "m"]).unwrap();
     assert_eq!(members(&e, "gi"), ["px", "gone", "h", "m"]);
     let g = e.repo("gi").unwrap();
-    let read: Vec<String> = pkgpod_engine::read_members(&g, |m| e.repo(m).ok(), |r| r)
+    let read: Vec<String> = pkgpod_engine::read_members(&g, |m, _| e.repo(m).ok(), |r| r)
         .into_iter()
         .map(|r| r.name)
         .collect();
@@ -2322,6 +2322,131 @@ fn group_check_takes_an_imported_list_as_it_is_read() {
     let n = new_repo("og", "other", Kind::Group, json!({"members": ["o"]}));
     let err = e.create_repo_imported(n, "import").unwrap_err().to_string();
     assert_eq!(err, "other repositories have no groups (yet): toy");
+}
+
+/// A hosted member is pinned at one of its labels (`h@stable`): one
+/// hosted, with that label, listed once, at create and at a change. The
+/// label is not removed while a group pins it (409, naming the groups);
+/// moved, it stays pinned. A member pinned or let go of its pin is not
+/// taken out (it leaves no names with the group); deleted, it leaves
+/// the group as any member does. It is no deploy member. A list taken
+/// in from a dump with a label not there is read without that member.
+#[test]
+fn group_check_pins_a_hosted_member_at_its_label() {
+    let (_d, e) = group_engine();
+    upload(&e, "h", "a/hello_1.0", "hello");
+    e.label("h", "stable", None, "", false, "t").unwrap();
+    e.label("h2", "stable", None, "", false, "t").unwrap();
+    for (ms, want) in [
+        (&["h@nosuch"][..], "h has no label nosuch"),
+        (&["h@v12"], "label \"v12\" looks like a version number"),
+        (
+            &["h@"],
+            "label \"\": use letters, digits, '.', '_', '-' and '+', starting with a letter or digit",
+        ),
+        (
+            &["m@stable"],
+            "m@stable: m is a mirror repository: only a hosted member is pinned at a label",
+        ),
+        (
+            &["h", "px@stable"],
+            "px@stable: px is a proxy repository: only a hosted member is pinned at a label",
+        ),
+        (&["nosuch@stable"], "no repository nosuch"),
+        (&["g@stable"], "g cannot be its own member"),
+        (
+            &["h", "h@stable"],
+            "h is listed more than once: list a repository once, pinned at a label or not",
+        ),
+    ] {
+        let err = group(&e, "g", ms).unwrap_err().to_string();
+        assert_eq!(err, want, "{ms:?}");
+        assert!(e.repo("g").is_err(), "{ms:?}");
+    }
+    group(&e, "g", &["h@stable", "h2", "px"]).unwrap();
+    group(&e, "g2", &["h@stable"]).unwrap();
+    let err = e.unlabel("h", "stable").unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    let want =
+        "label stable of h is pinned by groups g, g2: take h@stable out of their members first";
+    assert_eq!(err.to_string(), want);
+    e.update_settings("g2", &json!({"members": ["h"]})).unwrap();
+    let err = e.unlabel("h", "stable").unwrap_err().to_string();
+    let want = "label stable of h is pinned by group g: take h@stable out of its members first";
+    assert_eq!(err, want);
+    // Moved, the pin holds; another repository's label of that name
+    // is its own.
+    upload(&e, "h", "a/hello_2.0", "hello 2");
+    e.label("h", "stable", None, "", true, "t").unwrap();
+    e.unlabel("h2", "stable").unwrap();
+    // Pinned, moved to another label or let go of: still a member, so
+    // the group keeps none of its names as one taken out.
+    e.label("h", "old", Some(2), "", false, "t").unwrap();
+    for ms in [&["h@old", "px"][..], &["h", "px"], &["h@stable", "px"]] {
+        e.update_settings("g2", &json!({ "members": ms })).unwrap();
+        assert_eq!(members(&e, "g2"), ms);
+    }
+    assert!(held(&e, "g2").is_empty());
+    let err = e
+        .update_settings("g2", &json!({"members": ["h@stable", "h@old"]}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("h is listed more than once"), "{err}");
+    // No deploy member: what is published through the group would not
+    // be what it answers.
+    let err = group_deploying(&e, "gd", &["h@stable"], "h")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("deploy: h is pinned at its label stable: "),
+        "{err}"
+    );
+    group_deploying(&e, "gd", &["h"], "h").unwrap();
+    let err = e
+        .update_settings("gd", &json!({"members": ["h@stable"]}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("deploy: h is pinned at its label stable: "),
+        "{err}"
+    );
+    e.update_settings("gd", &json!({"members": ["h@stable"], "deploy": ""}))
+        .unwrap();
+    // Read as listed, by its name and label.
+    let g = e.repo("g").unwrap();
+    let read: Vec<(String, Option<String>)> = pkgpod_engine::read_members(
+        &g,
+        |m, l| Some((e.repo(m).ok()?, l.map(String::from))),
+        |(r, _)| r,
+    )
+    .into_iter()
+    .map(|(r, l)| (r.name, l))
+    .collect();
+    let want = [("h", Some("stable")), ("h2", None), ("px", None)]
+        .map(|(m, l)| (m.to_string(), l.map(String::from)));
+    assert_eq!(read, want);
+    // A dump's label not there: read without it.
+    let n = new_repo(
+        "gi",
+        "toy",
+        Kind::Group,
+        json!({"members": ["h@gone", "h2"]}),
+    );
+    e.create_repo_imported(n, "import").unwrap();
+    assert_eq!(members(&e, "gi"), ["h@gone", "h2"]);
+    let n = new_repo("gm", "toy", Kind::Group, json!({"members": ["m@stable"]}));
+    let err = e.create_repo_imported(n, "import").unwrap_err().to_string();
+    assert!(err.contains("only a hosted member is pinned"), "{err}");
+    // Deleted, it leaves every group, pinned or not.
+    let left: Vec<String> = e
+        .delete_repo("h")
+        .unwrap()
+        .into_iter()
+        .map(|l| l.name)
+        .collect();
+    assert_eq!(left, ["g0", "g", "g2", "gd", "gi"]);
+    assert_eq!(members(&e, "g"), ["h2", "px"]);
+    assert!(members(&e, "gd").is_empty());
 }
 
 /// The names rows of repository `repo`: (name, first, origin), by name.

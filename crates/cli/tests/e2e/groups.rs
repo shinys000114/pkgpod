@@ -2474,3 +2474,162 @@ fn history_group_serves_a_member_s_file_before_another_s_made_answer() {
     );
     assert_eq!(get("/g/d/nothing.txt").0, 404);
 }
+
+/// A files member pinned at its label (`h@stable`) is read as of the
+/// label's version while it moves on: a file changed since has the old
+/// body, one removed since is still there, one added since is not (a
+/// later member's of that name answers), and listings are of that
+/// version. Moving the label moves the group. The label is not removed
+/// while the group pins it (409, naming the group); unpinned, it is.
+/// A public group of public members, pinned or not, is public; the
+/// list shows the pin; a member deleted leaves the group pinned too.
+#[test]
+fn group_pinned_member_serves_its_label_s_version() {
+    let s = Server::start();
+    cli_each(
+        &s,
+        "repo create h -f files -s visibility=public -s overwrite=true
+         repo create h2 -f files -s visibility=public",
+    );
+    upload_text(&s, "h", "a.txt", "one");
+    upload_text(&s, "h", "gone.txt", "lost");
+    cli_ok(&s, "label h stable");
+    upload_text(&s, "h", "a.txt", "two");
+    upload_text(&s, "h", "new.txt", "new");
+    cli_ok(&s, "rm h gone.txt -y");
+    upload_text(&s, "h2", "new.txt", "from h2");
+    cli_ok(
+        &s,
+        "repo create g -f files -k group -s members=h@stable,h2 -s visibility=public",
+    );
+    assert_eq!(g_setting(&s, "members"), json!(["h@stable", "h2"]));
+    let pinned = [
+        ("/g/a.txt", 200, "one"),
+        ("/g/gone.txt", 200, "lost"),
+        ("/g/new.txt", 200, "from h2"),
+        ("/h/a.txt", 200, "two"),
+    ];
+    for (p, st, body) in pinned {
+        assert_eq!(anon_get(&s, p), (st, body.to_string()), "{p}");
+    }
+    let (st, list) = anon_get(&s, "/g/");
+    assert_eq!(st, 200);
+    for n in ["a.txt", "gone.txt", "new.txt"] {
+        assert!(list.contains(&format!("href=\"{n}\"")), "{n}: {list}");
+    }
+    // The label moved: the group follows.
+    cli_ok(&s, "label h stable --force");
+    let moved = [("/g/a.txt", 200, "two"), ("/g/new.txt", 200, "new")];
+    for (p, st, body) in moved {
+        assert_eq!(anon_get(&s, p), (st, body.to_string()), "{p}");
+    }
+    assert_eq!(anon_get(&s, "/g/gone.txt").0, 404);
+    let (_, list) = anon_get(&s, "/g/");
+    assert!(!list.contains("href=\"gone.txt\""), "{list}");
+    // Not removed while pinned: 409, naming the group.
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
+    let del = "/api/v1/repos/h/labels/stable";
+    let (st, v, _) = call(&s, Method::DELETE, del, admin, Value::Null);
+    let said = "label stable of h is pinned by group g: take h@stable out of its members first";
+    assert_eq!((st, &v["error"]), (409, &json!(said)), "{v}");
+    let e = cli_fails(&s, "unlabel h stable");
+    assert!(e.contains(said), "{e}");
+    // A label it has not, a member not hosted: refused.
+    let e = cli_fails(&s, "repo set g members=h@nosuch,h2");
+    assert!(e.contains("h has no label nosuch"), "{e}");
+    cli_ok(
+        &s,
+        "repo create px -f files -k proxy -s upstream=http://127.0.0.1:9/",
+    );
+    cli_ok(&s, "label h2 stable");
+    let e = cli_fails(&s, "repo set g members=h@stable,h2,px@stable");
+    assert!(
+        e.contains("px is a proxy repository: only a hosted member is pinned at a label"),
+        "{e}"
+    );
+    // Unpinned, it reads the current version, and the label goes.
+    cli_ok(&s, "repo set g members=h,h2");
+    assert_eq!(anon_get(&s, "/g/a.txt"), (200, "two".into()));
+    cli_ok(&s, "unlabel h stable");
+    // Pinned again, then deleted: it leaves the group.
+    cli_ok(&s, "repo set g members=h2@stable,h");
+    assert_eq!(anon_get(&s, "/g/new.txt"), (200, "from h2".into()));
+    cli_ok(&s, "repo delete h2 -y");
+    assert_eq!(g_setting(&s, "members"), json!(["h"]));
+    assert_eq!(anon_get(&s, "/g/new.txt"), (200, "new".into()));
+}
+
+/// Publishes npm package `name` `version` to `repo` with write token `w`.
+fn npm_publish_version(s: &Server, w: &str, repo: &str, name: &str, version: &str) {
+    let tgz = format!("{name} {version}").into_bytes();
+    let file = format!("{name}-{version}.tgz");
+    let doc = json!({
+        "name": name,
+        "versions": {version: {"name": name, "version": version}},
+        "dist-tags": {"latest": version},
+        "_attachments": {file: {"data": b64(&tgz), "length": tgz.len()}},
+    });
+    let r = reqwest::blocking::Client::new()
+        .put(s.url(&format!("/{repo}/{name}")))
+        .bearer_auth(w)
+        .json(&doc)
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201, "{name}: {}", r.text().unwrap());
+}
+
+/// An npm member pinned at its label is read as of that version by its
+/// protocol too: the packument and tarballs of a version published
+/// after the label are not there until the label moves. An OCI group,
+/// whose registry reads members' current versions, pins none.
+#[test]
+fn group_pinned_npm_member_and_oci_groups() {
+    let s = Server::start();
+    cli_ok(&s, "repo create js -f npm -s visibility=public");
+    let w = cli_token(&s, "w --repos js --write");
+    npm_publish_version(&s, &w, "js", "hello", "1.0.0");
+    cli_ok(&s, "label js stable");
+    npm_publish_version(&s, &w, "js", "hello", "2.0.0");
+    cli_ok(
+        &s,
+        "repo create gj -f npm -k group -s members=js@stable -s visibility=public",
+    );
+    let versions = |p: &str| {
+        let (st, body) = anon_get(&s, p);
+        assert_eq!(st, 200, "{p}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let mut vs: Vec<String> = v["versions"].as_object().unwrap().keys().cloned().collect();
+        vs.sort();
+        (vs, v["dist-tags"]["latest"].clone())
+    };
+    assert_eq!(
+        versions("/js/hello"),
+        (vec!["1.0.0".into(), "2.0.0".into()], json!("2.0.0"))
+    );
+    assert_eq!(
+        versions("/gj/hello"),
+        (vec!["1.0.0".into()], json!("1.0.0"))
+    );
+    assert_eq!(
+        anon_get(&s, "/gj/hello/-/hello-1.0.0.tgz"),
+        (200, "hello 1.0.0".into())
+    );
+    assert_eq!(anon_get(&s, "/gj/hello/-/hello-2.0.0.tgz").0, 404);
+    cli_ok(&s, "label js stable --force");
+    assert_eq!(
+        versions("/gj/hello"),
+        (vec!["1.0.0".into(), "2.0.0".into()], json!("2.0.0"))
+    );
+    assert_eq!(
+        anon_get(&s, "/gj/hello/-/hello-2.0.0.tgz"),
+        (200, "hello 2.0.0".into())
+    );
+    // OCI: refused.
+    cli_ok(&s, "repo create img -f oci");
+    let e = cli_fails(&s, "repo create go -f oci -k group -s members=img@stable");
+    assert!(
+        e.contains("img@stable: oci groups pin no member at a label (yet): list img"),
+        "{e}"
+    );
+}

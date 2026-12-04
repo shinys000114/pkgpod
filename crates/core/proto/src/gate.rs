@@ -99,8 +99,9 @@ impl std::fmt::Display for Visibility {
 
 /// Repository `r`'s effective visibility: its own setting, and of a
 /// group the least open of that and every member it lists, as `member`
-/// says of a member's name (private for one not there). A member made
-/// less open later makes its groups less open at once.
+/// says of a member's repository name (private for one not there; one
+/// pinned at a label by its name: [`pkgpod_engine::group::member_repo`]).
+/// A member made less open later makes its groups less open at once.
 pub fn visibility(r: &RepoInfo, member: impl Fn(&str) -> Visibility) -> Visibility {
     let own = Visibility::of(r);
     if r.kind != Kind::Group {
@@ -108,7 +109,7 @@ pub fn visibility(r: &RepoInfo, member: impl Fn(&str) -> Visibility) -> Visibili
     }
     r.setting_list("members")
         .iter()
-        .map(|m| member(m))
+        .map(|m| member(pkgpod_engine::group::member_repo(m)))
         .fold(own, Visibility::min)
 }
 

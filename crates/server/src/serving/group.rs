@@ -35,6 +35,13 @@
 //! where it has one ([`from_write`]), with the caller's own rights
 //! there and guarded as written through the group; else a write to the
 //! group is refused, read through.
+//!
+//! A hosted member listed `name@label` is pinned at that label: the
+//! group reads it as of the version the label names, the label read
+//! again as each request is answered, so moving the label moves the
+//! group ([`members`]). A label it has not (none can be removed while
+//! pinned; a dump may lack one) leaves the member unread, never read as
+//! of its current version.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -43,6 +50,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header};
 use axum::response::{IntoResponse, Response};
+use pkgpod_engine::group::member_repo;
 use pkgpod_engine::{Format, Kind};
 use pkgpod_proto::Visibility;
 use pkgpod_proto::cache::{self, Class};
@@ -109,18 +117,36 @@ fn rules(format: &str) -> Option<&'static dyn GroupRules> {
 /// them ([`pkgpod_engine::read_members`]): every one there, of its
 /// format and not a group, hosted and mirror ones before proxies, the
 /// same to whoever may read the group (with a read the group grants:
-/// see [`from`]).
+/// see [`from`]). One pinned at a label is served as of the version the
+/// label names now, as its current one; without that label, not at all.
 fn members(app: &App, at: &At) -> Vec<Served> {
-    pkgpod_engine::read_members(&at.served.repo, |m| app.served(m).ok(), |s| &s.repo)
+    pkgpod_engine::read_members(&at.served.repo, |m, l| pinned(app, m, l), |s| &s.repo)
 }
 
-/// Whether caller `c` may see that `m` is a member of group `g`: the
-/// group's admins may (they change the list, which a save sends whole),
-/// and so may whoever may read `m` by itself. Anyone else is told only
-/// how many members there are. Every place that names a group's
-/// members to a caller asks this (see [`shown_members`], [`shown_of`]):
-/// the host index, the API's repository, the console's group pages and
-/// the group's Activity tab.
+/// Member `m` as a group reads it: pinned at its label `label` (none:
+/// as it is), the version that label names as its current one; `None`
+/// where it is not there or has no such label (a label alone, not a
+/// version's number, which [`App::labelled`] would take too).
+fn pinned(app: &App, m: &str, label: Option<&str>) -> Option<Served> {
+    let mut s = app.served(m).ok()?;
+    if let Some(l) = label {
+        let v = app.labelled(m, l).ok()?;
+        if !v.labels.iter().any(|x| x == l) {
+            return None;
+        }
+        s.current = Some(v);
+    }
+    Some(s)
+}
+
+/// Whether caller `c` may see that `m` is a member of group `g` (an
+/// entry of its list: one pinned at a label, `name@label`, is seen with
+/// its label): the group's admins may (they change the list, which a
+/// save sends whole), and so may whoever may read the repository by
+/// itself. Anyone else is told only how many members there are. Every
+/// place that names a group's members to a caller asks this (see
+/// [`shown_members`], [`shown_of`]): the host index, the API's
+/// repository, the console's group pages and the group's Activity tab.
 pub(crate) fn sees_member(
     app: &App,
     c: &crate::auth::Caller,
@@ -129,7 +155,7 @@ pub(crate) fn sees_member(
 ) -> bool {
     crate::serving::role(app, c, g) == Some(Role::Admin)
         || app
-            .served(m)
+            .served(member_repo(m))
             .is_ok_and(|s| crate::serving::role(app, c, &s.repo).is_some())
 }
 
@@ -1212,13 +1238,15 @@ pub fn check_members(
         .iter()
         .flatten()
         .copied()
-        .filter(|m| !stored.iter().any(|s| s == m) && *m != group)
+        .filter(|m| !stored.iter().any(|s| s == m) && member_repo(m) != group)
         .collect();
     // "no repository <m>", as everywhere a name is not there or who
-    // asks may not read it: what it is is told only to its readers.
+    // asks may not read it: what it is is told only to its readers. One
+    // pinned at a label is its repository's (whose label is the
+    // engine's to check, below).
     let read: Vec<pkgpod_engine::RepoInfo> = added
         .iter()
-        .map(|m| app.repo_for(who, m, Role::Read))
+        .map(|m| app.repo_for(who, member_repo(m), Role::Read))
         .collect::<crate::Result<_>>()?;
     // The deploy member as stored, and the one the change sets; a value
     // that is no text is the engine's to refuse.
@@ -1236,8 +1264,13 @@ pub fn check_members(
         _ => was.clone(),
     };
     // A member taken out takes the group's writes no more, as the
-    // engine makes it.
-    if deploy == was && list.as_ref().is_some_and(|l| !l.contains(&deploy.as_str())) {
+    // engine makes it (one pinned at a label is not taken out: the
+    // engine refuses it as the deploy member).
+    if deploy == was
+        && list
+            .as_ref()
+            .is_some_and(|l| !l.iter().any(|m| member_repo(m) == deploy))
+    {
         deploy.clear();
     }
     // One kept that took no writes (a dump's, not first) takes them once
@@ -1337,7 +1370,7 @@ fn check_visibility(
         .into_iter()
         .map(|m| {
             let v = app
-                .served(m)
+                .served(member_repo(m))
                 .map_or(Visibility::Private, |s| Visibility::of(&s.repo));
             (m, v)
         })
@@ -1350,7 +1383,7 @@ fn check_visibility(
         who.is_admin()
             || stored.as_ref().is_some_and(|g| sees_member(app, who, g, m))
             || app
-                .served(m)
+                .served(member_repo(m))
                 .is_ok_and(|s| crate::serving::role(app, who, &s.repo).is_some())
     };
     let why = "a group is no more open than any of its members";
@@ -1416,7 +1449,7 @@ pub fn leaving(
     if out.is_empty()
         || out.iter().any(|m| {
             app.auth
-                .role(who, m, Visibility::Private)
+                .role(who, member_repo(m), Visibility::Private)
                 .is_none_or(|x| x < Role::Admin)
         })
     {

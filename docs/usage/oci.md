@@ -235,7 +235,8 @@ for it, nor for an image the group reserves (`reserve`, `team/*`),
 unless it releases it (`release`); one it blocks (`block`) no member
 answers, `NAME_UNKNOWN` (see [Names a group keeps](README.md#names-a-group-keeps)).
 A proxy member is asked only for the images its `include` takes and its
-`exclude` leaves.
+`exclude` leaves. An OCI group pins no member at a label (`img@stable`
+is refused, 400): the registry reads each member's current version.
 
 ```sh
 pkgpod repo create all -f oci -k group -s members=img,hub -s visibility=public
