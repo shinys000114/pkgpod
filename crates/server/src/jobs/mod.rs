@@ -56,6 +56,10 @@ pub struct Jobs {
     /// stop, before the cancel's row is written.
     #[cfg(test)]
     cancelled: Mutex<Option<crate::Checked>>,
+    /// Tests: the next job started gets no thread, as when the system
+    /// gives none.
+    #[cfg(test)]
+    no_thread: AtomicBool,
 }
 
 /// A job running here: its id, its cancel, whether a caller cancelled
@@ -1031,37 +1035,35 @@ pub(crate) fn start_again(
     let app2 = app.clone();
     let actor2 = actor.to_string();
     let kind2 = kind.to_string();
-    std::thread::Builder::new()
-        .name(format!("{kind}-{repo}"))
-        .spawn(move || {
-            let path = log_path(&app2, id);
-            if let Some(d) = path.parent() {
-                let _ = std::fs::create_dir_all(d);
+    let job = move || {
+        let path = log_path(&app2, id);
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        // Emptied: what a database restored from a backup gave this
+        // id to may have left a log.
+        let file = Mutex::new(std::fs::File::create(&path).ok());
+        let log = |line: &str| {
+            let t = crate::console::when(Some(now()));
+            if let Some(f) = file.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                let _ = writeln!(f, "{t} {line}");
             }
-            // Emptied: what a database restored from a backup gave this
-            // id to may have left a log.
-            let file = Mutex::new(std::fs::File::create(&path).ok());
-            let log = |line: &str| {
-                let t = crate::console::when(Some(now()));
-                if let Some(f) = file.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    let _ = writeln!(f, "{t} {line}");
-                }
-            };
-            log(&format!("{kind2} of {} started by {actor2}", r.name));
-            tracing::info!("job {id}: {kind2} of {} started by {actor2}", r.name);
-            // A job that panics ends failed, not running until the server
-            // restarts.
-            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Its slot, held while it works (given up as it ends,
-                // however).
-                let mut ticket = ticket;
-                if let Some(t) = ticket.as_mut() {
-                    let storage = r.storage.clone();
-                    let limit: &dyn Fn() -> i64 = match kind2.as_str() {
-                        "sync" => &|| syncs_per_storage(&app2),
-                        _ => &|| REPUBLISHES_PER_STORAGE,
-                    };
-                    let took = t.take(limit, &cancel, || {
+        };
+        log(&format!("{kind2} of {} started by {actor2}", r.name));
+        tracing::info!("job {id}: {kind2} of {} started by {actor2}", r.name);
+        // A job that panics ends failed, not running until the server
+        // restarts.
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Its slot, held while it works (given up as it ends,
+            // however).
+            let mut ticket = ticket;
+            if let Some(t) = ticket.as_mut() {
+                let storage = r.storage.clone();
+                let limit: &dyn Fn() -> i64 = match kind2.as_str() {
+                    "sync" => &|| syncs_per_storage(&app2),
+                    _ => &|| REPUBLISHES_PER_STORAGE,
+                };
+                let took = t.take(limit, &cancel, || {
                         log(&match kind2.as_str() {
                             "sync" => format!(
                                 "waiting: {} syncs run on storage {storage} at once (syncs_per_storage)",
@@ -1076,59 +1078,59 @@ pub(crate) fn start_again(
                             )
                         });
                     });
-                    // Cancelled while it waited: it never started.
-                    if !took {
-                        return (
-                            "cancelled",
-                            "interrupted while waiting".to_string(),
-                            Value::Null,
-                        );
-                    }
-                    let _ = app2.db.write(|tx| {
+                // Cancelled while it waited: it never started.
+                if !took {
+                    return (
+                        "cancelled",
+                        "interrupted while waiting".to_string(),
+                        Value::Null,
+                    );
+                }
+                let _ = app2.db.write(|tx| {
                         tx.execute(
                             "UPDATE jobs SET state = 'running', started = ?1 WHERE id = ?2 AND state = 'queued'",
                             params![now(), id],
                         )
                     });
-                }
-                let res = work(&app2, &r, &cancel, &log);
-                drop(ticket);
-                match res {
-                    Ok((true, s, rep)) => ("ok", s, rep),
-                    Ok((false, s, rep)) => ("failed", s, rep),
-                    Err(e) if cancel.load(Ordering::Relaxed) => ("cancelled", e, Value::Null),
-                    Err(e) => ("failed", e, Value::Null),
-                }
-            }));
-            let (mut state, mut summary, report) = ended.unwrap_or_else(|p| {
-                let why = p
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| p.downcast_ref::<&str>().copied())
-                    .unwrap_or("");
-                tracing::error!("job {id}: {kind2} of {} panicked: {why}", r.name);
-                ("failed", "internal error".to_string(), Value::Null)
-            });
-            // Stopped by the server's stop alone: run again at start. A
-            // caller's cancel stays one.
-            if state == "cancelled"
-                && !asked.load(Ordering::Relaxed)
-                && app2.jobs.stopping.load(Ordering::Relaxed)
-            {
-                state = "stopped";
-                summary = STOPPED.to_string();
             }
-            log(&format!("{state}: {summary}"));
-            if state == "failed" {
-                tracing::warn!("job {id}: {kind2} of {} failed: {summary}", r.name);
-            } else {
-                tracing::info!("job {id}: {kind2} of {}: {state}: {summary}", r.name);
+            let res = work(&app2, &r, &cancel, &log);
+            drop(ticket);
+            match res {
+                Ok((true, s, rep)) => ("ok", s, rep),
+                Ok((false, s, rep)) => ("failed", s, rep),
+                Err(e) if cancel.load(Ordering::Relaxed) => ("cancelled", e, Value::Null),
+                Err(e) => ("failed", e, Value::Null),
             }
-            // Until its end is written (a full disk, say), the job stays
-            // running here as it does in the database: nothing else
-            // starts on the repository, and a cancel is harmless.
-            let mut pause = Duration::from_secs(1);
-            while let Err(e) = app2.db.write(|tx| {
+        }));
+        let (mut state, mut summary, report) = ended.unwrap_or_else(|p| {
+            let why = p
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| p.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            tracing::error!("job {id}: {kind2} of {} panicked: {why}", r.name);
+            ("failed", "internal error".to_string(), Value::Null)
+        });
+        // Stopped by the server's stop alone: run again at start. A
+        // caller's cancel stays one.
+        if state == "cancelled"
+            && !asked.load(Ordering::Relaxed)
+            && app2.jobs.stopping.load(Ordering::Relaxed)
+        {
+            state = "stopped";
+            summary = STOPPED.to_string();
+        }
+        log(&format!("{state}: {summary}"));
+        if state == "failed" {
+            tracing::warn!("job {id}: {kind2} of {} failed: {summary}", r.name);
+        } else {
+            tracing::info!("job {id}: {kind2} of {}: {state}: {summary}", r.name);
+        }
+        // Until its end is written (a full disk, say), the job stays
+        // running here as it does in the database: nothing else
+        // starts on the repository, and a cancel is harmless.
+        let mut pause = Duration::from_secs(1);
+        while let Err(e) = app2.db.write(|tx| {
                 tx.execute(
                     "UPDATE jobs SET state = ?1, finished = ?2, summary = ?3, report = ?4 WHERE id = ?5",
                     params![state, now(), summary, report.to_string(), id],
@@ -1141,13 +1143,43 @@ pub(crate) fn start_again(
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_secs(60));
             }
-            // Its row too, while it runs here: its repository's delete,
-            // refused until it ends, comes after it.
-            app2.auth.audit_repo(&actor2, &kind2, r.id, &r.name, state);
-            app2.jobs.end(&r.name);
-        })
-        .map_err(|e| Error::Invalid(format!("starting the job: {e}")))?;
+        // Its row too, while it runs here: its repository's delete,
+        // refused until it ends, comes after it.
+        app2.auth.audit_repo(&actor2, &kind2, r.id, &r.name, state);
+        app2.jobs.end(&r.name);
+    };
+    // No thread given (too many, no memory): the job, its slot's ticket
+    // with it, is dropped unrun. It ends failed here, else its row and
+    // running entry stay and the repository refuses every job until a
+    // restart; the server's failure, not the caller's.
+    if let Err(e) = app.jobs.spawn(format!("{kind}-{repo}"), job) {
+        let why = format!("no thread for the job: {e}");
+        tracing::error!("job {id}: {kind} of {repo}: {why}");
+        let ended = app.db.write(|tx| {
+            tx.execute(
+                "UPDATE jobs SET state = 'failed', finished = ?1, summary = ?2 WHERE id = ?3",
+                params![now(), why, id],
+            )
+        });
+        if let Err(e) = ended {
+            tracing::error!("job {id}: writing its end (failed): {e}");
+        }
+        app.jobs.end(&repo);
+        return Err(Error::Base(e.into()));
+    }
     Ok(id)
+}
+
+impl Jobs {
+    /// Runs `f` on a new thread named `name`, if the system gives one
+    /// (in tests, not when [`Jobs::no_thread`] says so).
+    fn spawn(&self, name: String, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.no_thread.swap(false, Ordering::Relaxed) {
+            return Err(std::io::Error::other("no thread (a test's)"));
+        }
+        std::thread::Builder::new().name(name).spawn(f).map(drop)
+    }
 }
 
 fn list_of(r: &RepoInfo, k: &str) -> Vec<String> {
@@ -2439,6 +2471,40 @@ mod tests {
                 .text
                 .contains("failed: internal error")
         );
+    }
+
+    /// A job the system gives no thread ends failed, saying why, and
+    /// leaves its repository free: its running entry and its place in
+    /// the line for a slot go, and the next job starts and runs.
+    #[test]
+    fn a_job_without_a_thread_ends_failed() {
+        let (_d, app) = app();
+        let debian = made(&app, "debian", Kind::Hosted, json!({}));
+        let work = || -> Work { Box::new(|_, _, _, _| Ok((true, "done".into(), Value::Null))) };
+        app.jobs.no_thread.store(true, Ordering::Relaxed);
+        let names = app.hold_names();
+        let e = start(&app, &names, debian.clone(), republish::KIND, "ann", work()).unwrap_err();
+        drop(names);
+        assert_eq!(e.status().as_u16(), 500, "{e}");
+        let j = list(&app.db, Some(debian.id), 1).unwrap().remove(0);
+        assert_eq!(j.state, "failed", "{j:?}");
+        assert!(j.summary.starts_with("no thread for the job: "), "{j:?}");
+        assert!(j.finished.is_some(), "{j:?}");
+        assert!(app.jobs.running.lock().unwrap().is_empty());
+        assert!(
+            app.jobs.republishes.lock().waiting.is_empty(),
+            "its place given up"
+        );
+        let id = start(
+            &app,
+            &app.hold_names(),
+            debian,
+            republish::KIND,
+            "ann",
+            work(),
+        )
+        .unwrap();
+        assert_eq!(ended(&app, id).state, "ok");
     }
 
     #[test]
