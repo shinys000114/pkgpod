@@ -17,6 +17,7 @@
 pub(crate) mod blobs;
 pub mod doctor;
 pub(crate) mod history;
+pub(crate) mod hotfix;
 pub(crate) mod labels;
 pub mod logins;
 pub mod openapi;
@@ -549,23 +550,27 @@ pub(crate) fn shown_version(app: &App, c: &Caller, v: &mut pkgpod_engine::Versio
 }
 
 /// Where a version came from, as caller `c` is shown it: a promote's
-/// source (an import's too, from a dump) only to who may read it, as
-/// [`shown_summary`] names it; to others, neither the repository nor
-/// its version.
+/// source (a hotfix's, an import's too, from a dump) only to who may
+/// read it, as [`shown_summary`] names it; to others, neither the
+/// repository nor its version.
 pub(crate) fn shown_origin(app: &App, c: &Caller, o: &mut pkgpod_engine::Origin) {
     use pkgpod_engine::Origin;
+    let readable = |repo: &Option<String>| {
+        c.is_admin()
+            || repo.as_deref().is_some_and(|n| {
+                app.engine
+                    .repo(n)
+                    .is_ok_and(|r| crate::serving::role(app, c, &r).is_some())
+            })
+    };
     match o {
-        Origin::Promote { repo, version } => {
-            let readable = c.is_admin()
-                || repo.as_deref().is_some_and(|n| {
-                    app.engine
-                        .repo(n)
-                        .is_ok_and(|r| crate::serving::role(app, c, &r).is_some())
-                });
-            if !readable {
-                *repo = None;
-                *version = None;
-            }
+        Origin::Promote { repo, version } if !readable(repo) => {
+            *repo = None;
+            *version = None;
+        }
+        Origin::Hotfix { repo, from, .. } if repo.is_some() && !readable(repo) => {
+            *repo = None;
+            *from = None;
         }
         Origin::Import { was: Some(w), .. } => shown_origin(app, c, w),
         _ => {}
@@ -725,6 +730,7 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/keys/{name}/rotate",
             post(rotation::key_rotate).delete(rotation::key_rotate_cancel),
         )
+        .route("/api/v1/repos/{repo}/hotfix", post(hotfix::hotfix))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {
@@ -2018,6 +2024,39 @@ pub(crate) async fn upload_into(
     r: RepoInfo,
     req: Request,
 ) -> Result<Json<Value>> {
+    let (files, params) = upload_files(&app, &c, &r, req).await?;
+    // The files of one request are one upload: a source package comes
+    // with its parts, and several packages make one version, of the
+    // repository found above, not one made again under its name since,
+    // written as every request's write ([`crate::protocols::writer`]).
+    let app2 = app.clone();
+    blocking(&app, move |app| {
+        app.engine.check_upload(&r, &params)?;
+        let f = app.engine.format(&r.format)?.clone();
+        let w = crate::protocols::writer(&app2, &r, &c, None);
+        let out = w.change(
+            "upload",
+            Box::new(move |cx, e| f.ingest_batch(cx, &files, &params, e)),
+        )?;
+        Ok(Json(json!([{
+            "summary": out.summary,
+            "version": out.version.map(|v| v.seq),
+            "warnings": out.warnings,
+        }])))
+    })
+    .await
+}
+
+/// The files of an upload to `r` by `c` (a raw body, its params in the
+/// query, or a multipart form, its other fields params too), in `r`'s
+/// store, and its params: where a token writes `r` only under some
+/// paths, those it names checked; its sums and conditions checked.
+pub(crate) async fn upload_files(
+    app: &App,
+    c: &Caller,
+    r: &RepoInfo,
+    req: Request,
+) -> Result<(Vec<Upload>, Value)> {
     let mut params = crate::serving::query_params(req.uri().query().unwrap_or(""));
     // Its sums and conditions are checked once its files are in
     // ([`crate::serving::upload`]).
@@ -2112,26 +2151,7 @@ pub(crate) async fn upload_into(
     let got: Vec<_> = files.iter().map(|f| f.sha256).collect();
     upload::check_sums(want.as_deref(), &got)?;
     upload::conditions(&headers, app.registry.tree(&r.format).plain, &mut params)?;
-    // The files of one request are one upload: a source package comes
-    // with its parts, and several packages make one version, of the
-    // repository found above, not one made again under its name since,
-    // written as every request's write ([`crate::protocols::writer`]).
-    let app2 = app.clone();
-    blocking(&app, move |app| {
-        app.engine.check_upload(&r, &params)?;
-        let f = app.engine.format(&r.format)?.clone();
-        let w = crate::protocols::writer(&app2, &r, &c, None);
-        let out = w.change(
-            "upload",
-            Box::new(move |cx, e| f.ingest_batch(cx, &files, &params, e)),
-        )?;
-        Ok(Json(json!([{
-            "summary": out.summary,
-            "version": out.version.map(|v| v.seq),
-            "warnings": out.warnings,
-        }])))
-    })
-    .await
+    Ok((files, params))
 }
 
 #[derive(Deserialize)]

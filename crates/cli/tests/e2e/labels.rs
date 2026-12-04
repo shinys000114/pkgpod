@@ -582,3 +582,180 @@ fn labels_snapshot_time_addresses_send_to_the_version_then() {
         "/acme/@3/hello.txt",
     );
 }
+
+/// A hotfix on a label is a version beside the current one: made on
+/// the label's version, labelled anew, never current (the current
+/// version and the rolling labels stay; the next number is beyond it);
+/// with --with-deps it pulls the packages its dists need; from another
+/// repository's paths too; its plan says what it leaves unmet.
+#[test]
+fn plan_hotfix_on_a_label_is_detached_and_pulls_deps() {
+    if !pkgpod_deb::testutil::have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    s.mkrepo("acme -f deb -s sign=false");
+    let dist = ["op", "acme", "dist-set", "name=stable", "components=main"];
+    s.cli(&[&dist[..], &["architectures=amd64", "-y"]].concat())
+        .unwrap();
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    let deb = |name: &str, version: &str, extra: &str| {
+        let p = pkgpod_deb::testutil::build_deb(&debs, name, version, "amd64", "xz", extra);
+        p.to_str().unwrap().to_string()
+    };
+    let up = |file: String| s.cli(&["upload", "acme", &file]).unwrap();
+    up(deb("hello", "1.0.0", ""));
+    s.cli(&["label", "acme", "prod"]).unwrap();
+    up(deb("libfoo", "2.0", ""));
+    s.cli(&["label", "acme", "edge", "--rolling"]).unwrap();
+    up(deb("hello", "1.1.0", "Depends: libfoo (>= 2)\n"));
+    let current = |s: &Server| s.json(&["status", "acme"])["version"]["seq"].as_i64();
+    assert_eq!(current(&s), Some(5));
+
+    // On prod's version 3, with what it needs from the current one.
+    let fix = deb("hello", "1.0.1", "Depends: libfoo (>= 2)\n");
+    let out = s
+        .cli(&[
+            "hotfix",
+            "acme",
+            "--on",
+            "prod",
+            "--as",
+            "prod-fix1",
+            &fix,
+            "--with-deps",
+            "--note",
+            "the fix",
+            "-y",
+        ])
+        .unwrap();
+    assert!(
+        out.contains("hotfix prod-fix1 on prod (version 3): added hello 1.0.1 (amd64) to stable/main with 1 dependency pulled: libfoo 2.0: version 6"),
+        "{out}"
+    );
+    assert!(!out.contains("warning"), "{out}");
+    assert_eq!(current(&s), Some(5));
+    let v = s.json(&["versions", "acme"]);
+    let six = &v[0];
+    assert_eq!(
+        (
+            &six["seq"],
+            &six["parent"],
+            &six["detached"],
+            &six["labels"]
+        ),
+        (&json!(6), &json!(3), &json!(true), &json!(["prod-fix1"])),
+        "{v}"
+    );
+    assert_eq!(
+        six["origin"],
+        json!({"kind": "hotfix", "label": "prod", "version": 3}),
+        "{v}"
+    );
+    let labels = s.json(&["labels", "acme"]);
+    let at: Vec<(String, i64, String)> = labels
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["name"].as_str().unwrap().to_string(),
+                l["version"].as_i64().unwrap(),
+                l["kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want = [
+        ("edge", 5, "rolling"),
+        ("prod", 3, "pinned"),
+        ("prod-fix1", 6, "pinned"),
+    ];
+    let want: Vec<(String, i64, String)> = want
+        .iter()
+        .map(|(n, v, k)| (n.to_string(), *v, k.to_string()))
+        .collect();
+    assert_eq!(at, want);
+    assert_eq!(labels[2]["note"], "the fix");
+    let listed = s
+        .cli(&["ls", "acme", "dists/stable/main", "-v", "prod-fix1"])
+        .unwrap();
+    assert!(
+        listed.contains("hello_1.0.0_amd64.deb")
+            && listed.contains("hello_1.0.1_amd64.deb")
+            && listed.contains("libfoo_2.0_amd64.deb")
+            && !listed.contains("hello_1.1.0"),
+        "{listed}"
+    );
+    let table = s.cli(&["versions", "acme"]).unwrap();
+    assert!(
+        table.contains("6 (detached)") && table.contains("hotfix on prod (3)"),
+        "{table}"
+    );
+    // The next version is beyond it, on the current line.
+    up(deb("tool", "1.0", ""));
+    assert_eq!(current(&s), Some(7));
+    let v = s.json(&["versions", "acme"]);
+    assert_eq!((&v[0]["seq"], &v[0]["parent"]), (&json!(7), &json!(5)));
+    assert_eq!(s.json(&["labels", "acme"])[0]["version"], 7);
+
+    // From another repository's paths: its plan first, then applied.
+    s.mkrepo("dev -f deb -s sign=false");
+    s.cli(&[
+        "op",
+        "dev",
+        "dist-set",
+        "name=stable",
+        "components=main",
+        "architectures=amd64",
+        "-y",
+    ])
+    .unwrap();
+    s.cli(&[
+        "upload",
+        "dev",
+        &deb("hello", "1.0.2", "Depends: libnone\n"),
+    ])
+    .unwrap();
+    let path = "dists/stable/main/hello_1.0.2_amd64.deb";
+    let args = [
+        "hotfix",
+        "acme",
+        "--on",
+        "prod",
+        "--as",
+        "prod-fix2",
+        "--from",
+        "dev",
+        path,
+    ];
+    let out = s.cli(&args).unwrap();
+    assert!(
+        out.contains(
+            "promoted 1 path(s) as hotfix prod-fix2 on prod (version 3) from dev version 3"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("warning: hello 1.0.2 (amd64) in stable needs libnone"),
+        "{out}"
+    );
+    assert!(out.contains("not applied"), "{out}");
+    let out = s.cli(&[&args[..], &["-y"]].concat()).unwrap();
+    assert!(out.contains("version 8"), "{out}");
+    let v = s.json(&["versions", "acme"]);
+    assert_eq!(
+        v[0]["origin"],
+        json!({"kind": "hotfix", "label": "prod", "version": 3, "repo": "dev", "from": 3}),
+        "{v}"
+    );
+    assert_eq!(current(&s), Some(7));
+
+    // Refused: a label it has, one it lacks.
+    let err = s.cli(&[&args[..], &["-y"]].concat()).unwrap_err();
+    assert!(err.contains("acme already has a label prod-fix2"), "{err}");
+    let err = s
+        .cli(&["hotfix", "acme", "--on", "nothing", "--as", "x-1", &fix])
+        .unwrap_err();
+    assert!(err.contains("acme has no label nothing"), "{err}");
+}

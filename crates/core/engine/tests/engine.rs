@@ -3870,3 +3870,134 @@ fn plan_checks_are_kept_told_and_refuse_but_not_an_import() {
         Some(json!({"broken": ["broken_1", "broken_2", "broken_5"]}))
     );
 }
+
+/// A hotfix on a label is a version beside the current one: on the
+/// label's version, labelled as asked, never current; the current one,
+/// its catalog and the rolling labels stay, and the next number is
+/// beyond it.
+#[test]
+fn hotfix_plan_is_a_detached_version_on_the_label() {
+    let (_d, e) = engine();
+    hosted(&e, "main");
+    let put = |path: &str| {
+        let r = e.repo("main").unwrap();
+        let (sha256, size) = r.store().put_bytes(path.as_bytes()).unwrap();
+        (
+            Upload {
+                sha256,
+                size,
+                filename: None,
+            },
+            sha256,
+        )
+    };
+    assert_eq!(upload(&e, "main", "a_1", "a_1"), Some(2));
+    e.label("main", "prod", None, "", false, "test").unwrap();
+    assert_eq!(upload(&e, "main", "a_2", "a_2"), Some(3));
+    let rolling = LabelSet {
+        kind: LabelKind::Rolling,
+        ..Default::default()
+    };
+    e.set_label("main", "edge", &rolling, "test").unwrap();
+    let (up, sha) = put("fix_1");
+    let f = e.format("toy").unwrap().clone();
+    let hotfix = |label: &str| {
+        let f = f.clone();
+        let up = up.clone();
+        e.plan_hotfix("main", "prod", label, "a fix", "test", move |cx, ed| {
+            f.ingest(cx, &up, &json!({"path": "fix_1"}), ed)
+        })
+    };
+    let plan = hotfix("prod-1").unwrap();
+    assert_eq!(plan.base, Some(2));
+    assert_eq!(
+        plan.summary,
+        "hotfix prod-1 on prod (version 2): added fix_1"
+    );
+    let paths: Vec<&str> = plan.changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, ["fix_1"]);
+    let v = e.apply(&plan, "test").unwrap().version.unwrap();
+    assert_eq!((v.seq, v.parent, v.detached), (4, Some(2), true));
+    assert_eq!(v.labels, ["prod-1"]);
+    assert_eq!(
+        v.origin,
+        Origin::Hotfix {
+            label: "prod".into(),
+            version: 2,
+            repo: None,
+            from: None
+        }
+    );
+    let tree: Vec<String> = e
+        .objects()
+        .walk(&v.root, "")
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(tree, ["a_1", "fix_1"]);
+    // The current version, its catalog, its rolling label: as they were.
+    let r = e.repo("main").unwrap();
+    assert_eq!(e.current(&r).unwrap().unwrap().seq, 3);
+    let labels: Vec<(String, i64, LabelKind)> = e
+        .labels("main")
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.name, l.version, l.kind))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("edge".to_string(), 3, LabelKind::Rolling),
+            ("prod".to_string(), 2, LabelKind::Pinned),
+            ("prod-1".to_string(), 4, LabelKind::Pinned),
+        ]
+    );
+    let rows: Vec<String> = e
+        .catalog_rows("main")
+        .unwrap()
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    assert_eq!(rows, ["a_1", "a_2"]);
+    assert_eq!(e.resolve_at("main", pkgpod_base::now()).unwrap().seq, 3);
+    let current: Vec<i64> = e
+        .versions_current_since("main", 0)
+        .unwrap()
+        .iter()
+        .map(|v| v.seq)
+        .collect();
+    assert_eq!(current, [3, 2, 1]);
+    assert_eq!(e.seen(&sha).unwrap()[0].version, 4);
+    // The next version is beyond it, made on the current one.
+    assert_eq!(upload(&e, "main", "a_3", "a_3"), Some(5));
+    let v5 = e.version("main", 5).unwrap();
+    assert_eq!((v5.parent, v5.detached), (Some(3), false));
+    assert_eq!(e.version("main", 4).unwrap().labels, ["prod-1"]);
+
+    // Refused: a label it has, a label it lacks, a label on the
+    // label_path after the first.
+    assert!(matches!(hotfix("prod-1"), Err(Error::Conflict(_))));
+    let err = e
+        .plan_hotfix("main", "none", "x-1", "", "test", |_, _| Ok(String::new()))
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::NotFound(m) if m == "main has no label none"),
+        "{err}"
+    );
+    e.update_settings("main", &json!({"label_path": ["dev", "prod-2"]}))
+        .unwrap();
+    let err = hotfix("prod-2").unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("label_path")),
+        "{err}"
+    );
+    // Computed, then its label moved: stale.
+    let plan = hotfix("prod-3").unwrap();
+    e.label("main", "prod", Some(3), "", true, "test").unwrap();
+    let err = e.apply(&plan, "test").unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("label prod of main names version 3 now")),
+        "{err}"
+    );
+}

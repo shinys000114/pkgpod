@@ -424,11 +424,14 @@ fn schemas() -> Value {
                 vec![
                     (
                         "kind",
-                        json!({"type": "string", "enum": ["create", "upload", "change", "cleanup", "rollback", "promote", "republish", "import"], "description": "create: the repository's first, empty version; upload: an upload (the API, the console, a package client); change: an operation, a removal; cleanup: its cleanup rules; rollback: to its version `version`; promote: paths of repository `repo`, its version `version` (none from a mirror; neither to a caller who may not read `repo`); republish: published again; import: an import job's, or a dump's (`version` it was there, `was` where that came from)."}),
+                        json!({"type": "string", "enum": ["create", "upload", "change", "cleanup", "rollback", "promote", "republish", "import", "hotfix", "sync"], "description": "create: the repository's first, empty version; upload: an upload (the API, the console, a package client); change: an operation, a removal; cleanup: its cleanup rules; rollback: to its version `version`; promote: paths of repository `repo`, its version `version` (none from a mirror; neither to a caller who may not read `repo`); republish: published again; import: an import job's, or a dump's (`version` it was there, `was` where that came from); hotfix: on label `label`, which named its version `version`, a version beside the current one, its files from repository `repo`'s version `from` (neither to a caller who may not read `repo`) or uploaded; sync: a mirror's, of the upstream's archive `serial`."}),
                     ),
                     ("repo", string()),
                     ("version", integer()),
                     ("was", sref("Origin")),
+                    ("label", string()),
+                    ("from", integer()),
+                    ("serial", string()),
                 ],
                 &["kind"],
             ),
@@ -2251,6 +2254,18 @@ fn ops() -> Vec<Op> {
         op("post", "/api/v1/repos/{repo}/promote", "promote", "Plan copying {paths} of {from} (at {version}) into this repository.")
             .apply()
             .body("Promote")
+            .reply(200, "The plan or what was done.", plan()),
+        op("post", "/api/v1/repos/{repo}/hotfix", "hotfix", "Plan a hotfix: a version made on the version label ?on= names, beside the current one (detached: the current version and the rolling labels stay), labelled ?as= (pinned, a new label, held to label_path and label_note_required) when applied. Its files: a JSON body {from, version?, paths} (paths of a hosted repository's version, which the caller reads), or uploaded as an upload's (a raw body or a form, with its params). ?with_deps=1 (deb) also pulls the packages that meet what its dists leave unmet, from that version, or for uploaded files from the current one.")
+            .apply()
+            .query_required("on", "The label whose version it is made on.")
+            .query_required("as", "The label it gets.")
+            .query("note", string(), "The label's note.")
+            .query("with_deps", string(), &format!("Pull the dependencies it leaves unmet (deb; {YES})."))
+            .optional_body(object("Where its files come from (else: uploaded, as an upload's body).", vec![
+                ("from", string()),
+                ("version", text("A number or label; default: its current version.")),
+                ("paths", strings()),
+            ], &["from", "paths"]), "A JSON body; a raw body or a form uploads the files instead.")
             .reply(200, "The plan or what was done.", plan()),
         op("post", "/api/v1/repos/{repo}/republish", "republish", "Publish the current state again (new version).")
             .reply(200, "The new version.", sref("Republished")),

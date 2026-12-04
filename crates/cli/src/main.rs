@@ -451,6 +451,49 @@ pub(crate) enum Cmd {
         /// 64 hex digits (sha256: before them taken too).
         sha256: String,
     },
+    /// A hotfix on a label: a new version made on the version the label
+    /// names, beside the current one (which stays, with the rolling
+    /// labels), labelled anew; shows the plan first. Its files are
+    /// uploaded, or with --from paths of a hosted repository's version.
+    ///
+    /// pkgpod hotfix ppa --on prod --as prod-fix1 hello_1.0.1_amd64.deb
+    Hotfix {
+        repo: String,
+        /// The label whose version it is made on.
+        #[arg(long)]
+        on: String,
+        /// The label the new version gets (pinned).
+        #[arg(long = "as", value_name = "LABEL")]
+        label: String,
+        /// Files to upload; with --from, paths of that repository.
+        #[arg(required = true)]
+        items: Vec<String>,
+        /// Take these paths of a hosted repository of the same format
+        /// instead of uploading files.
+        #[arg(long)]
+        from: Option<String>,
+        /// --from's version: a number or label (default: its current one).
+        #[arg(long, short, requires = "from")]
+        version: Option<String>,
+        /// deb: also pull the packages that meet the dependencies it
+        /// leaves unmet, from --from's version (else the current one).
+        #[arg(long)]
+        with_deps: bool,
+        /// A note kept with the new label.
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Upload parameters, as upload takes them (deb: dists=,
+        /// component=).
+        #[arg(
+            long = "set",
+            short = 's',
+            value_name = "KEY=VALUE",
+            conflicts_with = "from"
+        )]
+        params: Vec<String>,
+        #[command(flatten)]
+        yes: cmd::Yes,
+    },
 }
 
 #[derive(Args)]

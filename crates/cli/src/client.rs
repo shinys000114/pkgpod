@@ -347,6 +347,27 @@ impl Client {
         self.finish_upload(repo, r)
     }
 
+    /// Sends files as one multipart form to `path` of the API, about
+    /// repository `repo` (a hotfix of it), as [`Client::upload_many`]
+    /// sends an upload's.
+    pub fn post_files(
+        &self,
+        repo: &str,
+        path: &str,
+        files: &[std::path::PathBuf],
+    ) -> Result<Value, CliError> {
+        let r = self.sent(|| {
+            let mut form = reqwest::blocking::multipart::Form::new();
+            for f in files {
+                form = form
+                    .file("file", f)
+                    .map_err(|e| CliError::other(format!("{}: {e}", f.display())))?;
+            }
+            Ok(self.req(Method::POST, path).multipart(form))
+        })?;
+        self.finish_upload(repo, r)
+    }
+
     /// An upload's answer; when the connection was closed before the
     /// whole body was sent, the server's reason if it now refuses what
     /// [`Client::may_upload`] allowed, else most likely a proxy in front.

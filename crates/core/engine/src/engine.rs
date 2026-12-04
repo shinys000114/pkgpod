@@ -88,6 +88,25 @@ pub enum Origin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         was: Option<Box<Origin>>,
     },
+    /// A hotfix on label `label`, which named version `version` (its
+    /// parent): made beside the current version, never current. Its
+    /// files came from repository `repo` (its version `from`; none from
+    /// a mirror's dist), or were uploaded (neither). Neither is shown to
+    /// a caller who may not read `repo`.
+    Hotfix {
+        label: String,
+        version: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<i64>,
+    },
+    /// A mirror's sync, of the upstream's archive serial `serial` where
+    /// it says one.
+    Sync {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serial: Option<String>,
+    },
 }
 
 impl Origin {
@@ -190,6 +209,8 @@ pub(crate) struct Made {
     pub(crate) versions: Vec<(String, Entry)>,
     /// What the checks of its tree found ([`Format::check`]).
     pub(crate) checks: Option<Value>,
+    /// Made beside the current version ([`Engine::plan_hotfix`]).
+    pub(crate) detach: Option<Detach>,
 }
 
 impl Made {
@@ -198,8 +219,20 @@ impl Made {
             origin,
             versions: Vec::new(),
             checks: None,
+            detach: None,
         }
     }
+}
+
+/// A version made beside the line of current ones: on the version that
+/// label `on` names (which it must still name when it is committed),
+/// labelled `label` (pinned, with `note`) as it is made. It does not
+/// become current, replaces none, and the rolling labels stay.
+#[derive(Debug, Clone)]
+pub(crate) struct Detach {
+    pub(crate) on: String,
+    pub(crate) label: String,
+    pub(crate) note: String,
 }
 
 /// What an applied change did.
@@ -833,13 +866,15 @@ impl Engine {
 
     /// The versions that were current at some time since `since` (unix
     /// seconds), newest first: those made since, and the one that was
-    /// current then, however long before it was made.
+    /// current then, however long before it was made; never a detached
+    /// one.
     pub fn versions_current_since(&self, name: &str, since: i64) -> Result<Vec<Version>> {
         let r = self.repo(name)?;
         self.versions_where(
             r.id,
-            "v.seq >= (SELECT coalesce(max(w.seq), 0) FROM versions w
-                       WHERE w.repo = ?1 AND w.created < ?2)",
+            "NOT v.detached
+             AND v.seq >= (SELECT coalesce(max(w.seq), 0) FROM versions w
+                           WHERE w.repo = ?1 AND w.created < ?2 AND NOT w.detached)",
             since,
         )
     }
@@ -973,7 +1008,9 @@ impl Engine {
     /// ([`crate::history`]), `made`'s versions those it names; and the
     /// paths of its served tree that hold a blob they had not held
     /// ([`crate::seen`]). It becomes the current version: the one before
-    /// is replaced, and the rolling labels follow it.
+    /// is replaced, and the rolling labels follow it; one `made` detaches
+    /// is made on the version its label names instead, gets its own
+    /// label, and changes none of that, nor the catalog.
     #[allow(clippy::too_many_arguments)]
     fn commit_locked(
         &self,
@@ -999,15 +1036,37 @@ impl Engine {
             now
         };
         let cur = self.current(r)?;
-        if cur.as_ref().map(|v| v.seq) != base {
-            return Err(Error::Conflict(format!(
-                "{} changed meanwhile (now at version {}); compute the change again",
-                r.name,
-                cur.map(|v| v.seq).unwrap_or(0)
-            )));
-        }
-        let prev_root = cur.as_ref().map(|v| v.root).unwrap_or_else(tree::empty);
-        if !force && cur.is_some() && prev_root == root {
+        // The version it is made on: the current one, or the one a
+        // detached version's label names.
+        let prev = match &made.detach {
+            None => {
+                if cur.as_ref().map(|v| v.seq) != base {
+                    return Err(Error::Conflict(format!(
+                        "{} changed meanwhile (now at version {}); compute the change again",
+                        r.name,
+                        cur.map(|v| v.seq).unwrap_or(0)
+                    )));
+                }
+                cur.clone()
+            }
+            Some(d) => match self.labelled(r, &d.on)? {
+                Some(v) if Some(v.seq) == base => Some(v),
+                Some(v) => {
+                    return Err(Error::Conflict(format!(
+                        "label {} of {} names version {} now; compute the hotfix again",
+                        d.on, r.name, v.seq
+                    )));
+                }
+                None => {
+                    return Err(Error::Conflict(format!(
+                        "{} has no label {} now; compute the hotfix again",
+                        r.name, d.on
+                    )));
+                }
+            },
+        };
+        let prev_root = prev.as_ref().map(|v| v.root).unwrap_or_else(tree::empty);
+        if !force && prev.is_some() && prev_root == root {
             return Ok(None);
         }
         let store = r.store();
@@ -1037,7 +1096,16 @@ impl Engine {
                 )));
             }
         }
-        let seq = cur.as_ref().map(|v| v.seq).unwrap_or(0) + 1;
+        // A number is never given twice: the next is beyond a detached
+        // version too (the newest by number is always kept).
+        let last: i64 = self.db.read(|c| {
+            c.query_row(
+                "SELECT ifnull(max(seq), 0) FROM versions WHERE repo = ?1",
+                [r.id],
+                |x| x.get(0),
+            )
+        })?;
+        let seq = last + 1;
         let created = now();
         let signer = self
             .signer
@@ -1052,10 +1120,10 @@ impl Engine {
             seq,
             created,
             signer: signer.as_ref(),
-            prev_view: cur.as_ref().and_then(|v| v.view),
+            prev_view: prev.as_ref().and_then(|v| v.view),
         })?;
         // A republish that publishes the same as now is no version.
-        if let Some(c) = &cur
+        if let Some(c) = &prev
             && c.root == root
             && c.view == view
         {
@@ -1066,11 +1134,11 @@ impl Engine {
         let checks = made.checks.as_ref().map(Value::to_string);
         // What clients are served: where a format builds no tree of its
         // own, the state's changes are its.
-        let prev_served = cur
+        let prev_served = prev
             .as_ref()
             .map(Version::served)
             .unwrap_or_else(tree::empty);
-        let served = match (cur.as_ref().and_then(|v| v.view), view) {
+        let served = match (prev.as_ref().and_then(|v| v.view), view) {
             (None, None) => None,
             _ => Some(self.objects.diff(&prev_served, &view.unwrap_or(root))?),
         };
@@ -1090,43 +1158,76 @@ impl Engine {
             }
             tx.execute(
                 "INSERT INTO versions (repo, seq, root, view, parent, created, actor, summary,
-                                       provenance, origin, checks)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                       provenance, origin, checks, detached)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     r.id,
                     seq,
                     root,
                     view,
-                    cur.as_ref().map(|v| v.id),
+                    prev.as_ref().map(|v| v.id),
                     created,
                     actor,
                     summary,
                     provenance,
                     made.origin.json(),
-                    checks
+                    checks,
+                    made.detach.is_some()
                 ],
             )?;
             let id = tx.last_insert_rowid();
-            tx.execute(
-                "UPDATE repos SET current = ?1 WHERE id = ?2",
-                params![id, r.id],
-            )?;
-            if let Some(c) = &cur {
-                tx.execute(
-                    "UPDATE versions SET replaced = ?1 WHERE id = ?2",
-                    params![created, c.id],
-                )?;
+            match &made.detach {
+                None => {
+                    tx.execute(
+                        "UPDATE repos SET current = ?1 WHERE id = ?2",
+                        params![id, r.id],
+                    )?;
+                    if let Some(c) = &cur {
+                        tx.execute(
+                            "UPDATE versions SET replaced = ?1 WHERE id = ?2",
+                            params![created, c.id],
+                        )?;
+                    }
+                    // In place, their rows kept: the new version's own
+                    // event says where they went.
+                    tx.execute(
+                        "UPDATE labels SET version = ?1, created = ?2
+                         WHERE repo = ?3 AND kind = 'rolling'",
+                        params![id, created, r.id],
+                    )?;
+                }
+                // Its label with it, or a version retention could take
+                // at once.
+                Some(d) => {
+                    let taken = tx
+                        .query_row(
+                            "SELECT 1 FROM labels WHERE repo = ?1 AND name = ?2",
+                            params![r.id, d.label],
+                            |_| Ok(()),
+                        )
+                        .optional()?;
+                    if taken.is_some() {
+                        return Err(Error::Conflict(format!(
+                            "{} already has a label {}",
+                            r.name, d.label
+                        )));
+                    }
+                    tx.execute(
+                        "INSERT INTO labels (repo, name, version, created, actor, note, kind)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pinned')",
+                        params![r.id, d.label, id, created, actor, d.note],
+                    )?;
+                }
             }
-            // In place, their rows kept: the new version's own event
-            // says where they went.
-            tx.execute(
-                "UPDATE labels SET version = ?1, created = ?2 WHERE repo = ?3 AND kind = 'rolling'",
-                params![id, created, r.id],
-            )?;
             crate::seen::record(tx, r.id, seq, created, served.as_deref().unwrap_or(&changes))?;
+            // The current version's alone: the files kept as versions,
+            // and the catalog (what search, cleanup and downloads read).
+            let current = made.detach.is_none();
             // Before the catalog rows go: a file kept as a version came
             // in when its row says.
-            crate::history::record(tx, r, &changes, &made.versions, created)?;
+            if current {
+                crate::history::record(tx, r, &changes, &made.versions, created)?;
+            }
             let mut del = tx.prepare_cached("DELETE FROM catalog WHERE repo = ?1 AND path = ?2")?;
             let mut ins = tx.prepare_cached(
                 "INSERT OR REPLACE INTO catalog (repo, path, name, version, extra, sha256, size, added)
@@ -1138,7 +1239,9 @@ impl Engine {
             let mut held =
                 tx.prepare_cached("INSERT OR IGNORE INTO names (repo, name, first) VALUES (?1, ?2, ?3)")?;
             for c in &changes {
-                del.execute(params![r.id, c.path])?;
+                if current {
+                    del.execute(params![r.id, c.path])?;
+                }
                 // Written through a group: guarded by the package of
                 // any file of it, before the package's row is written.
                 if let Some(g) = &guard
@@ -1155,9 +1258,11 @@ impl Engine {
                         Entry::Blob { sha256, size, .. } => (Some(*sha256), *size as i64),
                         _ => (None, 0),
                     };
-                    ins.execute(params![
-                        r.id, c.path, it.name, it.version, it.extra, sha, size, created
-                    ])?;
+                    if current {
+                        ins.execute(params![
+                            r.id, c.path, it.name, it.version, it.extra, sha, size, created
+                        ])?;
+                    }
                     if let Some(key) = f.name_key(&it.name).filter(|k| !k.is_empty()) {
                         held.execute(params![r.id, key, created])?;
                     }
@@ -1194,8 +1299,23 @@ impl Engine {
             )));
         }
         let cur = self.current(r)?;
-        let base = cur.as_ref().map(|v| v.seq);
-        let root = cur.as_ref().map_or_else(tree::empty, |v| v.root);
+        self.plan_on(r, cur, actor, f, None)
+    }
+
+    /// The plan of the change `f` makes to version `on` of repository
+    /// `r` (none: to the empty tree); with `detach`, of a version made
+    /// beside the current one ([`Engine::plan_hotfix`]), whose origin is
+    /// a hotfix (where `f` promoted, from what it took).
+    fn plan_on(
+        &self,
+        r: &RepoInfo,
+        on: Option<Version>,
+        actor: &str,
+        f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
+        detach: Option<Detach>,
+    ) -> Result<Plan> {
+        let base = on.as_ref().map(|v| v.seq);
+        let root = on.as_ref().map_or_else(tree::empty, |v| v.root);
         let store = r.store();
         let mut edit = Edit::new(&self.objects, root);
         let summary = f(
@@ -1207,13 +1327,25 @@ impl Engine {
             &mut edit,
         )?;
         let versions = edit.take_versions();
-        let origin = edit.take_origin();
+        let mut origin = edit.take_origin();
+        if let (Some(d), Some(seq)) = (&detach, base) {
+            let (repo, from) = match origin {
+                Origin::Promote { repo, version } => (repo, version),
+                _ => (None, None),
+            };
+            origin = Origin::Hotfix {
+                label: d.on.clone(),
+                version: seq,
+                repo,
+                from,
+            };
+        }
         let new = edit.finish()?;
         let changes = self.objects.diff(&root, &new)?;
         let mut warnings = dangling(&self.objects, &root, &new, &changes)?;
         let checks = self.checked(
             r,
-            (root, cur.as_ref().and_then(|v| v.checks.as_ref())),
+            (root, on.as_ref().and_then(|v| v.checks.as_ref())),
             new,
             &changes,
             &origin,
@@ -1231,8 +1363,94 @@ impl Engine {
                 origin,
                 versions,
                 checks,
+                detach,
             },
         })
+    }
+
+    /// The version label `label` of repository `r` names, if it has
+    /// that label.
+    fn labelled(&self, r: &RepoInfo, label: &str) -> Result<Option<Version>> {
+        let id: Option<i64> = self.db.read(|c| {
+            c.query_row(
+                "SELECT version FROM labels WHERE repo = ?1 AND name = ?2",
+                params![r.id, label],
+                |x| x.get(0),
+            )
+            .optional()
+        })?;
+        Ok(match id {
+            Some(id) => self.versions_where(r.id, "v.id = ?2", id)?.pop(),
+            None => None,
+        })
+    }
+
+    /// Plans a hotfix of repository `name`: the change `f` makes to the
+    /// version label `on` names, applied as a version beside the current
+    /// one (detached: never current, the current one and the rolling
+    /// labels left as they are) that gets label `label`, pinned, with
+    /// `note`. `label` is held to the rules of a label set by hand: a
+    /// name it has not, a note where `label_note_required`, not on
+    /// `label_path` after its first (that names another label's
+    /// version).
+    pub fn plan_hotfix(
+        &self,
+        name: &str,
+        on: &str,
+        label: &str,
+        note: &str,
+        actor: &str,
+        f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
+    ) -> Result<Plan> {
+        let r = self.repo(name)?;
+        if !r.kind.versioned() {
+            return Err(Error::Invalid(format!(
+                "{} is a {}: it has no versions",
+                r.name,
+                r.kind.as_str()
+            )));
+        }
+        check_label(label)?;
+        if r.settings.get("label_note_required") == Some(&Value::Bool(true))
+            && note.trim().is_empty()
+        {
+            return Err(Error::Invalid(format!(
+                "{name} needs a note with each label set (label_note_required)"
+            )));
+        }
+        let path = r.setting_list("label_path");
+        if let Some(i) = path.iter().position(|l| l == label)
+            && i > 0
+        {
+            return Err(Error::Conflict(format!(
+                "label {label} follows {} on {name}'s label_path ({}): a hotfix's version is a new one",
+                path[i - 1],
+                path.join(",")
+            )));
+        }
+        if self.labelled(&r, label)?.is_some() {
+            return Err(Error::Conflict(format!(
+                "{name} already has a label {label}"
+            )));
+        }
+        let v = self
+            .labelled(&r, on)?
+            .ok_or_else(|| Error::NotFound(format!("{name} has no label {on}")))?;
+        let seq = v.seq;
+        let detach = Detach {
+            on: on.to_string(),
+            label: label.to_string(),
+            note: note.to_string(),
+        };
+        let mut plan = self.plan_on(&r, Some(v), actor, f, Some(detach))?;
+        // A promote's summary keeps its source last, where the server
+        // finds it (and names it only to who may read it).
+        let said = format!("hotfix {label} on {on} (version {seq})");
+        plan.summary = match crate::promoted_from(&plan.summary) {
+            Some((at, _)) => format!("{} as {said}{}", &plan.summary[..at], &plan.summary[at..]),
+            None => format!("{said}: {}", plan.summary),
+        };
+        Ok(plan)
     }
 
     /// What the checks of repository `r`'s format find of `new`, the
@@ -1526,7 +1744,7 @@ impl Engine {
     }
 
     /// Plans copying `paths` of `from` (at version `seq`, or its current
-    /// one) into `to` at the same paths. Both must have the same format.
+    /// one) into `to` at the same paths ([`Engine::copy_paths`]).
     pub fn plan_promote(
         &self,
         from: &str,
@@ -1535,12 +1753,27 @@ impl Engine {
         to: &str,
         actor: &str,
     ) -> Result<Plan> {
-        let src = self.repo(from)?;
         let dst = self.repo(to)?;
-        if src.format != dst.format {
+        self.preview(to, actor, |_, e| self.copy_paths(e, from, seq, paths, &dst))
+    }
+
+    /// Copies `paths` of repository `from` (at version `seq`, or its
+    /// current one) into `e`, a change of repository `to` of the same
+    /// format, at the same paths (their bytes into `to`'s storage where
+    /// it is another), the version it makes a promote's; its summary.
+    pub fn copy_paths(
+        &self,
+        e: &mut Edit,
+        from: &str,
+        seq: Option<i64>,
+        paths: &[String],
+        to: &RepoInfo,
+    ) -> Result<String> {
+        let src = self.repo(from)?;
+        if src.format != to.format {
             return Err(Error::Invalid(format!(
-                "{from} is {} and {to} is {}: promotion stays within a format",
-                src.format, dst.format
+                "{from} is {} and {} is {}: promotion stays within a format",
+                src.format, to.name, to.format
             )));
         }
         let v = match seq {
@@ -1560,42 +1793,55 @@ impl Engine {
             }
             picked.extend(found);
         }
-        let (src_store, dst_store) = (src.store(), dst.store());
-        let f = self.format(&dst.format)?.clone();
-        self.preview(to, actor, |_, e| {
-            e.set_origin(Origin::Promote {
-                repo: Some(from.to_string()),
-                version: Some(v.seq),
-            });
-            f.check_copy(e, &picked)?;
-            for (p, entry) in &picked {
-                if let Entry::Blob { sha256, .. } = entry {
-                    // Another storage: the bytes are copied once, with
-                    // what the entry references (an image's layers). A
-                    // copy there marked damaged is replaced by this
-                    // one, unless this one is marked so too (or is the
-                    // same file: one storage).
-                    let mut need = vec![*sha256];
-                    need.extend(f.references(entry, &src_store));
-                    for d in need {
-                        if dst_store.keep(&d)
-                            || src_store.root() == dst_store.root()
-                            || !src_store.has(&d)
-                            || src_store.damaged(&d)
-                        {
-                            continue;
-                        }
-                        dst_store.put_copy(&src_store.path(&d), &d)?;
+        e.set_origin(Origin::Promote {
+            repo: Some(from.to_string()),
+            version: Some(v.seq),
+        });
+        self.copy_entries(e, &src, &picked, to)?;
+        Ok(crate::promoted(
+            &format!("{} path(s)", picked.len()),
+            from,
+            &format!("version {}", v.seq),
+        ))
+    }
+
+    /// Puts `picked`, entries of repository `src`'s tree at their paths,
+    /// into `e`, a change of repository `to` (as its format allows a
+    /// copy: [`Format::check_copy`]), their bytes into `to`'s storage
+    /// where it is another.
+    pub fn copy_entries(
+        &self,
+        e: &mut Edit,
+        src: &RepoInfo,
+        picked: &[(String, Entry)],
+        to: &RepoInfo,
+    ) -> Result<()> {
+        let (src_store, dst_store) = (src.store(), to.store());
+        let f = self.format(&to.format)?.clone();
+        f.check_copy(e, picked)?;
+        for (p, entry) in picked {
+            if let Entry::Blob { sha256, .. } = entry {
+                // Another storage: the bytes are copied once, with what
+                // the entry references (an image's layers). A copy there
+                // marked damaged is replaced by this one, unless this
+                // one is marked so too (or is the same file: one
+                // storage).
+                let mut need = vec![*sha256];
+                need.extend(f.references(entry, &src_store));
+                for d in need {
+                    if dst_store.keep(&d)
+                        || src_store.root() == dst_store.root()
+                        || !src_store.has(&d)
+                        || src_store.damaged(&d)
+                    {
+                        continue;
                     }
+                    dst_store.put_copy(&src_store.path(&d), &d)?;
                 }
-                e.put(p, entry.clone())?;
             }
-            Ok(crate::promoted(
-                &format!("{} path(s)", picked.len()),
-                from,
-                &format!("version {}", v.seq),
-            ))
-        })
+            e.put(p, entry.clone())?;
+        }
+        Ok(())
     }
 
     /// The differences between two versions.

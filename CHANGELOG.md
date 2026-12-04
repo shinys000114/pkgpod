@@ -262,7 +262,12 @@ version, a promotion from which repository and version, a republish,
 an import; in `pkgpod versions` and the versions API), where and when
 a file appeared (`GET /api/v1/blobs/<sha256>`, `pkgpod blob`: every
 path of the repositories you may read that held it, from which
-version, and the versions kept that hold it), diffs, rollback
+version, and the versions kept that hold it), hotfixes on a label
+(`pkgpod hotfix REPO --on LABEL --as NEW <files | --from REPO
+PATHS>`, `POST /api/v1/repos/<repo>/hotfix`: a version made on the
+label's version beside the current one, detached, labelled NEW, the
+current version and rolling labels left as they are; deb's
+`--with-deps` pulls the packages its dists then need), diffs, rollback
 and promotion as previewed plans, which say which links (files links,
 OCI and npm tags) they leave pointing at nothing; repositories reached
 by their own host names and paths; users, teams, roles per repository

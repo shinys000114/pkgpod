@@ -30,8 +30,9 @@ use std::io::Read;
 use std::sync::{Arc, Mutex};
 
 use pkgpod_base::Digest;
+use pkgpod_engine::tree::Edit;
 use pkgpod_engine::tree::Entry;
-use pkgpod_engine::{CheckCx, Checked, Error, Kind, RepoInfo, Result};
+use pkgpod_engine::{CheckCx, Checked, Engine, Error, Kind, RepoInfo, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -532,7 +533,7 @@ pub fn check_from(entry: &str) -> Result<()> {
 /// alone, read with the first architecture `r` publishes), each read or
 /// why not; or why there are none.
 fn indexes_of(
-    cx: &CheckCx,
+    engine: &Engine,
     r: &RepoInfo,
     dist: &str,
     archs: &[String],
@@ -542,7 +543,7 @@ fn indexes_of(
     }
     match r.kind {
         Kind::Mirror => mirror_indexes(r, dist, archs),
-        Kind::Hosted => hosted_indexes(cx, r, dist, archs),
+        Kind::Hosted => hosted_indexes(engine, r, dist, archs),
         k => Err(format!("{} is a {} repository", r.name, k.as_str())),
     }
 }
@@ -639,13 +640,13 @@ fn mirror_indexes(
 }
 
 fn hosted_indexes(
-    cx: &CheckCx,
+    engine: &Engine,
     r: &RepoInfo,
     dist: &str,
     archs: &[String],
 ) -> std::result::Result<Vec<Got>, String> {
-    let objs = cx.engine.objects();
-    let served = match cx.engine.current(r) {
+    let objs = engine.objects();
+    let served = match engine.current(r) {
         Ok(Some(v)) => v.served(),
         _ => return Err(format!("{} has no versions", r.name)),
     };
@@ -688,18 +689,25 @@ fn hosted_indexes(
 
 /// The binary packages of dist `d` of state tree `root`.
 fn dist_pkgs(cx: &CheckCx, root: &Digest, d: &str) -> Result<Vec<Pkg>> {
+    let leaves = cx.engine.objects().walk(root, &format!("dists/{d}"))?;
+    Ok(tree_pkgs(leaves).into_iter().map(|(_, _, p)| p).collect())
+}
+
+/// The binary packages of `leaves` (of a deb state tree, as a walk
+/// gives them), with their paths and entries.
+pub fn tree_pkgs(leaves: Vec<(String, Entry)>) -> Vec<(String, Entry, Pkg)> {
     let mut out = Vec::new();
-    for (path, e) in cx.engine.objects().walk(root, &format!("dists/{d}"))? {
+    for (path, e) in leaves {
         if crate::format::split_pkg_path(&path).is_none() {
             continue;
         }
         if let Some((_, _, m)) = crate::format::pkg_meta(&e)
             && let Some(p) = control_pkg(&m.control)
         {
-            out.push(p);
+            out.push((path, e, p));
         }
     }
-    Ok(out)
+    out
 }
 
 /// The architectures dist `d` publishes: those it names, else those of
@@ -734,7 +742,7 @@ fn check_dist(
 ) -> Result<DistFound> {
     let pkgs = dist_pkgs(cx, root, d)?;
     let archs = dist_archs(def, &pkgs);
-    let ext = from.read(cx, d, &archs);
+    let ext = from.read(cx.engine, cx.repo, d, &archs);
     Ok(DistFound {
         packages: pkgs.len(),
         missing: unmet(&pkgs, &ext, &archs),
@@ -749,15 +757,20 @@ struct FromRead {
 }
 
 impl FromRead {
-    fn read(&mut self, cx: &CheckCx, dist: &str, archs: &[String]) -> Vec<Arc<Vec<Pkg>>> {
+    fn read(
+        &mut self,
+        engine: &Engine,
+        repo: &RepoInfo,
+        dist: &str,
+        archs: &[String],
+    ) -> Vec<Arc<Vec<Pkg>>> {
         let mut out = Vec::new();
-        for entry in cx.repo.setting_list("deps_from") {
+        for entry in repo.setting_list("deps_from") {
             let (name, d) = named(&entry, dist);
-            let found = cx
-                .engine
+            let found = engine
                 .repo(&name)
                 .map_err(|_| format!("no repository {name}"))
-                .and_then(|r| indexes_of(cx, &r, &d, archs));
+                .and_then(|r| indexes_of(engine, &r, &d, archs));
             match found {
                 Ok(i) => {
                     self.read.insert(format!("{name}/{d}"));
@@ -888,6 +901,43 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
         warnings,
         refuse,
     }))
+}
+
+// ---- what a hotfix pulls ----
+
+/// The needs of the packages of the dists of `e`, a change of hosted
+/// repository `repo`, that nothing there nor in its `deps_from` meets,
+/// each with its dist: what a hotfix with its dependencies pulls.
+pub fn unmet_in(engine: &Engine, repo: &RepoInfo, e: &mut Edit) -> Result<Vec<(String, Missing)>> {
+    let mut from = FromRead::default();
+    let mut out = Vec::new();
+    for (d, def) in crate::format::dists(e)? {
+        let leaves = e.walk(&format!("dists/{d}"))?;
+        let pkgs: Vec<Pkg> = tree_pkgs(leaves).into_iter().map(|(_, _, p)| p).collect();
+        let archs = dist_archs(&def, &pkgs);
+        let ext = from.read(engine, repo, &d, &archs);
+        out.extend(
+            unmet(&pkgs, &ext, &archs)
+                .into_iter()
+                .map(|m| (d.clone(), m)),
+        );
+    }
+    Ok(out)
+}
+
+/// Of `cands`, the newest that meets need `needs` (as [`Missing`] writes
+/// it) of a package of architecture `arch` (`all`: of any).
+pub fn best<'a, T>(cands: &'a [(T, Pkg)], needs: &str, arch: &str) -> Option<&'a (T, Pkg)> {
+    let group = parse_relations(needs).into_iter().next()?;
+    let arch = (arch != "all").then_some(arch);
+    cands
+        .iter()
+        .filter(|(_, p)| {
+            let mut u = Universe::default();
+            u.add(p);
+            group.iter().any(|a| a.applies(arch) && u.meets(a, arch))
+        })
+        .max_by(|a, b| compare(&a.1.version, &b.1.version))
 }
 
 #[cfg(test)]
@@ -1029,6 +1079,23 @@ mod tests {
         let hello = pkg("hello", "1", "amd64", "Depends: libfoo (>= 2), bar\n");
         let archs = ["amd64".to_string()];
         assert!(unmet(std::slice::from_ref(&hello), &[one], &archs).is_empty());
+    }
+
+    #[test]
+    fn deps_best_is_the_newest_that_meets() {
+        let cands: Vec<(u8, Pkg)> = vec![
+            (1, pkg("libfoo", "1.0", "amd64", "")),
+            (2, pkg("libfoo", "2.0", "amd64", "")),
+            (3, pkg("libfoo", "3.0", "arm64", "")),
+            (4, pkg("virt", "1", "all", "Provides: libvirt\n")),
+        ];
+        let best_of = |needs: &str, arch: &str| best(&cands, needs, arch).map(|c| c.0);
+        assert_eq!(best_of("libfoo (<< 3)", "amd64"), Some(2));
+        assert_eq!(best_of("libfoo", "arm64"), Some(3));
+        assert_eq!(best_of("libfoo (>= 4)", "amd64"), None);
+        assert_eq!(best_of("libnone | libvirt", "amd64"), Some(4));
+        // An all package's need: any architecture's.
+        assert_eq!(best_of("libfoo (>= 3)", "all"), Some(3));
     }
 
     #[test]

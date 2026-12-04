@@ -825,9 +825,11 @@ console, a package client), `change` (an operation, a removal),
 `cleanup`, `rollback` to a version (`version`), `promote` from another
 repository (`repo`, and `version` unless it came from a mirror's
 dist), `republish`, `import` (an import job's; a dump's names the
-`version` it was and where that came from, `was`). As a promotion's
-summary does, its origin names the source only to those who may read
-it.
+`version` it was and where that came from, `was`), `hotfix` (on a
+label, `label`, and the version it named, `version`; from another
+repository's version, `repo` and `from`, where its files came from
+one), `sync` (a mirror's). As a promotion's summary does, its origin
+names the source only to those who may read it.
 
 A **label** names a version (letters, digits, `.`, `_`, `-`, `+`; not
 a number, `12` or `v12`, nor a time, `20261101` or `20261101T000000Z`,
@@ -885,6 +887,35 @@ addresses (image names cannot carry them).
 A **rollback** makes a new version with the state of an old one:
 `pkgpod rollback ppa release-1` (a label or a number). Nothing is
 lost: the versions in between stay in the history.
+
+A **hotfix** changes what a label serves without the newer work: a
+new version made on the version the label names, beside the current
+one, that gets a label of its own (pinned). It is **detached**: never
+the current version, so the current one, the clients of the
+repository's own address, its catalog (search, cleanup) and its
+rolling labels stay as they are; no time address finds it; `pkgpod
+versions` marks it `(detached)`. Its files are uploaded as an upload's,
+or taken with `--from` as paths of a hosted repository's version
+(`-v`, default its current one; you read it). Its plan is shown first
+(`-y` applies it). The new label is held to the label rules (a name the
+repository has not, `label_note_required`'s note, not a `label_path`
+label after its first); applied after the label moved, it is refused
+(409, compute it again). Then move the label to it, or point clients
+at the new one (`<address>@prod-fix1/`). With `--with-deps` (deb), the
+packages that meet what its dists then leave unmet (see
+[deb](deb.md#dependencies)) are pulled too, the newest that meets each,
+from the dist of the same name in `--from`'s version, or for uploaded
+files the repository's current version.
+
+```sh
+pkgpod hotfix ppa --on prod --as prod-fix1 hello_1.0.1_amd64.deb --note "CVE fix"
+pkgpod hotfix ppa --on prod --as prod-fix2 --from ppa-dev -v 12 dists/noble/main/hello_1.0.2_amd64.deb --with-deps -y
+pkgpod label ppa prod -v prod-fix1 --force --note "the fix"
+```
+
+Through the API, `POST /api/v1/repos/<repo>/hotfix?on=<label>&as=<label>`
+(`note`, `with_deps=1`, `apply=1`) with a JSON body `{"from",
+"version", "paths"}` or an upload's raw body or form.
 
 **Where a file appeared**: `pkgpod blob <sha256>` (`GET
 /api/v1/blobs/<sha256>`) lists each path of the repositories you may

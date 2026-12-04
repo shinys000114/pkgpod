@@ -693,15 +693,28 @@ impl Ctx {
         yes: &Yes,
         first: impl Fn(&Value),
     ) -> Result<(), CliError> {
+        self.plan_by(path, yes, first, |p| self.c.post(p, body))
+    }
+
+    /// [`Ctx::plan_with`], the plan asked for by `send` (of the path,
+    /// with `apply=1` in its query to apply at once).
+    fn plan_by(
+        &self,
+        path: &str,
+        yes: &Yes,
+        first: impl Fn(&Value),
+        send: impl Fn(&str) -> Result<Value, CliError>,
+    ) -> Result<(), CliError> {
         if yes.yes {
-            let out = self.c.post(&format!("{path}?apply=1"), body)?;
+            let sep = if path.contains('?') { '&' } else { '?' };
+            let out = send(&format!("{path}{sep}apply=1"))?;
             self.print(&out, |v| {
                 first(v);
                 show_outcome(v)
             });
             return Ok(());
         }
-        let p = self.c.post(path, body)?;
+        let p = send(path)?;
         if self.json {
             // The plan, for a script to apply (pkgpod apply <plan>).
             println!("{}", serde_json::to_string_pretty(&p).expect("json"));
@@ -1116,8 +1129,13 @@ pub fn run(
                         .flatten()
                         .map(s)
                         .collect();
+                    // Beside the current line: never current.
+                    let mut seq = s(&e["seq"]);
+                    if e["detached"] == true {
+                        seq.push_str(" (detached)");
+                    }
                     rows.push(vec![
-                        s(&e["seq"]),
+                        seq,
                         when(e["created"].as_i64()),
                         s(&e["actor"]),
                         origin_text(&e["origin"]),
@@ -2556,6 +2574,50 @@ pub fn run(
                 table(rows);
             });
         }
+        Cmd::Hotfix {
+            repo,
+            on,
+            label,
+            items,
+            from,
+            version,
+            with_deps,
+            note,
+            params,
+            yes,
+        } => {
+            let mut q = format!("on={}&as={}", enc(&on), enc(&label));
+            if !note.is_empty() {
+                q.push_str(&format!("&note={}", enc(&note)));
+            }
+            if with_deps {
+                q.push_str("&with_deps=1");
+            }
+            let at = |q: &str| format!("/api/v1/repos/{}/hotfix?{q}", enc(&repo));
+            match from {
+                Some(from) => x.plan(
+                    &at(&q),
+                    &json!({"from": from, "version": version, "paths": items}),
+                    &yes,
+                )?,
+                None => {
+                    c.may_upload(&repo)?;
+                    let files: Vec<std::path::PathBuf> = items.iter().map(Into::into).collect();
+                    let extra = query(&params)?;
+                    if !extra.is_empty() {
+                        q.push_str(&format!("&{extra}"));
+                    }
+                    if !params.iter().any(|p| p.starts_with("sha256=")) {
+                        let sums = files
+                            .iter()
+                            .map(|f| sha256_of(f))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        q.push_str(&format!("&sha256={}", sums.join(",")));
+                    }
+                    x.plan_by(&at(&q), &yes, |_| {}, |p| c.post_files(&repo, p, &files))?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2573,6 +2635,14 @@ fn origin_text(o: &Value) -> String {
         "rollback" => format!("rollback to {}", s(&o["version"])),
         "promote" => format!("promote from {}", at(&o["repo"], &o["version"])),
         "import" if o["version"].is_i64() => format!("import (was {})", s(&o["version"])),
+        "hotfix" => {
+            let on = format!("hotfix on {} ({})", s(&o["label"]), s(&o["version"]));
+            match o["repo"].is_string() {
+                true => format!("{on} from {}", at(&o["repo"], &o["from"])),
+                false => on,
+            }
+        }
+        "sync" if o["serial"].is_string() => format!("sync (serial {})", s(&o["serial"])),
         _ => kind,
     }
 }

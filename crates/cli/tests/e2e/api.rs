@@ -687,6 +687,11 @@ fn openapi_describes_what_the_api_sends() {
     let label = json!({"name": "stable", "note": "for the API test"});
     let v = a.ok("post", "/api/v1/repos/web/labels", Some(label), 200);
     assert_eq!(v["labels"], json!(["stable"]));
+    // A hotfix on it, from paths of a repository's version: a plan.
+    let from = json!({"from": "web", "paths": [top]});
+    let at = "/api/v1/repos/web/hotfix?on=stable&as=stable-fix";
+    let v = a.ok("post", at, Some(from), 200);
+    assert!(v["plan"].is_string(), "{v}");
     let stable = "/api/v1/repos/web/labels/stable";
     let v = a.ok("patch", stable, Some(json!({"protected": true})), 200);
     assert_eq!(v["protected"], true, "{v}");
