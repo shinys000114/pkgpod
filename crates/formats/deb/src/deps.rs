@@ -415,6 +415,11 @@ pub struct DistFound {
     pub unmet: usize,
     /// The first of them, in order.
     pub missing: Vec<Missing>,
+    /// The dists of `deps_from` read for it (`repo/dist`): who may not
+    /// read one is not shown what it meets ([`DistFound::missing`]
+    /// says).
+    #[serde(default)]
+    pub from: Vec<String>,
 }
 
 /// Unmet needs a version keeps of each dist at most
@@ -741,46 +746,65 @@ fn dists_of(cx: &CheckCx, root: Digest) -> Result<BTreeMap<String, crate::format
 
 /// Checks dist `d` (as `def` says) of state tree `root`, the indexes of
 /// `deps_from` read once for each set of architectures (`from`), what
-/// could not be read noted: its binary packages, and every need nothing
-/// meets.
+/// could not be read noted: its binary packages, every need nothing
+/// meets, and the dists of `deps_from` read for it.
 fn check_dist(
     cx: &CheckCx,
     root: &Digest,
     d: &str,
     def: &crate::format::DistDef,
     from: &mut FromRead,
-) -> Result<(usize, Vec<Missing>)> {
+) -> Result<(usize, Vec<Missing>, Vec<String>)> {
     let pkgs = dist_pkgs(cx, root, d)?;
     let archs = dist_archs(def, &pkgs);
-    let ext = from.read(cx.engine, cx.repo, d, &archs);
-    Ok((pkgs.len(), unmet(&pkgs, &ext, &archs)))
+    let (ext, read) = from.read(cx.engine, cx.repo, d, &archs);
+    Ok((pkgs.len(), unmet(&pkgs, &ext, &archs), read))
 }
 
-/// The dists of `deps_from` read in one check, and what was not.
+/// The dists of `deps_from` read in one check, as who makes the change
+/// may read them (`reads`: [`CheckCx::reads`]), and what was not.
 #[derive(Default)]
-struct FromRead {
-    read: BTreeSet<String>,
+struct FromRead<'a> {
+    reads: Option<&'a BTreeSet<String>>,
     notes: BTreeSet<String>,
+    /// The entries left out: who makes the change may not read them.
+    left_out: BTreeSet<String>,
 }
 
-impl FromRead {
+impl<'a> FromRead<'a> {
+    fn new(reads: Option<&'a BTreeSet<String>>) -> FromRead<'a> {
+        FromRead {
+            reads,
+            ..FromRead::default()
+        }
+    }
+
+    /// The indexes of the dists `deps_from` names for dist `dist` of
+    /// `repo`, those of a repository who makes the change may not read
+    /// left out (as if not there: no note says what it holds or lacks);
+    /// and the dists read (`repo/dist`).
     fn read(
         &mut self,
         engine: &Engine,
         repo: &RepoInfo,
         dist: &str,
         archs: &[String],
-    ) -> Vec<Arc<Vec<Pkg>>> {
+    ) -> (Vec<Arc<Vec<Pkg>>>, Vec<String>) {
         let mut out = Vec::new();
+        let mut read = Vec::new();
         for entry in repo.setting_list("deps_from") {
             let (name, d) = named(&entry, dist);
+            if self.reads.is_some_and(|r| !r.contains(&name)) {
+                self.left_out.insert(entry);
+                continue;
+            }
             let found = engine
                 .repo(&name)
                 .map_err(|_| format!("no repository {name}"))
                 .and_then(|r| indexes_of(engine, &r, &d, archs));
             match found {
                 Ok(i) => {
-                    self.read.insert(format!("{name}/{d}"));
+                    read.push(format!("{name}/{d}"));
                     for x in i {
                         match x {
                             Ok(i) => out.push(i),
@@ -794,6 +818,31 @@ impl FromRead {
                     self.notes.insert(format!("deps_from {entry}: {why}"));
                 }
             }
+        }
+        (out, read)
+    }
+
+    /// What it left out, told to who makes the change: how many, not
+    /// which.
+    fn left_out_told(&self) -> Option<String> {
+        match self.left_out.len() {
+            0 => None,
+            1 => Some("1 deps_from repository was left out: you may not read it".into()),
+            n => Some(format!(
+                "{n} deps_from repositories were left out: you may not read them"
+            )),
+        }
+    }
+
+    /// The notes kept with the version: what could not be read, and the
+    /// entries left out (named: [`DistFound::from`] and the notes are
+    /// shown only as their reader may read them).
+    fn kept_notes(&self) -> BTreeSet<String> {
+        let mut out = self.notes.clone();
+        for e in &self.left_out {
+            out.insert(format!(
+                "deps_from {e}: left out: who made the change may not read it"
+            ));
         }
         out
     }
@@ -843,13 +892,13 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
             }
         }
     }
-    let mut from = FromRead::default();
+    let mut from = FromRead::new(cx.reads);
     // What the change adds: the base's dist checked again as things are
     // now (deps_from read once for both), not as its version found it.
     let before_dists = dists_of(cx, cx.base)?;
     let mut added: Vec<(String, Missing)> = Vec::new();
     for (d, def) in now.iter().filter(|(d, _)| redo.contains(*d)) {
-        let (packages, missing) = check_dist(cx, &cx.root, d, def, &mut from)?;
+        let (packages, missing, read) = check_dist(cx, &cx.root, d, def, &mut from)?;
         let before = match before_dists.get(d) {
             Some(old) => check_dist(cx, &cx.base, d, old, &mut from)?.1,
             None => Vec::new(),
@@ -863,6 +912,7 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
             packages,
             unmet: missing.len(),
             missing: missing.into_iter().take(MAX_KEPT).collect(),
+            from: read,
         };
         dists.insert(d.clone(), found);
     }
@@ -883,7 +933,13 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
         ));
     }
     warnings.extend(from.notes.iter().cloned());
-    let refuse = (mode == "block" && !added.is_empty()).then(|| {
+    warnings.extend(from.left_out_told());
+    // What could not be checked whole refuses nothing.
+    let whole = from.left_out.is_empty();
+    if mode == "block" && !added.is_empty() && !whole {
+        warnings.push("not refused (deps_check=block): deps_from was not read whole".into());
+    }
+    let refuse = (mode == "block" && !added.is_empty() && whole).then(|| {
         let first = &added[0];
         format!(
             "{} {} ({}) in {} needs {}, which neither {} nor deps_from has{} (deps_check=block)",
@@ -903,10 +959,12 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
             .map(|n| format!("; {n}"))
             .collect::<String>()
     });
+    // Every dist's, those kept from its base too.
+    let read: BTreeSet<&String> = dists.values().flat_map(|f| &f.from).collect();
     let found = json!({"deps": {
         "dists": dists,
-        "from": from.read,
-        "notes": from.notes,
+        "from": read,
+        "notes": from.kept_notes(),
     }});
     Ok(Some(Checked {
         found,
@@ -918,16 +976,22 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
 // ---- what a hotfix pulls ----
 
 /// The needs of the packages of the dists of `e`, a change of hosted
-/// repository `repo`, that nothing there nor in its `deps_from` meets,
-/// each with its dist: what a hotfix with its dependencies pulls.
-pub fn unmet_in(engine: &Engine, repo: &RepoInfo, e: &mut Edit) -> Result<Vec<(String, Missing)>> {
-    let mut from = FromRead::default();
+/// repository `repo`, that nothing there nor in its `deps_from` meets
+/// (those of `reads`, the repositories who makes it may read; none:
+/// all), each with its dist: what a hotfix with its dependencies pulls.
+pub fn unmet_in(
+    engine: &Engine,
+    repo: &RepoInfo,
+    e: &mut Edit,
+    reads: Option<&BTreeSet<String>>,
+) -> Result<Vec<(String, Missing)>> {
+    let mut from = FromRead::new(reads);
     let mut out = Vec::new();
     for (d, def) in crate::format::dists(e)? {
         let leaves = e.walk(&format!("dists/{d}"))?;
         let pkgs: Vec<Pkg> = tree_pkgs(leaves).into_iter().map(|(_, _, p)| p).collect();
         let archs = dist_archs(&def, &pkgs);
-        let ext = from.read(engine, repo, &d, &archs);
+        let (ext, _) = from.read(engine, repo, &d, &archs);
         out.extend(
             unmet(&pkgs, &ext, &archs)
                 .into_iter()

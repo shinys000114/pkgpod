@@ -326,6 +326,17 @@ version before found.
 pkgpod repo set ppa deps_from=debian,debian/bookworm-updates deps_check=block
 ```
 
+A `deps_from` repository is named only to who may read it. To anyone
+else the repository's settings leave it out and count it
+(`hidden.deps_from`), and so do its versions' `checks.deps` (`hidden`);
+a dist checked with it does not say what is unmet there (`withheld`,
+no `missing`). A change made by someone who may not read it is checked
+as if it were not there: what it meets is told unmet, the answer says
+how many `deps_from` repositories were left out (not which), and
+`deps_check=block` refuses nothing it could not check whole. A
+repository admin who may not read one keeps it when saving the
+settings.
+
 The rules are apt's: alternatives (`a | b`), version relations (`<<`,
 `<=`, `=`, `>=`, `>>`), `Provides` (an unversioned one meets only an
 unversioned need, a versioned one, `= v`, is compared), architecture

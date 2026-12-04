@@ -734,3 +734,101 @@ fn deps_kept_bounded_and_shared() {
     assert_eq!(found(again), found(n));
     assert_eq!(rows(), before);
 }
+
+/// A deps_from repository who makes a change may not read is to its
+/// check as if it were not there: what it is told, and what a hotfix
+/// pulls, say nothing of what that one holds; whoever reads every one
+/// (a job) is checked with it.
+#[test]
+fn deps_from_unread_is_left_out() {
+    let Some(f) = fx() else { return };
+    let amd64 = json!({"name": "noble", "architectures": ["amd64"]});
+    for name in ["corp", "ppb"] {
+        f.e.create_repo(
+            NewRepo {
+                name: name.into(),
+                format: "deb".into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings: json!({}),
+            },
+            "t",
+        )
+        .unwrap();
+    }
+    for name in ["ppa", "ppb", "corp"] {
+        f.e.op(name, "dist-set", &amd64, "t", true).unwrap();
+    }
+    let put = |repo: &str, deb: Vec<u8>, by: pkgpod_engine::Actor| {
+        let r = f.e.repo(repo).unwrap();
+        let (sha256, size) = r.store().put_bytes(&deb).unwrap();
+        let up = Upload {
+            sha256,
+            size,
+            filename: None,
+        };
+        f.e.upload(&r, &up, &json!({}), by)
+    };
+    put(
+        "corp",
+        raw_deb(&control("libsecret", "1.5", "amd64", "")),
+        "t".into(),
+    )
+    .unwrap();
+    // ppa takes from corp, which holds libsecret; ppb from nothing.
+    f.e.update_settings("ppa", &json!({"deps_from": ["corp"]}))
+        .unwrap();
+    let none = std::collections::BTreeSet::new();
+    let writer = pkgpod_engine::Actor::reading("w", &none);
+    let probe = |repo: &str, by| {
+        let deb = raw_deb(&control(
+            "probe",
+            "1.0",
+            "amd64",
+            "Depends: libsecret (>= 1.2)\n",
+        ));
+        put(repo, deb, by).unwrap().warnings
+    };
+    let told = probe("ppa", writer);
+    assert!(
+        told[0].starts_with("probe 1.0 (amd64) in noble needs libsecret (>= 1.2)"),
+        "{told:?}"
+    );
+    assert_eq!(
+        told[1],
+        "1 deps_from repository was left out: you may not read it"
+    );
+    assert!(told.iter().all(|w| !w.contains("corp")), "{told:?}");
+    // As if ppb, whose deps_from holds nothing, were told it.
+    assert_eq!(probe("ppb", writer)[0], told[0]);
+    // Not refused for it with deps_check=block.
+    f.e.update_settings("ppa", &json!({"deps_check": "block"}))
+        .unwrap();
+    let deb = raw_deb(&control("other", "1.0", "amd64", "Depends: libsecret\n"));
+    let out = put("ppa", deb, writer).unwrap();
+    assert!(
+        out.warnings
+            .contains(&"not refused (deps_check=block): deps_from was not read whole".into()),
+        "{:?}",
+        out.warnings
+    );
+    // Who reads corp is checked with it: met, nothing told.
+    let reads: std::collections::BTreeSet<String> = ["corp".to_string()].into();
+    let reader = pkgpod_engine::Actor::reading("r", &reads);
+    let deb = raw_deb(&control("third", "1.0", "amd64", "Depends: libsecret\n"));
+    assert!(put("ppa", deb, reader).unwrap().warnings.is_empty());
+    // What a hotfix pulls: what corp meets, to one who may not read it,
+    // is unmet.
+    let r = f.e.repo("ppa").unwrap();
+    let v = f.e.current(&r).unwrap().unwrap();
+    let mut e = pkgpod_engine::Edit::new(f.e.objects(), v.root);
+    let unmet = |e: &mut pkgpod_engine::Edit, reads| {
+        pkgpod_deb::deps::unmet_in(&f.e, &r, e, reads)
+            .unwrap()
+            .into_iter()
+            .map(|(_, m)| m.package)
+            .collect::<Vec<_>>()
+    };
+    assert!(unmet(&mut e, None).is_empty());
+    assert_eq!(unmet(&mut e, Some(&none)), ["other", "probe", "third"]);
+}

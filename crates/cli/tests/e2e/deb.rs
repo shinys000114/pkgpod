@@ -9,7 +9,7 @@ use std::process::Command;
 use pkgpod_deb::testutil::{build_deb, have};
 
 use crate::common::*;
-use crate::formats::{main_key, outcome, put_as, repo, succeeded, token};
+use crate::formats::{main_key, outcome, put_as, repo, succeeded, token, user};
 
 /// A state for apt-get under the server's directory, with `dirs` made.
 fn apt_state(s: &Server, dirs: &[&str]) -> PathBuf {
@@ -1195,4 +1195,163 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
     assert!(!out.contains("warning"), "{out}");
     let v = s.json(&["versions", "acme"]);
     assert!(v[0]["checks"].is_null(), "{v}");
+}
+
+/// A deps_from repository is named, and what was checked with it is
+/// shown, only to who may read it: its repository's settings, versions
+/// and audit to others count it. A writer who may not read it is
+/// checked as if it were not there: told the same whatever it holds,
+/// never refused for what only it could meet; and a save of the
+/// settings by an admin who may not read it keeps it.
+#[test]
+fn deb_deps_from_unread_is_neither_named_nor_read() {
+    if !have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    repo(&s, "ppa -s sign=false -s visibility=public");
+    repo(&s, "corp -s sign=false");
+    for r in ["ppa", "corp"] {
+        s.cli(&[
+            "op",
+            r,
+            "dist-set",
+            "name=stable",
+            "components=main",
+            "architectures=amd64",
+            "-y",
+        ])
+        .unwrap();
+    }
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    let deb = |name: &str, extra: &str| {
+        let p = build_deb(&debs, name, "1.0", "amd64", "xz", extra);
+        p.to_str().unwrap().to_string()
+    };
+    s.cli(&["upload", "corp", &deb("libsecret", "")]).unwrap();
+    s.cli(&["repo", "set", "ppa", "deps_from=corp"]).unwrap();
+    user(&s, "bob");
+    s.cli(&["grant", "set", "ppa", "user:bob", "admin"])
+        .unwrap();
+    let bob = admin_token_of(&s, "bob", "bob-password");
+    let as_bob = |args: &[&str]| -> (bool, String) {
+        outcome(
+            s.cmd()
+                .env("PKGPOD_TOKEN", &bob)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let api = |path: &str, tok: Option<&str>| -> serde_json::Value {
+        let (st, body) = get(
+            &format!("{}/api/v1{path}", s.api),
+            tok.map(|t| ("token", t)),
+        );
+        assert_eq!(st, 200, "{path}: {body}");
+        serde_json::from_str(&body).unwrap()
+    };
+
+    // Its name: to bob and to anyone, counted, not named.
+    for tok in [Some(bob.as_str()), None] {
+        let r = api("/repos/ppa", tok);
+        assert_eq!(r["settings"]["deps_from"], serde_json::json!([]), "{r}");
+        assert_eq!(r["hidden"]["deps_from"], 1, "{r}");
+    }
+    let r = s.json(&["repo", "show", "ppa"]);
+    assert_eq!(
+        r["settings"]["deps_from"],
+        serde_json::json!(["corp"]),
+        "{r}"
+    );
+
+    // What corp holds tells bob nothing: a need it meets and one it
+    // does not are told alike, corp unnamed.
+    let told = |name: &str, needs: &str| {
+        let (ok, out) = as_bob(&["upload", "ppa", &deb(name, &format!("Depends: {needs}\n"))]);
+        assert!(ok, "{out}");
+        assert!(!out.contains("corp"), "{out}");
+        let lines: Vec<String> = out
+            .lines()
+            .filter(|l| l.contains("warning"))
+            .map(|l| l.replace(name, "P").replace(needs, "N"))
+            .collect();
+        lines
+    };
+    let met = told("probe-a", "libsecret (>= 1.0)");
+    let unmet = told("probe-b", "libnothing (>= 1.0)");
+    assert_eq!(met, unmet);
+    assert!(
+        met.iter()
+            .any(|l| l.contains("P 1.0 (amd64) in stable needs N")),
+        "{met:?}"
+    );
+    assert!(
+        met.iter()
+            .any(|l| l.contains("1 deps_from repository was left out: you may not read it")),
+        "{met:?}"
+    );
+    // Not refused for it, even with deps_check=block.
+    s.cli(&["repo", "set", "ppa", "deps_check=block"]).unwrap();
+    let (ok, out) = as_bob(&["upload", "ppa", &deb("probe-c", "Depends: libsecret\n")]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("not refused (deps_check=block): deps_from was not read whole"),
+        "{out}"
+    );
+
+    // What the admin's change found with corp: to the admin, corp and
+    // all; to bob and to anyone, neither corp nor what is unmet there.
+    let out = s
+        .cli(&["upload", "ppa", &deb("probe-d", "Depends: libsecret\n")])
+        .unwrap();
+    assert!(!out.contains("warning"), "{out}");
+    let v = s.json(&["versions", "ppa"]);
+    assert_eq!(
+        v[0]["checks"]["deps"]["from"],
+        serde_json::json!(["corp/stable"]),
+        "{v}"
+    );
+    for tok in [Some(bob.as_str()), None] {
+        for path in ["/repos/ppa/versions", "/repos/ppa/lineage"] {
+            let body = api(path, tok).to_string();
+            assert!(!body.contains("corp"), "{path}: {body}");
+        }
+        let v = api("/repos/ppa/versions", tok);
+        let deps = &v[0]["checks"]["deps"];
+        assert_eq!(deps["hidden"], 1, "{v}");
+        assert_eq!(deps["dists"]["stable"]["withheld"], true, "{v}");
+        assert_eq!(
+            deps["dists"]["stable"]["missing"],
+            serde_json::json!([]),
+            "{v}"
+        );
+        assert!(deps["dists"]["stable"].get("unmet").is_none(), "{v}");
+    }
+    // The version bob made says to the admin what it left out.
+    let notes = v[3]["checks"]["deps"]["notes"].to_string();
+    assert!(notes.contains("deps_from corp: left out"), "{v}");
+
+    // A save by bob (who sees no deps_from) keeps corp; the console
+    // names it to bob nowhere, its audit row of the admin's change
+    // counts it.
+    let (ok, out) = as_bob(&["repo", "set", "ppa", "deps_from=", "description=hello"]);
+    assert!(ok, "{out}");
+    let r = s.json(&["repo", "show", "ppa"]);
+    assert_eq!(
+        r["settings"]["deps_from"],
+        serde_json::json!(["corp"]),
+        "{r}"
+    );
+    let console = ConsoleUser::login(&s, "bob", "bob-password");
+    for part in ["settings", "versions", "activity"] {
+        let page = console.page(&format!("/r/ppa/{part}"));
+        assert!(!page.contains("corp"), "{part}: {page}");
+    }
+    let page = console.page("/r/ppa/activity");
+    assert!(
+        page.contains("; 1 deps_from repository not shown"),
+        "{page}"
+    );
 }

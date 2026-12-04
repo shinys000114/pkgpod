@@ -426,6 +426,16 @@ pub(crate) async fn settings_part(State(app): St, v: Viewer, Path(repo): Path<St
             }
         }
     }
+    // The dists dependencies are taken from, of repositories the viewer
+    // may read (a save keeps the others as they are).
+    let from = r.setting_list("deps_from");
+    if !from.is_empty() {
+        let shown: Vec<&String> = from
+            .iter()
+            .filter(|e| api::reads_repo(&app, &v.caller, e.split('/').next().unwrap_or(e)))
+            .collect();
+        settings["deps_from"] = json!(shown);
+    }
     // Where a proxy or a mirror fetches from, only to who sees it (its
     // admins, who save the form, do): for the others no such field.
     let hidden = match crate::serving::sees_upstream(&app, &v.caller, &r) {

@@ -43,6 +43,9 @@ impl Writes for RequestWrites {
 
     fn change(&self, action: &str, f: Edits<'_>) -> pkgpod_engine::Result<Outcome> {
         let actor = self.caller.name();
+        // What its checks read, as its caller may read it.
+        let reads = crate::api::deps_reads(&self.app, &self.caller, &self.repo.name);
+        let by = pkgpod_engine::Actor::reading(actor, &reads);
         // A package published, a file put: its version is an upload's.
         let f: Edits<'_> = if matches!(action, "upload" | "publish") {
             Box::new(move |cx, e| {
@@ -61,7 +64,7 @@ impl Writes for RequestWrites {
             None => self
                 .app
                 .engine
-                .change_via(&self.repo, actor, None, provenance, f)?,
+                .change_via(&self.repo, by, None, provenance, f)?,
             Some(g) => {
                 let said = format!(" (via {})", g.name);
                 let f: Edits<'_> = Box::new(move |cx, e| f(cx, e).map(|s| s + &said));
@@ -72,7 +75,7 @@ impl Writes for RequestWrites {
                     lets: &lets,
                 };
                 app.engine
-                    .change_via(&self.repo, actor, Some(&via), provenance, f)?
+                    .change_via(&self.repo, by, Some(&via), provenance, f)?
             }
         };
         #[cfg(test)]

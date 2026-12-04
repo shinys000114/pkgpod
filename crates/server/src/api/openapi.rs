@@ -337,7 +337,7 @@ fn schemas() -> Value {
                     ),
                     (
                         "hidden",
-                        json!({"type": "object", "description": "What settings leave out, as the caller may not see it: a group's members (how many settings.members leaves out), its reserve, block and release (how many patterns or names each holds, for a caller who is not the group's admin: 0, none set or none left out), a proxy's upstream, a mirror's source (whether left out, for a caller who may not write it).", "properties": {"members": integer(), "reserve": integer(), "block": integer(), "release": integer(), "upstream": boolean(), "source": boolean()}}),
+                        json!({"type": "object", "description": "What settings leave out, as the caller may not see it: a group's members (how many settings.members leaves out), its reserve, block and release (how many patterns or names each holds, for a caller who is not the group's admin: 0, none set or none left out), a proxy's upstream, a mirror's source (whether left out, for a caller who may not write it), a hosted deb repository's deps_from (how many entries settings.deps_from leaves out: those of repositories the caller may not read).", "properties": {"members": integer(), "reserve": integer(), "block": integer(), "release": integer(), "upstream": boolean(), "source": boolean(), "deps_from": integer()}}),
                     ),
                 ],
                 &[
@@ -408,7 +408,9 @@ fn schemas() -> Value {
                     ),
                     (
                         "checks",
-                        any("What the checks of its tree found; there only once they ran."),
+                        any(
+                            "What the checks of its tree found (in the versions list, a version and the lineage); there only once they ran. Of a deb dependency check (deps), the deps_from dists and notes of repositories the caller may not read are left out and counted (hidden), and a dist checked with one leaves out its unmet needs (withheld).",
+                        ),
                     ),
                 ],
                 &[

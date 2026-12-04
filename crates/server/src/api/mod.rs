@@ -29,7 +29,7 @@ pub(crate) mod storages;
 pub mod teams;
 pub(crate) mod trust;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +41,7 @@ use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use pkgpod_engine::tree::Entry;
-use pkgpod_engine::{Kind, Leave, NewRepo, Outcome, Plan, RepoInfo, Trust, Upload};
+use pkgpod_engine::{Actor, Kind, Leave, NewRepo, Outcome, Plan, RepoInfo, Trust, Upload};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -374,13 +374,14 @@ pub fn outcome_json(o: &Outcome) -> Value {
 }
 
 /// What [`shown_settings`] left out: how many members, whether an
-/// upstream or a source, and a group's settings of names, each with how
-/// many patterns or names it holds.
+/// upstream or a source, a group's settings of names, each with how
+/// many patterns or names it holds, and how many `deps_from` entries.
 #[derive(Default)]
 struct Hidden {
     members: usize,
     address: bool,
     rules: Vec<(&'static str, usize)>,
+    deps_from: usize,
 }
 
 /// Settings `s` of repository `r`, all of them or a change to them, as
@@ -390,13 +391,25 @@ struct Hidden {
 /// group's reserve, block and release only for its admins
 /// ([`crate::serving::group::sees_name_rules`]); a proxy's upstream and
 /// a mirror's source only for who sees them
-/// ([`crate::serving::sees_upstream`]). A repository's settings and the
-/// audit rows of a change to them are shown alike.
+/// ([`crate::serving::sees_upstream`]); a deb repository's `deps_from`,
+/// the entries of repositories the caller may read
+/// ([`reads_repo`]). A repository's settings and the audit rows of a
+/// change to them are shown alike.
 fn shown_settings(app: &App, c: &Caller, r: &RepoInfo, s: &mut Value) -> Hidden {
     let mut h = Hidden::default();
     let Some(s) = s.as_object_mut() else {
         return h;
     };
+    if let Some(from) = s.get("deps_from").map(setting_items) {
+        let shown: Vec<&String> = from
+            .iter()
+            .filter(|e| reads_repo(app, c, deps_repo(e)))
+            .collect();
+        h.deps_from = from.len() - shown.len();
+        if h.deps_from > 0 {
+            s.insert("deps_from".into(), json!(shown));
+        }
+    }
     let names: Option<Vec<String>> = match s.get("members") {
         Some(Value::Array(a)) => Some(a.iter().filter_map(Value::as_str).map(Into::into).collect()),
         Some(Value::String(t)) => Some(
@@ -473,6 +486,9 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
             v["address_trusted"] = json!(app.engine.addr_trusted(r.id).unwrap_or(false));
         }
     }
+    if r.format == "deb" && r.kind == Kind::Hosted {
+        v["hidden"]["deps_from"] = json!(h.deps_from);
+    }
     v
 }
 
@@ -515,7 +531,7 @@ fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
     };
     let besides = &d[sent.byte_offset()..];
     let h = shown_settings(app, c, r, &mut s);
-    if h.members == 0 && !h.address && h.rules.is_empty() {
+    if h.members == 0 && !h.address && h.rules.is_empty() && h.deps_from == 0 {
         return d.to_string();
     }
     let mut out = s.to_string();
@@ -532,6 +548,11 @@ fn settings_detail(app: &App, c: &Caller, r: &RepoInfo, d: &str) -> String {
     }
     if h.address {
         out.push_str("; where it fetches from not shown");
+    }
+    match h.deps_from {
+        0 => {}
+        1 => out.push_str("; 1 deps_from repository not shown"),
+        n => out.push_str(&format!("; {n} deps_from repositories not shown")),
     }
     out.push_str(besides);
     out
@@ -552,13 +573,69 @@ pub(crate) fn shown_version(app: &App, c: &Caller, v: &mut pkgpod_engine::Versio
 }
 
 /// Version `v` in JSON, with what its checks found (`checks`, read
-/// apart from it: [`pkgpod_engine::Engine::checks`]) where they ran.
-pub(crate) fn version_json(v: &pkgpod_engine::Version, checks: Option<&Value>) -> Value {
+/// apart from it: [`pkgpod_engine::Engine::checks`]) where they ran, as
+/// caller `c` is shown them ([`shown_checks`]).
+pub(crate) fn version_json(
+    app: &App,
+    c: &Caller,
+    v: &pkgpod_engine::Version,
+    checks: Option<&Value>,
+) -> Value {
     let mut j = json!(v);
     if let Some(found) = checks {
-        j["checks"] = found.clone();
+        j["checks"] = shown_checks(app, c, found.clone());
     }
     j
+}
+
+/// What a version's checks found, as caller `c` is shown it: of a deb
+/// repository's dependency check (`deps`), the dists of `deps_from`
+/// read (`from`, and each dist's) and the notes of those of
+/// repositories it may read ([`reads_repo`]), how many others there
+/// are (`hidden`); a dist checked with one it may not read does not say
+/// what that one met: its unmet needs are left out (`withheld`).
+fn shown_checks(app: &App, c: &Caller, mut checks: Value) -> Value {
+    let Some(deps) = checks.get_mut("deps").and_then(Value::as_object_mut) else {
+        return checks;
+    };
+    let mut seen: BTreeMap<String, bool> = BTreeMap::new();
+    let mut reads = |entry: &str| -> bool {
+        let name = deps_repo(entry);
+        *seen
+            .entry(name.to_string())
+            .or_insert_with(|| reads_repo(app, c, name))
+    };
+    if let Some(Value::Array(a)) = deps.get_mut("from") {
+        a.retain(|e| e.as_str().is_some_and(&mut reads));
+    }
+    if let Some(Value::Array(a)) = deps.get_mut("notes") {
+        a.retain(|n| {
+            let entry = n
+                .as_str()
+                .and_then(|n| n.strip_prefix("deps_from "))
+                .and_then(|n| n.split_once(": "));
+            entry.is_none_or(|(e, _)| reads(e))
+        });
+    }
+    if let Some(Value::Object(dists)) = deps.get_mut("dists") {
+        for f in dists.values_mut().filter_map(Value::as_object_mut) {
+            let Some(Value::Array(from)) = f.get_mut("from") else {
+                continue;
+            };
+            let n = from.len();
+            from.retain(|e| e.as_str().is_some_and(&mut reads));
+            if from.len() < n {
+                f.insert("missing".into(), json!([]));
+                f.remove("unmet");
+                f.insert("withheld".into(), json!(true));
+            }
+        }
+    }
+    let hidden = seen.values().filter(|r| !**r).count();
+    if hidden > 0 {
+        deps.insert("hidden".into(), json!(hidden));
+    }
+    checks
 }
 
 /// Where a version came from, as caller `c` is shown it: a promote's
@@ -1242,6 +1319,51 @@ pub(crate) async fn repo_patch(
     .await
 }
 
+/// The items of a list setting as given: a list, or text the engine
+/// splits; none of anything else.
+fn setting_items(v: &Value) -> Vec<String> {
+    match v {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).map(Into::into).collect(),
+        Value::String(t) => pkgpod_engine::settings::list_items(t)
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The repository a `deps_from` entry (`repo` or `repo/dist`) names.
+fn deps_repo(entry: &str) -> &str {
+    entry.split('/').next().unwrap_or(entry)
+}
+
+/// Whether caller `c` may read repository `name`: a server admin any
+/// name (one gone too), another one that is there and that it has a
+/// role on.
+pub(crate) fn reads_repo(app: &App, c: &Caller, name: &str) -> bool {
+    c.is_admin()
+        || app
+            .engine
+            .repo(name)
+            .is_ok_and(|r| crate::serving::role(app, c, &r).is_some())
+}
+
+/// Of the repositories repository `repo`'s `deps_from` names (a deb
+/// hosted one's), those caller `c` may read: what the checks of a
+/// change it makes read ([`Actor::reading`]). Any other, one named
+/// after this was read included, is to them as if it were not there.
+pub(crate) fn deps_reads(app: &App, c: &Caller, repo: &str) -> BTreeSet<String> {
+    let Ok(r) = app.engine.repo(repo) else {
+        return BTreeSet::new();
+    };
+    r.setting_list("deps_from")
+        .iter()
+        .map(|e| deps_repo(e))
+        .filter(|n| reads_repo(app, c, n))
+        .map(String::from)
+        .collect()
+}
+
 /// Checks the dists a deb repository's settings `next` take
 /// dependencies from (`deps_from`), those not among `had` (the console
 /// sends every field back): each of a deb repository, hosted or a
@@ -1298,7 +1420,7 @@ pub(crate) fn patch_held(
     // A member's admin may take it out of a group whose admin it is
     // not (group::leaving); any other change by one who is not the
     // repository's admin is refused as it was.
-    let (r0, req, left) = match app.repo_for(c, repo, Role::Admin) {
+    let (r0, mut req, left) = match app.repo_for(c, repo, Role::Admin) {
         Ok(r) => (r, req, false),
         Err(e) => {
             let (g, settings) =
@@ -1382,6 +1504,22 @@ pub(crate) fn patch_held(
     app.check_urls(repo, &req.settings)?;
     // The settings as they would be, their addresses parsed as they
     // would be kept: what is checked is what is used.
+    // deps_from entries `c` may not read are not shown to it (the
+    // console sends the ones shown back): they stay as they are.
+    if let Some(sent) = req.settings.get("deps_from") {
+        let sent = setting_items(sent);
+        let had = r0.setting_list("deps_from");
+        let unseen = |e: &String| !reads_repo(app, c, deps_repo(e));
+        if had.iter().any(unseen) {
+            let mut list: Vec<String> = had
+                .iter()
+                .filter(|e| unseen(e) || sent.contains(e))
+                .cloned()
+                .collect();
+            list.extend(sent.into_iter().filter(|e| !had.contains(e)));
+            req.settings["deps_from"] = json!(list);
+        }
+    }
     let merged = pkgpod_engine::settings::merge(&r0.settings, &req.settings);
     let (next, addrs) = app.engine.read_settings(&r0.format, r0.kind, &merged)?;
     if r0.format == "deb" {
@@ -1524,7 +1662,7 @@ pub(crate) async fn versions(
             .into_iter()
             .map(|mut v| {
                 shown_version(app, &c, &mut v);
-                version_json(&v, checks.get(&v.seq))
+                version_json(app, &c, &v, checks.get(&v.seq))
             })
             .collect();
         Ok(Json(json!(list)))
@@ -1542,7 +1680,7 @@ pub(crate) async fn version(
         let mut v = app.engine.resolve(&repo, &seq)?;
         let checks = app.engine.checks(&repo, Some(v.seq))?;
         shown_version(app, &c, &mut v);
-        Ok(Json(version_json(&v, checks.get(&v.seq))))
+        Ok(Json(version_json(app, &c, &v, checks.get(&v.seq))))
     })
     .await
 }
@@ -1840,7 +1978,9 @@ pub(crate) async fn op(
     blocking(&app, move |app| {
         let _held = app.hold_names();
         let (_, fence) = app.repo_to_write(&c, &repo)?;
-        let (plan, _) = app.engine.op(&repo, &op, &params, c.name(), false)?;
+        let reads = deps_reads(app, &c, &repo);
+        let by = Actor::reading(c.name(), &reads);
+        let (plan, _) = app.engine.op(&repo, &op, &params, by, false)?;
         fenced(fence.as_ref(), &plan)?;
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
     })
@@ -1873,7 +2013,9 @@ pub(crate) async fn remove(
     blocking(&app, move |app| {
         let _held = app.hold_names();
         let (_, fence) = app.repo_to_write(&c, &repo)?;
-        let plan = app.engine.plan_remove(&repo, &req.paths, c.name())?;
+        let reads = deps_reads(app, &c, &repo);
+        let by = Actor::reading(c.name(), &reads);
+        let plan = app.engine.plan_remove(&repo, &req.paths, by)?;
         fenced(fence.as_ref(), &plan)?;
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
     })
@@ -1892,7 +2034,8 @@ pub(crate) async fn cleanup(
         let _ = app.stats.flush(app);
         let _held = app.hold_names();
         let r = app.repo_for(&c, &repo, Role::Write)?;
-        let p = crate::jobs::cleanup::propose(app, &r, c.name())?;
+        let reads = deps_reads(app, &c, &repo);
+        let p = crate::jobs::cleanup::propose(app, &r, Actor::reading(c.name(), &reads))?;
         let extra = p.json();
         let mut v = app.plan_reply(&c, p.plan, q.yes())?;
         v["removals"] = extra["removals"].clone();
@@ -1928,7 +2071,9 @@ pub(crate) async fn rollback(
         let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
         let v = app.engine.resolve(&repo, &req.version)?;
-        let plan = app.engine.plan_rollback(&repo, v.seq, c.name())?;
+        let reads = deps_reads(app, &c, &repo);
+        let by = Actor::reading(c.name(), &reads);
+        let plan = app.engine.plan_rollback(&repo, v.seq, by)?;
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
     })
     .await
@@ -1959,11 +2104,13 @@ pub(crate) async fn promote(
         let _held = app.hold_names();
         app.repo_for(&c, &repo, Role::Write)?;
         let src = app.repo_for(&c, &req.from, Role::Read)?;
+        let reads = deps_reads(app, &c, &repo);
+        let by = Actor::reading(c.name(), &reads);
         if src.kind == Kind::Mirror {
             let pick = req.pick.ok_or_else(|| {
                 Error::Invalid("from a mirror: name its dist and the packages".into())
             })?;
-            let plan = crate::jobs::promote::plan(app, &src, &repo, &pick, c.name())?;
+            let plan = crate::jobs::promote::plan(app, &src, &repo, &pick, by)?;
             return Ok(Json(app.plan_reply(&c, plan, q.yes())?));
         }
         if req.paths.is_empty() {
@@ -1975,7 +2122,7 @@ pub(crate) async fn promote(
         };
         let plan = app
             .engine
-            .plan_promote(&req.from, seq, &req.paths, &repo, c.name())?;
+            .plan_promote(&req.from, seq, &req.paths, &repo, by)?;
         Ok(Json(app.plan_reply(&c, plan, q.yes())?))
     })
     .await

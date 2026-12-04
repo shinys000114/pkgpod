@@ -100,6 +100,8 @@ pub(crate) async fn hotfix(
     let reply = blocking(&app, move |app| {
         let _held = app.hold_names();
         let (r, fence) = app.repo_to_write(&c, &repo)?;
+        let reads = super::deps_reads(app, &c, &repo);
+        let by = pkgpod_engine::Actor::reading(c.name(), &reads);
         let with_deps = yes(&q.with_deps);
         if with_deps && r.format != "deb" {
             return Err(Error::Invalid(format!(
@@ -121,10 +123,10 @@ pub(crate) async fn hotfix(
                     false => None,
                 };
                 app.engine
-                    .plan_hotfix(&repo, &q.on, &q.label, &q.note, c.name(), |cx, e| {
+                    .plan_hotfix(&repo, &q.on, &q.label, &q.note, by, |cx, e| {
                         let said = f.ingest_batch(cx, &files, &params, e)?;
                         match &pull {
-                            Some((src, v)) => Ok(said + &pull_deps(app, &r, e, src, v)?),
+                            Some((src, v)) => Ok(said + &pull_deps(app, &r, e, src, v, &reads)?),
                             None => Ok(said),
                         }
                     })?
@@ -149,14 +151,14 @@ pub(crate) async fn hotfix(
                         .ok_or_else(|| Error::Invalid(format!("{} has no versions", src.name)))?,
                 };
                 app.engine
-                    .plan_hotfix(&repo, &q.on, &q.label, &q.note, c.name(), |_, e| {
+                    .plan_hotfix(&repo, &q.on, &q.label, &q.note, by, |_, e| {
                         let said =
                             app.engine
                                 .copy_paths(e, &from.from, Some(v.seq), &from.paths, &r)?;
                         if !with_deps {
                             return Ok(said);
                         }
-                        let deps = pull_deps(app, &r, e, &src, &v)?;
+                        let deps = pull_deps(app, &r, e, &src, &v, &reads)?;
                         // Before a promote's source, which the summary
                         // keeps last.
                         Ok(match pkgpod_engine::promoted_from(&said) {
@@ -183,13 +185,17 @@ const PULL_ROUNDS: usize = 8;
 /// Pulls into `e`, a hotfix of deb repository `r`, from version `v` of
 /// `src` the packages that meet what the dists of `e` leave unmet (in
 /// the dist of the same name there: the newest that meets each), and
-/// again for what those need; what it pulled, said.
+/// again for what those need; what it pulled, said. What `r`'s
+/// `deps_from` meets is not pulled, of the repositories `reads` names
+/// alone (those its caller may read: what it pulls says nothing of
+/// another).
 fn pull_deps(
     app: &App,
     r: &RepoInfo,
     e: &mut Edit,
     src: &RepoInfo,
     v: &Version,
+    reads: &std::collections::BTreeSet<String>,
 ) -> pkgpod_engine::Result<String> {
     use pkgpod_deb::deps::{best, tree_pkgs, unmet_in};
     let leaves = app.engine.objects().walk(&v.root, "dists")?;
@@ -201,7 +207,7 @@ fn pull_deps(
     let mut pulled = Vec::new();
     for _ in 0..PULL_ROUNDS {
         let mut picked: Vec<(String, Entry)> = Vec::new();
-        for (d, m) in unmet_in(&app.engine, r, e)? {
+        for (d, m) in unmet_in(&app.engine, r, e, Some(reads))? {
             let Some(((path, entry), p)) = by_dist.get(&d).and_then(|c| best(c, &m.needs, &m.arch))
             else {
                 continue;

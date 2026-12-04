@@ -107,7 +107,7 @@ pub fn supported(app: &App, r: &RepoInfo) -> bool {
 /// (one a build) beyond the newest `keep_last`, or in for longer than
 /// `older_days`, go; the newest and any a link points at stay (a link in
 /// a build that goes keeps nothing).
-fn propose_files(app: &App, r: &RepoInfo, actor: &str) -> Result<Proposal> {
+fn propose_files(app: &App, r: &RepoInfo, actor: pkgpod_engine::Actor<'_>) -> Result<Proposal> {
     let dirs: Vec<String> = r
         .setting_list("cleanup_dirs")
         .into_iter()
@@ -233,8 +233,14 @@ fn propose_files(app: &App, r: &RepoInfo, actor: &str) -> Result<Proposal> {
     })
 }
 
-/// Works out what the rules remove now, as a plan.
-pub fn propose(app: &App, r: &RepoInfo, actor: &str) -> Result<Proposal> {
+/// Works out what the rules remove now, as a plan, by `actor` (its
+/// checks read what it may read).
+pub fn propose<'a>(
+    app: &App,
+    r: &RepoInfo,
+    actor: impl Into<pkgpod_engine::Actor<'a>>,
+) -> Result<Proposal> {
+    let actor = actor.into();
     if r.format == "files" && r.kind.versioned() {
         return propose_files(app, r, actor);
     }

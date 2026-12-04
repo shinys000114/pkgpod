@@ -51,10 +51,11 @@
     </div>
     {% if let Some(x) = d.deps %}
     <div class="deps{% if x.ok %} ok{% else %} bad{% endif %}">
-      {% if x.ok %}<span class="pill ok">deps ok</span>{% else %}<span class="pill bad">{{ x.missing.len() + x.more }} unmet</span>{% endif %}
+      {% if x.ok %}<span class="pill ok">deps ok</span>{% else if x.missing.is_empty() %}<span class="pill">deps not shown</span>{% else %}<span class="pill bad">{{ x.missing.len() + x.more }} unmet</span>{% endif %}
       <div>
         <p>{% if x.ok %}Every Depends and Pre-Depends of the {{ x.packages }} packages in {{ x.dists }} is met by {{ x.dists }}{% if !x.from.is_empty() %} or {{ x.from }}{% endif %}.{% else %}Needs of the packages in {{ x.dists }} that neither {{ x.dists }}{% if !x.from.is_empty() %} nor {{ x.from }}{% endif %} meets:{% endif %} <span class="muted small">Checked when this version was made.</span></p>
         {% if !x.missing.is_empty() %}<ul class="missing">{% for m in x.missing %}<li class="mono-wrap">{{ m }}</li>{% endfor %}</ul>{% if x.more > 0 %}<p class="muted small">… and {{ x.more }} more</p>{% endif %}{% endif %}
+        {% if !x.withheld.is_empty() %}<p class="muted small">What is unmet in {{ x.withheld }} is not shown: it was checked with a deps_from repository you may not read.</p>{% endif %}
         {% for n in x.notes %}<p class="muted small">{{ n }}</p>{% endfor %}
       </div>
     </div>

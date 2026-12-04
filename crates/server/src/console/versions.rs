@@ -188,6 +188,9 @@ pub struct Deps {
     pub from: String,
     pub missing: Vec<String>,
     pub more: usize,
+    /// The dists whose unmet needs are not shown: checked with a
+    /// `deps_from` repository the viewer may not read.
+    pub withheld: String,
     /// What could not be read, to who may write here.
     pub notes: Vec<String>,
 }
@@ -470,7 +473,7 @@ fn detail_of(
         stamp_note,
         apt: r.format == "deb",
         changes,
-        deps: deps_of(app, c, role, &x["checks"]),
+        deps: deps_of(role, &x["checks"]),
         others: list
             .iter()
             .filter_map(|y| y["seq"].as_i64())
@@ -573,17 +576,21 @@ fn changes_between(app: &App, name: &str, a: i64, b: i64) -> Result<Changes> {
     })
 }
 
-/// What a version's dependency check found (`checks.deps`), as caller
-/// `c` of role `role` is shown it: the `deps_from` repositories it may
-/// read, what could not be read to who may write here. None where no
-/// check ran.
-fn deps_of(app: &App, c: &Caller, role: Option<Role>, checks: &Value) -> Option<Deps> {
+/// What a version's dependency check found (`checks.deps`, as the API
+/// shows it to caller `c`: [`api::version_json`]), to a viewer of role
+/// `role`: the `deps_from` repositories it may read, what could not be
+/// read to who may write here. None where no check ran.
+fn deps_of(role: Option<Role>, checks: &Value) -> Option<Deps> {
     let deps = checks.get("deps")?;
     let dists = deps["dists"].as_object()?;
     let mut missing = Vec::new();
+    let mut withheld = Vec::new();
     let (mut packages, mut unmet) = (0, 0);
     for (d, f) in dists {
         packages += f["packages"].as_u64().unwrap_or(0);
+        if f["withheld"] == true {
+            withheld.push(d.clone());
+        }
         // The first kept of each dist, and how many there are.
         let kept = f["missing"].as_array().map_or(0, Vec::len);
         unmet += f["unmet"].as_u64().map_or(kept, |n| n as usize);
@@ -597,15 +604,8 @@ fn deps_of(app: &App, c: &Caller, role: Option<Role>, checks: &Value) -> Option<
             ));
         }
     }
-    let reads = |entry: &str| {
-        let name = entry.split('/').next().unwrap_or(entry);
-        app.engine
-            .repo(name)
-            .is_ok_and(|r| crate::serving::role(app, c, &r).is_some())
-    };
-    let from = strs(&deps["from"]);
-    let mut shown: Vec<String> = from.iter().filter(|f| reads(f)).cloned().collect();
-    match from.len() - shown.len() {
+    let mut shown = strs(&deps["from"]);
+    match deps["hidden"].as_u64().unwrap_or(0) {
         0 => {}
         1 => shown.push("a repository not shown".into()),
         n => shown.push(format!("{n} repositories not shown")),
@@ -613,7 +613,8 @@ fn deps_of(app: &App, c: &Caller, role: Option<Role>, checks: &Value) -> Option<
     missing.truncate(SHOWN_MISSING);
     let more = unmet.saturating_sub(missing.len());
     Some(Deps {
-        ok: unmet == 0,
+        ok: unmet == 0 && withheld.is_empty(),
+        withheld: withheld.join(", "),
         packages,
         dists: dists.keys().cloned().collect::<Vec<_>>().join(", "),
         from: shown.join(", "),

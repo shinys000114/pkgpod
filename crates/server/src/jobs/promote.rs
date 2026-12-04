@@ -44,8 +44,16 @@ struct Selector {
     text: String,
 }
 
-/// The plan that takes `pick` from the mirror `from` into `to`.
-pub fn plan(app: &App, from: &RepoInfo, to: &str, pick: &MirrorPick, actor: &str) -> Result<Plan> {
+/// The plan that takes `pick` from the mirror `from` into `to`, by
+/// `actor` (its checks read what it may read).
+pub fn plan<'a>(
+    app: &App,
+    from: &RepoInfo,
+    to: &str,
+    pick: &MirrorPick,
+    actor: impl Into<pkgpod_engine::Actor<'a>>,
+) -> Result<Plan> {
+    let actor = actor.into();
     let dst = app.engine.repo(to)?;
     if from.format != "deb" || dst.format != "deb" || !dst.kind.versioned() {
         return Err(Error::Invalid(format!(

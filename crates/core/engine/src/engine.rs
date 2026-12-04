@@ -2,7 +2,7 @@
 
 //! Repositories, versions and labels.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -122,6 +122,41 @@ impl Version {
     /// The tree served to clients.
     pub fn served(&self) -> Digest {
         self.view.unwrap_or(self.root)
+    }
+}
+
+/// Who makes a change: the name its version keeps, and which of the
+/// repositories its checks read ([`Format::check`]: a deb repository's
+/// `deps_from`) it may read. A name alone (`&str`) reads every one: the
+/// server's own changes, a job's. A request's names those its caller
+/// may read: one it may not is to its change's checks as if it were not
+/// there, so that what they tell it says nothing of that one.
+#[derive(Debug, Clone, Copy)]
+pub struct Actor<'a> {
+    pub name: &'a str,
+    /// The repositories (by name) it may read; none: every one.
+    pub reads: Option<&'a BTreeSet<String>>,
+}
+
+impl<'a> Actor<'a> {
+    /// `name`, which may read repositories `reads` and no others.
+    pub fn reading(name: &'a str, reads: &'a BTreeSet<String>) -> Actor<'a> {
+        Actor {
+            name,
+            reads: Some(reads),
+        }
+    }
+}
+
+impl<'a> From<&'a str> for Actor<'a> {
+    fn from(name: &'a str) -> Actor<'a> {
+        Actor { name, reads: None }
+    }
+}
+
+impl<'a> From<&'a String> for Actor<'a> {
+    fn from(name: &'a String) -> Actor<'a> {
+        Actor::from(name.as_str())
     }
 }
 
@@ -1416,12 +1451,13 @@ impl Engine {
 
     /// Computes a change without applying it. `f` edits the current tree
     /// and returns a summary.
-    pub fn preview(
+    pub fn preview<'a>(
         &self,
         name: &str,
-        actor: &str,
+        actor: impl Into<Actor<'a>>,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
     ) -> Result<Plan> {
+        let actor = actor.into();
         self.preview_of(&self.repo(name)?, actor, f)
     }
 
@@ -1429,7 +1465,7 @@ impl Engine {
     fn preview_of(
         &self,
         r: &RepoInfo,
-        actor: &str,
+        actor: Actor<'_>,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
     ) -> Result<Plan> {
         if !r.kind.versioned() {
@@ -1451,7 +1487,7 @@ impl Engine {
         &self,
         r: &RepoInfo,
         on: Option<Version>,
-        actor: &str,
+        actor: Actor<'_>,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
         detach: Option<Detach>,
     ) -> Result<Plan> {
@@ -1463,7 +1499,7 @@ impl Engine {
             &Cx {
                 repo: r,
                 store: &store,
-                actor,
+                actor: actor.name,
             },
             &mut edit,
         )?;
@@ -1493,7 +1529,7 @@ impl Engine {
             (root, base_checks.as_ref()),
             new,
             &changes,
-            &origin,
+            (&origin, actor),
             &mut warnings,
         )?;
         Ok(Plan {
@@ -1538,15 +1574,16 @@ impl Engine {
     /// name it has not, a note where `label_note_required`, not on
     /// `label_path` after its first (that names another label's
     /// version).
-    pub fn plan_hotfix(
+    pub fn plan_hotfix<'a>(
         &self,
         name: &str,
         on: &str,
         label: &str,
         note: &str,
-        actor: &str,
+        actor: impl Into<Actor<'a>>,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
     ) -> Result<Plan> {
+        let actor = actor.into();
         let r = self.repo(name)?;
         if !r.kind.versioned() {
             return Err(Error::Invalid(format!(
@@ -1600,17 +1637,18 @@ impl Engine {
 
     /// What the checks of repository `r`'s format find of `new`, the
     /// tree a change from `base` (its tree, and what its checks found)
-    /// makes, `changes`: kept with the version it makes. The problems it
-    /// adds are added to `warnings`; where its settings say they refuse
-    /// it, a conflict, unless it is an import (`origin`), whose version
-    /// keeps what was found. Nothing where it changes nothing.
+    /// makes, `changes`, as `by` may read the repositories they read:
+    /// kept with the version it makes. The problems it adds are added
+    /// to `warnings`; where its settings say they refuse it, a conflict,
+    /// unless it is an import (`origin`), whose version keeps what was
+    /// found. Nothing where it changes nothing.
     fn checked(
         &self,
         r: &RepoInfo,
         base: (Digest, Option<&Value>),
         new: Digest,
         changes: &[Change],
-        origin: &Origin,
+        (origin, by): (&Origin, Actor<'_>),
         warnings: &mut Vec<String>,
     ) -> Result<Option<Value>> {
         if changes.is_empty() {
@@ -1624,6 +1662,7 @@ impl Engine {
             base_checks: base.1,
             root: new,
             changes,
+            reads: by.reads,
         };
         let Some(c) = f.check(&cx)? else {
             return Ok(None);
@@ -1695,12 +1734,13 @@ impl Engine {
     /// it (a request, before it read an upload's body): once that one is
     /// deleted, the change is refused ([`Error::Deleted`]), and lands in
     /// no other made again under its name meanwhile.
-    pub fn change(
+    pub fn change<'a>(
         &self,
         r: &RepoInfo,
-        actor: &str,
+        actor: impl Into<Actor<'a>>,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
     ) -> Result<Outcome> {
+        let actor = actor.into();
         self.change_via(r, actor, None, None, f)
     }
 
@@ -1710,14 +1750,15 @@ impl Engine {
     /// name the group has from another member. The version it makes
     /// keeps `provenance`, where a deploy came from
     /// ([`Version::provenance`]).
-    pub fn change_via(
+    pub fn change_via<'a>(
         &self,
         r: &RepoInfo,
-        actor: &str,
+        actor: impl Into<Actor<'a>>,
         via: Option<&group::Via>,
         provenance: Option<&Value>,
         f: impl FnOnce(&Cx, &mut Edit) -> Result<String>,
     ) -> Result<Outcome> {
+        let actor = actor.into();
         if !r.kind.versioned() {
             return Err(Error::Invalid(format!(
                 "{} is a {}: it cannot be changed",
@@ -1734,7 +1775,7 @@ impl Engine {
         let r = &self.still(r)?;
         let p = self.preview_of(r, actor, f)?;
         let v = self.commit_locked(
-            r, p.base, p.root, &p.summary, actor, false, via, provenance, &p.made, None,
+            r, p.base, p.root, &p.summary, actor.name, false, via, provenance, &p.made, None,
         )?;
         drop(g);
         if v.is_some() {
@@ -1750,14 +1791,15 @@ impl Engine {
     }
 
     /// Plans (or, with `apply`, applies) a format operation.
-    pub fn op(
+    pub fn op<'a>(
         &self,
         name: &str,
         op: &str,
         params: &Value,
-        actor: &str,
+        actor: impl Into<Actor<'a>>,
         apply: bool,
     ) -> Result<(Plan, Option<Outcome>)> {
+        let actor = actor.into();
         let r = self.repo(name)?;
         let f = self.format(&r.format)?.clone();
         if let Some(spec) = f.ops().into_iter().find(|o| o.name == op) {
@@ -1787,13 +1829,14 @@ impl Engine {
 
     /// Takes in a file already in the store of repository `r`, as its
     /// caller found it (see [`Engine::change`]).
-    pub fn upload(
+    pub fn upload<'a>(
         &self,
         r: &RepoInfo,
         up: &Upload,
         params: &Value,
-        actor: &str,
+        actor: impl Into<Actor<'a>>,
     ) -> Result<Outcome> {
+        let actor = actor.into();
         let f = self.format(&r.format)?.clone();
         self.change(r, actor, |cx, e| {
             e.set_origin(Origin::Upload);
@@ -1823,7 +1866,13 @@ impl Engine {
     }
 
     /// Plans removing paths (whole subtrees for directories).
-    pub fn plan_remove(&self, name: &str, paths: &[String], actor: &str) -> Result<Plan> {
+    pub fn plan_remove<'a>(
+        &self,
+        name: &str,
+        paths: &[String],
+        actor: impl Into<Actor<'a>>,
+    ) -> Result<Plan> {
+        let actor = actor.into();
         self.preview(name, actor, |_, e| {
             let mut n = 0;
             for p in paths {
@@ -1838,7 +1887,13 @@ impl Engine {
     }
 
     /// Plans going back to version `seq`: a new version with its state.
-    pub fn plan_rollback(&self, name: &str, seq: i64, actor: &str) -> Result<Plan> {
+    pub fn plan_rollback<'a>(
+        &self,
+        name: &str,
+        seq: i64,
+        actor: impl Into<Actor<'a>>,
+    ) -> Result<Plan> {
+        let actor = actor.into();
         let v = self.version(name, seq)?;
         self.preview(name, actor, |_, e| {
             e.set_origin(Origin::Rollback { version: seq });
@@ -1894,14 +1949,15 @@ impl Engine {
 
     /// Plans copying `paths` of `from` (at version `seq`, or its current
     /// one) into `to` at the same paths ([`Engine::copy_paths`]).
-    pub fn plan_promote(
+    pub fn plan_promote<'a>(
         &self,
         from: &str,
         seq: Option<i64>,
         paths: &[String],
         to: &str,
-        actor: &str,
+        actor: impl Into<Actor<'a>>,
     ) -> Result<Plan> {
+        let actor = actor.into();
         let dst = self.repo(to)?;
         self.preview(to, actor, |_, e| self.copy_paths(e, from, seq, paths, &dst))
     }

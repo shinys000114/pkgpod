@@ -216,6 +216,18 @@ pub struct CheckCx<'a> {
     /// The state tree the change makes, and its changes from `base`.
     pub root: Digest,
     pub changes: &'a [Change],
+    /// Of the repositories the checks read, those who makes the change
+    /// may read ([`crate::Actor::reads`]); none: every one. One it may
+    /// not read is as if it were not there: what the checks tell of the
+    /// change must say nothing of it.
+    pub reads: Option<&'a std::collections::BTreeSet<String>>,
+}
+
+impl CheckCx<'_> {
+    /// Whether who makes the change may read repository `name`.
+    pub fn reads(&self, name: &str) -> bool {
+        self.reads.is_none_or(|r| r.contains(name))
+    }
 }
 
 /// What a format's checks found of the tree a change makes

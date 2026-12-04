@@ -53,7 +53,7 @@ pub(crate) async fn lineage(
             .map(|mut v| {
                 shown_version(app, &c, &mut v);
                 let chain = chain(app, &c, &repo, &v);
-                let mut j = version_json(&v, checks.get(&v.seq));
+                let mut j = version_json(app, &c, &v, checks.get(&v.seq));
                 j["current"] = json!(Some(v.seq) == current);
                 j["chain"] = json!(chain);
                 j

@@ -24,7 +24,7 @@ mod seen;
 mod storage;
 
 pub use engine::{
-    CatalogRow, Engine, Ensure, Found, NewRepo, Origin, Outcome, PackageChange, Plan, Trust,
+    Actor, CatalogRow, Engine, Ensure, Found, NewRepo, Origin, Outcome, PackageChange, Plan, Trust,
     Version,
 };
 pub use engine::{Label, LabelKind, LabelSet};
