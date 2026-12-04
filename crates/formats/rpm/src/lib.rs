@@ -858,7 +858,11 @@ impl Format for Rpm {
             }
             view.put(&format!("{group}/_inputs"), Entry::Value { value: inputs })?;
         }
-        if sign && let Ok(k) = cx.signer.public_key(cx.key()) {
+        // Every key that signs now: during a rotation of the key both, so
+        // a client that imports it then takes the next key's signature
+        // once it signs alone (repomd.xml is signed by the first only:
+        // rpm's own parser takes one signature).
+        if sign && let Ok(k) = cx.signer.public_keys(cx.key()) {
             let (d, n) = cx.store.put_bytes(&k)?;
             view.put("key.asc", Entry::blob(d, n, Value::Null))?;
         }

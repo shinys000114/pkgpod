@@ -34,7 +34,11 @@ Besides the [common ones](README.md#common-settings):
 | `architectures` | Architectures | x86_64, aarch64 | Architectures that get a database in every repository (`any` packages are in each). |
 
 The keys are the server's OpenPGP keys (`pkgpod key`, see
-[Signing keys](deb.md#signing-keys)): signing needs one.
+[Signing keys](deb.md#signing-keys)): signing needs one. While the key
+is rotated to another, `key.asc` holds both keys and what is signed
+stays signed by the old one until the end: clients add and sign
+`key.asc` again meanwhile, every key in it (as below; see [Rotating a
+key](deb.md#rotating-a-key)).
 
 ## Creating a repository
 
@@ -111,7 +115,7 @@ As the How to use tab gives them:
 ```sh
 curl -fsSL https://token:<token>@pkg.example.org/archrepo/key.asc -o /tmp/pkgpod.asc
 sudo pacman-key --add /tmp/pkgpod.asc
-sudo pacman-key --lsign-key "$(gpg --show-keys --with-colons /tmp/pkgpod.asc | awk -F: '/^fpr/{print $10; exit}')"
+sudo pacman-key --lsign-key $(gpg --show-keys --with-colons /tmp/pkgpod.asc | awk -F: '/^pub/{p=1} /^fpr/ && p {print $10; p=0}')
 ```
 
 `/etc/pacman.conf`:

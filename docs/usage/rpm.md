@@ -42,7 +42,10 @@ Besides the [common ones](README.md#common-settings):
 | `sign` | Sign | true | Sign each group's repomd.xml (repomd.xml.asc), for dnf's `repo_gpgcheck`. |
 
 The keys are the server's OpenPGP keys (`pkgpod key`, see
-[Signing keys](deb.md#signing-keys)): signing needs one.
+[Signing keys](deb.md#signing-keys)): signing needs one. While the key
+is rotated to another, `key.asc` holds both keys and repomd.xml stays
+signed by the old one until the end: clients import `key.asc` again
+meanwhile (see [Rotating a key](deb.md#rotating-a-key)).
 
 ## Creating a repository
 

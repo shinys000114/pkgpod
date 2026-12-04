@@ -84,10 +84,25 @@ each repository whose `key` named main (an audit row `key rotation
 end`), and what they sign is published again (the republish check, at
 start and hourly). A re-signed mirror is signed by both keys too, and
 its `key.asc` holds both (its Release, the upstream's, names none in
-`Signed-By:`). Other formats
-(rpm, arch, terraform) take one signature: they stay signed by main
-until the end, then by next. A key is in one rotation at a time, and
-neither key may be deleted while it runs.
+`Signed-By:`). A key is in one rotation at a time, and neither key may
+be deleted, or replaced by another key (`--replace`), while it runs;
+importing the same key again (its expiry extended) is allowed.
+
+The other formats that main signs get both keys for those days too:
+
+- **terraform**: each provider's `SHA256SUMS.sig` is signed by both,
+  and the download answer lists both keys (`gpg_public_keys`); the
+  client checks the sums with the one that signed them, so nothing is
+  asked of clients.
+- **rpm and arch**: their clients refuse a signature by a key they do
+  not hold (pacman wants every signature good; rpm's own parser takes
+  one), so `repomd.xml.asc`, the databases and the packages stay
+  signed by main alone until the end, then by next. Their `key.asc`
+  holds both keys meanwhile: clients import it again before the end
+  (`rpm --import`, or dnf as it reads `gpgkey`; `pacman-key --add` and
+  `--lsign-key` of each key, as [arch](arch.md#clients) shows). `pkgpod
+  key list` says so while a rotation runs. A client that did not is
+  refused the repository after the end until it imports the next key.
 
 ## Settings
 

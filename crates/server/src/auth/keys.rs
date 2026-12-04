@@ -12,13 +12,17 @@
 //!
 //! A key is rotated to another for some days ([`Keys::rotate`], kept as
 //! the server setting `key_rotations`): meanwhile what it signs for
-//! deb repositories (InRelease, Release.gpg) is signed by both, and
-//! `key.asc` holds both ([`pkgpod_engine::Signer::clearsign_all`]);
-//! formats that take one signature stay signed by the old key. When the
-//! days are over the next key signs alone, in the old one's place: the
-//! republish check makes it the default where the old one was, and the
-//! key of each repository that named the old one
-//! ([`crate::jobs::republish`]).
+//! deb repositories (InRelease, Release.gpg) and terraform registries
+//! (SHA256SUMS.sig) is signed by both
+//! ([`pkgpod_engine::Signer::clearsign_all`]), and every `key.asc`
+//! holds both; rpm and arch repositories, whose clients refuse a
+//! signature by a key they do not hold, stay signed by the old key
+//! alone, their clients taking the next one from that `key.asc`. When
+//! the days are over the next key signs alone, in the old one's place:
+//! the republish check makes it the default where the old one was, and
+//! the key of each repository that named the old one
+//! ([`crate::jobs::republish`]). What signs is read once for a whole
+//! publish ([`Keys::pin`]), so its files agree on it.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -47,7 +51,9 @@ pub struct Key {
 }
 
 /// A rotation of signing key `from` to `to`: until `ends` both sign
-/// what `from` signs for deb repositories, after it `to` alone.
+/// what `from` signs for deb and terraform repositories (rpm and arch
+/// ones stay signed by `from`, their `key.asc` holding both), after it
+/// `to` alone.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Rotation {
     #[serde(skip)]
@@ -446,6 +452,15 @@ impl Keys {
                 k.fingerprint
             )));
         }
+        // As for a delete: what it signs is signed by both until the
+        // rotation ends. The same key (its file restored, or its expiry
+        // extended) may be kept again.
+        if let Some(r) = self.rotations()?.into_iter().find(|r| r.names(name))
+            && let Ok(k) = self.get(name)
+            && k.fingerprint != key.fingerprint()
+        {
+            return Err(in_rotation(name, &r));
+        }
         std::fs::create_dir_all(&self.dir).map_err(|e| io(&self.dir, e))?;
         {
             use std::os::unix::fs::PermissionsExt;
@@ -504,10 +519,7 @@ impl Keys {
         // What it signs is signed by both until the rotation ends, which
         // gives its place to the other.
         if let Some(r) = self.rotations()?.into_iter().find(|r| r.names(name)) {
-            return Err(Error::Conflict(format!(
-                "key {name} is in a rotation ({} to {}, until {}): wait for its end, or take it back (pkgpod key rotate {} --cancel)",
-                r.from, r.to, r.ends, r.from
-            )));
+            return Err(in_rotation(name, &r));
         }
         let n = self
             .db
@@ -536,27 +548,22 @@ impl Keys {
     fn named(&self, name: Option<&str>) -> Result<String> {
         match name {
             Some(n) => Ok(n.to_string()),
-            None => get_setting(&self.db, DEFAULT_KEY.name)?.ok_or_else(|| {
-                Error::Invalid(
-                    "no signing key: make one (pkgpod key generate) or import one".into(),
-                )
-            }),
+            None => get_setting(&self.db, DEFAULT_KEY.name)?.ok_or_else(no_key),
         }
     }
 
-    /// The key `name` (the default's when `None`), read once.
-    fn signer(&self, name: Option<&str>) -> Result<Arc<PgpKey>> {
-        let name = self.named(name)?;
+    /// The key `name`, read once.
+    fn signer(&self, name: &str) -> Result<Arc<PgpKey>> {
         if let Some(k) = self
             .loaded
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&name)
+            .get(name)
         {
             return Ok(k.clone());
         }
-        let k = self.get(&name)?;
-        let data = std::fs::read(self.file(&name)).map_err(|_| {
+        let k = self.get(name)?;
+        let data = std::fs::read(self.file(name)).map_err(|_| {
             // Keys made before pkgpod kept its own were in <data_dir>/gnupg.
             let gnupg = self.dir.parent().unwrap_or(&self.dir).join("gnupg");
             own_key(format!(
@@ -566,7 +573,7 @@ impl Keys {
                 k.fingerprint
             ))
         })?;
-        let pass = std::fs::read_to_string(self.pass_file(&name)).ok();
+        let pass = std::fs::read_to_string(self.pass_file(name)).ok();
         let key = Arc::new(
             PgpKey::from_bytes(&data, pass.as_deref())
                 .map_err(|e| own_key(format!("key {name}: {e}")))?,
@@ -574,27 +581,26 @@ impl Keys {
         self.loaded
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name, key.clone());
+            .insert(name.to_string(), key.clone());
         Ok(key)
     }
 
-    /// The keys that sign for key `name` (the default when `None`) now:
-    /// itself; during its rotation itself, then the next key; once the
-    /// rotation is over the next key alone.
-    pub fn signers(&self, name: Option<&str>) -> Result<Vec<Arc<PgpKey>>> {
-        let name = self.named(name)?;
-        match self.rotations()?.into_iter().find(|r| r.from == name) {
-            Some(r) if ended(r.ends, pkgpod_base::now()) => Ok(vec![self.signer(Some(&r.to))?]),
-            Some(r) => Ok(vec![self.signer(Some(&name))?, self.signer(Some(&r.to))?]),
-            None => Ok(vec![self.signer(Some(&name))?]),
-        }
+    /// What signs now, read once ([`Pinned`]): the rotations and the
+    /// default key as they are, and the time.
+    pub fn pin(&self) -> Result<Pinned<'_>> {
+        Ok(Pinned {
+            keys: self,
+            rotations: self.rotations()?,
+            default: get_setting(&self.db, DEFAULT_KEY.name)?,
+            at: pkgpod_base::now(),
+            resolved: Mutex::new(HashMap::new()),
+        })
     }
 
-    /// The first of [`Keys::signers`]: what signs where one signature
-    /// is made.
-    fn first(&self, name: Option<&str>) -> pkgpod_engine::Result<Arc<PgpKey>> {
-        let mut s = self.signers(name).map_err(signer_failed)?;
-        Ok(s.swap_remove(0))
+    /// The keys that sign for key `name` (the default when `None`) now
+    /// ([`Pinned::signers`]).
+    pub fn signers(&self, name: Option<&str>) -> Result<Vec<Arc<PgpKey>>> {
+        self.pin()?.signers(name)
     }
 
     /// The public keys of [`Keys::signers`], in one armored block.
@@ -611,20 +617,77 @@ impl Keys {
     /// When key `name` stops signing (Unix seconds; None: never), as its
     /// secret key file says.
     pub fn expires(&self, name: &str) -> Result<Option<i64>> {
-        Ok(self.signer(Some(name))?.expires())
+        Ok(self.signer(name)?.expires())
     }
 
-    /// The public key, armored (what clients put in their keyring).
+    /// The public key `name` (the default when `None`) alone, armored.
     pub fn public_key(&self, name: Option<&str>) -> Result<Vec<u8>> {
-        self.signer(name)?
+        self.signer(&self.named(name)?)?
             .armored_public()
             .map_err(|e| own_key(e.to_string()))
     }
 }
 
-/// One signature: the first of [`Keys::signers`] (the old key during a
+/// No default key, and none named.
+fn no_key() -> Error {
+    Error::Invalid("no signing key: make one (pkgpod key generate) or import one".into())
+}
+
+/// The refusal to delete key `name`, or to put another key in its
+/// place, during rotation `r` that names it.
+fn in_rotation(name: &str, r: &Rotation) -> Error {
+    Error::Conflict(format!(
+        "key {name} is in a rotation ({} to {}, until {}): wait for its end, or take it back (pkgpod key rotate {} --cancel)",
+        r.from, r.to, r.ends, r.from
+    ))
+}
+
+/// The keys that sign, as they were when read ([`Keys::pin`]): the
+/// rotations, the default key and the time then; each key name's
+/// signers found once. A publish signs with one, so the end of a
+/// rotation that comes during it changes none of its files.
+pub struct Pinned<'a> {
+    keys: &'a Keys,
+    rotations: Vec<Rotation>,
+    default: Option<String>,
+    at: i64,
+    resolved: Mutex<HashMap<String, Vec<Arc<PgpKey>>>>,
+}
+
+impl Pinned<'_> {
+    /// The keys that sign for key `name` (the default when `None`):
+    /// itself; during its rotation itself, then the next key; once the
+    /// rotation is over the next key alone.
+    pub fn signers(&self, name: Option<&str>) -> Result<Vec<Arc<PgpKey>>> {
+        let name = match name {
+            Some(n) => n.to_string(),
+            None => self.default.clone().ok_or_else(no_key)?,
+        };
+        let held = || self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = held().get(&name) {
+            return Ok(s.clone());
+        }
+        let k = |n: &str| self.keys.signer(n);
+        let s = match self.rotations.iter().find(|r| r.from == name) {
+            Some(r) if ended(r.ends, self.at) => vec![k(&r.to)?],
+            Some(r) => vec![k(&name)?, k(&r.to)?],
+            None => vec![k(&name)?],
+        };
+        held().insert(name, s.clone());
+        Ok(s)
+    }
+
+    /// The first of [`Pinned::signers`]: what signs where one signature
+    /// is made.
+    fn first(&self, name: Option<&str>) -> pkgpod_engine::Result<Arc<PgpKey>> {
+        let mut s = self.signers(name).map_err(signer_failed)?;
+        Ok(s.swap_remove(0))
+    }
+}
+
+/// One signature: the first of [`Pinned::signers`] (the old key during a
 /// rotation, the next once it is over); the `_all` methods, each.
-impl pkgpod_engine::Signer for Keys {
+impl pkgpod_engine::Signer for Pinned<'_> {
     fn clearsign(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
         Ok(self.first(key)?.clearsign(data)?)
     }
@@ -633,11 +696,6 @@ impl pkgpod_engine::Signer for Keys {
     }
     fn key_id(&self, key: Option<&str>) -> Option<String> {
         self.first(key).ok().map(|s| s.fingerprint())
-    }
-    fn public_key(&self, key: Option<&str>) -> pkgpod_engine::Result<Vec<u8>> {
-        self.first(key)?
-            .armored_public()
-            .map_err(|e| signer_failed(own_key(e.to_string())))
     }
     fn fingerprints(&self, key: Option<&str>) -> Vec<String> {
         self.signers(key)
@@ -653,7 +711,66 @@ impl pkgpod_engine::Signer for Keys {
         Ok(s.as_slice().detach_sign(data)?)
     }
     fn public_keys(&self, key: Option<&str>) -> pkgpod_engine::Result<Vec<u8>> {
-        Keys::public_keys(self, key).map_err(signer_failed)
+        let s = self.signers(key).map_err(signer_failed)?;
+        pkgpod_deb::sign::armored_public_keys(&s).map_err(|e| signer_failed(own_key(e.to_string())))
+    }
+    fn public_key_list(&self, key: Option<&str>) -> pkgpod_engine::Result<Vec<(String, Vec<u8>)>> {
+        let s = self.signers(key).map_err(signer_failed)?;
+        s.iter()
+            .map(|k| {
+                let armored = k
+                    .armored_public()
+                    .map_err(|e| signer_failed(own_key(e.to_string())))?;
+                Ok((k.fingerprint(), armored))
+            })
+            .collect()
+    }
+    fn rsa_sign(&self, data: &[u8]) -> pkgpod_engine::Result<(String, Vec<u8>)> {
+        self.keys.rsa_sign(data)
+    }
+    fn rsa_public_key(&self) -> pkgpod_engine::Result<(String, Vec<u8>)> {
+        self.keys.rsa_public_key()
+    }
+    fn usign_sign(&self, data: &[u8]) -> pkgpod_engine::Result<(String, Vec<u8>)> {
+        self.keys.usign_sign(data)
+    }
+    fn usign_public_key(&self) -> pkgpod_engine::Result<(String, Vec<u8>)> {
+        self.keys.usign_public_key()
+    }
+}
+
+/// The keys as they are at each call ([`Keys::pin`] each time); a
+/// publish takes [`pkgpod_engine::Signer::pinned`] once instead.
+impl pkgpod_engine::Signer for Keys {
+    fn clearsign(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
+        self.pin().map_err(signer_failed)?.clearsign(key, data)
+    }
+    fn detach_sign(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
+        self.pin().map_err(signer_failed)?.detach_sign(key, data)
+    }
+    fn key_id(&self, key: Option<&str>) -> Option<String> {
+        self.pin().ok()?.key_id(key)
+    }
+    fn fingerprints(&self, key: Option<&str>) -> Vec<String> {
+        self.pin().map(|p| p.fingerprints(key)).unwrap_or_default()
+    }
+    fn clearsign_all(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
+        self.pin().map_err(signer_failed)?.clearsign_all(key, data)
+    }
+    fn detach_sign_all(&self, key: Option<&str>, data: &[u8]) -> pkgpod_engine::Result<Vec<u8>> {
+        self.pin()
+            .map_err(signer_failed)?
+            .detach_sign_all(key, data)
+    }
+    fn public_keys(&self, key: Option<&str>) -> pkgpod_engine::Result<Vec<u8>> {
+        pkgpod_engine::Signer::public_keys(&self.pin().map_err(signer_failed)?, key)
+    }
+    fn public_key_list(&self, key: Option<&str>) -> pkgpod_engine::Result<Vec<(String, Vec<u8>)>> {
+        self.pin().map_err(signer_failed)?.public_key_list(key)
+    }
+    fn pinned(&self) -> Option<Box<dyn pkgpod_engine::Signer + '_>> {
+        let p = self.pin().ok()?;
+        Some(Box::new(p))
     }
     fn rsa_sign(&self, data: &[u8]) -> pkgpod_engine::Result<(String, Vec<u8>)> {
         let k = self.rsa_key().map_err(own_key_failed)?;
@@ -757,7 +874,7 @@ mod tests {
         let errs = [
             k.clearsign(None, b"hello").unwrap_err(),
             k.detach_sign(Some("main"), b"hello").unwrap_err(),
-            pkgpod_engine::Signer::public_key(&**k, None).unwrap_err(),
+            pkgpod_engine::Signer::public_keys(&**k, None).unwrap_err(),
         ];
         let gnupg = k.dir().parent().unwrap().join("gnupg");
         let gnupg = gnupg.display().to_string();
@@ -783,6 +900,72 @@ mod tests {
             !e.is_client() && e.to_string().starts_with("key main: "),
             "{e}"
         );
+    }
+
+    /// A key in a rotation is not replaced by another key (as it is not
+    /// deleted): what it signs is signed by both until the rotation
+    /// ends. The same key is kept again (its file restored, its expiry
+    /// extended); a key in no rotation is replaced as before.
+    #[test]
+    fn key_in_a_rotation_is_replaced_only_by_itself() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let k = &app.keys;
+        for n in ["a", "b", "c"] {
+            k.generate(n, &format!("acme <{n}@example.invalid>"), false)
+                .unwrap();
+        }
+        k.rotate("a", "b", 30).unwrap();
+        for n in ["a", "b"] {
+            let was = k.get(n).unwrap().fingerprint;
+            let e = k.generate(n, "acme <x@example.invalid>", true).unwrap_err();
+            assert!(matches!(e, Error::Conflict(_)), "{n}: {e}");
+            assert!(e.to_string().contains("is in a rotation (a to b"), "{e}");
+            assert_eq!(k.get(n).unwrap().fingerprint, was, "{n}");
+            let same = std::fs::read(k.secret_file(n)).unwrap();
+            assert_eq!(k.import(n, &same, None, true).unwrap().fingerprint, was);
+            std::fs::remove_file(k.secret_file(n)).unwrap();
+            assert_eq!(k.import(n, &same, None, false).unwrap().fingerprint, was);
+        }
+        let other = PgpKey::generate("acme <y@example.invalid>").unwrap();
+        let other = other.armored_secret().unwrap();
+        std::fs::remove_file(k.secret_file("a")).unwrap();
+        let e = k.import("a", other.as_bytes(), None, false).unwrap_err();
+        assert!(matches!(e, Error::Conflict(_)), "{e}");
+        let was = k.get("c").unwrap().fingerprint;
+        let now = k.import("c", other.as_bytes(), None, true).unwrap();
+        assert_ne!(now.fingerprint, was);
+    }
+
+    /// The keys that sign, read once ([`Keys::pin`]), stay as they were
+    /// read when the rotation ends meanwhile: a publish names and signs
+    /// with the same keys throughout. Read again, the next key alone.
+    #[test]
+    fn key_rotation_read_once_holds_across_its_end() {
+        use pkgpod_engine::Signer as _;
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let k = &app.keys;
+        for n in ["a", "b"] {
+            k.generate(n, &format!("acme <{n}@example.invalid>"), false)
+                .unwrap();
+        }
+        let fpr = |n: &str| k.get(n).unwrap().fingerprint;
+        k.rotate("a", "b", 30).unwrap();
+        let pinned = k.pinned().unwrap();
+        assert_eq!(pinned.fingerprints(None), [fpr("a"), fpr("b")]);
+        set_setting(&app.db, "key_rotations", Some("a:b:1")).unwrap();
+        set_setting(&app.db, "default_key", Some("b")).unwrap();
+        assert_eq!(pinned.fingerprints(None), [fpr("a"), fpr("b")]);
+        assert_eq!(pinned.key_id(None), Some(fpr("a")));
+        let ring = pinned.public_keys(None).unwrap();
+        let ring = pkgpod_deb::verify::Keyring::from_bytes(&ring).unwrap();
+        let signed = pinned.clearsign_all(None, b"Origin: acme\n").unwrap();
+        assert!(pkgpod_deb::verify::verify_inrelease(&ring, &signed).is_ok());
+        let each = pinned.public_key_list(None).unwrap();
+        let listed: Vec<&str> = each.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(listed, [fpr("a"), fpr("b")]);
+        // Read now: over, the next key alone.
+        assert_eq!(k.fingerprints(Some("a")), [fpr("b")]);
+        assert_eq!(k.pinned().unwrap().fingerprints(None), [fpr("b")]);
     }
 
     /// The rotations kept as a setting: items read into their normal

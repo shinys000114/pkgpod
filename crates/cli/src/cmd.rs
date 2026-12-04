@@ -2093,6 +2093,20 @@ pub fn run(
                         ]);
                     }
                     table(rows);
+                    // What clients of formats signed by one key do.
+                    for k in v.as_array().into_iter().flatten() {
+                        if let Some(r) = k["rotation"].as_object() {
+                            println!(
+                                "{} and {} sign deb and terraform repositories until {}; rpm and arch \
+                                 ones stay signed by {} until then: rpm and arch clients import key.asc \
+                                 again before (it holds both keys now)",
+                                s(&k["name"]),
+                                s(&r["to"]),
+                                when(r["ends"].as_i64()),
+                                s(&k["name"])
+                            );
+                        }
+                    }
                 });
             }
             KeyCmd::Import {

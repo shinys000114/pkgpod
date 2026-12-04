@@ -16,12 +16,12 @@
 //! re-signed mirror's versions (one that keeps its syncs): the
 //! upstream's Release its version holds, checked against the keyring.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use pkgpod_base::Digest;
-use pkgpod_engine::Signer;
+use pkgpod_deb::sign::{PgpKey, Signer as _};
 
 use crate::auth::keys::Keys;
 use crate::{Error, Result};
@@ -33,18 +33,58 @@ pub struct Signed {
     pub gpg: Vec<u8>,
 }
 
-/// Signatures and public keys made so far. A signature is kept by what
-/// it was made for (a mirror's dist directory, with the digests of its
-/// keyring and files; none for a stored Release, with its text's) and
-/// the fingerprints of the keys that made it.
+/// What a signature is kept by: what it was made for (a mirror's dist
+/// directory, with the digests of its keyring and files; none for a
+/// stored Release, with its text's) and the fingerprints of the keys
+/// that made it.
+type Made = (PathBuf, String, String);
+
+/// One kept signature: empty while it is made, or where making it
+/// failed (it is made again at the next request).
+type Slot = Arc<Mutex<Option<Arc<Signed>>>>;
+
+/// The kept signatures, each with when it was last used (a count of
+/// uses), the least recently used going first when [`KEEP`] are kept.
 #[derive(Default)]
-pub struct Resigner {
-    signed: Mutex<HashMap<(PathBuf, String, String), Arc<Signed>>>,
-    public: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+struct Kept {
+    slots: HashMap<Made, (u64, Slot)>,
+    uses: u64,
 }
 
-/// Entries kept before the cache starts over (a few per dist and key).
+/// Signatures and public keys made so far ([`Made`]), and the
+/// repositories whose failure to sign was logged.
+#[derive(Default)]
+pub struct Resigner {
+    signed: Mutex<Kept>,
+    public: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    warned: Mutex<HashSet<String>>,
+}
+
+/// Signatures kept at most (a few per dist and key).
 const KEEP: usize = 512;
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The keys that sign for `key` now, read once, and their fingerprints
+/// joined (what a signature is kept by): both come of one reading, so a
+/// signature is never kept as the two keys' that one made.
+fn signers_now(keys: &Keys, key: Option<&str>) -> Result<(Vec<Arc<PgpKey>>, String)> {
+    let s = keys.signers(key)?;
+    let fpr = pkgpod_deb::sign::fingerprints(&s).join(",");
+    Ok((s, fpr))
+}
+
+/// `text` clearsigned and signed (detached) by each of `signers`.
+fn signed_by(signers: &[Arc<PgpKey>], text: Vec<u8>) -> Result<Signed> {
+    let sign = |e: pkgpod_deb::Error| Error::Engine(pkgpod_engine::Error::from(e));
+    Ok(Signed {
+        inrelease: signers.clearsign(&text).map_err(sign)?,
+        gpg: signers.detach_sign(&text).map_err(sign)?,
+        release: text,
+    })
+}
 
 /// A dist's InRelease, Release and Release.gpg, those there.
 pub type ReleaseFiles<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>);
@@ -76,9 +116,7 @@ impl Resigner {
         if inrelease.is_none() && release.is_none() {
             return Ok(None);
         }
-        let fpr = Some(keys.fingerprints(key).join(","))
-            .filter(|f| !f.is_empty())
-            .ok_or_else(|| Error::Invalid("no signing key: add one, or turn resign off".into()))?;
+        let (signers, fpr) = signers_now(keys, key)?;
         let mut h = Digest::of(keyring.as_bytes()).hex();
         for b in [&inrelease, &release, &gpg] {
             h.push(':');
@@ -89,27 +127,63 @@ impl Resigner {
             );
         }
         let k = (dir.to_path_buf(), h, fpr);
-        // Held while checking and signing, so parallel clients after a
-        // sync do it once.
-        let mut m = self.signed.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = m.get(&k) {
-            return Ok(Some(s.clone()));
-        }
-        let where_ = dir.display().to_string();
-        let files = (inrelease.as_deref(), release.as_deref(), gpg.as_deref());
-        let text = upstream_release(keyring, files, &where_)?;
-        let inrelease = keys.clearsign_all(key, &text)?;
-        let gpg = keys.detach_sign_all(key, &text)?;
-        let s = Arc::new(Signed {
-            release: text,
-            inrelease,
-            gpg,
-        });
-        if m.len() >= KEEP {
-            m.clear();
-        }
-        m.insert(k, s.clone());
+        let s = self.kept(k, || {
+            let where_ = dir.display().to_string();
+            let files = (inrelease.as_deref(), release.as_deref(), gpg.as_deref());
+            signed_by(&signers, upstream_release(keyring, files, &where_)?)
+        })?;
         Ok(Some(s))
+    }
+
+    /// The signature kept for `k`, else the one `make` makes, then kept.
+    /// The cache's lock is held only to find or add the entry, and the
+    /// entry's own while it is made: parallel clients after a sync make
+    /// it once, and a signature of another dist or key is not held up
+    /// meanwhile. Where [`KEEP`] are kept the least recently used goes.
+    fn kept(&self, k: Made, make: impl FnOnce() -> Result<Signed>) -> Result<Arc<Signed>> {
+        let slot = {
+            let mut c = held(&self.signed);
+            c.uses += 1;
+            let now = c.uses;
+            if let Some((used, slot)) = c.slots.get_mut(&k) {
+                *used = now;
+                slot.clone()
+            } else {
+                if c.slots.len() >= KEEP
+                    && let Some(old) = c
+                        .slots
+                        .iter()
+                        .min_by_key(|(_, (used, _))| *used)
+                        .map(|(k, _)| k.clone())
+                {
+                    c.slots.remove(&old);
+                }
+                let slot = Slot::default();
+                c.slots.insert(k, (now, slot.clone()));
+                slot
+            }
+        };
+        let mut s = held(&slot);
+        if let Some(made) = &*s {
+            return Ok(made.clone());
+        }
+        let made = Arc::new(make()?);
+        *s = Some(made.clone());
+        Ok(made)
+    }
+
+    /// Whether a failure to sign what repository `repo` serves is to be
+    /// logged: the first since it last signed, not every request's.
+    pub fn warn_once(&self, repo: &str) -> bool {
+        held(&self.warned).insert(repo.to_string())
+    }
+
+    /// Repository `repo` signed again: its next failure is logged.
+    pub fn signed_again(&self, repo: &str) {
+        let mut w = held(&self.warned);
+        if !w.is_empty() {
+            w.remove(repo);
+        }
     }
 
     /// The Release files of a dist of a hosted repository's version at a
@@ -118,29 +192,12 @@ impl Resigner {
     /// (during a rotation, as a version published now would), signed
     /// with `key` as it is now ([`snapshot_release`]).
     pub fn snapshot(&self, keys: &Keys, key: Option<&str>, release: &[u8]) -> Result<Arc<Signed>> {
-        let fprs = keys.fingerprints(key);
-        let fpr = Some(fprs.join(","))
-            .filter(|f| !f.is_empty())
-            .ok_or_else(|| Error::Invalid("no signing key".into()))?;
+        let (signers, fpr) = signers_now(keys, key)?;
         let k = (PathBuf::new(), Digest::of(release).hex(), fpr);
-        let mut m = self.signed.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = m.get(&k) {
-            return Ok(s.clone());
-        }
-        let signed_by = if fprs.len() > 1 { fprs } else { Vec::new() };
-        let text = snapshot_release(release, &signed_by);
-        let inrelease = keys.clearsign_all(key, &text)?;
-        let gpg = keys.detach_sign_all(key, &text)?;
-        let s = Arc::new(Signed {
-            release: text,
-            inrelease,
-            gpg,
-        });
-        if m.len() >= KEEP {
-            m.clear();
-        }
-        m.insert(k, s.clone());
-        Ok(s)
+        self.kept(k, || {
+            let text = snapshot_release(release, &named(&signers));
+            signed_by(&signers, text)
+        })
     }
 
     /// The Release files of a dist of a re-signed mirror's version at a
@@ -162,10 +219,7 @@ impl Resigner {
         if files.0.is_none() && files.1.is_none() {
             return Ok(None);
         }
-        let fprs = keys.fingerprints(key);
-        let fpr = Some(fprs.join(","))
-            .filter(|f| !f.is_empty())
-            .ok_or_else(|| Error::Invalid("no signing key: add one, or turn resign off".into()))?;
+        let (signers, fpr) = signers_now(keys, key)?;
         let mut h = Digest::of(keyring.as_bytes()).hex();
         for b in [files.0, files.1, files.2] {
             h.push(':');
@@ -173,39 +227,33 @@ impl Resigner {
         }
         // Apart from the dists of trees, whose keys are their paths.
         let k = (PathBuf::from("@snapshot"), h, fpr);
-        let mut m = self.signed.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = m.get(&k) {
-            return Ok(Some(s.clone()));
-        }
-        let text = upstream_release(keyring, files, what)?;
-        let signed_by = if fprs.len() > 1 { fprs } else { Vec::new() };
-        let text = snapshot_release(&text, &signed_by);
-        let inrelease = keys.clearsign_all(key, &text)?;
-        let gpg = keys.detach_sign_all(key, &text)?;
-        let s = Arc::new(Signed {
-            release: text,
-            inrelease,
-            gpg,
-        });
-        if m.len() >= KEEP {
-            m.clear();
-        }
-        m.insert(k, s.clone());
+        let s = self.kept(k, || {
+            let text = upstream_release(keyring, files, what)?;
+            signed_by(&signers, snapshot_release(&text, &named(&signers)))
+        })?;
         Ok(Some(s))
     }
 
     /// The armored public keys clients trust.
     pub fn public_key(&self, keys: &Keys, key: Option<&str>) -> Result<Arc<Vec<u8>>> {
-        let fpr = Some(keys.fingerprints(key).join(","))
-            .filter(|f| !f.is_empty())
-            .ok_or_else(|| Error::Invalid("no signing key".into()))?;
-        let mut m = self.public.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = m.get(&fpr) {
+        let (signers, fpr) = signers_now(keys, key)?;
+        if let Some(p) = held(&self.public).get(&fpr) {
             return Ok(p.clone());
         }
-        let p = Arc::new(keys.public_keys(key)?);
-        m.insert(fpr, p.clone());
+        let p = pkgpod_deb::sign::armored_public_keys(&signers)
+            .map_err(|e| Error::Engine(pkgpod_engine::Error::from(e)))?;
+        let p = Arc::new(p);
+        held(&self.public).insert(fpr, p.clone());
         Ok(p)
+    }
+}
+
+/// What a snapshot's Release names in `Signed-By`: the keys that sign
+/// it during a rotation, none otherwise ([`snapshot_release`]).
+fn named(signers: &[Arc<PgpKey>]) -> Vec<String> {
+    match signers {
+        [_, _, ..] => pkgpod_deb::sign::fingerprints(signers),
+        _ => Vec::new(),
     }
 }
 
@@ -274,6 +322,73 @@ pub fn snapshot_release(text: &[u8], signed_by: &[String]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn made(text: &str) -> Result<Signed> {
+        Ok(Signed {
+            release: text.as_bytes().to_vec(),
+            inrelease: Vec::new(),
+            gpg: Vec::new(),
+        })
+    }
+
+    fn at(n: usize) -> Made {
+        (PathBuf::new(), n.to_string(), "AAAA".into())
+    }
+
+    /// The signatures kept: once [`KEEP`] are, the least recently used
+    /// goes, not every one; one that failed is made again; one being
+    /// made holds up no other (each entry has its own lock).
+    #[test]
+    fn key_resigner_keeps_the_recently_used() {
+        let r = Resigner::default();
+        for n in 0..KEEP {
+            r.kept(at(n), || made("first")).unwrap();
+        }
+        // Used again: kept when the next one comes.
+        r.kept(at(0), || panic!("kept")).unwrap();
+        r.kept(at(KEEP), || made("first")).unwrap();
+        assert_eq!(held(&r.signed).slots.len(), KEEP);
+        let again = |n: usize| {
+            let mut made_again = false;
+            r.kept(at(n), || {
+                made_again = true;
+                made("again")
+            })
+            .unwrap();
+            made_again
+        };
+        assert!(!again(0) && !again(2) && !again(KEEP));
+        assert!(again(1), "the least recently used went");
+        let failed = r.kept(at(KEEP + 1), || Err(Error::Invalid("no key".into())));
+        assert!(failed.is_err());
+        assert!(again(KEEP + 1), "a failure is not kept");
+        // One being made holds up no other.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let r = &r;
+            let slow = s.spawn(move || {
+                r.kept(at(9000), || {
+                    rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+                    made("slow")
+                })
+            });
+            r.kept(at(9001), || made("fast")).unwrap();
+            tx.send(()).unwrap();
+            let slow = slow.join().unwrap().unwrap();
+            assert_eq!(slow.release, b"slow");
+        });
+    }
+
+    /// A failure to sign is logged once for a repository, until it
+    /// signs again.
+    #[test]
+    fn key_resigner_failure_is_warned_once() {
+        let r = Resigner::default();
+        assert!(r.warn_once("ppa") && !r.warn_once("ppa"));
+        assert!(r.warn_once("other"));
+        r.signed_again("ppa");
+        assert!(r.warn_once("ppa") && !r.warn_once("other"));
+    }
 
     /// A snapshot's Release loses its Valid-Until and names the keys that
     /// sign now, where a version published now would; the rest stays.

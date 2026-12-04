@@ -116,16 +116,12 @@ pub trait Signer: Send + Sync {
         let _ = key;
         None
     }
-    /// The armored public key clients check signatures with.
-    fn public_key(&self, key: Option<&str>) -> Result<Vec<u8>> {
-        let _ = key;
-        Err(crate::Error::Invalid("no public key".into()))
-    }
     /// The keys `key` signs with now, in a list (the server's, during a
     /// rotation of the key: the old one, then the one it goes to), by
     /// their primary fingerprints; empty when none is read. The `_all`
     /// methods sign with each; the others with the first alone, for
-    /// clients that take one signature.
+    /// clients that refuse a signature by a key they do not hold (pacman
+    /// wants each signature good; rpm's own parser takes one).
     fn fingerprints(&self, key: Option<&str>) -> Vec<String> {
         self.key_id(key).into_iter().collect()
     }
@@ -140,9 +136,27 @@ pub trait Signer: Send + Sync {
         self.detach_sign(key, data)
     }
     /// The public keys of [`Signer::fingerprints`], in one armored
-    /// block.
+    /// block: a client that imports the file trusts each (during a
+    /// rotation, both, so the next key's signatures are taken when it
+    /// signs alone).
     fn public_keys(&self, key: Option<&str>) -> Result<Vec<u8>> {
-        self.public_key(key)
+        let _ = key;
+        Err(crate::Error::Invalid("no public key".into()))
+    }
+    /// Each key of [`Signer::fingerprints`] by itself: its fingerprint
+    /// and its public key, armored. For clients given a list of keys
+    /// (terraform's `gpg_public_keys`).
+    fn public_key_list(&self, key: Option<&str>) -> Result<Vec<(String, Vec<u8>)>> {
+        let _ = key;
+        Err(crate::Error::Invalid("no public key".into()))
+    }
+    /// This signer with the keys it signs with read once and kept while
+    /// it lives: a publish takes one, so every file it makes is signed
+    /// by the same keys and names the same (the end of a rotation
+    /// between two reads would sign a Release by one key and name both).
+    /// None: this one reads them once already.
+    fn pinned(&self) -> Option<Box<dyn Signer + '_>> {
+        None
     }
     /// For formats that sign with a bare RSA key (apk): the key's file
     /// name as clients keep it (`<name>.rsa.pub`) and the PKCS#1 v1.5

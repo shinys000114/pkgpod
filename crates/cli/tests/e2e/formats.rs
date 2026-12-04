@@ -326,3 +326,220 @@ pub(crate) fn answered(want: u16, (st, out): (u16, String)) -> String {
     assert_eq!(st, want, "{out}");
     out
 }
+
+/// A key rotated to another gives rpm, arch and terraform clients both
+/// keys for its days. rpm's and arch's `key.asc` holds both while what
+/// they sign stays signed by the old key alone (their clients refuse a
+/// signature by a key they do not hold), so a client that imports it
+/// then takes the next key's signatures after; terraform's sums are
+/// signed by both and its download answer lists both, the client
+/// checking them with the one it finds. When the days are over (the
+/// server started again then) the next key signs alone everywhere.
+#[test]
+fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
+    if !have("gpg") || !have("gpgv") || !have("tar") || !have("zip") {
+        return;
+    }
+    let mut s = Server::start();
+    main_key(&s);
+    let next = "pkgpod e2e next <next@example.invalid>";
+    s.cli(&["key", "generate", "next", next]).unwrap();
+    repos(
+        &s,
+        &[
+            "rpms -f rpm -s visibility=public",
+            "archrepo -f arch -s visibility=public",
+            "tf -f terraform -s visibility=public",
+        ],
+    );
+    let tok = token(&s, "ci", "rpms,archrepo,tf", true);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/rpm/tests/fixtures");
+    let rpm = std::fs::read(fixtures.join("hello-rpm-1.0-1.noarch.rpm")).unwrap();
+    answered(201, put_as(&s, "/rpms/upload?group=el", &tok, rpm));
+    let work = s.dir.path().join("keywork");
+    let pkg = work.join("hello-1.0-1");
+    write_files(
+        &pkg,
+        &[
+            (
+                ".PKGINFO",
+                "pkgname = hello\npkgbase = hello\npkgver = 1.0-1\npkgdesc = test\n\
+                 builddate = 1700000000\npackager = t\nsize = 30\narch = any\nlicense = MIT\n",
+            ),
+            ("usr/bin/hello", "#!/bin/sh\necho hello\n"),
+        ],
+    );
+    let arch = tar_gz(&pkg, &[".PKGINFO", "usr"]);
+    answered(
+        201,
+        put_as(&s, "/archrepo/upload?repository=pk", &tok, arch),
+    );
+    let prov = work.join("prov");
+    write_files(&prov, &[("terraform-provider-hello_v1.0.0", "hello\n")]);
+    let zip = zip_of(&prov, &["terraform-provider-hello_v1.0.0"]);
+    let up = "/tf/upload/terraform-provider-hello_1.0.0_linux_amd64.zip?namespace=team";
+    answered(201, put_as(&s, up, &tok, zip));
+    let keys = s.json(&["key", "list"]);
+    let fpr = |n: &str| {
+        let k = keys.as_array().unwrap().iter().find(|k| k["name"] == n);
+        k.unwrap()["fingerprint"].as_str().unwrap().to_string()
+    };
+    let (old, new) = (fpr("main"), fpr("next"));
+    // Each key alone, binary, for gpgv.
+    let home = tempfile::Builder::new().prefix("gpgh").tempdir_in("/tmp");
+    let home = home.unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(home.path(), mode).unwrap();
+    let gpg = |args: &[&str], input: &Path| {
+        let o = Command::new("gpg")
+            .arg("--homedir")
+            .arg(home.path())
+            .args(["--batch", "--yes"])
+            .args(args)
+            .arg(input)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let ring = |n: &str| {
+        let asc = work.join(format!("{n}.asc"));
+        std::fs::write(&asc, s.cli(&["key", "public", n]).unwrap()).unwrap();
+        let ring = work.join(format!("{n}.gpg"));
+        gpg(&["--dearmor", "-o", ring.to_str().unwrap()], &asc);
+        ring
+    };
+    let rings = [ring("main"), ring("next")];
+    let bytes = |url: &str| {
+        let r = reqwest::blocking::get(url).unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{url}");
+        r.bytes().unwrap().to_vec()
+    };
+    // The serving listener's address, the same after a restart.
+    let at = s.url("");
+    let url = |p: &str| format!("{at}{p}");
+    let saved = |name: &str, url: &str| {
+        let p = work.join(name);
+        std::fs::write(&p, bytes(url)).unwrap();
+        p
+    };
+    // The primary keys a key.asc holds.
+    let held = |path: &str| {
+        let p = saved("key.asc", &url(path));
+        let out = gpg(&["--show-keys", "--with-colons"], &p);
+        let mut fprs = Vec::new();
+        let mut primary = false;
+        for l in out.lines() {
+            primary |= l.starts_with("pub:");
+            if primary && let Some(f) = l.strip_prefix("fpr:") {
+                fprs.push(f.trim_matches(':').to_string());
+                primary = false;
+            }
+        }
+        fprs
+    };
+    // The primary keys whose good signature gpgv finds, by each ring.
+    let valid = |sig: &Path, data: &Path| -> Vec<Vec<String>> {
+        rings
+            .iter()
+            .map(|ring| {
+                let o = Command::new("gpgv")
+                    .arg("--homedir")
+                    .arg(home.path())
+                    .args(["--status-fd", "1", "--keyring"])
+                    .arg(ring)
+                    .arg(sig)
+                    .arg(data)
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG "))
+                    .filter_map(|l| l.split_whitespace().last().map(String::from))
+                    .collect()
+            })
+            .collect()
+    };
+    let rpm_signed = || {
+        let sig = saved("repomd.xml.asc", &url("/rpms/el/repodata/repomd.xml.asc"));
+        let data = saved("repomd.xml", &url("/rpms/el/repodata/repomd.xml"));
+        valid(&sig, &data)
+    };
+    let arch_signed = || {
+        let base = url("/archrepo/pk/x86_64/");
+        let sig = saved("pk.db.sig", &format!("{base}pk.db.sig"));
+        let data = saved("pk.db", &format!("{base}pk.db"));
+        valid(&sig, &data)
+    };
+    // terraform: the keys the download answer lists, and the sums'.
+    let tf = || {
+        let at = url("/tf/v1/providers/team/hello/1.0.0/download/linux/amd64");
+        let v: serde_json::Value = serde_json::from_slice(&bytes(&at)).unwrap();
+        let listed: Vec<String> = v["signing_keys"]["gpg_public_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["key_id"].as_str().unwrap().to_string())
+            .collect();
+        let sig = saved(
+            "SHA256SUMS.sig",
+            v["shasums_signature_url"].as_str().unwrap(),
+        );
+        let data = saved("SHA256SUMS", v["shasums_url"].as_str().unwrap());
+        (listed, valid(&sig, &data))
+    };
+    let id = |f: &str| f[f.len() - 16..].to_string();
+    let none: Vec<String> = Vec::new();
+    for path in ["/rpms/key.asc", "/archrepo/key.asc"] {
+        assert_eq!(held(path), std::slice::from_ref(&old), "{path}");
+    }
+    assert_eq!(rpm_signed(), [vec![old.clone()], none.clone()]);
+    assert_eq!(arch_signed(), [vec![old.clone()], none.clone()]);
+    assert_eq!(
+        tf(),
+        (vec![id(&old)], vec![vec![old.clone()], none.clone()])
+    );
+
+    // Until the republish each starts is done.
+    let until = |done: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !done() {
+            assert!(t.elapsed().as_secs() < 30, "republished in time");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    s.cli(&["key", "rotate", "main", "--to", "next"]).unwrap();
+    let both = (
+        vec![id(&old), id(&new)],
+        vec![vec![old.clone()], vec![new.clone()]],
+    );
+    until(&|| {
+        held("/archrepo/key.asc").len() == 2 && held("/rpms/key.asc").len() == 2 && tf() == both
+    });
+    for path in ["/rpms/key.asc", "/archrepo/key.asc"] {
+        assert_eq!(held(path), [old.clone(), new.clone()], "{path}");
+    }
+    assert_eq!(rpm_signed(), [vec![old.clone()], none.clone()]);
+    assert_eq!(arch_signed(), [vec![old.clone()], none.clone()]);
+    // The key list says what rpm and arch clients do meanwhile.
+    let said = s.cli(&["key", "list"]).unwrap();
+    assert!(
+        said.contains("rpm and arch clients import key.asc again"),
+        "{said}"
+    );
+
+    // The days over: the next key alone.
+    sql(
+        &s,
+        "UPDATE settings SET value = 'main:next:1' WHERE name = 'key_rotations'",
+    );
+    s.restart();
+    let alone = (vec![id(&new)], vec![none.clone(), vec![new.clone()]]);
+    until(&|| {
+        held("/archrepo/key.asc") == std::slice::from_ref(&new)
+            && held("/rpms/key.asc") == std::slice::from_ref(&new)
+            && tf() == alone
+    });
+    assert_eq!(rpm_signed(), [none.clone(), vec![new.clone()]]);
+    assert_eq!(arch_signed(), [none.clone(), vec![new.clone()]]);
+}

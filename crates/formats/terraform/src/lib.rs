@@ -319,7 +319,10 @@ impl Format for Terraform {
             }
         }
         let key = cx.key();
-        let key_id = cx.signer.key_id(key).unwrap_or_default();
+        // Signed by each key that signs now (both during a rotation of
+        // the key): the client checks it with whichever the registry
+        // lists ([`protocol`]), so the end of the rotation breaks none.
+        let key_id = cx.signer.fingerprints(key).join(",");
         for (dir, files) in sums {
             let text = shasums(&files);
             let inputs = json!({"sums": Digest::of(text.as_bytes()).hex(), "key": key_id});
@@ -335,7 +338,7 @@ impl Format for Terraform {
             {
                 view.put(&format!("{dir}/SHA256SUMS.sig"), old)?;
             } else {
-                let sig = dearmor(&cx.signer.detach_sign(key, text.as_bytes())?)?;
+                let sig = dearmor(&cx.signer.detach_sign_all(key, text.as_bytes())?)?;
                 let (d, n) = cx.store.put_bytes(&sig)?;
                 view.put(
                     &format!("{dir}/SHA256SUMS.sig"),

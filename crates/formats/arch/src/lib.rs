@@ -776,7 +776,10 @@ impl Format for Arch {
                 )?;
             }
         }
-        if sign && let Ok(k) = cx.signer.public_key(cx.key()) {
+        // Every key that signs now: during a rotation of the key both, to
+        // be trusted before the next one signs alone (the files are
+        // signed by the first only: pacman wants each signature good).
+        if sign && let Ok(k) = cx.signer.public_keys(cx.key()) {
             let (d, n) = cx.store.put_bytes(&k)?;
             view.put("key.asc", Entry::blob(d, n, Value::Null))?;
         }

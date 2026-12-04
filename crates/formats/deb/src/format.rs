@@ -1569,7 +1569,8 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let snapshots = snapshots(settings);
-    // The keys that sign, two during a rotation of the key.
+    // The keys that sign, two during a rotation of the key: read once
+    // (the publish's signer is pinned), named by every dist's Release.
     let signed_by = if bool_of(settings, "sign") {
         cx.signer.fingerprints(cx.key())
     } else {
@@ -1687,7 +1688,9 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
             view.put(&format!("dists/{name}"), old)?;
             continue;
         }
-        let gen_dist = generate_dist(cx, name, def, &pkgs, &srcs, valid_days, &snapshots)?;
+        let gen_dist = generate_dist(
+            cx, name, def, &pkgs, &srcs, valid_days, &snapshots, &signed_by,
+        )?;
         for (rel, data) in gen_dist {
             let (d, n) = cx.store.put_bytes(&data)?;
             view.put(
@@ -1727,7 +1730,9 @@ fn snapshots(settings: &Value) -> Option<String> {
     Some(format!("{first}{sep}@@SNAPSHOTID@/"))
 }
 
-/// The files of `dists/<name>/`, relative to it.
+/// The files of `dists/<name>/`, relative to it; `signed_by`: the keys
+/// that sign them.
+#[allow(clippy::too_many_arguments)]
 fn generate_dist(
     cx: &PublishCx,
     name: &str,
@@ -1736,6 +1741,7 @@ fn generate_dist(
     srcs: &[Src],
     valid_days: i64,
     snapshots: &Option<String>,
+    signed_by: &[String],
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let settings = &cx.repo.settings;
     let pick = |own: &str, repo: &str| {
@@ -1769,10 +1775,8 @@ fn generate_dist(
         snapshots: snapshots.clone(),
         // During a rotation: the keys that sign it, to take the next one
         // signed by either (the old key's goes when the rotation ends).
-        signed_by: if bool_of(settings, "sign") {
-            Some(cx.signer.fingerprints(cx.key()))
-                .filter(|f| f.len() > 1)
-                .unwrap_or_default()
+        signed_by: if signed_by.len() > 1 {
+            signed_by.to_vec()
         } else {
             Vec::new()
         },

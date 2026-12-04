@@ -686,7 +686,7 @@ pub(crate) fn usage(
             out.push(UseLine {
                 label: "Trust the key".into(),
                 text: format!(
-                    "curl -fsSL {server}key.asc -o /tmp/pkgpod.asc\nsudo pacman-key --add /tmp/pkgpod.asc\nsudo pacman-key --lsign-key \"$(gpg --show-keys --with-colons /tmp/pkgpod.asc | awk -F: '/^fpr/{{print $10; exit}}')\""
+                    "curl -fsSL {server}key.asc -o /tmp/pkgpod.asc\nsudo pacman-key --add /tmp/pkgpod.asc\nsudo pacman-key --lsign-key $(gpg --show-keys --with-colons /tmp/pkgpod.asc | awk -F: '/^pub/{{p=1}} /^fpr/ && p {{print $10; p=0}}')"
                 ),
             });
         }

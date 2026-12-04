@@ -1281,6 +1281,8 @@ impl Engine {
         let view = if sync {
             None
         } else {
+            // The keys that sign read once: every file agrees on them.
+            let pinned = signer.pinned();
             f.publish(&PublishCx {
                 repo: r,
                 store: &store,
@@ -1288,7 +1290,7 @@ impl Engine {
                 root,
                 seq,
                 created,
-                signer: signer.as_ref(),
+                signer: pinned.as_deref().unwrap_or(signer.as_ref()),
                 prev_view: prev.as_ref().and_then(|v| v.view),
             })?
         };

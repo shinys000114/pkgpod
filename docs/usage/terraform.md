@@ -156,7 +156,9 @@ terraform init      # or: tofu init
 ```
 
 The client checks each provider's signature with the key the registry
-gives ("signed, key ID ..."). A module's archive is fetched through a
+gives ("signed, key ID ..."). While the key is rotated to another, the
+sums are signed by both and the registry gives both, so the client
+takes them before and after the rotation's end. A module's archive is fetched through a
 signed URL that is good for five minutes and needs no token.
 
 A labelled version is a read-only registry of its own, reached through

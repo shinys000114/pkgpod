@@ -218,12 +218,17 @@ pub async fn read(
                 )
             };
             let key = Some(repo.setting_str("key")).filter(|k| !k.is_empty());
-            let (armor, key_id) = match app.signer().public_key(key) {
-                Ok(a) => {
-                    let fpr = app.signer().key_id(key).unwrap_or_default();
-                    let id = fpr[fpr.len().saturating_sub(16)..].to_ascii_uppercase();
-                    (String::from_utf8_lossy(&a).into_owned(), id)
-                }
+            // Each key that signs now (both during a rotation of the
+            // key): the client checks the sums with the one that signed
+            // them, the old or the next.
+            let keys: Vec<Value> = match app.signer().public_key_list(key) {
+                Ok(list) => list
+                    .iter()
+                    .map(|(fpr, armor)| {
+                        let id = fpr[fpr.len().saturating_sub(16)..].to_ascii_uppercase();
+                        json!({"key_id": id, "ascii_armor": String::from_utf8_lossy(armor)})
+                    })
+                    .collect(),
                 // The key's error may name its file (the server's
                 // own, whatever kind the signer gives it): logged, and
                 // told in fixed words.
@@ -242,7 +247,7 @@ pub async fn read(
                     "shasums_url": signed(&format!("{dir}/SHA256SUMS")),
                     "shasums_signature_url": signed(&format!("{dir}/SHA256SUMS.sig")),
                     "shasum": sha256.hex(),
-                    "signing_keys": {"gpg_public_keys": [{"key_id": key_id, "ascii_armor": armor}]},
+                    "signing_keys": {"gpg_public_keys": keys},
                 }),
             )
         }

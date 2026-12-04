@@ -502,8 +502,9 @@ fn deb_until(what: &str, done: impl Fn() -> bool) {
 /// by both, so gpgv with either key alone finds that key's good
 /// signature and apt takes them with either; key.asc holds both and
 /// the Release names both in Signed-By (with Valid-Until, where apt
-/// reads it). When the days are over (the server started again then)
-/// the next key signs alone, as the default in the old one's place.
+/// reads it). Neither key is deleted or replaced by another meanwhile.
+/// When the days are over (the server started again then) the next key
+/// signs alone, as the default in the old one's place.
 #[test]
 fn deb_key_rotation_signs_with_both_then_the_next() {
     if !have("dpkg-deb") || !have("gpg") || !have("gpgv") {
@@ -585,6 +586,9 @@ fn deb_key_rotation_signs_with_both_then_the_next() {
     assert!(out.contains("key main and next sign until"), "{out}");
     let e = s.cli(&["key", "delete", "next", "--force"]).unwrap_err();
     assert!(e.contains("is in a rotation"), "{e}");
+    // Nor replaced by another key.
+    let e = s.cli(&["key", "generate", "next", next, "--replace"]);
+    assert!(e.unwrap_err().contains("is in a rotation"));
     let listed = s.json(&["key", "list"]);
     let main = listed
         .as_array()

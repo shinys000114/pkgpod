@@ -330,8 +330,8 @@ fn arch_packages_with_pacman() {
         if trust {
             s.push_str(&format!("curl -fsS {base}key.asc -o /tmp/k.asc\n"));
             s.push_str("pacman-key --add /tmp/k.asc >/dev/null 2>&1\n");
-            s.push_str("fpr=$(gpg --show-keys --with-colons /tmp/k.asc | awk -F: '/^fpr/{print $10; exit}')\n");
-            s.push_str("pacman-key --lsign-key \"$fpr\" >/dev/null 2>&1\n");
+            s.push_str("fpr=$(gpg --show-keys --with-colons /tmp/k.asc | awk -F: '/^pub/{p=1} /^fpr/ && p {print $10; p=0}')\n");
+            s.push_str("pacman-key --lsign-key $fpr >/dev/null 2>&1\n");
         }
         s.push_str(&format!(
             "cat > /tmp/pacman.conf <<'EOF'\n[options]\nArchitecture = auto\n\

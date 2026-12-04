@@ -145,11 +145,13 @@ async fn mirror_snapshot(
         }))
     })
     .await;
-    let body = match body {
+    let body = match signed(app, repo, body) {
         Ok(Ok(Some(b))) => b,
         Ok(Ok(None)) => return Some(status(StatusCode::NOT_FOUND)),
         Ok(Err(e)) => {
-            tracing::warn!("{}: re-signing a version: {e}", repo.name);
+            if app.resigner.warn_once(&repo.name) {
+                tracing::warn!("{}: re-signing a version: {e}{ONCE}", repo.name);
+            }
             return Some(status(StatusCode::SERVICE_UNAVAILABLE));
         }
         Err(_) => return Some(status(StatusCode::INTERNAL_SERVER_ERROR)),
@@ -165,7 +167,7 @@ async fn mirror_snapshot(
 /// so a key rotated since signs it ([`crate::jobs::resign`]). A
 /// component's Release, which the dist's lists by its hash, stays as
 /// it is. `None`: from the tree, as where signing fails (no key now),
-/// which is logged.
+/// which is logged once until it signs again, not at every request.
 async fn snapshot(
     app: &Arc<App>,
     repo: &RepoInfo,
@@ -213,11 +215,17 @@ async fn snapshot(
         }))
     })
     .await;
-    let body = match body {
+    let body = match signed(app, repo, body) {
         Ok(Ok(Some(b))) => b,
         Ok(Ok(None)) => return None,
         Ok(Err(e)) => {
-            tracing::warn!("{}: signing a snapshot's {}: {e}", repo.name, rel.join("/"));
+            if app.resigner.warn_once(&repo.name) {
+                let at = rel.join("/");
+                tracing::warn!(
+                    "{}: signing a snapshot's {at}: {e} (served as the version holds it){ONCE}",
+                    repo.name
+                );
+            }
             return None;
         }
         Err(_) => return Some(status(StatusCode::INTERNAL_SERVER_ERROR)),
@@ -264,16 +272,35 @@ async fn resigned(
             }))
     })
     .await;
-    let body = match body {
+    let body = match signed(app, repo, body) {
         Ok(Ok(Some(b))) => b,
         Ok(Ok(None)) => return Some(status(StatusCode::NOT_FOUND)),
         Ok(Err(e)) => {
-            tracing::warn!("{}: re-signing: {e}", repo.name);
+            if app.resigner.warn_once(&repo.name) {
+                tracing::warn!("{}: re-signing: {e}{ONCE}", repo.name);
+            }
             return Some(status(StatusCode::SERVICE_UNAVAILABLE));
         }
         Err(_) => return Some(status(StatusCode::INTERNAL_SERVER_ERROR)),
     };
     Some(answer(repo, rel, body, head, inm, false))
+}
+
+/// What the log adds to a failure to sign: it is not logged again.
+const ONCE: &str = "; not logged again until it signs";
+
+/// `body`, the outcome of signing what repository `repo` serves: once
+/// it signs again, its next failure is logged
+/// ([`crate::jobs::resign::Resigner::warn_once`]).
+fn signed<T>(
+    app: &App,
+    repo: &RepoInfo,
+    body: std::result::Result<crate::Result<T>, tokio::task::JoinError>,
+) -> std::result::Result<crate::Result<T>, tokio::task::JoinError> {
+    if let Ok(Ok(_)) = &body {
+        app.resigner.signed_again(&repo.name);
+    }
+    body
 }
 
 /// The answer of a file made for the request, `body`, at `rel`: its

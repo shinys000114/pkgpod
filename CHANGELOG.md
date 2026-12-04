@@ -613,9 +613,17 @@ kept in `<data_dir>/keys`; signing (InRelease, Release.gpg,
 repomd.xml.asc, pacman signatures) and checking upstream signatures run
 in process, without gpg. `pkgpod key rotate NAME --to NEW [--days 30]`
 rotates a key: meanwhile deb Release files (hosted and re-signed
-mirrors) are signed by both keys, `key.asc` holds both and a hosted
-Release names both in `Signed-By:`; after the days the new key signs
-alone, as the default and the repositories' key where the old one was.
+mirrors) and terraform providers' sums are signed by both keys (the
+registry lists both), every `key.asc` holds both and a hosted Release
+names both in `Signed-By:`; rpm and arch repositories stay signed by
+the old key, their clients importing `key.asc` again meanwhile (`key
+list` says so); after the days the new key signs alone, as the default
+and the repositories' key where the old one was. A key in a rotation
+is neither deleted nor replaced by another key. A publish reads the
+keys that sign once, so its files agree across a rotation's end; a
+snapshot's or re-signed mirror's failure to sign is logged once until
+it signs again, and the re-signed files kept are dropped least
+recently used first.
 The console's key forms have a "Replace the
 existing key" box and its keys table a "Delete although repositories
 sign with it" box, for what the CLI's `--replace` and `--force` do; a
