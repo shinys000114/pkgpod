@@ -731,7 +731,10 @@ pub(crate) fn origin_words(app: &App, caller: &Caller, o: &pkgpod_engine::Origin
             Some(_) => format!("a hotfix on {label} (@{version}) from another repository"),
             None => format!("a hotfix on {label} (@{version})"),
         },
-        Origin::Sync { .. } => "a mirror's sync".into(),
+        Origin::Sync { serial: Some(n) } => {
+            format!("a mirror's sync, of the upstream's archive serial {n}")
+        }
+        Origin::Sync { serial: None } => "a mirror's sync".into(),
     }
 }
 

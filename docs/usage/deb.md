@@ -816,6 +816,29 @@ sudo curl -fsSL -u token:<token> -o /etc/apt/keyrings/debian.asc https://pkg.exa
 echo 'deb [signed-by=/etc/apt/keyrings/debian.asc] https://pkg.example.org/debian/ bookworm main' | sudo tee /etc/apt/sources.list.d/debian.list
 ```
 
+A mirror that keeps its syncs as versions serves them to `apt
+--snapshot` too, but its Release is the upstream's: apt takes the
+snapshots where that names them (`Snapshots:`) or where its own
+settings send the archive (`snapshot.debian.org` for Debian). A setting
+by the Release's `Label` (else its `Origin`) sends them to the mirror
+instead, before either; How to use's Pin a snapshot gives it with the
+mirror's address:
+
+```sh
+echo 'Acquire::Snapshots::URI::Override::Label::Debian "https://pkg.example.org/debian/@@SNAPSHOTID@/";' | sudo tee /etc/apt/apt.conf.d/50debian-snapshots
+sudo apt -o Acquire::Check-Valid-Until=false update --snapshot 20261101T000000Z
+sudo apt install --snapshot 20261101T000000Z <package>
+```
+
+A mirror signed by its upstream alone serves an earlier sync's Release
+as the upstream signed it, with its `Valid-Until` where it has one
+(Debian's security archive): apt is told not to check that for those
+(`check-valid-until=no` in a pinned source). A re-signed mirror's have
+none. The setting sends every source whose Release has that `Label`
+(the same archive from another mirror too) to this mirror's snapshots;
+where that is not wanted, pin by a label's or a time's address
+(`@<label>/`, `@<time>/`), which needs no setting.
+
 ### Promotion from a mirror
 
 A fixed set of a mirror's packages is kept by promoting them into a

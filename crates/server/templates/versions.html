@@ -40,7 +40,7 @@
         {% if can_write && !l.protected %}<button class="link danger" hx-post="/c/r/{{ repo }}/labels/{{ l.name|urlencode }}/delete" hx-target="#ver-result" hx-confirm="Remove label {{ l.name }}?">remove</button>{% endif %}
         {% if !l.note.is_empty() %}<div class="muted small">{{ l.note }}</div>{% endif %}</div>{% endfor %}</dd>
       <dt>Its address</dt><dd><span class="mono small"><span class="copy-src">{{ d.address }}</span> <button class="copy link" type="button">Copy</button></span></dd>
-      <dt>By time</dt><dd>{% if d.stamp.is_empty() %}<span class="muted">{{ d.stamp_note }}</span>{% else %}<span class="mono small"><span class="copy-src">{{ d.stamp_url }}</span> <button class="copy link" type="button">Copy</button></span>{% if d.apt %} <span class="muted small">· apt --snapshot {{ d.stamp }}</span>{% endif %}{% endif %}</dd>
+      <dt>By time</dt><dd>{% if d.stamp.is_empty() %}<span class="muted">{{ d.stamp_note }}</span>{% else %}<span class="mono small"><span class="copy-src">{{ d.stamp_url }}</span> <button class="copy link" type="button">Copy</button></span>{% if !d.apt.is_empty() %} <span class="muted small">· {{ d.apt }}</span>{% endif %}{% endif %}</dd>
     </dl>
     <div class="ver-changes">
       {% if let Some(p) = d.parent %}{% if d.parent_kept %}
@@ -67,7 +67,8 @@
         <select id="ver-with" name="from">{% for (n, first) in d.others %}<option value="{{ n }}"{% if first %} selected{% endif %}>@{{ n }}</option>{% endfor %}</select>
         <button type="submit">Compare</button>
       </form>{% endif %}
-      {% if can_write && !d.current %}<form class="inline" hx-post="/c/r/{{ repo }}/rollback" hx-target="#ver-result"><input type="hidden" name="version" value="{{ d.seq }}"><button type="submit" class="danger">Roll back to this…</button></form>{% endif %}
+      {% if can_write && !d.current && !mirror %}<form class="inline" hx-post="/c/r/{{ repo }}/rollback" hx-target="#ver-result"><input type="hidden" name="version" value="{{ d.seq }}"><button type="submit" class="danger">Roll back to this…</button></form>{% endif %}
+      <a class="button ver-export" href="/api/v1/repos/{{ repo|urlencode }}/export?version={{ d.seq }}" title="The files this version serves, as one tar, with a toc.json: unpacked, any web server serves it">Export @{{ d.seq }} as a tar</a>
     </div>
     {% if can_write %}
     <details class="more"><summary>Label…</summary>

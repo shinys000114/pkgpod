@@ -1134,14 +1134,35 @@ pub(crate) fn usage(
         } else {
             "<the upstream's key>".into()
         };
+        let comps = if comps.is_empty() {
+            "main".into()
+        } else {
+            comps.join(" ")
+        };
         out.push(UseLine {
             label: "Source".into(),
             text: format!(
-                "echo 'deb [signed-by={key}] {base} {dist} {}' | sudo tee /etc/apt/sources.list.d/{}.list",
-                if comps.is_empty() { "main".into() } else { comps.join(" ") },
+                "echo 'deb [signed-by={key}] {base} {dist} {comps}' | sudo tee /etc/apt/sources.list.d/{}.list",
                 r.name
             ),
         });
+        // A sync kept as a version, at its label's address.
+        if let Some(label) = r
+            .versioned_mirror()
+            .then(|| app.engine.labels(&r.name).ok())
+            .flatten()
+            .and_then(|l| l.into_iter().next())
+        {
+            let t = AptSource::of(app, r, &dist);
+            out.push(UseLine {
+                label: format!("Pinned to the label {}", label.name),
+                text: format!(
+                    "deb{} {base}@{}/ {dist} {comps}",
+                    t.pinned_opt(),
+                    label.name
+                ),
+            });
+        }
         if !dists.is_empty() {
             out.push(UseLine {
                 label: "Dists".into(),
@@ -1249,8 +1270,8 @@ pub(crate) fn usage(
 }
 
 /// What How to use's Pin a snapshot pins a hosted deb repository's
-/// clients to: the version current at a time (`YYYYMMDDTHHMMSSZ`), or
-/// a label's.
+/// clients to (or a deb mirror's that keeps its syncs as versions): the
+/// version current at a time (`YYYYMMDDTHHMMSSZ`), or a label's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Pin {
     Time(String),
@@ -1288,14 +1309,165 @@ pub(crate) fn default_pin(app: &App, r: &pkgpod_engine::RepoInfo) -> Option<Pin>
     Some(Pin::Time(time_stamp(v.created)))
 }
 
-/// How to use's lines that pin hosted deb repository `r`'s clients
-/// (at its address from `urls` on `host`, its dist `want`) to `pin`:
-/// a time with `apt --snapshot` and a deb822 `Snapshot:` where its
-/// Release files say where its snapshots are (`Snapshots:`, which it
-/// has with an address of its own, and apt 2.8 reads only with an
-/// `Origin` or a `Label`), else at the time's address (`@<time>/`, sent
-/// to the version current then); a label at its address. Labelled
-/// `Pinned to ...`: the Pin a snapshot way's.
+/// How apt is pointed at a deb repository (a hosted one, or a mirror)
+/// in How to use: its dist and components, whether that has source
+/// packages, and how apt trusts it; and, for a mirror, what its dist's
+/// Release says of it.
+pub(crate) struct AptSource {
+    pub(crate) dist: String,
+    pub(crate) comps: String,
+    pub(crate) has_src: bool,
+    /// The keyring apt checks it with (a placeholder for a mirror signed
+    /// by its upstream's key alone); empty: not signed.
+    pub(crate) key: String,
+    /// A mirror: its Release's `Origin` and `Label`, and whether its
+    /// snapshots keep the upstream's `Valid-Until` (it is not re-signed
+    /// and its Release has one), so apt must be told not to check it.
+    pub(crate) origin: String,
+    pub(crate) label: String,
+    pub(crate) keeps_valid_until: bool,
+}
+
+impl AptSource {
+    /// Of deb repository `r`, its dist `want` (else the default).
+    pub(crate) fn of(app: &App, r: &pkgpod_engine::RepoInfo, want: &str) -> AptSource {
+        if r.kind == Kind::Mirror {
+            let (dists, comps, _) = crate::jobs::mirror_pkgs::tree_index(&r.tree_dir());
+            let dist = dists
+                .iter()
+                .find(|d| *d == want)
+                .or(dists.first())
+                .cloned()
+                .unwrap_or_else(|| "<dist>".into());
+            let resign = r.setting_bool("resign");
+            let rel = release_head(&r.tree_dir().join("dists").join(&dist));
+            let field = |k: &str| {
+                rel.lines()
+                    .find_map(|l| l.strip_prefix(k)?.strip_prefix(':'))
+                    .map(|v| v.trim().to_string())
+                    .unwrap_or_default()
+            };
+            return AptSource {
+                comps: if comps.is_empty() {
+                    "main".into()
+                } else {
+                    comps.join(" ")
+                },
+                has_src: r.setting_bool("sources"),
+                key: if resign {
+                    format!("/etc/apt/keyrings/{}.asc", r.name)
+                } else {
+                    "<the upstream's key>".into()
+                },
+                origin: field("Origin"),
+                label: field("Label"),
+                keeps_valid_until: !resign && !field("Valid-Until").is_empty(),
+                dist,
+            };
+        }
+        let (_, dist, comps) = deb_dists(app, r, want);
+        let mut e = pkgpod_engine::Edit::new(app.engine.objects(), current_root(app, r));
+        let has_src = pkgpod_deb::source::dirs(&mut e)
+            .map(|v| v.iter().any(|(_, d, _, _)| *d == dist))
+            .unwrap_or(false);
+        AptSource {
+            dist,
+            comps,
+            has_src,
+            key: if r.setting_bool("sign") {
+                format!("/etc/apt/keyrings/{}.asc", r.name)
+            } else {
+                String::new()
+            },
+            origin: String::new(),
+            label: String::new(),
+            keeps_valid_until: false,
+        }
+    }
+
+    /// The options of a one-line source pinned to a snapshot.
+    pub(crate) fn pinned_opt(&self) -> String {
+        let check = if self.keeps_valid_until {
+            " check-valid-until=no"
+        } else {
+            ""
+        };
+        if self.key.is_empty() {
+            format!(" [trusted=yes{check}]")
+        } else {
+            format!(" [signed-by={}{check}]", self.key)
+        }
+    }
+
+    /// The trust lines of a .sources file pinned to a snapshot.
+    pub(crate) fn pinned_trust(&self) -> String {
+        let trust = if self.key.is_empty() {
+            "Trusted: yes".to_string()
+        } else {
+            format!("Signed-By: {}", self.key)
+        };
+        if self.keeps_valid_until {
+            format!("{trust}\nCheck-Valid-Until: no")
+        } else {
+            trust
+        }
+    }
+
+    /// The setting that sends apt's snapshots of a mirror (its Release
+    /// named by its `Label`, else its `Origin`) to `base`, before
+    /// where the Release itself names (its upstream's `Snapshots:`);
+    /// none where neither names it as apt's settings can (apt 2.8 takes
+    /// snapshots only of a Release with one).
+    pub(crate) fn snapshots_override(&self, base: &str) -> Option<String> {
+        let word = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._+".contains(c))
+        };
+        let (by, name) = if word(&self.label) {
+            ("Label", &self.label)
+        } else if word(&self.origin) {
+            ("Origin", &self.origin)
+        } else {
+            return None;
+        };
+        Some(format!(
+            "Acquire::Snapshots::URI::Override::{by}::{name} \"{base}@@SNAPSHOTID@/\";"
+        ))
+    }
+}
+
+/// The first lines of a dist's Release (its InRelease's, without one):
+/// what it says of itself; empty when neither reads.
+fn release_head(dist: &std::path::Path) -> String {
+    use std::io::Read;
+    for name in ["Release", "InRelease"] {
+        let mut head = Vec::new();
+        let read = std::fs::File::open(dist.join(name))
+            .and_then(|f| f.take(16 << 10).read_to_end(&mut head));
+        if read.is_ok() {
+            return String::from_utf8_lossy(&head).into_owned();
+        }
+    }
+    String::new()
+}
+
+/// How to use's lines that pin deb repository `r`'s clients (at its
+/// address from `urls` on `host`, its dist `want`) to `pin`, for a
+/// hosted repository or a mirror that keeps its syncs as versions:
+/// - a time, with `apt --snapshot` and a deb822 `Snapshot:` where apt
+///   finds where its snapshots are: a hosted repository's Release
+///   files say so (`Snapshots:`, which it has with an address of its
+///   own, and apt 2.8 reads only with an `Origin` or a `Label`); for a
+///   mirror, whose Release is its upstream's (naming the upstream's
+///   snapshots, if any), a setting of apt's sends them here
+///   ([`AptSource::snapshots_override`]). Else at the time's address
+///   (`@<time>/`, sent to the version current then);
+/// - a label, at its address.
+///
+/// A mirror signed by its upstream alone serves its snapshots' Release
+/// as the upstream signed it, its `Valid-Until` too: apt is told not to
+/// check that. Labelled `Pinned to ...`: the Pin a snapshot way's.
 pub(crate) fn snapshot_lines(
     app: &App,
     r: &pkgpod_engine::RepoInfo,
@@ -1304,31 +1476,62 @@ pub(crate) fn snapshot_lines(
     want: &str,
     pin: &Pin,
 ) -> Vec<UseLine> {
-    if r.format != "deb" || r.kind != Kind::Hosted {
+    if r.format != "deb" || !(r.kind == Kind::Hosted || r.versioned_mirror()) {
         return Vec::new();
     }
     let base = base_url(app, r, urls, host);
-    let (_, dist, comps) = deb_dists(app, r, want);
-    let mut e = pkgpod_engine::Edit::new(app.engine.objects(), current_root(app, r));
-    let has_src = pkgpod_deb::source::dirs(&mut e)
-        .map(|v| v.iter().any(|(_, d, _, _)| *d == dist))
-        .unwrap_or(false);
-    let key = format!("/etc/apt/keyrings/{}.asc", r.name);
-    let signed = r.setting_bool("sign");
-    let (opt, trust) = if signed {
-        (format!(" [signed-by={key}]"), format!("Signed-By: {key}"))
-    } else {
-        (" [trusted=yes]".to_string(), "Trusted: yes".to_string())
-    };
+    let src = AptSource::of(app, r, want);
+    let (dist, comps) = (&src.dist, &src.comps);
+    let (opt, trust) = (src.pinned_opt(), src.pinned_trust());
     let sources = |uri: &str, snapshot: &str| {
         format!(
             "sudo tee /etc/apt/sources.list.d/{}.sources <<'EOF'\nTypes: deb{}\nURIs: {uri}\nSuites: {dist}\nComponents: {comps}\n{snapshot}{trust}\nEOF",
             r.name,
-            if has_src { " deb-src" } else { "" },
+            if src.has_src { " deb-src" } else { "" },
         )
     };
     let line = |label: String, text: String| UseLine { label, text };
+    let at_address = |t: &str| {
+        vec![
+            line(
+                "Pinned to a time: the version current then, at its time's address".into(),
+                format!("deb{opt} {base}@{t}/ {dist} {comps}"),
+            ),
+            line(
+                "Pinned to a time, in the .sources file".into(),
+                sources(&format!("{base}@{t}/"), ""),
+            ),
+        ]
+    };
     match pin {
+        Pin::Time(t) if r.kind == Kind::Mirror => match src.snapshots_override(&base) {
+            Some(conf) => vec![
+                line(
+                    "Pinned to a time: apt asks this mirror for its snapshots (once on each machine)"
+                        .into(),
+                    format!(
+                        "echo '{conf}' | sudo tee /etc/apt/apt.conf.d/50{}-snapshots",
+                        r.name
+                    ),
+                ),
+                line(
+                    "Pinned to a time (apt 2.7 or later): the version current then".into(),
+                    format!(
+                        "sudo apt{} update --snapshot {t}\nsudo apt install --snapshot {t} <package>",
+                        if src.keeps_valid_until {
+                            " -o Acquire::Check-Valid-Until=false"
+                        } else {
+                            ""
+                        }
+                    ),
+                ),
+                line(
+                    "Pinned to a time for good, in the .sources file".into(),
+                    sources(&base, &format!("Snapshot: {t}\n")),
+                ),
+            ],
+            None => at_address(t),
+        },
         Pin::Time(t) => {
             let named = !r.setting_str("origin").is_empty() || !r.setting_str("label").is_empty();
             if !urls.is_empty() && named {
@@ -1345,16 +1548,7 @@ pub(crate) fn snapshot_lines(
                     ),
                 ]
             } else {
-                vec![
-                    line(
-                        "Pinned to a time: the version current then, at its time's address".into(),
-                        format!("deb{opt} {base}@{t}/ {dist} {comps}"),
-                    ),
-                    line(
-                        "Pinned to a time, in the .sources file".into(),
-                        sources(&format!("{base}@{t}/"), ""),
-                    ),
-                ]
+                at_address(t)
             }
         }
         Pin::Label(l) => vec![
@@ -1745,7 +1939,7 @@ pub(crate) fn use_render(
         ),
         _ => String::new(),
     };
-    let pin = if r.format == "deb" && r.kind == Kind::Hosted {
+    let pin = if r.format == "deb" && (r.kind == Kind::Hosted || r.versioned_mirror()) {
         chosen.or_else(|| default_pin(app, r))
     } else {
         None
@@ -1973,6 +2167,52 @@ mod tests {
             }),
             scope: None,
         }
+    }
+
+    /// A mirror's snapshots are asked of it by apt's setting keyed by
+    /// its Release's Label, else its Origin, as apt's configuration can
+    /// name them (no spaces); none without either. Pinned to a snapshot,
+    /// a mirror signed by its upstream alone is not checked for the
+    /// upstream's Valid-Until.
+    #[test]
+    fn console_use_mirror_snapshots_override_by_label_else_origin() {
+        let src = |origin: &str, label: &str| AptSource {
+            dist: "stable".into(),
+            comps: "main".into(),
+            has_src: false,
+            key: String::new(),
+            origin: origin.into(),
+            label: label.into(),
+            keeps_valid_until: false,
+        };
+        let base = "https://pkg.example.org/debian/";
+        let at = "\"https://pkg.example.org/debian/@@SNAPSHOTID@/\";";
+        assert_eq!(
+            src("Debian", "Debian-Security").snapshots_override(base),
+            Some(format!(
+                "Acquire::Snapshots::URI::Override::Label::Debian-Security {at}"
+            ))
+        );
+        assert_eq!(
+            src("Acme", "Acme tools").snapshots_override(base),
+            Some(format!(
+                "Acquire::Snapshots::URI::Override::Origin::Acme {at}"
+            ))
+        );
+        assert_eq!(src("", "").snapshots_override(base), None);
+        assert_eq!(src("Acme Inc", "").snapshots_override(base), None);
+        assert_eq!(src("", "").pinned_opt(), " [trusted=yes]");
+        let mut up = src("Debian", "Debian");
+        up.key = "<the upstream's key>".into();
+        up.keeps_valid_until = true;
+        assert_eq!(
+            up.pinned_opt(),
+            " [signed-by=<the upstream's key> check-valid-until=no]"
+        );
+        assert_eq!(
+            up.pinned_trust(),
+            "Signed-By: <the upstream's key>\nCheck-Valid-Until: no"
+        );
     }
 
     /// Pin a snapshot (hosted deb): a time or one of its labels is

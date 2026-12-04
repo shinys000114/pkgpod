@@ -190,7 +190,8 @@ pub(crate) fn repo_tabs(
         v.push(catalog);
         v.push(browse);
     }
-    if !mirror {
+    // A mirror's when it keeps its syncs as versions.
+    if !mirror || r.versioned_mirror() {
         v.push(t("versions", "Versions", format!("/r/{n}/versions")));
     }
     v.push(t("use", "How to use", format!("/r/{n}/use")));

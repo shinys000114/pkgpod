@@ -2426,3 +2426,222 @@ fn console_mirror_status_hides_the_upstream_path_from_anonymous_viewers() {
         "{home}"
     );
 }
+
+/// A mirror that keeps its syncs as versions has the Versions tab: its
+/// syncs as versions, made by a sync; a label form to who may write it,
+/// no rollback (what it holds is the upstream's). Export downloads the
+/// version shown as one tar, for every reader of the repository, a
+/// hosted one's too; one who may not read it gets neither the tab nor
+/// the tar. A mirror that keeps none has no such tab.
+#[test]
+fn console_versions_of_a_mirror_and_export_for_readers() {
+    let s = Server::start();
+    s.add_repo("src files visibility=public overwrite=true");
+    s.cli_upload_text("a.txt", "one", "src -s path=iso/");
+    let up = s.url("/src/");
+    s.add_repo(&format!("m files mirror source={up} versions=true"));
+    s.add_repo(&format!("plain files mirror source={up}"));
+    let out = s.pkgpod("sync m --wait");
+    assert!(out.contains("; version 1"), "{out}");
+    s.cli_upload_text("b.txt", "two", "src -s path=iso/");
+    let out = s.pkgpod("sync m --wait");
+    assert!(out.contains("; version 2"), "{out}");
+    s.add_user("rd", &[("m", "read"), ("plain", "read"), ("src", "read")]);
+    s.add_user("wr", &[("m", "write")]);
+    s.add_user("nobody", &[]);
+    let rd = Console::login(&s, "rd", "rd-password");
+    let page = rd.text("/r/m");
+    assert!(page.contains("hx-get=\"/r/m/versions\""), "{page}");
+    let plain = rd.text("/r/plain");
+    assert!(!plain.contains("/versions\""), "{plain}");
+    let export = "href=\"/api/v1/repos/m/export?version=2\"";
+    let part = rd.text("/r/m/versions");
+    for want in [
+        "Version @2",
+        "a mirror&#39;s sync",
+        export,
+        "Export @2 as a tar",
+        "those of the last 30 days; the current one and labelled ones always",
+        "/m/@20",
+    ] {
+        assert!(part.contains(want), "{want}: {part}");
+    }
+    for not in ["Roll back to this", "Label…"] {
+        assert!(!part.contains(not), "{not}: {part}");
+    }
+    // The tar, with the session that reads.
+    let tar = |c: &Console, path: &str| {
+        let r = c.get(path).send().unwrap();
+        let st = r.status().as_u16();
+        let h = |k: &str| {
+            r.headers()
+                .get(k)
+                .map(|v| v.to_str().unwrap().to_string())
+                .unwrap_or_default()
+        };
+        let (ty, seq) = (h("content-type"), h("x-pkgpod-version"));
+        (st, ty, seq, r.bytes().unwrap().to_vec())
+    };
+    let (st, ty, seq, body) = tar(&rd, "/api/v1/repos/m/export?version=2");
+    assert_eq!(
+        (st, ty.as_str(), seq.as_str()),
+        (200, "application/x-tar", "2")
+    );
+    assert_eq!(&body[..8], b"toc.json", "the table of contents first");
+    // An older version's, and a hosted one's, alike.
+    let part = rd.text("/r/m/versions?v=1");
+    assert!(
+        part.contains("href=\"/api/v1/repos/m/export?version=1\""),
+        "{part}"
+    );
+    let part = rd.text("/r/src/versions");
+    assert!(
+        part.contains("href=\"/api/v1/repos/src/export?version="),
+        "{part}"
+    );
+    // Who may write it labels, still without a rollback.
+    let wr = Console::login(&s, "wr", "wr-password");
+    let part = wr.text("/r/m/versions");
+    assert!(part.contains("Label…") && part.contains(export), "{part}");
+    assert!(!part.contains("Roll back to this"), "{part}");
+    let made = wr.send("/c/r/m/labels", &[("version", "1"), ("name", "first")]);
+    assert!(made.contains("first · pinned · @1"), "{made}");
+    // Who may not read it: neither.
+    let nobody = Console::login(&s, "nobody", "nobody-password");
+    let part = nobody.text("/r/m/versions");
+    assert!(
+        part.contains("class=\"error\"") && !part.contains("export"),
+        "{part}"
+    );
+    let (st, _, _, _) = tar(&nobody, "/api/v1/repos/m/export?version=2");
+    assert_eq!(st, 404);
+}
+
+/// How to use of a deb mirror that keeps its syncs as versions, signed
+/// by its upstream alone, whose Release (the upstream's) names the
+/// upstream's own snapshots: Pin a snapshot gives apt's setting that
+/// asks this mirror for them instead (by the Release's Label), with
+/// `apt --snapshot` told not to check the upstream's Valid-Until; apt,
+/// with that setting alone, takes the sync current at the time, which
+/// the upstream (no version then) could not give. A label's address is
+/// the other pin.
+#[test]
+fn console_use_pins_a_versioned_mirror_with_apt() {
+    if !have("dpkg-deb") || !have("gpg") || !have("apt-get") {
+        return;
+    }
+    use crate::formats::{main_key, outcome};
+    let s = Server::start();
+    main_key(&s);
+    let up = s.url("/up/");
+    s.add_repo(&format!(
+        "up deb visibility=public origin=Acme label=AcmeArchive urls={up} valid_days=7"
+    ));
+    s.pkgpod("op up dist-set name=stable components=main -y");
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    let upload = |v: &str| {
+        let deb = build_deb(&debs, "hello", v, "all", "xz", "");
+        s.pkgpod(&format!("upload up {} -s dists=stable", deb.display()));
+    };
+    upload("1.0");
+    let (_, up_key) = get(&format!("{up}key.asc"), None);
+    s.add_repo_with(
+        &format!(
+            "mir deb mirror source={up} dists=stable components=main visibility=public versions=true"
+        ),
+        &[&format!("keyring={up_key}")],
+    );
+    s.pkgpod("sync mir --wait");
+    upload("1.1");
+    s.pkgpod("sync mir --wait");
+    // The syncs an hour apart, a month ago.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let start = (now - 30 * 86400) / 3600 * 3600;
+    sql(
+        &s,
+        &format!(
+            "UPDATE versions SET created = {start} + seq * 3600,
+                 replaced = CASE WHEN replaced IS NULL THEN NULL
+                                 ELSE {start} + (seq + 1) * 3600 END
+             WHERE repo = (SELECT id FROM repos WHERE name = 'mir')"
+        ),
+    );
+    let t1 = jiff::Timestamp::from_second(start + 3600 + 1800)
+        .unwrap()
+        .strftime("%Y%m%dT%H%M%SZ")
+        .to_string();
+    let mir = s.url("/mir/");
+    let (_, rel) = get(&format!("{mir}dists/stable/Release"), None);
+    assert!(
+        rel.contains(&format!("Snapshots: {up}@@SNAPSHOTID@/")),
+        "{rel}"
+    );
+
+    let adm = Console::admin(&s, "adm");
+    let used = adm.text(&format!("/r/mir/use?at={t1}"));
+    let conf = format!(
+        "Acquire::Snapshots::URI::Override::Label::AcmeArchive &#34;{mir}@@SNAPSHOTID@/&#34;;"
+    );
+    for want in [
+        "id=\"use-way-pin\" checked>",
+        &format!("echo &#39;{conf}&#39; | sudo tee /etc/apt/apt.conf.d/50mir-snapshots"),
+        &format!("sudo apt -o Acquire::Check-Valid-Until=false update --snapshot {t1}"),
+        &format!(
+            "Snapshot: {t1}\nSigned-By: &#60;the upstream&#39;s key&#62;\nCheck-Valid-Until: no\n"
+        ),
+    ] {
+        assert!(used.contains(want), "{want}: {used}");
+    }
+    // apt, with the setting as given: the first sync, from this mirror.
+    let a = s.dir.path().join("apt");
+    for d in [
+        "etc/keyrings",
+        "state/lists/partial",
+        "cache/archives/partial",
+    ] {
+        std::fs::create_dir_all(a.join(d)).unwrap();
+    }
+    std::fs::write(a.join("status"), "").unwrap();
+    let kr = a.join("etc/keyrings/up.asc");
+    std::fs::write(&kr, &up_key).unwrap();
+    let line = format!("deb [signed-by={}] {mir} stable main\n", kr.display());
+    std::fs::write(a.join("etc/sources.list"), line).unwrap();
+    let file = a.join("snapshots.conf");
+    std::fs::write(&file, conf.replace("&#34;", "\"") + "\n").unwrap();
+    let file = file.display().to_string();
+    let snap = ["-c", &file, "-o", "Acquire::Check-Valid-Until=false"];
+    let run = |args: &[&str]| {
+        let all: Vec<&str> = snap.iter().chain(args).copied().collect();
+        outcome(apt(&a, &all))
+    };
+    let (ok, said) = run(&["update"]);
+    assert!(ok, "{said}");
+    let (ok, said) = run(&["update", "--snapshot", &t1]);
+    assert!(ok && !said.contains("W: "), "{said}");
+    assert!(said.contains(&format!("/mir/@{t1} stable")), "{said}");
+    let (ok, said) = run(&["download", "--snapshot", &t1, "hello"]);
+    assert!(ok, "{said}");
+    assert!(a.join("hello_1.0_all.deb").is_file(), "{said}");
+    // Without it, apt asks the upstream's snapshots, which have none then.
+    let (ok, said) = outcome(apt(&a, &["update", "--snapshot", &t1]));
+    assert!(!ok && said.contains(&format!("/up/@{t1}")), "{said}");
+
+    // A label: its address; the Versions tab says how apt takes a time.
+    s.pkgpod("label mir first --version 1");
+    let used = adm.text("/r/mir/use?at=first");
+    assert!(
+        used.contains(&format!(
+            "deb [signed-by=&#60;the upstream&#39;s key&#62; check-valid-until=no] {mir}@first/ stable main"
+        )),
+        "{used}"
+    );
+    let part = adm.text("/r/mir/versions?v=1");
+    assert!(
+        part.contains("with How to use&#39;s Pin a snapshot setting"),
+        "{part}"
+    );
+}

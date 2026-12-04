@@ -9,7 +9,12 @@
 //! how it was made and where that came from, step by step as far as
 //! the viewer may read, its labels and addresses (its number's, its
 //! time's), what it changed from the version it was made from (by
-//! package), and what its dependency check found.
+//! package), what its dependency check found, and Export (the version
+//! as one tar, [`api::export`], for every reader).
+//!
+//! A mirror that keeps its syncs as versions has the tab too: each sync
+//! that changed something is a version, labelled and pinned to as a
+//! hosted repository's; it takes no rollback.
 
 use std::collections::HashSet;
 
@@ -218,8 +223,9 @@ pub struct Detail {
     pub stamp: String,
     pub stamp_url: String,
     pub stamp_note: String,
-    /// apt reads its time (`apt --snapshot`): a deb repository.
-    pub apt: bool,
+    /// How apt reads its time (`apt --snapshot`), for a deb
+    /// repository; empty for another.
+    pub apt: String,
     pub changes: Changes,
     pub deps: Option<Deps>,
     /// The other versions kept, to compare with, and which one is
@@ -232,6 +238,8 @@ pub struct Detail {
 pub(crate) struct VersionsPart {
     pub(crate) repo: String,
     pub(crate) rows: Vec<VersionRow>,
+    /// A mirror's: its versions are its syncs (no rollback).
+    pub(crate) mirror: bool,
     pub(crate) can_write: bool,
     /// Whether the viewer may protect and unprotect labels.
     pub(crate) can_admin: bool,
@@ -338,14 +346,11 @@ pub(crate) async fn versions_tab(
         .collect();
     let path = r.setting_list("label_path");
     let int = |k: &str, d: i64| r.settings.get(k).and_then(Value::as_i64).unwrap_or(d);
-    let keep = format!(
-        "Every version stays served at its own address while it is kept: the newest {} and those of the last {} days; the current one and labelled ones always.",
-        int("keep_versions", 50),
-        int("keep_days", 30)
-    );
+    let keep = keep_words(int("keep_versions", 50), int("keep_days", 30));
     render(&VersionsPart {
         repo,
         rows,
+        mirror: r.kind == Kind::Mirror,
         can_write,
         can_admin,
         labels: label_chips(labels, &path, &base),
@@ -354,6 +359,20 @@ pub(crate) async fn versions_tab(
         detail,
         graph,
     })
+}
+
+/// What retention keeps, in words: the newest `versions` (0: none by
+/// count) and those of the last `days` (0: none by age).
+fn keep_words(versions: i64, days: i64) -> String {
+    let kept = match (versions, days) {
+        (0, 0) => "no other".to_string(),
+        (0, d) => format!("those of the last {d} days"),
+        (n, 0) => format!("the newest {n}"),
+        (n, d) => format!("the newest {n} and those of the last {d} days"),
+    };
+    format!(
+        "Every version stays served at its own address while it is kept: {kept}; the current one and labelled ones always."
+    )
 }
 
 /// Labels as chips, those of label path `path` first in its order, then
@@ -443,6 +462,13 @@ fn detail_of(
         &r.setting_list("label_path"),
         base,
     );
+    let apt = match (r.format.as_str(), r.kind) {
+        ("deb", Kind::Mirror) => {
+            format!("apt --snapshot {stamp}, with How to use's Pin a snapshot setting")
+        }
+        ("deb", _) => format!("apt --snapshot {stamp}"),
+        _ => String::new(),
+    };
     let provenance = x["provenance"]
         .as_object()
         .map(|p| p.iter().map(|(k, v)| (k.clone(), s(v))).collect())
@@ -471,7 +497,7 @@ fn detail_of(
         },
         stamp,
         stamp_note,
-        apt: r.format == "deb",
+        apt,
         changes,
         deps: deps_of(role, &x["checks"]),
         others: list
