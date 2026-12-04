@@ -43,7 +43,8 @@
       <input type="radio" name="pkg-tab" id="pkg-tab-about" checked><label for="pkg-tab-about">About</label>
       <input type="radio" name="pkg-tab" id="pkg-tab-versions"><label for="pkg-tab-versions">Versions <span class="count">{{ choices.len() }}</span></label>
       {% if format == "deb" %}<input type="radio" name="pkg-tab" id="pkg-tab-deps"><label for="pkg-tab-deps">Depends on <span class="count">{{ relations.len() }}</span></label>
-      <input type="radio" name="pkg-tab" id="pkg-tab-used"><label for="pkg-tab-used">Used by <span class="count">{{ used_by.len() }}</span></label>{% endif %}
+      <input type="radio" name="pkg-tab" id="pkg-tab-used"><label for="pkg-tab-used">Used by <span class="count">{{ used_by.len() }}</span></label>
+      <input type="radio" name="pkg-tab" id="pkg-tab-files"><label for="pkg-tab-files">Files{% if files_none.is_empty() %} <span class="count">{{ files_total }}</span>{% endif %}</label>{% endif %}
       <div class="way">
         {% if about.is_empty() && summary.is_empty() %}<p class="empty">It says nothing of itself.</p>{% else %}<div class="about">{% if !summary.is_empty() %}<p><b>{{ summary }}</b></p>{% endif %}{% if !about.is_empty() %}<p class="pre-line">{{ about }}</p>{% endif %}</div>{% endif %}
       </div>
@@ -66,6 +67,12 @@
           <tbody>{% for u in used_by %}<tr><td><a href="{{ u.href }}"><b>{{ u.name }}</b></a> <span class="mono muted">{{ u.version }}</span></td><td class="mono">{{ u.relation }}</td><td class="muted">{{ u.repo }}</td></tr>{% endfor %}</tbody>
         </table></div>{% endif %}
         {% if !used_all %}<p class="muted small card-body">Only the first {{ used_looked }} packages were looked at.</p>{% endif %}
+      </div>
+      <div class="way">
+        {% if !files_none.is_empty() %}<p class="empty">{{ files_none }}</p>{% else if files.is_empty() %}<p class="empty">It holds no files.</p>{% else %}
+        <p class="muted small card-body files-note">{% if files.len() < files_total %}The first {{ files.len() }} of its {{ files_total }} files{% else %}Its {{ files_total }} file{% if files_total != 1 %}s{% endif %}{% endif %}, in {{ files_place }}, as its upload listed them (directories left out). <a href="/search/contents">Which package holds a file</a> looks through every repository you may read.</p>
+        <pre class="log pkg-files">{% for p in files %}/{{ p }}
+{% endfor %}</pre>{% endif %}
       </div>
       {% endif %}
     </div>

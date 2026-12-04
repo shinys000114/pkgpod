@@ -163,6 +163,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/c/jobs/{id}/allow-missing", post(job_allow_missing))
         .route("/search", get(search_page))
         .route("/search/rows", get(search_rows))
+        .route("/search/contents", get(contents_page))
+        .route("/search/contents/rows", get(contents_rows))
         .route("/account", get(account_page))
         .route("/c/password", post(password))
         .route("/c/tokens", post(token_create))

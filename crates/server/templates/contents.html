@@ -1,0 +1,19 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{% extends "base.html" %}
+{% block title %}Files in packages · Search · pkgpod{% endblock %}
+{% block crumb %}<a href="/search">Search</a><span class="sep" aria-hidden="true">/</span><b>Files in packages</b>{% endblock %}
+{% block main %}
+<div class="page-head"><div class="title"><h1>Search</h1><p class="sub">Which packages hold a file: in the deb repositories you may read, a hosted one's packages by the files their uploads listed, a mirror's by the Contents files of its dists.</p></div></div>
+<nav class="tabs" aria-label="Search">
+  <a class="tab" href="/search">Packages</a>
+  <a class="tab" href="/search/contents" aria-selected="true">Files in packages</a>
+</nav>
+<div class="card">
+  <div class="card-head"><form class="inline" method="get" action="/search/contents" role="search" hx-get="/search/contents/rows" hx-target="#rows" hx-trigger="submit, load">
+    <input type="search" name="path" value="{{ path }}" placeholder="/usr/bin/hello or libhello.so*" aria-label="A file's path, or a glob" autofocus spellcheck="false">
+    <button type="submit">Search</button>
+  </form></div>
+  <div id="rows"></div>
+  <div class="card-body muted small">A path with a <span class="mono">/</span> is matched whole, one without by the file's name in any directory; <span class="mono">*</span> matches any characters. Hosted repositories are looked through first, then mirrors (a large one's Contents take seconds), at most {{ limit }} files and 20 seconds. A package uploaded before lists were kept is found once its dist is published again.</div>
+</div>
+{% endblock %}

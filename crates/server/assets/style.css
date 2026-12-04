@@ -775,6 +775,8 @@ table.repos td.acts { vertical-align: top; }
 .card > .ways.pkg-tabs { padding: .75rem 1.1rem 0; }
 .card > .ways.pkg-tabs > .way { margin: .75rem -1.1rem 0; border-top: 1px solid var(--line); }
 .pkg-tabs .about { padding: 1rem 1.1rem; }
+.pkg-tabs .files-note { padding-bottom: 0; }
+.pkg-tabs pre.pkg-files { margin: 0 1.1rem 1rem; }
 .pre-line { white-space: pre-line; overflow-wrap: anywhere; }
 tr.on td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 

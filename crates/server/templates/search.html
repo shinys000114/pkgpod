@@ -3,6 +3,10 @@
 {% block title %}Search · pkgpod{% endblock %}
 {% block main %}
 <div class="page-head"><div class="title"><h1>Search</h1><p class="sub">Packages of every repository you may read, by part of the name; or a file by its sha256: where and when it appeared.</p></div></div>
+<nav class="tabs" aria-label="Search">
+  <a class="tab" href="/search" aria-selected="true">Packages</a>
+  <a class="tab" href="/search/contents">Files in packages</a>
+</nav>
 <div class="card">
   <div class="card-head"><input type="search" name="q" value="{{ q }}" placeholder="package name or sha256" aria-label="Package name or sha256" autofocus hx-get="/search/rows" hx-trigger="input changed delay:300ms, load" hx-target="#rows"></div>
   <div id="rows"></div>

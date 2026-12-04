@@ -1,0 +1,15 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{% if rows.is_empty() %}<p class="empty">{% if unsearched.is_empty() %}No package of a repository you may read holds a file of <span class="mono">{{ path }}</span>.{% else %}No package found holding a file of <span class="mono">{{ path }}</span> in the repositories looked through.{% endif %}</p>{% else %}
+<div class="card-body muted small">{% if more %}The first {{ limit }} files found of <span class="mono">{{ path }}</span>: there are more. Give more of the path to find the rest.{% else %}{{ rows.len() }} file{% if rows.len() != 1 %}s{% endif %} of <span class="mono">{{ path }}</span>.{% endif %}</div>
+<div class="table-wrap"><table class="contents-hits">
+  <thead><tr><th>File</th><th>Package</th><th>Version</th><th>Repository</th><th>Where</th><th>Arch</th></tr></thead>
+  <tbody>{% for h in rows %}<tr>
+    <td class="mono-wrap">/{{ h.path }}</td>
+    <td>{% if h.href.is_empty() %}<b>{{ h.package }}</b>{% else %}<a href="{{ h.href }}"><b>{{ h.package }}</b></a>{% endif %}</td>
+    <td class="mono">{% if h.version.is_empty() %}<span class="muted">not listed</span>{% else %}{{ h.version }}{% endif %}</td>
+    <td><a href="/r/{{ h.repo }}">{{ h.repo }}</a></td>
+    <td class="muted nowrap">{{ h.place }}</td>
+    <td class="muted">{{ h.arch }}</td>
+  </tr>{% endfor %}</tbody>
+</table></div>{% endif %}
+{% if !unsearched.is_empty() %}<p class="card-body error">Not looked through in time, or not readable now: {% for n in unsearched %}<a href="/r/{{ n }}">{{ n }}</a>{% if !loop.last %}, {% endif %}{% endfor %}.</p>{% endif %}

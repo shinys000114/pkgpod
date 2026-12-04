@@ -1670,7 +1670,13 @@ packages across repositories by part of their name, and a file by its
 sha256 (`sha256:` before it or not): each path of a repository you may
 read that held it, from which version and when, whether the current
 version holds it, and the versions kept that do with their labels (as
-`pkgpod blob`). Mirrors (`/mirrors`, from the Overview's Mirrors card)
+`pkgpod blob`). Its Files in packages (`/search/contents`) finds which
+packages hold a file of a path or a glob, as `pkgpod contents` does,
+in the deb repositories you may read: each with its version,
+repository, dist and architecture, a hosted repository's package
+linked to its page; at most 200, saying when there are more, and
+naming the repositories not looked through in time. Mirrors
+(`/mirrors`, from the Overview's Mirrors card)
 shows how each mirror you may read stands, as a host's page does: its
 last sync (linked to its job), its last good one, how far its upstream
 is ahead, its next run, its size and its upstream (whole to who may
@@ -1702,7 +1708,10 @@ install it (for deb: apt, this version, the `.deb` where it is
 served), what it says of itself (a deb package's description), every
 file of it with when it came in, by which version and who, its size,
 downloads and a download; for deb what it depends on and what depends
-on it, each linked where a repository you read has it; Details (where,
+on it, each linked where a repository you read has it, and its Files
+(those its upload listed, the first 2000 shown; where there is no
+list, why: uploaded before lists were kept, until its dist is
+published again, or the reason its upload gave); Details (where,
 size, SHA-256, the labels whose version holds it) and Where it came
 from (how its version was made, what a CI job's token said of it, and
 the fields the package states but nothing checks: Maintainer,

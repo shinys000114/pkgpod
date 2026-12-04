@@ -94,6 +94,14 @@ pub(crate) struct PackagePage {
     /// Every field it was stored with: a deb package's control text, or
     /// the format's metadata (its long values left out).
     pub(crate) fields: String,
+    /// A deb package's Files tab: the files of the version shown's
+    /// first file (at most [`FILES_SHOWN`]), how many it holds, and why
+    /// there is no list where there is none.
+    pub(crate) files: Vec<String>,
+    pub(crate) files_total: usize,
+    pub(crate) files_none: String,
+    /// Where that file is (`noble/main amd64`).
+    pub(crate) files_place: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -107,6 +115,10 @@ const PKG_ROWS: usize = 200;
 
 /// At most this many packages read for Used by.
 const USED_BY_LOOK: usize = 3000;
+
+/// At most this many paths in the Files tab (a kernel's headers hold
+/// tens of thousands).
+const FILES_SHOWN: usize = 2000;
 
 /// The deb relations shown, in order.
 const RELATIONS: [&str; 4] = ["Pre-Depends", "Depends", "Recommends", "Suggests"];
@@ -351,8 +363,14 @@ fn package_of(
         stated: Vec::new(),
         file: String::new(),
         fields: String::new(),
+        files: Vec::new(),
+        files_total: 0,
+        files_none: String::new(),
+        files_place: String::new(),
     };
     let Some((f, sha, meta)) = shown else {
+        page.files_none =
+            format!("Not known: its file is past the first {PKG_ROWS} this page reads.");
         return Ok(page);
     };
     page.file = f.path.clone();
@@ -437,6 +455,15 @@ fn package_of(
         page.used_by = used;
         page.used_looked = looked;
         page.used_all = all;
+        page.files_place = f.extra.clone();
+        match files_of(&r.store(), &sha) {
+            Ok(mut files) => {
+                page.files_total = files.len();
+                files.truncate(FILES_SHOWN);
+                page.files = files;
+            }
+            Err(why) => page.files_none = why,
+        }
     } else {
         for k in ["summary", "description"] {
             if let Some(t) = meta
@@ -529,6 +556,39 @@ fn package_of(
         }
     }
     Ok(page)
+}
+
+/// The files of deb package blob `sha`, as its upload listed them
+/// ([`pkgpod_deb::contents`]), or why there are none: not read at its
+/// upload, or uploaded before pkgpod read them. A list that cannot be
+/// read now is said in fixed words (its error names the store's paths)
+/// and logged.
+fn files_of(
+    store: &pkgpod_base::store::Store,
+    sha: &pkgpod_base::Digest,
+) -> Result<Vec<String>, String> {
+    use pkgpod_deb::contents;
+    match contents::files_of(store, sha) {
+        Some(Ok(files)) => Ok(files),
+        None => Err(
+            "No list: uploaded before lists were kept. Publishing its dist again \
+             (Republish, in Settings) reads it."
+                .into(),
+        ),
+        Some(Err(why)) => {
+            let kept = store
+                .read_side(sha, contents::SIDE)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.starts_with(b"no list: "));
+            if kept {
+                Err(format!("No list: {}.", why.trim_end_matches('.')))
+            } else {
+                tracing::warn!("the files of {}: {why}", sha.hex());
+                Err("No list: it could not be read now (the server's log says why).".into())
+            }
+        }
+    }
 }
 
 /// Where a deb file is served: its pool path in the current version's
@@ -755,6 +815,42 @@ mod tests {
             description("Says hello\n It greets.\n .\n Twice."),
             ("Says hello".to_string(), "It greets.\n\nTwice.".to_string())
         );
+    }
+
+    /// A package's files as its upload listed them; where there are
+    /// none, why: none kept (uploaded before lists were), the reason
+    /// kept, or fixed words for a list unreadable now (its error names
+    /// the store's paths).
+    #[test]
+    fn console_package_files_say_why_none() {
+        use pkgpod_deb::contents::{SIDE, keep};
+        let d = tempfile::tempdir().unwrap();
+        let store = pkgpod_base::store::Store::new(d.path().join("store"));
+        let sha = |b: &[u8]| pkgpod_base::Digest::of(b);
+        let files = vec![
+            "usr/bin/hello".to_string(),
+            "usr/share/doc/hello/copyright".into(),
+        ];
+        keep(&store, &sha(b"hello"), &Ok(files.clone())).unwrap();
+        assert_eq!(files_of(&store, &sha(b"hello")), Ok(files));
+        let none = files_of(&store, &sha(b"old")).unwrap_err();
+        assert!(none.contains("uploaded before lists were kept"), "{none}");
+        keep(
+            &store,
+            &sha(b"bz2"),
+            &Err("data.tar.bz2 is not read".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            files_of(&store, &sha(b"bz2")),
+            Err("No list: data.tar.bz2 is not read.".to_string())
+        );
+        store
+            .put_side(&sha(b"bad"), SIDE, &[0x1f, 0x8b, 0, 0])
+            .unwrap();
+        let bad = files_of(&store, &sha(b"bad")).unwrap_err();
+        assert!(bad.contains("could not be read now"), "{bad}");
+        assert!(!bad.contains(&d.path().display().to_string()), "{bad}");
     }
 
     /// A relation's package is found by its very name, however many

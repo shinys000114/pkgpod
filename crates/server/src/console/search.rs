@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Search across repositories: packages by part of their name, or a
-//! file by its sha256 (where and when it appeared).
+//! file by its sha256 (where and when it appeared); and which packages
+//! hold a file of a path (`/search/contents`, the deb repositories'
+//! Contents as [`api::contents`] looks through them).
 
 use super::*;
 
@@ -133,6 +135,139 @@ pub(crate) async fn search_rows(State(app): St, v: Viewer, Query(q): Query<QQ>) 
         }
         Err(e) => err_part(e),
     }
+}
+
+// ---- which package holds a file ----
+
+#[derive(Template)]
+#[template(path = "contents.html")]
+pub(crate) struct ContentsPage {
+    pub(crate) s: Shell,
+    pub(crate) path: String,
+    pub(crate) limit: usize,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct PathQ {
+    #[serde(default)]
+    pub(crate) path: String,
+}
+
+pub(crate) async fn contents_page(v: Viewer, Query(q): Query<PathQ>) -> Response {
+    render(&ContentsPage {
+        s: v.shell("search").await,
+        path: q.path,
+        limit: api::contents::LIMIT,
+    })
+}
+
+/// A package holding a file asked for.
+pub struct ContentsRow {
+    pub path: String,
+    pub package: String,
+    /// Its page: a hosted repository's package's, at its version; else
+    /// empty (a mirror's has none).
+    pub href: String,
+    pub version: String,
+    pub repo: String,
+    /// `<dist>/<component>`.
+    pub place: String,
+    pub arch: String,
+}
+
+#[derive(Template)]
+#[template(path = "contents_rows.html")]
+pub(crate) struct ContentsPart {
+    pub(crate) path: String,
+    pub(crate) rows: Vec<ContentsRow>,
+    /// More were found than [`api::contents::LIMIT`].
+    pub(crate) more: bool,
+    pub(crate) limit: usize,
+    /// The repositories not looked through in time.
+    pub(crate) unsearched: Vec<String>,
+}
+
+/// The packages holding a file of the path (or glob) asked for, in the
+/// deb repositories the viewer may read, as the API answers it.
+pub(crate) async fn contents_rows(State(app): St, v: Viewer, Query(q): Query<PathQ>) -> Response {
+    let path = q.path.trim().to_string();
+    if path.is_empty() {
+        return msg(
+            true,
+            "Type a file's path (/usr/bin/hello), or a glob: * for any characters (libhello.so*).",
+        );
+    }
+    let query = match serde_json::from_value(json!({ "path": path })) {
+        Ok(q) => q,
+        Err(e) => return err_part(Error::Invalid(e.to_string())),
+    };
+    let answer = match api::contents::contents(State(app.clone()), v.who(), Query(query)).await {
+        Ok(answer) => answer,
+        Err(e) => return err_part(e),
+    };
+    // Past the searches that may run at once the API answers 503.
+    if !answer.status().is_success() {
+        return msg(
+            false,
+            "Too many searches of packages' files run now: ask again in a moment.",
+        );
+    }
+    let found: Value = match axum::body::to_bytes(answer.into_body(), 16 << 20)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+    {
+        Some(found) => found,
+        None => return err_part(Error::Invalid("the search's answer did not read".into())),
+    };
+    let hosted = api::blocking(&app, |app| {
+        Ok(app
+            .engine
+            .repos()?
+            .into_iter()
+            .filter(|r| r.kind == Kind::Hosted)
+            .map(|r| r.name)
+            .collect::<HashSet<String>>())
+    })
+    .await
+    .unwrap_or_default();
+    let rows = found["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let (repo, package, version) = (s(&h["repo"]), s(&h["package"]), s(&h["version"]));
+            let href = if hosted.contains(&repo) {
+                let at = if version.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "?v={}",
+                        crate::serving::percent_encode(&version).replace('+', "%2B")
+                    )
+                };
+                format!("{}{at}", pkg_href(&repo, &package))
+            } else {
+                String::new()
+            };
+            ContentsRow {
+                path: s(&h["path"]),
+                href,
+                place: format!("{}/{}", s(&h["dist"]), s(&h["component"])),
+                arch: s(&h["arch"]),
+                package,
+                version,
+                repo,
+            }
+        })
+        .collect();
+    render(&ContentsPart {
+        path: s(&found["path"]),
+        rows,
+        more: found["more"] == true,
+        limit: api::contents::LIMIT,
+        unsearched: strs(&found["unsearched"]),
+    })
 }
 
 #[cfg(test)]

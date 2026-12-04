@@ -2717,3 +2717,196 @@ fn console_keys_rotation_shown_and_cancelled() {
         "{again}"
     );
 }
+
+/// The sha256 of `b`, in hex.
+fn console_sha256(b: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(b)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A deb package's page has a Files tab: the files its upload listed
+/// (directories left out), with how many; where it has none, why:
+/// uploaded before lists were kept, the reason its upload gave, or
+/// fixed words for a list that cannot be read now (never the store's
+/// paths). Another format's package has no such tab.
+#[test]
+fn console_package_files_tab_lists_files_and_says_why_none() {
+    let s = Server::start();
+    s.add_repo("web deb sign=false");
+    s.pkgpod("op web dist-set name=noble -y");
+    if !have("dpkg-deb") {
+        return;
+    }
+    let mut blobs = Vec::new();
+    for name in ["hello", "acme", "tool", "broken"] {
+        let deb = build_deb(s.dir.path(), name, "1.0.0", "all", "xz", "");
+        s.pkgpod(&format!("upload web {} -s dists=noble", deb.display()));
+        blobs.push(console_sha256(&std::fs::read(&deb).unwrap()));
+    }
+    let boss = Console::admin(&s, "boss");
+    let (st, p) = console_page(&boss, "/r/web/p/hello");
+    assert_eq!(st, 200, "{p}");
+    for want in [
+        "<input type=\"radio\" name=\"pkg-tab\" id=\"pkg-tab-files\"><label for=\"pkg-tab-files\">Files <span class=\"count\">1</span></label>",
+        "Its 1 file, in noble/main all, as its upload listed them",
+        "<pre class=\"log pkg-files\">/usr/share/hello/marker\n</pre>",
+        "<a href=\"/search/contents\">Which package holds a file</a>",
+    ] {
+        assert!(p.contains(want), "{want}: {p}");
+    }
+    // Lists gone (as before pkgpod kept them), kept as a reason, and
+    // damaged.
+    let side = |sha: &str| {
+        s.dir
+            .path()
+            .join("data/storages/main/store")
+            .join(&sha[..2])
+            .join(format!("{sha}.files"))
+    };
+    for sha in &blobs {
+        assert!(side(sha).is_file(), "{}", side(sha).display());
+    }
+    std::fs::remove_file(side(&blobs[1])).unwrap();
+    std::fs::write(side(&blobs[2]), "no list: data.tar.bz2 is not read\n").unwrap();
+    std::fs::write(side(&blobs[3]), [0x1f, 0x8b, 0, 0]).unwrap();
+    for (name, want) in [
+        (
+            "acme",
+            "<p class=\"empty\">No list: uploaded before lists were kept. Publishing its dist again (Republish, in Settings) reads it.</p>",
+        ),
+        (
+            "tool",
+            "<p class=\"empty\">No list: data.tar.bz2 is not read.</p>",
+        ),
+        (
+            "broken",
+            "<p class=\"empty\">No list: it could not be read now (the server&#39;s log says why).</p>",
+        ),
+    ] {
+        let (st, p) = console_page(&boss, &format!("/r/web/p/{name}"));
+        assert_eq!(st, 200, "{name}: {p}");
+        assert!(p.contains(want), "{name}: {want}: {p}");
+        assert!(
+            p.contains("<label for=\"pkg-tab-files\">Files</label>"),
+            "{name}: {p}"
+        );
+        let dir = s.dir.path().display().to_string();
+        assert!(
+            !p.contains("pkg-files") && !p.contains(&dir) && !p.contains("store/"),
+            "{name}: {p}"
+        );
+    }
+    s.add_repo("docs files");
+    s.cli_upload_text("hello.txt", "hello", "docs");
+    let (st, p) = console_page(&boss, "/r/docs/p/hello.txt");
+    assert!(st == 200 && !p.contains("pkg-tab-files"), "{st} {p}");
+}
+
+/// Search's Files in packages: which packages hold a file of a path or
+/// a glob, across the deb repositories the viewer may read (a hosted
+/// one's package linked to its page at that version, a mirror's to the
+/// mirror), saying when there are more than the 200 shown; a repository
+/// the viewer may not read is neither searched nor named.
+#[test]
+fn console_contents_search_hides_repositories_the_viewer_may_not_read() {
+    let s = Server::start();
+    s.add_repo("ppa deb sign=false visibility=public");
+    s.add_repo("corp deb sign=false");
+    // A mirror whose Contents hold more files than a search shows.
+    s.add_repo("debian deb mirror source=http://127.0.0.1:9/ dists=stable");
+    let contents: String = (0..201)
+        .map(|i| {
+            format!(
+                "usr/share/acme/f{i:03}                                       utils/acme-tool\n"
+            )
+        })
+        .collect();
+    let dist = s
+        .dir
+        .path()
+        .join("data/storages/main/trees/debian/dists/stable");
+    std::fs::create_dir_all(dist.join("main")).unwrap();
+    std::fs::write(dist.join("main/Contents-amd64"), &contents).unwrap();
+    let release = format!(
+        "Suite: stable\nComponents: main\nArchitectures: amd64\nSHA256:\n {} {} main/Contents-amd64\n",
+        console_sha256(contents.as_bytes()),
+        contents.len()
+    );
+    std::fs::write(dist.join("Release"), release).unwrap();
+    s.add_user("ann", &[("ppa", "read")]);
+    let ann = Console::login(&s, "ann", "ann-password");
+    let boss = Console::admin(&s, "boss");
+    let page = ann.text("/search/contents?path=marker");
+    for want in [
+        "<a class=\"tab\" href=\"/search\">Packages</a>",
+        "<a class=\"tab\" href=\"/search/contents\" aria-selected=\"true\">Files in packages</a>",
+        "name=\"path\" value=\"marker\"",
+        "hx-get=\"/search/contents/rows\"",
+        "at most 200 files and 20 seconds",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let search = ann.text("/search");
+    assert!(
+        search.contains("<a class=\"tab\" href=\"/search/contents\">Files in packages</a>"),
+        "{search}"
+    );
+    let hint = ann.text("/search/contents/rows?path=+");
+    assert!(hint.contains("Type a file&#39;s path"), "{hint}");
+    let none = ann.text("/search/contents/rows?path=usr/share/acme/*");
+    assert!(
+        none.contains("No package of a repository you may read holds a file of"),
+        "{none}"
+    );
+    if !have("dpkg-deb") {
+        return;
+    }
+    for (r, name) in [("ppa", "hello"), ("corp", "libsecret")] {
+        s.pkgpod(&format!("op {r} dist-set name=stable -y"));
+        let deb = build_deb(s.dir.path(), name, "1.0.0", "amd64", "gzip", "");
+        s.pkgpod(&format!("upload {r} {}", deb.display()));
+    }
+    let found = ann.text("/search/contents/rows?path=marker");
+    for want in [
+        "1 file of <span class=\"mono\">marker</span>.",
+        "<td class=\"mono-wrap\">/usr/share/hello/marker</td>",
+        "<a href=\"/r/ppa/p/hello?v=1.0.0\"><b>hello</b></a>",
+        "<td class=\"mono\">1.0.0</td>",
+        "<a href=\"/r/ppa\">ppa</a>",
+        "<td class=\"muted nowrap\">stable/main</td>",
+    ] {
+        assert!(found.contains(want), "{want}: {found}");
+    }
+    for hidden in ["corp", "libsecret", "debian", "acme", "Not looked through"] {
+        assert!(!found.contains(hidden), "{hidden}: {found}");
+    }
+    let found = ann.text("/search/contents/rows?path=usr%2Fshare%2Flibsecret%2Fmarker");
+    assert!(
+        found.contains("No package of a repository you may read holds") && !found.contains("corp"),
+        "{found}"
+    );
+    // Who may read them all finds them all; past 200, says so.
+    let all = boss.text("/search/contents/rows?path=%2Fusr%2Fshare%2F*%2Fmarker");
+    for want in [
+        "2 files of",
+        "<a href=\"/r/corp/p/libsecret?v=1.0.0\"><b>libsecret</b></a>",
+        "<a href=\"/r/ppa/p/hello?v=1.0.0\"><b>hello</b></a>",
+    ] {
+        assert!(all.contains(want), "{want}: {all}");
+    }
+    let many = boss.text("/search/contents/rows?path=usr/share/acme/*");
+    for want in [
+        "The first 200 files found of <span class=\"mono\">usr/share/acme/*</span>: there are more.",
+        "<td class=\"mono-wrap\">/usr/share/acme/f000</td>",
+        "<td><b>acme-tool</b></td>",
+        "<span class=\"muted\">not listed</span>",
+        "<a href=\"/r/debian\">debian</a>",
+    ] {
+        assert!(many.contains(want), "{want}: {many}");
+    }
+    assert_eq!(many.matches("<td class=\"mono-wrap\">").count(), 200);
+    assert!(!many.contains("/r/debian/p/"), "{many}");
+}
