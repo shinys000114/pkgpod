@@ -509,9 +509,11 @@ is set, and a pool file upstream rebuilt under the same name is put in
 place only when its dist switches. The by-hash files of the Release a
 switch replaces are kept until the next one. Once every dist switched,
 each one's InRelease (else Release) is read from the upstream again:
-where one changed while the sync ran, the sync runs again, at most
-twice, and a dist still changing then fails (served as the last run
-switched it).
+where one changed while the sync ran (its `Date:` or the files it
+lists; an upstream that signs as it serves gives other bytes of the
+same Release, which is no change), the sync runs again, at most twice,
+and a dist still changing then fails (served as the last run switched
+it).
 
 ```sh
 pkgpod repo create debian -k mirror \
@@ -550,7 +552,11 @@ failed are received again), at most twice; still failing, the sync ends
 failed (its status and badge show it, a `job-failed` webhook goes) and
 no trace is written, and the tree is served as rsync left it. Index files the hash cache knows unchanged
 are not read again; pool files are read only when received (the first
-sync reads the whole tree).
+sync reads the whole tree). With `prune` off, the Release files the
+upstream no longer has (a dist it dropped, a Release and Release.gpg it
+no longer serves beside InRelease) are kept as they are and left out of
+the checks, and the sync's report warns of them; with `prune` on, the
+sync deletes them.
 
 A `file:///` address of a directory on the server (kept as its path,
 `/srv/apt/`) is read as an http source is: it needs `dists`, and may be

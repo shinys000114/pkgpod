@@ -1155,3 +1155,34 @@ fn http_mirror_secret_goes_to_its_origin_alone() {
     let there = other.faults().auths.clone();
     assert_eq!(there, [(pa.clone(), None)]);
 }
+
+/// An upstream that signs its InRelease as it serves it gives other
+/// bytes of one Release each time: read again after the switch, that
+/// is no change, and the run does not go again.
+#[test]
+fn http_mirror_takes_an_inrelease_signed_again_as_unchanged() {
+    use pkgpod_deb::sign::Signer as _;
+    let Some(e) = Env::new() else { return };
+    let a = e.up.deb("aa", "1.0", "amd64", "a");
+    e.up.publish("stable", &["amd64"], &[("main", vec![a])]);
+    let Some(other) = pkgpod_deb::testutil::TestKey::new() else {
+        return;
+    };
+    let dir = e.up.dist_dir("stable");
+    let first = read(&dir.join("InRelease"));
+    let again = other.signer().clearsign(&read(&dir.join("Release")));
+    let again = again.unwrap();
+    assert_ne!(again, first);
+    let signed = AtomicBool::new(false);
+    let hook = |l: &str| {
+        if l.ends_with("switched to the new indices") && !signed.swap(true, Ordering::Relaxed) {
+            std::fs::write(dir.join("InRelease"), &again).unwrap();
+        }
+    };
+    let m = e.mirror(&["stable"]);
+    let r = e.run_with(&m, &AtomicBool::new(false), &hook).unwrap();
+    ok(&r);
+    assert!(signed.load(Ordering::Relaxed));
+    assert_eq!(r.reruns, 0, "{r:#?}");
+    assert_eq!(read(&e.dest().join("dists/stable/InRelease")), first);
+}

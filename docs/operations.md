@@ -1460,7 +1460,9 @@ checked after its passes (the upstream's signature with a `keyring`,
 the indexes, the pool files received) and runs its index pass again
 at most twice while a check fails or the upstream changed meanwhile;
 then it ends failed. An upstream that is updating as the sync runs
-can so fail a sync now and then: the next one takes it. The first
+can so fail a sync now and then: the next one takes it. With `prune`
+off, a dist the upstream dropped is kept and left out of the checks,
+with a warning in the sync's report. The first
 checked sync of a large rsync mirror reads its whole index tree once
 (after that, the hash cache in `state/<mirror>/` knows it).
 

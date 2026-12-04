@@ -298,8 +298,8 @@ fn run_checked(
 }
 
 /// The dists whose Release the upstream serves now is not the one
-/// switched in (InRelease, else Release; one it no longer serves, or
-/// that cannot be read, too).
+/// switched in (InRelease, else Release, by [`same_release`]; one it no
+/// longer serves, or that cannot be read, too).
 fn changed_upstream(m: &HttpMirror, ctx: &Ctx) -> Result<Vec<String>, Error> {
     let mut out = Vec::new();
     for d in &m.dists {
@@ -315,11 +315,34 @@ fn changed_upstream(m: &HttpMirror, ctx: &Ctx) -> Result<Vec<String>, Error> {
             Err(FetchError::Interrupted) => return Err(Error::Interrupted),
             Err(_) => None,
         };
-        if now.is_none() || now != fs::read(dir.join(name)).ok() {
+        let served = fs::read(dir.join(name)).ok();
+        let same = match (&served, &now) {
+            (Some(a), Some(b)) => same_release(name, a, b),
+            _ => false,
+        };
+        if !same {
             out.push(d.clone());
         }
     }
     Ok(out)
+}
+
+/// Whether the Release file `name` (InRelease or Release) `a` is `b`:
+/// the same `Date:` and files listed, read from InRelease's signed
+/// text (an upstream that signs as it serves gives other bytes of the
+/// same Release each time); byte for byte where either cannot be read.
+fn same_release(name: &str, a: &[u8], b: &[u8]) -> bool {
+    let parse = |data: &[u8]| {
+        let text = match name {
+            "InRelease" => inrelease_text_unverified(data).ok()?,
+            _ => String::from_utf8(data.to_vec()).ok()?,
+        };
+        Release::parse(&text).ok()
+    };
+    match (parse(a), parse(b)) {
+        (Some(x), Some(y)) => x.fields.get("Date") == y.fields.get("Date") && x.files == y.files,
+        _ => a == b,
+    }
 }
 
 impl HttpMirror {

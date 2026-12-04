@@ -765,3 +765,70 @@ fn mirror_status_reads_one_file_of_the_source() {
 fn read_with(m: &RsyncMirror, scratch: &Path) -> Result<Option<Vec<u8>>, Error> {
     pkgpod_mirror::rsync::read_file(m, "project/trace/master", scratch)
 }
+
+/// With prune off, a dist the upstream dropped, and the Release and
+/// Release.gpg of a dist it now serves by InRelease alone, are kept and
+/// not checked (a warning names them): they read as changed upstream,
+/// and failed every sync. What the excludes leave out (an index not
+/// received) is not checked either. With prune on they are deleted.
+#[test]
+fn apt_mirror_without_prune_keeps_what_upstream_dropped_unchecked() {
+    let Some(up) = Upstream::new() else { return };
+    let a = up.deb("aa", "1.0", "amd64", "a");
+    let b = up.deb("bb", "1.0", "amd64", "b");
+    let c = up.deb("cc", "1.0", "amd64", "c");
+    up.publish("stable", &["amd64"], &[("main", vec![a.clone()])]);
+    up.publish("old", &["amd64"], &[("main", vec![a.clone()])]);
+    let Some(d) = Daemon::start(&up.root) else {
+        return;
+    };
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("m");
+    let mut m = mirror(&d.url, Mode::Apt);
+    m.trace = Some(trace());
+    m.keyring = Some(keyring(&up));
+    m.delete = false;
+    ok(&m, &dest);
+    let inrelease_only = |debs: Vec<std::path::PathBuf>| {
+        // A second on: rsync takes a file of the size and second it has
+        // as unchanged (and would receive it only on a rerun).
+        std::thread::sleep(Duration::from_millis(1100));
+        up.publish("stable", &["amd64"], &[("main", debs)]);
+        for f in ["Release", "Release.gpg"] {
+            std::fs::remove_file(up.dist_dir("stable").join(f)).unwrap();
+        }
+    };
+    std::fs::remove_dir_all(up.dist_dir("old")).unwrap();
+    inrelease_only(vec![a.clone(), b.clone()]);
+    let (r, _) = ok(&m, &dest);
+    assert_eq!(r.reruns, 0, "{r:#?}");
+    let kept = "5 Release file(s) the upstream no longer has are kept (prune is off) \
+                and not checked: dists/old/InRelease, dists/old/Release, \
+                dists/old/Release.gpg, dists/stable/Release, dists/stable/Release.gpg";
+    assert_eq!(r.warnings, [kept]);
+    assert!(dest.join("dists/old/InRelease").is_file());
+    assert!(dest.join("dists/stable/Release").is_file());
+    let inrelease = "dists/stable/InRelease";
+    assert_eq!(read(&dest.join(inrelease)), read(&up.root.join(inrelease)));
+    assert!(dest.join(up.pool_of("main", &b)).is_file());
+    assert!(dest.join("project/trace/mirror.example").is_file());
+
+    // The excludes leave the package lists out: not received, and not
+    // checked against the Release that lists the upstream's.
+    m.excludes = vec!["binary-amd64/".into()];
+    inrelease_only(vec![a.clone(), b.clone(), c.clone()]);
+    let (r, _) = ok(&m, &dest);
+    assert_eq!(r.reruns, 0, "{r:#?}");
+    assert_eq!(read(&dest.join(inrelease)), read(&up.root.join(inrelease)));
+    let packages = "dists/stable/main/binary-amd64/Packages.gz";
+    assert_ne!(read(&dest.join(packages)), read(&up.root.join(packages)));
+
+    // Prune on: deleted.
+    m.excludes.clear();
+    m.delete = true;
+    let (r, _) = ok(&m, &dest);
+    assert!(r.warnings.is_empty(), "{r:#?}");
+    assert!(!dest.join("dists/old").exists());
+    assert!(!dest.join("dists/stable/Release").exists());
+    assert_eq!(read(&dest.join(packages)), read(&up.root.join(packages)));
+}
