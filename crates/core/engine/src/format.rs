@@ -240,7 +240,8 @@ pub struct Checked {
     /// change adds.
     pub warnings: Vec<String>,
     /// Why the change is refused, where the repository's settings say
-    /// that the problems it adds refuse it. An import is not refused.
+    /// that the problems it adds refuse it. An import, a rollback and a
+    /// cleanup are not refused.
     pub refuse: Option<String>,
 }
 

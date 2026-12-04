@@ -507,17 +507,47 @@ fn index(sha: &str, read: impl FnOnce() -> std::result::Result<String, String>) 
     Ok(pkgs)
 }
 
-/// `bytes`, uncompressed as its name says.
+/// The most an index of another repository is read to, uncompressed:
+/// a larger one is not read (the largest of Debian's are some tens of
+/// MiB).
+const MAX_UNPACKED: u64 = 512 << 20;
+
+/// `bytes`, uncompressed as its name says, [`MAX_UNPACKED`] at most.
 fn unpack(name: &str, bytes: Vec<u8>) -> std::result::Result<String, String> {
+    unpack_at_most(name, bytes, MAX_UNPACKED)
+}
+
+/// [`unpack`], `max` bytes at most.
+fn unpack_at_most(name: &str, bytes: Vec<u8>, max: u64) -> std::result::Result<String, String> {
+    let big = || format!("{name}: larger than {max} bytes uncompressed");
     let mut out = String::new();
     let r = if name.ends_with(".xz") {
-        liblzma::read::XzDecoder::new(&bytes[..]).read_to_string(&mut out)
+        liblzma::read::XzDecoder::new(&bytes[..])
+            .take(max + 1)
+            .read_to_string(&mut out)
     } else if name.ends_with(".gz") {
-        flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut out)
+        flate2::read::GzDecoder::new(&bytes[..])
+            .take(max + 1)
+            .read_to_string(&mut out)
+    } else if bytes.len() as u64 > max {
+        return Err(big());
     } else {
-        return String::from_utf8(bytes).map_err(|e| e.to_string());
+        return String::from_utf8(bytes).map_err(|e| format!("{name}: {e}"));
     };
-    r.map(|_| out).map_err(|e| format!("{name}: {e}"))
+    r.map_err(|e| format!("{name}: {e}"))?;
+    if out.len() as u64 > max {
+        return Err(big());
+    }
+    Ok(out)
+}
+
+/// Whether `p`, a path a Release names (a dist, an index under it), is
+/// one under its directory: relative, no part of it empty, `.` or `..`.
+fn safe_rel(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains(['\\', '\0'])
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
 /// A dist `deps_from` names: `repo`, the checked dist's name there, or
@@ -542,16 +572,35 @@ pub fn check_from(entry: &str) -> Result<()> {
         })
 }
 
+/// One index of a dist `deps_from` names, as it was read.
+enum Idx {
+    Read(Arc<Vec<Pkg>>),
+    /// It is there, but could not be read: why.
+    Failed(String),
+    /// None is there for an architecture the check reads: which.
+    Absent(String),
+}
+
+impl From<Got> for Idx {
+    fn from(g: Got) -> Idx {
+        match g {
+            Ok(i) => Idx::Read(i),
+            Err(why) => Idx::Failed(why),
+        }
+    }
+}
+
 /// The indexes of dist `dist` of repository `r` for client
 /// architectures `archs` (none: architecture-independent packages
 /// alone, read with the first architecture `r` publishes), each read or
-/// why not; or why there are none.
+/// why not, and the architectures it has none of (`all` aside, which
+/// many have none of); or why there are none.
 fn indexes_of(
     engine: &Engine,
     r: &RepoInfo,
     dist: &str,
     archs: &[String],
-) -> std::result::Result<Vec<Got>, String> {
+) -> std::result::Result<Vec<Idx>, String> {
     if r.format != "deb" {
         return Err(format!("{} is a {} repository", r.name, r.format));
     }
@@ -613,7 +662,10 @@ fn mirror_indexes(
     r: &RepoInfo,
     dist: &str,
     archs: &[String],
-) -> std::result::Result<Vec<Got>, String> {
+) -> std::result::Result<Vec<Idx>, String> {
+    if !safe_rel(dist) {
+        return Err(format!("{} has no dist {dist}", r.name));
+    }
     let dir = r.tree_dir().join("dists").join(dist);
     let text = match std::fs::read_to_string(dir.join("Release")) {
         Ok(t) => t,
@@ -623,15 +675,24 @@ fn mirror_indexes(
             .ok_or_else(|| format!("{} has no dist {dist}", r.name))?,
     };
     let sums = release_sums(&text);
+    let comps = release_list(&text, "Components");
     let mut out = Vec::new();
-    for comp in release_list(&text, "Components") {
-        for arch in read_archs(archs, &release_list(&text, "Architectures")) {
+    for arch in read_archs(archs, &release_list(&text, "Architectures")) {
+        let mut found = false;
+        for comp in &comps {
             // The smallest form the Release lists that the tree has.
             for ext in [".xz", ".gz", ""] {
                 let path = format!("{comp}/binary-{arch}/Packages{ext}");
                 let Some((sha, _)) = sums.get(&path) else {
                     continue;
                 };
+                if !safe_rel(&path) || arch.contains('/') {
+                    out.push(Idx::Failed(format!(
+                        "{} {dist}: its Release names {path:?}, not a path under its dist",
+                        r.name
+                    )));
+                    break;
+                }
                 let file = dir.join(&path);
                 if !file.is_file() {
                     continue;
@@ -645,9 +706,17 @@ fn mirror_indexes(
                     }
                     unpack(&path, bytes)
                 };
-                out.push(index(sha, read).map_err(|e| format!("{} {dist}: {e}", r.name)));
+                let got = index(sha, read).map_err(|e| format!("{} {dist}: {e}", r.name));
+                out.push(got.into());
+                found = true;
                 break;
             }
+        }
+        if !found && arch != "all" {
+            out.push(Idx::Absent(format!(
+                "{} {dist} has no Packages for {arch}",
+                r.name
+            )));
         }
     }
     Ok(out)
@@ -658,7 +727,7 @@ fn hosted_indexes(
     r: &RepoInfo,
     dist: &str,
     archs: &[String],
-) -> std::result::Result<Vec<Got>, String> {
+) -> std::result::Result<Vec<Idx>, String> {
     let objs = engine.objects();
     let served = match engine.current(r) {
         Ok(Some(v)) => v.served(),
@@ -686,13 +755,21 @@ fn hosted_indexes(
     let listed: Vec<String> = listed.into_iter().collect();
     let store = r.store();
     let mut out = Vec::new();
-    for c in comps {
-        for a in read_archs(archs, &listed) {
+    for a in read_archs(archs, &listed) {
+        if a != "all" && !listed.contains(&a) {
+            out.push(Idx::Absent(format!(
+                "{} {dist} has no Packages for {a}",
+                r.name
+            )));
+            continue;
+        }
+        for c in &comps {
             let path = format!("{top}/{c}/binary-{a}/Packages");
             if let Ok(Some(Entry::Blob { sha256, .. })) = objs.resolve(&served, &path) {
                 let read =
                     || std::fs::read_to_string(store.path(&sha256)).map_err(|e| e.to_string());
-                out.push(index(&sha256.hex(), read).map_err(|e| format!("{path}: {e}")));
+                let got = index(&sha256.hex(), read).map_err(|e| format!("{path}: {e}"));
+                out.push(got.into());
             }
         }
     }
@@ -761,12 +838,27 @@ fn check_dist(
     Ok((pkgs.len(), unmet(&pkgs, &ext, &archs), read))
 }
 
+/// What one `deps_from` entry gave for a dist: its indexes read, and
+/// the dist (`repo/dist`) where it was read.
+type EntryRead = (Vec<Arc<Vec<Pkg>>>, Option<String>);
+
 /// The dists of `deps_from` read in one check, as who makes the change
-/// may read them (`reads`: [`CheckCx::reads`]), and what was not.
+/// may read them (`reads`: [`CheckCx::reads`]), and what was not. Each
+/// is read once for each set of architectures: the tree before the
+/// change and the one it makes are checked with the same (one a sync
+/// changes in between would tell needs added that are not).
 #[derive(Default)]
 struct FromRead<'a> {
     reads: Option<&'a BTreeSet<String>>,
+    /// What each entry gave for a dist and architectures.
+    kept: HashMap<(String, String, Vec<String>), EntryRead>,
     notes: BTreeSet<String>,
+    /// The architectures a dist it names has no index of: told where a
+    /// change adds unmet needs (they may be why), kept always.
+    absent: BTreeSet<String>,
+    /// Something it names could not be read: what is unmet may be met
+    /// there, so nothing is refused.
+    failed: bool,
     /// The entries left out: who makes the change may not read them.
     left_out: BTreeSet<String>,
 }
@@ -798,28 +890,56 @@ impl<'a> FromRead<'a> {
                 self.left_out.insert(entry);
                 continue;
             }
-            let found = engine
-                .repo(&name)
-                .map_err(|_| format!("no repository {name}"))
-                .and_then(|r| indexes_of(engine, &r, &d, archs));
-            match found {
-                Ok(i) => {
-                    read.push(format!("{name}/{d}"));
-                    for x in i {
-                        match x {
-                            Ok(i) => out.push(i),
-                            Err(why) => {
-                                self.notes.insert(format!("deps_from {entry}: {why}"));
-                            }
+            let key = (entry.clone(), d.clone(), archs.to_vec());
+            if !self.kept.contains_key(&key) {
+                let got = self.read_one(engine, &entry, &name, &d, archs);
+                self.kept.insert(key.clone(), got);
+            }
+            let (idx, dist_read) = &self.kept[&key];
+            out.extend(idx.iter().cloned());
+            read.extend(dist_read.iter().cloned());
+        }
+        (out, read)
+    }
+
+    /// The indexes of dist `d` of repository `name` (entry `entry`) for
+    /// architectures `archs`, what could not be read and what is not
+    /// there noted; and the dist, where it was read.
+    fn read_one(
+        &mut self,
+        engine: &Engine,
+        entry: &str,
+        name: &str,
+        d: &str,
+        archs: &[String],
+    ) -> EntryRead {
+        let found = engine
+            .repo(name)
+            .map_err(|_| format!("no repository {name}"))
+            .and_then(|r| indexes_of(engine, &r, d, archs));
+        let mut out = Vec::new();
+        match found {
+            Ok(idx) => {
+                for x in idx {
+                    match x {
+                        Idx::Read(i) => out.push(i),
+                        Idx::Failed(why) => {
+                            self.failed = true;
+                            self.notes.insert(format!("deps_from {entry}: {why}"));
+                        }
+                        Idx::Absent(what) => {
+                            self.absent.insert(format!("deps_from {entry}: {what}"));
                         }
                     }
                 }
-                Err(why) => {
-                    self.notes.insert(format!("deps_from {entry}: {why}"));
-                }
+                (out, Some(format!("{name}/{d}")))
+            }
+            Err(why) => {
+                self.failed = true;
+                self.notes.insert(format!("deps_from {entry}: {why}"));
+                (out, None)
             }
         }
-        (out, read)
     }
 
     /// What it left out, told to who makes the change: how many, not
@@ -839,6 +959,7 @@ impl<'a> FromRead<'a> {
     /// shown only as their reader may read them).
     fn kept_notes(&self) -> BTreeSet<String> {
         let mut out = self.notes.clone();
+        out.extend(self.absent.iter().cloned());
         for e in &self.left_out {
             out.insert(format!(
                 "deps_from {e}: left out: who made the change may not read it"
@@ -846,6 +967,19 @@ impl<'a> FromRead<'a> {
         }
         out
     }
+}
+
+/// Of the needs unmet in a dist now (`now`), those its change adds:
+/// that no package of the same name and architecture had unmet before
+/// it (`before`). A package's next version that needs what nothing
+/// meets, as the one it replaces did, adds nothing.
+fn added_needs<'a>(now: &'a [Missing], before: &[Missing]) -> impl Iterator<Item = &'a Missing> {
+    let had: BTreeSet<(&str, &str, &str)> = before
+        .iter()
+        .map(|m| (m.package.as_str(), m.arch.as_str(), m.needs.as_str()))
+        .collect();
+    now.iter()
+        .filter(move |m| !had.contains(&(m.package.as_str(), m.arch.as_str(), m.needs.as_str())))
 }
 
 /// Warnings told of a change at most, before one that says how many
@@ -867,10 +1001,12 @@ fn touched(changes: &[pkgpod_engine::Change]) -> BTreeSet<String> {
 /// The check of a change of hosted repository `cx.repo`
 /// ([`pkgpod_engine::Format::check`]): the dists it touches checked
 /// again (all of them where its base was not checked), the others
-/// as its base found them. What it adds, the needs unmet now that
-/// were met in its base (checked again with what deps_from holds now),
-/// is told, and refuses it with `deps_check=block`; a deps_from that
-/// cannot be read is told too.
+/// as its base found them. What it adds, the needs unmet now that no
+/// package of the same name and architecture had unmet in its base
+/// (checked again with what deps_from holds now: [`added_needs`]), is
+/// told, and refuses it with `deps_check=block` unless deps_from was not
+/// read whole (a dist of it could not be read, or who makes the change
+/// may not read one); what could not be read is told too.
 pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
     let mode = cx.repo.setting_str("deps_check");
     if cx.repo.kind != Kind::Hosted || mode == "off" {
@@ -903,11 +1039,7 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
             Some(old) => check_dist(cx, &cx.base, d, old, &mut from)?.1,
             None => Vec::new(),
         };
-        for m in &missing {
-            if !before.contains(m) {
-                added.push((d.clone(), m.clone()));
-            }
-        }
+        added.extend(added_needs(&missing, &before).map(|m| (d.clone(), m.clone())));
         let found = DistFound {
             packages,
             unmet: missing.len(),
@@ -933,9 +1065,12 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
         ));
     }
     warnings.extend(from.notes.iter().cloned());
+    if !added.is_empty() {
+        warnings.extend(from.absent.iter().cloned());
+    }
     warnings.extend(from.left_out_told());
     // What could not be checked whole refuses nothing.
-    let whole = from.left_out.is_empty();
+    let whole = from.left_out.is_empty() && !from.failed;
     if mode == "block" && !added.is_empty() && !whole {
         warnings.push("not refused (deps_check=block): deps_from was not read whole".into());
     }
@@ -956,6 +1091,7 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
         ) + &from
             .notes
             .iter()
+            .chain(&from.absent)
             .map(|n| format!("; {n}"))
             .collect::<String>()
     });
@@ -1172,6 +1308,60 @@ mod tests {
         assert_eq!(best_of("libnone | libvirt", "amd64"), Some(4));
         // An all package's need: any architecture's.
         assert_eq!(best_of("libfoo (>= 3)", "all"), Some(3));
+    }
+
+    #[test]
+    fn deps_added_by_package_name_not_version() {
+        let m = |package: &str, version: &str, needs: &str| Missing {
+            package: package.into(),
+            version: version.into(),
+            arch: "amd64".into(),
+            needs: needs.into(),
+        };
+        let before = [m("hello", "1.0", "libvendor")];
+        let now = [
+            // Its next version, the same need: nothing added.
+            m("hello", "1.1", "libvendor"),
+            // A need it did not have, another package's same need.
+            m("hello", "1.1", "libother"),
+            m("tool", "1.0", "libvendor"),
+        ];
+        let added: Vec<String> = added_needs(&now, &before)
+            .map(|m| format!("{} {}", m.package, m.needs))
+            .collect();
+        assert_eq!(added, ["hello libother", "tool libvendor"]);
+        // Another architecture's package is another package.
+        let mut arm = m("hello", "1.0", "libvendor");
+        arm.arch = "arm64".into();
+        assert_eq!(added_needs(std::slice::from_ref(&arm), &before).count(), 1);
+    }
+
+    #[test]
+    fn deps_index_paths_and_sizes_are_bounded() {
+        for ok in ["main/binary-amd64/Packages", "updates/main", "stable"] {
+            assert!(safe_rel(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "/etc/x",
+            "../x",
+            "main/../../x",
+            "main//binary-amd64",
+            "./main",
+            "a\\b",
+        ] {
+            assert!(!safe_rel(bad), "{bad}");
+        }
+        let text = "Package: a\nVersion: 1\nArchitecture: all\n".repeat(100);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, text.as_bytes()).unwrap();
+        let gz = gz.finish().unwrap();
+        let n = text.len() as u64;
+        assert_eq!(unpack_at_most("Packages.gz", gz.clone(), n).unwrap(), text);
+        let err = unpack_at_most("Packages.gz", gz, n - 1).unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+        let err = unpack_at_most("Packages", text.into_bytes(), n - 1).unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
     }
 
     #[test]

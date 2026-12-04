@@ -832,3 +832,125 @@ fn deps_from_unread_is_left_out() {
     assert!(unmet(&mut e, None).is_empty());
     assert_eq!(unmet(&mut e, Some(&none)), ["other", "probe", "third"]);
 }
+
+/// What a change adds is judged by package name and need, not version:
+/// a package's next version that needs what nothing meets, as the one
+/// before did, is neither told nor refused. A deps_from mirror's dist
+/// with no index for an architecture is told, and still refuses; one
+/// whose index does not read, or whose Release names a path out of its
+/// dist, is told and refuses nothing.
+#[test]
+fn deps_added_by_name_and_deps_from_read_whole() {
+    let Some(f) = fx() else { return };
+    let archs = json!({"name": "noble", "architectures": ["amd64", "arm64"]});
+    f.op("dist-set", archs).unwrap();
+    let put = |name: &str, version: &str, arch: &str, needs: &str| {
+        let extra = format!("Depends: {needs}\n");
+        let deb = raw_deb(&control(name, version, arch, &extra));
+        f.upload_bytes(None, &deb, json!({}))
+    };
+    put("hello", "1.0", "amd64", "libvendor").unwrap();
+    f.e.update_settings("ppa", &json!({"deps_check": "block"}))
+        .unwrap();
+    // Its next version, the same need: taken.
+    put("hello", "1.1", "amd64", "libvendor").unwrap();
+    // A need it did not have, a new package's: refused.
+    let err = put("hello", "1.2", "amd64", "libvendor, libother").unwrap_err();
+    assert!(err.to_string().contains("needs libother"), "{err}");
+    let err = put("tool", "1.0", "amd64", "libvendor").unwrap_err();
+    assert!(err.to_string().contains("tool 1.0 (amd64)"), "{err}");
+
+    // A mirror of amd64 alone, of which ppa takes its dependencies.
+    f.e.create_repo(
+        NewRepo {
+            name: "debian".into(),
+            format: "deb".into(),
+            kind: Kind::Mirror,
+            storage: None,
+            settings: json!({"source": "http://127.0.0.1:9/", "dists": ["noble"]}),
+        },
+        "t",
+    )
+    .unwrap();
+    let tree = f.e.repo("debian").unwrap().tree_dir().join("dists/noble");
+    let packages = "Package: libvendor\nVersion: 1\nArchitecture: amd64\n";
+    let release = |comps: &str, sha: &str| {
+        let rel = format!(
+            "Suite: noble\nComponents: {comps}\nArchitectures: amd64 arm64\nSHA256:\n {sha} {} main/binary-amd64/Packages\n",
+            packages.len()
+        );
+        std::fs::write(tree.join("Release"), rel).unwrap();
+    };
+    std::fs::create_dir_all(tree.join("main/binary-amd64")).unwrap();
+    std::fs::write(tree.join("main/binary-amd64/Packages"), packages).unwrap();
+    let sha = pkgpod_base::Digest::of(packages.as_bytes()).hex();
+    release("main", &sha);
+    f.e.update_settings("ppa", &json!({"deps_from": ["debian"]}))
+        .unwrap();
+    let r = f.e.repo("ppa").unwrap();
+    let plan = |name: &str, arch: &str, needs: &str| {
+        let extra = format!("Depends: {needs}\n");
+        let deb = raw_deb(&control(name, "1.0", arch, &extra));
+        let (sha256, size) = r.store().put_bytes(&deb).unwrap();
+        let up = Upload {
+            sha256,
+            size,
+            filename: None,
+        };
+        let f2 = pkgpod_deb::Deb;
+        f.e.preview("ppa", "t", |cx, e| {
+            pkgpod_engine::Format::ingest(&f2, cx, &up, &json!({}), e)
+        })
+    };
+    // amd64 needs: met. arm64: no index, told, and refused.
+    assert!(
+        plan("tool", "amd64", "libvendor")
+            .unwrap()
+            .warnings
+            .is_empty()
+    );
+    let err = plan("tool", "arm64", "libvendor").unwrap_err();
+    let said = err.to_string();
+    assert!(
+        said.contains("tool 1.0 (arm64) in noble needs libvendor"),
+        "{said}"
+    );
+    assert!(
+        said.contains("deps_from debian: debian noble has no Packages for arm64"),
+        "{said}"
+    );
+    // An index that is not what its Release says: told, nothing
+    // refused.
+    release("main", &"0".repeat(64));
+    let p = plan("tool", "amd64", "libvendor").unwrap();
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.contains("changed since its Release")),
+        "{:?}",
+        p.warnings
+    );
+    assert!(
+        p.warnings
+            .contains(&"not refused (deps_check=block): deps_from was not read whole".into()),
+        "{:?}",
+        p.warnings
+    );
+    // A component that leaves its dist: not read, nothing refused.
+    std::fs::write(
+        tree.join("Release"),
+        format!(
+            "Components: ../x\nArchitectures: amd64\nSHA256:\n {sha} {} ../x/binary-amd64/Packages\n",
+            packages.len()
+        ),
+    )
+    .unwrap();
+    let p = plan("tool", "amd64", "libvendor").unwrap();
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.contains("names \"../x/binary-amd64/Packages\", not a path under its dist")),
+        "{:?}",
+        p.warnings
+    );
+}

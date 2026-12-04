@@ -1640,8 +1640,9 @@ impl Engine {
     /// makes, `changes`, as `by` may read the repositories they read:
     /// kept with the version it makes. The problems it adds are added
     /// to `warnings`; where its settings say they refuse it, a conflict,
-    /// unless it is an import (`origin`), whose version keeps what was
-    /// found. Nothing where it changes nothing.
+    /// unless it is an import, a rollback or a cleanup (`origin`: what
+    /// takes in or goes back to what was, and what removes), whose
+    /// version keeps what was found. Nothing where it changes nothing.
     fn checked(
         &self,
         r: &RepoInfo,
@@ -1668,7 +1669,10 @@ impl Engine {
             return Ok(None);
         };
         if let Some(why) = c.refuse
-            && !matches!(origin, Origin::Import { .. })
+            && !matches!(
+                origin,
+                Origin::Import { .. } | Origin::Rollback { .. } | Origin::Cleanup
+            )
         {
             return Err(Error::Conflict(why));
         }

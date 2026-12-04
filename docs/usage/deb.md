@@ -303,24 +303,35 @@ rollback, a cleanup) checks the packages of each dist it touches: each
 `Depends` and `Pre-Depends` of their binary packages must be met by a
 package of that dist (any component) or of the dists `deps_from` names,
 as apt on a client of the dist's architectures would meet it. What the
-change adds, a need unmet now that was met before it, is told with its
-plan and in the upload's answer (`warnings`):
+change adds, a need unmet now that no package of the same name and
+architecture had unmet before it, is told with its plan and in the
+upload's answer (`warnings`):
 
 ```text
 warning: hello 1.0.0 (amd64) in stable needs libacme (>= 2), which neither stable nor deps_from has
 ```
 
-With `deps_check=block` such a change is refused (409), its first
-unmet need named; what was unmet before it does not refuse it. An
-import is never refused: what it leaves unmet is told and kept. What
-was found is kept with each version (`pkgpod versions --json`, the
-versions API's `checks.deps`): for each dist checked, its packages,
-how many needs nothing meets (`unmet`) and the first 20 of them
-(`missing`: package, version, architecture, the need with its
-alternatives), and which `deps_from` dists were read (`from`) or
-could not be (`notes`, told as warnings too: a repository gone, a
-dist it lacks). A dist the change does not touch keeps what the
-version before found.
+A new version of a package that needs what nothing meets, as the
+version it follows did, adds nothing. With `deps_check=block` a change
+that adds an unmet need is refused (409), its first unmet need named;
+what was unmet before it does not refuse it. An import, a rollback and
+a cleanup are never refused: what they leave unmet is told and kept.
+Nor is a change while a `deps_from` dist could not be read (a
+repository gone, a dist it lacks, an index that does not read or is
+not what its Release says): what that one may meet is not known, and
+the answer says so. A `deps_from` dist with no index for an
+architecture the checked dist publishes is noted (needs on that
+architecture are unmet there), told with a change that adds unmet
+needs, and does not keep it from being refused.
+
+What was found is kept with each version (`pkgpod versions --json`,
+the versions API's `checks.deps`): for each dist checked, its
+packages, how many needs nothing meets (`unmet`) and the first 20 of
+them (`missing`: package, version, architecture, the need with its
+alternatives), and which `deps_from` dists were read (`from`) or could
+not be (`notes`, told as warnings too: a repository gone, a dist it
+lacks). A dist the change does not touch keeps what the version before
+found.
 
 ```sh
 pkgpod repo set ppa deps_from=debian,debian/bookworm-updates deps_check=block

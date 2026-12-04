@@ -3804,7 +3804,8 @@ fn held_before_finds_a_snapshot_s_file_through_the_record() {
 
 /// What a format's checks find of a change is kept with its version and
 /// told with it, the problems it adds only; where they refuse it, its
-/// plan and its upload are refused, an import is not.
+/// plan and its upload are refused, an import, a rollback and a cleanup
+/// are not.
 #[test]
 fn plan_checks_are_kept_told_and_refuse_but_not_an_import() {
     let (_d, e) = engine();
@@ -3884,6 +3885,22 @@ fn plan_checks_are_kept_told_and_refuse_but_not_an_import() {
         checks(),
         Some(json!({"broken": ["broken_1", "broken_2", "broken_5"]}))
     );
+    // Nor are a rollback to a version that had one, and a cleanup:
+    // told, not refused.
+    let imported = e.versions("main").unwrap()[0].seq;
+    let removed = e.plan_remove("main", &["broken_5".into()], "test").unwrap();
+    e.apply(&removed, "test").unwrap();
+    let back = e.plan_rollback("main", imported, "test").unwrap();
+    assert_eq!(back.warnings, ["broken_5 is broken"]);
+    e.apply(&back, "test").unwrap();
+    let out = e
+        .change(&e.repo("main").unwrap(), "test", |_, ed| {
+            ed.set_origin(Origin::Cleanup);
+            ed.put("broken_6", Entry::Value { value: json!(6) })?;
+            Ok("cleanup".into())
+        })
+        .unwrap();
+    assert_eq!(out.warnings, ["broken_6 is broken"]);
 }
 
 /// A hotfix on a label is a version beside the current one: on the
