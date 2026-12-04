@@ -543,7 +543,7 @@ fn unpack_at_most(name: &str, bytes: Vec<u8>, max: u64) -> std::result::Result<S
 
 /// Whether `p`, a path a Release names (a dist, an index under it), is
 /// one under its directory: relative, no part of it empty, `.` or `..`.
-fn safe_rel(p: &str) -> bool {
+pub(crate) fn safe_rel(p: &str) -> bool {
     !p.is_empty()
         && !p.starts_with('/')
         && !p.contains(['\\', '\0'])
@@ -573,7 +573,7 @@ pub fn check_from(entry: &str) -> Result<()> {
 }
 
 /// One index of a dist `deps_from` names, as it was read.
-enum Idx {
+pub(crate) enum Idx {
     Read(Arc<Vec<Pkg>>),
     /// It is there, but could not be read: why.
     Failed(String),
@@ -611,8 +611,19 @@ fn indexes_of(
     }
 }
 
+/// The Release of a mirror's dist at `dir`: its Release file, or its
+/// InRelease's text (the signature not checked: the sync did).
+pub(crate) fn release_of(dir: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(dir.join("Release")) {
+        Ok(t) => Some(t),
+        Err(_) => std::fs::read(dir.join("InRelease"))
+            .ok()
+            .and_then(|ir| crate::verify::inrelease_text_unverified(&ir).ok()),
+    }
+}
+
 /// The SHA256 lines of a Release: path -> (sha256, size).
-fn release_sums(text: &str) -> BTreeMap<String, (String, u64)> {
+pub(crate) fn release_sums(text: &str) -> BTreeMap<String, (String, u64)> {
     let mut out = BTreeMap::new();
     let mut inside = false;
     for line in text.lines() {
@@ -658,7 +669,7 @@ fn read_archs(archs: &[String], listed: &[String]) -> Vec<String> {
     out
 }
 
-fn mirror_indexes(
+pub(crate) fn mirror_indexes(
     r: &RepoInfo,
     dist: &str,
     archs: &[String],
@@ -667,13 +678,7 @@ fn mirror_indexes(
         return Err(format!("{} has no dist {dist}", r.name));
     }
     let dir = r.tree_dir().join("dists").join(dist);
-    let text = match std::fs::read_to_string(dir.join("Release")) {
-        Ok(t) => t,
-        Err(_) => std::fs::read(dir.join("InRelease"))
-            .ok()
-            .and_then(|ir| crate::verify::inrelease_text_unverified(&ir).ok())
-            .ok_or_else(|| format!("{} has no dist {dist}", r.name))?,
-    };
+    let text = release_of(&dir).ok_or_else(|| format!("{} has no dist {dist}", r.name))?;
     let sums = release_sums(&text);
     let comps = release_list(&text, "Components");
     let mut out = Vec::new();

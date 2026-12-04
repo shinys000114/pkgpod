@@ -1747,6 +1747,7 @@ The main routes:
 | `GET /api/v1/repos/<repo>/export?version=` | A version as a tar with its `toc.json` ([Offline export](#offline-export)). |
 | `GET /api/v1/repos/<repo>/state` | Its signed state ([Signed state](#signed-state)). |
 | `GET /api/v1/blobs/<sha256>` | Where and when a file appeared, in the repositories you may read (`{sha256, seen: [{repo, format, path, version, added, current, versions, labels}]}`). |
+| `GET /api/v1/contents?path=&repo=&dist=&arch=` | Which deb packages hold a file (a glob too), in the repositories you may read (`{path, results: [{repo, dist, component, arch, package, version, path}], more, unsearched}`; [Files of packages](deb.md#files-of-packages)). |
 | `POST /api/v1/repos/<repo>/republish` | Publish the current state again (and let the server's republishes of it run again, if the server stopped during them three times). |
 | `POST /api/v1/repos/<repo>/sync`, `POST .../import` | Start a job; the reply names it (`{job}`). |
 | `GET /api/v1/jobs`, `.../repos/<repo>/jobs`, `.../jobs/<id>`, `.../jobs/<id>/log`, `POST .../jobs/<id>/cancel` | Jobs (a job with its log's end; `/log` the whole log). A job of a repository the caller may not read is answered as an id of no job. |

@@ -144,7 +144,8 @@ changed through the console, the API or the CLI.
   jobs/<id>.log             job logs
   storages/main/            the storage main, unless set elsewhere
     .pkgpod-storage         its mark: its name and id
-    store/<2 hex>/<sha256>  blobs (store/tmp: blobs being written)
+    store/<2 hex>/<sha256>  blobs (store/tmp: blobs being written;
+                            <sha256>.files: a .deb's file list)
     trees/<repo>/           a mirror's received tree
     state/<repo>/           what a mirror engine keeps between runs
     state/.<id>.import/     an import's staging (and
@@ -262,6 +263,13 @@ as damaged. A blob marked so is not there to what would copy or fetch it
 in (`Store::keep`: a promotion to another storage copies the good one
 over it), nor to the registry, which answers a HEAD of it 404 so that
 a push sends it again.
+A blob may have side files beside it, `<sha256>.<ext>`
+(`store::SIDES`): what was read of it once, kept to be read again,
+removed with it and never taken for a blob. A Debian package's is
+`<sha256>.files`, the paths of its data.tar (gzipped, a line each),
+written at its upload or, for one taken in before, at the next publish
+of its dist (`pkgpod_deb::contents`); not in its tree entry, which
+every version and plan carries.
 
 A hosted repository's content is a **state tree**
 (`pkgpod_engine::tree`): directories stored as content-addressed

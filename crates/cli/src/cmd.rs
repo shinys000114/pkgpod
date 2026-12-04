@@ -2697,6 +2697,21 @@ pub fn run(
             serial,
             file,
         } => verify_state(&x, &repo, &key, serial, file.as_deref())?,
+        Cmd::Contents {
+            path,
+            repo,
+            dist,
+            arch,
+        } => {
+            let mut q = format!("path={}", enc(&path));
+            for (k, v) in [("repo", repo), ("dist", dist), ("arch", arch)] {
+                if let Some(v) = v {
+                    q.push_str(&format!("&{k}={}", enc(&v)));
+                }
+            }
+            let v = c.get(&format!("/api/v1/contents?{q}"))?;
+            x.print(&v, print_contents);
+        }
     }
     Ok(())
 }
@@ -2954,6 +2969,51 @@ fn follow(x: &Ctx, v: &Value, wait: bool) -> Result<(), CliError> {
 }
 
 /// Packages as a table; `more`: the server had more than these.
+/// What `pkgpod contents` found: a row for each package and file.
+fn print_contents(v: &Value) {
+    let mut rows = vec![
+        [
+            "REPO",
+            "DIST",
+            "COMPONENT",
+            "ARCH",
+            "PACKAGE",
+            "VERSION",
+            "PATH",
+        ]
+        .map(String::from)
+        .to_vec(),
+    ];
+    let hits = v["results"].as_array().cloned().unwrap_or_default();
+    for h in &hits {
+        rows.push(
+            [
+                "repo",
+                "dist",
+                "component",
+                "arch",
+                "package",
+                "version",
+                "path",
+            ]
+            .map(|k| s(&h[k]))
+            .to_vec(),
+        );
+    }
+    if hits.is_empty() {
+        println!("no package holds {}", s(&v["path"]));
+    } else {
+        table(rows);
+    }
+    if v["more"] == true {
+        println!("... and more: narrow the path, or give --repo, --dist or --arch");
+    }
+    let left = strs(&v["unsearched"]);
+    if !left.is_empty() {
+        println!("not searched (out of time, or offline): {}", left.join(" "));
+    }
+}
+
 fn print_packages(v: &Value, more: bool) {
     let mut rows = vec![vec![
         "REPO".into(),

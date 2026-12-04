@@ -547,6 +547,27 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "FILE")]
         file: Option<PathBuf>,
     },
+    /// Which packages hold a file, as apt-file search answers, in the deb
+    /// repositories you may read: hosted ones by the files read from
+    /// their packages as they were uploaded, mirrors by their Contents
+    /// files. At most 200, in 20 seconds (a large mirror takes some).
+    ///
+    /// pkgpod contents usr/bin/hello
+    /// pkgpod contents 'libhello.so*' --repo ppa
+    Contents {
+        /// A file's path, or a glob (* any characters); without a /, a
+        /// file of that name in any directory.
+        path: String,
+        /// Only in this repository.
+        #[arg(long, short)]
+        repo: Option<String>,
+        /// Only in this dist.
+        #[arg(long)]
+        dist: Option<String>,
+        /// Only of this architecture.
+        #[arg(long)]
+        arch: Option<String>,
+    },
 }
 
 #[derive(Args)]

@@ -597,6 +597,11 @@ fn openapi_describes_what_the_api_sends() {
     assert!(v["entries"][1]["mtime"].is_i64(), "{v}");
     let packages = a.get("/api/v1/repos/web/packages?q=hello&limit=10");
     let found = a.get("/api/v1/search?q=hello&repo=web");
+    // Which packages hold a file (the mirror's tree has no dist).
+    let held = a.get("/api/v1/contents?path=/usr/share/hello-api/*&arch=amd64");
+    if have("dpkg-deb") {
+        assert_eq!(held["results"][0]["package"], "hello-api", "{held}");
+    }
     let d = a.get("/api/v1/repos/web/downloads?days=7&name=hello");
     assert_eq!(len(&d["daily"]), 7, "{d}");
     let st = a.get("/api/v1/repos/web/status?package=hello");

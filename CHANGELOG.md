@@ -119,6 +119,16 @@ Formats:
   refuse it with `deps_check=block` (`off` checks nothing), and what
   was found is kept with the version (`checks.deps` in the versions
   API).
+  A `.deb`'s files are read from its data.tar as it is uploaded and kept
+  beside it in the store (not in the tree); each dist publishes
+  `<component>/Contents-<arch>.gz` of them, listed in its Release, for
+  apt-file. `pkgpod contents <path>` (`GET /api/v1/contents?path=`,
+  `repo`, `dist`, `arch`) says which packages hold a file, or files a
+  glob matches, in the deb repositories the caller may read: hosted
+  ones by those lists, mirrors by their dists' Contents files (with
+  versions from their Packages), at most 200 hits in 20 seconds.
+  Packages uploaded before have no list until their dist is published
+  again: the first publish after the upgrade reads each of them once.
 - **Files**: trees uploaded by path, each file with the modification
   time given (`mtime`, whole unix seconds up to the end of the year
   9999; another value is refused) or the upload's; links (`master/latest`) that

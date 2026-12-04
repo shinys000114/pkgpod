@@ -13,6 +13,11 @@
 //! length) is marked so beside it, `<sha256>.damaged`
 //! ([`Store::mark_damaged`]): every check after takes it as damaged,
 //! and the next write of its content replaces it and drops the mark.
+//!
+//! A blob may have side files beside it, `<sha256>.<ext>` ([`SIDES`]):
+//! what was read of it once and is kept to be read again (the files a
+//! Debian package holds). They go when the blob goes, and are never
+//! taken for blobs.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -20,6 +25,11 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::{Digest, Error, Result};
+
+/// The side files a blob may have ([`Store::put_side`]): `files`, the
+/// list of the files a package holds (a .deb's data.tar, read at its
+/// upload).
+pub const SIDES: &[&str] = &["files"];
 
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -260,12 +270,53 @@ impl Store {
         fs::read(&p).map_err(|e| Error::io(&p, e))
     }
 
-    /// Removes blob `d`, and its mark of damage.
+    /// Removes blob `d`, its mark of damage and its side files.
     pub fn remove(&self, d: &Digest) -> Result<()> {
         let p = self.path(d);
         match fs::remove_file(&p) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io(&p, e)),
-            _ => self.unmark(d),
+            _ => {
+                for ext in SIDES {
+                    let s = self.side_path(d, ext);
+                    if let Err(e) = fs::remove_file(&s)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(Error::io(&s, e));
+                    }
+                }
+                self.unmark(d)
+            }
+        }
+    }
+
+    /// Where blob `d`'s side file `ext` ([`SIDES`]) is, beside it.
+    pub fn side_path(&self, d: &Digest, ext: &str) -> PathBuf {
+        let h = d.hex();
+        self.root.join(&h[..2]).join(format!("{h}.{ext}"))
+    }
+
+    /// Writes blob `d`'s side file `ext` ([`SIDES`]), whole or not at
+    /// all.
+    pub fn put_side(&self, d: &Digest, ext: &str, data: &[u8]) -> Result<()> {
+        debug_assert!(SIDES.contains(&ext), "{ext} is not a side file");
+        let to = self.side_path(d, ext);
+        let dir = to.parent().expect("blob path has a parent");
+        fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        let t = self.tmp_dir()?;
+        let mut f = tempfile::NamedTempFile::new_in(&t).map_err(|e| Error::io(&t, e))?;
+        f.write_all(data).map_err(|e| Error::io(f.path(), e))?;
+        set_mode(f.path(), 0o644)?;
+        f.persist(&to).map_err(|e| Error::io(&to, e.error))?;
+        Ok(())
+    }
+
+    /// Blob `d`'s side file `ext`, if it has one.
+    pub fn read_side(&self, d: &Digest, ext: &str) -> Result<Option<Vec<u8>>> {
+        let p = self.side_path(d, ext);
+        match fs::read(&p) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::io(&p, e)),
         }
     }
 
@@ -351,6 +402,24 @@ mod tests {
         assert_eq!(s.list().unwrap().len(), 1);
         s.remove(&d).unwrap();
         assert!(!s.has(&d));
+    }
+
+    /// A side file is beside its blob, never listed as one, and goes
+    /// with it.
+    #[test]
+    fn side_files_go_with_their_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path());
+        let (d, _) = s.put_bytes(b"a package").unwrap();
+        assert_eq!(s.read_side(&d, "files").unwrap(), None);
+        s.put_side(&d, "files", b"usr/bin/hello\n").unwrap();
+        assert_eq!(
+            s.read_side(&d, "files").unwrap().as_deref(),
+            Some(&b"usr/bin/hello\n"[..])
+        );
+        assert_eq!(s.list().unwrap().len(), 1);
+        s.remove(&d).unwrap();
+        assert!(!s.side_path(&d, "files").exists());
     }
 
     #[test]

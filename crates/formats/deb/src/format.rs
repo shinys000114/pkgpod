@@ -16,6 +16,7 @@
 //! dists/<dist>/{Release,InRelease,Release.gpg}
 //! dists/<dist>/<component>/binary-<arch>/{Packages,Packages.gz,Packages.xz,Release}
 //! dists/<dist>/<component>/binary-<arch>/by-hash/{SHA256,SHA512}/<hash>
+//! dists/<dist>/<component>/Contents-<arch>.gz   the files of its packages
 //! pool/<component>/<prefix>/<source>/<file>.deb
 //! key.asc                                  the public key (signed repositories)
 //! <path>                                   the other files (a README, a keyring)
@@ -26,6 +27,11 @@
 //! package's pool directory has one more level, its sha256
 //! ([`Layout::Digest`]); `dists/_pool` (a value) keeps the layout the
 //! repository was published with, which a later publish holds to.
+//!
+//! A package's files are read from its data.tar as it is uploaded and
+//! kept beside its blob ([`crate::contents`]), not in its entry; a
+//! package taken in before has them read when its dist is published
+//! again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,7 +55,7 @@ use crate::version;
 
 /// Bumped when the published layout changes, so no dist is reused from a
 /// version published by an older pkgpod.
-const GENERATOR: u32 = 4;
+const GENERATOR: u32 = 5;
 
 pub struct Deb;
 
@@ -782,8 +788,8 @@ impl Deb {
     fn ingest_deb(&self, cx: &Cx, up: &Upload, p: &Value, e: &mut Edit) -> Result<String> {
         // Errors name the upload, not the store's path of it.
         let f = std::fs::File::open(cx.store.path(&up.sha256))?;
-        let info = crate::deb::read_deb_from(std::io::BufReader::new(f))
-            .and_then(|i| i.check_fields().map(|_| i))
+        let (info, listing) = crate::deb::read_deb_listed(std::io::BufReader::new(f))
+            .and_then(|(i, l)| i.check_fields().map(|_| (i, l)))
             .map_err(|x| {
                 Error::Invalid(format!(
                     "{}: {x}",
@@ -794,6 +800,9 @@ impl Deb {
         if info.hashes.sha256 != up.sha256.hex() {
             return Err(Error::Corrupt("uploaded file changed while read".into()));
         }
+        // Its files, beside it in the store (for its dists' Contents and
+        // the search of files).
+        crate::contents::keep(cx.store, &up.sha256, &listing)?;
         let defs = dists(e)?;
         if defs.is_empty() {
             return Err(Error::Invalid(format!(
@@ -854,8 +863,12 @@ impl Deb {
             e.put(&format!("dists/{d}/{comp}/{filename}"), entry.clone())?;
             placed.push(format!("{d}/{comp}"));
         }
+        let unlisted = match &listing {
+            Ok(_) => String::new(),
+            Err(why) => format!(" (its files not listed: {why})"),
+        };
         Ok(format!(
-            "added {} {} ({arch}) to {}",
+            "added {} {} ({arch}) to {}{unlisted}",
             meta.package,
             meta.version,
             placed.join(", ")
@@ -1911,6 +1924,34 @@ fn generate_dist(
                 component_release(&meta, comp, arch).into_bytes(),
                 true,
                 false,
+            );
+        }
+        // The files of its packages by architecture, as Packages lists
+        // them, for apt-file: those kept at their upload, or read now
+        // (once) of a package taken in before.
+        let mut lists: BTreeMap<Digest, String> = BTreeMap::new();
+        for p in &in_comp {
+            crate::contents::ensure(cx.store, &p.sha256)?;
+            if let Some(Ok(t)) = crate::contents::text_of(cx.store, &p.sha256) {
+                lists.insert(p.sha256, t);
+            }
+        }
+        for arch in &archs {
+            let sel: Vec<(String, &str)> = in_comp
+                .iter()
+                .filter(|p| p.ip.architecture() == arch || p.ip.architecture() == "all")
+                .filter_map(|p| {
+                    let name = crate::contents::qualified(p.ip.control.get("Section"), p.ip.name());
+                    Some((name, lists.get(&p.sha256)?.as_str()))
+                })
+                .collect();
+            let text = crate::contents::contents_text(sel.iter().map(|(n, t)| (n.as_str(), *t)));
+            add(
+                &mut out,
+                format!("{comp}/Contents-{arch}.gz"),
+                gzip(text.as_bytes())?,
+                true,
+                true,
             );
         }
     }

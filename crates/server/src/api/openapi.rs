@@ -2538,6 +2538,33 @@ fn ops() -> Vec<Op> {
             .reply_as(200, "The tar.", "application/x-tar", json!({"type": "string", "description": "A tar (POSIX, with GNU long names)."})),
         op("get", "/api/v1/repos/{repo}/state", "repo_state", "The repository's signed state (read), as /.well-known/pkgpod/state/<repo> on the serving listeners serves it: JSON {type: pkgpod-state, repo, format, serial, issued, expires, current: {version, root}, labels: {<label>: {version, root}}} in an OpenPGP cleartext signature by the repository's key (both keys during a rotation). The serial grows with each change of the current version or the labels; a state is valid for a day and signed anew each hour. 404 for a group or a proxy, which keep no versions; 409 where no key signs.")
             .reply_as(200, "The signed state.", "text/plain", json!({"type": "string", "description": "An OpenPGP cleartext-signed JSON document."})),
+        op("get", "/api/v1/contents", "contents", "Which packages hold a file, in the deb repositories the caller may read (as apt-file search): hosted ones by the files read from each package's data.tar at its upload (one uploaded before pkgpod read them has them once its dist is published again), mirrors by the Contents files of their dists (an HTTP mirror keeps them with indexes=all). Read as asked, no index kept: hosted repositories first, then mirrors, each by name; at most 200 hits, and what 20 seconds did not reach is named as not searched.")
+            .query("path", string(), "A file's path (a leading / taken too), or a glob: * any run of characters, / included; without a /, a file of that name in any directory (libhello.so*).")
+            .query("repo", string(), "Only this repository (404 where the caller may not read it; 400 where it is not a deb hosted repository or mirror).")
+            .query("dist", string(), "Only this dist.")
+            .query("arch", string(), "Only this architecture (hosted: its packages and the architecture-independent ones).")
+            .reply(200, "The packages, hosted repositories' first.", object(
+                "Packages holding a file.",
+                vec![
+                    ("path", text("The path or glob as matched (relative).")),
+                    ("results", array(object(
+                        "A package holding a file.",
+                        vec![
+                            ("repo", string()),
+                            ("dist", string()),
+                            ("component", string()),
+                            ("arch", text("The package's architecture (hosted), or the mirror's Contents file's, which lists architecture-independent packages too.")),
+                            ("package", string()),
+                            ("version", text("Its version; a mirror's newest its Packages index lists, empty where none does.")),
+                            ("path", text("The file, relative to /.")),
+                        ],
+                        &["repo", "dist", "component", "arch", "package", "version", "path"],
+                    ))),
+                    ("more", text_bool("There were more than 200: narrow the path, or name a repository, dist or architecture.")),
+                    ("unsearched", text_strings("The repositories not looked through whole: the time ran out, or their storage is offline.")),
+                ],
+                &["path", "results", "more", "unsearched"],
+            )),
     ]
 }
 

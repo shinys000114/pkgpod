@@ -954,3 +954,57 @@ fn deps_added_by_name_and_deps_from_read_whole() {
         p.warnings
     );
 }
+
+/// Each component publishes Contents-<arch>.gz of its packages' files
+/// (architecture-independent ones in every architecture's, as in the
+/// Packages indexes), listed in the Release; a package whose files were
+/// not kept (taken in before pkgpod read them) has them read when its
+/// dist is published again.
+#[test]
+fn contents_of_a_dist_by_architecture_and_of_packages_kept_before() {
+    let Some(f) = fx() else { return };
+    f.op(
+        "dist-set",
+        json!({"name": "noble", "architectures": ["amd64", "arm64"]}),
+    )
+    .unwrap();
+    let hello = build_deb(f.dir.path(), "hello", "1.0.0", "amd64", "xz", "");
+    let tool = build_deb(f.dir.path(), "tool", "1.0.0", "all", "gzip", "");
+    f.upload(&hello, json!({})).unwrap();
+    f.upload(&tool, json!({})).unwrap();
+    let contents = |arch: &str| {
+        let gz = f
+            .served(&format!("dists/noble/main/Contents-{arch}.gz"))
+            .unwrap();
+        let mut text = String::new();
+        use std::io::Read as _;
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_string(&mut text)
+            .unwrap();
+        text.lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        contents("amd64"),
+        [
+            "usr/share/hello/marker misc/hello",
+            "usr/share/tool/marker misc/tool"
+        ]
+    );
+    assert_eq!(contents("arm64"), ["usr/share/tool/marker misc/tool"]);
+    assert_eq!(contents("all"), ["usr/share/tool/marker misc/tool"]);
+    let rel = String::from_utf8(f.served("dists/noble/Release").unwrap()).unwrap();
+    assert!(rel.contains(" main/Contents-amd64.gz\n"), "{rel}");
+
+    // hello's list gone, as for a package taken in before: read again
+    // when its dist is published next.
+    let r = f.e.repo("ppa").unwrap();
+    let sha = r.store().put_file(&hello).unwrap().0;
+    let side = r.store().side_path(&sha, pkgpod_deb::contents::SIDE);
+    std::fs::remove_file(&side).unwrap();
+    let world = build_deb(f.dir.path(), "world", "1.0.0", "arm64", "gzip", "");
+    f.upload(&world, json!({})).unwrap();
+    assert!(side.is_file());
+    assert_eq!(contents("amd64").len(), 2, "{:?}", contents("amd64"));
+}

@@ -1413,3 +1413,232 @@ fn deb_snapshot_origin_at_create_and_its_warning() {
     s.cli(&["repo", "set", "a", "label=Acme"]).unwrap();
     assert_eq!(shown("a")["warnings"], Value::Null);
 }
+
+/// `gzip -c` (`-dc` with `decompress`) of `data`.
+fn deb_gzip(data: &[u8], decompress: bool) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut c = Command::new("gzip")
+        .arg(if decompress { "-dc" } else { "-c" })
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = c.stdin.take().unwrap();
+    let data = data.to_vec();
+    let w = std::thread::spawn(move || stdin.write_all(&data).unwrap());
+    let out = c.wait_with_output().unwrap();
+    w.join().unwrap();
+    assert!(out.status.success(), "gzip");
+    out.stdout
+}
+
+/// `pkgpod contents` (as JSON) of `args`: (repo, package, version,
+/// path) of each hit, and the answer.
+fn deb_contents_of(s: &Server, args: &[&str]) -> (Vec<String>, Value) {
+    let v = s.json(&[&["contents"], args].concat());
+    let hits = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            let f = |k: &str| h[k].as_str().unwrap().to_string();
+            format!(
+                "{} {}/{}/{} {} {} {}",
+                f("repo"),
+                f("dist"),
+                f("component"),
+                f("arch"),
+                f("package"),
+                f("version"),
+                f("path")
+            )
+        })
+        .collect();
+    (hits, v)
+}
+
+/// The files of an uploaded package are found by their path, by a glob
+/// and by their name, and its dist's Contents-<arch>.gz lists them.
+#[test]
+fn deb_contents_of_uploaded_packages_by_path_and_glob() {
+    if !have("dpkg-deb") || !have("gzip") {
+        return;
+    }
+    let s = Server::start();
+    repo(&s, "acme -s sign=false -s visibility=public");
+    s.cli(&[
+        "op",
+        "acme",
+        "dist-set",
+        "name=stable",
+        "components=main",
+        "architectures=amd64",
+        "-y",
+    ])
+    .unwrap();
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    for (name, arch) in [("hello", "amd64"), ("hello-doc", "all")] {
+        let deb = build_deb(&debs, name, "1.0.0", arch, "xz", "");
+        s.cli(&["upload", "acme", deb.to_str().unwrap()]).unwrap();
+    }
+    let hello = "acme stable/main/amd64 hello 1.0.0 usr/share/hello/marker";
+    let doc = "acme stable/main/all hello-doc 1.0.0 usr/share/hello-doc/marker";
+    assert_eq!(deb_contents_of(&s, &["/usr/share/hello/marker"]).0, [hello]);
+    // In the order of the tree's paths.
+    assert_eq!(
+        deb_contents_of(&s, &["usr/share/hello*/marker"]).0,
+        [doc, hello]
+    );
+    assert_eq!(
+        deb_contents_of(&s, &["marker", "--arch", "amd64"]).0,
+        [doc, hello]
+    );
+    let (none, v) = deb_contents_of(&s, &["usr/share/hello/other"]);
+    assert!(none.is_empty() && v["more"] == false, "{v}");
+    let out = s.cli(&["contents", "usr/share/hello/marker"]).unwrap();
+    assert!(
+        out.contains("acme  stable  main       amd64  hello    1.0.0"),
+        "{out}"
+    );
+
+    // As apt-file reads it: the dist's Contents of amd64 lists both.
+    let c = reqwest::blocking::Client::new();
+    let gz = c
+        .get(s.url("/acme/dists/stable/main/Contents-amd64.gz"))
+        .send()
+        .unwrap()
+        .bytes()
+        .unwrap();
+    let text = String::from_utf8(deb_gzip(&gz, true)).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "usr/share/hello-doc/marker misc/hello-doc",
+            "usr/share/hello/marker misc/hello"
+        ]
+    );
+    let (_, rel) = get(&s.url("/acme/dists/stable/Release"), None);
+    assert!(rel.contains(" main/Contents-amd64.gz\n"), "{rel}");
+}
+
+/// A private repository is not searched for a caller who may not read
+/// it, nor named: asked for by name, it is not there.
+#[test]
+fn deb_contents_of_a_private_repository_only_to_its_readers() {
+    if !have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    repo(&s, "ppa -s sign=false -s visibility=public");
+    repo(&s, "corp -s sign=false");
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    for (r, name) in [("ppa", "hello"), ("corp", "libsecret")] {
+        dist(&s, r, "stable");
+        let deb = build_deb(&debs, name, "1.0.0", "amd64", "gzip", "");
+        s.cli(&["upload", r, deb.to_str().unwrap()]).unwrap();
+    }
+    let ppa = "ppa stable/main/amd64 hello 1.0.0 usr/share/hello/marker";
+    let corp = "corp stable/main/amd64 libsecret 1.0.0 usr/share/libsecret/marker";
+    assert_eq!(deb_contents_of(&s, &["marker"]).0, [corp, ppa]);
+    user(&s, "bob");
+    let bob = token_of(&s, "bob", "bob-password");
+    let as_bob = |args: &[&str]| {
+        let mut c = s.cmd();
+        outcome(c.env("PKGPOD_TOKEN", &bob).args(args).output().unwrap())
+    };
+    let (ok, out) = as_bob(&["--json", "contents", "marker"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("usr/share/hello/marker"), "{out}");
+    assert!(!out.contains("corp") && !out.contains("libsecret"), "{out}");
+    let (ok, out) = as_bob(&["contents", "marker", "--repo", "corp"]);
+    assert!(!ok && out.contains("no repository corp"), "{out}");
+    // Nor to anyone, who is asked to log in for it.
+    let api = |q: &str| get(&format!("{}/api/v1/contents?{q}", s.api), None);
+    let (st, body) = api("path=marker");
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("usr/share/hello/marker"), "{body}");
+    assert!(
+        !body.contains("corp") && !body.contains("libsecret"),
+        "{body}"
+    );
+    assert_eq!(api("path=marker&repo=corp").0, 401);
+    s.cli(&["grant", "set", "corp", "user:bob", "read"])
+        .unwrap();
+    let (ok, out) = as_bob(&["contents", "marker", "--repo", "corp"]);
+    assert!(ok && out.contains("libsecret"), "{out}");
+}
+
+/// A mirror's Contents files, as its dists' Release files list them,
+/// are searched (per component and for the whole dist), the packages'
+/// versions from its Packages indexes; a dist that links to another is
+/// not read twice.
+#[test]
+fn deb_contents_of_a_mirror_are_searched() {
+    if !have("gzip") {
+        return;
+    }
+    let s = Server::start();
+    repo(
+        &s,
+        "debian -k mirror -s source=http://127.0.0.1:9/ -s dists=stable",
+    );
+    let sha = |b: &[u8]| -> String {
+        use sha2::Digest as _;
+        let d = sha2::Sha256::digest(b);
+        d.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let packages = "Package: acme-tool\nVersion: 2.1\nArchitecture: amd64\nDescription: x\n\nPackage: acme-tool\nVersion: 2.0\nArchitecture: amd64\nDescription: x\n";
+    let contents = deb_gzip(
+        b"usr/bin/acme-tool                                           utils/acme-tool\nusr/share/doc/acme/README                                   doc/acme-doc,utils/acme-tool\n",
+        false,
+    );
+    let flat = "usr/lib/arm/libacme.so.1   universe/libs/libacme1\n";
+    let release = format!(
+        "Suite: stable\nComponents: main universe\nArchitectures: amd64 arm64\nSHA256:\n {} {} main/binary-amd64/Packages\n {} {} main/Contents-amd64.gz\n {} {} Contents-arm64\n",
+        sha(packages.as_bytes()),
+        packages.len(),
+        sha(&contents),
+        contents.len(),
+        sha(flat.as_bytes()),
+        flat.len()
+    );
+    mirror_file(&s, "debian", "dists/stable/Release", &release);
+    mirror_file(
+        &s,
+        "debian",
+        "dists/stable/main/binary-amd64/Packages",
+        packages,
+    );
+    mirror_file(&s, "debian", "dists/stable/Contents-arm64", flat);
+    let tree = s.dir.path().join("data/storages/main/trees/debian");
+    std::fs::write(tree.join("dists/stable/main/Contents-amd64.gz"), &contents).unwrap();
+    std::os::unix::fs::symlink("stable", tree.join("dists/trixie")).unwrap();
+
+    assert_eq!(
+        deb_contents_of(&s, &["usr/bin/acme-tool"]).0,
+        ["debian stable/main/amd64 acme-tool 2.1 usr/bin/acme-tool"]
+    );
+    assert_eq!(
+        deb_contents_of(&s, &["README", "--repo", "debian"]).0,
+        [
+            "debian stable/main/amd64 acme-doc  usr/share/doc/acme/README",
+            "debian stable/main/amd64 acme-tool 2.1 usr/share/doc/acme/README"
+        ]
+    );
+    assert_eq!(
+        deb_contents_of(&s, &["libacme.so*"]).0,
+        ["debian stable/universe/arm64 libacme1  usr/lib/arm/libacme.so.1"]
+    );
+    assert!(
+        deb_contents_of(&s, &["usr/*", "--arch", "arm64", "--dist", "stable"])
+            .0
+            .iter()
+            .all(|h| h.contains("/arm64 "))
+    );
+}

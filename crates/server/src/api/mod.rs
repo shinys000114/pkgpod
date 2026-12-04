@@ -15,6 +15,7 @@
 //! changed meanwhile.
 
 pub(crate) mod blobs;
+pub(crate) mod contents;
 pub mod doctor;
 pub mod export;
 pub(crate) mod history;
@@ -836,6 +837,7 @@ pub fn router() -> Router<Arc<App>> {
             "/api/v1/repos/{repo}/state",
             get(crate::serving::state::repo_state),
         )
+        .route("/api/v1/contents", get(contents::contents))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

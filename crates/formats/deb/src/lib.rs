@@ -4,6 +4,7 @@
 //! `Packages` and `Release` writers, signing, and the deb format of the
 //! engine (hosted repositories whose versions publish signed indexes).
 
+pub mod contents;
 pub mod control;
 pub mod deb;
 pub mod deps;

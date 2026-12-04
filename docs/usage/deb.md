@@ -17,6 +17,7 @@ Each version publishes the tree apt reads:
 dists/<dist>/InRelease, Release, Release.gpg
 dists/<dist>/<component>/binary-<arch>/Packages(.gz, .xz)   (and by-hash/)
 dists/<dist>/<component>/source/Sources(.gz, .xz)           (with source packages)
+dists/<dist>/<component>/Contents-<arch>.gz                 the files of its packages
 pool/<component>/<prefix>/<source>/<file>
 key.asc                                                     the public key (when signed)
 <path>                                                      the other files
@@ -279,6 +280,56 @@ pkgpod op ppa file-remove path=keys/team.asc -y
 A path takes one file; the same content again changes nothing. Paths
 under `dists/` or `pool/`, `key.asc` itself, and paths with empty,
 `.` or `..` parts are refused.
+
+### Files of packages
+
+As a `.deb` is uploaded, pkgpod reads the paths of its data.tar (what
+is not a directory) and keeps them beside the package in the store,
+for its dists' Contents files and the search below. A package whose
+data.tar is compressed otherwise than gzip, xz or zstd (bzip2, lzma),
+holds more than a million files or 64 MiB of paths, or does not read
+as a tar, is taken all the same, without a list (the upload says so);
+it is then in no Contents file and not found.
+
+Each dist publishes `<component>/Contents-<arch>.gz` for every
+architecture it publishes (and `all`), listed in its Release, as
+Debian's archive does: a line for each file, its path and the packages
+that hold it (`<section>/<name>`), architecture-independent packages
+in every architecture's file as in `Packages`. apt-file reads them:
+
+```sh
+sudo apt install apt-file && sudo apt update
+apt-file search usr/bin/hello
+```
+
+Hosted repositories take no installer packages (udebs), so there are
+no `Contents-udeb-<arch>` files.
+
+Packages uploaded before pkgpod read their files have no list until
+their dist is published again. The first version a pkgpod with
+Contents makes of a repository publishes every dist anew (its next
+change, or `pkgpod repo republish <repo>`), and reads each such
+package of them once: that publish takes as long as reading them.
+`pkgpod admin import` publishes the dists it takes in so too.
+
+**Which package has a file**: `pkgpod contents <path>` (`GET
+/api/v1/contents?path=`) looks through the deb repositories you may
+read: a hosted repository's current version by its packages' lists, a
+mirror by the Contents files its dists' Release files list (an HTTP
+mirror keeps them with `indexes=all`, the default), each package's
+version from the mirror's `Packages` (the newest it lists for that
+architecture; none where it lists none). The path may be a glob (`*`
+any characters, `/` too); without a `/`, a file of that name in any
+directory. `--repo`, `--dist` and `--arch` narrow it. Nothing is
+indexed: a large mirror's Contents are read at each search (seconds
+for Debian's), so hosted repositories are looked through first, then
+mirrors, by name, at most 200 hits and 20 seconds; what was not
+reached is named. Mirrors' installer (udeb) Contents are not searched.
+
+```sh
+pkgpod contents usr/bin/hello
+pkgpod contents 'libhello.so*' --repo debian --dist bookworm --arch arm64
+```
 
 ## Operations
 

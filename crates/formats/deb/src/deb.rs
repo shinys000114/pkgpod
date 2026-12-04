@@ -2,7 +2,8 @@
 
 //! Reading binary `.deb` packages: the control paragraph and the checksums
 //! of the whole file, in a single pass. `data.tar` is streamed through the
-//! hasher, never buffered.
+//! hasher, never buffered; [`read_deb_listed`] lists its files on the way
+//! (the paths Contents files list).
 
 use std::fs::File;
 use std::io::{self, BufReader, Read};
@@ -107,9 +108,32 @@ pub fn read_deb(path: &Path) -> Result<DebInfo, Error> {
 
 /// Reads a `.deb` from any reader (consumed to the end).
 pub fn read_deb_from<R: Read>(r: R) -> Result<DebInfo, Error> {
+    read_deb_inner(r, false).map(|(info, _)| info)
+}
+
+/// The files of a package as Contents lists them, or why they were not
+/// read (a data.tar of a compression not read, not a tar, past a bound):
+/// the paths in its data.tar of what is not a directory, without `./`,
+/// sorted.
+pub type Listing = std::result::Result<Vec<String>, String>;
+
+/// Reads a `.deb` from any reader (consumed to the end), and lists the
+/// files of its data.tar on the way ([`Listing`]). A data.tar not
+/// listed is no error: the package is read as [`read_deb_from`] reads
+/// it.
+pub fn read_deb_listed<R: Read>(r: R) -> Result<(DebInfo, Listing), Error> {
+    let (info, files) = read_deb_inner(r, true)?;
+    Ok((
+        info,
+        files.unwrap_or_else(|| Err("the package has no data.tar".into())),
+    ))
+}
+
+fn read_deb_inner<R: Read>(r: R, list: bool) -> Result<(DebInfo, Option<Listing>), Error> {
     let mut archive = ar::Archive::new(ArGuard::new(HashingReader::new(r)));
     let mut saw_binary = false;
     let mut control = None;
+    let mut files = None;
     while let Some(entry) = archive.next_entry() {
         let mut entry = entry.map_err(|e| Error::Format(format!("not an ar archive: {e}")))?;
         let id = String::from_utf8_lossy(entry.header().identifier()).to_string();
@@ -130,6 +154,13 @@ pub fn read_deb_from<R: Read>(r: R) -> Result<DebInfo, Error> {
                 let compression = id.strip_prefix("control.tar").unwrap_or_default();
                 control = Some(read_control_tar(decompressor(compression, &mut entry)?)?);
             }
+            _ if list && (id == "data.tar" || id.starts_with("data.tar.")) => {
+                let compression = id.strip_prefix("data.tar").unwrap_or_default();
+                files = Some(list_data_tar(compression, &mut entry));
+                // What the listing left (it stops at a problem, or at
+                // the end of the tar) goes to the hasher.
+                io::copy(&mut entry, &mut io::sink())?;
+            }
             _ => {
                 io::copy(&mut entry, &mut io::sink())?;
             }
@@ -145,7 +176,7 @@ pub fn read_deb_from<R: Read>(r: R) -> Result<DebInfo, Error> {
             return Err(Error::Format(format!("control file has no {field}")));
         }
     }
-    Ok(DebInfo { control, hashes })
+    Ok((DebInfo { control, hashes }, files))
 }
 
 /// Passes an ar archive on to ar, checking each member header before its
@@ -261,6 +292,113 @@ fn decompressor<'a, R: Read + 'a>(ext: &str, r: R) -> Result<Box<dyn Read + 'a>,
             )));
         }
     })
+}
+
+/// Most bytes of path text a package's list holds ([`list_data_tar`]).
+const MAX_LISTED: u64 = 64 << 20;
+/// Most files a package's list holds: Debian's packages of the most
+/// files have some tens of thousands.
+const MAX_FILES: usize = 1_000_000;
+/// Most bytes read of a GNU long name or a pax header of data.tar (a
+/// path is at most 4096 bytes; a pax header may hold more, its xattrs).
+const MAX_EXTENSION: u64 = 1 << 20;
+/// Most bytes data.tar is read to, uncompressed: a package that inflates
+/// to more is not listed.
+const MAX_DATA_TAR: u64 = 64 << 30;
+
+/// The files of data.tar (compressed as `ext` says) as [`Listing`]
+/// says, or why not. Its entries are read raw, so that a GNU long name
+/// or a pax header is read only so far ([`MAX_EXTENSION`]) whatever size
+/// it claims; each names the entry after it.
+fn list_data_tar(ext: &str, r: impl Read) -> Listing {
+    if !matches!(ext, "" | ".gz" | ".xz" | ".zst") {
+        return Err(format!("data.tar{ext} is not read"));
+    }
+    let r = decompressor(ext, r).map_err(|e| e.to_string())?;
+    let mut tar = tar::Archive::new(r.take(MAX_DATA_TAR + 1));
+    let bad = |e: io::Error| format!("data.tar: {e}");
+    let mut out = Vec::new();
+    let mut listed = 0u64;
+    // The name the last extension gave the next entry.
+    let mut long: Option<Vec<u8>> = None;
+    for entry in tar.entries().map_err(bad)?.raw(true) {
+        let mut entry = entry.map_err(bad)?;
+        let kind = entry.header().entry_type();
+        let mut extension = || -> std::result::Result<Vec<u8>, String> {
+            let mut v = Vec::new();
+            (&mut entry)
+                .take(MAX_EXTENSION + 1)
+                .read_to_end(&mut v)
+                .map_err(bad)?;
+            if v.len() as u64 > MAX_EXTENSION {
+                return Err("data.tar: an extended header larger than 1 MiB".into());
+            }
+            Ok(v)
+        };
+        match kind {
+            tar::EntryType::GNULongName => {
+                let mut v = extension()?;
+                while v.last() == Some(&0) {
+                    v.pop();
+                }
+                long = Some(v);
+                continue;
+            }
+            tar::EntryType::XHeader => {
+                let v = extension()?;
+                for x in tar::PaxExtensions::new(&v) {
+                    let x = x.map_err(bad)?;
+                    if x.key_bytes() == b"path" {
+                        long = Some(x.value_bytes().to_vec());
+                    }
+                }
+                continue;
+            }
+            tar::EntryType::GNULongLink | tar::EntryType::XGlobalHeader => continue,
+            _ => {}
+        }
+        let name = long
+            .take()
+            .unwrap_or_else(|| entry.path_bytes().into_owned());
+        let file = kind.is_file()
+            || kind.is_hard_link()
+            || kind.is_symlink()
+            || kind.is_character_special()
+            || kind.is_block_special()
+            || kind.is_fifo()
+            || kind.is_contiguous()
+            || kind.is_gnu_sparse();
+        if !file || name.ends_with(b"/") {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&name);
+        let mut path = name.as_ref();
+        while let Some(rest) = path.strip_prefix("./").or_else(|| path.strip_prefix('/')) {
+            path = rest;
+        }
+        // A line of a Contents file each.
+        if path.is_empty() || path.contains(['\n', '\r']) {
+            continue;
+        }
+        listed += path.len() as u64 + 1;
+        if listed > MAX_LISTED || out.len() >= MAX_FILES {
+            return Err(format!(
+                "more than {MAX_FILES} files or {} MiB of paths",
+                MAX_LISTED >> 20
+            ));
+        }
+        out.push(path.to_string());
+    }
+    // Cut at the bound, the tar may seem to end there.
+    if tar.into_inner().limit() == 0 {
+        return Err(format!(
+            "data.tar inflates to more than {} GiB",
+            MAX_DATA_TAR >> 30
+        ));
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// The control file of control.tar. What follows it is not read: the ar
@@ -434,6 +572,106 @@ mod tests {
             let err = read(&members).unwrap_err();
             assert!(err.to_string().contains("outside the name table"), "{err}");
         }
+    }
+
+    #[test]
+    fn contents_listing_of_every_data_compression() {
+        if !have("dpkg-deb") {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        for comp in ["gzip", "xz", "zstd", "none"] {
+            let deb = build_deb(d.path(), "hello", "1.0.0", "amd64", comp, "");
+            let f = File::open(&deb).unwrap();
+            let (info, files) = read_deb_listed(BufReader::new(f)).unwrap();
+            assert_eq!(
+                files,
+                Ok(vec!["usr/share/hello/marker".to_string()]),
+                "{comp}"
+            );
+            // Listing on the way leaves the sums as they were.
+            let sum = Command::new("sha256sum").arg(&deb).output().unwrap();
+            assert!(
+                String::from_utf8_lossy(&sum.stdout).starts_with(&info.hashes.sha256),
+                "{comp} sha256"
+            );
+            assert_eq!(info.hashes.size, std::fs::metadata(&deb).unwrap().len());
+        }
+    }
+
+    /// A pax header of `records` (key, value).
+    fn pax(records: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (k, v) in records {
+            let rest = format!(" {k}={v}\n");
+            // The length counts its own digits.
+            let mut n = rest.len() + 1;
+            while format!("{n}{rest}").len() != n {
+                n += 1;
+            }
+            out.extend(format!("{n}{rest}").as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn contents_listing_reads_long_names_and_skips_directories() {
+        let deep = format!("./usr/share/doc/{}/file", "d".repeat(120));
+        let mut b = tar::Builder::new(Vec::new());
+        let mut dir = tar::Header::new_gnu();
+        dir.set_entry_type(tar::EntryType::Directory);
+        dir.set_size(0);
+        b.append_data(&mut dir, "./usr/", &[][..]).unwrap();
+        // A GNU long name, as the tar crate writes one.
+        let mut long = tar::Header::new_gnu();
+        long.set_size(1);
+        b.append_data(&mut long, &deep, &b"x"[..]).unwrap();
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        b.append_link(&mut link, "./usr/bin/hi", "hello").unwrap();
+        let mut data = b.into_inner().unwrap();
+        // A pax header naming the next entry.
+        let paxed = format!("usr/lib/{}/libhello.so.1", "p".repeat(150));
+        let x = pax(&[("mtime", "1"), ("path", &paxed)]);
+        let mut t = tar_of(&[
+            ("./PaxHeaders/x", tar::EntryType::XHeader, &x),
+            ("short", tar::EntryType::Regular, b"y"),
+        ]);
+        // One archive: the first's end blocks dropped.
+        let end = data.len() - data.iter().rev().take_while(|b| **b == 0).count();
+        data.truncate(end.div_ceil(512) * 512);
+        data.append(&mut t);
+        let files = list_data_tar("", &data[..]).unwrap();
+        assert_eq!(
+            files,
+            ["usr/bin/hi", &paxed, deep.trim_start_matches("./")],
+            "{files:?}"
+        );
+        // An extended header too large to be a name, a compression not
+        // read: no list, and why.
+        let big = vec![b'n'; (MAX_EXTENSION + 2) as usize];
+        let t = tar_of(&[("././@LongLink", tar::EntryType::GNULongName, &big)]);
+        let err = list_data_tar("", &t[..]).unwrap_err();
+        assert!(err.contains("larger than 1 MiB"), "{err}");
+        assert_eq!(
+            list_data_tar(".bz2", &t[..]).unwrap_err(),
+            "data.tar.bz2 is not read"
+        );
+        // In a package: listed, or the package read all the same.
+        let control = tar_of(&[(
+            "./control",
+            tar::EntryType::Regular,
+            b"Package: x\nVersion: 1\nArchitecture: all\n",
+        )]);
+        let binary: (&str, &[u8]) = ("debian-binary", b"2.0\n");
+        let ar = ar_of(&[binary, ("control.tar", &control), ("data.tar", &data)]);
+        let (info, files) = read_deb_listed(&ar[..]).unwrap();
+        assert_eq!((info.name(), files.unwrap().len()), ("x", 3));
+        let ar = ar_of(&[binary, ("control.tar", &control), ("data.tar.bz2", b"BZh")]);
+        let (info, files) = read_deb_listed(&ar[..]).unwrap();
+        assert_eq!(info.hashes.size, ar.len() as u64);
+        assert_eq!(files.unwrap_err(), "data.tar.bz2 is not read");
     }
 
     #[test]
