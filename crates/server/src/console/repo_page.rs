@@ -337,7 +337,6 @@ async fn repo_page_of(
     }
     let (app2, name2) = (app.clone(), r.name.clone());
     let downloads = tokio::task::spawn_blocking(move || {
-        let _ = app2.stats.flush(&app2);
         crate::serving::stats::total(&app2, &name2, 30, None).unwrap_or(0)
     })
     .await

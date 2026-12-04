@@ -1210,7 +1210,8 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
 /// and audit to others count it. A writer who may not read it is
 /// checked as if it were not there: told the same whatever it holds,
 /// never refused for what only it could meet; and a save of the
-/// settings by an admin who may not read it keeps it.
+/// settings by an admin who may not read it keeps it, while its name
+/// sent by that admin is refused as any name not there is.
 #[test]
 fn deb_deps_from_unread_is_neither_named_nor_read() {
     if !have("dpkg-deb") {
@@ -1346,6 +1347,26 @@ fn deb_deps_from_unread_is_neither_named_nor_read() {
     // counts it.
     let (ok, out) = as_bob(&["repo", "set", "ppa", "deps_from=", "description=hello"]);
     assert!(ok, "{out}");
+    let r = s.json(&["repo", "show", "ppa"]);
+    assert_eq!(
+        r["settings"]["deps_from"],
+        serde_json::json!(["corp"]),
+        "{r}"
+    );
+    // corp guessed by bob is refused as a name not there is: what is
+    // stored is not told by a guess.
+    let refused = |name: &str| {
+        let (ok, out) = as_bob(&["repo", "set", "ppa", &format!("deps_from={name}")]);
+        assert!(!ok, "{out}");
+        assert!(
+            out.contains(&format!("deps_from {name}: no repository {name}")),
+            "{out}"
+        );
+        // Each error's own id aside.
+        let said = out.split(" (error id").next().unwrap_or_default();
+        said.replace(name, "N")
+    };
+    assert_eq!(refused("corp"), refused("nothing"));
     let r = s.json(&["repo", "show", "ppa"]);
     assert_eq!(
         r["settings"]["deps_from"],

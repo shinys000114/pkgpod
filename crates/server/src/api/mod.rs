@@ -934,7 +934,7 @@ pub(crate) async fn repo_create(
                 && let Ok(kind) = Kind::parse(&req.kind)
             {
                 let (next, _) = app.engine.read_settings(&req.format, kind, &req.settings)?;
-                check_deps_from(app, &c, &[], &next)?;
+                check_deps_from(app, &c, &[], &[], &next)?;
                 // Its name as origin where it has urls and was given
                 // none: apt reads the Snapshots line only then.
                 if let Some(o) = pkgpod_deb::format::origin_at_create(kind, &req.name, &next)
@@ -1384,18 +1384,32 @@ pub(crate) fn deps_reads(app: &App, c: &Caller, repo: &str) -> BTreeSet<String> 
 }
 
 /// Checks the dists a deb repository's settings `next` take
-/// dependencies from (`deps_from`), those not among `had` (the console
-/// sends every field back): each of a deb repository, hosted or a
+/// dependencies from (`deps_from`): each of a deb repository, hosted or a
 /// mirror, that `c` may read. A change's warnings would otherwise tell
-/// what one it may not read holds; to it, that one is not there.
-pub(crate) fn check_deps_from(app: &App, c: &Caller, had: &[String], next: &Value) -> Result<()> {
+/// what one it may not read holds; to it, that one is not there. One
+/// stored already (`had`; the console sends every field back) is not
+/// checked again where `c` may read it, or did not send it (`sent`: one
+/// it may not read is kept as it is, unseen). One it sent and may not
+/// read is checked, stored or not, and refused alike: a guess at a name
+/// it is not shown tells nothing of what is stored.
+pub(crate) fn check_deps_from(
+    app: &App,
+    c: &Caller,
+    had: &[String],
+    sent: &[String],
+    next: &Value,
+) -> Result<()> {
     let list = next
         .get("deps_from")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str);
-    for entry in list.filter(|e| !had.iter().any(|h| h == e)) {
+    let checked = |e: &str| {
+        !had.iter().any(|h| h == e)
+            || (sent.iter().any(|s| s == e) && !reads_repo(app, c, deps_repo(e)))
+    };
+    for entry in list.filter(|e| checked(e)) {
         pkgpod_deb::deps::check_from(entry).map_err(|e| Error::field("deps_from", e))?;
         let name = entry.split('/').next().unwrap_or(entry);
         let gone = || {
@@ -1525,9 +1539,13 @@ pub(crate) fn patch_held(
     // would be kept: what is checked is what is used.
     // deps_from entries `c` may not read are not shown to it (the
     // console sends the ones shown back): they stay as they are.
-    if let Some(sent) = req.settings.get("deps_from") {
-        let sent = setting_items(sent);
-        let had = r0.setting_list("deps_from");
+    let sent = req
+        .settings
+        .get("deps_from")
+        .map(setting_items)
+        .unwrap_or_default();
+    let had = r0.setting_list("deps_from");
+    if req.settings.get("deps_from").is_some() {
         let unseen = |e: &String| !reads_repo(app, c, deps_repo(e));
         if had.iter().any(unseen) {
             let mut list: Vec<String> = had
@@ -1535,14 +1553,14 @@ pub(crate) fn patch_held(
                 .filter(|e| unseen(e) || sent.contains(e))
                 .cloned()
                 .collect();
-            list.extend(sent.into_iter().filter(|e| !had.contains(e)));
+            list.extend(sent.iter().filter(|e| !had.contains(e)).cloned());
             req.settings["deps_from"] = json!(list);
         }
     }
     let merged = pkgpod_engine::settings::merge(&r0.settings, &req.settings);
     let (next, addrs) = app.engine.read_settings(&r0.format, r0.kind, &merged)?;
     if r0.format == "deb" {
-        check_deps_from(app, c, &r0.setting_list("deps_from"), &next)?;
+        check_deps_from(app, c, &had, &sent, &next)?;
     }
     // The addresses it fetches from sent back as they are (the console
     // sends every field) keep their trust and are not checked again;

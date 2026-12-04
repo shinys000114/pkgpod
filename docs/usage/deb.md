@@ -424,7 +424,8 @@ as if it were not there: what it meets is told unmet, the answer says
 how many `deps_from` repositories were left out (not which), and
 `deps_check=block` refuses nothing it could not check whole. A
 repository admin who may not read one keeps it when saving the
-settings.
+settings; one that names it is refused as for a repository not there
+(`no repository <name>`), stored or not.
 
 The rules are apt's: alternatives (`a | b`), version relations (`<<`,
 `<=`, `=`, `>=`, `>>`), `Provides` (an unversioned one meets only an

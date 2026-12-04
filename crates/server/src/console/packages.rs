@@ -467,7 +467,7 @@ pub(crate) async fn packages_part(
     let mut rows = pkg_rows(&json!(hits));
     let (app2, name2) = (app.clone(), repo.clone());
     let counts = tokio::task::spawn_blocking(move || {
-        let _ = app2.stats.flush(&app2);
+        // As last written: the counts are written every few seconds.
         crate::serving::stats::by_package(&app2, &name2, 30)
     })
     .await
