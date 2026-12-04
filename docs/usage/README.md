@@ -1285,7 +1285,7 @@ kind changed are not sent where it goes now: they fail, and
 
 | Event | When |
 | --- | --- |
-| `version` | A repository has a new version: an upload, an operation, a promotion, a rollback, a cleanup. |
+| `version` | A repository has a new version: an upload, an operation, a promotion, a rollback, a cleanup; a hotfix's too, made beside the current one (`detached`: true). |
 | `label` | A label is set. |
 | `job` | A sync or import ended, well or not. |
 | `job-failed` | Only one that did not end well. |
@@ -1300,9 +1300,11 @@ kind changed are not sent where it goes now: they fail, and
 | `template` | The webhook's own body (`--template FILE`) with what happened filled in, as its content type (`--content-type`, `application/json` if left out); with a secret, signed as `json` is. For chats and push services that take a body of their own (below). |
 
 The event's fields: `event`, `repo`, `time`, and for a version
-`format`, `version`, `summary`, `actor`; for a label `label`,
-`version`; for a job `job`, `kind`, `state`, `summary`; for an upstream
-`origin` (`https://host[:port]`) and `state`, nothing of the file asked;
+`format`, `version`, `detached` (true for a hotfix's, which is not the
+current version: see [Versions](#versions-labels-and-snapshots)),
+`summary`, `actor`; for a label `label`, `version`; for a job `job`,
+`kind`, `state`, `summary`; for an upstream `origin`
+(`https://host[:port]`) and `state`, nothing of the file asked;
 for a `server` event no `repo`, but `subject`, `state` and `summary`
 (below).
 Events other than `upstream` and `server` are taken from what the
@@ -1395,7 +1397,7 @@ X-Pkgpod-Delivery: 42
 X-Pkgpod-Timestamp: 1764756000
 X-Pkgpod-Signature-256: sha256=<64 hex digits>
 
-{"event":"version","repo":"ppa","format":"deb","version":7,"summary":"added hello 1.0 (amd64) to noble/main","actor":"ci","time":1764755999}
+{"event":"version","repo":"ppa","format":"deb","version":7,"detached":false,"summary":"added hello 1.0 (amd64) to noble/main","actor":"ci","time":1764755999}
 ```
 
 Every delivery carries `X-Pkgpod-Timestamp`, the Unix seconds it was

@@ -5,7 +5,8 @@
 //! sync that failed.
 //!
 //! Events: `version` (a new version of a repository: an upload, an
-//! operation, a promotion, a rollback, a cleanup), `label` (a label set),
+//! operation, a promotion, a rollback, a cleanup; `detached` for a
+//! hotfix's, made beside the current one), `label` (a label set),
 //! `job` (a sync or import that ended; `job-failed` for those that did
 //! not end well only), `upstream` (a proxy's source, its upstream or
 //! a fallback, that began to fail, `failing`, as its `fallbacks` rule
@@ -808,9 +809,10 @@ fn scan(app: &App) -> Result<(Vec<Event>, Option<Cursor>)> {
         return Ok((Vec::new(), None));
     };
     let mut out = Vec::new();
-    let versions: Vec<(i64, String, String, i64, String, String, i64)> = app.db.read(|c| {
+    type VersionRow = (i64, String, String, i64, String, String, i64, bool);
+    let versions: Vec<VersionRow> = app.db.read(|c| {
         let mut st = c.prepare(
-            "SELECT v.id, r.name, r.format, v.seq, v.summary, v.actor, v.created
+            "SELECT v.id, r.name, r.format, v.seq, v.summary, v.actor, v.created, v.detached
              FROM versions v JOIN repos r ON r.id = v.repo WHERE v.id > ?1 ORDER BY v.id LIMIT 500",
         )?;
         st.query_map([cur.version], |r| {
@@ -822,17 +824,20 @@ fn scan(app: &App) -> Result<(Vec<Event>, Option<Cursor>)> {
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
     })?;
-    for (id, repo, format, seq, summary, actor, time) in versions {
+    for (id, repo, format, seq, summary, actor, time, detached) in versions {
         cur.version = id;
+        // A detached version (a hotfix on a label) is not the current
+        // one: a deploy that follows the current version skips it.
         out.push(Event::at(
             "version",
             &repo,
             json!({"event": "version", "repo": repo, "format": format, "version": seq,
-                   "summary": summary, "actor": actor, "time": time}),
+                   "detached": detached, "summary": summary, "actor": actor, "time": time}),
         ));
     }
     let labels: Vec<(i64, String, String, i64, String, i64)> = app.db.read(|c| {
@@ -1187,9 +1192,14 @@ fn text(p: &Value) -> String {
     let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
     match p["event"].as_str().unwrap_or("") {
         "version" => format!(
-            "{}: version {} by {}: {}",
+            "{}: version {}{} by {}: {}",
             s("repo"),
             p["version"],
+            if p["detached"] == true {
+                " (detached, not current)"
+            } else {
+                ""
+            },
             s("actor"),
             s("summary")
         ),
@@ -2102,6 +2112,54 @@ mod tests {
             [none.clone(), none.clone(), none]
         );
         assert_eq!(deliveries(&app, "up", 10).unwrap().len(), 2);
+    }
+
+    /// A hotfix's version is made beside the current one: its `version`
+    /// event says `detached`, so a deploy that follows the current
+    /// version does not take it for one; the others say they are not.
+    #[test]
+    fn webhooks_version_of_a_hotfix_is_detached() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        assert!(seen(&app).is_empty());
+        hosted(&app, "acme");
+        app.engine
+            .label("acme", "rel", None, "", false, "test")
+            .unwrap();
+        put(&app, "acme", "a.txt");
+        let plan = app
+            .engine
+            .plan_hotfix("acme", "rel", "rel-1", "", "test", |cx, e| {
+                let (sha, size) = cx.store.put_bytes(b"fix")?;
+                e.put(
+                    "fix.txt",
+                    pkgpod_engine::Entry::blob(sha, size, Value::Null),
+                )?;
+                Ok("put fix.txt".into())
+            })
+            .unwrap();
+        app.engine.apply(&plan, "test").unwrap();
+        let events = seen(&app);
+        let versions: Vec<(i64, bool)> = events
+            .iter()
+            .filter(|e| e.kind == "version")
+            .map(|e| {
+                let p = &e.payload;
+                (p["version"].as_i64().unwrap(), p["detached"] == true)
+            })
+            .collect();
+        assert_eq!(versions, [(1, false), (2, false), (3, true)], "{events:?}");
+        let hotfix = &events
+            .iter()
+            .rfind(|e| e.kind == "version")
+            .unwrap()
+            .payload;
+        assert_eq!(
+            text(hotfix),
+            format!(
+                "acme: version 3 (detached, not current) by test: {}",
+                hotfix["summary"].as_str().unwrap()
+            )
+        );
     }
 
     #[test]

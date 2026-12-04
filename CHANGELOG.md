@@ -266,8 +266,9 @@ version, and the versions kept that hold it), hotfixes on a label
 (`pkgpod hotfix REPO --on LABEL --as NEW <files | --from REPO
 PATHS>`, `POST /api/v1/repos/<repo>/hotfix`: a version made on the
 label's version beside the current one, detached, labelled NEW, the
-current version and rolling labels left as they are; deb's
-`--with-deps` pulls the packages its dists then need), a version's
+current version and rolling labels left as they are, its `version`
+webhook event `detached`; deb's `--with-deps` pulls the packages its
+dists then need), a version's
 lineage (`pkgpod versions --graph`, `GET
 /api/v1/repos/<repo>/lineage`: each version on its parent, with where
 it came from step by step across promotes, rollbacks, hotfixes and
