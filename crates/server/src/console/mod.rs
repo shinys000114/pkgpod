@@ -108,7 +108,6 @@ pub fn router() -> Router<Arc<App>> {
         .route("/r/{repo}/packages", get(packages_part))
         .route("/r/{repo}/versions", get(versions_part))
         .route("/r/{repo}/diff", get(diff_part))
-        .route("/r/{repo}/changes", get(changes_part))
         .route("/r/{repo}/settings", get(settings_part))
         .route("/r/{repo}/access", get(access_part))
         .route("/r/{repo}/badges", get(badges_part))

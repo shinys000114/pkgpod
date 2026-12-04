@@ -591,7 +591,6 @@ pre.meta { max-height: 18rem; overflow: auto; }
 /* Repositories: finding one. */
 .repo-filter input[type="search"] { flex: 1 1 220px; }
 .repo-filter select { flex: 0 1 200px; }
-.ver-tools { display: flex; gap: .6rem 1rem; align-items: center; flex-wrap: wrap; }
 .live-job .live-head { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin-bottom: .4rem; }
 .live-job progress { width: 14rem; height: .55rem; accent-color: var(--accent); }
 pre.live-tail { max-height: 13rem; overflow: auto; font-size: 12px; }
@@ -813,3 +812,64 @@ details.check-info .dot { background: var(--muted); }
   details.check > summary b { flex-basis: auto; }
   .check-more { padding-left: 1.1rem; }
 }
+
+/* ---- a repository's versions: the label band, the list with its
+   lineage, one version in detail ------------------------------------- */
+.ver-band { display: flex; align-items: center; gap: .5rem .6rem; flex-wrap: wrap; padding: .75rem 1.1rem; margin-bottom: 1rem; }
+.ver-band > b { font-weight: 600; margin-right: .2rem; }
+.ver-band .hint { color: var(--muted); font-size: 13px; max-width: 34rem; }
+a.lab {
+  display: inline-flex; align-items: center; gap: .35rem; font-size: 12.5px; font-weight: 600; white-space: nowrap;
+  padding: .15rem .65rem; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg);
+}
+a.lab:hover { text-decoration: none; border-color: var(--accent); }
+a.lab.rolling { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); background: var(--accent-soft); color: var(--accent); }
+.pill { display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; padding: .05rem .55rem; border-radius: 999px; white-space: nowrap; }
+.pill.ok { background: var(--ok-soft); color: var(--ok); }
+.pill.bad { background: var(--bad-soft); color: var(--bad); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.tag.warn { border-color: transparent; background: var(--warn-soft); color: var(--warn); }
+.ver-layout { display: flex; gap: 1.1rem; flex-wrap: wrap; align-items: flex-start; }
+.ver-list { flex: 1 1 380px; min-width: 0; overflow: hidden; }
+.ver-list .card-head .ver-compare { padding: .2rem .7rem; font-size: 13px; }
+.ver-detail { flex: 999 1 480px; min-width: 0; }
+.vrow { display: flex; align-items: stretch; gap: .6rem; padding: .7rem 1.1rem; border-bottom: 1px solid var(--line); }
+.vrow:last-child { border-bottom: 0; }
+.vrow:hover { background: color-mix(in srgb, var(--accent) 4%, transparent); }
+.vrow.on { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+.vrow > input.ver-pick { align-self: flex-start; margin-top: .3rem; }
+a.vsel { display: flex; gap: .7rem; align-items: flex-start; flex: 1 1 auto; min-width: 0; color: var(--fg); }
+a.vsel:hover { text-decoration: none; }
+a.vsel:hover .vsum { color: var(--accent); }
+.vnum { font-weight: 650; font-variant-numeric: tabular-nums; min-width: 2.4rem; }
+.vtext { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.vmeta { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .35rem; }
+/* The lineage: a column for each line of versions; a dot on the
+   version, a hollow one on a version never current. */
+.lanes { display: flex; flex: none; margin: -.7rem 0; }
+.lanes i { position: relative; width: 14px; flex: none; }
+.lanes b { position: absolute; display: block; background: var(--line-strong); }
+.lanes b.u { left: 6px; width: 2px; top: 0; height: 1.4rem; }
+.lanes b.d { left: 6px; width: 2px; top: 1.4rem; bottom: 0; }
+.lanes b.l { left: 0; width: 8px; top: calc(1.4rem - 1px); height: 2px; }
+.lanes b.r { left: 6px; right: 0; top: calc(1.4rem - 1px); height: 2px; }
+.lanes b.o { left: 2px; top: calc(1.4rem - 5px); width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+.vrow.detached .lanes b.o { background: var(--surface); border: 2px solid var(--warn); }
+.ver-body { display: flex; flex-direction: column; gap: 1rem; }
+.ver-body dl.kv { margin: 0; font-size: 13.5px; }
+.ver-body dl.kv dd { min-width: 0; overflow-wrap: anywhere; }
+.ver-body dl.kv dt.sub { padding-left: .8rem; font-size: 12.5px; }
+ol.chain { margin: .3rem 0 0; padding-left: 1.2rem; color: var(--muted); font-size: 13px; }
+.lab-line { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .5rem; padding: .1rem 0; }
+.lab-line > div { flex: 1 0 100%; }
+ul.chg { margin: .3rem 0; padding: 0; list-style: none; max-height: 22rem; overflow: auto; }
+ul.chg li { display: flex; gap: .5rem; align-items: baseline; flex-wrap: wrap; padding: .3rem 0; border-bottom: 1px dashed var(--line); font-size: 13.5px; overflow-wrap: anywhere; }
+ul.chg li:last-child { border-bottom: 0; }
+.sign { font: 600 13px var(--mono); width: .9rem; flex: none; color: var(--warn); }
+.sign[data-sign="+"] { color: var(--ok); }
+.sign[data-sign="-"] { color: var(--bad); }
+.deps { display: flex; gap: .7rem; align-items: flex-start; border: 1px solid var(--line); border-radius: 9px; padding: .6rem .8rem; background: var(--surface-2); font-size: 13.5px; }
+.deps > div { min-width: 0; }
+.deps p { margin: 0 0 .2rem; }
+.deps ul.missing { margin: .2rem 0; padding-left: 1.1rem; }
+.ver-acts { display: flex; gap: .6rem 1rem; flex-wrap: wrap; align-items: center; }

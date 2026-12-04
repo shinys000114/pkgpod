@@ -1593,11 +1593,12 @@ fn console_versions_labels_and_activity() {
     s.add_repo("f files");
     s.cli_upload_text("a.txt", "a", "f");
     s.pkgpod("label f first");
-    // Versions to tick and compare; labels with their addresses.
+    // Versions to tick and compare; the current one in detail, to label
+    // and with its labels' addresses.
     let v = ver.text("/r/f/versions");
     assert!(
         v.contains("class=\"ver-pick\" value=\"2\"")
-            && v.contains("data-for=\"label-version\" data-value=\"2\"")
+            && v.contains("id=\"label-version\" name=\"version\" size=\"6\" value=\"2\"")
             && v.contains("/f/@first/</span>"),
         "{v}"
     );
@@ -2055,4 +2056,87 @@ fn console_server_status_checks_jobs_and_audit() {
         let refused = st == 403 || body.contains("server admin");
         assert!(refused && !body.contains("check-text"), "{p}: {st} {body}");
     }
+}
+
+/// The Versions tab: a hotfix (a version made beside the current ones)
+/// shows as not current, and the current version is the repository's,
+/// not the newest by number; the lineage is drawn beside the list. A
+/// version's detail says how it was made and where from: its source
+/// repository named to who may read it, and to a reader who may not,
+/// neither in the list, the detail nor the lineage.
+#[test]
+fn console_versions_hotfix_is_not_current_and_hides_unread_sources() {
+    let s = Server::start();
+    s.add_repo("acme files");
+    s.add_repo("quietsrc files");
+    s.upload_text("acme", "a.txt", "a");
+    s.pkgpod("label acme prod");
+    s.upload_text("acme", "b.txt", "b");
+    s.upload_text("quietsrc", "fix.txt", "fix");
+    s.pkgpod("hotfix acme --on prod --as prod-fix --from quietsrc fix.txt -y");
+    let v = s.json(&["versions", "acme"]);
+    assert_eq!(
+        (&v[0]["seq"], &v[0]["detached"]),
+        (&json!(4), &json!(true)),
+        "{v}"
+    );
+    s.add_user("rd", &[("acme", "read")]);
+    let adm = Console::admin(&s, "adm");
+    let rd = Console::login(&s, "rd", "rd-password");
+    let row = |page: &str, n: i64| -> String {
+        let pick = format!("class=\"ver-pick\" value=\"{n}\"");
+        page.split("<div class=\"vrow")
+            .find(|r| r.contains(&pick))
+            .unwrap_or_else(|| panic!("no version {n}: {page}"))
+            .to_string()
+    };
+    for c in [&adm, &rd] {
+        let v = c.text("/r/acme/versions");
+        let (four, three) = (row(&v, 4), row(&v, 3));
+        assert!(
+            four.contains("<span class=\"tag warn\">not current</span>")
+                && !four.contains(">current<")
+                && four.contains("<span class=\"tag\">prod-fix</span>"),
+            "{four}"
+        );
+        assert!(
+            three.contains("<span class=\"tag accent\">current</span>"),
+            "{three}"
+        );
+        assert!(
+            v.contains("<span class=\"lanes\" aria-hidden=\"true\">"),
+            "{v}"
+        );
+        assert!(
+            v.contains("<h2>Version @3 "),
+            "the current one in detail: {v}"
+        );
+    }
+    let d = adm.text("/r/acme/versions?v=4");
+    for want in [
+        "<h2>Version @4 ",
+        "detached · not current</span>",
+        "a hotfix on prod (@2) from quietsrc",
+        "href=\"/r/quietsrc?tab=versions&#38;v=2\">quietsrc @2: an upload</a>",
+        "By time</dt><dd><span class=\"muted\">none: it was never current",
+        "<b>Changes from @2</b>",
+    ] {
+        assert!(d.contains(want), "{want}: {d}");
+    }
+    for p in [
+        "/r/acme/versions",
+        "/r/acme/versions?v=4",
+        "/r/acme/versions?v=2",
+    ] {
+        let page = rd.text(p);
+        assert!(!page.contains("quietsrc"), "{p}: {page}");
+    }
+    let d = rd.text("/r/acme/versions?v=4");
+    assert!(
+        d.contains("a hotfix on prod (@2)") && d.contains("from a repository not shown"),
+        "{d}"
+    );
+    // Its own address keeps the version shown.
+    let page = rd.text("/r/acme?tab=versions&v=4");
+    assert!(page.contains("hx-get=\"/r/acme/versions?v=4\""), "{page}");
 }

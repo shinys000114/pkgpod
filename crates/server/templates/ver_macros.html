@@ -1,0 +1,15 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# What a version changed against another (Changes): by package where
+   the format says its packages, else by path. #}
+{% macro changes(c) %}
+{% if c.pkg_total > 0 %}
+<ul class="chg">{% for p in c.pkgs %}<li><span class="sign" data-sign="{{ p.sign }}">{{ p.sign }}</span><b>{{ p.package }}</b> <span class="mono">{{ p.versions }}</span><span class="muted small push-right">{{ p.place }}</span></li>{% endfor %}</ul>
+{% if c.pkg_more() > 0 %}<p class="muted small">… and {{ c.pkg_more() }} more packages</p>{% endif %}
+{% if c.path_total > 0 %}<details class="more"><summary class="muted small">Every path changed ({{ c.path_total }})</summary>
+<ul class="changes">{% for l in c.paths %}<li class="mono" data-sign="{{ l.sign }}">{{ l.sign }} {{ l.path }}</li>{% endfor %}</ul>
+{% if c.path_more() > 0 %}<p class="muted small">… and {{ c.path_more() }} more</p>{% endif %}</details>{% endif %}
+{% else if c.path_total > 0 %}
+<ul class="changes">{% for l in c.paths %}<li class="mono" data-sign="{{ l.sign }}">{{ l.sign }} {{ l.path }}</li>{% endfor %}</ul>
+{% if c.path_more() > 0 %}<p class="muted small">… and {{ c.path_more() }} more</p>{% endif %}
+{% else %}<p class="muted">No changes.</p>{% endif %}
+{% endmacro %}

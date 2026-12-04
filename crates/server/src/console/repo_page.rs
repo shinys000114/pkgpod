@@ -116,6 +116,9 @@ pub(crate) fn op_title(help: &str) -> (String, String) {
 pub(crate) struct TabQ {
     #[serde(default)]
     pub(crate) tab: String,
+    /// The version the Versions tab shows in detail.
+    #[serde(default)]
+    pub(crate) v: String,
 }
 
 pub(crate) fn host_of(h: &HeaderMap) -> String {
@@ -340,7 +343,10 @@ async fn repo_page_of(
     let shown = if urls.is_empty() { shown } else { urls };
     let tabs = repo_tabs(&r, can_write, role_admin);
     let active = tabs.iter().find(|t| t.id == q.tab).unwrap_or(&tabs[0]);
-    let (active_id, active_part) = (active.id.to_string(), active.part.clone());
+    let (active_id, mut active_part) = (active.id.to_string(), active.part.clone());
+    if let (true, Ok(n)) = (active_id == "versions", q.v.parse::<i64>()) {
+        active_part.push_str(&format!("?v={n}"));
+    }
     let f = app.engine.format(&r.format)?;
     Ok(render(&RepoPage {
         s: v.shell("repos"),

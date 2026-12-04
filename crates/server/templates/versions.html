@@ -1,43 +1,86 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
-<div class="card">
-  <div class="card-head"><h2>Versions</h2><span class="hint">every change is a version; labels name snapshots, served at …/@label/</span></div>
-  <div class="card-body ver-tools">
-    <span class="muted small">Tick two versions to compare them, or one to see it against the current.</span>
-    <button type="button" class="ver-compare" data-repo="{{ repo }}" disabled>Compare</button>
+{% import "ver_macros.html" as vm %}
+<section class="card ver-band">
+  <b>Labels</b>
+  {% for l in labels %}<a class="lab{% if l.kind == "rolling" %} rolling{% endif %}" href="/r/{{ repo }}?tab=versions&amp;v={{ l.seq }}" hx-get="/r/{{ repo }}/versions?v={{ l.seq }}" hx-target="#tab" hx-push-url="/r/{{ repo }}?tab=versions&amp;v={{ l.seq }}"{% if !l.note.is_empty() %} title="{{ l.note }}"{% endif %}>{% if l.kind == "rolling" %}<span aria-hidden="true">→</span> {{ l.name }} · follows the current · @{{ l.seq }}{% else %}{{ l.name }} · pinned · @{{ l.seq }}{% endif %}{% if l.protected %} <span class="pill warn">protected</span>{% endif %}</a>{% endfor %}
+  {% if labels.is_empty() %}<span class="muted small">none yet: a label names a version, served at …/@label/</span>{% endif %}
+  {% if !path.is_empty() %}<span class="muted small">label path: {{ path }}</span>{% endif %}
+  <span class="hint push-right">{{ keep }}</span>
+</section>
+<div class="ver-layout">
+<section class="card ver-list">
+  <div class="card-head"><h2>Versions <span class="hint">newest first</span></h2><button type="button" class="ver-compare" data-repo="{{ repo }}" disabled title="Tick two versions to compare them, or one to see it against the current">Compare</button></div>
+  {% for v in rows %}<div class="vrow{% if v.on %} on{% endif %}{% if v.detached %} detached{% endif %}">
+    <input type="checkbox" class="ver-pick" value="{{ v.seq }}" aria-label="choose version {{ v.seq }}">
+    {% if graph %}<span class="lanes" aria-hidden="true">{% for c in v.lanes %}<i>{% if c.up %}<b class="u"></b>{% endif %}{% if c.down %}<b class="d"></b>{% endif %}{% if c.left %}<b class="l"></b>{% endif %}{% if c.right %}<b class="r"></b>{% endif %}{% if c.dot %}<b class="o"></b>{% endif %}</i>{% endfor %}</span>{% endif %}
+    <a class="vsel" href="/r/{{ repo }}?tab=versions&amp;v={{ v.seq }}" hx-get="/r/{{ repo }}/versions?v={{ v.seq }}" hx-target="#tab" hx-push-url="/r/{{ repo }}?tab=versions&amp;v={{ v.seq }}"{% if v.on %} aria-current="true"{% endif %}>
+      <span class="vnum">@{{ v.seq }}</span>
+      <span class="vtext"><span class="vsum">{{ v.summary }}</span>
+        <span class="vmeta"><span class="muted small">{{ v.when }}{% if !v.actor.is_empty() %} · <span class="by">{{ v.actor }}</span>{% endif %}</span>{% if v.current %}<span class="tag accent">current</span>{% endif %}{% if v.detached %}<span class="tag warn">not current</span>{% endif %}{% for l in v.labels %}<span class="tag">{{ l }}</span>{% endfor %}</span>
+        {% if !v.provenance.is_empty() %}<span class="muted small mono-wrap" title="where the deploy came from, as its CI job's token said">{{ v.provenance }}</span>{% endif %}
+      </span>
+    </a>
+  </div>{% endfor %}
+  {% if rows.is_empty() %}<p class="empty">No versions kept.</p>{% endif %}
+</section>
+{% if let Some(d) = detail %}
+<section class="card ver-detail">
+  <div class="card-head"><h2>Version @{{ d.seq }} <span class="hint">· {{ d.when }}</span></h2>
+    {% if d.current %}<span class="tag accent">current</span>{% endif %}{% if d.detached %}<span class="tag warn" title="made beside the current versions (a hotfix on a label): it never was the current version">detached · not current</span>{% endif %}
+  </div>
+  <div class="card-body ver-body">
+    <dl class="kv">
+      <dt>Summary</dt><dd>{{ d.summary }}</dd>
+      {% if !d.actor.is_empty() %}<dt>By</dt><dd>{{ d.actor }}{% if !d.provenance.is_empty() %} <span class="tag st-ok">from CI</span>{% endif %}</dd>{% endif %}
+      {% for (k, v) in d.provenance %}<dt class="sub">{{ k }}</dt><dd class="mono-wrap">{{ v }}</dd>{% endfor %}
+      <dt>Came from</dt><dd>{{ d.origin }}{% if let Some(p) = d.parent %}, made from {% if d.parent_kept %}<a href="/r/{{ repo }}?tab=versions&amp;v={{ p }}" hx-get="/r/{{ repo }}/versions?v={{ p }}" hx-target="#tab" hx-push-url="/r/{{ repo }}?tab=versions&amp;v={{ p }}">@{{ p }}</a>{% else %}@{{ p }} (kept no more){% endif %}{% endif %}
+        {% if !d.chain.is_empty() %}<ol class="chain">{% for st in d.chain %}<li>{% if st.href.is_empty() %}{{ st.words }}{% else %}<a href="{{ st.href }}">{{ st.words }}</a>{% endif %}</li>{% endfor %}</ol>{% endif %}</dd>
+      <dt>Labels here</dt><dd>{% if d.labels.is_empty() %}<span class="muted">none</span>{% endif %}{% for l in d.labels %}<div class="lab-line"><span class="tag">{{ l.name }}</span> <span class="muted small">{{ l.kind }}</span>{% if l.protected %} <span class="tag accent">protected</span>{% endif %} <span class="mono small"><span class="copy-src">{{ l.url }}</span> <button class="copy link" type="button">Copy</button></span>
+        {% if can_admin %}{% if l.protected %}<button class="link" hx-post="/c/r/{{ repo }}/labels/{{ l.name|urlencode }}/unprotect" hx-target="#ver-result">unprotect</button>{% else %}<button class="link" hx-post="/c/r/{{ repo }}/labels/{{ l.name|urlencode }}/protect" hx-target="#ver-result">protect</button>{% endif %}{% endif %}
+        {% if can_write && !l.protected %}<button class="link danger" hx-post="/c/r/{{ repo }}/labels/{{ l.name|urlencode }}/delete" hx-target="#ver-result" hx-confirm="Remove label {{ l.name }}?">remove</button>{% endif %}
+        {% if !l.note.is_empty() %}<div class="muted small">{{ l.note }}</div>{% endif %}</div>{% endfor %}</dd>
+      <dt>Its address</dt><dd><span class="mono small"><span class="copy-src">{{ d.address }}</span> <button class="copy link" type="button">Copy</button></span></dd>
+      <dt>By time</dt><dd>{% if d.stamp.is_empty() %}<span class="muted">{{ d.stamp_note }}</span>{% else %}<span class="mono small"><span class="copy-src">{{ d.stamp_url }}</span> <button class="copy link" type="button">Copy</button></span>{% if d.apt %} <span class="muted small">· apt --snapshot {{ d.stamp }}</span>{% endif %}{% endif %}</dd>
+    </dl>
+    <div class="ver-changes">
+      {% if let Some(p) = d.parent %}{% if d.parent_kept %}
+      <p><b>Changes from @{{ p }}</b> <span class="muted small">{{ d.changes.counts }}</span></p>
+      {% call vm::changes(d.changes) %}{% endcall %}
+      {% else %}<p class="muted">The version it was made from, @{{ p }}, is kept no more: its changes are not known.</p>{% endif %}
+      {% else %}<p class="muted">The first version: made with the repository.</p>{% endif %}
+    </div>
+    {% if let Some(x) = d.deps %}
+    <div class="deps{% if x.ok %} ok{% else %} bad{% endif %}">
+      {% if x.ok %}<span class="pill ok">deps ok</span>{% else %}<span class="pill bad">{{ x.missing.len() + x.more }} unmet</span>{% endif %}
+      <div>
+        <p>{% if x.ok %}Every Depends and Pre-Depends of the {{ x.packages }} packages in {{ x.dists }} is met by {{ x.dists }}{% if !x.from.is_empty() %} or {{ x.from }}{% endif %}.{% else %}Needs of the packages in {{ x.dists }} that neither {{ x.dists }}{% if !x.from.is_empty() %} nor {{ x.from }}{% endif %} meets:{% endif %} <span class="muted small">Checked when this version was made.</span></p>
+        {% if !x.missing.is_empty() %}<ul class="missing">{% for m in x.missing %}<li class="mono-wrap">{{ m }}</li>{% endfor %}</ul>{% if x.more > 0 %}<p class="muted small">… and {{ x.more }} more</p>{% endif %}{% endif %}
+        {% for n in x.notes %}<p class="muted small">{{ n }}</p>{% endfor %}
+      </div>
+    </div>
+    {% endif %}
+    <div class="ver-acts">
+      {% if !d.others.is_empty() %}<form class="inline" hx-get="/r/{{ repo }}/diff" hx-target="#ver-result">
+        <input type="hidden" name="to" value="{{ d.seq }}">
+        <label class="muted small" for="ver-with">Compare with</label>
+        <select id="ver-with" name="from">{% for (n, first) in d.others %}<option value="{{ n }}"{% if first %} selected{% endif %}>@{{ n }}</option>{% endfor %}</select>
+        <button type="submit">Compare</button>
+      </form>{% endif %}
+      {% if can_write && !d.current %}<form class="inline" hx-post="/c/r/{{ repo }}/rollback" hx-target="#ver-result"><input type="hidden" name="version" value="{{ d.seq }}"><button type="submit" class="danger">Roll back to this…</button></form>{% endif %}
+    </div>
     {% if can_write %}
-    <form class="inline" hx-post="/c/r/{{ repo }}/labels" hx-target="#ver-result">
-      Label <input id="label-version" name="version" size="6" placeholder="current" autocomplete="off"> as <input name="name" size="14" placeholder="release-1" required autocomplete="off" autocapitalize="off" spellcheck="false"> <input name="note" size="18" placeholder="note">
-      <label class="check"><input type="checkbox" name="force"> move if it exists</label> <button type="submit">Label</button>
-    </form>
+    <details class="more"><summary>Label…</summary>
+      <form class="inline ver-label" hx-post="/c/r/{{ repo }}/labels" hx-target="#ver-result">
+        Label <input id="label-version" name="version" size="6" value="{{ d.seq }}" aria-label="version" autocomplete="off"> as <input name="name" size="14" placeholder="release-1" required autocomplete="off" autocapitalize="off" spellcheck="false"> <input name="note" size="18" placeholder="note">
+        <label class="check"><input type="checkbox" name="rolling"> rolling (follows the current)</label>
+        <label class="check"><input type="checkbox" name="force"> move if it exists</label> <button type="submit">Label</button>
+      </form>
+    </details>
     {% endif %}
   </div>
   <div id="ver-result" class="card-body results"></div>
-  <div class="table-wrap"><table class="versions">
-    <thead><tr><th class="pick"></th><th class="num">Version</th><th>When</th><th>By</th><th>Summary</th><th>Labels</th><th></th></tr></thead>
-    <tbody>
-    {% for v in rows %}<tr>
-      <td class="pick"><input type="checkbox" class="ver-pick" value="{{ v.seq }}" aria-label="choose version {{ v.seq }}"></td>
-      <td class="num"><b>{{ v.seq }}</b>{% if v.current %} <span class="tag accent">current</span>{% endif %}</td>
-      <td class="nowrap">{{ v.when }}</td><td>{{ v.actor }}{% if !v.provenance.is_empty() %}<div class="muted small mono-wrap" title="where the deploy came from, as its CI job's token said">{{ v.provenance }}</div>{% endif %}</td><td class="wrap">{{ v.summary }}</td>
-      <td>{% for l in v.labels %}<span class="tag">{{ l }}</span>{% if can_write && !protected.contains(l) %}<button class="link danger" hx-post="/c/r/{{ repo }}/labels/{{ l|urlencode }}/delete" hx-target="#ver-result" hx-confirm="Remove label {{ l }}?">×</button>{% endif %} {% endfor %}</td>
-      <td class="acts nowrap">
-        <button class="link" hx-get="/r/{{ repo }}/changes?from={{ v.seq }}" hx-target="#ver-result">changes</button>
-        {% if can_write %}<button class="link fill" type="button" data-for="label-version" data-value="{{ v.seq }}">label…</button>{% endif %}
-        {% if can_write && !v.current %}<form class="inline" hx-post="/c/r/{{ repo }}/rollback" hx-target="#ver-result"><input type="hidden" name="version" value="{{ v.seq }}"><button class="link" type="submit">roll back to…</button></form>{% endif %}
-      </td>
-    </tr>{% endfor %}
-    </tbody>
-  </table></div>
-</div>
-{% if !labels.is_empty() %}
-<div class="card">
-  <div class="card-head"><h2>Labels</h2><span class="hint">each a read-only address of its version; a protected label is neither moved nor removed until a repository admin unprotects it</span></div>
-  <div class="table-wrap"><table>
-    <thead><tr><th>Label</th><th class="num">Version</th><th>Address</th><th></th></tr></thead>
-    <tbody>
-    {% for (l, seq, url, prot) in labels %}<tr><td><span class="tag">{{ l }}</span>{% if prot %} <span class="tag accent">protected</span>{% endif %}</td><td class="num">{{ seq }}</td><td class="mono small"><span class="copy-src">{{ url }}</span> <button class="copy link" type="button">Copy</button></td>
-      <td class="acts nowrap">{% if can_admin %}{% if prot %}<button class="link" hx-post="/c/r/{{ repo }}/labels/{{ l|urlencode }}/unprotect" hx-target="#ver-result">unprotect</button>{% else %}<button class="link" hx-post="/c/r/{{ repo }}/labels/{{ l|urlencode }}/protect" hx-target="#ver-result">protect</button>{% endif %}{% endif %}</td></tr>{% endfor %}
-    </tbody>
-  </table></div>
-</div>
+</section>
+{% else %}
+<section class="card ver-detail"><div id="ver-result" class="card-body results"></div></section>
 {% endif %}
+</div>

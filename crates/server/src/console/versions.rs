@@ -1,19 +1,118 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Versions, labels, activity and changes.
+//!
+//! The Versions tab: the labels in a band (those of the repository's
+//! `label_path` first, in its order), the versions kept, newest first,
+//! with their lineage drawn beside them where they are more than one
+//! line (a hotfix beside the current ones), and one version in detail:
+//! how it was made and where that came from, step by step as far as
+//! the viewer may read, its labels and addresses (its number's, its
+//! time's), what it changed from the version it was made from (by
+//! package), and what its dependency check found.
+
+use std::collections::HashSet;
+
+use pkgpod_engine::Origin;
 
 use super::*;
 
+/// A version in the list.
 pub struct VersionRow {
     pub seq: i64,
     pub when: String,
     pub actor: String,
     pub summary: String,
     pub labels: Vec<String>,
+    /// The repository's current version.
     pub current: bool,
+    /// Made beside the current ones (a hotfix): never current.
+    pub detached: bool,
     /// Where its deploy came from ([`provenance_line`]); empty for none,
     /// or not shown.
     pub provenance: String,
+    /// The lineage's cells left of it ([`lanes`]); none where the
+    /// versions are one line.
+    pub lanes: Vec<Cell>,
+    /// The one shown in detail.
+    pub on: bool,
+}
+
+/// A cell of the lineage drawn beside the list: a line from the row's
+/// top to its version's dot (`up`), from there to its bottom (`down`),
+/// the dot (a version of this column), and arms at the dot's height to
+/// the cell's left and right edges (a line joining another).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cell {
+    pub up: bool,
+    pub down: bool,
+    pub dot: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+/// The lineage of versions `list` (number and the number of the version
+/// it was made from, newest first) as cells, a row for each: a column
+/// for each line of versions, a version on its own column, a line on to
+/// the version it was made from where that is kept, and the lines that
+/// go on to the same version joining it there (the CLI's `versions
+/// --graph`, drawn). Every row as wide as the widest; none at all when
+/// the versions are one line.
+pub(crate) fn lanes(list: &[(i64, Option<i64>)]) -> Vec<Vec<Cell>> {
+    let kept: HashSet<i64> = list.iter().map(|x| x.0).collect();
+    // What each column waits for: the version its line goes on to.
+    let mut cols: Vec<Option<i64>> = Vec::new();
+    let mut rows = Vec::with_capacity(list.len());
+    for &(seq, parent) in list {
+        let waiting: Vec<usize> = (0..cols.len()).filter(|i| cols[*i] == Some(seq)).collect();
+        let at = match waiting.first() {
+            Some(i) => *i,
+            None => match cols.iter().position(Option::is_none) {
+                Some(i) => i,
+                None => {
+                    cols.push(None);
+                    cols.len() - 1
+                }
+            },
+        };
+        let mut row = vec![Cell::default(); cols.len()];
+        for (i, c) in cols.iter().enumerate() {
+            if c.is_some() && !waiting.contains(&i) {
+                row[i].up = true;
+                row[i].down = true;
+            }
+        }
+        row[at].dot = true;
+        row[at].up = !waiting.is_empty();
+        // The other lines that go on to it join it here.
+        let far = waiting.last().copied().unwrap_or(at);
+        for &i in waiting.iter().skip(1) {
+            row[i].up = true;
+            row[i].left = true;
+            cols[i] = None;
+        }
+        if far > at {
+            row[at].right = true;
+            for cell in &mut row[at + 1..far] {
+                cell.left = true;
+                cell.right = true;
+            }
+        }
+        cols[at] = parent.filter(|p| kept.contains(p));
+        row[at].down = cols[at].is_some();
+        while cols.last() == Some(&None) {
+            cols.pop();
+        }
+        rows.push(row);
+    }
+    let wide = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if wide < 2 {
+        return vec![Vec::new(); rows.len()];
+    }
+    for r in &mut rows {
+        r.resize(wide, Cell::default());
+    }
+    rows
 }
 
 /// A version's provenance, the claims its CI job's token said, as its
@@ -27,6 +126,104 @@ fn provenance_line(p: &Value) -> String {
         .join(" · ")
 }
 
+/// A label, as the band and a version's detail show it.
+pub struct LabelChip {
+    pub name: String,
+    pub seq: i64,
+    /// pinned or rolling.
+    pub kind: &'static str,
+    pub protected: bool,
+    /// The address clients use for it.
+    pub url: String,
+    pub note: String,
+}
+
+/// A step of where a version came from.
+pub struct Step {
+    pub words: String,
+    /// Its version's place in the console; empty for none.
+    pub href: String,
+}
+
+/// What a version changed against another: by package where the
+/// format says its packages, and by path.
+#[derive(Default)]
+pub struct Changes {
+    pub pkgs: Vec<PkgLine>,
+    pub pkg_total: usize,
+    pub paths: Vec<ChangeLine>,
+    pub path_total: usize,
+    /// In words: `2 added · 1 changed`.
+    pub counts: String,
+}
+
+impl Changes {
+    /// Packages not listed.
+    pub fn pkg_more(&self) -> usize {
+        self.pkg_total.saturating_sub(self.pkgs.len())
+    }
+    /// Paths not listed.
+    pub fn path_more(&self) -> usize {
+        self.path_total.saturating_sub(self.paths.len())
+    }
+}
+
+/// A package's change.
+pub struct PkgLine {
+    pub sign: &'static str,
+    pub package: String,
+    /// The versions gone and come: `1.0 → 1.1`, `1.0`.
+    pub versions: String,
+    pub place: String,
+}
+
+/// What a version's dependency check found (deb).
+pub struct Deps {
+    pub ok: bool,
+    /// Its dists' packages checked.
+    pub packages: u64,
+    pub dists: String,
+    /// The `deps_from` repositories read, as far as the viewer may read
+    /// them.
+    pub from: String,
+    pub missing: Vec<String>,
+    pub more: usize,
+    /// What could not be read, to who may write here.
+    pub notes: Vec<String>,
+}
+
+/// One version in detail.
+pub struct Detail {
+    pub seq: i64,
+    pub when: String,
+    pub summary: String,
+    pub actor: String,
+    pub provenance: Vec<(String, String)>,
+    pub current: bool,
+    pub detached: bool,
+    /// How it was made, in words, and the steps before that.
+    pub origin: String,
+    pub chain: Vec<Step>,
+    /// The version it was made from, and whether that is kept.
+    pub parent: Option<i64>,
+    pub parent_kept: bool,
+    /// The labels that name it.
+    pub labels: Vec<LabelChip>,
+    /// Its number's address, and its time's (empty when none names it,
+    /// `stamp_note` saying why).
+    pub address: String,
+    pub stamp: String,
+    pub stamp_url: String,
+    pub stamp_note: String,
+    /// apt reads its time (`apt --snapshot`): a deb repository.
+    pub apt: bool,
+    pub changes: Changes,
+    pub deps: Option<Deps>,
+    /// The other versions kept, to compare with, and which one is
+    /// picked first (the one it was made from).
+    pub others: Vec<(i64, bool)>,
+}
+
 #[derive(Template)]
 #[template(path = "versions.html")]
 pub(crate) struct VersionsPart {
@@ -35,69 +232,395 @@ pub(crate) struct VersionsPart {
     pub(crate) can_write: bool,
     /// Whether the viewer may protect and unprotect labels.
     pub(crate) can_admin: bool,
-    /// Labels: name, version, the address clients use for it, whether
-    /// it is protected.
-    pub(crate) labels: Vec<(String, i64, String, bool)>,
-    /// The protected labels' names: not removed.
-    pub(crate) protected: Vec<String>,
+    /// The labels, those of the label path first.
+    pub(crate) labels: Vec<LabelChip>,
+    /// The repository's label path in words; empty for none.
+    pub(crate) path: String,
+    /// What retention keeps, in words.
+    pub(crate) keep: String,
+    pub(crate) detail: Option<Detail>,
+    /// The lineage is drawn (more than one line).
+    pub(crate) graph: bool,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct VerQ {
+    /// The version shown in detail; none: the current one.
+    #[serde(default)]
+    pub(crate) v: String,
 }
 
 pub(crate) async fn versions_part(
     State(app): St,
     v: Viewer,
     Path(repo): Path<String>,
+    Query(q): Query<VerQ>,
     headers: HeaderMap,
 ) -> Response {
-    let res = api::versions(State(app.clone()), v.who(), Path(repo.clone())).await;
-    let list = match json_of(res) {
+    versions_tab(app, &v, repo, &host_of(&headers), q.v.parse().ok()).await
+}
+
+/// At most this many packages or paths of a version's changes.
+const SHOWN_CHANGES: usize = 50;
+
+/// At most this many unmet needs of a version's check.
+const SHOWN_MISSING: usize = 20;
+
+/// The Versions tab of `repo`, version `sel` (none, or one not kept:
+/// the current one) in detail.
+pub(crate) async fn versions_tab(
+    app: Arc<App>,
+    v: &Viewer,
+    repo: String,
+    host: &str,
+    sel: Option<i64>,
+) -> Response {
+    // Every version with whether it is current and its chain, as the
+    // viewer is shown them.
+    let all: api::lineage::LineageQ =
+        serde_json::from_value(json!({})).expect("a lineage query without a version");
+    let lineage =
+        api::lineage::lineage(State(app.clone()), v.who(), Path(repo.clone()), Query(all));
+    let lineage = match json_of(lineage.await) {
         Ok(l) => l,
         Err(e) => return err_part(e),
     };
-    let rows: Vec<VersionRow> = list
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .map(|(i, x)| VersionRow {
-            seq: x["seq"].as_i64().unwrap_or(0),
-            when: when(x["created"].as_i64()),
-            actor: s(&x["actor"]),
-            summary: s(&x["summary"]),
-            labels: strs(&x["labels"]),
-            current: i == 0,
-            provenance: provenance_line(&x["provenance"]),
-        })
-        .collect();
-    // The viewer's role, the address its labels are at and the labels,
-    // read on a blocking thread.
-    let (c, name, host) = (v.caller.clone(), repo.clone(), host_of(&headers));
+    let list: Vec<Value> = lineage["versions"].as_array().cloned().unwrap_or_default();
+    let seq_of = |x: &Value| x["seq"].as_i64().unwrap_or(0);
+    let sel = sel
+        .filter(|n| list.iter().any(|x| seq_of(x) == *n))
+        .or(lineage["current"].as_i64())
+        .or(list.first().map(seq_of));
+    let (c, name, host) = (v.caller.clone(), repo.clone(), host.to_string());
+    let list2 = list.clone();
     let read = api::blocking(&app, move |app| {
         let r = app.engine.repo(&name)?;
         let role = crate::serving::role(app, &c, &r);
         let base = base_url(app, &r, &r.setting_list("urls"), &host);
-        Ok((role, base, app.engine.labels(&name)?))
+        let labels = app.engine.labels(&name)?;
+        let detail = match list2.iter().find(|x| Some(seq_of(x)) == sel) {
+            Some(x) => Some(detail_of(app, &c, &r, role, &base, &labels, &list2, x)?),
+            None => None,
+        };
+        Ok((r, role, base, labels, detail))
     })
     .await;
-    let (role, base, labels) = match read {
+    let (r, role, base, labels, detail) = match read {
         Ok(x) => x,
         Err(e) => return err_part(e),
     };
     let (can_write, can_admin) = (role >= Some(Role::Write), role >= Some(Role::Admin));
-    let labels: Vec<(String, i64, String, bool)> = labels
-        .into_iter()
-        .map(|l| {
-            let url = format!("{base}@{}/", l.name);
-            (l.name, l.version, url, l.protected)
+    let cells = lanes(
+        &list
+            .iter()
+            .map(|x| (seq_of(x), x["parent"].as_i64()))
+            .collect::<Vec<_>>(),
+    );
+    let graph = cells.iter().any(|c| !c.is_empty());
+    let rows: Vec<VersionRow> = list
+        .iter()
+        .zip(cells)
+        .map(|(x, lanes)| VersionRow {
+            seq: seq_of(x),
+            when: when(x["created"].as_i64()),
+            actor: s(&x["actor"]),
+            summary: s(&x["summary"]),
+            labels: strs(&x["labels"]),
+            current: x["current"] == true,
+            detached: x["detached"] == true,
+            provenance: provenance_line(&x["provenance"]),
+            lanes,
+            on: Some(seq_of(x)) == sel,
         })
         .collect();
-    let protected = labels.iter().filter(|l| l.3).map(|l| l.0.clone()).collect();
+    let path = r.setting_list("label_path");
+    let int = |k: &str, d: i64| r.settings.get(k).and_then(Value::as_i64).unwrap_or(d);
+    let keep = format!(
+        "Every version stays served at its own address while it is kept: the newest {} and those of the last {} days; the current one and labelled ones always.",
+        int("keep_versions", 50),
+        int("keep_days", 30)
+    );
     render(&VersionsPart {
         repo,
         rows,
         can_write,
         can_admin,
-        labels,
-        protected,
+        labels: label_chips(labels, &path, &base),
+        path: path.join(" → "),
+        keep,
+        detail,
+        graph,
+    })
+}
+
+/// Labels as chips, those of label path `path` first in its order, then
+/// the others by name.
+fn label_chips(labels: Vec<pkgpod_engine::Label>, path: &[String], base: &str) -> Vec<LabelChip> {
+    let mut out: Vec<LabelChip> = labels
+        .into_iter()
+        .map(|l| LabelChip {
+            url: format!("{base}@{}/", l.name),
+            seq: l.version,
+            kind: l.kind.as_str(),
+            protected: l.protected,
+            note: l.note,
+            name: l.name,
+        })
+        .collect();
+    out.sort_by_key(|c| {
+        let at = path.iter().position(|p| *p == c.name).unwrap_or(path.len());
+        (at, c.name.clone())
+    });
+    out
+}
+
+/// A time address of unix time `t`: `YYYYMMDDTHHMMSSZ`, UTC.
+pub(crate) fn time_stamp(t: i64) -> String {
+    jiff::Timestamp::from_second(t)
+        .map(|t| t.strftime("%Y%m%dT%H%M%SZ").to_string())
+        .unwrap_or_default()
+}
+
+/// Version `x` (of lineage `list`) of repository `r` in detail, as
+/// caller `c` of role `role` is shown it. Blocking.
+#[allow(clippy::too_many_arguments)]
+fn detail_of(
+    app: &App,
+    c: &Caller,
+    r: &pkgpod_engine::RepoInfo,
+    role: Option<Role>,
+    base: &str,
+    labels: &[pkgpod_engine::Label],
+    list: &[Value],
+    x: &Value,
+) -> Result<Detail> {
+    let seq = x["seq"].as_i64().unwrap_or(0);
+    let created = x["created"].as_i64().unwrap_or(0);
+    let detached = x["detached"] == true;
+    let origin: Option<Origin> = serde_json::from_value(x["origin"].clone()).ok();
+    let chain = x["chain"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|st| step(app, c, st))
+        .collect();
+    let parent = x["parent"].as_i64();
+    let kept = |n: i64| list.iter().any(|y| y["seq"].as_i64() == Some(n));
+    let parent_kept = parent.is_some_and(kept);
+    let changes = match parent.filter(|p| kept(*p)) {
+        Some(p) => changes_between(app, &r.name, p, seq)?,
+        None => Changes::default(),
+    };
+    // Its time names it unless a later version (not a hotfix) was made
+    // in the same second; a hotfix's names none.
+    let same_second = list
+        .iter()
+        .filter(|y| y["detached"] != true)
+        .filter_map(|y| Some((y["seq"].as_i64()?, y["created"].as_i64()?)))
+        .filter(|(n, t)| *n > seq && *t <= created)
+        .map(|(n, _)| n)
+        .max();
+    let (stamp, stamp_note) = match (detached, same_second) {
+        (true, _) => (
+            String::new(),
+            "none: it was never current, and a time names the version current then".to_string(),
+        ),
+        (false, Some(n)) => (
+            String::new(),
+            format!("none of its own: @{n} was made in the same second, and that time names it"),
+        ),
+        (false, None) => (time_stamp(created), String::new()),
+    };
+    let named = label_chips(
+        labels
+            .iter()
+            .filter(|l| l.version == seq)
+            .cloned()
+            .collect(),
+        &r.setting_list("label_path"),
+        base,
+    );
+    let provenance = x["provenance"]
+        .as_object()
+        .map(|p| p.iter().map(|(k, v)| (k.clone(), s(v))).collect())
+        .unwrap_or_default();
+    Ok(Detail {
+        seq,
+        when: when(Some(created)),
+        summary: s(&x["summary"]),
+        actor: s(&x["actor"]),
+        provenance,
+        current: x["current"] == true,
+        detached,
+        origin: origin
+            .as_ref()
+            .map(|o| origin_words(app, c, o))
+            .unwrap_or_default(),
+        chain,
+        parent,
+        parent_kept,
+        labels: named,
+        address: format!("{base}@{seq}/"),
+        stamp_url: if stamp.is_empty() {
+            String::new()
+        } else {
+            format!("{base}@{stamp}/")
+        },
+        stamp,
+        stamp_note,
+        apt: r.format == "deb",
+        changes,
+        deps: deps_of(app, c, role, &x["checks"]),
+        others: list
+            .iter()
+            .filter_map(|y| y["seq"].as_i64())
+            .filter(|n| *n != seq)
+            .map(|n| (n, Some(n) == parent))
+            .collect(),
+    })
+}
+
+/// A step of a lineage's chain ([`api::lineage`]) in words, with its
+/// version's place in the console: the chain names only repositories
+/// the viewer may read.
+fn step(app: &App, c: &Caller, st: &Value) -> Step {
+    let repo = s(&st["repo"]);
+    let origin: Option<Origin> = serde_json::from_value(st["origin"].clone()).ok();
+    let words = origin
+        .as_ref()
+        .map(|o| origin_words(app, c, o))
+        .unwrap_or_default();
+    match (st["version"].as_i64(), repo.is_empty()) {
+        (Some(n), false) if st["kept"] == false => Step {
+            words: format!("{repo} @{n}, kept no more"),
+            href: String::new(),
+        },
+        (Some(n), false) => Step {
+            words: format!("{repo} @{n}: {words}"),
+            href: format!("/r/{repo}?tab=versions&v={n}"),
+        },
+        (None, false) => Step {
+            words: format!("{repo}, a mirror's dist"),
+            href: format!("/r/{repo}"),
+        },
+        _ => Step {
+            words: format!("before the dump: {words}"),
+            href: String::new(),
+        },
+    }
+}
+
+/// What version `b` of repository `name` changed against version `a`:
+/// by package, and by path. Blocking.
+fn changes_between(app: &App, name: &str, a: i64, b: i64) -> Result<Changes> {
+    let mut pkgs = app.engine.package_diff(name, a, b)?;
+    // Files without versions (a files repository's) are its paths.
+    if pkgs
+        .iter()
+        .all(|p| p.old.iter().chain(&p.new).all(String::is_empty))
+    {
+        pkgs.clear();
+    }
+    let paths = app.engine.diff(name, a, b)?;
+    let sign = |change: &str| match change {
+        "added" => "+",
+        "removed" => "-",
+        _ => "~",
+    };
+    let path_sign = |c: &pkgpod_engine::Change| match (&c.old, &c.new) {
+        (None, _) => "+",
+        (_, None) => "-",
+        _ => "~",
+    };
+    let signs: Vec<&str> = if pkgs.is_empty() {
+        paths.iter().map(path_sign).collect()
+    } else {
+        pkgs.iter().map(|p| sign(p.change)).collect()
+    };
+    let counts = [("+", "added"), ("-", "removed"), ("~", "changed")]
+        .iter()
+        .map(|(s, w)| (signs.iter().filter(|x| *x == s).count(), w))
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, w)| format!("{n} {w}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Ok(Changes {
+        pkg_total: pkgs.len(),
+        pkgs: pkgs
+            .iter()
+            .take(SHOWN_CHANGES)
+            .map(|p| PkgLine {
+                sign: sign(p.change),
+                package: p.package.clone(),
+                versions: match (p.old.is_empty(), p.new.is_empty()) {
+                    (false, false) => format!("{} → {}", p.old.join(", "), p.new.join(", ")),
+                    (true, _) => p.new.join(", "),
+                    (_, true) => p.old.join(", "),
+                },
+                place: p.place.clone(),
+            })
+            .collect(),
+        path_total: paths.len(),
+        paths: paths
+            .iter()
+            .take(SHOWN_CHANGES)
+            .map(|c| ChangeLine {
+                sign: path_sign(c),
+                path: c.path.clone(),
+            })
+            .collect(),
+        counts,
+    })
+}
+
+/// What a version's dependency check found (`checks.deps`), as caller
+/// `c` of role `role` is shown it: the `deps_from` repositories it may
+/// read, what could not be read to who may write here. None where no
+/// check ran.
+fn deps_of(app: &App, c: &Caller, role: Option<Role>, checks: &Value) -> Option<Deps> {
+    let deps = checks.get("deps")?;
+    let dists = deps["dists"].as_object()?;
+    let mut missing = Vec::new();
+    let mut packages = 0;
+    for (d, f) in dists {
+        packages += f["packages"].as_u64().unwrap_or(0);
+        for m in f["missing"].as_array().into_iter().flatten() {
+            missing.push(format!(
+                "{} {} ({}) in {d} needs {}",
+                s(&m["package"]),
+                s(&m["version"]),
+                s(&m["arch"]),
+                s(&m["needs"])
+            ));
+        }
+    }
+    let reads = |entry: &str| {
+        let name = entry.split('/').next().unwrap_or(entry);
+        app.engine
+            .repo(name)
+            .is_ok_and(|r| crate::serving::role(app, c, &r).is_some())
+    };
+    let from = strs(&deps["from"]);
+    let mut shown: Vec<String> = from.iter().filter(|f| reads(f)).cloned().collect();
+    match from.len() - shown.len() {
+        0 => {}
+        1 => shown.push("a repository not shown".into()),
+        n => shown.push(format!("{n} repositories not shown")),
+    }
+    let more = missing.len().saturating_sub(SHOWN_MISSING);
+    missing.truncate(SHOWN_MISSING);
+    Some(Deps {
+        ok: missing.is_empty(),
+        packages,
+        dists: dists.keys().cloned().collect::<Vec<_>>().join(", "),
+        from: shown.join(", "),
+        missing,
+        more,
+        notes: if role >= Some(Role::Write) {
+            strs(&deps["notes"])
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -134,10 +657,11 @@ pub struct ChangeLine {
 #[template(path = "changes.html")]
 pub(crate) struct ChangesPart {
     pub(crate) title: String,
-    pub(crate) lines: Vec<ChangeLine>,
-    pub(crate) more: u64,
+    pub(crate) changes: Changes,
 }
 
+/// The changes of a plan's JSON (`changes`, `total_changes`) and how
+/// many are not listed.
 pub(crate) fn change_lines(v: &Value) -> (Vec<ChangeLine>, u64) {
     let lines: Vec<ChangeLine> = v["changes"]
         .as_array()
@@ -161,67 +685,95 @@ pub(crate) fn change_lines(v: &Value) -> (Vec<ChangeLine>, u64) {
 
 #[derive(Deserialize)]
 pub(crate) struct DiffForm {
+    #[serde(default)]
     pub(crate) from: String,
     #[serde(default)]
     pub(crate) to: String,
 }
 
+/// Two versions compared (`to` empty: the current one), the older
+/// first: by package, and by path.
 pub(crate) async fn diff_part(
     State(app): St,
     v: Viewer,
     Path(repo): Path<String>,
     Query(q): Query<DiffForm>,
 ) -> Response {
-    let res = api::diff(
-        State(app),
-        v.who(),
-        Path(repo),
-        Query(api::DiffQ {
-            from: q.from,
-            to: Some(q.to).filter(|t| !t.is_empty()),
-        }),
-    )
+    if q.from.trim().is_empty() {
+        return msg(true, "Pick a version to compare with.");
+    }
+    let c = v.caller.clone();
+    let res = api::blocking(&app, move |app| {
+        let r = app.repo_for(&c, &repo, Role::Read)?;
+        let a = app.engine.resolve(&repo, &q.from)?;
+        let b = match q.to.trim() {
+            "" => app
+                .engine
+                .current(&r)?
+                .ok_or_else(|| Error::NotFound("no current version".into()))?,
+            t => app.engine.resolve(&repo, t)?,
+        };
+        let (a, b) = if a.seq <= b.seq { (a, b) } else { (b, a) };
+        Ok((a.seq, b.seq, changes_between(app, &repo, a.seq, b.seq)?))
+    })
     .await;
-    match json_of(res) {
-        Ok(d) => {
-            let (lines, more) = change_lines(&d);
-            render(&ChangesPart {
-                title: format!("Version {} → {}", s(&d["from"]), s(&d["to"])),
-                lines,
-                more,
-            })
-        }
+    match res {
+        Ok((a, b, changes)) => render(&ChangesPart {
+            title: format!("Version @{a} → @{b}"),
+            changes,
+        }),
         Err(e) => err_part(e),
     }
 }
 
-/// What version `seq` changed (against the one before it).
-pub(crate) async fn changes_part(
-    State(app): St,
-    v: Viewer,
-    Path(repo): Path<String>,
-    Query(q): Query<DiffForm>,
-) -> Response {
-    let seq: i64 = q.from.parse().unwrap_or(1);
-    let res = api::diff(
-        State(app),
-        v.who(),
-        Path(repo),
-        Query(api::DiffQ {
-            from: (seq - 1).max(1).to_string(),
-            to: Some(seq.to_string()),
-        }),
-    )
-    .await;
-    match json_of(res) {
-        Ok(d) => {
-            let (lines, more) = change_lines(&d);
-            render(&ChangesPart {
-                title: format!("What version {seq} changed"),
-                lines,
-                more,
-            })
-        }
-        Err(e) => err_part(e),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lineage beside the list: one line of versions draws nothing;
+    /// a hotfix on an older version is a column of its own, joining the
+    /// current line at the version it was made on; a version whose
+    /// parent is kept no more ends its line.
+    #[test]
+    fn console_versions_lineage_cells() {
+        let one = lanes(&[(3, Some(2)), (2, Some(1)), (1, None)]);
+        assert!(one.iter().all(Vec::is_empty), "{one:?}");
+        // 5 is a hotfix on 3; 4 the current one, made from 3 too.
+        let rows = lanes(&[
+            (5, Some(3)),
+            (4, Some(3)),
+            (3, Some(2)),
+            (2, Some(1)),
+            (1, None),
+        ]);
+        let draw = |c: &Cell| match (c.dot, c.up, c.down, c.left, c.right) {
+            (true, _, _, _, true) => "*-",
+            (true, ..) => "* ",
+            (false, true, true, ..) => "| ",
+            (false, true, false, true, _) => "' ",
+            _ => "  ",
+        };
+        let text: Vec<String> = rows
+            .iter()
+            .map(|r| r.iter().map(draw).collect::<String>())
+            .collect();
+        assert_eq!(text, ["*   ", "| * ", "*-' ", "*   ", "*   "]);
+        assert!(rows[0][0].down && !rows[0][0].up);
+        assert!(rows[2][0].up && rows[2][0].down);
+        assert!(!rows[4][0].down, "the first version goes on to none");
+        // 4 was made from 9, kept no more: its line ends there.
+        let cut = lanes(&[(5, Some(3)), (4, Some(9)), (3, None)]);
+        assert!(cut[1][1].dot && !cut[1][1].down, "{cut:?}");
+        assert!(cut[1][0].up && cut[1][0].down && cut[2][0].up, "{cut:?}");
+    }
+
+    #[test]
+    fn console_versions_time_stamps_are_utc() {
+        assert_eq!(time_stamp(0), "19700101T000000Z");
+        assert_eq!(time_stamp(1_796_083_200), "20261201T000000Z");
+        assert_eq!(
+            pkgpod_engine::time_address(&time_stamp(1_796_083_261)),
+            Some(1_796_083_261)
+        );
     }
 }

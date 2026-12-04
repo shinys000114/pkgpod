@@ -1,7 +1,6 @@
 {# SPDX-License-Identifier: AGPL-3.0-only #}
+{% import "ver_macros.html" as vm %}
 <div class="plan done">
-  <p><b>{{ title }}</b></p>
-  {% if lines.is_empty() %}<p class="muted">No changes.</p>{% endif %}
-  <ul class="changes">{% for l in lines %}<li class="mono" data-sign="{{ l.sign }}">{{ l.sign }} {{ l.path }}</li>{% endfor %}</ul>
-  {% if more > 0 %}<p class="muted">… and {{ more }} more</p>{% endif %}
+  <p><b>{{ title }}</b>{% if !changes.counts.is_empty() %} <span class="muted small">{{ changes.counts }}</span>{% endif %}</p>
+  {% call vm::changes(changes) %}{% endcall %}
 </div>

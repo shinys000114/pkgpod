@@ -252,7 +252,11 @@ pub(crate) async fn label(
         rolling: form_get(&form, "rolling") == "on",
     };
     match api::label(State(app.clone()), v.who(), Path(repo.clone()), Json(req)).await {
-        Ok(_) => to_tab(versions_part(State(app), v, Path(repo), headers).await),
+        // The version labelled, in detail.
+        Ok(Json(l)) => {
+            let seq = l["seq"].as_i64();
+            to_tab(versions_tab(app, &v, repo, &host_of(&headers), seq).await)
+        }
         Err(e) => err_part(e),
     }
 }
@@ -264,7 +268,7 @@ pub(crate) async fn unlabel(
     headers: HeaderMap,
 ) -> Response {
     match api::unlabel(State(app.clone()), v.who(), Path((repo.clone(), l))).await {
-        Ok(_) => to_tab(versions_part(State(app), v, Path(repo), headers).await),
+        Ok(_) => to_tab(versions_tab(app, &v, repo, &host_of(&headers), None).await),
         Err(e) => err_part(e),
     }
 }
@@ -300,7 +304,7 @@ async fn label_protected(
     let req = api::labels::LabelPatch { protected };
     let path = Path((repo.clone(), l));
     match api::labels::label_patch(State(app.clone()), v.who(), path, Json(req)).await {
-        Ok(_) => to_tab(versions_part(State(app), v, Path(repo), headers).await),
+        Ok(_) => to_tab(versions_tab(app, &v, repo, &host_of(&headers), None).await),
         Err(e) => err_part(e),
     }
 }

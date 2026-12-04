@@ -675,7 +675,7 @@ fn used_by(
 
 /// Where a version came from, in words; a repository it names only to
 /// who may read it.
-fn origin_words(app: &App, caller: &Caller, o: &pkgpod_engine::Origin) -> String {
+pub(crate) fn origin_words(app: &App, caller: &Caller, o: &pkgpod_engine::Origin) -> String {
     use pkgpod_engine::Origin;
     let reads = |repo: &str| {
         app.engine
