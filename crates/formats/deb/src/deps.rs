@@ -404,13 +404,22 @@ pub struct Missing {
     pub needs: String,
 }
 
-/// What the check of one dist found.
+/// What the check of one dist found, as a version keeps it: how many
+/// needs nothing meets, the first [`MAX_KEPT`] of them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DistFound {
     /// Its binary packages.
     pub packages: usize,
+    /// How many needs nothing meets.
+    #[serde(default)]
+    pub unmet: usize,
+    /// The first of them, in order.
     pub missing: Vec<Missing>,
 }
+
+/// Unmet needs a version keeps of each dist at most
+/// ([`DistFound::missing`]); the others are counted.
+pub const MAX_KEPT: usize = 20;
 
 /// The needs of `pkgs` (of a dist publishing `archs`; empty: of
 /// architecture-independent packages alone) that neither they nor
@@ -732,21 +741,19 @@ fn dists_of(cx: &CheckCx, root: Digest) -> Result<BTreeMap<String, crate::format
 
 /// Checks dist `d` (as `def` says) of state tree `root`, the indexes of
 /// `deps_from` read once for each set of architectures (`from`), what
-/// could not be read noted.
+/// could not be read noted: its binary packages, and every need nothing
+/// meets.
 fn check_dist(
     cx: &CheckCx,
     root: &Digest,
     d: &str,
     def: &crate::format::DistDef,
     from: &mut FromRead,
-) -> Result<DistFound> {
+) -> Result<(usize, Vec<Missing>)> {
     let pkgs = dist_pkgs(cx, root, d)?;
     let archs = dist_archs(def, &pkgs);
     let ext = from.read(cx.engine, cx.repo, d, &archs);
-    Ok(DistFound {
-        packages: pkgs.len(),
-        missing: unmet(&pkgs, &ext, &archs),
-    })
+    Ok((pkgs.len(), unmet(&pkgs, &ext, &archs)))
 }
 
 /// The dists of `deps_from` read in one check, and what was not.
@@ -842,16 +849,21 @@ pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
     let before_dists = dists_of(cx, cx.base)?;
     let mut added: Vec<(String, Missing)> = Vec::new();
     for (d, def) in now.iter().filter(|(d, _)| redo.contains(*d)) {
-        let found = check_dist(cx, &cx.root, d, def, &mut from)?;
+        let (packages, missing) = check_dist(cx, &cx.root, d, def, &mut from)?;
         let before = match before_dists.get(d) {
-            Some(old) => check_dist(cx, &cx.base, d, old, &mut from)?.missing,
+            Some(old) => check_dist(cx, &cx.base, d, old, &mut from)?.1,
             None => Vec::new(),
         };
-        for m in &found.missing {
+        for m in &missing {
             if !before.contains(m) {
                 added.push((d.clone(), m.clone()));
             }
         }
+        let found = DistFound {
+            packages,
+            unmet: missing.len(),
+            missing: missing.into_iter().take(MAX_KEPT).collect(),
+        };
         dists.insert(d.clone(), found);
     }
     let mut warnings: Vec<String> = added

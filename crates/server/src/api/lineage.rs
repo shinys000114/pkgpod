@@ -17,7 +17,7 @@ use pkgpod_engine::{Origin, Version};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{St, Who, blocking, shown_version};
+use super::{St, Who, blocking, shown_version, version_json};
 use crate::auth::{Caller, Role};
 use crate::{App, Result};
 
@@ -40,16 +40,20 @@ pub(crate) async fn lineage(
     blocking(&app, move |app| {
         let r = app.repo_for(&c, &repo, Role::Read)?;
         let current = app.engine.current(&r)?.map(|v| v.seq);
-        let list = match &q.version {
-            Some(v) => vec![app.engine.resolve(&repo, v)?],
-            None => app.engine.versions(&repo)?,
+        let (list, checks) = match &q.version {
+            Some(v) => {
+                let v = app.engine.resolve(&repo, v)?;
+                let checks = app.engine.checks(&repo, Some(v.seq))?;
+                (vec![v], checks)
+            }
+            None => (app.engine.versions(&repo)?, app.engine.checks(&repo, None)?),
         };
         let versions: Vec<Value> = list
             .into_iter()
             .map(|mut v| {
                 shown_version(app, &c, &mut v);
                 let chain = chain(app, &c, &repo, &v);
-                let mut j = json!(v);
+                let mut j = version_json(&v, checks.get(&v.seq));
                 j["current"] = json!(Some(v.seq) == current);
                 j["chain"] = json!(chain);
                 j

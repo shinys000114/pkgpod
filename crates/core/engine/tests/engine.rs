@@ -3507,7 +3507,11 @@ fn origin_is_kept_with_each_version() {
     assert_eq!(v.get("checks"), None);
     // The checks' results, when said.
     e.set_checks("r", 5, &json!({"ok": true})).unwrap();
-    assert_eq!(e.version("r", 5).unwrap().checks, Some(json!({"ok": true})));
+    assert_eq!(
+        e.checks("r", Some(5)).unwrap().get(&5),
+        Some(&json!({"ok": true}))
+    );
+    assert!(e.checks("r", Some(4)).unwrap().is_empty());
     assert!(matches!(
         e.set_checks("r", 99, &json!({})),
         Err(Error::NotFound(_))
@@ -3820,13 +3824,23 @@ fn plan_checks_are_kept_told_and_refuse_but_not_an_import() {
             "test",
         )
     };
-    let checks = || e.versions("main").unwrap()[0].checks.clone();
+    let checks = || {
+        let n = e.versions("main").unwrap()[0].seq;
+        e.checks("main", Some(n)).unwrap().remove(&n)
+    };
     let out = put("broken_1").unwrap();
     assert_eq!(out.warnings, ["broken_1 is broken"]);
     assert_eq!(checks(), Some(json!({"broken": ["broken_1"]})));
     let out = put("fine_1").unwrap();
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     assert_eq!(checks(), Some(json!({"broken": ["broken_1"]})));
+    // Found as before: the two versions share what they found, which
+    // no version (none it is served with) carries.
+    let rows = |q: &str| -> i64 { e.db().read(|c| c.query_row(q, [], |r| r.get(0))).unwrap() };
+    assert_eq!(rows("SELECT count(*) FROM checks"), 1);
+    assert_eq!(rows("SELECT count(DISTINCT checks) FROM versions"), 1);
+    let v = serde_json::to_value(&e.versions("main").unwrap()[0]).unwrap();
+    assert_eq!(v.get("checks"), None, "{v}");
     // A plan says it before it is applied, and its version keeps it.
     let plan = e
         .preview("main", "test", |_, ed| {

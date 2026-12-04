@@ -581,9 +581,12 @@ fn deps_of(app: &App, c: &Caller, role: Option<Role>, checks: &Value) -> Option<
     let deps = checks.get("deps")?;
     let dists = deps["dists"].as_object()?;
     let mut missing = Vec::new();
-    let mut packages = 0;
+    let (mut packages, mut unmet) = (0, 0);
     for (d, f) in dists {
         packages += f["packages"].as_u64().unwrap_or(0);
+        // The first kept of each dist, and how many there are.
+        let kept = f["missing"].as_array().map_or(0, Vec::len);
+        unmet += f["unmet"].as_u64().map_or(kept, |n| n as usize);
         for m in f["missing"].as_array().into_iter().flatten() {
             missing.push(format!(
                 "{} {} ({}) in {d} needs {}",
@@ -607,10 +610,10 @@ fn deps_of(app: &App, c: &Caller, role: Option<Role>, checks: &Value) -> Option<
         1 => shown.push("a repository not shown".into()),
         n => shown.push(format!("{n} repositories not shown")),
     }
-    let more = missing.len().saturating_sub(SHOWN_MISSING);
     missing.truncate(SHOWN_MISSING);
+    let more = unmet.saturating_sub(missing.len());
     Some(Deps {
-        ok: missing.is_empty(),
+        ok: unmet == 0,
         packages,
         dists: dists.keys().cloned().collect::<Vec<_>>().join(", "),
         from: shown.join(", "),

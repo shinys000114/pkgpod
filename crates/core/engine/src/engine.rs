@@ -47,9 +47,6 @@ pub struct Version {
     /// never was the current version.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
-    /// What the checks of its tree found; none until they ran.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checks: Option<Value>,
 }
 
 /// Where a version came from ([`Version::origin`]), kept with it as
@@ -824,7 +821,7 @@ impl Engine {
             let mut st = c.prepare(&format!(
                 "SELECT v.id, v.seq, v.root, v.view, p.seq, v.created, v.actor, v.summary,
                         (SELECT group_concat(name, ' ') FROM labels l WHERE l.version = v.id),
-                        v.provenance, v.origin, v.detached, v.checks
+                        v.provenance, v.origin, v.detached
                  FROM versions v LEFT JOIN versions p ON p.id = v.parent
                  WHERE v.repo = ?1 AND {cond} ORDER BY v.seq DESC"
             ))?;
@@ -839,7 +836,6 @@ impl Engine {
                         .collect();
                     labels.sort();
                     let provenance: Option<String> = r.get(9)?;
-                    let checks: Option<String> = r.get(12)?;
                     Ok(Version {
                         id: r.get(0)?,
                         seq: r.get(1)?,
@@ -853,7 +849,6 @@ impl Engine {
                         provenance: provenance.and_then(|p| serde_json::from_str(&p).ok()),
                         origin: Origin::read(&r.get::<_, String>(10)?),
                         detached: r.get(11)?,
-                        checks: checks.and_then(|p| serde_json::from_str(&p).ok()),
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -866,6 +861,40 @@ impl Engine {
     pub fn versions(&self, name: &str) -> Result<Vec<Version>> {
         let r = self.repo(name)?;
         self.versions_where(r.id, "?2 = ?2", 0)
+    }
+
+    /// What the checks of the trees of repository `name`'s versions
+    /// found ([`Format::check`]), by number: of version `seq`, or of
+    /// every one. Read only here (never with a [`Version`], which every
+    /// request serves): a version they did not run on has none.
+    pub fn checks(&self, name: &str, seq: Option<i64>) -> Result<BTreeMap<i64, Value>> {
+        let r = self.repo(name)?;
+        let rows: Vec<(i64, String)> = self.db.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT v.seq, k.body FROM versions v JOIN checks k ON k.id = v.checks
+                 WHERE v.repo = ?1 AND (?2 IS NULL OR v.seq = ?2)",
+            )?;
+            st.query_map(params![r.id, seq], |x| Ok((x.get(0)?, x.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(seq, body)| Some((seq, serde_json::from_str(&body).ok()?)))
+            .collect())
+    }
+
+    /// What the checks of version `id` found, if they ran.
+    fn checks_of(&self, id: i64) -> Result<Option<Value>> {
+        let body: Option<String> = self.db.read(|c| {
+            c.query_row(
+                "SELECT k.body FROM versions v JOIN checks k ON k.id = v.checks
+                 WHERE v.id = ?1",
+                [id],
+                |x| x.get(0),
+            )
+            .optional()
+        })?;
+        Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
     }
 
     /// The versions that were current at some time since `since` (unix
@@ -1262,6 +1291,7 @@ impl Engine {
             if there.is_none() {
                 return Err(deleted(&r.name));
             }
+            let checks = checks.as_deref().map(|b| checks_row(tx, b)).transpose()?;
             tx.execute(
                 "INSERT INTO versions (repo, seq, root, view, parent, created, actor, summary,
                                        provenance, origin, checks, detached)
@@ -1454,9 +1484,13 @@ impl Engine {
         let new = edit.finish()?;
         let changes = self.objects.diff(&root, &new)?;
         let mut warnings = dangling(&self.objects, &root, &new, &changes)?;
+        let base_checks = match &on {
+            Some(v) if !changes.is_empty() => self.checks_of(v.id)?,
+            _ => None,
+        };
         let checks = self.checked(
             r,
-            (root, on.as_ref().and_then(|v| v.checks.as_ref())),
+            (root, base_checks.as_ref()),
             new,
             &changes,
             &origin,
@@ -1836,7 +1870,11 @@ impl Engine {
                 None => (None, tree::empty()),
             };
             let made = Made {
-                checks: cur.and_then(|v| v.checks),
+                checks: cur
+                    .as_ref()
+                    .map(|v| self.checks_of(v.id))
+                    .transpose()?
+                    .flatten(),
                 ..Made::of(Origin::Republish)
             };
             let res = self.commit(&r, base, root, "republished", actor, true, &made);
@@ -2356,9 +2394,10 @@ impl Engine {
     pub fn set_checks(&self, repo: &str, seq: i64, checks: &Value) -> Result<()> {
         let r = self.repo(repo)?;
         let n = self.db.write(|tx| {
+            let id = checks_row(tx, &checks.to_string())?;
             tx.execute(
                 "UPDATE versions SET checks = ?3 WHERE repo = ?1 AND seq = ?2",
-                params![r.id, seq, checks.to_string()],
+                params![r.id, seq, id],
             )
         })?;
         if n == 0 {
@@ -2641,6 +2680,20 @@ fn dangling(objs: &Objects, old: &Digest, new: &Digest, changes: &[Change]) -> R
 }
 
 /// Which repository `r` is, beyond its name: see [`Plan`].
+/// The row of `checks` that holds `body` (what a version's checks
+/// found, as JSON), made unless one holds it already: versions that
+/// found the same share it.
+fn checks_row(tx: &rusqlite::Transaction, body: &str) -> rusqlite::Result<i64> {
+    let sha = Digest::of(body.as_bytes());
+    tx.execute(
+        "INSERT INTO checks (sha256, body) VALUES (?1, ?2) ON CONFLICT (sha256) DO NOTHING",
+        params![sha, body],
+    )?;
+    tx.query_row("SELECT id FROM checks WHERE sha256 = ?1", [sha], |x| {
+        x.get(0)
+    })
+}
+
 fn made_in(r: &RepoInfo) -> (i64, i64, String) {
     (r.id, r.created, r.format.clone())
 }

@@ -68,11 +68,34 @@ CREATE TABLE versions (
     -- NULL while it is current (or never was): what was current at a
     -- time is known while its version is kept, those after it gone.
     replaced INTEGER,
-    -- What the checks of its tree found (its packages' dependencies),
-    -- in JSON; NULL until they ran.
-    checks TEXT,
+    -- What the checks of its tree found (its packages' dependencies):
+    -- a row of `checks`, which the versions that found the same share;
+    -- NULL until they ran.
+    checks INTEGER REFERENCES checks(id),
     UNIQUE (repo, seq)
 );
+CREATE INDEX versions_checks ON versions(checks);
+-- What the checks of versions' trees found, in JSON, once for each
+-- result (by its SHA-256): a version that found what its parent did
+-- (a republish, a change its checks see nothing new in) holds the same
+-- row. A row goes with the last version that holds it.
+CREATE TABLE checks (
+    id INTEGER PRIMARY KEY,
+    sha256 BLOB NOT NULL UNIQUE,
+    body TEXT NOT NULL
+);
+CREATE TRIGGER checks_unheld_delete AFTER DELETE ON versions
+WHEN old.checks IS NOT NULL
+BEGIN
+    DELETE FROM checks WHERE id = old.checks
+        AND NOT EXISTS (SELECT 1 FROM versions WHERE checks = old.checks);
+END;
+CREATE TRIGGER checks_unheld_update AFTER UPDATE OF checks ON versions
+WHEN old.checks IS NOT NULL AND old.checks IS NOT new.checks
+BEGIN
+    DELETE FROM checks WHERE id = old.checks
+        AND NOT EXISTS (SELECT 1 FROM versions WHERE checks = old.checks);
+END;
 CREATE TABLE labels (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
@@ -339,6 +362,34 @@ mod tests {
         })
         .unwrap();
         assert_eq!(count("SELECT count(*) FROM seen"), 0);
+        // What checks found is held by the versions that found it, and
+        // goes with the last one: deleted, given another, or deleted
+        // with its repository.
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO repos (name, format, kind, storage, settings, created)
+                   VALUES ('deps', 'deb', 'hosted', 'main', '{}', 1);
+                 INSERT INTO checks (id, sha256, body) VALUES (1, x'01', '{}'), (2, x'02', '[]');
+                 INSERT INTO versions (repo, seq, root, created, actor, summary, origin, checks)
+                   SELECT r.id, s.value, x'00', 1, 'a', '', '{}', 1
+                   FROM repos r, json_each('[1, 2, 3]') s WHERE r.name = 'deps';
+                 UPDATE versions SET checks = 2 WHERE seq = 3;",
+            )
+        })
+        .unwrap();
+        assert_eq!(count("SELECT count(*) FROM checks"), 2);
+        db.write(|tx| tx.execute("DELETE FROM versions WHERE seq = 1", []))
+            .unwrap();
+        assert_eq!(count("SELECT count(*) FROM checks"), 2);
+        db.write(|tx| tx.execute("UPDATE versions SET checks = 2 WHERE seq = 2", []))
+            .unwrap();
+        assert_eq!(count("SELECT count(*) FROM checks"), 1);
+        assert_eq!(count("SELECT id FROM checks"), 2);
+        let held = db.write(|tx| tx.execute("DELETE FROM checks WHERE id = 2", []));
+        assert!(held.is_err(), "a row versions hold stays");
+        db.write(|tx| tx.execute("DELETE FROM repos WHERE name = 'deps'", []))
+            .unwrap();
+        assert_eq!(count("SELECT count(*) FROM checks"), 0);
     }
 
     #[test]

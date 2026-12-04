@@ -697,3 +697,40 @@ fn deb_pool_layout_by_digest_chosen_once() {
     assert!(served("pool/main/h/hello/hello_1.0-1_amd64.deb").is_none());
     refused("dig", "name");
 }
+
+/// What a version keeps of its dependency check is bounded (how many
+/// needs nothing meets, the first of them), and kept once: a version
+/// that found the same (a republish) shares it.
+#[test]
+fn deps_kept_bounded_and_shared() {
+    let Some(f) = fx() else { return };
+    f.op(
+        "dist-set",
+        json!({"name": "noble", "architectures": ["amd64"]}),
+    )
+    .unwrap();
+    let needs: Vec<String> = (1..=25).map(|i| format!("libnone{i:02}")).collect();
+    let depends = format!("Depends: {}\n", needs.join(", "));
+    let deb = raw_deb(&control("hello", "1.0", "amd64", &depends));
+    let n = f.upload_bytes(None, &deb, json!({})).unwrap().unwrap();
+    let found = |n: i64| f.e.checks("ppa", Some(n)).unwrap().remove(&n).unwrap();
+    let d = &found(n)["deps"]["dists"]["noble"];
+    assert_eq!(d["packages"], 1);
+    assert_eq!(d["unmet"], 25);
+    let kept = d["missing"].as_array().unwrap();
+    assert_eq!(kept.len(), pkgpod_deb::deps::MAX_KEPT);
+    assert_eq!(kept[0]["needs"], "libnone01");
+    // Published again (its Label changed): the same found, no new row.
+    let rows = || -> i64 {
+        f.e.db()
+            .read(|c| c.query_row("SELECT count(*) FROM checks", [], |r| r.get(0)))
+            .unwrap()
+    };
+    let before = rows();
+    f.e.update_settings("ppa", &json!({"label": "other"}))
+        .unwrap();
+    let again = f.e.republish("ppa", "t").unwrap().unwrap().seq;
+    assert!(again > n);
+    assert_eq!(found(again), found(n));
+    assert_eq!(rows(), before);
+}

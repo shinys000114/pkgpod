@@ -1090,6 +1090,8 @@ fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
         missing(&s),
         ["hello libacme (>= 2)", "hello libc6 | libc6.1"]
     );
+    let v = s.json(&["versions", "acme"]);
+    assert_eq!(v[0]["checks"]["deps"]["dists"]["stable"]["unmet"], 2, "{v}");
     // What was unmet before is not told again.
     let tool = deb("tool", "1.0.0", "");
     let out = s.cli(&["upload", "acme", &tool]).unwrap();

@@ -551,6 +551,16 @@ pub(crate) fn shown_version(app: &App, c: &Caller, v: &mut pkgpod_engine::Versio
     }
 }
 
+/// Version `v` in JSON, with what its checks found (`checks`, read
+/// apart from it: [`pkgpod_engine::Engine::checks`]) where they ran.
+pub(crate) fn version_json(v: &pkgpod_engine::Version, checks: Option<&Value>) -> Value {
+    let mut j = json!(v);
+    if let Some(found) = checks {
+        j["checks"] = found.clone();
+    }
+    j
+}
+
 /// Where a version came from, as caller `c` is shown it: a promote's
 /// source (a hotfix's, an import's too, from a dump) only to who may
 /// read it, as [`shown_summary`] names it; to others, neither the
@@ -1508,10 +1518,15 @@ pub(crate) async fn versions(
 ) -> Result<Json<Value>> {
     blocking(&app, move |app| {
         app.repo_for(&c, &repo, Role::Read)?;
-        let mut list = app.engine.versions(&repo)?;
-        for v in &mut list {
-            shown_version(app, &c, v);
-        }
+        let list = app.engine.versions(&repo)?;
+        let checks = app.engine.checks(&repo, None)?;
+        let list: Vec<Value> = list
+            .into_iter()
+            .map(|mut v| {
+                shown_version(app, &c, &mut v);
+                version_json(&v, checks.get(&v.seq))
+            })
+            .collect();
         Ok(Json(json!(list)))
     })
     .await
@@ -1525,8 +1540,9 @@ pub(crate) async fn version(
     blocking(&app, move |app| {
         app.repo_for(&c, &repo, Role::Read)?;
         let mut v = app.engine.resolve(&repo, &seq)?;
+        let checks = app.engine.checks(&repo, Some(v.seq))?;
         shown_version(app, &c, &mut v);
-        Ok(Json(json!(v)))
+        Ok(Json(version_json(&v, checks.get(&v.seq))))
     })
     .await
 }

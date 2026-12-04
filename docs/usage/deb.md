@@ -314,9 +314,10 @@ With `deps_check=block` such a change is refused (409), its first
 unmet need named; what was unmet before it does not refuse it. An
 import is never refused: what it leaves unmet is told and kept. What
 was found is kept with each version (`pkgpod versions --json`, the
-versions API's `checks.deps`): for each dist checked, its packages and
-the needs nothing meets (package, version, architecture, the need with
-its alternatives), and which `deps_from` dists were read (`from`) or
+versions API's `checks.deps`): for each dist checked, its packages,
+how many needs nothing meets (`unmet`) and the first 20 of them
+(`missing`: package, version, architecture, the need with its
+alternatives), and which `deps_from` dists were read (`from`) or
 could not be (`notes`, told as warnings too: a repository gone, a
 dist it lacks). A dist the change does not touch keeps what the
 version before found.

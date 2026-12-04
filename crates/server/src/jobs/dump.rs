@@ -332,6 +332,8 @@ pub const CARRIED: &[&str] = &[
     "storages",
     "repos",
     "versions",
+    // With the current version, as what its checks found.
+    "checks",
     "labels",
     "objects",
     "catalog",
@@ -634,8 +636,8 @@ pub fn export(
             Some(_) if mirror => None,
             Some(id) => c
                 .query_row(
-                    "SELECT seq, root, created, actor, summary, origin, checks
-                     FROM versions WHERE id = ?1",
+                    "SELECT v.seq, v.root, v.created, v.actor, v.summary, v.origin, k.body
+                     FROM versions v LEFT JOIN checks k ON k.id = v.checks WHERE v.id = ?1",
                     [id],
                     |x| {
                         let json = |s: Option<String>| {
