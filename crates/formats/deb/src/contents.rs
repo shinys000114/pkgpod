@@ -88,18 +88,36 @@ pub fn files_of(store: &Store, sha: &Digest) -> Option<Listing> {
 
 /// Makes sure package blob `sha` has its files kept: read from the
 /// package in the store where none were. Nothing is kept of a blob the
-/// store does not have.
+/// store does not have, has marked damaged, or cannot read now; one
+/// whose bytes, read through, are not of its sha256 is marked damaged
+/// instead (as a check marks it), so that the copy that replaces it is
+/// read.
 pub fn ensure(store: &Store, sha: &Digest) -> Result<()> {
-    if store.side_path(sha, SIDE).exists() {
+    if store.side_path(sha, SIDE).exists() || store.damaged(sha) {
         return Ok(());
     }
-    let Ok(f) = std::fs::File::open(store.path(sha)) else {
+    let path = store.path(sha);
+    let Ok(f) = std::fs::File::open(&path) else {
         return Ok(());
     };
-    let listing = match crate::deb::read_deb_listed(BufReader::new(f)) {
-        Ok((_, l)) => l,
-        Err(e) => Err(e.to_string()),
+    let (listing, got) = match crate::deb::read_deb_listed(BufReader::new(f)) {
+        Ok((info, l)) => (l, info.hashes.sha256),
+        // Not read as a package (a damaged blob often is not): hashed
+        // alone.
+        Err(e) => {
+            let read =
+                std::fs::File::open(&path).and_then(|f| Digest::of_reader(BufReader::new(f)));
+            let Ok((d, _)) = read else {
+                return Ok(());
+            };
+            (Err(e.to_string()), d.hex())
+        }
     };
+    if !got.eq_ignore_ascii_case(&sha.hex()) {
+        // A store it cannot write to (read only) keeps no mark.
+        let _ = store.mark_damaged(sha);
+        return Ok(());
+    }
     keep(store, sha, &listing)
 }
 
@@ -207,10 +225,15 @@ impl<'a> Search<'a> {
 
     /// Whether it is over: the limit reached, or the deadline passed.
     pub fn done(&mut self) -> bool {
+        self.is_late() || self.more
+    }
+
+    /// Whether the deadline passed ([`Search::late`]).
+    fn is_late(&mut self) -> bool {
         if !self.late && Instant::now() >= self.deadline {
             self.late = true;
         }
-        self.more || self.late
+        self.late
     }
 
     /// Takes `hit`; false once the limit is reached.
@@ -426,12 +449,17 @@ impl<'a> Search<'a> {
 
     /// The versions of the hits from `first` on, of mirror `r`'s dist
     /// `d`: the newest its Packages indexes for their architecture list
-    /// (those of its Release, read as dependency checks read them).
+    /// (those of its Release, read as dependency checks read them), each
+    /// architecture's read while the deadline has not passed (a large
+    /// mirror's take seconds); past it, the rest are left unknown.
     fn versions(&mut self, r: &RepoInfo, d: &str, first: usize) {
         let mut archs: Vec<String> = self.hits[first..].iter().map(|h| h.arch.clone()).collect();
         archs.sort();
         archs.dedup();
         for arch in archs {
+            if self.is_late() {
+                return;
+            }
             let read = if arch == "all" {
                 Vec::new()
             } else {
@@ -527,5 +555,89 @@ mod tests {
         let (c, _) = store.put_bytes(b"not a package").unwrap();
         ensure(&store, &c).unwrap();
         assert!(matches!(files_of(&store, &c), Some(Err(_))));
+    }
+
+    /// A mirror's hits get their versions from its Packages indexes
+    /// while the search's deadline has not passed; past it, none are
+    /// read, and the search is late.
+    #[test]
+    fn contents_mirror_versions_are_read_before_the_deadline_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = RepoInfo {
+            id: 1,
+            name: "debian".into(),
+            format: "deb".into(),
+            kind: pkgpod_engine::Kind::Mirror,
+            storage: "main".into(),
+            storage_path: dir.path().into(),
+            settings: serde_json::json!({}),
+            current: None,
+            created: 0,
+        };
+        let at = r.tree_dir().join("dists/stable");
+        std::fs::create_dir_all(at.join("main/binary-amd64")).unwrap();
+        let packages = "Package: hello\nVersion: 1.0.0\nArchitecture: amd64\n";
+        std::fs::write(at.join("main/binary-amd64/Packages"), packages).unwrap();
+        let release = format!(
+            "Components: main\nArchitectures: amd64\nSHA256:\n {} {} main/binary-amd64/Packages\n",
+            Digest::of(packages.as_bytes()).hex(),
+            packages.len()
+        );
+        std::fs::write(at.join("Release"), release).unwrap();
+        let any = |_: &str| true;
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        for (deadline, version) in [(later, "1.0.0"), (Instant::now(), "")] {
+            let mut s = Search::new(&any, None, None, 10, deadline);
+            s.hits.push(Hit {
+                repo: "debian".into(),
+                dist: "stable".into(),
+                component: "main".into(),
+                arch: "amd64".into(),
+                package: "hello".into(),
+                version: String::new(),
+                path: "usr/bin/hello".into(),
+            });
+            s.versions(&r, "stable", 0);
+            assert_eq!(s.hits[0].version, version);
+            assert_eq!(s.late, version.is_empty());
+        }
+    }
+
+    /// ensure() keeps the files of a package whose bytes are of its
+    /// sha256. Of a blob whose bytes are not (another package's, or no
+    /// package's) it keeps nothing and marks it damaged, so that the
+    /// copy that replaces it is read; one marked it does not read.
+    #[test]
+    fn contents_ensure_reads_only_blobs_of_their_sha256() {
+        if !crate::testutil::have("dpkg-deb") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("store"));
+        let deb = |name: &str| {
+            let p = crate::testutil::build_deb(dir.path(), name, "1.0.0", "amd64", "gzip", "");
+            std::fs::read(p).unwrap()
+        };
+        let (hello, _) = store.put_bytes(&deb("hello")).unwrap();
+        ensure(&store, &hello).unwrap();
+        let listed = Some(Ok(vec!["usr/share/hello/marker".to_string()]));
+        assert_eq!(files_of(&store, &hello), listed);
+        assert!(!store.damaged(&hello));
+        for (blob, bytes) in [
+            (deb("acme"), deb("hello")),
+            (b"one".to_vec(), b"two".to_vec()),
+        ] {
+            let (sha, _) = store.put_bytes(&blob).unwrap();
+            std::fs::remove_file(store.path(&sha)).unwrap();
+            std::fs::write(store.path(&sha), &bytes).unwrap();
+            ensure(&store, &sha).unwrap();
+            assert!(files_of(&store, &sha).is_none());
+            assert!(store.damaged(&sha));
+        }
+        // Marked damaged, though whole: not read.
+        let (acme, _) = store.put_bytes(&deb("acme")).unwrap();
+        store.mark_damaged(&acme).unwrap();
+        ensure(&store, &acme).unwrap();
+        assert!(files_of(&store, &acme).is_none());
     }
 }

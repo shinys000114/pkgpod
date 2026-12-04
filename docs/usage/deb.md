@@ -330,8 +330,10 @@ any characters, `/` too); without a `/`, a file of that name in any
 directory. `--repo`, `--dist` and `--arch` narrow it. Nothing is
 indexed: a large mirror's Contents are read at each search (seconds
 for Debian's), so hosted repositories are looked through first, then
-mirrors, by name, at most 200 hits and 20 seconds; what was not
-reached is named. Mirrors' installer (udeb) Contents are not searched.
+mirrors, by name, at most 200 hits and 20 seconds (the versions from
+`Packages` too); what was not reached is named. Four searches run at
+once, whoever asks: another is answered 503 with `Retry-After`.
+Mirrors' installer (udeb) Contents are not searched.
 
 ```sh
 pkgpod contents usr/bin/hello
@@ -750,7 +752,8 @@ the components a change touched (the pool's files name no package by
 themselves): a package upgraded upstream is `changed`, one new `added`,
 one dropped `removed`, each at its dist's component and its own
 architecture (`stable/main all` for an architecture-independent one,
-listed in every architecture's index). Retention is `keep_versions`
+listed in every architecture's index; what an index lists is kept in
+memory by its sha256 for the next diff). Retention is `keep_versions`
 (default 0: the count keeps none beyond the current one and the
 labelled ones) and `keep_days` (default 30). A mirror's version
 takes no upload, rollback or hotfix: what it holds is the upstream's.
