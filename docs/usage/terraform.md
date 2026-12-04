@@ -158,8 +158,11 @@ terraform init      # or: tofu init
 The client checks each provider's signature with the key the registry
 gives ("signed, key ID ..."). While the key is rotated to another, the
 sums are signed by both and the registry gives both, so the client
-takes them before and after the rotation's end. A module's archive is fetched through a
-signed URL that is good for five minutes and needs no token.
+takes them before and after the rotation's end. Each version keeps the
+keys that signed its sums, and the registry gives those: a labelled
+version made before a rotation ended, or before its key was deleted, is
+checked with the key that signed it. A module's archive is fetched
+through a signed URL that is good for five minutes and needs no token.
 
 A labelled version is a read-only registry of its own, reached through
 a `host` block in the CLI configuration in place of discovery:

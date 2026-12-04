@@ -22,10 +22,6 @@ impl Host for crate::App {
     fn url_secret(&self) -> Option<Vec<u8>> {
         self.keys.url_secret().ok()
     }
-
-    fn signer(&self) -> &dyn pkgpod_engine::Signer {
-        self.keys.as_ref()
-    }
 }
 
 /// What service discovery on `host` names to `caller`: the first of the

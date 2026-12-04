@@ -334,7 +334,9 @@ pub(crate) fn answered(want: u16, (st, out): (u16, String)) -> String {
 /// then takes the next key's signatures after; terraform's sums are
 /// signed by both and its download answer lists both, the client
 /// checking them with the one it finds. When the days are over (the
-/// server started again then) the next key signs alone everywhere.
+/// server started again then) the next key signs alone everywhere. A
+/// terraform label's version made before lists the key that signed its
+/// sums, whatever signs now, the old key deleted since too.
 #[test]
 fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
     if !have("gpg") || !have("gpgv") || !have("tar") || !have("zip") {
@@ -379,6 +381,7 @@ fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
     let zip = zip_of(&prov, &["terraform-provider-hello_v1.0.0"]);
     let up = "/tf/upload/terraform-provider-hello_1.0.0_linux_amd64.zip?namespace=team";
     answered(201, put_as(&s, up, &tok, zip));
+    s.cli(&["label", "tf", "before"]).unwrap();
     let keys = s.json(&["key", "list"]);
     let fpr = |n: &str| {
         let k = keys.as_array().unwrap().iter().find(|k| k["name"] == n);
@@ -438,27 +441,26 @@ fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
         }
         fprs
     };
-    // The primary keys whose good signature gpgv finds, by each ring.
-    let valid = |sig: &Path, data: &Path| -> Vec<Vec<String>> {
-        rings
-            .iter()
-            .map(|ring| {
-                let o = Command::new("gpgv")
-                    .arg("--homedir")
-                    .arg(home.path())
-                    .args(["--status-fd", "1", "--keyring"])
-                    .arg(ring)
-                    .arg(sig)
-                    .arg(data)
-                    .output()
-                    .unwrap();
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG "))
-                    .filter_map(|l| l.split_whitespace().last().map(String::from))
-                    .collect()
-            })
+    // The primary keys whose good signature gpgv finds by a ring.
+    let validsig = |ring: &Path, sig: &Path, data: &Path| -> Vec<String> {
+        let o = Command::new("gpgv")
+            .arg("--homedir")
+            .arg(home.path())
+            .args(["--status-fd", "1", "--keyring"])
+            .arg(ring)
+            .arg(sig)
+            .arg(data)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG "))
+            .filter_map(|l| l.split_whitespace().last().map(String::from))
             .collect()
+    };
+    // By each ring.
+    let valid = |sig: &Path, data: &Path| -> Vec<Vec<String>> {
+        rings.iter().map(|ring| validsig(ring, sig, data)).collect()
     };
     let rpm_signed = || {
         let sig = saved("repomd.xml.asc", &url("/rpms/el/repodata/repomd.xml.asc"));
@@ -471,13 +473,16 @@ fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
         let data = saved("pk.db", &format!("{base}pk.db"));
         valid(&sig, &data)
     };
-    // terraform: the keys the download answer lists, and the sums'.
-    let tf = || {
-        let at = url("/tf/v1/providers/team/hello/1.0.0/download/linux/amd64");
+    // terraform, at the registry's path `base` (the repository's, or a
+    // label's): the keys the download answer lists, the sums' signers
+    // by each ring, and by each key listed.
+    let tf_at = |base: &str| {
+        let at = url(&format!(
+            "{base}v1/providers/team/hello/1.0.0/download/linux/amd64"
+        ));
         let v: serde_json::Value = serde_json::from_slice(&bytes(&at)).unwrap();
-        let listed: Vec<String> = v["signing_keys"]["gpg_public_keys"]
-            .as_array()
-            .unwrap()
+        let listed = v["signing_keys"]["gpg_public_keys"].as_array().unwrap();
+        let ids: Vec<String> = listed
             .iter()
             .map(|k| k["key_id"].as_str().unwrap().to_string())
             .collect();
@@ -486,8 +491,23 @@ fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
             v["shasums_signature_url"].as_str().unwrap(),
         );
         let data = saved("SHA256SUMS", v["shasums_url"].as_str().unwrap());
-        (listed, valid(&sig, &data))
+        let by_listed: Vec<Vec<String>> = listed
+            .iter()
+            .map(|k| {
+                let asc = work.join("listed.asc");
+                std::fs::write(&asc, k["ascii_armor"].as_str().unwrap()).unwrap();
+                let ring = work.join("listed.gpg");
+                gpg(&["--dearmor", "-o", ring.to_str().unwrap()], &asc);
+                validsig(&ring, &sig, &data)
+            })
+            .collect();
+        (ids, valid(&sig, &data), by_listed)
     };
+    let tf = || {
+        let (ids, signed, _) = tf_at("/tf/");
+        (ids, signed)
+    };
+    let tf_label = || tf_at("/tf/@before/");
     let id = |f: &str| f[f.len() - 16..].to_string();
     let none: Vec<String> = Vec::new();
     for path in ["/rpms/key.asc", "/archrepo/key.asc"] {
@@ -499,6 +519,14 @@ fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
         tf(),
         (vec![id(&old)], vec![vec![old.clone()], none.clone()])
     );
+    // The label's version: signed by the old key, which it lists, as
+    // long as it is kept.
+    let labelled = (
+        vec![id(&old)],
+        vec![vec![old.clone()], none.clone()],
+        vec![vec![old.clone()]],
+    );
+    assert_eq!(tf_label(), labelled);
 
     // Until the republish each starts is done.
     let until = |done: &dyn Fn() -> bool| {
@@ -521,6 +549,7 @@ fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
     }
     assert_eq!(rpm_signed(), [vec![old.clone()], none.clone()]);
     assert_eq!(arch_signed(), [vec![old.clone()], none.clone()]);
+    assert_eq!(tf_label(), labelled);
     // The key list says what rpm and arch clients do meanwhile.
     let said = s.cli(&["key", "list"]).unwrap();
     assert!(
@@ -542,4 +571,10 @@ fn key_rotation_gives_rpm_arch_and_terraform_both_keys() {
     });
     assert_eq!(rpm_signed(), [none.clone(), vec![new.clone()]]);
     assert_eq!(arch_signed(), [none.clone(), vec![new.clone()]]);
+    // The label's version still lists the old key, which signed it,
+    // after the rotation and once that key is deleted.
+    assert_eq!(tf_label(), labelled);
+    s.cli(&["key", "delete", "main"]).unwrap();
+    assert_eq!(tf_label(), labelled);
+    assert_eq!(tf(), alone);
 }

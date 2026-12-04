@@ -37,9 +37,6 @@ pub trait Host: pkgpod_proto::host::Host {
     /// The secret signed URLs are made with (`None`: there is none, and
     /// no URL is signed).
     fn url_secret(&self) -> Option<Vec<u8>>;
-    /// The keys repositories sign with: their public keys and
-    /// fingerprints, for the clients to check the sums' signatures.
-    fn signer(&self) -> &dyn pkgpod_engine::Signer;
 }
 
 fn reply(st: StatusCode, v: Value) -> Response {
@@ -217,25 +214,29 @@ pub async fn read(
                     signed_query(&*app, &repo.name, &format!("{}{p}", label_of(base)))
                 )
             };
-            let key = Some(repo.setting_str("key")).filter(|k| !k.is_empty());
-            // Each key that signs now (both during a rotation of the
-            // key): the client checks the sums with the one that signed
-            // them, the old or the next.
-            let keys: Vec<Value> = match app.signer().public_key_list(key) {
-                Ok(list) => list
-                    .iter()
-                    .map(|(fpr, armor)| {
-                        let id = fpr[fpr.len().saturating_sub(16)..].to_ascii_uppercase();
-                        json!({"key_id": id, "ascii_armor": String::from_utf8_lossy(armor)})
-                    })
-                    .collect(),
-                // The key's error may name its file (the server's
-                // own, whatever kind the signer gives it): logged, and
-                // told in fixed words.
-                Err(e) => {
-                    let why = pkgpod_engine::Error::Corrupt(format!("the signing key: {e}"));
-                    return failed(app.failed(&why).unwrap_or_default());
+            // The keys that signed this version's sums, kept with it
+            // ([`crate::KEYS`]; both during a rotation of the key, the
+            // client checking the sums with the one it finds), not
+            // those that sign now: a label's version signed before a
+            // rotation ended, or before its key was deleted, is
+            // checked with its own.
+            let (app2, view) = (app.clone(), v.served());
+            let at = format!("{dir}/{}", crate::KEYS);
+            let kept = tokio::task::spawn_blocking(move || {
+                match app2.engine().objects().resolve(&view, &at) {
+                    Ok(Some(Entry::Value { value })) if value.is_array() => Ok(value),
+                    Ok(_) => {
+                        let why = pkgpod_engine::Error::Corrupt(format!("{at}: no keys kept"));
+                        Err(app2.failed(&why).unwrap_or_default())
+                    }
+                    Err(e) => Err(app2.failed(&e).unwrap_or_default()),
                 }
+            })
+            .await
+            .unwrap_or_else(|_| Err(Failed::default()));
+            let keys = match kept {
+                Ok(k) => k,
+                Err(e) => return failed(e),
             };
             reply(
                 StatusCode::OK,

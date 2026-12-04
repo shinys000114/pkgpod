@@ -20,6 +20,9 @@
 //! providers/<namespace>/<type>/<version>/SHA256SUMS(.sig)
 //!     the sums of its platforms' packages, with the repository key's
 //!     binary detached signature, which the clients check
+//! providers/<namespace>/<type>/<version>/_keys
+//!     the keys that made that signature, which the registry lists to
+//!     the clients of this version (a value, not served)
 //! modules/<namespace>/<name>/<system>/<version>.tar.gz
 //! ```
 //!
@@ -322,7 +325,21 @@ impl Format for Terraform {
         // Signed by each key that signs now (both during a rotation of
         // the key): the client checks it with whichever the registry
         // lists ([`protocol`]), so the end of the rotation breaks none.
-        let key_id = cx.signer.fingerprints(key).join(",");
+        // The keys are kept with the version ([`KEYS`]), which the
+        // registry lists for it: a label's version signed before a
+        // rotation ended, or before its key was deleted, still lists
+        // the key that signed its sums.
+        let signers = if sums.is_empty() {
+            Vec::new()
+        } else {
+            cx.signer.public_key_list(key)?
+        };
+        let key_id = signers
+            .iter()
+            .map(|(fpr, _)| fpr.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let listed = Value::from(listed_keys(&signers));
         for (dir, files) in sums {
             let text = shasums(&files);
             let inputs = json!({"sums": Digest::of(text.as_bytes()).hex(), "key": key_id});
@@ -346,9 +363,28 @@ impl Format for Terraform {
                 )?;
             }
             view.put(&format!("{dir}/_inputs"), Entry::Value { value: inputs })?;
+            let value = listed.clone();
+            view.put(&format!("{dir}/{KEYS}"), Entry::Value { value })?;
         }
         Ok(Some(view.finish()?))
     }
+}
+
+/// Where a provider version's directory of the served tree keeps the
+/// keys that signed its `SHA256SUMS.sig`, as [`listed_keys`] lists them.
+pub const KEYS: &str = "_keys";
+
+/// Keys `signers` (each one's fingerprint and armored public key) as
+/// the registry lists them to clients (`gpg_public_keys`): a key ID,
+/// the fingerprint's last 16 hex digits, and the public key.
+pub fn listed_keys(signers: &[(String, Vec<u8>)]) -> Vec<Value> {
+    signers
+        .iter()
+        .map(|(fpr, armor)| {
+            let id = fpr[fpr.len().saturating_sub(16)..].to_ascii_uppercase();
+            json!({"key_id": id, "ascii_armor": String::from_utf8_lossy(armor)})
+        })
+        .collect()
 }
 
 /// Whether `name` (a zip member's) is the program of provider type
