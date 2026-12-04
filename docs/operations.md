@@ -405,6 +405,19 @@ repository itself.
   it.
 - Pass the path unchanged (no prefix stripped), and the whole host when
   OCI, Terraform or badges are used: those are at the host's root.
+- A cache in the proxy (nginx's `proxy_cache`, a CDN) keeps what each
+  answer's `Cache-Control` lets it and asks again with its validators.
+  pkgpod answers `If-None-Match`, `If-Modified-Since`, `If-Match` and
+  `If-Unmodified-Since` by the validators it gave, a `Range` of one
+  span 206 (416 past the end) and any other `Range` (several spans,
+  another unit) with the whole file. A range is of the file as it is
+  now only: `If-Range` takes a stored file's ETag (a date gets the whole
+  file, as two contents may share a second) and a mirror's file's ETag
+  or Last-Modified, and anything else gets the whole file, so a resumed
+  download never splices two. A mirror's file whose time no HTTP date
+  can say (rsync keeps an upstream's) is served with the nearest one,
+  but with no ETag, never a 304, and a range only without `If-Range`
+  ([Two kinds of listeners](usage/README.md#two-kinds-of-listeners)).
 - Uploads may be up to 8 GiB; raise the proxy's limit on request bodies.
   A CDN in front has limits of its own: see
   [Behind Cloudflare](#behind-cloudflare).
@@ -797,10 +810,13 @@ mirror on that storage first.
 The first version of a large tree reads every file once (on disks,
 hours for a Debian archive): the job's log says how far it got every
 half minute, and a sync stopped meanwhile (a restart) goes on from
-there. The files of versioned mirrors are in the garbage collection's
-marks and the daily [scrub](#scrub), whose reads grow with them. The
-collection takes only the store's name of a linked file, never the
-tree's.
+there, as what was hashed is kept in `state/<mirror>/versions/`. Turn
+versions on for a large mirror as for its first sync: alone, and
+[measured](#measuring-a-large-sync). Later syncs read only the files
+that changed. The files of versioned mirrors are in the garbage
+collection's marks and the daily [scrub](#scrub), whose reads grow with
+them. The collection takes only the store's name of a linked file,
+never the tree's.
 
 ### A storage offline
 
@@ -952,7 +968,7 @@ repository with `valid_days` is published again the same way in the
 last day of its validity, so its current Release files never lapse; a
 version at a snapshot address (a label's, a number's, a time's) is
 served without `Valid-Until` and signed by the repository's key as it
-is now, when first asked for ([deb](usage/deb.md#clients)).
+is now, when first asked for ([deb](usage/deb.md#snapshots)).
 `key delete` of a key that repositories sign with (by name, or as the
 default) answers 409 with their names; `--force` deletes it anyway. A
 secret key is kept in `<data_dir>/keys/<name>.asc` (mode 0600); the
@@ -964,6 +980,28 @@ server's machine or over TLS. A key whose secret key file is gone, or
 does not read, fails what signs with it and a read of its public key as
 the server's own failure: 500 in fixed words, the log line naming the
 file and how to import it again (`pkgpod admin doctor` names it too).
+
+A key is replaced without a day when clients refuse what it signs by
+rotating it to the new one:
+
+```sh
+pkgpod key generate next "Team packages <packages@example.org>"
+pkgpod key rotate main --to next --days 30   # 1 to 365 days, 30 when not given
+pkgpod key rotate main --cancel              # taken back
+```
+
+For those days (the console's Server page, Signing keys, shows the
+rotation, with Cancel rotation) what main signs is published again,
+signed by both keys where the format's clients take two signatures
+(deb, terraform; rpm and arch stay signed by main), and every
+`key.asc` holds both: [deb](usage/deb.md#rotating-a-key) says what
+clients see. At the end the republish check (as the server starts,
+and hourly) makes next the default where main was and the key of each
+repository whose `key` named main, writes the audit row `key rotation
+end` and publishes what they sign again. Neither key is deleted, or
+replaced by another key, while the rotation runs; a key is in one
+rotation at a time. Doctor checks every key by apt's signature policy
+([Doctor](#doctor)): a key apt is to refuse is left by a rotation.
 
 The RSA key (apk) and the usign key (ipk) are made on first use in
 `<data_dir>/rsa/` and are backed up with the data. To replace one, move
@@ -1481,8 +1519,9 @@ checked sync of a large rsync mirror reads its whole index tree once
 
 ## Jobs and their logs
 
-Syncs, imports and the server's republishes (signing keys below) are
-jobs: one at a time per repository, each with a log.
+Syncs, imports and the server's republishes ([signing
+keys](#signing-keys)) are jobs: one at a time per repository, each with
+a log.
 
 ```sh
 pkgpod jobs                      # recent jobs of every repository
@@ -1897,7 +1936,7 @@ checks:
   put its current one in;
 - each hosted deb repository with `urls` but neither `origin` nor
   `label`: a warning, as apt ignores the `Snapshots:` line of its
-  Release files (see [deb](usage/deb.md#clients));
+  Release files (see [deb](usage/deb.md#snapshots));
 - the last garbage collection, scrub and audit check: a failure when
   the last one failed or left problems (the scrub's: how many), a
   warning when the last went more than three days ago;

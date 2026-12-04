@@ -145,9 +145,11 @@ changed through the console, the API or the CLI.
   storages/main/            the storage main, unless set elsewhere
     .pkgpod-storage         its mark: its name and id
     store/<2 hex>/<sha256>  blobs (store/tmp: blobs being written;
-                            <sha256>.files: a .deb's file list)
+                            <sha256>.files: a .deb's file list); a
+                            versioned mirror's are links of its tree's
     trees/<repo>/           a mirror's received tree
     state/<repo>/           what a mirror engine keeps between runs
+                            (versions/: what its versions' reads hashed)
     state/.<id>.import/     an import's staging (and
                             .<id>.import-cache), by the repository's
                             id; no repository name starts with a '.'
@@ -180,10 +182,12 @@ place; the release freezes it, and later steps are only appended.
   again, so what holds one never finds another repository),
   `versions` (with where a deploy came from, when a CI's token made
   it; its `origin`; whether it is `detached` from the line of current
-  ones; when the next one `replaced` it; what its `checks` found),
-  `labels` (protected or not, pinned or rolling), `seen` (each path of
-  a repository's served trees that held each blob, from the version
-  that first did), `objects` (tree objects),
+  ones; when the next one `replaced` it; its `checks`), `checks` (what
+  the checks of versions' trees found, once for each result, by its
+  SHA-256: the versions that found the same share a row, which goes
+  with the last of them), `labels` (protected or not, pinned or
+  rolling), `seen` (each path of a repository's served trees that held
+  each blob, from the version that first did), `objects` (tree objects),
   `catalog`, `cache` (proxy caches, each row with the fetch it came
   from), `names` (every name a hosted repository has held, and those
   a group keeps of members that left it), `upstream_secrets` (what a
@@ -216,10 +220,15 @@ place; the release freezes it, and later steps are only appended.
 
 A repository has a name, a format, a kind, a storage and settings.
 Settings are described by a schema (`pkgpod_engine::settings::Field`):
-the common ones (`description`, `urls`, `visibility`, `keep_versions`,
-`keep_days`; for proxies `upstream`, `metadata_minutes`, `max_mib`,
-`exclude`; for groups `members`), the cleanup rules for formats that
-have them, and the format's own. The console builds its forms from the
+the common ones (`description`, `urls`, `visibility`; for hosted
+repositories `keep_versions`, `keep_days`, `label_path`,
+`label_note_required`; for proxies `upstream`, `metadata_minutes`,
+`max_mib`, `exclude`; for groups `members`), the cleanup rules for
+formats that have them, and the format's own. A mirror's format gives
+how it syncs (rpm, arch and apk `settings::mirror_common`, deb and
+files rows of their own) and adds what every mirror keeps of its
+syncs, `settings::mirror_kept`: `versions`, `keep_versions`,
+`keep_days`, `lag_alert_hours`. The console builds its forms from the
 same schema the API checks against.
 
 A change of a repository's settings (the API's `PATCH`, which the
@@ -235,12 +244,12 @@ made meanwhile is kept.
 
 Kinds (`pkgpod_engine::Kind`):
 
-| Kind     | Holds                                   | Versions |
-|----------|-----------------------------------------|----------|
-| `hosted` | what uploads and operations put in      | yes      |
-| `mirror` | an upstream's tree, received on disk    | no       |
-| `group`  | nothing: reads its `members` in order   | no       |
-| `proxy`  | what it fetched from `upstream` (cache) | no       |
+| Kind     | Holds                                   | Versions                     |
+|----------|-----------------------------------------|------------------------------|
+| `hosted` | what uploads and operations put in      | every change                 |
+| `mirror` | an upstream's tree, received on disk    | each sync, with `versions`   |
+| `group`  | nothing: reads its `members` in order   | no                           |
+| `proxy`  | what it fetched from `upstream` (cache) | no                           |
 
 A format says which kinds it has: `hosted` and `mirror` through
 `Format::kinds()` (deb, rpm, arch, apk and files have mirrors),
@@ -320,6 +329,11 @@ Every change goes the same way:
    and npm tags) it leaves pointing at nothing, followed as a request
    is (`Objects::follow`), that reached their target before or are
    new. Only a change that removes something reads all the links.
+   Then `Format::check` looks at the new tree (deb: the dependencies
+   of the dists the change touches, `pkgpod_deb::deps`), reading other
+   repositories only as the caller may: its warnings join the plan's,
+   its refusal refuses the change (a conflict; never an import, a
+   rollback or a cleanup), and what it found goes with the plan.
 2. **Apply.** The API keeps a plan for an hour and returns its id; it
    is applied with `apply=1` (the CLI's `-y`) or later by
    `POST /api/v1/plans/<id>/apply`. Applying fails with a conflict if
@@ -332,7 +346,8 @@ Every change goes the same way:
    time, the store, the `Signer`, the previous view), and an error
    there refuses the version. A republish that gives the same root and
    view as now makes no version either. Then, in one transaction: the
-   version row (with its origin), the repository's `current`, when the
+   version row (with its origin and its checks' row), the repository's
+   `current`, when the
    version before was replaced, the rolling labels moved onto it, the
    catalog rows of the paths that changed (`Format::catalog`), and the
    paths of its served tree that hold a blob they had not held
@@ -340,6 +355,32 @@ Every change goes the same way:
 4. **After.** The engine's generation counter is bumped (the server's
    caches of routes, repositories and labels follow it), and retention
    runs.
+
+A version's **origin** (`versions.origin`) is the kind of change that
+made it and what that names: `create`, `upload`, `change`, `cleanup`,
+`rollback` (the version), `promote` (the repository and version, none
+from a mirror's dist), `republish`, `import` (a dump's: the version it
+was and its origin then, `was`), `hotfix` (the label and its version,
+and where the files came from), `sync` (a mirror's, with the
+upstream's archive serial). The API leaves out what it names of a
+repository the caller may not read. The lineage (`api/lineage.rs`)
+follows the origins from version to version, across repositories as
+far as the caller reads.
+
+A **detached** version (`versions.detached`) is made beside the line
+of current ones: a hotfix (`Engine::plan_hotfix`) is computed on the
+version a label names, and committed with a label of its own, pinned,
+moving nothing else: not the repository's `current`, its catalog, its
+rolling labels nor `replaced`, so `resolve_at` never finds it.
+
+Each commit records in **`seen`** every path of the served tree that
+holds a blob it did not hold before, with the version and its time;
+the rows stay when the path, the version or the blob goes.
+`Engine::seen` answers where a blob appeared (`GET
+/api/v1/blobs/<sha256>`), `Engine::holding` which kept versions hold
+it, and `Engine::held_before` the by-hash name a version asked lacks,
+in the kept versions (not detached) from the first that held one there
+on, `HELD_WALK` (50) of them at most.
 
 **Labels** name a version (`pkgpod label <repo> <label>`); a label
 does not look like a version number or a time (`crate::check_label`)
@@ -351,8 +392,7 @@ version current then (`Engine::resolve_at`). At these snapshot
 addresses deb's Release files are signed anew by the key the
 repository has now, without `Valid-Until` (`jobs::resign`), and an
 index's by-hash name not in the version asked is looked for in the
-kept versions before it through the `seen` table, the 50 from the
-first that held it on (`Engine::held_before`, `HELD_WALK`). A
+kept versions before it (`Engine::held_before`). A
 repository admin may protect a label (`labels.protected`,
 `Engine::set_label_protected`): `Engine::set_label` and
 `Engine::unlabel` refuse to move it, even forced, or remove it (a
@@ -437,7 +477,8 @@ request (Host, path)
         npm, cargo, go, nuget, conan, swift, ... ──> the format's protocol,
                    for the requests it claims (registry::Serve)
         PUT    ──> Engine::upload (write right)
-        GET    ──> mirror: the file in trees/<repo>/
+        GET    ──> mirror: the file in trees/<repo>/ (versions=true:
+                           @<n>, @<label> from the store, @<time>: 302)
                    else: current version or @<label> (@<time>: 302
                          to @<n>), its served tree,
                          a directory as a listing, a blob from the store
@@ -496,7 +537,14 @@ and Personal (whoami, a token given back: `no-store`).
 `serving::tree_class` picks a tree file's: a files repository's are
 all Stored (any path may get other content). A 304 carries the 200's
 `Cache-Control`, `ETag` and `Vary` and nothing of a body
-(`pkgpod_proto::reply::not_modified`). After the class, what not
+(`pkgpod_proto::reply::not_modified`). A stored file's conditions are
+answered by the validators pkgpod gives it, not the store file's
+(`serving::precondition`, RFC 9110's order), a mirror's by its tree
+file's (no ETag and no 304 where its time is not an HTTP date's); a
+`Range` other than one span of bytes is dropped, so the whole file is
+answered (`serving::one_range_only`), and so is an `If-Range` that
+does not name the file as it is now (a stored file by its ETag, a
+mirror's by its ETag or Last-Modified). After the class, what not
 everyone may read (a private or internal repository, a group with a
 member that is not public, a request with credentials) is made
 `private` with `Vary: Authorization` (`serving::private`).
@@ -507,8 +555,9 @@ A storage may have a read cache on a faster disk (`ops/cache.rs`,
 setting `storage_cache`: `<storage>=<dir>:<GiB>`), between the files of
 the storage and whatever serves them: every blob answered goes through
 `cache::serve_file` (`serving::serve_tagged`, so every format's stored
-files, a proxy's kept ones and an OCI registry's blobs), and a mirror's
-tree file through `serve_mirror`'s file system (`cache::tree`). Each
+files, a versioned mirror's earlier ones, a proxy's kept ones and an
+OCI registry's blobs), and a mirror's tree file through
+`serve_mirror`'s file system (`cache::tree`). Each
 storage's cache in use is listed process-wide and found by the file's
 path, nothing passed down.
 
@@ -546,7 +595,7 @@ client gone as info, once a minute for each store
 A mirror (deb, rpm, arch, apk or files) follows an upstream: a sync
 job runs a mirror engine of `pkgpod-mirror` into the repository's
 received tree, `<storage>/trees/<repo>/`, which is served where it
-lies; there are no versions. The `source` setting picks the engine
+lies. The `source` setting picks the engine
 by the kind of address it is (`pkgpod_base::addr::Address`, kept in
 its normal form): `rsync://` or `host::module` for rsync, run against
 the address the Egress checked; `http(s)://` for the HTTP engines (apt
@@ -561,6 +610,28 @@ signed with the server's key instead of the upstream's
 (`jobs/resign.rs`).
 Packages of a deb mirror can be promoted into a hosted repository
 (`jobs/promote.rs`).
+
+A mirror with `versions` (`RepoInfo::versioned_mirror`) keeps each
+sync that went well as a version of the engine's
+(`jobs/mirror_version.rs`): its tree is read into a state tree, the
+files the sync changed hard-linked into the repository's store as
+blobs (copied where the link is refused: another filesystem, a union
+filesystem's other branch), and committed by `Engine::commit_sync`
+with the origin `sync`; nothing where nothing changed. Only what
+changed is read: a file of the size and time of the current version's
+entry is that entry, another is looked up in the mirror's hash cache
+(the http engine puts the sums its indexes give there), else hashed,
+and what a first version hashed is kept in the mirror's state as it
+goes, so a sync stopped meanwhile goes on. Such a version has no view
+and no catalog rows; the current files are still served from the tree,
+the earlier ones from the store (`serving::tree_route`), and retention,
+labels, diffs, groups' pins, export and garbage collection take them as
+a hosted repository's (the collection takes only the store's name of a
+linked file). What the engine writes of its own syncs (a deb mirror's
+trace) is left out of the versions. A re-signed deb mirror's Release
+files at a version's address are the upstream's the version holds,
+checked against the keyring and signed anew (`jobs::resign`), as a
+hosted one's are.
 
 ## Proxy repositories
 
