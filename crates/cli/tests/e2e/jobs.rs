@@ -3981,6 +3981,69 @@ fn versioned_deb_mirror_snapshots_line_and_export() {
     }
 }
 
+/// A re-signed deb mirror that keeps its syncs, with an address, whose
+/// upstream's Release has neither an Origin nor a Label serves no
+/// Snapshots line (apt would not read it): `repo show` (the API's
+/// `warnings`) and the doctor say so, naming the dist, until a sync
+/// brings a Release that names one.
+#[test]
+fn doctor_and_repo_show_warn_of_a_mirror_snapshots_line_left_out() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    key(&s, "main");
+    key(&s, "ours");
+    public_deb(&s, "up", "name=stable components=main");
+    upload_deb(&s, "up", "hello", "1.0", "all", "");
+    let (_, up_key) = get(&s.url("/up/key.asc"), None);
+    let keyring = format!("keyring={up_key}");
+    let spec = format!(
+        "mir deb mirror source={} dists=stable components=main visibility=public \
+         urls={} versions=true resign=true key=ours",
+        s.url("/up/"),
+        s.url("/mir/")
+    );
+    s.add_repo_with(&spec, &[&keyring]);
+    s.pkgpod("sync mir --wait");
+    let read = |path: &str| get(&s.url(path), None).1;
+    let up = read("/up/dists/stable/Release");
+    assert!(!up.contains("Origin:") && !up.contains("Label:"), "{up}");
+    assert!(!read("/mir/dists/stable/Release").contains("Snapshots:"));
+    let said = "mir: the upstream's Release of stable has neither Origin nor Label";
+    let warnings = || s.json(&["repo", "show", "mir"])["warnings"].clone();
+    assert!(warnings().to_string().contains(said), "{}", warnings());
+    let out = s.cli(&["repo", "show", "mir"]).unwrap();
+    assert!(out.contains(&format!("warning: {said}")), "{out}");
+    let pw = admin_password(&s);
+    let (st, doctor, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/doctor",
+        As::User("admin", &pw),
+        Value::Null,
+    );
+    assert_eq!(st, 200, "{doctor}");
+    let items = doctor["items"].as_array().unwrap();
+    let warned: Vec<&Value> = items.iter().filter(|i| i["id"] == "snapshots").collect();
+    assert_eq!(warned.len(), 1, "{doctor}");
+    assert_eq!(
+        (&warned[0]["of"], &warned[0]["level"]),
+        (&"mir".into(), &"warn".into())
+    );
+    let w = warned[0]["said"].as_str().unwrap();
+    assert!(
+        w.starts_with("the upstream's Release of stable has neither"),
+        "{w}"
+    );
+
+    // The upstream's Release names an origin: the line, no warning.
+    s.pkgpod("repo set up origin=acme");
+    s.pkgpod("sync mir --wait");
+    assert!(read("/mir/dists/stable/Release").contains("\nSnapshots: "));
+    assert_eq!(warnings(), Value::Null);
+}
+
 /// A files mirror over rsync with deletions that keeps its syncs (as a
 /// mirror of dated cloud images is kept): a sync that moved `current` to
 /// a new release and dropped the old one makes the next version, and

@@ -34,6 +34,7 @@
 //! again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use pkgpod_base::Digest;
 use pkgpod_base::addr::{Address, Use};
@@ -1758,11 +1759,27 @@ pub fn origin_at_create(kind: Kind, name: &str, settings: &Value) -> Option<Stri
     .then(|| name.to_string())
 }
 
-/// Why apt ignores the `Snapshots:` field of hosted repository `name`'s
-/// Release files (`settings` as stored): it has an address but neither
-/// an origin nor a label (a dist's own is not looked at). None where
-/// apt reads it, or it has none.
-pub fn snapshots_ignored(kind: Kind, name: &str, settings: &Value) -> Option<String> {
+/// Why apt reads no `Snapshots:` field of repository `name`'s Release
+/// files (`settings` as stored, its tree at `tree`), where it would have
+/// one. A hosted one with an address but neither an origin nor a label
+/// (a dist's own is not looked at): apt ignores the field. A re-signed
+/// deb mirror that keeps its syncs, with an address, where the
+/// upstream's Release of a dist it follows has neither an Origin nor a
+/// Label ([`unnamed_dists`]): the field is left out of that dist's.
+/// None where apt reads it, or it has none.
+pub fn snapshots_ignored(kind: Kind, name: &str, settings: &Value, tree: &Path) -> Option<String> {
+    if kind == Kind::Mirror {
+        let dists = unnamed_dists(tree, settings);
+        return (!dists.is_empty()).then(|| {
+            format!(
+                "{name}: the upstream's Release of {} has neither Origin nor Label, so its \
+                 Release files have no Snapshots: field, which apt would ignore (apt update \
+                 --snapshot reads the current sync); pin a sync by its address instead \
+                 (@<label>/ or @<time>/ after the mirror's address)",
+                dists.join(", ")
+            )
+        });
+    }
     let unnamed = ["origin", "label"]
         .iter()
         .all(|k| str_of(settings, k).trim().is_empty());
@@ -1774,6 +1791,58 @@ pub fn snapshots_ignored(kind: Kind, name: &str, settings: &Value) -> Option<Str
              apt-get update --allow-releaseinfo-change-origin once"
         )
     })
+}
+
+/// Whether a dist's Release text (its `Release`, or its `InRelease` as
+/// signed) has an `Origin` or a `Label` field that is not empty: apt
+/// reads its `Snapshots:` field only then, so a re-signed mirror puts
+/// one of its own only then.
+pub fn release_named(text: &[u8]) -> bool {
+    text.split(|b| *b == b'\n').any(line_named)
+}
+
+/// Whether a line of a Release is an `Origin` or a `Label` field with a
+/// value ([`release_named`]).
+fn line_named(l: &[u8]) -> bool {
+    ["Origin", "Label"].iter().any(|f| {
+        l.len() > f.len()
+            && l[..f.len()].eq_ignore_ascii_case(f.as_bytes())
+            && l[f.len()] == b':'
+            && !l[f.len() + 1..].trim_ascii().is_empty()
+    })
+}
+
+/// The dists a re-signed deb mirror with `settings` (as stored) that
+/// names its snapshots ([`mirror_snapshots`]) follows whose Release in
+/// its tree `tree` (`InRelease`, else `Release`, as received) has
+/// neither an Origin nor a Label ([`release_named`]): it serves them
+/// without a `Snapshots:` field. Empty for another mirror, and for a
+/// dist not received yet. Read up to the first field that names it.
+pub fn unnamed_dists(tree: &Path, settings: &Value) -> Vec<String> {
+    use std::io::BufRead;
+    if mirror_snapshots(settings).is_none() {
+        return Vec::new();
+    }
+    // None: not there, or not read whole (not told of).
+    let named = |path: &Path| -> Option<bool> {
+        let f = std::fs::File::open(path).ok()?;
+        for l in std::io::BufReader::new(f).split(b'\n') {
+            if line_named(&l.ok()?) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    };
+    str_list(settings, "dists")
+        .into_iter()
+        .filter(|d| {
+            let dir = tree.join("dists").join(d);
+            ["InRelease", "Release"]
+                .iter()
+                .find_map(|f| named(&dir.join(f)))
+                .is_some_and(|named| !named)
+        })
+        .collect()
 }
 
 /// The `Snapshots:` field of a repository's Release files: its first
@@ -1791,8 +1860,8 @@ fn snapshots(settings: &Value) -> Option<String> {
 /// serves in its dists' Release files, which it signs itself: a mirror
 /// that keeps its syncs as versions (`versions`), served at `@<time>/`,
 /// and re-signs (`resign`: the upstream's signature covers no line of
-/// ours) has its first address's, as a hosted repository has
-/// ([`snapshots`]). None for another, or one without an address.
+/// ours) has its first address's, as a hosted repository has. None for
+/// another, or one without an address.
 pub fn mirror_snapshots(settings: &Value) -> Option<String> {
     (bool_of(settings, "versions") && bool_of(settings, "resign"))
         .then(|| snapshots(settings))
@@ -2041,16 +2110,17 @@ mod tests {
         );
         assert_eq!(origin_at_create(Kind::Hosted, "ppa", &json!({})), None);
         assert_eq!(origin_at_create(Kind::Mirror, "ppa", &urls), None);
-        let said = snapshots_ignored(Kind::Hosted, "ppa", &urls).unwrap();
+        let tree = Path::new("/nonexistent");
+        let said = snapshots_ignored(Kind::Hosted, "ppa", &urls, tree).unwrap();
         assert!(said.contains("apt ignores the Snapshots: field"), "{said}");
         for named in [&given, &labelled, &json!({}), &json!({"origin": "a"})] {
             assert_eq!(
-                snapshots_ignored(Kind::Hosted, "ppa", named),
+                snapshots_ignored(Kind::Hosted, "ppa", named, tree),
                 None,
                 "{named}"
             );
         }
-        assert_eq!(snapshots_ignored(Kind::Mirror, "ppa", &urls), None);
+        assert_eq!(snapshots_ignored(Kind::Mirror, "ppa", &urls, tree), None);
     }
 
     /// A mirror's Release files name its snapshots where it keeps its
@@ -2069,6 +2139,60 @@ mod tests {
         let mut s = all.clone();
         s["urls"] = json!([]);
         assert_eq!(mirror_snapshots(&s), None);
+    }
+
+    /// A re-signed versioned mirror with an address whose upstream
+    /// Release of a dist it follows has neither an Origin nor a Label is
+    /// warned of (the doctor and repo show say it), that dist named; one
+    /// whose Release has either (as the signed InRelease or the plain
+    /// Release), a dist not received yet, or a mirror that names no
+    /// snapshots, is not.
+    #[test]
+    fn doctor_snapshots_ignored_of_a_mirror_upstream_unnamed() {
+        assert!(release_named(b"Origin: Debian\nSuite: stable\n"));
+        assert!(release_named(b"Suite: stable\nlabel: Debian\n"));
+        assert!(!release_named(b"Suite: stable\nOrigin: \nLabel:\n"));
+        assert!(!release_named(
+            b"Suite: stable\n Origin: Debian\nOrigins: x\n"
+        ));
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path();
+        let write = |dist: &str, file: &str, text: &str| {
+            let dir = tree.join("dists").join(dist);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), text).unwrap();
+        };
+        let signed = |fields: &str| {
+            format!(
+                "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n{fields}Suite: x\n\
+                 SHA256:\n 0123 10 main/binary-amd64/Packages\n\
+                 -----BEGIN PGP SIGNATURE-----\n\nAAEC\n-----END PGP SIGNATURE-----\n"
+            )
+        };
+        write("named", "InRelease", &signed("Origin: Acme\n"));
+        write("labelled", "Release", "Label: Acme\nSuite: labelled\n");
+        write("bare", "InRelease", &signed(""));
+        write("plain", "Release", "Suite: plain\nCodename: plain\n");
+        let settings = json!({
+            "urls": ["https://pkg.example.org/acme/"], "versions": true, "resign": true,
+            "dists": ["named", "labelled", "bare", "plain", "later"],
+        });
+        assert_eq!(unnamed_dists(tree, &settings), ["bare", "plain"]);
+        let said = snapshots_ignored(Kind::Mirror, "acme", &settings, tree).unwrap();
+        assert!(
+            said.starts_with("acme: the upstream's Release of bare, plain has neither"),
+            "{said}"
+        );
+        assert!(said.contains("pin a sync by its address"), "{said}");
+        for off in ["versions", "resign", "urls"] {
+            let mut s = settings.clone();
+            s[off] = json!(false);
+            assert!(unnamed_dists(tree, &s).is_empty(), "{off}");
+            assert_eq!(snapshots_ignored(Kind::Mirror, "acme", &s, tree), None);
+        }
+        let mut s = settings.clone();
+        s["dists"] = json!(["named", "labelled", "later"]);
+        assert_eq!(snapshots_ignored(Kind::Mirror, "acme", &s, tree), None);
     }
 
     /// A mirror's source is read as its address is: an http(s) one or

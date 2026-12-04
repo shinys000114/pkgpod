@@ -492,7 +492,7 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
     }
     // What clients will not do as its settings would have them.
     let warnings: Vec<String> = match r.format.as_str() {
-        "deb" => pkgpod_deb::format::snapshots_ignored(r.kind, &r.name, &r.settings)
+        "deb" => pkgpod_deb::format::snapshots_ignored(r.kind, &r.name, &r.settings, &r.tree_dir())
             .into_iter()
             .collect(),
         _ => Vec::new(),

@@ -411,9 +411,11 @@ pub trait Format: Send + Sync {
     fn deploys(&self) -> bool {
         false
     }
-    /// Whether a group of this format may pin a hosted member at one of
-    /// its labels (`name@label` in its `members`), to read it as of the
-    /// version the label names ([`crate::group::member_entry`]): a
+    /// Whether a group of this format may pin a member at one of its
+    /// labels (`name@label` in its `members`), a hosted one or a mirror
+    /// that keeps its syncs as versions ([`RepoInfo::versioned_mirror`]),
+    /// to read it as of the version the label names
+    /// ([`crate::group::member_entry`]): a
     /// format whose groups the server reads through its members' served
     /// versions. One whose groups read their members' current versions
     /// themselves (OCI's registry) may not.

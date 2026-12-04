@@ -736,8 +736,10 @@ Release files it signs, the tree's and each version's: `Snapshots:
 update --snapshot` and deb822 `Snapshot:` read its syncs with nothing
 set on the client, as for a hosted repository ([Snapshots](#snapshots)).
 apt reads the line only where the Release has an Origin or a Label, so
-it is put only where the upstream's has one (Debian's and Ubuntu's do).
-A mirror that keeps the upstream's signature adds no line, which that
+it is put only where the upstream's has one (Debian's and Ubuntu's do);
+a dist whose upstream Release has neither is warned of by `pkgpod repo
+show` and `pkgpod doctor` (pin its syncs by their addresses, below). A
+mirror that keeps the upstream's signature adds no line, which that
 signature does not cover.
 
 ```sh

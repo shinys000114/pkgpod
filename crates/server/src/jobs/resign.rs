@@ -59,8 +59,9 @@ struct Kept {
     uses: u64,
 }
 
-/// Signatures and public keys made so far ([`Made`]), and the
-/// repositories whose failure to sign was logged.
+/// Signatures and public keys made so far, kept by what each was made
+/// for and the keys that made it, and the repositories whose failure to
+/// sign was logged.
 #[derive(Default)]
 pub struct Resigner {
     signed: Mutex<Kept>,
@@ -108,7 +109,7 @@ impl Resigner {
     /// dist has none. What lies in the tree is checked again here, not
     /// trusted: it may have been received before the keyring was set.
     /// Its `Signed-By` is ours, and so is its `Snapshots:`, `snapshots`
-    /// where it is some ([`restamped`]).
+    /// where it is some and the Release has an Origin or a Label.
     pub fn dist(
         &self,
         keys: &Keys,
@@ -314,8 +315,8 @@ fn upstream_release(keyring: &str, files: ReleaseFiles<'_>, what: &str) -> Resul
 
 /// A dist's Release text as a snapshot address serves it: without its
 /// `Valid-Until` line, and with `Signed-By` naming `signed_by` (none
-/// where it is empty) in place of the one it had ([`restamped`]); the
-/// rest as it is, byte for byte.
+/// where it is empty) in place of the one it had; the rest as it is,
+/// byte for byte.
 pub fn snapshot_release(text: &[u8], signed_by: &[String]) -> Vec<u8> {
     let ours = Ours {
         valid_until: false,
@@ -353,17 +354,8 @@ fn restamped(text: &[u8], ours: &Ours) -> Vec<u8> {
             && l[..name.len()].eq_ignore_ascii_case(name.as_bytes())
             && l[name.len()] == b':'
     };
-    let value = |l: &[u8], name: &str| {
-        String::from_utf8_lossy(&l[name.len() + 1..])
-            .trim()
-            .to_string()
-    };
     let lines: Vec<&[u8]> = text.split_inclusive(|b| *b == b'\n').collect();
-    let named = lines.iter().any(|l| {
-        ["Origin", "Label"]
-            .iter()
-            .any(|f| field(l, f) && !value(l, f).is_empty())
-    });
+    let named = pkgpod_deb::format::release_named(text);
     let snapshots = ours.snapshots.filter(|_| named);
     let mut gone = vec!["Signed-By"];
     if !ours.valid_until {

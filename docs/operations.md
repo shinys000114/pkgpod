@@ -1936,7 +1936,11 @@ checks:
   put its current one in;
 - each hosted deb repository with `urls` but neither `origin` nor
   `label`: a warning, as apt ignores the `Snapshots:` line of its
-  Release files (see [deb](usage/deb.md#snapshots));
+  Release files (see [deb](usage/deb.md#snapshots)); and each re-signed
+  deb mirror that keeps its syncs, with `urls`, whose upstream Release
+  of a dist has neither an Origin nor a Label: a warning, as that
+  dist's Release files have no `Snapshots:` line
+  (see [deb](usage/deb.md#versions-of-a-mirror));
 - the last garbage collection, scrub and audit check: a failure when
   the last one failed or left problems (the scrub's: how many), a
   warning when the last went more than three days ago;

@@ -9,8 +9,8 @@
 //!   directory (its owner and modes), the database (it opens, its schema
 //!   is this build's, `quick_check`), the storages' marks, the disks,
 //!   the signing keys and their expiry, what apt's signature policy
-//!   refuses of them and of every mirror's keyring, the hosted deb
-//!   repositories whose Snapshots line apt ignores, the TLS files, the
+//!   refuses of them and of every mirror's keyring, the deb repositories
+//!   whose Snapshots line apt ignores, the TLS files, the
 //!   listeners' addresses (free, when the server is stopped), the limit
 //!   of open files, the admin-password file, the kernel's clock, the last
 //!   collections and checks, and the settings. It only reads, and opens
@@ -789,16 +789,26 @@ fn keyrings(db: &Db, now: i64) -> Vec<Item> {
     out
 }
 
-/// Every hosted deb repository whose Release files have a `Snapshots:`
-/// field apt ignores: it has urls but neither an origin nor a label
-/// ([`pkgpod_deb::format::snapshots_ignored`]). Warnings only; read from
-/// the database, the server running or not.
+/// Every deb repository whose Release files have, or would have, a
+/// `Snapshots:` field apt reads none of
+/// ([`pkgpod_deb::format::snapshots_ignored`]): a hosted one with urls
+/// but neither an origin nor a label (apt ignores the field), and a
+/// re-signed mirror that keeps its syncs, with urls, where the
+/// upstream's Release of a dist it follows has neither an Origin nor a
+/// Label (the field is left out of that dist's,
+/// [`pkgpod_deb::format::unnamed_dists`]). Warnings only; read from the
+/// database and the mirrors' trees, the server running or not.
 fn snapshots(db: &Db) -> Vec<Item> {
-    let rows: rusqlite::Result<Vec<(String, String)>> = db.read(|c| {
+    // Name, kind, settings, its storage's directory.
+    type Row = (String, String, String, String);
+    let rows: rusqlite::Result<Vec<Row>> = db.read(|c| {
         let mut st = c.prepare(
-            "SELECT name, settings FROM repos WHERE kind = 'hosted' AND format = 'deb' ORDER BY name",
+            "SELECT r.name, r.kind, r.settings, s.path FROM repos r
+             JOIN storages s ON s.name = r.storage
+             WHERE r.format = 'deb' AND r.kind IN ('hosted', 'mirror') ORDER BY r.name",
         )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect()
     });
     let rows = match rows {
         Ok(r) => r,
@@ -811,9 +821,24 @@ fn snapshots(db: &Db) -> Vec<Item> {
         }
     };
     let mut out = Vec::new();
-    for (name, settings) in &rows {
+    for (name, kind, settings, storage) in &rows {
         let settings: Value = serde_json::from_str(settings).unwrap_or_default();
-        if pkgpod_deb::format::snapshots_ignored(Kind::Hosted, name, &settings).is_some() {
+        if kind == "mirror" {
+            // Its tree, as the engine names it (RepoInfo::tree_dir).
+            let tree = Path::new(storage).join("trees").join(name);
+            let dists = pkgpod_deb::format::unnamed_dists(&tree, &settings);
+            if !dists.is_empty() {
+                let said = format!(
+                    "the upstream's Release of {} has neither Origin nor Label: its Release files have no Snapshots: field, which apt would ignore (apt update --snapshot reads the current sync)",
+                    dists.join(", ")
+                );
+                let fix = "pin a sync by its address in the sources line: @<label>/ or @<time>/ after the mirror's address";
+                out.push(Item::warn("snapshots", said, fix).of(name));
+            }
+            continue;
+        }
+        let tree = Path::new("");
+        if pkgpod_deb::format::snapshots_ignored(Kind::Hosted, name, &settings, tree).is_some() {
             let said = "urls but neither origin nor label: apt ignores the Snapshots: field of its Release files";
             let fix = format!(
                 "pkgpod repo set {name} origin={name} (clients that read it before may need apt-get update --allow-releaseinfo-change-origin once)"
@@ -825,7 +850,7 @@ fn snapshots(db: &Db) -> Vec<Item> {
         out.push(Item::ok(
             "snapshots",
             format!(
-                "{} hosted deb repositor(ies), none whose Snapshots line apt ignores",
+                "{} deb hosted or mirror repositor(ies), none whose Snapshots line apt ignores",
                 rows.len()
             ),
         ));
@@ -1797,6 +1822,58 @@ mod tests {
         app.engine
             .update_settings("bare", &json!({"label": "Acme"}))
             .unwrap();
+        let items = snapshots(&app.db);
+        assert_eq!(find(&items, "snapshots", "").level, Level::Ok, "{items:#?}");
+    }
+
+    /// A re-signed mirror that keeps its syncs, with urls, whose
+    /// upstream's Release of a dist has neither an Origin nor a Label is
+    /// warned of (its Release files have no Snapshots line), the dist
+    /// named, with how to pin a sync instead, in both doctors; once that
+    /// Release names one, not.
+    #[test]
+    fn doctor_warns_of_a_mirror_snapshots_line_left_out() {
+        let (_d, app, cfg) = data();
+        let n = pkgpod_engine::NewRepo {
+            name: "acme".into(),
+            format: "deb".into(),
+            kind: Kind::Mirror,
+            storage: None,
+            settings: json!({"source": "http://127.0.0.1:9/", "dists": ["stable"]}),
+        };
+        app.engine.create_repo(n, "test").unwrap();
+        // As it would be stored with its keyring and key.
+        let settings = json!({
+            "source": "http://127.0.0.1:9/", "dists": ["stable"], "versions": true,
+            "resign": true, "urls": ["https://pkg.example.org/acme/"],
+        });
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE repos SET settings = ?1 WHERE name = 'acme'",
+                    [settings.to_string()],
+                )
+            })
+            .unwrap();
+        let dist = app
+            .engine
+            .repo("acme")
+            .unwrap()
+            .tree_dir()
+            .join("dists/stable");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("Release"), "Suite: stable\nCodename: stable\n").unwrap();
+        let check = |items: &[Item]| {
+            let w = find(items, "snapshots", "acme");
+            assert_eq!(w.level, Level::Warn, "{w:?}");
+            let said = "the upstream's Release of stable has neither Origin nor Label";
+            assert!(w.said.starts_with(said), "{w:?}");
+            let fix = w.remedy.as_deref().unwrap();
+            assert!(fix.contains("@<label>/ or @<time>/"), "{fix}");
+        };
+        check(&snapshots(&app.db));
+        check(&offline(&cfg));
+        std::fs::write(dist.join("Release"), "Origin: Acme\nSuite: stable\n").unwrap();
         let items = snapshots(&app.db);
         assert_eq!(find(&items, "snapshots", "").level, Level::Ok, "{items:#?}");
     }
