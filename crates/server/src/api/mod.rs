@@ -16,6 +16,7 @@
 
 pub(crate) mod blobs;
 pub mod doctor;
+pub mod export;
 pub(crate) mod history;
 pub(crate) mod hotfix;
 pub(crate) mod labels;
@@ -733,6 +734,7 @@ pub fn router() -> Router<Arc<App>> {
         )
         .route("/api/v1/repos/{repo}/hotfix", post(hotfix::hotfix))
         .route("/api/v1/repos/{repo}/lineage", get(lineage::lineage))
+        .route("/api/v1/repos/{repo}/export", get(export::export))
 }
 
 pub(crate) async fn status(Who(c): Who) -> Json<Value> {

@@ -506,6 +506,23 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         yes: cmd::Yes,
     },
+    /// A version of a repository as one tar, to serve elsewhere with any
+    /// web server (offline): its served tree as its snapshot address
+    /// serves it (deb: the dists' Release files signed by the key as it
+    /// is now, without Valid-Until, and key.asc), toc.json first (each
+    /// file's path, size and sha256). Unpack it where the web server
+    /// serves from. Read on the repository is needed.
+    ///
+    /// pkgpod export ppa@prod -o ppa-prod.tar
+    Export {
+        /// REPO, REPO@LABEL or REPO@N (a version number; or a time,
+        /// REPO@20261101T000000Z); REPO alone: the current version.
+        repo: String,
+        /// The file written (whole or not at all; - for standard
+        /// output).
+        #[arg(long, short)]
+        output: PathBuf,
+    },
 }
 
 #[derive(Args)]

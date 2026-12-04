@@ -274,7 +274,12 @@ lineage (`pkgpod versions --graph`, `GET
 it came from step by step across promotes, rollbacks, hotfixes and
 imports, as far as the caller reads), diffs by path or by package
 (`pkgpod diff --packages`, `diff?by=package`: each package's versions
-one side has and the other not), rollback
+one side has and the other not), a version exported as one tar to
+serve with any web server where pkgpod is not (`pkgpod export
+REPO@LABEL -o x.tar`, `GET /api/v1/repos/<repo>/export?version=`, read:
+the tree its snapshot address serves, deb's Release files without
+`Valid-Until` signed by the key as it is now and `key.asc`, and
+`toc.json` first, each file's path, size and sha256), rollback
 and promotion as previewed plans, which say which links (files links,
 OCI and npm tags) they leave pointing at nothing; repositories reached
 by their own host names and paths; users, teams, roles per repository

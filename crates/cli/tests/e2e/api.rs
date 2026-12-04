@@ -991,6 +991,12 @@ fn openapi_describes_what_the_api_sends() {
     assert_eq!(v["deleted"]["seq"], 1, "{v}");
     a.ok("delete", "/api/v1/repos/fh", None, 204);
 
+    // A version as a tar; none of a mirror, which keeps no versions.
+    let export = format!("/api/v1/repos/web/export?version={oldest}");
+    let (st, _) = a.check(a.req("get", &export));
+    assert_eq!(st, 200);
+    a.ok("get", "/api/v1/repos/mir/export", None, 409);
+
     a.ok("delete", "/api/v1/repos/b", None, 204);
     a.ok("delete", "/api/v1/repos/mir?remove_tree=1", None, 204);
     assert!(!mtree.exists());

@@ -2676,7 +2676,61 @@ pub fn run(
                 }
             }
         }
+        Cmd::Export { repo, output } => export(&x, &repo, &output)?,
     }
+    Ok(())
+}
+
+/// `pkgpod export`: the tar of `spec` (`REPO`, `REPO@VERSION`) into
+/// `output` (`-`: standard output), through `<output>.part`, renamed
+/// once it came whole.
+fn export(x: &Ctx, spec: &str, output: &std::path::Path) -> Result<(), CliError> {
+    let (repo, version) = match spec.split_once('@') {
+        Some((r, v)) => (r, Some(v)),
+        None => (spec, None),
+    };
+    let mut path = format!("/api/v1/repos/{}/export", enc(repo));
+    if let Some(v) = version {
+        path.push_str(&format!("?version={}", enc(v)));
+    }
+    if output.as_os_str() == "-" {
+        let mut out = std::io::stdout().lock();
+        x.c.download(&path, &mut out)?;
+        return Ok(());
+    }
+    let part = std::path::PathBuf::from(format!("{}.part", output.display()));
+    let fail = |e: std::io::Error| CliError::other(format!("{}: {e}", part.display()));
+    let got = std::fs::File::create(&part)
+        .map_err(fail)
+        .and_then(|mut f| {
+            let got = x.c.download(&path, &mut f)?;
+            f.sync_all().map_err(fail)?;
+            Ok(got)
+        });
+    let (bytes, headers) = match got {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    std::fs::rename(&part, output)
+        .map_err(|e| CliError::other(format!("{}: {e}", output.display())))?;
+    let seq = headers
+        .get(pkgpod_server::api::export::VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<i64>().ok());
+    let v =
+        json!({"repo": repo, "version": seq, "file": output.display().to_string(), "bytes": bytes});
+    x.print(&v, |v| {
+        println!(
+            "{} version {} exported into {} ({} bytes)",
+            s(&v["repo"]),
+            s(&v["version"]),
+            s(&v["file"]),
+            s(&v["bytes"])
+        )
+    });
     Ok(())
 }
 

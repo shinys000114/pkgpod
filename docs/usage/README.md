@@ -975,6 +975,39 @@ Versions beyond `keep_versions` and older than `keep_days`, with
 content nothing else holds, are removed by the daily garbage
 collection (`pkgpod gc` runs it now; server admins).
 
+### Offline export
+
+`pkgpod export <repo>@<label> -o <file>.tar` writes one version as a
+tar, to serve where pkgpod is not (behind an air gap): unpacked into a
+directory any web server serves, it is the repository at that version,
+as its snapshot address serves it. `@<n>` names a version by its
+number, `@<time>` the version current then, the repository's name
+alone its current version; `-o -` writes to standard output. Read on
+the repository is needed (`GET
+/api/v1/repos/<repo>/export?version=<label|number|time>`; the header
+`x-pkgpod-version` says the version's number). The CLI writes the file
+whole or not at all (`<file>.part` until the last byte came; a file of
+the store that cannot be read whole ends the answer in an error).
+
+The tar holds the version's served tree, and what its format makes
+for a snapshot address in place of the stored file: a Debian
+repository's Release files without `Valid-Until`, signed by its key as
+it is now, and its `key.asc` ([deb](deb.md#offline-copies)). Its first
+entry, `toc.json`, names the version (`repo`, `format`, `version`,
+`labels`, `created`, `root`, the digest of the tree it serves, and
+`exported`) and lists every file with its `path`, `size` and `sha256`
+as the tar holds it (a files repository's links, as symbolic links
+relative to where they are, apart in `links`): a copy is checked with
+it. A group, a proxy, and a mirror that keeps no versions have nothing
+to export (409). This is not `pkgpod admin export`, which dumps a
+whole server for another pkgpod to import.
+
+```sh
+pkgpod export ppa@prod -o ppa-prod.tar
+mkdir -p /srv/www/ppa && tar -xf ppa-prod.tar -C /srv/www/ppa
+cd /srv/www/ppa && jq -r '.files[] | "\(.sha256)  \(.path)"' toc.json | sha256sum -c --quiet
+```
+
 ## Users, tokens and rights
 
 Users log in to the console with a password; scripts and package
@@ -1647,6 +1680,7 @@ The main routes:
 | `POST /api/v1/repos/<repo>/rollback` | `{version}`. |
 | `POST /api/v1/repos/<repo>/promote` | Copy `{from, version, paths}` into this repository; from a deb mirror `{from, dist, packages, components, architectures, into, component, replace}`. |
 | `GET, POST /api/v1/repos/<repo>/labels`, `PATCH, DELETE .../labels/<label>` | The labels (`{name, version, note, created, protected, kind}`); label a version (`{name, version, note, force, rolling}`); protect or unprotect a label (`{protected}`, repository admins); remove a label. A protected label's move or removal is refused (409), and so is a move `label_path` does not allow, and the removal of a label a group pins its member at (naming the groups). |
+| `GET /api/v1/repos/<repo>/export?version=` | A version as a tar with its `toc.json` ([Offline export](#offline-export)). |
 | `GET /api/v1/blobs/<sha256>` | Where and when a file appeared, in the repositories you may read (`{sha256, seen: [{repo, format, path, version, added, current, versions, labels}]}`). |
 | `POST /api/v1/repos/<repo>/republish` | Publish the current state again (and let the server's republishes of it run again, if the server stopped during them three times). |
 | `POST /api/v1/repos/<repo>/sync`, `POST .../import` | Start a job; the reply names it (`{job}`). |
@@ -1714,6 +1748,7 @@ wrong with the server, each finding with the command that fixes it
 | `ls <repo> [path]` | A directory (`-v` a version, `--served` the client tree). |
 | `history <repo> <path>` | The versions a files repository keeps of a file ([File versions](files.md#file-versions)). |
 | `versions`, `diff`, `label`, `labels`, `unlabel`, `rollback` | History (see above); `label --protect`, `--unprotect` (repository admins). |
+| `export <repo>[@<version>] -o <file>` | A version as a tar to serve elsewhere ([Offline export](#offline-export)). |
 | `promote <from> <to> <paths>...` | Copy paths of one repository into another of the same format (`-v` a version); from a deb mirror, packages of one dist (`--dist`). |
 | `search <query> [-r repo]` | Packages by name. |
 | `apply <plan>` | Apply a plan shown earlier. |

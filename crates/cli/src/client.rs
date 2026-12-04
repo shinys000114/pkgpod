@@ -368,6 +368,31 @@ impl Client {
         self.finish_upload(repo, r)
     }
 
+    /// GETs `path` into `out` as it comes: the bytes written, and the
+    /// answer's headers. An error answer is the API's error, as
+    /// [`Client::get`] tells it; a body cut short fails.
+    pub fn download(
+        &self,
+        path: &str,
+        out: &mut dyn Write,
+    ) -> Result<(u64, reqwest::header::HeaderMap), CliError> {
+        let r = self.sent(|| Ok(self.req(Method::GET, path)))?;
+        let mut r = match r {
+            Ok(r) if r.status().is_success() => r,
+            r => {
+                return Err(match self.finish(r) {
+                    Err(e) => e,
+                    Ok(_) => CliError::other(format!("{}: no answer", self.base)),
+                });
+            }
+        };
+        let headers = r.headers().clone();
+        let n = r
+            .copy_to(out)
+            .map_err(|e| CliError::other(format!("{}: {}", self.base, chain(&e))))?;
+        Ok((n, headers))
+    }
+
     /// An upload's answer; when the connection was closed before the
     /// whole body was sent, the server's reason if it now refuses what
     /// [`Client::may_upload`] allowed, else most likely a proxy in front.

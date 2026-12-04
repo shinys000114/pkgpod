@@ -427,6 +427,27 @@ Release (`main/binary-amd64/Release`) stays as published, as the
 dist's Release lists it by its hash. The current address is served as
 published, `Valid-Until` too.
 
+### Offline copies
+
+`pkgpod export` writes a version as one tar for a network pkgpod does
+not reach ([Offline export](README.md#offline-export)). It holds what
+the version's snapshot address serves: the packages and indexes as
+published, the dists' Release files without `Valid-Until`, signed by
+the repository's key as it is now, and `key.asc`, that key (both
+during a rotation). Unpacked where any web server serves, it is an apt
+repository that does not expire; clients trust the `key.asc` it holds,
+or the one they already have.
+
+```sh
+pkgpod export ppa@release-1 -o ppa-release-1.tar
+sudo mkdir -p /srv/www/ppa && sudo tar -xf ppa-release-1.tar -C /srv/www/ppa
+echo 'deb [signed-by=/etc/apt/keyrings/ppa.asc] http://mirror.lan/ppa/ noble main' | sudo tee /etc/apt/sources.list.d/ppa.list
+```
+
+A repository with `sign=false` is exported unsigned, as it is served
+(`[trusted=yes]` then). Its `Snapshots:` line, where it has one, names
+the server's addresses, which the copy's clients may not reach.
+
 ## Mirrors
 
 A mirror follows an upstream archive and serves what it received,
