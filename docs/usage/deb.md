@@ -112,7 +112,7 @@ cleanup rules:
 | Setting | Console | Default | Meaning |
 | --- | --- | --- | --- |
 | `key` | Signing key | empty | Signing key for the Release files; empty: the server's default key. |
-| `origin` | Origin | empty | `Origin:` field of the Release files. |
+| `origin` | Origin | empty (its name, for one made with `urls`) | `Origin:` field of the Release files; apt reads the `Snapshots:` line only where it or `label` is set (see [Clients](#clients)). |
 | `label` | Label | empty | `Label:` field of the Release files. |
 | `sign` | Sign | true | Sign the Release files (InRelease, Release.gpg). |
 | `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. The server publishes the repository again in the last day of that (the last half of it for 1 day); a snapshot address serves a version without it (see [Clients](#clients)). |
@@ -430,9 +430,17 @@ Snapshots: https://pkg.example.org/ppa/@@SNAPSHOTID@/
 
 apt 2.7 and later read it for `apt update --snapshot <id>` and a
 deb822 `Snapshot: <id>`, with nothing set on the client, where the
-Release has an `Origin` or a `Label` (set `origin` or `label`: apt 2.8
-reads the line only then): after one `apt update`, apt asks for
-`@<id>/` (`@20261101T000000Z/`) under that address. A change of the
+Release has an `Origin` or a `Label`: apt 2.8 ignores the line
+otherwise (`apt update --snapshot` then reads the current version, and
+`Snapshot: enable` fails with "Snapshots not supported"). A hosted
+repository made with `urls` therefore gets its name as `origin` unless
+one is given. One that has `urls` but neither `origin` nor `label`
+(made before, or emptied since) is warned of by `pkgpod repo show`
+(the API's `warnings`) and `pkgpod doctor`; it is not given an origin
+on its own, as apt may refuse a Release whose `Origin` changed until
+told to take it (`apt-get update --allow-releaseinfo-change-origin`,
+once per client). After one `apt update`, apt asks for `@<id>/`
+(`@20261101T000000Z/`) under that address. A change of the
 addresses publishes the repository again with the new first one. One
 without an address (served at `/<name>/` of every listener) has no
 such line, as apt takes only an absolute address there.

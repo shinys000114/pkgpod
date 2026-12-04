@@ -489,6 +489,16 @@ fn repo_json(app: &App, r: &RepoInfo, c: &Caller) -> Value {
     if r.format == "deb" && r.kind == Kind::Hosted {
         v["hidden"]["deps_from"] = json!(h.deps_from);
     }
+    // What clients will not do as its settings would have them.
+    let warnings: Vec<String> = match r.format.as_str() {
+        "deb" => pkgpod_deb::format::snapshots_ignored(r.kind, &r.name, &r.settings)
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !warnings.is_empty() {
+        v["warnings"] = json!(warnings);
+    }
     v
 }
 
@@ -898,7 +908,7 @@ fn hosted() -> String {
 pub(crate) async fn repo_create(
     State(app): St,
     Who(c): Who,
-    Json(req): Json<CreateReq>,
+    Json(mut req): Json<CreateReq>,
 ) -> Result<(StatusCode, Json<Value>)> {
     app.require_admin(&c)?;
     blocking(&app, move |app| {
@@ -923,6 +933,13 @@ pub(crate) async fn repo_create(
             {
                 let (next, _) = app.engine.read_settings(&req.format, kind, &req.settings)?;
                 check_deps_from(app, &c, &[], &next)?;
+                // Its name as origin where it has urls and was given
+                // none: apt reads the Snapshots line only then.
+                if let Some(o) = pkgpod_deb::format::origin_at_create(kind, &req.name, &next)
+                    && let Some(m) = req.settings.as_object_mut()
+                {
+                    m.insert("origin".into(), json!(o));
+                }
             }
             if req.kind == "proxy" {
                 // Its upstream as the engine will keep it: parsed for

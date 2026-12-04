@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pkgpod_deb::testutil::{build_deb, have};
+use serde_json::Value;
 
 use crate::common::*;
 use crate::formats::{main_key, outcome, put_as, repo, succeeded, token, user};
@@ -695,9 +696,10 @@ fn deb_snapshot_hours(s: &Server, repo: &str) -> i64 {
     start
 }
 
-/// `apt update --snapshot <time>` with nothing set on the client: apt
-/// reads the Snapshots line of the Release an update brought (apt 2.8
-/// reads it where the Release has an Origin or a Label), asks for
+/// `apt update --snapshot <time>` with nothing set on the client nor an
+/// origin given: apt reads the Snapshots line of the Release an update
+/// brought (apt 2.8 reads it where the Release has an Origin or a Label,
+/// and the repository, made with urls, has its name as origin), asks for
 /// `@<time>/` under the address, is sent to the number of the version
 /// current then, and takes it (signed now, without an end of
 /// validity), its by-hash indexes and its packages; the time a version
@@ -710,7 +712,8 @@ fn deb_snapshot_time_with_apt_and_no_client_setting() {
     let s = Server::start();
     main_key(&s);
     let base = s.url("/team/ppa/");
-    let spec = format!("ppa -s urls={base} -s origin=acme -s visibility=public -s valid_days=1");
+    // No origin given: made with urls, it gets its name as one.
+    let spec = format!("ppa -s urls={base} -s visibility=public -s valid_days=1");
     repo(&s, &spec);
     dist(&s, "ppa", "noble");
     let debs = s.dir.path().join("debs");
@@ -765,6 +768,7 @@ fn deb_snapshot_time_with_apt_and_no_client_setting() {
     // The current address is as published.
     let (_, rel) = get(&format!("{base}dists/noble/Release"), None);
     assert!(rel.contains("\nValid-Until: "), "{rel}");
+    assert!(rel.starts_with("Origin: ppa\n"), "{rel}");
     let (_, rel) = get(&format!("{base}@{one}/dists/noble/Release"), None);
     assert!(!rel.contains("Valid-Until"), "{rel}");
 }
@@ -1358,4 +1362,54 @@ fn deb_deps_from_unread_is_neither_named_nor_read() {
         page.contains("; 1 deps_from repository not shown"),
         "{page}"
     );
+}
+
+/// A hosted deb repository made with urls gets its name as origin unless
+/// one is given, so apt reads its Snapshots line; one made without urls
+/// gets none. One with urls whose origin and label are both empty is
+/// warned of by `repo show` (and the API's `warnings`) and the doctor;
+/// an origin or a label set again ends the warning.
+#[test]
+fn deb_snapshot_origin_at_create_and_its_warning() {
+    let s = Server::start();
+    for spec in [
+        format!("a -s urls={}", s.url("/a/")),
+        format!("b -s urls={} -s origin=acme", s.url("/b/")),
+        "c".to_string(),
+    ] {
+        repo(&s, &spec);
+    }
+    let shown = |name: &str| s.json(&["repo", "show", name]);
+    let origin = |name: &str| shown(name)["settings"]["origin"].clone();
+    assert_eq!(origin("a"), "a");
+    assert_eq!(origin("b"), "acme");
+    assert_eq!(origin("c"), "");
+    for name in ["a", "b", "c"] {
+        assert_eq!(shown(name)["warnings"], Value::Null, "{name}");
+    }
+    s.cli(&["repo", "set", "a", "origin="]).unwrap();
+    let said = "a has urls but neither origin nor label: apt ignores the Snapshots: field";
+    let w = shown("a")["warnings"].to_string();
+    assert!(w.contains(said), "{w}");
+    let out = s.cli(&["repo", "show", "a"]).unwrap();
+    assert!(out.contains(&format!("warning: {said}")), "{out}");
+    let pw = admin_password(&s);
+    let admin = As::User("admin", &pw);
+    let (st, doctor, _) = call(
+        &s,
+        reqwest::Method::GET,
+        "/api/v1/doctor",
+        admin,
+        Value::Null,
+    );
+    assert_eq!(st, 200, "{doctor}");
+    let items = doctor["items"].as_array().unwrap();
+    let warned: Vec<&Value> = items.iter().filter(|i| i["id"] == "snapshots").collect();
+    assert_eq!(warned.len(), 1, "{doctor}");
+    assert_eq!(
+        (&warned[0]["of"], &warned[0]["level"]),
+        (&"a".into(), &"warn".into())
+    );
+    s.cli(&["repo", "set", "a", "label=Acme"]).unwrap();
+    assert_eq!(shown("a")["warnings"], Value::Null);
 }

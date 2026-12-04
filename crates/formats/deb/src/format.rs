@@ -1719,6 +1719,38 @@ fn publish(cx: &PublishCx) -> Result<Option<Digest>> {
     Ok(Some(view.finish()?))
 }
 
+/// The origin a hosted repository made now named `name` with
+/// `settings` (as read) is given: its name, where it has an address
+/// (`urls`, so its Release files have a `Snapshots:` field) and no
+/// origin was given. apt 2.8 reads that field only where the Release
+/// has an Origin or a Label. Never set on a repository there already
+/// (apt may refuse a Release whose Origin changed, until told to take
+/// it): [`snapshots_ignored`] warns of those.
+pub fn origin_at_create(kind: Kind, name: &str, settings: &Value) -> Option<String> {
+    (kind == Kind::Hosted
+        && !str_list(settings, "urls").is_empty()
+        && str_of(settings, "origin").trim().is_empty())
+    .then(|| name.to_string())
+}
+
+/// Why apt ignores the `Snapshots:` field of hosted repository `name`'s
+/// Release files (`settings` as stored): it has an address but neither
+/// an origin nor a label (a dist's own is not looked at). None where
+/// apt reads it, or it has none.
+pub fn snapshots_ignored(kind: Kind, name: &str, settings: &Value) -> Option<String> {
+    let unnamed = ["origin", "label"]
+        .iter()
+        .all(|k| str_of(settings, k).trim().is_empty());
+    (kind == Kind::Hosted && unnamed && !str_list(settings, "urls").is_empty()).then(|| {
+        format!(
+            "{name} has urls but neither origin nor label: apt ignores the Snapshots: field \
+             of its Release files (apt update --snapshot reads the current version); set one \
+             (pkgpod repo set {name} origin={name}): clients that read it before may need \
+             apt-get update --allow-releaseinfo-change-origin once"
+        )
+    })
+}
+
 /// The `Snapshots:` field of a repository's Release files: its first
 /// address (`urls`), where `@<time>/` serves the version that was
 /// current then, with `@SNAPSHOTID@` for apt to fill in. None without
@@ -1918,6 +1950,43 @@ fn generate_dist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hosted repository made with urls and no origin gets its name
+    /// as origin, so apt reads its Snapshots line; one with an origin
+    /// given keeps it, one without urls or a mirror gets none. One
+    /// stored with urls but neither origin nor label is warned of.
+    #[test]
+    fn snapshot_origin_at_create_and_warning() {
+        let urls = json!({"urls": ["https://pkg.example.org/ppa/"]});
+        assert_eq!(
+            origin_at_create(Kind::Hosted, "ppa", &urls).as_deref(),
+            Some("ppa")
+        );
+        let given = json!({"urls": ["https://a.example/"], "origin": "acme"});
+        assert_eq!(origin_at_create(Kind::Hosted, "ppa", &given), None);
+        let blank = json!({"urls": ["https://a.example/"], "origin": " "});
+        assert_eq!(
+            origin_at_create(Kind::Hosted, "ppa", &blank).as_deref(),
+            Some("ppa")
+        );
+        let labelled = json!({"urls": ["https://a.example/"], "label": "Acme"});
+        assert_eq!(
+            origin_at_create(Kind::Hosted, "ppa", &labelled).as_deref(),
+            Some("ppa")
+        );
+        assert_eq!(origin_at_create(Kind::Hosted, "ppa", &json!({})), None);
+        assert_eq!(origin_at_create(Kind::Mirror, "ppa", &urls), None);
+        let said = snapshots_ignored(Kind::Hosted, "ppa", &urls).unwrap();
+        assert!(said.contains("apt ignores the Snapshots: field"), "{said}");
+        for named in [&given, &labelled, &json!({}), &json!({"origin": "a"})] {
+            assert_eq!(
+                snapshots_ignored(Kind::Hosted, "ppa", named),
+                None,
+                "{named}"
+            );
+        }
+        assert_eq!(snapshots_ignored(Kind::Mirror, "ppa", &urls), None);
+    }
 
     /// A mirror's source is read as its address is: an http(s) one or
     /// a directory on the server is followed through the dists' Release

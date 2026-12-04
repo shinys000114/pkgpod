@@ -98,7 +98,9 @@ Formats:
   <first address>@@SNAPSHOTID@/` in its Release files, published again
   when its addresses change, for `apt update --snapshot` and deb822
   `Snapshot:` without a client setting (apt 2.8 reads it where the
-  Release has an Origin or a Label). At a snapshot address (a label's,
+  Release has an Origin or a Label: one made with urls gets its name
+  as origin unless given one, and `repo show` and the doctor warn of
+  one with urls but neither). At a snapshot address (a label's,
   a number's, a time's) a version's dist Release files are served
   without `Valid-Until` and signed by the repository's key as it is
   now (both keys during a rotation), and `key.asc` there is that key,

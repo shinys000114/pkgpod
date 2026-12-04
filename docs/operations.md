@@ -1882,6 +1882,9 @@ checks:
   --replace`); an algorithm only by another key ([`pkgpod key
   rotate`](#signing-keys)). A mirror's keyring is the upstream's key:
   put its current one in;
+- each hosted deb repository with `urls` but neither `origin` nor
+  `label`: a warning, as apt ignores the `Snapshots:` line of its
+  Release files (see [deb](usage/deb.md#clients));
 - the last garbage collection, scrub and audit check: a failure when
   the last one failed or left problems (the scrub's: how many), a
   warning when the last went more than three days ago;

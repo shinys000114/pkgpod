@@ -9,7 +9,8 @@
 //!   directory (its owner and modes), the database (it opens, its schema
 //!   is this build's, `quick_check`), the storages' marks, the disks,
 //!   the signing keys and their expiry, what apt's signature policy
-//!   refuses of them and of every mirror's keyring, the TLS files, the
+//!   refuses of them and of every mirror's keyring, the hosted deb
+//!   repositories whose Snapshots line apt ignores, the TLS files, the
 //!   listeners' addresses (free, when the server is stopped), the limit
 //!   of open files, the admin-password file, the kernel's clock, the last
 //!   collections and checks, and the settings. It only reads, and opens
@@ -788,6 +789,50 @@ fn keyrings(db: &Db, now: i64) -> Vec<Item> {
     out
 }
 
+/// Every hosted deb repository whose Release files have a `Snapshots:`
+/// field apt ignores: it has urls but neither an origin nor a label
+/// ([`pkgpod_deb::format::snapshots_ignored`]). Warnings only; read from
+/// the database, the server running or not.
+fn snapshots(db: &Db) -> Vec<Item> {
+    let rows: rusqlite::Result<Vec<(String, String)>> = db.read(|c| {
+        let mut st = c.prepare(
+            "SELECT name, settings FROM repos WHERE kind = 'hosted' AND format = 'deb' ORDER BY name",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    });
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => {
+            return vec![Item::fail(
+                "snapshots",
+                format!("the deb repositories do not read: {e}"),
+                "pkgpod admin check",
+            )];
+        }
+    };
+    let mut out = Vec::new();
+    for (name, settings) in &rows {
+        let settings: Value = serde_json::from_str(settings).unwrap_or_default();
+        if pkgpod_deb::format::snapshots_ignored(Kind::Hosted, name, &settings).is_some() {
+            let said = "urls but neither origin nor label: apt ignores the Snapshots: field of its Release files";
+            let fix = format!(
+                "pkgpod repo set {name} origin={name} (clients that read it before may need apt-get update --allow-releaseinfo-change-origin once)"
+            );
+            out.push(Item::warn("snapshots", said, fix).of(name));
+        }
+    }
+    if out.is_empty() {
+        out.push(Item::ok(
+            "snapshots",
+            format!(
+                "{} hosted deb repositor(ies), none whose Snapshots line apt ignores",
+                rows.len()
+            ),
+        ));
+    }
+    out
+}
+
 /// The TLS files of the management listener (the configuration's) and
 /// of each serving listener: they load as a certificate and its key,
 /// the key closed to others. Their expiry is not read.
@@ -1080,6 +1125,7 @@ pub fn offline(path: &Path) -> Vec<Item> {
     let now = pkgpod_base::now();
     out.extend(keys(&k, now));
     out.extend(keyrings(&db, now));
+    out.extend(snapshots(&db));
     out.extend(last_runs(&db, now));
     out.extend(stored_settings(&db));
     out
@@ -1296,6 +1342,7 @@ fn here(app: &App) -> Vec<Item> {
     }
     out.extend(keys(&app.keys, now));
     out.extend(keyrings(&app.db, now));
+    out.extend(snapshots(&app.db));
     out.extend(last_runs(&app.db, now));
     out.extend(long_jobs(app, now));
     out.push(hooks(app));
@@ -1711,6 +1758,47 @@ mod tests {
             "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{}\n-----END PGP PUBLIC KEY BLOCK-----\n",
             lines.join("\n")
         )
+    }
+
+    /// A hosted deb repository with urls but neither origin nor label is
+    /// warned of (apt ignores its Snapshots line), with the fix; one
+    /// with either, or without urls, is not.
+    #[test]
+    fn doctor_warns_of_a_snapshot_line_apt_ignores() {
+        let (_d, app, _cfg) = data();
+        for (name, settings) in [
+            ("bare", json!({"urls": "https://pkg.example.org/bare/"})),
+            (
+                "named",
+                json!({"urls": "https://pkg.example.org/named/", "origin": "acme"}),
+            ),
+            (
+                "labelled",
+                json!({"urls": "https://pkg.example.org/l/", "label": "Acme"}),
+            ),
+            ("local", json!({})),
+        ] {
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: "deb".into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings,
+            };
+            app.engine.create_repo(n, "test").unwrap();
+        }
+        let items = snapshots(&app.db);
+        assert_eq!(items.len(), 1, "{items:#?}");
+        let w = find(&items, "snapshots", "bare");
+        assert_eq!(w.level, Level::Warn);
+        assert!(w.said.contains("apt ignores the Snapshots: field"), "{w:?}");
+        let fix = w.remedy.as_deref().unwrap();
+        assert!(fix.starts_with("pkgpod repo set bare origin=bare"), "{fix}");
+        app.engine
+            .update_settings("bare", &json!({"label": "Acme"}))
+            .unwrap();
+        let items = snapshots(&app.db);
+        assert_eq!(find(&items, "snapshots", "").level, Level::Ok, "{items:#?}");
     }
 
     /// A mirror's keyring whose key's self-signature is made with SHA-1

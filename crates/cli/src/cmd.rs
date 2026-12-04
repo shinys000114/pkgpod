@@ -3039,6 +3039,7 @@ fn repo(x: &Ctx, cmd: RepoCmd) -> Result<(), CliError> {
                         println!("  {k} = {val}");
                     }
                 }
+                show_warnings(v);
             });
         }
         RepoCmd::Create {
