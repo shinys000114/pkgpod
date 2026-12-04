@@ -513,7 +513,7 @@ fn index(sha: &str, read: impl FnOnce() -> std::result::Result<String, String>) 
 const MAX_UNPACKED: u64 = 512 << 20;
 
 /// `bytes`, uncompressed as its name says, [`MAX_UNPACKED`] at most.
-fn unpack(name: &str, bytes: Vec<u8>) -> std::result::Result<String, String> {
+pub(crate) fn unpack(name: &str, bytes: Vec<u8>) -> std::result::Result<String, String> {
     unpack_at_most(name, bytes, MAX_UNPACKED)
 }
 

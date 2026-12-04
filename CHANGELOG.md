@@ -747,6 +747,8 @@ Operations:
   group pins such a mirror at a label (`members=isos@release-12`) as it
   pins a hosted member: it reads that sync, files and listings, from
   the store while the tree moves on, and the label stays while pinned.
+  `pkgpod diff --packages` compares a deb mirror's syncs by the
+  Packages and Sources each holds, of the components a change touched.
 - Jobs: syncs, imports and the server's republishes, one at a time per
   repository, each with a log (streamed live in the console, in
   backups); a job's id is never given again. Ended jobs older than

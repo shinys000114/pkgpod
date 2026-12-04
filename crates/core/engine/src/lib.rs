@@ -29,7 +29,7 @@ pub use engine::{
 };
 pub use engine::{Label, LabelKind, LabelSet};
 pub use format::{
-    CheckCx, Checked, Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload,
+    CheckCx, Checked, Cx, FormHints, Format, Indexed, Item, PublishCx, RepoInfo, Signer, Upload,
 };
 pub use gc::{GRACE, GcReport, MAX_GRACE};
 pub use group::{Leave, Left, Listed, Via, read_members};

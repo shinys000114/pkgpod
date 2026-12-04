@@ -133,6 +133,7 @@ default. Types are in `pkgpod_engine` (`Cx`, `Upload`, `PublishCx`,
 | `package_of(path, entry)` | its `catalog` row's name | The package a state-tree leaf is a file of, by its catalog name: what a write through a group to its deploy member is guarded by. A format whose catalog names a package by one of its files names it by the others too (maven's jar, which `mvn deploy` sends before the pom). |
 | `references(entry, store)` | none | Further blobs a blob entry names (OCI layers, a wheel's `.metadata`); garbage collection keeps them while the entry is kept, and promotion copies them. |
 | `check_copy(edit, paths)` | `Ok` | Checks a promotion or copy of `paths` into this tree; formats with rules across paths refuse here (deb: one content per pool file). |
+| `index_packages(objects, store, root, changed)` | `Ok(None)` | The packages a mirror's version lists in the indexes its tree holds (`Indexed`: place, name, version, arch, sha256), of those the paths `changed` touch: what `diff --packages` compares of a mirror's syncs, whose paths name no package `catalog` reads (deb: its dists' Packages and Sources). |
 
 A setting that holds an address is declared with `Field::address(name,
 use, help)` (or `Field::addresses` for a list), `use` being what it is

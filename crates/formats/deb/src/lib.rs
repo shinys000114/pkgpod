@@ -11,6 +11,7 @@ pub mod dsc;
 pub mod format;
 pub mod hash;
 pub mod index;
+pub mod mirror;
 pub mod pool;
 pub mod sign;
 pub mod source;

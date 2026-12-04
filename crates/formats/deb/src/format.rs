@@ -1523,6 +1523,18 @@ impl Format for Deb {
     fn check(&self, cx: &pkgpod_engine::CheckCx) -> Result<Option<pkgpod_engine::Checked>> {
         crate::deps::check(cx)
     }
+
+    /// A mirror's version's packages, of its dists' Packages and Sources
+    /// ([`crate::mirror::packages`]).
+    fn index_packages(
+        &self,
+        objects: &pkgpod_engine::Objects,
+        store: &pkgpod_base::store::Store,
+        root: &Digest,
+        changed: &[String],
+    ) -> Result<Option<Vec<pkgpod_engine::Indexed>>> {
+        crate::mirror::packages(objects, store, root, changed).map(Some)
+    }
 }
 
 /// One source package in a dist being published.

@@ -685,10 +685,15 @@ pkgpod label debian before-upgrade --note "the archive before the point release"
 echo 'deb [signed-by=/etc/apt/keyrings/debian.asc] https://pkg.example.org/debian/@before-upgrade/ bookworm main' | sudo tee /etc/apt/sources.list.d/debian-pinned.list
 ```
 
-Labels, `pkgpod diff` (by path; a mirror's versions keep no package
-lists of their own) and retention are a hosted repository's:
-`keep_versions` (default 0: the count keeps none beyond the current one
-and the labelled ones) and `keep_days` (default 30). A mirror's version
+Labels, `pkgpod diff` and retention are a hosted repository's. `pkgpod
+diff --packages` reads the Packages and Sources each version holds, of
+the components a change touched (the pool's files name no package by
+themselves): a package upgraded upstream is `changed`, one new `added`,
+one dropped `removed`, each at its dist's component and its own
+architecture (`stable/main all` for an architecture-independent one,
+listed in every architecture's index). Retention is `keep_versions`
+(default 0: the count keeps none beyond the current one and the
+labelled ones) and `keep_days` (default 30). A mirror's version
 takes no upload, rollback or hotfix: what it holds is the upstream's.
 
 The first version reads the whole tree and hashes each file once:

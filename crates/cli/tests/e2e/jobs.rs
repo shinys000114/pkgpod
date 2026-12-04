@@ -4097,3 +4097,92 @@ fn versioned_files_mirror_over_rsync_pinned_in_a_group() {
         "{toc}"
     );
 }
+
+/// A deb mirror's syncs compared by package (`pkgpod diff --packages`):
+/// read of the Packages each version holds (its pool files name no
+/// package the catalog reads), each package at its dist's component and
+/// its own architecture as a hosted repository's: one upgraded upstream
+/// changed, one new added, one dropped removed; the other way round the
+/// opposite; two versions alike, nothing.
+#[test]
+fn versioned_deb_mirror_diff_by_package() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    key(&s, "main");
+    public_deb(&s, "up", "name=stable components=main");
+    upload_deb(&s, "up", "hello", "1.0", "amd64", "");
+    upload_deb(&s, "up", "doc", "1.0", "all", "");
+    let (_, up_key) = get(&s.url("/up/key.asc"), None);
+    let keyring = format!("keyring={up_key}");
+    let spec = format!(
+        "mir deb mirror source={} dists=stable components=main versions=true",
+        s.url("/up/")
+    );
+    s.add_repo_with(&spec, &[&keyring]);
+    let out = s.pkgpod("sync mir --wait");
+    assert!(out.contains("; version 1"), "{out}");
+    upload_deb(&s, "up", "hello", "1.1", "amd64", "");
+    upload_deb(&s, "up", "libfoo", "1.0", "amd64", "");
+    s.pkgpod("op up remove packages=hello_1.0,doc_1.0 -y");
+    let out = s.pkgpod("sync mir --wait");
+    assert!(out.contains("; version 2"), "{out}");
+    let rows = |from: &str, to: &str| {
+        let v = s.json(&["diff", "mir", from, to, "--packages"]);
+        assert_eq!(
+            v["total_packages"].as_u64(),
+            v["packages"].as_array().map(|a| a.len() as u64),
+            "{v}"
+        );
+        v["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} {} {} {} {} {}",
+                    p["change"].as_str().unwrap(),
+                    p["place"].as_str().unwrap(),
+                    p["arch"].as_str().unwrap(),
+                    p["package"].as_str().unwrap(),
+                    p["old"],
+                    p["new"]
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows("1", "2"),
+        [
+            r#"removed stable/main all all doc ["1.0"] []"#,
+            r#"changed stable/main amd64 amd64 hello ["1.0"] ["1.1"]"#,
+            r#"added stable/main amd64 amd64 libfoo [] ["1.0"]"#,
+        ]
+    );
+    assert_eq!(
+        rows("2", "1"),
+        [
+            r#"added stable/main all all doc [] ["1.0"]"#,
+            r#"changed stable/main amd64 amd64 hello ["1.1"] ["1.0"]"#,
+            r#"removed stable/main amd64 amd64 libfoo ["1.0"] []"#,
+        ]
+    );
+    assert!(rows("2", "2").is_empty());
+    let table = s.cli(&["diff", "mir", "1", "--packages"]).unwrap();
+    let line = table.lines().find(|l| l.contains("hello")).unwrap();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(
+        words,
+        [
+            "changed",
+            "amd64",
+            "hello",
+            "1.0",
+            "1.1",
+            "stable/main",
+            "amd64"
+        ],
+        "{table}"
+    );
+}

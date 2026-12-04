@@ -866,7 +866,8 @@ versions by package: for each package and the place its clients pick
 it from (deb: a dist's component and architecture), the versions the
 first has and the second has not (OLD) and the other way round (NEW),
 `added`, `removed` or `changed` (the same version on both sides was
-rebuilt with other content). `pkgpod versions --graph` (`GET
+rebuilt with other content). A deb mirror's syncs are compared by the
+Packages and Sources each holds ([deb](deb.md#versions-of-a-mirror)). `pkgpod versions --graph` (`GET
 /api/v1/repos/<repo>/lineage`) draws the versions kept, each on the one
 it was made from (a hotfix beside the current line), the current one
 and the detached ones marked, each with the chain of where it came

@@ -2066,13 +2066,31 @@ impl Engine {
     /// ([`Format::cleanup_place`]: a deb dist's component and
     /// architecture), the versions version `a` has and `b` has not, and
     /// the other way round; a version of the same number with other
-    /// content (a rebuild) is on both sides. By place, then package.
+    /// content (a rebuild) is on both sides. By place, then package. A
+    /// mirror's versions (a sync's tree names no package the catalog
+    /// reads) by the indexes they hold, where its format reads them
+    /// ([`Format::index_packages`]: a deb mirror's Packages).
     pub fn package_diff(&self, name: &str, a: i64, b: i64) -> Result<Vec<PackageChange>> {
         let r = self.repo(name)?;
         let f = self.format(&r.format)?.clone();
         let changes = self.diff(name, a, b)?;
         type Side = BTreeMap<String, Option<Digest>>;
         let mut rows: BTreeMap<(String, String), (Option<String>, Side, Side)> = BTreeMap::new();
+        if r.kind == Kind::Mirror {
+            let changed: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
+            let store = r.store();
+            for (seq, new) in [(a, false), (b, true)] {
+                let root = self.version(name, seq)?.root;
+                let Some(pkgs) = f.index_packages(&self.objects, &store, &root, &changed)? else {
+                    break;
+                };
+                for p in pkgs {
+                    let row = rows.entry((p.place, p.name)).or_default();
+                    row.0 = row.0.take().or(p.arch);
+                    if new { &mut row.2 } else { &mut row.1 }.insert(p.version, p.sha256);
+                }
+            }
+        }
         for c in &changes {
             for (e, new) in [(&c.old, false), (&c.new, true)] {
                 let Some(e) = e else {

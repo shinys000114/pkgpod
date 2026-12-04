@@ -268,6 +268,23 @@ pub struct Item {
     pub extra: String,
 }
 
+/// A package a mirror's version lists in the indexes its tree holds
+/// ([`Format::index_packages`]): what a package diff of its versions
+/// compares, its tree's paths naming no package the catalog reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Indexed {
+    /// Where clients pick its versions from, as a hosted repository's
+    /// place is named ([`Format::cleanup_place`]).
+    pub place: String,
+    pub name: String,
+    pub version: String,
+    /// Of its file, where the index says one.
+    pub arch: Option<String>,
+    /// Its file's sha256, where the index gives one: a version of the
+    /// same number with another is a rebuild.
+    pub sha256: Option<Digest>,
+}
+
 /// An operation a format offers on its repositories.
 #[derive(Debug, Clone, Serialize)]
 pub struct OpSpec {
@@ -479,6 +496,23 @@ pub trait Format: Send + Sync {
     /// and may refuse it. `None`: the format checks nothing.
     fn check(&self, cx: &CheckCx) -> Result<Option<Checked>> {
         let _ = cx;
+        Ok(None)
+    }
+    /// The packages a mirror's version (the tree `root`, its blobs in
+    /// `store`) lists in the indexes it holds, where its paths name no
+    /// package [`Format::catalog`] reads (a deb mirror's dists'
+    /// Packages): those of the indexes `changed` touches (the paths a
+    /// diff of two versions found changed; each of the two is read so,
+    /// what neither changed left out alike). `None`: the format reads
+    /// no mirror's indexes.
+    fn index_packages(
+        &self,
+        objects: &Objects,
+        store: &Store,
+        root: &Digest,
+        changed: &[String],
+    ) -> Result<Option<Vec<Indexed>>> {
+        let _ = (objects, store, root, changed);
         Ok(None)
     }
 }
