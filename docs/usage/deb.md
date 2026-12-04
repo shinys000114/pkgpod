@@ -402,6 +402,11 @@ sudo apt update --snapshot 20261101T000000Z
 sudo apt install --snapshot 20261101T000000Z <package>
 ```
 
+How to use's Pin a snapshot gives these lines, and the `.sources` file
+with `Snapshot:`, for a time chosen there (the current version's at
+first), or the address of a label chosen; for a repository whose
+Release has no `Snapshots:` it gives the time's address below.
+
 A time's address, `@<YYYYMMDDTHHMMSSZ>/` or `@<YYYYMMDD>/` (the end of
 that day, UTC), is sent (302) to the number of the version that was
 current then, the rest of the path and the query kept

@@ -1940,7 +1940,7 @@ fn console_repo_use_and_package_pages_for_their_viewers() {
     for want in [
         "id=\"use-way-steps\" checked><label for=\"use-way-steps\">Step by step</label>",
         "<label for=\"use-way-deb822\">deb822</label>",
-        "<label for=\"use-way-pin\">Pin a label</label>",
+        "<label for=\"use-way-pin\">Pin a snapshot</label>",
         "<label for=\"use-way-publish\">Publish</label>",
         "@stable/ noble main",
         "Signing key</span> <b>main</b>",
@@ -2139,4 +2139,59 @@ fn console_versions_hotfix_is_not_current_and_hides_unread_sources() {
     // Its own address keeps the version shown.
     let page = rd.text("/r/acme?tab=versions&v=4");
     assert!(page.contains("hx-get=\"/r/acme/versions?v=4\""), "{page}");
+}
+
+/// How to use's Pin a snapshot (hosted deb): the current version's time
+/// at first, with `apt --snapshot` and a deb822 `Snapshot:` where the
+/// Release names the snapshots; a time or a label chosen there; what is
+/// neither said so; without an address of its own, the time's address.
+#[test]
+fn console_use_pin_a_snapshot_by_time_or_label() {
+    let s = Server::start();
+    s.add_repo("web deb sign=false origin=Acme urls=http://pkg.example.invalid/web/");
+    s.pkgpod("op web dist-set name=noble -y");
+    s.pkgpod("label web prod");
+    s.add_repo("bsp deb sign=false");
+    s.pkgpod("op bsp dist-set name=noble -y");
+    let adm = Console::admin(&s, "adm");
+    let used = adm.text("/r/web/use");
+    for want in [
+        "id=\"use-way-steps\" checked>",
+        "<label for=\"use-way-pin\">Pin a snapshot</label>",
+        "<input id=\"pin-at\" name=\"at\" value=\"20",
+        "<option value=\"prod\">",
+        "sudo apt update --snapshot 20",
+        "Snapshot: 20",
+        "http://pkg.example.invalid/web/@prod/ noble main",
+    ] {
+        assert!(used.contains(want), "{want}: {used}");
+    }
+    let t = "20261101T000000Z";
+    let used = adm.text(&format!("/r/web/use?at={t}&dist=noble"));
+    for want in [
+        "id=\"use-way-pin\" checked>",
+        "sudo apt update --snapshot 20261101T000000Z",
+        "sudo apt install --snapshot 20261101T000000Z &#60;package&#62;",
+        "Suites: noble\nComponents: main\nSnapshot: 20261101T000000Z\n",
+    ] {
+        assert!(used.contains(want), "{want}: {used}");
+    }
+    let used = adm.text("/r/web/use?at=prod");
+    assert!(
+        used.contains("URIs: http://pkg.example.invalid/web/@prod/\n")
+            && !used.contains("--snapshot"),
+        "{used}"
+    );
+    let used = adm.text("/r/web/use?at=nothing");
+    assert!(
+        used.contains(
+            "nothing is neither a time (YYYYMMDDTHHMMSSZ or YYYYMMDD, UTC) nor a label of web"
+        ),
+        "{used}"
+    );
+    let used = adm.text(&format!("/r/bsp/use?at={t}"));
+    assert!(
+        used.contains("/bsp/@20261101T000000Z/ noble main") && !used.contains("--snapshot"),
+        "{used}"
+    );
 }

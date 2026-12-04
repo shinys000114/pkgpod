@@ -54,6 +54,13 @@ pub(crate) struct UsePart {
     pub(crate) repo: String,
     /// The place shown (kept when a token is made).
     pub(crate) place: String,
+    /// The way shown first.
+    pub(crate) way: &'static str,
+    /// What Pin a snapshot pins to (a time or a label; empty: no such
+    /// way), the labels to choose from, and why what was asked is not.
+    pub(crate) pin_at: String,
+    pub(crate) pin_labels: Vec<String>,
+    pub(crate) pin_note: String,
     /// The viewer may upload here (a token for it may write).
     pub(crate) can_write: bool,
     /// Set when the commands carry a token just made.

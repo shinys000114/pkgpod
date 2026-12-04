@@ -122,7 +122,12 @@ pub(crate) fn root_page(
     } else {
         String::new()
     };
-    let lines = reader_lines(app, &Caller::anonymous(), r, &urls, host, &place);
+    let mut lines = reader_lines(app, &Caller::anonymous(), r, &urls, host, &place);
+    // Pin a snapshot: to the version current now, by its time.
+    if let Some(pin) = default_pin(app, r).filter(|_| r.format == "deb") {
+        let snapshot = snapshot_lines(app, r, &urls, host, &place, &pin);
+        lines = with_snapshot(lines, snapshot, &pin);
+    }
     let (ways, aside) = methods(&r.format, lines);
     let signable = matches!(r.format.as_str(), "deb" | "rpm" | "arch");
     let signed = if signable && r.settings.get("sign").and_then(Value::as_bool) != Some(false) {
@@ -143,6 +148,18 @@ pub(crate) fn root_page(
         };
         tech.push(("Origin".to_string(), or_none("origin")));
         tech.push(("Label".to_string(), or_none("label")));
+        // Where its Release files say its snapshots are: its first
+        // address as stored (the deb format's own rule).
+        tech.push((
+            "Snapshots".to_string(),
+            match r.setting_list("urls").first() {
+                Some(u) => format!(
+                    "{u}{}@@SNAPSHOTID@/ (every version kept is served at @<number>/, a label's at @<label>/, the version current at a time at @<YYYYMMDDTHHMMSSZ>/)",
+                    if u.ends_with('/') { "" } else { "/" }
+                ),
+                None => "none: it has no address of its own (every version kept is still served under this one at @<number>/, @<label>/ and @<YYYYMMDDTHHMMSSZ>/)".to_string(),
+            },
+        ));
         let days = r
             .settings
             .get("valid_days")
@@ -377,6 +394,56 @@ mod tests {
             assert!(!html.contains(not), "{not}: {html}");
         }
         assert!(page_of(&app, &r, "/hello/@stable/", "").is_none());
+    }
+
+    /// A deb repository's root page says where its Release files name
+    /// its snapshots (its first address as stored, whatever this host
+    /// is), or that it has no address of its own; Pin a snapshot pins
+    /// to the current version's time.
+    #[test]
+    fn console_public_root_page_snapshots_line() {
+        let (_d, app) = app();
+        let r = hosted(
+            &app,
+            "ppa",
+            "deb",
+            json!({"visibility": "public", "sign": false, "origin": "Acme",
+                   "urls": "https://b.example.org/ppa, https://pkg.example.org/ppa/"}),
+        );
+        let p = page_of(&app, &r, "/ppa/", "").unwrap();
+        let snap = |p: &RootPage| {
+            p.tech
+                .iter()
+                .find(|(k, _)| k == "Snapshots")
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert!(
+            snap(&p).starts_with("https://b.example.org/ppa/@@SNAPSHOTID@/ ("),
+            "{}",
+            snap(&p)
+        );
+        let html = root_html(&p, "", "", "", "");
+        let stamp = time_stamp(app.engine.current(&r).unwrap().unwrap().created);
+        for want in [
+            "<label for=\"way-pin\">Pin a snapshot</label>",
+            &format!("sudo apt update --snapshot {stamp}"),
+            "<dt>Snapshots</dt><dd>https://b.example.org/ppa/@@SNAPSHOTID@/",
+        ] {
+            assert!(html.contains(want), "{want}: {html}");
+        }
+        let r = hosted(
+            &app,
+            "bsp",
+            "deb",
+            json!({"visibility": "public", "sign": false}),
+        );
+        let p = page_of(&app, &r, "/bsp/", "").unwrap();
+        assert!(snap(&p).starts_with("none: "), "{}", snap(&p));
+        let stamp = time_stamp(app.engine.current(&r).unwrap().unwrap().created);
+        let html = root_html(&p, "", "", "", "");
+        assert!(html.contains(&format!("/bsp/@{stamp}/ ")), "{html}");
+        assert!(!html.contains("--snapshot"), "{html}");
     }
 
     /// A private repository's page is shown only to who reads it (the

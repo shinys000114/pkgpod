@@ -15,9 +15,18 @@
   {% if dists.len() > 1 %}<div class="card-body dist-switch"><span class="muted small">For the {{ noun }}</span>{% for (d, on) in dists %} <button type="button" class="link{% if on %} on{% endif %}" hx-get="/r/{{ repo }}/use?dist={{ d|urlencode }}" hx-target="#tab"{% if on %} aria-pressed="true"{% endif %}>{{ d }}</button>{% endfor %}</div>{% endif %}
   <div class="card-body use">
   <div class="ways{% if ways.len() == 1 %} one{% endif %}"{% if ways.len() > 1 %} role="radiogroup" aria-label="How"{% endif %}>
-    {% if ways.len() > 1 %}{% for w in ways %}<input type="radio" name="way" id="use-way-{{ w.id }}"{% if loop.first %} checked{% endif %}><label for="use-way-{{ w.id }}">{{ w.label }}</label>{% endfor %}{% endif %}
+    {% if ways.len() > 1 %}{% for w in ways %}<input type="radio" name="way" id="use-way-{{ w.id }}"{% if w.id == way %} checked{% endif %}><label for="use-way-{{ w.id }}">{{ w.label }}</label>{% endfor %}{% endif %}
     {% for w in ways %}<div class="way">
       {% if !w.lead.is_empty() %}<p class="muted">{{ w.lead }}</p>{% endif %}
+      {% if w.id == "pin" && !pin_at.is_empty() %}<form class="inline pin-at" hx-get="/r/{{ repo }}/use" hx-target="#tab">
+        <input type="hidden" name="dist" value="{{ place }}">
+        <label class="muted small" for="pin-at">Pinned to</label>
+        <input id="pin-at" name="at" value="{{ pin_at }}" size="20" list="pin-labels" placeholder="YYYYMMDDTHHMMSSZ or a label" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <datalist id="pin-labels">{% for l in pin_labels %}<option value="{{ l }}">{% endfor %}</datalist>
+        <button type="submit">Show</button>
+        <span class="muted small">a time (UTC) or a label</span>
+      </form>
+      {% if !pin_note.is_empty() %}<p class="error">{{ pin_note }}</p>{% endif %}{% endif %}
       {% for u in w.steps %}<div class="use-step">
         <p class="use-label">{{ u.label }}</p>
         <div class="code"><pre class="log">{{ u.text }}</pre><button class="copy" type="button" aria-label="Copy">Copy</button></div>

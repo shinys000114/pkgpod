@@ -157,6 +157,43 @@ pub(crate) fn usage_places(app: &App, r: &pkgpod_engine::RepoInfo) -> Vec<String
     }
 }
 
+/// The state tree of a repository's current version (empty for none).
+fn current_root(app: &App, r: &pkgpod_engine::RepoInfo) -> pkgpod_base::Digest {
+    app.engine
+        .current(r)
+        .ok()
+        .flatten()
+        .map(|v| v.root)
+        .unwrap_or_else(pkgpod_engine::tree::empty)
+}
+
+/// A deb repository's dists, the one its usage is shown for (`want`,
+/// else the default; `<dist>` for none) and that one's components.
+fn deb_dists(app: &App, r: &pkgpod_engine::RepoInfo, want: &str) -> (Vec<String>, String, String) {
+    let root = current_root(app, r);
+    let dists: Vec<String> = app
+        .engine
+        .objects()
+        .dir(&root, "dists")
+        .ok()
+        .flatten()
+        .map(|t| t.keys().cloned().collect())
+        .unwrap_or_default();
+    let dist = if dists.iter().any(|d| d == want) {
+        want.to_string()
+    } else {
+        Some(deb_default_dist(app, r, &dists))
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "<dist>".into())
+    };
+    let mut e = pkgpod_engine::Edit::new(app.engine.objects(), root);
+    let comps = pkgpod_deb::format::dists(&mut e)
+        .ok()
+        .and_then(|d| d.get(&dist).map(|d| d.components.join(" ")))
+        .unwrap_or_else(|| "main".into());
+    (dists, dist, comps)
+}
+
 /// How clients use a repository; `want`: the dist to show it for (deb).
 pub(crate) fn usage(
     app: &App,
@@ -1114,34 +1151,8 @@ pub(crate) fn usage(
         return out;
     }
     if r.format == "deb" {
-        let dists: Vec<String> = app
-            .engine
-            .current(r)
-            .ok()
-            .flatten()
-            .and_then(|v| app.engine.objects().dir(&v.root, "dists").ok().flatten())
-            .map(|t| t.keys().cloned().collect())
-            .unwrap_or_default();
-        let dist = if dists.iter().any(|d| d == want) {
-            want.to_string()
-        } else {
-            Some(deb_default_dist(app, r, &dists))
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| "<dist>".into())
-        };
-        let mut e = pkgpod_engine::Edit::new(
-            app.engine.objects(),
-            app.engine
-                .current(r)
-                .ok()
-                .flatten()
-                .map(|v| v.root)
-                .unwrap_or_else(pkgpod_engine::tree::empty),
-        );
-        let comps = pkgpod_deb::format::dists(&mut e)
-            .ok()
-            .and_then(|d| d.get(&dist).map(|d| d.components.join(" ")))
-            .unwrap_or_else(|| "main".into());
+        let (dists, dist, comps) = deb_dists(app, r, want);
+        let mut e = pkgpod_engine::Edit::new(app.engine.objects(), current_root(app, r));
         let key = format!("/etc/apt/keyrings/{}.asc", r.name);
         if r.setting_bool("sign") {
             out.push(UseLine {
@@ -1237,10 +1248,152 @@ pub(crate) fn usage(
     out
 }
 
+/// What How to use's Pin a snapshot pins a hosted deb repository's
+/// clients to: the version current at a time (`YYYYMMDDTHHMMSSZ`), or
+/// a label's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Pin {
+    Time(String),
+    Label(String),
+}
+
+impl Pin {
+    /// What the chooser shows of it.
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Pin::Time(t) | Pin::Label(t) => t,
+        }
+    }
+}
+
+/// Pin `at` of repository `r`: a time address that names a real time
+/// (UTC, `YYYYMMDDTHHMMSSZ` or `YYYYMMDD`), else one of its labels; none
+/// for anything else.
+pub(crate) fn pin_of(app: &App, r: &pkgpod_engine::RepoInfo, at: &str) -> Option<Pin> {
+    let at = at.trim();
+    if pkgpod_engine::time_address(at).is_some() {
+        return Some(Pin::Time(at.to_string()));
+    }
+    let labels = app.engine.labels(&r.name).ok()?;
+    labels
+        .iter()
+        .any(|l| l.name == at)
+        .then(|| Pin::Label(at.to_string()))
+}
+
+/// The pin shown first: the time of the current version, which a
+/// machine pinned there keeps getting; none without a version.
+pub(crate) fn default_pin(app: &App, r: &pkgpod_engine::RepoInfo) -> Option<Pin> {
+    let v = app.engine.current(r).ok().flatten()?;
+    Some(Pin::Time(time_stamp(v.created)))
+}
+
+/// How to use's lines that pin hosted deb repository `r`'s clients
+/// (at its address from `urls` on `host`, its dist `want`) to `pin`:
+/// a time with `apt --snapshot` and a deb822 `Snapshot:` where its
+/// Release files say where its snapshots are (`Snapshots:`, which it
+/// has with an address of its own, and apt 2.8 reads only with an
+/// `Origin` or a `Label`), else at the time's address (`@<time>/`, sent
+/// to the version current then); a label at its address. Labelled
+/// `Pinned to ...`: the Pin a snapshot way's.
+pub(crate) fn snapshot_lines(
+    app: &App,
+    r: &pkgpod_engine::RepoInfo,
+    urls: &[String],
+    host: &str,
+    want: &str,
+    pin: &Pin,
+) -> Vec<UseLine> {
+    if r.format != "deb" || r.kind != Kind::Hosted {
+        return Vec::new();
+    }
+    let base = base_url(app, r, urls, host);
+    let (_, dist, comps) = deb_dists(app, r, want);
+    let mut e = pkgpod_engine::Edit::new(app.engine.objects(), current_root(app, r));
+    let has_src = pkgpod_deb::source::dirs(&mut e)
+        .map(|v| v.iter().any(|(_, d, _, _)| *d == dist))
+        .unwrap_or(false);
+    let key = format!("/etc/apt/keyrings/{}.asc", r.name);
+    let signed = r.setting_bool("sign");
+    let (opt, trust) = if signed {
+        (format!(" [signed-by={key}]"), format!("Signed-By: {key}"))
+    } else {
+        (" [trusted=yes]".to_string(), "Trusted: yes".to_string())
+    };
+    let sources = |uri: &str, snapshot: &str| {
+        format!(
+            "sudo tee /etc/apt/sources.list.d/{}.sources <<'EOF'\nTypes: deb{}\nURIs: {uri}\nSuites: {dist}\nComponents: {comps}\n{snapshot}{trust}\nEOF",
+            r.name,
+            if has_src { " deb-src" } else { "" },
+        )
+    };
+    let line = |label: String, text: String| UseLine { label, text };
+    match pin {
+        Pin::Time(t) => {
+            let named = !r.setting_str("origin").is_empty() || !r.setting_str("label").is_empty();
+            if !urls.is_empty() && named {
+                vec![
+                    line(
+                        "Pinned to a time (apt 2.7 or later): the version current then".into(),
+                        format!(
+                            "sudo apt update --snapshot {t}\nsudo apt install --snapshot {t} <package>"
+                        ),
+                    ),
+                    line(
+                        "Pinned to a time for good, in the .sources file".into(),
+                        sources(&base, &format!("Snapshot: {t}\n")),
+                    ),
+                ]
+            } else {
+                vec![
+                    line(
+                        "Pinned to a time: the version current then, at its time's address".into(),
+                        format!("deb{opt} {base}@{t}/ {dist} {comps}"),
+                    ),
+                    line(
+                        "Pinned to a time, in the .sources file".into(),
+                        sources(&format!("{base}@{t}/"), ""),
+                    ),
+                ]
+            }
+        }
+        Pin::Label(l) => vec![
+            line(
+                format!("Pinned to the label {l}"),
+                format!("deb{opt} {base}@{l}/ {dist} {comps}"),
+            ),
+            line(
+                format!("Pinned to the label {l}, in the .sources file"),
+                sources(&format!("{base}@{l}/"), ""),
+            ),
+        ],
+    }
+}
+
+/// `lines` with `snapshot` (pinned to a time or a label) put among
+/// them: a label's in place of the label line `lines` has, a time's
+/// before it.
+pub(crate) fn with_snapshot(
+    mut lines: Vec<UseLine>,
+    snapshot: Vec<UseLine>,
+    pin: &Pin,
+) -> Vec<UseLine> {
+    let labelled = |l: &UseLine| l.label.starts_with("Pinned to the label");
+    if matches!(pin, Pin::Label(_)) {
+        lines.retain(|l| !labelled(l));
+    }
+    let at = lines.iter().position(labelled).unwrap_or(lines.len());
+    lines.splice(at..at, snapshot);
+    lines
+}
+
 #[derive(Deserialize, Default)]
 pub(crate) struct UseQ {
     #[serde(default)]
     pub(crate) dist: String,
+    /// What Pin a snapshot pins to: a time or a label.
+    #[serde(default)]
+    pub(crate) at: String,
 }
 
 /// One way to use a repository, a tab of How to use: its steps.
@@ -1311,8 +1464,8 @@ pub(crate) fn methods(format: &str, lines: Vec<UseLine>) -> (Vec<Method>, Vec<Us
         },
         Method {
             id: "pin",
-            label: "Pin a label",
-            lead: "Every labelled version stays served at its own address: a machine pinned to a label gets what the label holds, and moves only when someone moves the label.".into(),
+            label: "Pin a snapshot",
+            lead: "Every version kept stays served: pin a machine to the version that was current at a time, or to what a label holds (it moves only when someone moves the label).".into(),
             steps: way(&|l| has(l, "pinned to")),
         },
     ];
@@ -1559,13 +1712,15 @@ fn deploy_lines(
     out
 }
 
-/// The How to use part for `place` (empty: the default), with `token` in
-/// the commands that want one when one was just made.
+/// The How to use part for `place` (empty: the default), pinned to `at`
+/// (a time or a label; empty: the current version's time), with
+/// `token` in the commands that want one when one was just made.
 pub(crate) fn use_render(
     app: &Arc<App>,
     caller: &Caller,
     r: &pkgpod_engine::RepoInfo,
     want: &str,
+    at: &str,
     host: &str,
     token: Option<(&str, String)>,
 ) -> Response {
@@ -1579,6 +1734,26 @@ pub(crate) fn use_render(
         places.first().cloned().unwrap_or_default()
     };
     let mut usage = use_lines(app, caller, r, &urls, host, &place);
+    // Pin a snapshot: the time or label asked for, else the current
+    // version's time.
+    let asked = Some(at.trim()).filter(|a| !a.is_empty());
+    let chosen = asked.and_then(|a| pin_of(app, r, a));
+    let pin_note = match (asked, &chosen) {
+        (Some(a), None) => format!(
+            "{a} is neither a time (YYYYMMDDTHHMMSSZ or YYYYMMDD, UTC) nor a label of {}",
+            r.name
+        ),
+        _ => String::new(),
+    };
+    let pin = if r.format == "deb" && r.kind == Kind::Hosted {
+        chosen.or_else(|| default_pin(app, r))
+    } else {
+        None
+    };
+    if let Some(p) = &pin {
+        let lines = snapshot_lines(app, r, &urls, host, &place, p);
+        usage = with_snapshot(usage, lines, p);
+    }
     let mut token_note = String::new();
     if let Some((t, note)) = token {
         for u in &mut usage {
@@ -1592,9 +1767,31 @@ pub(crate) fn use_render(
     if role < Some(Role::Write) {
         ways.retain(|w| w.id != "publish");
     }
+    // The way shown first: Pin a snapshot when a pin was asked for.
+    let way = match ways.iter().find(|w| asked.is_some() && w.id == "pin") {
+        Some(w) => w.id,
+        None => ways.first().map_or("", |w| w.id),
+    };
+    let pin_labels = match &pin {
+        Some(_) => app
+            .engine
+            .labels(&r.name)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| l.name)
+            .collect(),
+        None => Vec::new(),
+    };
     render(&UsePart {
         repo: r.name.clone(),
         place: place.clone(),
+        way,
+        pin_at: pin
+            .as_ref()
+            .map(|p| p.text().to_string())
+            .unwrap_or_default(),
+        pin_labels,
+        pin_note,
         can_write: role >= Some(Role::Write) && r.kind.versioned(),
         token_note,
         noun: match r.format.as_str() {
@@ -1663,7 +1860,15 @@ pub(crate) async fn use_part(
         Ok(r) => r,
         Err(e) => return err_part(e),
     };
-    use_render(&app, &v.caller, &r, &q.dist, &host_of(&headers), None)
+    use_render(
+        &app,
+        &v.caller,
+        &r,
+        &q.dist,
+        &q.at,
+        &host_of(&headers),
+        None,
+    )
 }
 
 /// Makes a token for this repository only (read, or write when asked and
@@ -1714,6 +1919,7 @@ pub(crate) async fn use_token(
                 &v.caller,
                 &r,
                 form_get(&form, "place"),
+                "",
                 &host_of(&headers),
                 Some((&token, note)),
             ))
@@ -1767,6 +1973,128 @@ mod tests {
             }),
             scope: None,
         }
+    }
+
+    /// Pin a snapshot (hosted deb): a time or one of its labels is
+    /// chosen; a time with `apt --snapshot` and a deb822 `Snapshot:`
+    /// where the Release names its snapshots (an address of its own,
+    /// with an Origin or a Label), else at the time's address; a label
+    /// at its address, in place of the label line How to use has.
+    #[test]
+    fn console_use_pins_a_snapshot_by_time_or_label() {
+        let (_d, app) = app();
+        let ppa = repo(
+            &app,
+            "ppa",
+            "deb",
+            Kind::Hosted,
+            json!({"sign": false, "origin": "Acme", "urls": "https://pkg.example.org/ppa/"}),
+        );
+        let time = "20261101T000000Z";
+        assert_eq!(pin_of(&app, &ppa, time), Some(Pin::Time(time.into())));
+        assert_eq!(
+            pin_of(&app, &ppa, " 20261101 "),
+            Some(Pin::Time("20261101".into()))
+        );
+        app.engine
+            .label("ppa", "prod", None, "", false, "test")
+            .unwrap();
+        assert_eq!(pin_of(&app, &ppa, "prod"), Some(Pin::Label("prod".into())));
+        for not in ["20261131", "20261101T250000Z", "nothing", ""] {
+            assert_eq!(pin_of(&app, &ppa, not), None, "{not}");
+        }
+        let v = app.engine.current(&ppa).unwrap().unwrap();
+        assert_eq!(
+            default_pin(&app, &ppa),
+            Some(Pin::Time(time_stamp(v.created)))
+        );
+        let urls = ppa.setting_list("urls");
+        let host = "pkg.example.org";
+        let t = Pin::Time(time.into());
+        let lines = snapshot_lines(&app, &ppa, &urls, host, "", &t);
+        let all: String = lines
+            .iter()
+            .map(|l| format!("{}\n{}\n", l.label, l.text))
+            .collect();
+        for want in [
+            "sudo apt update --snapshot 20261101T000000Z\nsudo apt install --snapshot 20261101T000000Z <package>",
+            "URIs: https://pkg.example.org/ppa/\n",
+            "Snapshot: 20261101T000000Z\nTrusted: yes\nEOF",
+        ] {
+            assert!(all.contains(want), "{want}: {all}");
+        }
+        // Among the usage lines: before the label's; a label chosen
+        // takes its line's place. Both are Pin a snapshot's.
+        let usage = use_lines(&app, &admin(), &ppa, &urls, host, "");
+        let with = with_snapshot(use_lines(&app, &admin(), &ppa, &urls, host, ""), lines, &t);
+        let labels: Vec<String> = with.iter().map(|l| l.label.clone()).collect();
+        let at = |w: &str| labels.iter().position(|l| l.starts_with(w)).unwrap();
+        assert!(
+            at("Pinned to a time") < at("Pinned to the label prod"),
+            "{labels:?}"
+        );
+        let (ways, _) = methods("deb", with);
+        let pin = ways.iter().find(|w| w.id == "pin").unwrap();
+        assert_eq!(pin.label, "Pin a snapshot");
+        let steps: Vec<&str> = pin.steps.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(steps.len(), 4, "the login first: {steps:?}");
+        assert!(steps[0] == "Login" && steps[1..].iter().all(|l| l.starts_with("Pinned")));
+        let l = Pin::Label("prod".into());
+        let lines = snapshot_lines(&app, &ppa, &urls, host, "", &l);
+        let with = with_snapshot(usage, lines, &l);
+        let pinned: Vec<&UseLine> = with
+            .iter()
+            .filter(|x| x.label.starts_with("Pinned"))
+            .collect();
+        assert_eq!(
+            pinned.len(),
+            2,
+            "{pinned:?}",
+            pinned = pinned.iter().map(|x| &x.label).collect::<Vec<_>>()
+        );
+        assert!(
+            pinned[0]
+                .text
+                .contains("https://pkg.example.org/ppa/@prod/ ")
+        );
+        assert!(
+            pinned[1]
+                .text
+                .contains("URIs: https://pkg.example.org/ppa/@prod/\n")
+        );
+        // No address of its own (or no Origin nor Label): the time's
+        // address, which sends to the version current then.
+        let bsp = repo(&app, "bsp", "deb", Kind::Hosted, json!({"sign": false}));
+        let lines = snapshot_lines(&app, &bsp, &[], host, "", &t);
+        assert!(
+            lines[0].text.starts_with("deb [trusted=yes] http")
+                && lines[0]
+                    .text
+                    .contains("/bsp/@20261101T000000Z/ <dist> main"),
+            "{}",
+            lines[0].text
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.text.contains("--snapshot") || l.text.contains("Snapshot:"))
+        );
+        let unnamed = repo(
+            &app,
+            "plain",
+            "deb",
+            Kind::Hosted,
+            json!({"sign": false, "urls": "https://pkg.example.org/plain/"}),
+        );
+        let lines = snapshot_lines(&app, &unnamed, &unnamed.setting_list("urls"), host, "", &t);
+        assert!(
+            lines[0]
+                .text
+                .contains("https://pkg.example.org/plain/@20261101T000000Z/ ")
+        );
+        // Not a hosted deb repository: none.
+        let files = repo(&app, "f", "files", Kind::Hosted, json!({}));
+        assert!(snapshot_lines(&app, &files, &[], host, "", &t).is_empty());
     }
 
     /// A group's note names the members the caller may read, and counts
@@ -2212,7 +2540,15 @@ mod tests {
     /// was made for it, as text.
     async fn shown_with(app: &Arc<App>, r: &RepoInfo, token: &str) -> String {
         let made = Some((token, "made".to_string()));
-        let res = use_render(app, &Caller::anonymous(), r, "", "pkg.example.org", made);
+        let res = use_render(
+            app,
+            &Caller::anonymous(),
+            r,
+            "",
+            "",
+            "pkg.example.org",
+            made,
+        );
         let body = axum::body::to_bytes(res.into_body(), 1 << 20)
             .await
             .unwrap();
