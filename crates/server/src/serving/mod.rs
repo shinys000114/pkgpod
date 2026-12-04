@@ -1853,6 +1853,101 @@ pub(crate) async fn serve_stored(
     serve_tagged(file, &etag, rel, None, class, req).await
 }
 
+/// What a request's conditions answer of a file of strong ETag `etag`
+/// (quoted) last modified at `modified`, in RFC 9110's order (13.2.2):
+/// 412 when If-Match names neither it nor `*` (or, without If-Match,
+/// If-Unmodified-Since is before the time); 304 when If-None-Match
+/// names it, weakly too (or, without If-None-Match, If-Modified-Since
+/// is not before the time). None: the file is answered.
+fn precondition(
+    h: &HeaderMap,
+    etag: &str,
+    modified: Option<std::time::SystemTime>,
+) -> Option<StatusCode> {
+    let date = |n: header::HeaderName| {
+        h.get(n)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| httpdate::parse_http_date(v).ok())
+    };
+    let failed = match list_of(h, header::IF_MATCH) {
+        Some(v) => !v.split(',').map(str::trim).any(|t| t == "*" || t == etag),
+        None => modified
+            .zip(date(header::IF_UNMODIFIED_SINCE))
+            .is_some_and(|(m, since)| m > since),
+    };
+    if failed {
+        return Some(StatusCode::PRECONDITION_FAILED);
+    }
+    let fresh = match list_of(h, header::IF_NONE_MATCH) {
+        Some(v) => inm_matches(&v, etag),
+        None => modified
+            .zip(date(header::IF_MODIFIED_SINCE))
+            .is_some_and(|(m, since)| m <= since),
+    };
+    fresh.then_some(StatusCode::NOT_MODIFIED)
+}
+
+/// A 304 of a file of `class`, `etag` and `modified`: with the
+/// Cache-Control the 200 would have (a cache takes the 304's in place
+/// of what it kept, so one that kept the file for an hour under an
+/// older rule learns it is now revalidated). No body, so none of a
+/// body's headers either.
+fn not_modified(
+    class: Class,
+    etag: Option<&str>,
+    modified: Option<std::time::SystemTime>,
+) -> Response {
+    let mut r = StatusCode::NOT_MODIFIED.into_response();
+    cache::set(r.headers_mut(), class, StatusCode::NOT_MODIFIED);
+    if let Some(v) = etag.and_then(|e| HeaderValue::from_str(e).ok()) {
+        r.headers_mut().insert(header::ETAG, v);
+    }
+    if let Some(m) = modified
+        && let Ok(v) = HeaderValue::from_str(&httpdate::fmt_http_date(m))
+    {
+        r.headers_mut().insert(header::LAST_MODIFIED, v);
+    }
+    r
+}
+
+/// The request's conditions taken off, once answered by our validators
+/// (the file services would weigh them against their own).
+fn unconditional(h: &mut HeaderMap) {
+    for n in [
+        header::IF_MATCH,
+        header::IF_NONE_MATCH,
+        header::IF_MODIFIED_SINCE,
+        header::IF_UNMODIFIED_SINCE,
+    ] {
+        h.remove(n);
+    }
+}
+
+/// Whether Range value `v` asks one span of bytes (`bytes=0-99`,
+/// `bytes=100-`, `bytes=-100`), which the file services answer (206, or
+/// 416 past the end).
+fn one_range(v: &str) -> bool {
+    let Some((a, b)) = v.strip_prefix("bytes=").and_then(|r| r.split_once('-')) else {
+        return false;
+    };
+    let num = |s: &str| {
+        !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+    };
+    (num(a) && (b.is_empty() || num(b))) || (a.is_empty() && num(b))
+}
+
+/// Takes off a Range that is not [`one_range`] (several spans, another
+/// unit, not a range), as RFC 9110 lets a server ignore one (14.2): the
+/// whole file is answered, not a 416.
+fn one_range_only(h: &mut HeaderMap) {
+    let other = h
+        .get(header::RANGE)
+        .is_some_and(|v| !v.to_str().is_ok_and(one_range));
+    if other {
+        h.remove(header::RANGE);
+    }
+}
+
 /// [`serve_blob`] with its ETag given (quoted), as an answer of `class`.
 /// Whatever was uploaded (an HTML page in a source package, say) is
 /// served sandboxed: anyone with write access may have put it there.
@@ -1870,46 +1965,20 @@ async fn serve_tagged(
         std::time::UNIX_EPOCH
             + std::time::Duration::from_secs(t.clamp(0, pkgpod_files::MAX_MTIME) as u64)
     });
-    let inm = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok());
-    let fresh = match inm {
-        Some(v) => inm_matches(v, etag),
-        // If-Modified-Since only without If-None-Match, against our time.
-        None => modified.is_some_and(|m| {
-            req.headers()
-                .get(header::IF_MODIFIED_SINCE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| httpdate::parse_http_date(v).ok())
-                .is_some_and(|since| m <= since)
-        }),
-    };
-    if fresh {
-        // With the Cache-Control the 200 would have: a cache takes the
-        // 304's in place of what it kept, so one that kept the file for
-        // an hour under an older rule learns it is now revalidated. No
-        // body, so none of a body's headers either.
-        let mut r = StatusCode::NOT_MODIFIED.into_response();
-        cache::set(r.headers_mut(), class, StatusCode::NOT_MODIFIED);
-        if let Ok(v) = HeaderValue::from_str(etag) {
-            r.headers_mut().insert(header::ETAG, v);
+    match precondition(req.headers(), etag, modified) {
+        Some(StatusCode::NOT_MODIFIED) => {
+            return not_modified(class, Some(etag), modified);
         }
-        if let Some(m) = modified
-            && let Ok(v) = HeaderValue::from_str(&httpdate::fmt_http_date(m))
-        {
-            r.headers_mut().insert(header::LAST_MODIFIED, v);
-        }
-        return r;
+        Some(st) => return status(st),
+        None => {}
     }
-    // ServeFile would compare against the store file's time, which is
-    // not the entry's: with an entry time we answered above; without one
-    // (generated indexes, content-addressed files) a time to the second
-    // cannot tell two contents of one second apart (an index regenerated
-    // just after a client's fetch would be "not modified" to it), so
-    // revalidation goes by the ETag alone.
-    req.headers_mut().remove(header::IF_MODIFIED_SINCE);
-    req.headers_mut().remove(header::IF_UNMODIFIED_SINCE);
+    // ServeFile would compare against the store file's ETag and time,
+    // which are not the entry's: answered above by ours. Without an
+    // entry time (generated indexes, content-addressed files) a time to
+    // the second cannot tell two contents of one second apart (an index
+    // regenerated just after a client's fetch would be "not modified"
+    // to it), so revalidation goes by the ETag alone.
+    unconditional(req.headers_mut());
     // If-Range against our validators (ServeFile knows neither our ETag
     // nor the entry's time): a range only of the same content, else the
     // whole file, so a resumed download never splices two versions.
@@ -1926,6 +1995,7 @@ async fn serve_tagged(
             req.headers_mut().remove(header::RANGE);
         }
     }
+    one_range_only(req.headers_mut());
     // From its storage's read cache when that holds it (the answer is
     // the same: the validators and the type are set below).
     let mut r = crate::ops::cache::serve_file(file, req).await;
@@ -2072,6 +2142,25 @@ async fn serve_mirror(
         Err(_) => return status(StatusCode::BAD_REQUEST),
     };
     *req.uri_mut() = uri;
+    // A time out of what an HTTP date can say (before 1970, after the
+    // year 9999: rsync keeps an upstream's) is served as the nearest one
+    // it can, as are other times out of it: it tells the file's contents
+    // apart no more than its size does, so such a file has no validator.
+    // No ETag, If-None-Match and If-Modified-Since are not weighed (no
+    // 304), and a range is sent only without If-Range.
+    let timeless = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|t| http_time(t) != t);
+    if timeless {
+        for n in [
+            header::IF_NONE_MATCH,
+            header::IF_MODIFIED_SINCE,
+            header::IF_UNMODIFIED_SINCE,
+        ] {
+            req.headers_mut().remove(n);
+        }
+    }
     // ServeDir answers a Range without looking at If-Range, so a
     // download resumed after a sync replaced the file got the new file's
     // tail after the old one's start. A range only of the same file, else
@@ -2084,30 +2173,25 @@ async fn serve_mirror(
         .remove(header::IF_RANGE)
         .and_then(|v| v.to_str().ok().map(str::to_string))
     {
-        let f = full.clone();
-        let now = |m: std::fs::Metadata| Some((m.len(), http_time(m.modified().ok()?)));
-        let same = match tokio::task::spawn_blocking(move || std::fs::metadata(f).ok())
-            .await
-            .ok()
-            .flatten()
-            .and_then(now)
-        {
-            Some((len, t)) => {
-                let cond = cond.trim();
-                let etag = t
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|d| format!("\"{:x}.{:08x}-{:x}\"", d.as_secs(), d.subsec_nanos(), len));
-                etag.as_deref() == Some(cond)
-                    || httpdate::parse_http_date(cond)
-                        .is_ok_and(|d| httpdate::fmt_http_date(d) == httpdate::fmt_http_date(t))
-            }
-            None => false,
-        };
+        let cond = cond.trim();
+        let now = meta
+            .as_ref()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)))
+            .filter(|_| !timeless);
+        let same = now.is_some_and(|(len, t)| {
+            let etag = t
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| format!("\"{:x}.{:08x}-{:x}\"", d.as_secs(), d.subsec_nanos(), len));
+            etag.as_deref() == Some(cond)
+                || httpdate::parse_http_date(cond)
+                    .is_ok_and(|d| httpdate::fmt_http_date(d) == httpdate::fmt_http_date(t))
+        });
         if !same {
             req.headers_mut().remove(header::RANGE);
         }
     }
+    one_range_only(req.headers_mut());
     // A file its storage's read cache holds is read from its copy, the
     // storage file's metadata given (its ETag, Last-Modified, length).
     let get = req.method() == Method::GET;
@@ -2133,6 +2217,9 @@ async fn serve_mirror(
         let from_copy = s.used.load(std::sync::atomic::Ordering::Relaxed);
         s.read
             .answered(get, r.status(), from_copy, Some(s.meta.len()));
+    }
+    if timeless {
+        r.headers_mut().remove(header::ETAG);
     }
     // A 304 too, as serve_tagged's: a cache takes its Cache-Control in
     // place of what it kept.
@@ -4520,10 +4607,13 @@ mod tests {
     }
 
     /// rsync keeps an upstream's file times, from before 1970 too: such a
-    /// file is served with the nearest time an HTTP date can say, and
-    /// HEAD, ranges and 304 as for any other. A time past the year 9999
-    /// needs a filesystem that keeps it (tmpfs; ext4 stops at 2446), as
-    /// with TMPDIR=/dev/shm; elsewhere it is served with what was kept.
+    /// file is served with the nearest time an HTTP date can say, HEAD
+    /// and ranges as any other. Other times out of that range are served
+    /// with the same one, which so tells no contents apart: such a file
+    /// has no ETag, is never answered 304, and is sent whole to an
+    /// If-Range. A time past the year 9999 needs a filesystem that keeps
+    /// it (tmpfs; ext4 stops at 2446), as with TMPDIR=/dev/shm; elsewhere
+    /// it is served with what was kept, as any time is.
     #[tokio::test]
     async fn mirror_files_of_any_time_are_served() {
         let secs = std::time::Duration::from_secs;
@@ -4538,9 +4628,13 @@ mod tests {
         let file = tree.join(name);
         let path = format!("/m/{name}");
         for (t, want) in [
-            // 1960-01-01
+            // 1960-01-01, 1950-01-01
             (
                 std::time::UNIX_EPOCH - secs(315_619_200),
+                "Thu, 01 Jan 1970 00:00:00 GMT",
+            ),
+            (
+                std::time::UNIX_EPOCH - secs(631_152_000),
                 "Thu, 01 Jan 1970 00:00:00 GMT",
             ),
             // 10000-01-01
@@ -4551,7 +4645,8 @@ mod tests {
             f.set_modified(t).unwrap();
             let kept = f.metadata().unwrap().modified().unwrap();
             drop(f);
-            let want = if kept == t {
+            let timeless = kept == t;
+            let want = if timeless {
                 want.to_string()
             } else {
                 httpdate::fmt_http_date(kept)
@@ -4577,7 +4672,9 @@ mod tests {
                 "application/vnd.debian.binary-package"
             );
             assert_eq!(r.headers()[header::CACHE_CONTROL], tree_rule("deb", name));
-            let etag = r.headers()[header::ETAG].to_str().unwrap().to_string();
+            let etag = r.headers().get(header::ETAG);
+            let etag = etag.map(|v| v.to_str().unwrap().to_string());
+            assert_eq!(etag.is_none(), timeless, "{want}");
             let body = axum::body::to_bytes(r.into_body(), 64).await.unwrap();
             assert_eq!(&body[..], b"hello");
 
@@ -4591,13 +4688,114 @@ mod tests {
             let body = axum::body::to_bytes(r.into_body(), 64).await.unwrap();
             assert_eq!(&body[..], b"el");
 
+            // What a client kept: the time it was told, the ETag of it.
+            let d = http_time(kept)
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            let near = format!("\"{:x}.{:08x}-5\"", d.as_secs(), d.subsec_nanos());
+            let etag = etag.unwrap_or(near);
+            let (fresh, part) = if timeless {
+                (StatusCode::OK, StatusCode::OK)
+            } else {
+                (StatusCode::NOT_MODIFIED, StatusCode::PARTIAL_CONTENT)
+            };
             for h in [
                 (header::IF_MODIFIED_SINCE, want.as_str()),
                 (header::IF_NONE_MATCH, etag.as_str()),
             ] {
                 let r = get(&[h], Method::GET).await;
-                assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(r.status(), fresh, "{want}");
             }
+            for cond in [want.as_str(), etag.as_str()] {
+                let h = [(header::RANGE, "bytes=1-2"), (header::IF_RANGE, cond)];
+                assert_eq!(get(&h, Method::GET).await.status(), part, "{cond}");
+            }
+        }
+    }
+
+    /// A Range of one span of bytes is answered 206 (416 past the end);
+    /// any other (several spans, another unit, not a range) is ignored
+    /// and the whole file sent, a stored file's and a mirror's alike.
+    /// If-Match takes the ETag the server gave, or `*`; another, or a
+    /// weak one, is 412, as is If-Unmodified-Since before the file's
+    /// time.
+    #[tokio::test]
+    async fn one_range_and_if_match_by_the_etag_given() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().to_path_buf();
+        let name = "hello_1.0.0_all.deb";
+        let file = tree.join(name);
+        std::fs::write(&file, "hello world").unwrap();
+        let rel = [name.to_string()];
+        let path = format!("/m/{name}");
+        let ask = |mirror: bool, h: Vec<(header::HeaderName, String)>| {
+            let mut req = Request::builder().uri(&path);
+            for (k, v) in h {
+                req = req.header(k, v);
+            }
+            let req = req.body(Body::empty()).unwrap();
+            let (tree, file, rel, path) = (tree.clone(), file.clone(), rel.clone(), path.clone());
+            async move {
+                let r = if mirror {
+                    serve_mirror(tree, &rel, &path, "deb", req).await
+                } else {
+                    let t = Some(1_700_000_000);
+                    serve_tagged(&file, "\"e\"", name, t, Class::Stored, req).await
+                };
+                let st = r.status();
+                let body = axum::body::to_bytes(r.into_body(), 64).await.unwrap();
+                (st, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let whole = "hello world";
+        for mirror in [false, true] {
+            for (range, st, body) in [
+                ("bytes=0-4", StatusCode::PARTIAL_CONTENT, "hello"),
+                ("bytes=6-", StatusCode::PARTIAL_CONTENT, "world"),
+                ("bytes=-5", StatusCode::PARTIAL_CONTENT, "world"),
+                ("bytes=0-1,4-5", StatusCode::OK, whole),
+                ("bytes=0-1, 4-5", StatusCode::OK, whole),
+                ("items=0-4", StatusCode::OK, whole),
+                ("bytes=x-", StatusCode::OK, whole),
+                ("bytes=00-4", StatusCode::OK, whole),
+                ("bytes=100-", StatusCode::RANGE_NOT_SATISFIABLE, ""),
+            ] {
+                let (got, b) = ask(mirror, vec![(header::RANGE, range.into())]).await;
+                assert_eq!(got, st, "{mirror} {range}");
+                if st != StatusCode::RANGE_NOT_SATISFIABLE {
+                    assert_eq!(b, body, "{mirror} {range}");
+                }
+            }
+        }
+        let given = {
+            let req = Request::builder().uri(&path).body(Body::empty()).unwrap();
+            let r = serve_mirror(tree.clone(), &rel, &path, "deb", req).await;
+            r.headers()[header::ETAG].to_str().unwrap().to_string()
+        };
+        for (mirror, etag) in [(false, "\"e\"".to_string()), (true, given)] {
+            let weak = format!("W/{etag}");
+            let both = format!("\"x\", {etag}");
+            for (cond, st) in [
+                (etag.as_str(), StatusCode::OK),
+                (both.as_str(), StatusCode::OK),
+                ("*", StatusCode::OK),
+                ("\"x\"", StatusCode::PRECONDITION_FAILED),
+                (weak.as_str(), StatusCode::PRECONDITION_FAILED),
+            ] {
+                let (got, _) = ask(mirror, vec![(header::IF_MATCH, cond.into())]).await;
+                assert_eq!(got, st, "{mirror} {cond}");
+            }
+        }
+        // Before the stored file's time, and after.
+        for (since, st) in [
+            (
+                "Tue, 14 Nov 2023 22:13:19 GMT",
+                StatusCode::PRECONDITION_FAILED,
+            ),
+            ("Tue, 14 Nov 2023 22:13:20 GMT", StatusCode::OK),
+        ] {
+            let h = vec![(header::IF_UNMODIFIED_SINCE, since.to_string())];
+            assert_eq!(ask(false, h).await.0, st, "{since}");
         }
     }
 

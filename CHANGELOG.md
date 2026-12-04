@@ -557,10 +557,14 @@ names (a files mirror keeps the extension's where those have none),
 and what its engine keeps for itself (a pool file's replacement
 waiting for its dist) is neither listed nor served. A mirror's file
 with a time before 1970 or after the year 9999 (rsync keeps an
-upstream's) is served with the nearest time an HTTP date can say, and
-a range of a mirror's file only when `If-Range` names the file as it
-is now (its ETag or its Last-Modified), else the whole file, so a
-download resumed after a sync never splices two files. OCI answers of
+upstream's) is served with the nearest time an HTTP date can say, but
+with no ETag and never a 304, as other such times share it; a range of
+a mirror's file only when `If-Range` names the file as it is now (its
+ETag or its Last-Modified), else the whole file, so a download resumed
+after a sync never splices two files. A `Range` of one span of bytes
+is answered 206 (416 past its end), any other (several spans, another
+unit) with the whole file, and `If-Match` takes the ETag a file was
+served with. OCI answers of
 a repository that is not public, or of a group with such a member,
 carry `Vary: Authorization` too. OCI blobs and manifests by digest
 are kept a year (`immutable`); a manifest's ETag is its digest, a

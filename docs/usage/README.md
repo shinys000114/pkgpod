@@ -51,6 +51,11 @@ names and its metadata asked again. What is about the caller (npm's
 `whoami`, a token Conan is given back) is kept by no cache
 (`no-store`). A 304 carries the `Cache-Control`, `ETag` and `Vary` the
 answer it stands for has, and no `Content-Type` or `Content-Length`.
+A mirror's file whose time no HTTP date can say (before 1970 or after
+the year 9999, as rsync keeps an upstream's) has no ETag and is never
+answered 304. A `Range` of one span of bytes is answered 206 (416 past
+its end); any other (several spans, another unit) gets the whole file.
+`If-Match` and `If-Range` take the ETag a file was served with.
 
 ## Repositories
 
