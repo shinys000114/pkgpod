@@ -87,7 +87,7 @@ pub(crate) async fn teams_page(st: St, v: Viewer) -> Response {
     if v.caller.is_admin() {
         return Redirect::to("/admin/people").into_response();
     }
-    let s = v.shell("teams");
+    let s = v.shell("teams").await;
     page(s, teams_page_of(st, v).await)
 }
 
@@ -104,14 +104,14 @@ async fn teams_page_of(State(app): St, v: Viewer) -> Result<Response> {
     })
     .await?;
     Ok(render(&TeamsPage {
-        s: v.shell("teams"),
+        s: v.shell("teams").await,
         teams,
         pick: Vec::new(),
     }))
 }
 
 pub(crate) async fn people_page(st: St, v: Viewer) -> Response {
-    let s = v.shell("people");
+    let s = v.shell("people").await;
     page(s, people_page_of(st, v).await)
 }
 
@@ -161,7 +161,7 @@ async fn people_page_of(State(app): St, v: Viewer) -> Result<Response> {
     })
     .await?;
     Ok(render(&PeoplePage {
-        s: v.shell("people"),
+        s: v.shell("people").await,
         grantable: users.iter().any(|u: &UserRow| !u.admin) || !teams.is_empty(),
         pick: users.iter().map(|u| u.name.clone()).collect(),
         users,

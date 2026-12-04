@@ -384,11 +384,17 @@ impl Viewer {
     fn who(&self) -> Who {
         Who(self.caller.clone())
     }
-    fn shell(&self, section: &'static str) -> Shell {
-        let attention = self
-            .attn
-            .get_or_init(|| attention(&self.app, &self.caller))
-            .clone();
+    /// The frame of a page of `section`. What needs the viewer is read
+    /// (from the database) on the blocking threads, the first time.
+    async fn shell(&self, section: &'static str) -> Shell {
+        let attention = match self.attn.get() {
+            Some(a) => a.clone(),
+            None => {
+                let (app, c) = (self.app.clone(), self.caller.clone());
+                let read = tokio::task::spawn_blocking(move || attention(&app, &c)).await;
+                self.attn.get_or_init(|| read.unwrap_or_default()).clone()
+            }
+        };
         Shell {
             section,
             attention,

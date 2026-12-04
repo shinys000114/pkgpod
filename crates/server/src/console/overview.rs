@@ -52,8 +52,11 @@ pub(crate) fn ago(t: i64, now: i64) -> String {
 /// checks that fail (a disk at its warning threshold as well) and
 /// webhooks whose last delivery failed. Nothing of the server, nor of a
 /// repository it may not read, to anyone else. What does not read is
-/// left out: the frame is drawn on error pages too.
+/// left out: the frame is drawn on error pages too. Blocking (its
+/// database reads): [`Viewer`]'s frame runs it on the blocking threads.
 pub(crate) fn attention(app: &App, c: &Caller) -> Vec<Notice> {
+    #[cfg(test)]
+    ATTENTION_READS.with(|n| n.set(n.get() + 1));
     let now = pkgpod_base::now();
     let mut out = Vec::new();
     for r in app.engine.repos().unwrap_or_default() {
@@ -237,7 +240,7 @@ const WEEK: i64 = 7 * 86400;
 /// admins) and the newest versions, of the repositories the viewer may
 /// read.
 pub(crate) async fn overview_page(State(app): St, v: Viewer) -> Response {
-    let s = v.shell("overview");
+    let s = v.shell("overview").await;
     let c = v.caller.clone();
     let read = api::blocking(&app, move |app| overview_of(app, &c)).await;
     page(
@@ -423,8 +426,41 @@ fn overview_of(app: &App, c: &Caller) -> Result<OverviewData> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The reads of [`attention`] on this thread: a test's check of
+    /// where they run.
+    pub(crate) static ATTENTION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page's frame reads what needs the viewer on the blocking
+    /// threads, never on the thread that runs the page; a second frame
+    /// of the page has what the first read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn console_attention_is_read_off_the_async_threads() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let admin = app.auth.users().unwrap().into_iter().next();
+        assert!(admin.as_ref().is_some_and(|u| u.admin));
+        let v = Viewer {
+            caller: Caller {
+                user: admin,
+                scope: None,
+            },
+            s: Shell::anon(),
+            app: app.clone(),
+            attn: std::sync::OnceLock::new(),
+        };
+        let before = ATTENTION_READS.with(std::cell::Cell::get);
+        let s = v.shell("overview").await;
+        assert_eq!(s.section, "overview");
+        assert!(v.attn.get().is_some(), "not read");
+        let again = v.shell("repos").await;
+        assert_eq!(again.attention.len(), s.attention.len());
+        assert_eq!(ATTENTION_READS.with(std::cell::Cell::get), before);
+    }
 
     #[test]
     fn times_ago_in_words() {

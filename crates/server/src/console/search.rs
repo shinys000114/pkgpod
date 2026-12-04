@@ -16,7 +16,7 @@ pub(crate) struct SearchPage {
 
 pub(crate) async fn search_page(v: Viewer, Query(q): Query<QQ>) -> Response {
     render(&SearchPage {
-        s: v.shell("search"),
+        s: v.shell("search").await,
         q: q.q,
     })
 }

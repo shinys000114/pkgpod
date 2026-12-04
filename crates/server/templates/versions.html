@@ -73,7 +73,7 @@
     <details class="more"><summary>Label…</summary>
       <form class="inline ver-label" hx-post="/c/r/{{ repo }}/labels" hx-target="#ver-result">
         Label <input id="label-version" name="version" size="6" value="{{ d.seq }}" aria-label="version" autocomplete="off"> as <input name="name" size="14" placeholder="release-1" required autocomplete="off" autocapitalize="off" spellcheck="false"> <input name="note" size="18" placeholder="note">
-        <label class="check"><input type="checkbox" name="rolling"> rolling (follows the current)</label>
+        {% if d.current %}<label class="check"><input type="checkbox" name="rolling"> rolling (follows the current)</label>{% endif %}
         <label class="check"><input type="checkbox" name="force"> move if it exists</label> <button type="submit">Label</button>
       </form>
     </details>

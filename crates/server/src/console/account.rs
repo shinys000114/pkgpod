@@ -48,7 +48,7 @@ pub(crate) fn token_rows(v: &Value) -> Vec<TokenRow> {
 }
 
 pub(crate) async fn account_page(st: St, v: Viewer) -> Response {
-    let s = v.shell("account");
+    let s = v.shell("account").await;
     page(s, account_page_of(st, v).await)
 }
 
@@ -56,7 +56,7 @@ async fn account_page_of(State(app): St, v: Viewer) -> Result<Response> {
     let t = json_of(api::tokens(State(app.clone()), v.who(), Query(api::AllQ::default())).await)?;
     let list = json_of(api::repos(State(app), v.who()).await)?;
     Ok(render(&AccountPage {
-        s: v.shell("account"),
+        s: v.shell("account").await,
         tokens: token_rows(&t),
         repos: list
             .as_array()

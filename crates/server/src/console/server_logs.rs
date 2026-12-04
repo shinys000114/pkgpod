@@ -35,7 +35,7 @@ pub(crate) const LOG_PAGE: usize = 500;
 
 /// The server's recent events, newest first.
 pub(crate) async fn server_logs(st: St, v: Viewer, q: Query<HashMap<String, String>>) -> Response {
-    let s = v.shell("server");
+    let s = v.shell("server").await;
     page(s, server_logs_of(st, v, q).await)
 }
 
@@ -79,7 +79,7 @@ async fn server_logs_of(
         query.push("follow=1".into());
     }
     Ok(render(&ServerLogsPage {
-        s: v.shell("server"),
+        s: v.shell("server").await,
         tab: "logs",
         data_dir: app.cfg.data_dir.display().to_string(),
         management: app.cfg.listen.clone(),

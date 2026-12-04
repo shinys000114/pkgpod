@@ -216,7 +216,7 @@ pub(crate) async fn repo_page(
     q: Query<TabQ>,
     headers: HeaderMap,
 ) -> Response {
-    let s = v.shell("repos");
+    let s = v.shell("repos").await;
     page(s, repo_page_of(st, v, repo, q, headers).await)
 }
 
@@ -356,7 +356,7 @@ async fn repo_page_of(
     }
     let f = app.engine.format(&r.format)?;
     Ok(render(&RepoPage {
-        s: v.shell("repos"),
+        s: v.shell("repos").await,
         name: r.name.clone(),
         format: r.format.clone(),
         format_title: f.title().to_string(),

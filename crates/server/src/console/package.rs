@@ -187,7 +187,7 @@ pub(crate) async fn package_page(
     Query(q): Query<PkgQ>,
     headers: HeaderMap,
 ) -> Response {
-    let s = v.shell("repos");
+    let s = v.shell("repos").await;
     let host = host_of(&headers);
     let (app2, caller) = (app.clone(), v.caller.clone());
     let res =
@@ -221,12 +221,7 @@ fn package_of(
     }
     let objects = app.engine.objects();
     let cur = app.engine.current(&r)?.ok_or_else(nothing)?;
-    let files: Vec<pkgpod_engine::Found> = app
-        .engine
-        .search(name, Some(&r.name), 100_000)?
-        .into_iter()
-        .filter(|f| f.name == name)
-        .collect();
+    let files = named(app, name, &[r.id])?;
     if files.is_empty() {
         return Err(nothing());
     }
@@ -265,7 +260,7 @@ fn package_of(
             (v.clone(), words, *v == version)
         })
         .collect();
-    let _ = app.stats.flush(app);
+    // As written (every few seconds), not flushed for a page.
     let counts = crate::serving::stats::by_package(app, &r.name, 30).unwrap_or_default();
     let downloads = counts
         .iter()
@@ -408,6 +403,7 @@ fn package_of(
                     page.stated.push((k.to_string(), v.to_string()));
                 }
             }
+            let readable = readable_ids(app, caller, &r.format);
             for field in RELATIONS {
                 let Some(text) = c.get(field).filter(|t| !t.trim().is_empty()) else {
                     continue;
@@ -416,7 +412,7 @@ fn package_of(
                     page.relations.push(Relation {
                         field,
                         text: rel.to_string(),
-                        found: found_where(app, caller, &r, &relation_names(rel)),
+                        found: found_where(app, &r, &relation_names(rel), &readable),
                     });
                 }
             }
@@ -565,25 +561,60 @@ fn pool_path(
         .then_some(p)
 }
 
-/// The packages of `names` in the repositories `caller` reads, this
-/// repository's first: (address, `version in repo`), one per name.
+/// The catalog rows of the package named `name` (that name, not a part
+/// of one) in the repositories of `ids`: by repository, then path.
+fn named(app: &App, name: &str, ids: &[i64]) -> Result<Vec<pkgpod_engine::Found>> {
+    let ids = json!(ids).to_string();
+    Ok(app.db.read(|c| {
+        let mut st = c.prepare_cached(
+            "SELECT r.name, r.format, c.path, c.name, c.version, c.extra, c.size
+             FROM catalog c JOIN repos r ON r.id = c.repo
+             WHERE c.name = ?1 AND c.repo IN (SELECT value FROM json_each(?2))
+             ORDER BY r.name, c.path",
+        )?;
+        st.query_map(rusqlite::params![name, ids], |x| {
+            Ok(pkgpod_engine::Found {
+                repo: x.get(0)?,
+                format: x.get(1)?,
+                path: x.get(2)?,
+                name: x.get(3)?,
+                version: x.get(4)?,
+                extra: x.get(5)?,
+                size: x.get::<_, i64>(6)? as u64,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    })?)
+}
+
+/// The ids of the repositories of `format` that `caller` reads.
+fn readable_ids(app: &App, caller: &Caller, format: &str) -> Vec<i64> {
+    app.engine
+        .repos()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|o| o.format == format)
+        .filter(|o| crate::serving::role(app, caller, o) >= Some(Role::Read))
+        .map(|o| o.id)
+        .collect()
+}
+
+/// The packages of `names` in the repositories of `readable` (those of
+/// `r`'s format its viewer reads), `r` first: (address, `version in
+/// repo`), one per name.
 fn found_where(
     app: &App,
-    caller: &Caller,
     r: &pkgpod_engine::RepoInfo,
     names: &[String],
+    readable: &[i64],
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    let f = app.engine.format(&r.format).ok();
     for n in names {
-        let Ok(hits) = app.engine.search(n, None, 200) else {
+        let Ok(mut hits) = named(app, n, readable) else {
             continue;
         };
-        let mut hits: Vec<_> = hits
-            .into_iter()
-            .filter(|h| h.name == *n && h.format == r.format)
-            .collect();
         // This repository's first, then the newest version.
-        let f = app.engine.format(&r.format).ok();
         hits.sort_by(|a, b| {
             (a.repo != r.name)
                 .cmp(&(b.repo != r.name))
@@ -592,12 +623,7 @@ fn found_where(
                     None => std::cmp::Ordering::Equal,
                 })
         });
-        let hit = hits.into_iter().find(|h| {
-            app.engine
-                .repo(&h.repo)
-                .is_ok_and(|o| crate::serving::role(app, caller, &o) >= Some(Role::Read))
-        });
-        if let Some(h) = hit {
+        if let Some(h) = hits.into_iter().next() {
             let words = if h.repo == r.name {
                 format!("{} {} here", h.name, h.version)
             } else {
@@ -726,5 +752,70 @@ mod tests {
             description("Says hello\n It greets.\n .\n Twice."),
             ("Says hello".to_string(), "It greets.\n\nTwice.".to_string())
         );
+    }
+
+    /// A relation's package is found by its very name, however many
+    /// packages have it in theirs, in the repositories of the format the
+    /// viewer reads: this one first, else the newest version; one it
+    /// may not read is not named.
+    #[test]
+    fn console_package_relations_find_the_very_name() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let repo = |name: &str, format: &str, visibility: &str| {
+            let mut settings = json!({"visibility": visibility});
+            if format == "deb" {
+                settings["sign"] = json!(false);
+            }
+            let n = pkgpod_engine::NewRepo {
+                name: name.into(),
+                format: format.into(),
+                kind: Kind::Hosted,
+                storage: None,
+                settings,
+            };
+            app.engine.create_repo(n, "test").unwrap()
+        };
+        let put = |r: &pkgpod_engine::RepoInfo, name: &str, version: &str| {
+            app.db
+                .write(|tx| {
+                    tx.execute(
+                        "INSERT INTO catalog (repo, path, name, version, extra, size)
+                         VALUES (?1, ?2, ?3, ?4, 'noble/main all', 1)",
+                        rusqlite::params![r.id, format!("{name}_{version}.deb"), name, version],
+                    )
+                })
+                .unwrap();
+        };
+        let web = repo("web", "deb", "public");
+        let lots = repo("lots", "deb", "public");
+        let zzz = repo("zzz", "deb", "public");
+        let hid = repo("hid", "deb", "private");
+        let npm = repo("js", "npm", "public");
+        // Before it by name, every one holding it.
+        for i in 0..250 {
+            put(&lots, &format!("afoo-{i}"), "1.0");
+        }
+        put(&zzz, "foo", "1.0");
+        put(&zzz, "foo", "1.2");
+        put(&hid, "foo", "2.0");
+        put(&npm, "foo", "9.0");
+        let anon = Caller::anonymous();
+        let admin = Caller {
+            user: app.auth.users().unwrap().into_iter().next(),
+            scope: None,
+        };
+        let found = |c: &Caller| {
+            found_where(
+                &app,
+                &web,
+                &["foo".into(), "bar".into()],
+                &readable_ids(&app, c, "deb"),
+            )
+        };
+        let at = |repo: &str, words: &str| vec![(format!("/r/{repo}/p/foo"), words.to_string())];
+        assert_eq!(found(&anon), at("zzz", "foo 1.2 in zzz"));
+        assert_eq!(found(&admin), at("hid", "foo 2.0 in hid"));
+        put(&web, "foo", "0.1");
+        assert_eq!(found(&admin), at("web", "foo 0.1 here"));
     }
 }

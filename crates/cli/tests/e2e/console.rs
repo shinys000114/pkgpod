@@ -2271,3 +2271,50 @@ fn console_search_by_sha256() {
     let names = rd.text("/search/rows?q=hello");
     assert!(!names.contains("sha256:"), "{names}");
 }
+
+/// The console's Label form makes a rolling label of the current
+/// version (its checkbox sends `rolling`), which then follows each new
+/// version; the form of another version has no such checkbox (a rolling
+/// label names the current version only).
+#[test]
+fn console_label_form_makes_a_rolling_label() {
+    let s = Server::start();
+    s.add_repo("acme files");
+    s.upload_text("acme", "a.txt", "a");
+    let adm = Console::admin(&s, "adm");
+    let box_ = "<input type=\"checkbox\" name=\"rolling\">";
+    let cur = adm.text("/r/acme/versions");
+    assert!(cur.contains(box_), "{cur}");
+    let old = adm.text("/r/acme/versions?v=1");
+    assert!(!old.contains(box_), "{old}");
+    let form = [
+        ("version", "2"),
+        ("name", "edge"),
+        ("note", ""),
+        ("rolling", "on"),
+    ];
+    let made = adm.send("/c/r/acme/labels", &form);
+    assert!(made.contains("follows the current · @2"), "{made}");
+    let edge = |s: &Server| {
+        let v = s.json(&["labels", "acme"]);
+        (
+            v[0]["name"].clone(),
+            v[0]["version"].clone(),
+            v[0]["kind"].clone(),
+        )
+    };
+    assert_eq!(edge(&s), (json!("edge"), json!(2), json!("rolling")));
+    s.upload_text("acme", "b.txt", "b");
+    assert_eq!(edge(&s), (json!("edge"), json!(3), json!("rolling")));
+    // Without the checkbox, pinned.
+    let form = [("version", "3"), ("name", "keep"), ("note", "")];
+    adm.send("/c/r/acme/labels", &form);
+    s.upload_text("acme", "c.txt", "c");
+    let v = s.json(&["labels", "acme"]);
+    let keep = v.as_array().unwrap().iter().find(|l| l["name"] == "keep");
+    let keep = keep.unwrap();
+    assert_eq!(
+        (&keep["version"], &keep["kind"]),
+        (&json!(3), &json!("pinned"))
+    );
+}

@@ -652,7 +652,7 @@ pub(crate) struct ServerPage {
 pub(crate) const SERVER_TABS: [&str; 5] = ["serving", "storage", "keys", "publishing", "audit"];
 
 pub(crate) async fn server_page(State(app): St, v: Viewer, headers: HeaderMap) -> Response {
-    let s = v.shell("server");
+    let s = v.shell("server").await;
     page(s, server_tab_page(app, v, headers, "status").await)
 }
 
@@ -930,7 +930,7 @@ pub(crate) async fn server_tab(
     headers: HeaderMap,
     Path(tab): Path<String>,
 ) -> Response {
-    let s = v.shell("server");
+    let s = v.shell("server").await;
     let Some(tab) = SERVER_TABS.iter().find(|t| **t == tab) else {
         return page_err(s, Error::NotFound(format!("no server page {tab}")));
     };
@@ -1014,7 +1014,7 @@ pub(crate) async fn server_tab_page(
     };
     let repo_names = app.engine.repos()?.into_iter().map(|r| r.name).collect();
     Ok(render(&ServerPage {
-        s: v.shell("server"),
+        s: v.shell("server").await,
         tab,
         status,
         listener_prefill,

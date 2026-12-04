@@ -79,7 +79,7 @@ pub(crate) fn clock(t: i64, today: &str) -> (String, String) {
 
 /// Every mirror's schedule on one page, and the syncs of the next day.
 pub(crate) async fn schedules_page(st: St, v: Viewer) -> Response {
-    let s = v.shell("schedules");
+    let s = v.shell("schedules").await;
     page(s, schedules_page_of(st, v).await)
 }
 
@@ -148,7 +148,7 @@ async fn schedules_page_of(State(app): St, v: Viewer) -> Result<Response> {
         })
         .collect::<Vec<PlanRow>>();
     Ok(render(&SchedulesPage {
-        s: v.shell("schedules"),
+        s: v.shell("schedules").await,
         waits: planned.iter().filter(|p| p.meets == "slot").count(),
         skipped: planned.iter().filter(|p| p.meets == "busy").count(),
         any: o.mirrors.iter().any(|r| !r.schedule.is_empty()),

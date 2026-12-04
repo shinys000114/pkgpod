@@ -194,7 +194,7 @@ async fn job_with_log(
 }
 
 pub(crate) async fn job_page(st: St, v: Viewer, id: Path<i64>) -> Response {
-    let s = v.shell("repos");
+    let s = v.shell("repos").await;
     page(s, job_page_of(st, v, id).await)
 }
 
@@ -214,7 +214,7 @@ async fn job_page_of(State(app): St, v: Viewer, Path(id): Path<i64>) -> Result<R
         missing,
         allows,
         can_allow,
-        s: v.shell("repos"),
+        s: v.shell("repos").await,
         id: job.id,
         state: job.state.clone(),
         // A queued job is on its way: followed, and can be stopped.

@@ -222,7 +222,7 @@ pub(crate) fn strs(v: &Value) -> Vec<String> {
 }
 
 pub(crate) async fn index(st: St, v: Viewer, headers: HeaderMap) -> Response {
-    let s = v.shell("repos");
+    let s = v.shell("repos").await;
     page(s, index_of(st, v, headers).await)
 }
 
@@ -377,7 +377,7 @@ async fn index_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Respo
     }
     kinds.sort_by_key(|k| kind_rank(&k.0));
     Ok(render(&IndexPage {
-        s: v.shell("repos"),
+        s: v.shell("repos").await,
         present,
         kinds,
         repos,
@@ -399,7 +399,7 @@ pub(crate) struct NewRepoPage {
 
 /// A new repository: what it holds, then its name and settings.
 pub(crate) async fn new_repo_page(st: St, v: Viewer, headers: HeaderMap) -> Response {
-    let s = v.shell("repos");
+    let s = v.shell("repos").await;
     page(s, new_repo_of(st, v, headers).await)
 }
 
@@ -524,7 +524,7 @@ async fn new_repo_of(State(app): St, v: Viewer, headers: HeaderMap) -> Result<Re
     };
     let host = crate::routes::host_name(&host);
     Ok(render(&NewRepoPage {
-        s: v.shell("repos"),
+        s: v.shell("repos").await,
         kinds,
         storages,
         has_key: !app.keys.list()?.is_empty(),
