@@ -392,17 +392,20 @@ pub async fn index(
         } else {
             None
         };
-        let mut shown = rows(&app2, &caller2, &host2, &list.here);
+        let mut from = &list.here;
+        let mut shown = rows(&app2, &caller2, &host2, from);
         if shown.is_empty() {
-            shown = rows(&app2, &caller2, &host2, &list.unrouted);
+            from = &list.unrouted;
+            shown = rows(&app2, &caller2, &host2, from);
         }
-        (shown, page)
+        let mirrors = mirror_lines(&app2, &caller2, &host2, from);
+        (shown, mirrors, page)
     })
     .await;
-    let Ok((rows, page)) = built else {
+    let Ok((rows, mirrors, page)) = built else {
         return crate::serving::status(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    let body = html(host, raw_path, &rows, page.as_ref());
+    let body = html(host, raw_path, &rows, &mirrors, page.as_ref());
     let len = body.len();
     let mut r = (
         [
@@ -436,7 +439,206 @@ fn esc(s: &str) -> String {
     crate::serving::html(s)
 }
 
-fn html(host: &str, raw_path: &str, rows: &[Row], page: Option<&Page>) -> String {
+/// A mirror of a host page's table: its line, and whether its tree has
+/// trace files (`project/trace/`, a deb mirror's) to link to.
+struct MirrorRow {
+    line: crate::console::MirrorStatus,
+    trace: bool,
+}
+
+/// The mirrors of `list` (what the page lists) that the caller may
+/// read, as lines of the page's table, their times in UTC.
+fn mirror_lines(
+    app: &App,
+    caller: &Caller,
+    host: &str,
+    list: &[(String, String)],
+) -> Vec<MirrorRow> {
+    crate::serving::mirrors::rows(app, caller, host, list)
+        .iter()
+        .filter_map(|m| {
+            let s = app.served(&m.name).ok()?;
+            let trace = s.repo.format == "deb" && s.repo.tree_dir().join("project/trace").is_dir();
+            Some(MirrorRow {
+                line: crate::console::mirror_line(app, m, &s.repo, utc),
+                trace,
+            })
+        })
+        .collect()
+}
+
+/// Unix seconds as the page writes a time: UTC, to the minute.
+fn utc(t: Option<i64>) -> String {
+    t.and_then(|t| jiff::Timestamp::from_second(t).ok())
+        .map(|t| t.strftime("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// A repository's name, linked to its tree when it has one to browse.
+fn name_of(r: &Row) -> String {
+    if r.href.is_empty() {
+        format!("<span class=\"name\">{}</span>", esc(&r.name))
+    } else {
+        format!(
+            "<a class=\"name\" href=\"{}\">{}</a>",
+            esc(&r.href),
+            esc(&r.name)
+        )
+    }
+}
+
+/// A repository's tag of how it is read, when it is not public.
+fn vis_of(r: &Row) -> String {
+    if r.visibility.is_public() {
+        String::new()
+    } else {
+        format!(" <span class=\"tag\">{}</span>", r.visibility)
+    }
+}
+
+/// How to use a repository, folded.
+fn uses_of(r: &Row) -> String {
+    let uses: String = r
+        .uses
+        .iter()
+        .map(|(l, t)| {
+            format!(
+                "<div class=\"use\"><span>{}</span><pre>{}</pre></div>",
+                esc(l),
+                esc(t)
+            )
+        })
+        .collect();
+    if uses.is_empty() {
+        String::new()
+    } else {
+        format!("<details><summary>How to use</summary>{uses}</details>")
+    }
+}
+
+/// A repository of the list: what it is, how it stands, how to use it.
+fn article(r: &Row) -> String {
+    format!(
+        "<article class=\"repo\"><div class=\"top\">{name} \
+         <span class=\"tag\">{format}{kind}</span>{vis} <span class=\"state{good}\">{state}</span></div>\
+         {desc}{uses}</article>\n",
+        name = name_of(r),
+        format = esc(&r.format),
+        kind = if r.kind == "hosted" {
+            String::new()
+        } else {
+            format!(" {}", esc(&r.kind))
+        },
+        vis = vis_of(r),
+        good = match r.good {
+            Some(true) => " ok",
+            Some(false) => " bad",
+            None => "",
+        },
+        state = esc(&r.state),
+        desc = if r.description.is_empty() {
+            String::new()
+        } else {
+            format!("<p class=\"desc\">{}</p>", esc(&r.description))
+        },
+        uses = uses_of(r),
+    )
+}
+
+/// A mirror's row of the Mirrors table: what it holds, its last sync,
+/// its last good one, how far its upstream is ahead, its next run, its
+/// size, its upstream (its host name alone to who may not write it).
+fn mirror_tr(r: &Row, m: &crate::console::MirrorStatus) -> String {
+    let meta = |s: &str| {
+        if s.is_empty() {
+            String::new()
+        } else {
+            format!("<div class=\"meta\">{}</div>", esc(s))
+        }
+    };
+    let detail = [m.detail.as_str(), r.description.as_str()]
+        .iter()
+        .filter(|s| !s.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    format!(
+        "<tr><td class=\"mirror\">{name} <span class=\"tag\">{format}</span>{vis}{detail}{uses}</td>\
+         <td><span class=\"state{state}\">{status}</span>{note}</td>\
+         <td class=\"nowrap\">{last}</td>\
+         <td>{behind}</td>\
+         <td class=\"nowrap meta\">{next}</td>\
+         <td class=\"num\">{size}</td>\
+         <td class=\"mono up\">{upstream}</td></tr>\n",
+        name = name_of(r),
+        format = esc(&m.format_title),
+        vis = vis_of(r),
+        detail = meta(&detail),
+        uses = uses_of(r),
+        state = if m.state.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", m.state)
+        },
+        status = esc(&m.status),
+        note = meta(&m.note),
+        last = esc(&m.last_good),
+        behind = if m.lag.is_empty() {
+            format!("<span class=\"meta\">{}</span>", esc(&m.behind))
+        } else {
+            format!("<span class=\"lag {}\">{}</span>", m.lag, esc(&m.behind))
+        },
+        next = esc(&m.next),
+        size = esc(&m.size),
+        upstream = if m.upstream.is_empty() {
+            "—".to_string()
+        } else {
+            esc(&m.upstream)
+        },
+    )
+}
+
+/// The Mirrors card: a row for each mirror, and below them what the
+/// lag's colours say, the status JSON and the trace files.
+fn mirror_card(mirrors: &[(&Row, &MirrorRow)]) -> String {
+    let trs: String = mirrors.iter().map(|(r, m)| mirror_tr(r, &m.line)).collect();
+    let traces: Vec<String> = mirrors
+        .iter()
+        .filter(|(r, m)| m.trace && !r.href.is_empty())
+        .map(|(r, _)| {
+            format!(
+                "<a class=\"mono\" href=\"{h}project/trace/\">{n}/project/trace/</a>",
+                h = esc(&r.href),
+                n = esc(&r.name)
+            )
+        })
+        .collect();
+    format!(
+        "<section class=\"card\"><div class=\"card-head\"><h2>Mirrors</h2>\
+         <a class=\"meta\" href=\"/.well-known/pkgpod/mirrors.json\">mirrors.json</a></div>\n\
+         <div class=\"table-wrap\"><table class=\"mirrors\"><thead><tr><th>Mirror</th><th>Status</th>\
+         <th>Last good sync</th><th>Behind upstream</th><th>Next sync</th><th class=\"num\">Size</th>\
+         <th>Upstream</th></tr></thead><tbody>\n{trs}</tbody></table></div>\n\
+         <div class=\"card-foot\">Behind upstream, as the hourly lag watch last found: \
+         <span class=\"lag ok\">in step</span> with its archive, \
+         <span class=\"lag warn\">behind</span> it, \
+         <span class=\"lag bad\">behind</span> it longer than the mirror's alert. \
+         Times are UTC.{traces}</div></section>\n",
+        traces = if traces.is_empty() {
+            String::new()
+        } else {
+            format!(" Trace files: {}.", traces.join(", "))
+        },
+    )
+}
+
+fn html(
+    host: &str,
+    raw_path: &str,
+    rows: &[Row],
+    mirrors: &[MirrorRow],
+    page: Option<&Page>,
+) -> String {
     let shown = String::from_utf8_lossy(&crate::serving::percent_decode(raw_path)).into_owned();
     let name = crate::routes::host_name(host);
     let title = page
@@ -460,68 +662,40 @@ fn html(host: &str, raw_path: &str, rows: &[Row], page: Option<&Page>) -> String
             })
             .unwrap_or_default()
     };
-    let mut list = String::new();
-    for r in rows {
-        let uses: String = r
-            .uses
+    // The mirrors in a table of how they stand, the rest listed below.
+    let mirror_of = |r: &Row| {
+        mirrors
             .iter()
-            .map(|(l, t)| {
-                format!(
-                    "<div class=\"use\"><span>{}</span><pre>{}</pre></div>",
-                    esc(l),
-                    esc(t)
-                )
-            })
-            .collect();
-        list.push_str(&format!(
-            "<article class=\"repo\"><div class=\"top\">{name} \
-             <span class=\"tag\">{format}{kind}</span>{vis} <span class=\"state{good}\">{state}</span></div>\
-             {desc}{uses}</article>\n",
-            name = if r.href.is_empty() {
-                format!("<span class=\"name\">{}</span>", esc(&r.name))
-            } else {
-                format!("<a class=\"name\" href=\"{}\">{}</a>", esc(&r.href), esc(&r.name))
-            },
-            format = esc(&r.format),
-            kind = if r.kind == "hosted" {
-                String::new()
-            } else {
-                format!(" {}", esc(&r.kind))
-            },
-            vis = if r.visibility.is_public() {
-                String::new()
-            } else {
-                format!(" <span class=\"tag\">{}</span>", r.visibility)
-            },
-            good = match r.good {
-                Some(true) => " ok",
-                Some(false) => " bad",
-                None => "",
-            },
-            state = esc(&r.state),
-            desc = if r.description.is_empty() {
-                String::new()
-            } else {
-                format!("<p class=\"desc\">{}</p>", esc(&r.description))
-            },
-            uses = if uses.is_empty() {
-                String::new()
-            } else {
-                format!("<details><summary>How to use</summary>{uses}</details>")
-            },
-        ));
-    }
+            .find(|m| r.kind == "mirror" && m.line.name == r.name)
+    };
+    let table: Vec<(&Row, &MirrorRow)> = rows
+        .iter()
+        .filter_map(|r| mirror_of(r).map(|m| (r, m)))
+        .collect();
+    let others: Vec<&Row> = rows.iter().filter(|r| mirror_of(r).is_none()).collect();
+    let mut list: String = others.iter().map(|r| article(r)).collect();
     if rows.is_empty() {
         list.push_str("<p class=\"empty\">Nothing here you may read.</p>");
     }
+    let listed = if table.is_empty() {
+        format!(
+            "<section class=\"card\"><div class=\"card-head\"><h2>Repositories</h2></div>\n{list}</section>"
+        )
+    } else if others.is_empty() {
+        mirror_card(&table)
+    } else {
+        format!(
+            "{}<section class=\"card\"><div class=\"card-head\"><h2>Also on this server</h2></div>\n{list}</section>",
+            mirror_card(&table)
+        )
+    };
     let bar = format!(
         "<span class=\"site\">{}</span><span class=\"where\">{}</span>",
         esc(&title),
         esc(&format!("{name}{shown}")),
     );
     let body = format!(
-        "<div><h1>{title}</h1><p class=\"meta\">{n} repositor{ies}</p></div>\n{head}\
-         <section class=\"card\"><div class=\"card-head\"><h2>Repositories</h2></div>\n{list}</section>{foot}\n",
+        "<div><h1>{title}</h1><p class=\"meta\">{n} repositor{ies}</p></div>\n{head}{listed}{foot}\n",
         title = esc(&title),
         n = rows.len(),
         ies = if rows.len() == 1 { "y" } else { "ies" },
@@ -725,7 +899,7 @@ mod tests {
             scope: None,
         };
         let all = rows(&app, &dev, "pkg.example.org", &list);
-        let page = html("pkg.example.org", "/", &all, None);
+        let page = html("pkg.example.org", "/", &all, &[], None);
         for (name, tag) in [
             ("hello", None),
             ("acme", Some("internal")),

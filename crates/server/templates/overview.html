@@ -31,7 +31,7 @@
 </div>
 <div class="grid-3">
   <section class="card">
-    <div class="card-head"><h2>Mirrors</h2><a class="hint" href="/schedules">Schedules</a></div>
+    <div class="card-head"><h2>Mirrors</h2><a class="hint" href="/mirrors">Status</a><a class="hint" href="/schedules">Schedules</a></div>
     {% if mirrors.is_empty() %}<p class="empty">No mirrors{% if !s.admin %} you may read{% endif %}.{% if s.admin %} <a href="/new#kind-mirror">Add one</a>.{% endif %}</p>{% else %}
     <ul class="lines">
       {% for m in mirrors %}<li><span class="dot{% if !m.state.is_empty() %} dot-{{ m.state }}{% endif %}" aria-hidden="true"></span><a class="line-name" href="/r/{{ m.name }}">{{ m.name }}</a><span class="line-meta{% if m.state == "bad" %} st-bad{% endif %}">{% match m.job %}{% when Some with (id) %}<a href="/jobs/{{ id }}">{{ m.words }}</a>{% when None %}{{ m.words }}{% endmatch %}{% if !m.next.is_empty() %} · {{ m.next }}{% endif %}</span></li>{% endfor %}

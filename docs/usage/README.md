@@ -778,7 +778,17 @@ mirror's last sync, a hosted repository's version) and how to use it
 a public repository, whose readers need no token, without what asks
 for a token either: its logins and credentials, and a client file
 that held nothing else). A repository that is not public is tagged
-`internal` or `private` (a group as it is read). A tree (files, deb,
+`internal` or `private` (a group as it is read). The mirrors come
+first, in a table of how each stands, as
+[`mirrors.json`](../operations.md#mirror-status-and-lag) says it: its
+last sync (a failed one says the last good tree is still served), when
+its last good sync ended, how long its upstream has been ahead (in step;
+behind; red once that is longer than its `lag_alert_hours`; not known
+where the lag watch does not ask), its next run, its size and its
+upstream (the host name alone, whole to who may write the mirror), with
+its How to use folded under its name, and links to `mirrors.json` and
+to a deb mirror's trace files; times are UTC. The other repositories
+follow, under Also on this server. A tree (files, deb,
 rpm, ...) is linked to be browsed; a registry (npm, OCI, ...) is named
 with its clients' commands. A shared prefix (`/team/` above
 `/team/ppa/`) shows the addresses under it the same way; one above no
@@ -1654,7 +1664,11 @@ packages across repositories by part of their name, and a file by its
 sha256 (`sha256:` before it or not): each path of a repository you may
 read that held it, from which version and when, whether the current
 version holds it, and the versions kept that do with their labels (as
-`pkgpod blob`). Schedules shows every mirror's schedule
+`pkgpod blob`). Mirrors (`/mirrors`, from the Overview's Mirrors card)
+shows how each mirror you may read stands, as a host's page does: its
+last sync (linked to its job), its last good one, how far its upstream
+is ahead, its next run, its size and its upstream (whole to who may
+write the mirror, else its host name). Schedules shows every mirror's schedule
 on one page, with the syncs of the next day (see
 [operations](../operations.md#scheduled-mirror-syncs)). Account holds
 your tokens and password; Teams the teams you are in, with their roles,

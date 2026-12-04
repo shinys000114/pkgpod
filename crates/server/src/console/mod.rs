@@ -32,6 +32,7 @@ type St = State<Arc<App>>;
 mod account;
 mod forms;
 pub(crate) mod login;
+mod mirrors;
 mod overview;
 mod package;
 mod packages;
@@ -54,6 +55,7 @@ mod versions;
 pub(crate) use account::*;
 pub(crate) use forms::*;
 pub(crate) use login::*;
+pub(crate) use mirrors::*;
 pub(crate) use overview::*;
 pub(crate) use package::*;
 pub(crate) use packages::*;
@@ -100,6 +102,7 @@ pub fn router() -> Router<Arc<App>> {
     Router::new()
         .route("/", get(overview_page))
         .route("/repos", get(index))
+        .route("/mirrors", get(mirrors_page))
         .route("/new", get(new_repo_page))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
@@ -320,6 +323,7 @@ pub(crate) fn section_title(section: &str) -> &'static str {
     match section {
         "overview" => "Overview",
         "repos" => "Repositories",
+        "mirrors" => "Mirrors",
         "search" => "Search",
         "jobs" => "Syncs & jobs",
         "schedules" => "Schedules",

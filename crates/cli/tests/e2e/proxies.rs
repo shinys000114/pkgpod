@@ -182,7 +182,8 @@ fn proxy_502s_and_note_upstream_hidden() {
 /// Where a proxy or a mirror fetches from, a proxy's upstream or a
 /// mirror's source, is shown only to those who may write it: on the
 /// host index a proxy's row says "proxy of <upstream>" to them and
-/// "proxy" to the others; the API's repository leaves the setting out
+/// "proxy" to the others, and a mirror's row of the mirrors' table its
+/// source to them and its host name alone to the others; the API's repository leaves the setting out
 /// of its settings for the others, and says so in `hidden`; the
 /// console's repository page, How to use, Settings and Sync tabs name
 /// it to them alone. A writer who is not an admin sees it, as an admin
@@ -226,7 +227,7 @@ fn upstream_hidden_from_callers_below_write() {
         let named = index.contains(&format!("proxy of {up}"));
         assert_eq!(named, sees, "{name}: {index}");
         assert_eq!(index.contains(&up_at), sees, "{name}: {index}");
-        assert!(!index.contains(&src_at), "{name}: {index}");
+        assert_eq!(index.contains(&src_at), sees, "{name}: {index}");
         let repo = |r: &str| -> Value {
             serde_json::from_str(&ask(format!("{}/api/v1/repos/{r}", s.api))).unwrap()
         };

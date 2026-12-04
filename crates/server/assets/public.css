@@ -9,6 +9,7 @@
   --muted: #5f6873; --line: #e2e5ea; --line-strong: #cfd4db;
   --accent: #2459d6; --accent-soft: #e8eefc;
   --ok: #17803a; --ok-soft: #e3f6e8; --bad: #c42b2b; --bad-soft: #fdebeb;
+  --warn: #9a6200; --warn-soft: #fdf3d8; --run: #1d64c9;
   --bar: #161b22; --bar-fg: #c6cdd5; --bar-muted: #8b949e;
   --code-bg: #0f1419; --code-fg: #d5dde5;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
@@ -19,6 +20,7 @@
     --muted: #8d97a3; --line: #283039; --line-strong: #353f4a;
     --accent: #5b8ff9; --accent-soft: #1c2b47;
     --ok: #4cc074; --ok-soft: #13301e; --bad: #f0706a; --bad-soft: #3a1717;
+    --warn: #e0a83a; --warn-soft: #36290e; --run: #6aa5ff;
     --bar: #0a0e13; --bar-fg: #b3bcc6; --bar-muted: #6e7781;
     --code-bg: #0a0e13;
   }
@@ -63,6 +65,20 @@ td a { overflow-wrap: anywhere; }
 .pill { display: inline-block; font-size: 12px; font-weight: 600; padding: .05rem .55rem; border-radius: 999px; }
 .pill.ok { background: var(--ok-soft); color: var(--ok); }
 .state { font-size: 13px; color: var(--muted); } .state.ok { color: var(--ok); } .state.bad { color: var(--bad); }
+.state.run { color: var(--run); }
+/* A host page's mirrors: how each stands, the lag's colour. */
+table.mirrors td { vertical-align: top; }
+table.mirrors td.mirror { min-width: 12rem; }
+table.mirrors .name { font-weight: 650; }
+table.mirrors details { margin-top: .4rem; font-size: 13px; }
+table.mirrors summary { cursor: pointer; color: var(--muted); }
+table.mirrors .meta { display: block; }
+table.mirrors td.up { color: var(--muted); overflow-wrap: anywhere; }
+.nowrap { white-space: nowrap; }
+.lag { display: inline-block; font-size: 12.5px; font-weight: 600; padding: 0 .5rem; border-radius: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.lag.ok { background: var(--ok-soft); color: var(--ok); }
+.lag.warn { background: var(--warn-soft); color: var(--warn); }
+.lag.bad { background: var(--bad-soft); color: var(--bad); }
 pre.code { margin: 0; background: var(--code-bg); color: var(--code-fg); border-radius: 9px; padding: .8rem 1rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 .step-label { margin: 0 0 .3rem; color: var(--muted); font-size: 13px; font-weight: 500; }
 /* Ways to use it, in tabs that need no script: a radio each. */

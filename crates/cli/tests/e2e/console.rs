@@ -2318,3 +2318,111 @@ fn console_label_form_makes_a_rolling_label() {
         (&json!(3), &json!("pinned"))
     );
 }
+
+/// MirrorStatus: a host's page has its mirrors in a table of how each
+/// stands (its last sync, its last good one, how far behind, its next
+/// run, its size, its upstream) with the status JSON beside it, and the
+/// other repositories below; the console's Mirrors page the same for
+/// every mirror its viewer reads. The upstream is its host name alone to
+/// an anonymous viewer and a reader, never its port or path; whole to
+/// who may write the mirror. A private mirror is not listed to who may
+/// not read it.
+#[test]
+fn console_mirror_status_hides_the_upstream_path_from_anonymous_viewers() {
+    let s = Server::start();
+    // Never synced: nothing asks it (no schedule).
+    let port = dead_port();
+    let far = format!("http://127.0.0.1:{port}/hidden-upstream-path/");
+    s.add_repo(&format!("far files mirror source={far} visibility=public"));
+    s.add_repo("tools files visibility=public");
+    s.cli_upload_text("a.txt", "hello", "tools -s path=a/");
+    let up = s.url("/tools/");
+    s.add_repo(&format!("near files mirror source={up} visibility=public"));
+    s.pkgpod("sync near --wait");
+    let acme = "http://acme.example.invalid/secret-path/";
+    s.add_repo(&format!("acme files mirror source={acme}"));
+
+    // The host's page, anonymous: the host name alone.
+    let (st, page) = get(&s.url("/"), None);
+    assert_eq!(st, 200, "{page}");
+    let row = |page: &str, name: &str| -> String {
+        let at = page
+            .find(&format!(">{name}</a>"))
+            .unwrap_or_else(|| panic!("{name}: {page}"));
+        let from = page[..at].rfind("<tr>").unwrap();
+        let to = at + page[at..].find("</tr>").unwrap();
+        page[from..to].to_string()
+    };
+    for want in [
+        "<h2>Mirrors</h2>",
+        "<a class=\"meta\" href=\"/.well-known/pkgpod/mirrors.json\">mirrors.json</a>",
+        "<h2>Also on this server</h2>",
+        "<a class=\"name\" href=\"tools/\">tools</a>",
+        "3 repositories",
+        "Times are UTC.",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    let r = row(&page, "far");
+    for want in [
+        "<span class=\"state\">never synced</span>",
+        "<span class=\"meta\">not known</span>",
+        "<td class=\"mono up\">127.0.0.1</td>",
+    ] {
+        assert!(r.contains(want), "{want}: {r}");
+    }
+    let r = row(&page, "near");
+    assert!(r.contains("<span class=\"state ok\">ok</span>"), "{r}");
+    for hidden in ["hidden-upstream-path", &format!(":{port}"), "acme"] {
+        assert!(!page.contains(hidden), "{hidden}: {page}");
+    }
+    // A server admin: whole, and the private one.
+    let pw = admin_password(&s);
+    let (_, page) = get(&s.url("/"), Some(("admin", &pw)));
+    for want in [
+        format!("<td class=\"mono up\">{far}</td>"),
+        format!("<td class=\"mono up\">{acme}</td>"),
+        "4 repositories".to_string(),
+    ] {
+        assert!(page.contains(&want), "{want}: {page}");
+    }
+
+    // The console's Mirrors page: a reader is shown the host, who may
+    // write the mirror the whole address; the private one to its readers.
+    s.add_user("reader", &[("far", "read"), ("near", "read")]);
+    s.add_user("writer", &[("far", "write"), ("near", "read")]);
+    let reader = Console::login(&s, "reader", "reader-password");
+    let (st, list) = console_page(&reader, "/mirrors");
+    assert_eq!(st, 200, "{list}");
+    for want in [
+        "<h1>Mirrors</h1>",
+        "<a class=\"repo-name\" href=\"/r/far\">far</a>",
+        "<td class=\"mono small addr\">127.0.0.1</td>",
+        ">never synced<",
+        "<span class=\"muted\">not known</span>",
+    ] {
+        assert!(list.contains(want), "{want}: {list}");
+    }
+    let near = list.split("href=\"/r/near\"").nth(1).unwrap();
+    let near = &near[..near.find("</tr>").unwrap()];
+    assert!(
+        near.contains("st-ok") && near.contains("href=\"/jobs/") && near.contains(">ok</a>"),
+        "{near}"
+    );
+    for hidden in ["hidden-upstream-path", &format!(":{port}"), "acme"] {
+        assert!(!list.contains(hidden), "{hidden}: {list}");
+    }
+    let writer = Console::login(&s, "writer", "writer-password");
+    let list = writer.text("/mirrors");
+    assert!(list.contains(&format!(">{far}</td>")), "{list}");
+    assert!(!list.contains("acme"), "{list}");
+    let boss = Console::admin(&s, "boss");
+    let list = boss.text("/mirrors");
+    assert!(list.contains(&format!(">{acme}</td>")), "{list}");
+    // The Overview's Mirrors card leads there.
+    let home = reader.text("/");
+    assert!(
+        home.contains("<a class=\"hint\" href=\"/mirrors\">Status</a>"),
+        "{home}"
+    );
+}

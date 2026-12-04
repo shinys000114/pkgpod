@@ -2044,7 +2044,10 @@ that host, or, where the caller may read none of those, the mirrors
 without an address, as the host's page lists repositories; of those,
 the ones the caller may read (anonymous callers: the public ones). An
 anonymous answer may be kept by a shared cache but is revalidated
-(`Vary: Authorization`); one with credentials is private.
+(`Vary: Authorization`); one with credentials is private. The host's
+page shows the same mirrors in a table (see [host
+pages](usage/README.md#host-pages)), and the console's Mirrors page
+every mirror its viewer may read.
 
 The lag watch asks, every hour (the first time a minute after the
 start), each deb mirror with a `schedule` where its upstream stands,

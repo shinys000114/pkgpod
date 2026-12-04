@@ -1,0 +1,30 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{% extends "base.html" %}
+{% block title %}Mirrors · pkgpod{% endblock %}
+{% block main %}
+<div class="page-head">
+  <div class="title"><h1>Mirrors</h1><p class="sub">How each mirror you may read stands: its last sync, how far its upstream is ahead, its next run and its size.</p></div>
+  <div class="actions"><a class="button" href="/schedules">Schedules</a></div>
+</div>
+<div class="card">
+  {% if rows.is_empty() %}<p class="empty">No mirrors{% if !s.admin %} you may read{% endif %}.{% if s.admin %} <a href="/new#kind-mirror">Add one</a>.{% endif %}</p>{% else %}
+  <div class="table-wrap"><table class="repos mirrors">
+    <thead><tr><th>Mirror</th><th>Status</th><th>Last good sync</th><th>Behind upstream</th><th>Next sync</th><th class="num">Size</th><th>Upstream</th></tr></thead>
+    <tbody>
+    {% for r in rows %}<tr>
+      <td class="repo-cell"><a class="repo-name" href="/r/{{ r.line.name }}">{{ r.line.name }}</a>
+        <div class="repo-meta"><span class="fmt fmt-{{ r.line.format }}">{{ r.line.format_title }}</span></div>
+        {% if !r.line.detail.is_empty() %}<div class="muted small">{{ r.line.detail }}</div>{% endif %}</td>
+      <td class="wrap status{% if !r.line.state.is_empty() %} st-{{ r.line.state }}{% endif %}"><span class="dot{% if !r.line.state.is_empty() %} dot-{{ r.line.state }}{% endif %}" aria-hidden="true"></span>{% match r.job %}{% when Some with (id) %}<a href="/jobs/{{ id }}">{{ r.line.status }}</a>{% when None %}{{ r.line.status }}{% endmatch %}{% if !r.line.note.is_empty() %}<div class="muted small">{{ r.line.note }}</div>{% endif %}</td>
+      <td class="nowrap">{{ r.line.last_good }}</td>
+      <td>{% if r.line.lag.is_empty() %}<span class="muted">{{ r.line.behind }}</span>{% else %}<span class="pill {{ r.line.lag }}">{{ r.line.behind }}</span>{% endif %}</td>
+      <td class="nowrap muted">{{ r.line.next }}</td>
+      <td class="num">{{ r.line.size }}</td>
+      <td class="mono small addr">{{ r.line.upstream }}</td>
+    </tr>{% endfor %}
+    </tbody>
+  </table></div>
+  <div class="card-body muted small">Behind upstream: how long the upstream has had a newer archive, as the hourly lag watch last found (deb mirrors with a schedule); red past the mirror's lag_alert_hours. Who may write a mirror sees its whole upstream, the others its host name.</div>
+  {% endif %}
+</div>
+{% endblock %}
