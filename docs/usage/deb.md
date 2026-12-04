@@ -501,6 +501,12 @@ A repository with `sign=false` is exported unsigned, as it is served
 (`[trusted=yes]` then). Its `Snapshots:` line, where it has one, names
 the server's addresses, which the copy's clients may not reach.
 
+A mirror that keeps its syncs exports a sync the same way (`pkgpod
+export debian@before-upgrade`): its tree as the sync left it, its
+links (`dists/stable`) as symbolic links, and, re-signed, its dists'
+Release files as its snapshot address makes them with `key.asc`, our
+key; otherwise the upstream's, as received.
+
 ## Mirrors
 
 A mirror follows an upstream archive and serves what it received,
@@ -632,6 +638,10 @@ key (`key`, else the default) instead of the upstream's, and its own
 source and a `keyring`: what is signed with our key is checked first.
 The received tree keeps the upstream's files; turning `resign` off
 serves them again, and a change of key is followed without a sync.
+The Release text served is the upstream's but for its `Signed-By`,
+which names the upstream's keys (apt would then refuse the next
+Release, signed by ours): it goes, and names our keys during a
+rotation of ours, as a hosted repository's does.
 
 ```sh
 pkgpod repo set debian resign=true key=main
@@ -657,6 +667,16 @@ address. A re-signed mirror's earlier Release files are made as a
 hosted repository's are at those addresses: the upstream's Release the
 version holds, checked against the `keyring`, without its
 `Valid-Until`, signed with our key as it is now.
+
+A re-signed one with an address (`urls`) names its snapshots in the
+Release files it signs, the tree's and each version's: `Snapshots:
+<first address>@@SNAPSHOTID@/` in place of the upstream's own, so
+`apt update --snapshot` and deb822 `Snapshot:` read its syncs with
+nothing set on the client, as for a hosted repository
+([Clients](#clients)). apt reads the line only where the Release has an
+Origin or a Label, so it is put only where the upstream's has one
+(Debian's and Ubuntu's do). A mirror that keeps the upstream's
+signature adds no line, which that signature does not cover.
 
 ```sh
 pkgpod repo set debian versions=true

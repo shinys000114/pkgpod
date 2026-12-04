@@ -1762,6 +1762,18 @@ fn snapshots(settings: &Value) -> Option<String> {
     Some(format!("{first}{sep}@@SNAPSHOTID@/"))
 }
 
+/// The `Snapshots:` field a deb mirror with `settings` (as stored)
+/// serves in its dists' Release files, which it signs itself: a mirror
+/// that keeps its syncs as versions (`versions`), served at `@<time>/`,
+/// and re-signs (`resign`: the upstream's signature covers no line of
+/// ours) has its first address's, as a hosted repository has
+/// ([`snapshots`]). None for another, or one without an address.
+pub fn mirror_snapshots(settings: &Value) -> Option<String> {
+    (bool_of(settings, "versions") && bool_of(settings, "resign"))
+        .then(|| snapshots(settings))
+        .flatten()
+}
+
 /// The files of `dists/<name>/`, relative to it; `signed_by`: the keys
 /// that sign them.
 #[allow(clippy::too_many_arguments)]
@@ -1986,6 +1998,24 @@ mod tests {
             );
         }
         assert_eq!(snapshots_ignored(Kind::Mirror, "ppa", &urls), None);
+    }
+
+    /// A mirror's Release files name its snapshots where it keeps its
+    /// syncs, signs them itself and has an address; not otherwise.
+    #[test]
+    fn snapshot_line_of_a_versioned_resigned_mirror() {
+        let at = "https://pkg.example.org/debian/@@SNAPSHOTID@/";
+        let all =
+            json!({"urls": ["https://pkg.example.org/debian/"], "versions": true, "resign": true});
+        assert_eq!(mirror_snapshots(&all).as_deref(), Some(at));
+        for off in ["versions", "resign"] {
+            let mut s = all.clone();
+            s[off] = json!(false);
+            assert_eq!(mirror_snapshots(&s), None, "{off}");
+        }
+        let mut s = all.clone();
+        s["urls"] = json!([]);
+        assert_eq!(mirror_snapshots(&s), None);
     }
 
     /// A mirror's source is read as its address is: an http(s) one or

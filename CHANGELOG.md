@@ -735,7 +735,15 @@ Operations:
   never touches the tree. The first version hashes the whole tree once,
   resumed by the next sync where a sync stopped, its progress in the
   job's log; later ones read only the files that changed. A dump holds
-  no mirror's versions.
+  no mirror's versions. A re-signed one with an address names its
+  snapshots in the Release files it signs (`Snapshots: <first
+  address>@@SNAPSHOTID@/`, where the upstream's Release has an Origin
+  or a Label), so `apt update --snapshot` reads its syncs with nothing
+  set on the client; a re-signed mirror's Release no longer carries
+  the upstream's `Signed-By`, with which apt would refuse the next. A
+  sync is exported as a hosted version is (`pkgpod export
+  mirror@label`): its links as symbolic links, and a re-signed one's
+  Release files and `key.asc` as its snapshot address makes them.
 - Jobs: syncs, imports and the server's republishes, one at a time per
   repository, each with a log (streamed live in the console, in
   backups); a job's id is never given again. Ended jobs older than

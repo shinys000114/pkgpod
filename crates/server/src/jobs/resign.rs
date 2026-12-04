@@ -15,6 +15,14 @@
 //! rotated since is followed and no old key is needed. So are a
 //! re-signed mirror's versions (one that keeps its syncs): the
 //! upstream's Release its version holds, checked against the keyring.
+//!
+//! A re-signed Release names what we sign it with, not the upstream: its
+//! `Signed-By` (the keys that sign the next one) is ours during a
+//! rotation and none otherwise, as a hosted one's; and a mirror that
+//! keeps its syncs, with an address, names where its snapshots are
+//! (`Snapshots:`, [`pkgpod_deb::format::mirror_snapshots`]) in place of
+//! the upstream's, where the Release has an Origin or a Label (apt reads
+//! the field only then).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -99,12 +107,15 @@ impl Resigner {
     /// (the upstream's, armored) and signed with `key`; `None` when the
     /// dist has none. What lies in the tree is checked again here, not
     /// trusted: it may have been received before the keyring was set.
+    /// Its `Signed-By` is ours, and so is its `Snapshots:`, `snapshots`
+    /// where it is some ([`restamped`]).
     pub fn dist(
         &self,
         keys: &Keys,
         key: Option<&str>,
         keyring: &str,
         dir: &Path,
+        snapshots: Option<&str>,
     ) -> Result<Option<Arc<Signed>>> {
         let read = |name: &str| match std::fs::read(dir.join(name)) {
             Ok(b) => Ok(Some(b)),
@@ -126,11 +137,19 @@ impl Resigner {
                     .unwrap_or_default(),
             );
         }
+        h.push(':');
+        h.push_str(snapshots.unwrap_or_default());
         let k = (dir.to_path_buf(), h, fpr);
         let s = self.kept(k, || {
             let where_ = dir.display().to_string();
             let files = (inrelease.as_deref(), release.as_deref(), gpg.as_deref());
-            signed_by(&signers, upstream_release(keyring, files, &where_)?)
+            let text = upstream_release(keyring, files, &where_)?;
+            let ours = Ours {
+                valid_until: true,
+                signed_by: &named(&signers),
+                snapshots,
+            };
+            signed_by(&signers, restamped(&text, &ours))
         })?;
         Ok(Some(s))
     }
@@ -206,8 +225,9 @@ impl Resigner {
     /// checked against `keyring` as the tree's are (a version may have
     /// been made before the keyring was set): without its `Valid-Until`,
     /// signed with `key` as it is now, as a hosted version's are
-    /// ([`Resigner::snapshot`]). `None` where the dist has none; `what`
-    /// names it in an error.
+    /// ([`Resigner::snapshot`]), its `Snapshots:` `snapshots` where it
+    /// is some, as the tree's ([`Resigner::dist`]). `None` where the
+    /// dist has none; `what` names it in an error.
     pub fn mirror_snapshot(
         &self,
         keys: &Keys,
@@ -215,6 +235,7 @@ impl Resigner {
         keyring: &str,
         files: ReleaseFiles<'_>,
         what: &str,
+        snapshots: Option<&str>,
     ) -> Result<Option<Arc<Signed>>> {
         if files.0.is_none() && files.1.is_none() {
             return Ok(None);
@@ -225,11 +246,18 @@ impl Resigner {
             h.push(':');
             h.push_str(&b.map(|b| Digest::of(b).hex()).unwrap_or_default());
         }
+        h.push(':');
+        h.push_str(snapshots.unwrap_or_default());
         // Apart from the dists of trees, whose keys are their paths.
         let k = (PathBuf::from("@snapshot"), h, fpr);
         let s = self.kept(k, || {
             let text = upstream_release(keyring, files, what)?;
-            signed_by(&signers, snapshot_release(&text, &named(&signers)))
+            let ours = Ours {
+                valid_until: false,
+                signed_by: &named(&signers),
+                snapshots,
+            };
+            signed_by(&signers, restamped(&text, &ours))
         })?;
         Ok(Some(s))
     }
@@ -248,8 +276,8 @@ impl Resigner {
     }
 }
 
-/// What a snapshot's Release names in `Signed-By`: the keys that sign
-/// it during a rotation, none otherwise ([`snapshot_release`]).
+/// What a Release signed by us names in `Signed-By`: the keys that sign
+/// it during a rotation, none otherwise ([`restamped`]).
 fn named(signers: &[Arc<PgpKey>]) -> Vec<String> {
     match signers {
         [_, _, ..] => pkgpod_deb::sign::fingerprints(signers),
@@ -286,26 +314,88 @@ fn upstream_release(keyring: &str, files: ReleaseFiles<'_>, what: &str) -> Resul
 
 /// A dist's Release text as a snapshot address serves it: without its
 /// `Valid-Until` line, and with `Signed-By` naming `signed_by` (none
-/// where it is empty) in place of the one it had, where a version
-/// published now has it (before `Architectures`, else before the first
-/// table of hashes, else last); the rest as it is, byte for byte. Both
-/// fields are one line each.
+/// where it is empty) in place of the one it had ([`restamped`]); the
+/// rest as it is, byte for byte.
 pub fn snapshot_release(text: &[u8], signed_by: &[String]) -> Vec<u8> {
+    let ours = Ours {
+        valid_until: false,
+        signed_by,
+        snapshots: None,
+    };
+    restamped(text, &ours)
+}
+
+/// What a Release text served signed by us has of ours ([`restamped`]).
+struct Ours<'a> {
+    /// Its `Valid-Until` kept (the current address's), or left out (a
+    /// snapshot's, which does not expire).
+    valid_until: bool,
+    /// The keys `Signed-By` names: those that sign during a rotation,
+    /// none otherwise ([`named`]).
+    signed_by: &'a [String],
+    /// The `Snapshots:` field in place of the one it has (some: a
+    /// mirror's, [`pkgpod_deb::format::mirror_snapshots`]); none: the
+    /// one it has stays.
+    snapshots: Option<&'a str>,
+}
+
+/// A dist's Release `text` with `ours`: its `Signed-By` left out (an
+/// upstream's names its keys, which sign none of ours), and `Valid-Until`
+/// where `ours` says; `Snapshots:` and `Signed-By` put where a version
+/// published now has them (before `Architectures`, else before the
+/// first table of hashes, else last), the former only where the text
+/// has an Origin or a Label, which apt reads it with (its own then left
+/// out); the rest as it is, byte for byte. A field left out goes with
+/// its continuation lines.
+fn restamped(text: &[u8], ours: &Ours) -> Vec<u8> {
     let field = |l: &[u8], name: &str| {
         l.len() > name.len()
             && l[..name.len()].eq_ignore_ascii_case(name.as_bytes())
             && l[name.len()] == b':'
     };
+    let value = |l: &[u8], name: &str| {
+        String::from_utf8_lossy(&l[name.len() + 1..])
+            .trim()
+            .to_string()
+    };
+    let lines: Vec<&[u8]> = text.split_inclusive(|b| *b == b'\n').collect();
+    let named = lines.iter().any(|l| {
+        ["Origin", "Label"]
+            .iter()
+            .any(|f| field(l, f) && !value(l, f).is_empty())
+    });
+    let snapshots = ours.snapshots.filter(|_| named);
+    let mut gone = vec!["Signed-By"];
+    if !ours.valid_until {
+        gone.push("Valid-Until");
+    }
+    if snapshots.is_some() {
+        gone.push("Snapshots");
+    }
+    let mut add = String::new();
+    if let Some(s) = snapshots {
+        add.push_str(&format!("Snapshots: {s}\n"));
+    }
+    if !ours.signed_by.is_empty() {
+        add.push_str(&format!("Signed-By: {}\n", ours.signed_by.join(",")));
+    }
     let before = ["Architectures", "MD5Sum", "SHA1", "SHA256", "SHA512"];
-    let line = format!("Signed-By: {}\n", signed_by.join(","));
-    let mut put = signed_by.is_empty();
-    let mut out = Vec::with_capacity(text.len() + line.len());
-    for l in text.split_inclusive(|b| *b == b'\n') {
-        if field(l, "Valid-Until") || field(l, "Signed-By") {
+    let mut put = add.is_empty();
+    let mut skipping = false;
+    let mut out = Vec::with_capacity(text.len() + add.len());
+    for l in lines {
+        if l.starts_with(b" ") || l.starts_with(b"\t") {
+            if !skipping {
+                out.extend_from_slice(l);
+            }
+            continue;
+        }
+        skipping = gone.iter().any(|f| field(l, f));
+        if skipping {
             continue;
         }
         if !put && before.iter().any(|f| field(l, f)) {
-            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(add.as_bytes());
             put = true;
         }
         out.extend_from_slice(l);
@@ -314,7 +404,7 @@ pub fn snapshot_release(text: &[u8], signed_by: &[String]) -> Vec<u8> {
         if out.last().is_some_and(|b| *b != b'\n') {
             out.push(b'\n');
         }
-        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(add.as_bytes());
     }
     out
 }
@@ -420,5 +510,67 @@ mod tests {
         );
         let bare = String::from_utf8(snapshot_release(b"Suite: noble", &two)).unwrap();
         assert_eq!(bare, "Suite: noble\nSigned-By: CCCC,DDDD\n");
+    }
+
+    /// A re-signed mirror's Release names its own snapshots in place of
+    /// the upstream's, before the keys that sign it, where it has an
+    /// Origin or a Label; the upstream's Signed-By (and its folded
+    /// lines) goes, the current address keeps Valid-Until, a snapshot
+    /// address does not. Without an Origin or a Label, or without a
+    /// line of ours, its own Snapshots stays.
+    #[test]
+    fn snapshot_line_of_a_resigned_mirror_release() {
+        let text = "Origin: Debian\nSuite: stable\nValid-Until: Fri, 11 Dec 2026 00:00:00 UTC\n\
+                    Snapshots: https://snapshot.example.org/@SNAPSHOTID@/\n\
+                    Signed-By: AAAA,\n BBBB\nArchitectures: amd64\n\
+                    SHA256:\n 0123 10 main/binary-amd64/Packages\n";
+        let at = "https://pkg.example.org/debian/@@SNAPSHOTID@/";
+        let ours = |valid_until: bool, signed_by: &[String], snapshots: Option<&str>| {
+            let o = Ours {
+                valid_until,
+                signed_by,
+                snapshots,
+            };
+            String::from_utf8(restamped(text.as_bytes(), &o)).unwrap()
+        };
+        let tree = ours(true, &[], Some(at));
+        assert_eq!(
+            tree,
+            format!(
+                "Origin: Debian\nSuite: stable\nValid-Until: Fri, 11 Dec 2026 00:00:00 UTC\n\
+                 Snapshots: {at}\nArchitectures: amd64\n\
+                 SHA256:\n 0123 10 main/binary-amd64/Packages\n"
+            )
+        );
+        let two = ["CCCC".to_string(), "DDDD".to_string()];
+        let snap = ours(false, &two, Some(at));
+        let want = tree
+            .replace("Valid-Until: Fri, 11 Dec 2026 00:00:00 UTC\n", "")
+            .replace("Architectures:", "Signed-By: CCCC,DDDD\nArchitectures:");
+        assert_eq!(snap, want);
+        // No line of ours: the upstream's own stays.
+        let kept = ours(true, &[], None);
+        assert!(
+            kept.contains("Snapshots: https://snapshot.example.org/"),
+            "{kept}"
+        );
+        assert!(!kept.contains("BBBB"), "{kept}");
+        // Neither an Origin nor a Label: apt would not read ours.
+        let bare = text.replace("Origin: Debian\n", "");
+        let o = Ours {
+            valid_until: true,
+            signed_by: &[],
+            snapshots: Some(at),
+        };
+        let got = String::from_utf8(restamped(bare.as_bytes(), &o)).unwrap();
+        assert!(!got.contains(at), "{got}");
+        assert!(
+            got.contains("Snapshots: https://snapshot.example.org/"),
+            "{got}"
+        );
+        let labelled = format!("Label: Debian\n{bare}");
+        let got = String::from_utf8(restamped(labelled.as_bytes(), &o)).unwrap();
+        assert!(got.contains(&format!("Snapshots: {at}\n")), "{got}");
+        assert_eq!(got.matches("Snapshots:").count(), 1, "{got}");
     }
 }

@@ -12,9 +12,11 @@
 //! its key as it is now, and `key.asc`, the keys that sign now), the
 //! rest as stored. Its first entry is `toc.json`: the version, and each
 //! file's path, size and sha256 as the tar holds it (a files
-//! repository's links, as symbolic links, apart). A repository that
-//! keeps no versions (a group, a proxy, a mirror without them) has
-//! nothing to export (409).
+//! repository's links and a mirror's, as symbolic links, apart). A
+//! mirror that keeps its syncs exports a sync's tree so (a re-signed
+//! deb mirror's Release files and `key.asc` as its snapshot address
+//! makes them). A repository that keeps no versions (a group, a proxy,
+//! a mirror without them) has nothing to export (409).
 //!
 //! Every refusal comes before the first byte. The tar is written as it
 //! is sent, from a blocking task: a file of the store that cannot be
@@ -40,6 +42,9 @@ use crate::{App, Error, Result};
 
 /// The table of contents' name, the tar's first entry.
 pub const TOC: &str = "toc.json";
+
+/// The keys that sign what a repository serves, at its top.
+const KEY: &str = "key.asc";
 
 /// The header naming the number of the version exported.
 pub const VERSION_HEADER: &str = "x-pkgpod-version";
@@ -102,8 +107,10 @@ pub(crate) async fn export(
     let (r, version, mut items) = blocking(&app, move |app| {
         let r = app.repo_for(&c, &repo, Role::Read)?;
         let v = chosen(app, &r, q.version.as_deref())?;
-        let plain = app.registry.tree(&r.format).plain;
-        let items = walk(app.engine.objects(), &v, plain)?;
+        // A mirror's links are followed at its snapshot addresses, as a
+        // files tree's are: kept as links.
+        let links = app.registry.tree(&r.format).plain || r.kind == Kind::Mirror;
+        let items = walk(app.engine.objects(), &v, links)?;
         Ok((r, v, items))
     })
     .await?;
@@ -128,6 +135,23 @@ pub(crate) async fn export(
                     mtime: *mtime,
                 };
             }
+        }
+        // A mirror's `key.asc`, which its version does not hold, where
+        // its snapshot address serves one (a re-signed deb mirror's
+        // key, which signs the Release files made above).
+        let key = vec![KEY.to_string()];
+        if r.kind == Kind::Mirror
+            && !items.iter().any(|i| i.path() == KEY)
+            && let Some(a) = h.snapshot_file(&app, &r, &version, &key, false, None).await
+            && a.status().is_success()
+        {
+            let body = made(&r, KEY, a).await?;
+            let mtime = version.created;
+            items.push(Item::Made {
+                path: KEY.to_string(),
+                body,
+                mtime,
+            });
         }
     }
     let toc = toc(&r, &version, &items);
@@ -210,14 +234,15 @@ fn chosen(app: &App, r: &RepoInfo, asked: Option<&str>) -> Result<Version> {
 }
 
 /// The entries of version `v`'s served tree, each directory before
-/// what it holds, in name order. A link of a plain (files) tree is a
-/// link; another format's links are not served, nor exported.
-fn walk(objects: &Objects, v: &Version, plain: bool) -> Result<Vec<Item>> {
+/// what it holds, in name order. With `links` (a plain, files, tree's,
+/// or a mirror's) a link is a link; another's links are not served, nor
+/// exported.
+fn walk(objects: &Objects, v: &Version, links: bool) -> Result<Vec<Item>> {
     fn go(
         objects: &Objects,
         id: &Digest,
         prefix: &str,
-        plain: bool,
+        links: bool,
         created: i64,
         out: &mut Vec<Item>,
     ) -> Result<()> {
@@ -230,7 +255,7 @@ fn walk(objects: &Objects, v: &Version, plain: bool) -> Result<Vec<Item>> {
             match e {
                 Entry::Dir { id } => {
                     out.push(Item::Dir(path.clone()));
-                    go(objects, id, &path, plain, created, out)?;
+                    go(objects, id, &path, links, created, out)?;
                 }
                 Entry::Blob { sha256, size, meta } => out.push(Item::Blob {
                     path,
@@ -241,7 +266,7 @@ fn walk(objects: &Objects, v: &Version, plain: bool) -> Result<Vec<Item>> {
                         .and_then(serde_json::Value::as_i64)
                         .unwrap_or(created),
                 }),
-                Entry::Ref { target } if plain => out.push(Item::Link {
+                Entry::Ref { target } if links => out.push(Item::Link {
                     path,
                     target: target.clone(),
                 }),
@@ -251,7 +276,7 @@ fn walk(objects: &Objects, v: &Version, plain: bool) -> Result<Vec<Item>> {
         Ok(())
     }
     let mut out = Vec::new();
-    go(objects, &v.served(), "", plain, v.created, &mut out)?;
+    go(objects, &v.served(), "", links, v.created, &mut out)?;
     Ok(out)
 }
 

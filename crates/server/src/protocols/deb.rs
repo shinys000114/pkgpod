@@ -118,6 +118,7 @@ async fn mirror_snapshot(
     let keyring = repo.setting_str("keyring").to_string();
     let dir = rel[..rel.len() - 1].join("/");
     let what = format!("{} version {} {dir}", repo.name, version.seq);
+    let snapshots = pkgpod_deb::format::mirror_snapshots(&repo.settings);
     let (app2, repo2, root) = (app.clone(), repo.clone(), version.served());
     let body = tokio::task::spawn_blocking(move || -> crate::Result<Option<Vec<u8>>> {
         if is_key {
@@ -135,9 +136,14 @@ async fn mirror_snapshot(
         let (inrelease, release, gpg) =
             (read("InRelease")?, read("Release")?, read("Release.gpg")?);
         let files = (inrelease.as_deref(), release.as_deref(), gpg.as_deref());
-        let signed =
-            app2.resigner
-                .mirror_snapshot(&app2.keys, key.as_deref(), &keyring, files, &what)?;
+        let signed = app2.resigner.mirror_snapshot(
+            &app2.keys,
+            key.as_deref(),
+            &keyring,
+            files,
+            &what,
+            snapshots.as_deref(),
+        )?;
         Ok(signed.map(|s| match name.as_str() {
             "InRelease" => s.inrelease.clone(),
             "Release.gpg" => s.gpg.clone(),
@@ -234,7 +240,10 @@ async fn snapshot(
 }
 
 /// The files a re-signed deb mirror serves instead of its tree's: the
-/// Release files of its dists and `key.asc`. `None`: from the tree.
+/// Release files of its dists and `key.asc`. `None`: from the tree. One
+/// that keeps its syncs names where its snapshots are in its Release
+/// files, as a hosted repository with an address does
+/// ([`pkgpod_deb::format::mirror_snapshots`]).
 async fn resigned(
     app: &Arc<App>,
     repo: &pkgpod_engine::RepoInfo,
@@ -253,6 +262,7 @@ async fn resigned(
     }
     let tree = repo.tree_dir();
     let dir = tree.join(rel[..rel.len() - 1].join("/"));
+    let snapshots = pkgpod_deb::format::mirror_snapshots(&repo.settings);
     let app2 = app.clone();
     let body = tokio::task::spawn_blocking(move || -> crate::Result<Option<Vec<u8>>> {
         if is_key {
@@ -264,7 +274,13 @@ async fn resigned(
         }
         Ok(app2
             .resigner
-            .dist(&app2.keys, key.as_deref(), &keyring, &dir)?
+            .dist(
+                &app2.keys,
+                key.as_deref(),
+                &keyring,
+                &dir,
+                snapshots.as_deref(),
+            )?
             .map(|s| match name.as_str() {
                 "InRelease" => s.inrelease.clone(),
                 "Release.gpg" => s.gpg.clone(),

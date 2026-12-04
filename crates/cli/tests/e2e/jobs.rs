@@ -3844,3 +3844,125 @@ fn mirror_status_json_after_a_sync() {
     assert_eq!(v[0]["status"], "none", "{v}");
     assert_eq!(v[1]["upstream"], source.as_str(), "{v}");
 }
+
+/// A re-signed deb mirror that keeps its syncs, with an address: the
+/// Release files it signs, its tree's and each version's, name where its
+/// snapshots are (once: the upstream's has an Origin, which apt reads
+/// the line with), so `apt update --snapshot <time>` with nothing set on
+/// the client reads the sync current then. A sync exported is what its
+/// snapshot address serves: our key, which the version does not hold,
+/// and its Release files with that line, without the upstream's
+/// Valid-Until, signed by us; its number exports it too.
+#[test]
+fn versioned_deb_mirror_snapshots_line_and_export() {
+    if !have("dpkg-deb") || !have("gpg") || !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    key(&s, "main");
+    key(&s, "ours");
+    public_deb(&s, "up", "name=stable components=main");
+    s.pkgpod("repo set up valid_days=7 origin=acme");
+    upload_deb(&s, "up", "hello", "1.0", "all", "");
+    let (_, up_key) = get(&s.url("/up/key.asc"), None);
+    let keyring = format!("keyring={up_key}");
+    let base = s.url("/mir/");
+    let spec = format!(
+        "mir deb mirror source={} dists=stable components=main visibility=public \
+         urls={base} versions=true resign=true key=ours",
+        s.url("/up/")
+    );
+    s.add_repo_with(&spec, &[&keyring]);
+    let out = s.pkgpod("sync mir --wait");
+    assert!(out.contains("; version 1"), "{out}");
+    upload_deb(&s, "up", "hello", "2.0", "all", "");
+    let out = s.pkgpod("sync mir --wait");
+    assert!(out.contains("; version 2"), "{out}");
+    let read = |path: &str| get(&s.url(path), None);
+    let up = read("/up/dists/stable/Release").1;
+    assert!(up.starts_with("Origin: acme\n") && !up.contains("Snapshots:"));
+    let line = format!("\nSnapshots: {base}@@SNAPSHOTID@/\n");
+    for at in ["/mir/dists/stable/", "/mir/@1/dists/stable/"] {
+        for f in ["Release", "InRelease"] {
+            let (st, text) = read(&format!("{at}{f}"));
+            assert_eq!(st, 200, "{at}{f}: {text}");
+            assert!(text.contains(&line), "{at}{f}: {text}");
+            assert_eq!(text.matches("Snapshots:").count(), 1, "{text}");
+        }
+    }
+    assert!(read("/mir/dists/stable/Release").1.contains("Valid-Until"));
+    assert!(
+        !read("/mir/@1/dists/stable/Release")
+            .1
+            .contains("Valid-Until")
+    );
+    let (_, our_key) = read("/mir/key.asc");
+
+    if have("apt-get") {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            - 30 * 86400;
+        sql(
+            &s,
+            &format!(
+                "UPDATE versions SET created = {start} + seq * 3600,
+                     replaced = CASE WHEN replaced IS NULL THEN NULL
+                                     ELSE {start} + (seq + 1) * 3600 END
+                 WHERE repo = (SELECT id FROM repos WHERE name = 'mir')"
+            ),
+        );
+        let lists = [format!("{base} stable main")];
+        let a = apt_dir(s.dir.path(), "apt-snapshot", Some(&our_key), &lists);
+        apt_ok(&a, &["update"]);
+        for (seq, want) in [(1, "1.0"), (2, "2.0")] {
+            let id = mirror_time(start + seq * 3600 + 1800);
+            apt_ok(&a, &["update", "--snapshot", &id]);
+            apt_ok(&a, &["download", "--snapshot", &id, "hello"]);
+            let deb = a.join(format!("hello_{want}_all.deb"));
+            assert!(deb.is_file(), "{id}: hello {want} not fetched");
+            std::fs::remove_file(deb).unwrap();
+        }
+    }
+
+    // Exported: version 1 by its label, and by its number.
+    s.pkgpod("label mir first --version 1");
+    for at in ["mir@first", "mir@1"] {
+        let tar = s.dir.path().join(format!("{at}.tar"));
+        let out = s.cli(&["export", at, "-o", tar.to_str().unwrap()]).unwrap();
+        assert!(out.contains("version 1 exported"), "{out}");
+        let dir = s.dir.path().join(format!("{at}.d"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = Command::new("tar")
+            .arg("-xf")
+            .arg(&tar)
+            .arg("-C")
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let file = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap_or_default();
+        assert_eq!(file("key.asc"), our_key, "{at}");
+        let rel = file("dists/stable/Release");
+        assert!(rel.contains(&line) && !rel.contains("Valid-Until"), "{rel}");
+        let signed = file("dists/stable/InRelease");
+        assert!(signed.contains("BEGIN PGP SIGNED MESSAGE"), "{signed}");
+        assert!(signed.contains(&line), "{signed}");
+        assert_eq!(signed, read("/mir/@1/dists/stable/InRelease").1, "{at}");
+        let toc: Value = serde_json::from_str(&file("toc.json")).unwrap();
+        assert_eq!(toc["version"], 1, "{toc}");
+        let paths: Vec<&str> = toc["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert!(paths.contains(&"key.asc"), "{paths:?}");
+        assert!(
+            paths.contains(&"pool/main/h/hello/hello_1.0_all.deb"),
+            "{paths:?}"
+        );
+        assert!(!paths.iter().any(|p| p.contains("hello_2.0")), "{paths:?}");
+    }
+}

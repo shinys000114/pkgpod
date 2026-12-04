@@ -1001,10 +1001,12 @@ it is now, and its `key.asc` ([deb](deb.md#offline-copies)). Its first
 entry, `toc.json`, names the version (`repo`, `format`, `version`,
 `labels`, `created`, `root`, the digest of the tree it serves, and
 `exported`) and lists every file with its `path`, `size` and `sha256`
-as the tar holds it (a files repository's links, as symbolic links
-relative to where they are, apart in `links`): a copy is checked with
-it. A group, a proxy, and a mirror that keeps no versions have nothing
-to export (409). This is not `pkgpod admin export`, which dumps a
+as the tar holds it (a files repository's links and a mirror's, as
+symbolic links relative to where they are, apart in `links`): a copy is
+checked with it. A mirror that keeps its syncs exports a sync's tree
+(a re-signed deb mirror's Release files and `key.asc` made as for a
+hosted one). A group, a proxy, and a mirror that keeps no versions have
+nothing to export (409). This is not `pkgpod admin export`, which dumps a
 whole server for another pkgpod to import.
 
 ```sh
