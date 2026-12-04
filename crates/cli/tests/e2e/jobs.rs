@@ -3966,3 +3966,134 @@ fn versioned_deb_mirror_snapshots_line_and_export() {
         assert!(!paths.iter().any(|p| p.contains("hello_2.0")), "{paths:?}");
     }
 }
+
+/// A files mirror over rsync with deletions that keeps its syncs (as a
+/// mirror of dated cloud images is kept): a sync that moved `current` to
+/// a new release and dropped the old one makes the next version, and
+/// the first one still serves the release it had, through its link too.
+/// A group pins it at a label: the group reads that sync (its files,
+/// its listings) from the store while the tree moved on, follows the
+/// label, and the label is not removed meanwhile; one that keeps no
+/// versions is not pinned. The labelled sync exports with its link.
+#[test]
+fn versioned_files_mirror_over_rsync_pinned_in_a_group() {
+    if !have("rsync") || !have("tar") {
+        return;
+    }
+    let s = Server::start();
+    let up = s.dir.path().join("rsync-images");
+    let write = |rel: &str, body: &str| {
+        let p = up.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    write("releases/20261101/hello.img", "one");
+    write("README", "readme 1");
+    std::os::unix::fs::symlink("20261101", up.join("releases/current")).unwrap();
+    let d = RsyncDaemon::start(&up);
+    s.add_repo(&format!(
+        "m files mirror source={} visibility=public prune=true versions=true",
+        d.url
+    ));
+    s.add_repo(&format!(
+        "plain files mirror source={} visibility=public",
+        d.url
+    ));
+    let out = s.pkgpod("sync m --wait");
+    assert!(out.contains("; version 1"), "{out}");
+    s.pkgpod("label m first");
+    write("releases/20261201/hello.img", "two");
+    std::fs::remove_file(up.join("releases/current")).unwrap();
+    std::os::unix::fs::symlink("20261201", up.join("releases/current")).unwrap();
+    std::fs::remove_dir_all(up.join("releases/20261101")).unwrap();
+    write("README", "readme 2");
+    let out = s.pkgpod("sync m --wait");
+    assert!(out.contains("; version 2"), "{out}");
+    let read = |path: &str| get(&s.url(path), None);
+    let now = [
+        ("/m/releases/current/hello.img", 200, "two"),
+        ("/m/README", 200, "readme 2"),
+        ("/m/@1/releases/current/hello.img", 200, "one"),
+        ("/m/@first/releases/20261101/hello.img", 200, "one"),
+        ("/m/@first/README", 200, "readme 1"),
+        ("/m/@2/releases/20261201/hello.img", 200, "two"),
+    ];
+    for (p, st, body) in now {
+        assert_eq!(read(p), (st, body.to_string()), "{p}");
+    }
+    assert_eq!(read("/m/releases/20261101/hello.img").0, 404);
+    assert_eq!(read("/m/@1/releases/20261201/hello.img").0, 404);
+
+    // Pinned in a group: the labelled sync, its listings too.
+    s.add_repo("h files visibility=public");
+    s.cli_upload_text("extra.txt", "from h", "h -s path=extra.txt");
+    s.add_repo("g files group members=m@first,h visibility=public");
+    let pinned = [
+        ("/g/releases/current/hello.img", 200, "one"),
+        ("/g/releases/20261101/hello.img", 200, "one"),
+        ("/g/README", 200, "readme 1"),
+        ("/g/extra.txt", 200, "from h"),
+    ];
+    for (p, st, body) in pinned {
+        assert_eq!(read(p), (st, body.to_string()), "{p}");
+    }
+    assert_eq!(read("/g/releases/20261201/hello.img").0, 404);
+    let (st, list) = read("/g/releases/");
+    assert_eq!(st, 200, "{list}");
+    for n in ["20261101", "current"] {
+        assert!(list.contains(&format!("href=\"{n}/\"")), "{n}: {list}");
+    }
+    assert!(!list.contains("20261201"), "{list}");
+    let (_, top) = read("/g/");
+    for n in ["README", "extra.txt", "releases/"] {
+        assert!(top.contains(&format!("href=\"{n}\"")), "{n}: {top}");
+    }
+    let e = s.try_pkgpod("unlabel m first").unwrap_err();
+    let said = "label first of m is pinned by group g: take m@first out of its members first";
+    assert!(e.contains(said), "{e}");
+    // The label moved: the group follows.
+    s.pkgpod("label m first --version 2 --force");
+    assert_eq!(
+        read("/g/releases/current/hello.img"),
+        (200, "two".to_string())
+    );
+    assert_eq!(read("/g/README"), (200, "readme 2".to_string()));
+    s.pkgpod("label m first --version 1 --force");
+    // A mirror that keeps none is not pinned.
+    s.pkgpod("sync plain --wait");
+    let e = s
+        .try_pkgpod("repo set g members=m@first,plain@first")
+        .unwrap_err();
+    assert!(
+        e.contains("plain@first: plain is a mirror that keeps no versions"),
+        "{e}"
+    );
+
+    // The labelled sync exported: its files, its link a link.
+    let tar = s.dir.path().join("m-first.tar");
+    let out = s
+        .cli(&["export", "m@first", "-o", tar.to_str().unwrap()])
+        .unwrap();
+    assert!(out.contains("version 1 exported"), "{out}");
+    let dir = s.dir.path().join("m-first");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = Command::new("tar")
+        .arg("-xf")
+        .arg(&tar)
+        .arg("-C")
+        .arg(&dir)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let link = std::fs::read_link(dir.join("releases/current")).unwrap();
+    assert_eq!(link, PathBuf::from("../releases/20261101"));
+    let file = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+    assert_eq!(file("releases/current/hello.img"), "one");
+    assert_eq!(file("README"), "readme 1");
+    let toc: Value = serde_json::from_str(&file("toc.json")).unwrap();
+    assert_eq!(
+        toc["links"],
+        json!([{"path": "releases/current", "target": "releases/20261101"}]),
+        "{toc}"
+    );
+}

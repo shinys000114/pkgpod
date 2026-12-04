@@ -743,7 +743,10 @@ Operations:
   the upstream's `Signed-By`, with which apt would refuse the next. A
   sync is exported as a hosted version is (`pkgpod export
   mirror@label`): its links as symbolic links, and a re-signed one's
-  Release files and `key.asc` as its snapshot address makes them.
+  Release files and `key.asc` as its snapshot address makes them. A
+  group pins such a mirror at a label (`members=isos@release-12`) as it
+  pins a hosted member: it reads that sync, files and listings, from
+  the store while the tree moves on, and the label stays while pinned.
 - Jobs: syncs, imports and the server's republishes, one at a time per
   repository, each with a log (streamed live in the console, in
   backups); a job's id is never given again. Ended jobs older than

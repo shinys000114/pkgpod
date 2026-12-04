@@ -85,7 +85,7 @@ pkgpod repo set npm-all 'reserve=@acme/*' deploy=js
 
 | Setting | |
 | --- | --- |
-| `members` | The repositories it reads: hosted and mirror ones first, then proxies; a hosted one as `<name>@<label>` is pinned at that label (see [Pinning a member at a label](#pinning-a-member-at-a-label)). |
+| `members` | The repositories it reads: hosted and mirror ones first, then proxies; a hosted one, or a mirror that keeps its syncs, as `<name>@<label>` is pinned at that label (see [Pinning a member at a label](#pinning-a-member-at-a-label)). |
 | `reserve` | Names, or prefixes ending in `*`, that never come from a proxy member, published yet or not. |
 | `block` | Names or prefixes no member answers. |
 | `release` | Exact names that come from a proxy member again, though the group holds or reserves them. |
@@ -406,10 +406,17 @@ searches and pypi's project list are of that version. A move of the
 label (`--force`, or a rolling label following each new version) moves
 the group with it at once.
 
+A mirror that keeps its syncs as versions (`versions=true`) is pinned
+so too: the group reads the sync its label names from the store, as at
+`<name>/@<label>/`, while the mirror's tree goes on with each sync
+(files gone upstream since included); set back to `versions=false`, it
+is read as a member without that label.
+
 The label must be there when the member is listed (404, `<name> has no
-label <label>`), on a hosted member (400, `<name>@<label>: <name> is a
-mirror repository: only a hosted member is pinned at a label`; a
-mirror or a proxy has no versions), and a repository is listed once,
+label <label>`), on a hosted member or a mirror that keeps its syncs
+(400, `<name>@<label>: <name> is a mirror that keeps no versions: only
+a hosted member, or a mirror with versions=true, is pinned at a
+label`; a proxy has no versions), and a repository is listed once,
 pinned or not (400, `<name> is listed more than once: ...`). OCI groups
 pin no member (400, `<name>@<label>: oci groups pin no member at a
 label (yet): list <name>`): the registry reads a member's current

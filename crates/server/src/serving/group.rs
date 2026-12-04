@@ -41,7 +41,10 @@
 //! again as each request is answered, so moving the label moves the
 //! group ([`members`]). A label it has not (none can be removed while
 //! pinned; a dump may lack one) leaves the member unread, never read as
-//! of its current version.
+//! of its current version. So is a mirror that keeps its syncs as
+//! versions: its label's version is read from its store, at the label's
+//! address, never from its received tree ([`mirror_pin`]); one that no
+//! longer keeps them is unread.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -126,10 +129,15 @@ fn members(app: &App, at: &At) -> Vec<Served> {
 /// Member `m` as a group reads it: pinned at its label `label` (none:
 /// as it is), the version that label names as its current one; `None`
 /// where it is not there or has no such label (a label alone, not a
-/// version's number, which [`App::labelled`] would take too).
+/// version's number, which [`App::labelled`] would take too), or is a
+/// mirror that no longer keeps its syncs as versions (whose `@` is a
+/// name of its tree again).
 fn pinned(app: &App, m: &str, label: Option<&str>) -> Option<Served> {
     let mut s = app.served(m).ok()?;
     if let Some(l) = label {
+        if s.repo.kind == Kind::Mirror && !s.repo.versioned_mirror() {
+            return None;
+        }
         let v = app.labelled(m, l).ok()?;
         if !v.labels.iter().any(|x| x == l) {
             return None;
@@ -227,8 +235,86 @@ pub(crate) fn members_words(shown: &[String], hidden: usize) -> String {
     }
 }
 
-/// Whether a member has the package at state-tree directory `key`.
-fn has(app: &App, m: &Served, key: &str) -> bool {
+/// The label group `g` pins member `m` at where `m` is a mirror (its
+/// entry `name@label`): that label's version is read from its store,
+/// at the label's address; its received tree is its current files
+/// alone. None for another member, read as it serves itself.
+fn mirror_pin(g: &pkgpod_engine::RepoInfo, m: &Served) -> Option<String> {
+    if m.repo.kind != Kind::Mirror {
+        return None;
+    }
+    g.setting_list("members")
+        .iter()
+        .find_map(|e| match pkgpod_engine::group::member_entry(e) {
+            (name, Some(label)) if name == m.repo.name => Some(label.to_string()),
+            _ => None,
+        })
+}
+
+/// The entries of directory `rel` of member `m` as group `g` reads it:
+/// a mirror it pins, of the version its label names (that version's
+/// tree, its links followed, as at the label's address); another as
+/// it lists itself ([`crate::serving::dir_entries`]).
+fn entries_of(
+    app: &App,
+    g: &pkgpod_engine::RepoInfo,
+    m: &Served,
+    rel: &[String],
+) -> std::result::Result<Option<Vec<ListEntry>>, String> {
+    if mirror_pin(g, m).is_none() {
+        return crate::serving::dir_entries(app, m, rel);
+    }
+    let Some(v) = &m.current else {
+        return Ok(None);
+    };
+    let (objects, root) = (app.engine.objects(), v.served());
+    let found =
+        |path: &str| crate::serving::resolve_links(objects, &root, path).map_err(|e| e.to_string());
+    let Some(pkgpod_engine::Entry::Dir { id }) = found(&rel.join("/"))? else {
+        return Ok(None);
+    };
+    let t = objects.get(&id).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (name, e) in t.iter() {
+        let e = match e {
+            pkgpod_engine::Entry::Ref { target } => match found(target)? {
+                Some(e) => e,
+                None => continue,
+            },
+            e => e.clone(),
+        };
+        out.push(match e {
+            pkgpod_engine::Entry::Dir { .. } => ListEntry {
+                name: name.clone(),
+                dir: true,
+                size: Some(0),
+                modified: None,
+            },
+            pkgpod_engine::Entry::Blob { size, meta, .. } => ListEntry {
+                name: name.clone(),
+                dir: false,
+                size: Some(size),
+                modified: meta.get("mtime").and_then(Value::as_i64).map(|t| {
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(t.max(0) as u64)
+                }),
+            },
+            _ => continue,
+        });
+    }
+    Ok(Some(out))
+}
+
+/// Whether a member has the package at state-tree directory `key`; a
+/// mirror the group pins (`pinned`), in the version its label names.
+fn has(app: &App, m: &Served, key: &str, pinned: bool) -> bool {
+    if m.repo.kind == Kind::Mirror && pinned {
+        return m.current.as_ref().is_some_and(|v| {
+            matches!(
+                crate::serving::resolve_links(app.engine.objects(), &v.served(), key),
+                Ok(Some(pkgpod_engine::Entry::Dir { .. }))
+            )
+        });
+    }
     if m.repo.kind == Kind::Mirror {
         return m.repo.tree_dir().join(key).is_dir();
     }
@@ -323,15 +409,20 @@ impl Again {
     }
 }
 
-/// Asks member `m` as the group's reader.
+/// Asks member `m` as the group's reader; a mirror the group pins, at
+/// its label's address ([`mirror_pin`]), where it serves that version.
 async fn from(app: &Arc<App>, at: &At, m: Served, again: &Again) -> Response {
+    let mut rel = at.rel.clone();
+    if let Some(label) = mirror_pin(&at.served.repo, &m) {
+        rel.insert(0, format!("@{label}"));
+    }
     let sub = At {
         version: m.current.clone(),
         label: None,
         served: m,
         role: Some(Role::Read),
         caller: at.caller.clone(),
-        rel: at.rel.clone(),
+        rel,
         base: at.base.clone(),
         route: at.route.clone(),
         host: at.host.clone(),
@@ -861,9 +952,11 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                             }
                         } else {
                             let (app2, m2, key2) = (app.clone(), m.clone(), exact.clone());
-                            let has = tokio::task::spawn_blocking(move || has(&app2, &m2, &key2))
-                                .await
-                                .unwrap_or(false);
+                            let pin = mirror_pin(&g, m).is_some();
+                            let has =
+                                tokio::task::spawn_blocking(move || has(&app2, &m2, &key2, pin))
+                                    .await
+                                    .unwrap_or(false);
                             if has { Probe::Has } else { Probe::Not }
                         };
                         probed[i] = Some(said);
@@ -991,11 +1084,10 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                     crate::serving::proxy::group_entries(&app, m, &at.rel).await
                 } else {
                     let (app2, m2, rel) = (app.clone(), m.clone(), at.rel.clone());
-                    tokio::task::spawn_blocking(move || {
-                        crate::serving::dir_entries(&app2, &m2, &rel)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
+                    let g2 = g.clone();
+                    tokio::task::spawn_blocking(move || entries_of(&app2, &g2, &m2, &rel))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
                 };
                 match es {
                     Ok(Some(es)) => {
@@ -1032,14 +1124,14 @@ pub(crate) async fn serve(app: Arc<App>, at: At, req: Request) -> Response {
                 return axum::response::Redirect::permanent(&format!("{}/", at.raw_path))
                     .into_response();
             }
-            let (app2, rel) = (app.clone(), at.rel.clone());
+            let (app2, rel, g2) = (app.clone(), at.rel.clone(), g.clone());
             let dir = format!("{}/", at.rel.join("/"));
             let (ms, mut unread) = unioned(&Ask::Packages, ms);
             let who: Vec<String> = ms.iter().map(|m| m.repo.name.clone()).collect();
             let read = tokio::task::spawn_blocking(move || {
                 ms.iter()
                     .map(|m| {
-                        let es = crate::serving::dir_entries(&app2, m, &rel);
+                        let es = entries_of(&app2, &g2, m, &rel);
                         (m.repo.name.clone(), es)
                     })
                     .collect::<Vec<_>>()

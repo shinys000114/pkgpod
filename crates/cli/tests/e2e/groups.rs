@@ -2545,7 +2545,9 @@ fn group_pinned_member_serves_its_label_s_version() {
     cli_ok(&s, "label h2 stable");
     let e = cli_fails(&s, "repo set g members=h@stable,h2,px@stable");
     assert!(
-        e.contains("px is a proxy repository: only a hosted member is pinned at a label"),
+        e.contains(
+            "px is a proxy repository: only a hosted member, or a mirror with versions=true, is pinned at a label"
+        ),
         "{e}"
     );
     // Unpinned, it reads the current version, and the label goes.

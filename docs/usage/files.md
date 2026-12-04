@@ -423,6 +423,14 @@ pkgpod label isos release-12
 curl -O https://pkg.example.org/isos/@release-12/netinst.iso
 ```
 
+Over rsync with deletions too (a tree of dated releases with a
+`current` link, say): a release the upstream dropped stays in the
+versions that had it, and a link is kept as the link it was, so
+`@release-12/current/` is the release `current` named then. A group
+pins such a mirror at a label (`members=isos@release-12,tools`), and
+`pkgpod export isos@release-12` writes that sync as a tar, its links as
+links ([Offline export](README.md#offline-export)).
+
 ## Imports
 
 An import takes a tree into a hosted repository as one version, under
@@ -518,7 +526,9 @@ A token for the group alone reads through it. It has no labelled
 versions, but a member listed `tools@stable` is pinned at its label
 `stable`: the group reads it as of that version and follows the label
 where it is moved ([Pinning a member at a
-label](README.md#pinning-a-member-at-a-label)). A file's versions
+label](README.md#pinning-a-member-at-a-label)); a mirror that keeps its
+syncs (`isos@release-12`) is read as of that sync, its files and
+listings from the store while its tree moves on. A file's versions
 (`?versions`, `?version=`) through it are the member's, as at
 `tools/@stable/`. With a deploy member (`deploy`, its first member, hosted),
 an upload to the group goes to that member, with your own rights on it

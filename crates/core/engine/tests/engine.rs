@@ -2376,11 +2376,11 @@ fn group_check_pins_a_hosted_member_at_its_label() {
         ),
         (
             &["m@stable"],
-            "m@stable: m is a mirror repository: only a hosted member is pinned at a label",
+            "m@stable: m is a mirror that keeps no versions: only a hosted member, or a mirror with versions=true, is pinned at a label",
         ),
         (
             &["h", "px@stable"],
-            "px@stable: px is a proxy repository: only a hosted member is pinned at a label",
+            "px@stable: px is a proxy repository: only a hosted member, or a mirror with versions=true, is pinned at a label",
         ),
         (&["nosuch@stable"], "no repository nosuch"),
         (&["g@stable"], "g cannot be its own member"),
@@ -2485,7 +2485,10 @@ fn group_check_pins_a_hosted_member_at_its_label() {
     assert_eq!(members(&e, "gi"), ["h@gone", "h2"]);
     let n = new_repo("gm", "toy", Kind::Group, json!({"members": ["m@stable"]}));
     let err = e.create_repo_imported(n, "import").unwrap_err().to_string();
-    assert!(err.contains("only a hosted member is pinned"), "{err}");
+    assert!(
+        err.contains("m is a mirror that keeps no versions"),
+        "{err}"
+    );
     // Deleted, it leaves every group, pinned or not.
     let left: Vec<String> = e
         .delete_repo("h")
@@ -4269,4 +4272,46 @@ fn mirror_retention_and_gc_free_only_old_versions_blobs() {
     for v in e.versions("m").unwrap() {
         e.objects().walk(&v.served(), "").unwrap();
     }
+}
+
+/// A mirror that keeps its syncs as versions is pinned at one of its
+/// labels as a hosted member is: listed `vm@stable` once it has that
+/// label, read as of the sync it names, and the label is not removed
+/// while a group pins it. Taken in from a dump (which holds no mirror's
+/// labels), the pin is kept and the member read without it.
+#[test]
+fn group_check_pins_a_versioned_mirror_member() {
+    let (_d, e) = group_engine();
+    let none: pkgpod_engine::Ensure<'_> = &|p, _| panic!("{p} was in the store");
+    let vm = versioned_mirror(&e, "vm", json!({}));
+    let err = group(&e, "g", &["vm@stable"]).unwrap_err().to_string();
+    assert_eq!(err, "vm has no label stable");
+    let one = synced(&e, &vm, &[("a.txt", "one")]);
+    assert_eq!(sync_version(&e, "vm", one, None, none).unwrap(), Some(1));
+    e.label("vm", "stable", None, "", false, "t").unwrap();
+    group(&e, "g", &["h", "vm@stable", "px"]).unwrap();
+    assert_eq!(members(&e, "g"), ["h", "vm@stable", "px"]);
+    let err = e.unlabel("vm", "stable").unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    let want = "label stable of vm is pinned by group g: take vm@stable out of its members first";
+    assert_eq!(err.to_string(), want);
+    let g = e.repo("g").unwrap();
+    let read: Vec<(String, Option<String>)> = pkgpod_engine::read_members(
+        &g,
+        |m, l| Some((e.repo(m).ok()?, l.map(String::from))),
+        |(r, _)| r,
+    )
+    .into_iter()
+    .map(|(r, l)| (r.name, l))
+    .collect();
+    let want = [("h", None), ("vm", Some("stable")), ("px", None)]
+        .map(|(m, l)| (m.to_string(), l.map(String::from)));
+    assert_eq!(read, want);
+    let n = new_repo("gi", "toy", Kind::Group, json!({"members": ["vm@gone"]}));
+    e.create_repo_imported(n, "import").unwrap();
+    assert_eq!(members(&e, "gi"), ["vm@gone"]);
+    // Let go of its pin, the label goes.
+    e.update_settings("g", &json!({"members": ["h", "vm", "px"]}))
+        .unwrap();
+    e.unlabel("vm", "stable").unwrap();
 }

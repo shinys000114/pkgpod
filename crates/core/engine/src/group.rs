@@ -25,12 +25,14 @@
 //! group stops being its deploy member.
 //!
 //! A member is listed by its repository's name, or pinned at one of its
-//! labels (`name@label`, [`member_entry`]): a hosted member, of a format
-//! whose groups pin ([`crate::Format::pins`]), with that label. The
-//! group then reads it as of the version the label names, and follows
-//! the label where it is moved; the label is not removed while a group
-//! pins it ([`pinning`]). Whatever reads a member as a repository (its
-//! rights, its visibility, its leaving the group) reads the name.
+//! labels (`name@label`, [`member_entry`]): a hosted member, or a mirror
+//! that keeps its syncs as versions ([`RepoInfo::versioned_mirror`]),
+//! of a format whose groups pin ([`crate::Format::pins`]), with that
+//! label. The group then reads it as of the version the label names,
+//! and follows the label where it is moved; the label is not removed
+//! while a group pins it ([`pinning`]). Whatever reads a member as a
+//! repository (its rights, its visibility, its leaving the group) reads
+//! the name.
 
 use rusqlite::{Transaction, params};
 use serde_json::Value;
@@ -213,9 +215,10 @@ impl Engine {
     ///   not a group and is listed once (a change that adds one listed
     ///   already, pinned or not, is refused);
     /// - a member pinned at a label (`name@label`, [`member_entry`]) is
-    ///   hosted, of a format whose groups pin ([`crate::Format::pins`]),
-    ///   and has that label (a list taken in from a dump whose label is
-    ///   not there is read without it, as a member not there);
+    ///   hosted or a mirror that keeps its syncs as versions, of a
+    ///   format whose groups pin ([`crate::Format::pins`]), and has that
+    ///   label (a list taken in from a dump whose label is not there is
+    ///   read without it, as a member not there);
     /// - no proxy comes before a hosted or mirror member: such a list
     ///   is refused, naming both, not reordered (a group asks its
     ///   hosted and mirror members first, so a public registry's
@@ -295,10 +298,13 @@ impl Engine {
                     "{entry}: {format} groups pin no member at a label (yet): list {m}"
                 )));
             }
-            if r.kind != Kind::Hosted {
+            if r.kind != Kind::Hosted && !r.versioned_mirror() {
+                let what = match r.kind {
+                    Kind::Mirror => "a mirror that keeps no versions".to_string(),
+                    k => format!("a {} repository", k.as_str()),
+                };
                 return Err(Error::Invalid(format!(
-                    "{entry}: {m} is a {} repository: only a hosted member is pinned at a label",
-                    r.kind.as_str()
+                    "{entry}: {m} is {what}: only a hosted member, or a mirror with versions=true, is pinned at a label"
                 )));
             }
             check_label(label)?;
