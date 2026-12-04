@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use pkgpod_base::addr::{Address, Use};
+use pkgpod_base::addr::{Address, Origin, Use};
 use reqwest::StatusCode;
-use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, HeaderValue, RANGE};
 use sha2::{Digest, Sha256};
 
 use crate::Error;
@@ -73,7 +73,14 @@ pub struct Http {
 
 /// What requests go out by: a client of the server's Egress, held to
 /// the reach of who set the address.
-struct Out(pkgpod_net::Client);
+struct Out {
+    client: pkgpod_net::Client,
+    /// The source's upstream secret: the `Authorization` sent with what
+    /// is asked at its origin, and with nothing else (not to another
+    /// host an index names; reqwest drops it past a redirect to another
+    /// origin).
+    auth: Option<(Origin, HeaderValue)>,
+}
 
 impl Out {
     /// A GET of `url`, read as an address that a document names, its
@@ -84,9 +91,16 @@ impl Out {
             Ok(_) => return Err(FetchError::Bad(format!("{url}: not an http(s) URL"))),
             Err(e) => return Err(FetchError::Bad(e.to_string())),
         };
-        self.0
+        let req = self
+            .client
             .get(&addr)
-            .map_err(|e| FetchError::Bad(e.to_string()))
+            .map_err(|e| FetchError::Bad(e.to_string()))?;
+        Ok(match &self.auth {
+            Some((origin, value)) if addr.origin() == *origin => {
+                req.header(AUTHORIZATION, value.clone())
+            }
+            _ => req,
+        })
     }
 }
 
@@ -140,7 +154,7 @@ impl Http {
     /// client's.
     pub fn with_client(client: pkgpod_net::Client) -> Result<Self, Error> {
         Ok(Self {
-            client: Out(client),
+            client: Out { client, auth: None },
             backoff: Duration::from_millis(500),
             rt: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -149,6 +163,17 @@ impl Http {
                 .build()?,
             limit: None,
         })
+    }
+
+    /// Sends `authorization` (an upstream secret's `Authorization`
+    /// value, never logged) with what is asked at `origin`, and with
+    /// nothing else.
+    pub fn with_auth(mut self, origin: Origin, authorization: &str) -> Result<Self, Error> {
+        let mut value = HeaderValue::from_str(authorization)
+            .map_err(|_| Error::Config("the upstream secret is no header value".into()))?;
+        value.set_sensitive(true);
+        self.client.auth = Some((origin, value));
+        Ok(self)
     }
 
     /// First retry delay (doubling up to 32x); short in tests.

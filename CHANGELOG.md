@@ -928,7 +928,9 @@ an upstream secret (`pkgpod repo secret <proxy> set basic|bearer`,
 to that origin alone, written and never shown again (its origin, kind,
 who set it and when are), sealed with `<data_dir>/secrets.key`, which
 backups hold; `admin export` leaves the secrets and the key out, and
-`admin import` prints the commands that set them again.
+`admin import` prints the commands that set them again. A mirror with
+an http(s) source (of any format) takes one the same way, for its
+source's origin, and sends it to that origin alone.
 
 An OCI proxy fetches the same way: a layer not kept yet is streamed to
 its clients while it is kept, and a HEAD of one asks the registry's

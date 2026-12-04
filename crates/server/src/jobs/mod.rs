@@ -1244,6 +1244,9 @@ pub(crate) struct Fetching {
     /// an import's, shown to every logged-in reader ([`whole_to`]), does
     /// not.
     shows_address: bool,
+    /// A mirror's upstream secret for its source's origin: the origin
+    /// and the `Authorization` sent there alone.
+    auth: Option<(pkgpod_base::addr::Origin, String)>,
 }
 
 impl Fetching {
@@ -1253,6 +1256,7 @@ impl Fetching {
             egress,
             reach,
             shows_address: false,
+            auth: None,
         }
     }
 
@@ -1286,10 +1290,21 @@ impl Fetching {
         } else {
             Reach::Public
         };
+        // Its secret for its source's origin (an http(s) source's), as
+        // a proxy's for its upstream's.
+        let origin = source_of(r).ok().and_then(|a| a.origin());
+        let auth = match origin {
+            Some(o) => app
+                .upstream_secret(r.id, &o)
+                .map_err(|e| format!("its upstream secret: {e}"))?
+                .map(|s| (o, s.authorization())),
+            None => None,
+        };
         Ok(Fetching {
             egress: app.egress(),
             reach,
             shows_address: true,
+            auth,
         })
     }
 
@@ -1314,9 +1329,16 @@ impl Fetching {
             .map_err(|e| format!("an HTTP client: {e}"))
     }
 
-    /// The HTTP fetcher of a source at `src` (as [`Fetching::client`]).
+    /// The HTTP fetcher of a source at `src` (as [`Fetching::client`]),
+    /// with a mirror's upstream secret for its origin.
     pub(crate) fn http(&self, src: Option<&HttpAddr>) -> std::result::Result<Http, String> {
-        Http::with_client(self.client(src)?).map_err(|e| e.to_string())
+        let http = Http::with_client(self.client(src)?).map_err(|e| e.to_string())?;
+        match &self.auth {
+            Some((origin, value)) => http
+                .with_auth(origin.clone(), value)
+                .map_err(|e| e.to_string()),
+            None => Ok(http),
+        }
     }
 
     /// The rsync run of `src` in `mode`: its host resolved and checked

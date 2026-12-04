@@ -405,6 +405,15 @@ pkgpod repo create debian -k mirror \
 pkgpod sync debian --wait
 ```
 
+An upstream that wants a login (a private archive) is given an
+upstream secret, as a proxy is ([upstream
+secrets](README.md#proxies)): sent with what the sync asks the
+source's origin, and to no other.
+
+```sh
+pkgpod repo secret private-apt set basic --user ci   # asks for the password
+```
+
 Over **rsync** (`rsync://host/module/`, or `host::module`), the whole
 tree is copied verbatim in two passes, as Debian mirrors do (pool files
 first, then the indexes, then deletions), with the `rsync` program on

@@ -115,7 +115,7 @@ In `data_dir`:
 - `keys/`: the OpenPGP secret keys (mode 0700, files 0600);
 - `rsa/`: the server's RSA key (apk indexes) and usign key (ipk feeds),
   made on first use;
-- `secrets.key`: the key proxies' upstream secrets are sealed with
+- `secrets.key`: the key proxies' and mirrors' upstream secrets are sealed with
   (mode 0600), made when the first one is set;
 - `jobs/<id>.log`: the jobs' logs;
 - `storages/main/`: the storage `main`.
@@ -956,7 +956,7 @@ holds:
 
 - `pkgpod.db`: a consistent copy of the database, taken first;
 - `keys/` and `rsa/`: the signing keys;
-- `secrets.key`: the key proxies' upstream secrets are sealed with
+- `secrets.key`: the key proxies' and mirrors' upstream secrets are sealed with
   (mode 0600; without it they do not open, and a backup with secrets
   and no key says so);
 - `storages/<name>/store/`: every storage's content store;

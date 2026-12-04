@@ -59,6 +59,10 @@ pub struct Faults {
     pub ignore_range: bool,
     /// (path, Range header) of every request.
     pub requests: Vec<(String, Option<String>)>,
+    /// (path, Authorization header) of every request.
+    pub auths: Vec<(String, Option<String>)>,
+    /// Answered with a redirect to this URL.
+    pub redirect: HashMap<String, String>,
 }
 
 pub struct Server {
@@ -102,7 +106,7 @@ fn serve(conn: TcpStream, root: &Path, faults: &Mutex<Faults>) -> std::io::Resul
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-    let mut range = None;
+    let (mut range, mut auth) = (None, None);
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 || h == "\r\n" {
@@ -114,12 +118,26 @@ fn serve(conn: TcpStream, root: &Path, faults: &Mutex<Faults>) -> std::io::Resul
         {
             range = Some(v.trim().to_string());
         }
+        if let Some(v) = h
+            .strip_prefix("authorization: ")
+            .or_else(|| h.strip_prefix("Authorization: "))
+        {
+            auth = Some(v.trim().to_string());
+        }
     }
     let rel = percent_decode(path.trim_start_matches('/'));
     let mut out = conn;
     let (missing, corrupt, cut, stall, ignore_range) = {
         let mut f = faults.lock().unwrap();
         f.requests.push((rel.clone(), range.clone()));
+        f.auths.push((rel.clone(), auth));
+        if let Some(to) = f.redirect.get(&rel) {
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            drop(f);
+            return out.write_all(head.as_bytes());
+        }
         let once = f.corrupt_once.remove(&rel);
         (
             f.missing.contains(&rel),

@@ -523,7 +523,10 @@ it with what it asks its upstream's origin, and to no other: not with
 a tarball its packument names at another host, nor past a redirect to
 another origin. An OCI proxy logs in to its registry with it, a Basic
 secret also to a token realm of the registry's own domain
-([OCI](oci.md#proxies)).
+([OCI](oci.md#proxies)). A mirror with an http(s) source, of any
+format, takes one the same way, for its source's origin (and sends it
+there alone, as a proxy does); one of an rsync source or a directory
+has none.
 
 ```sh
 pkgpod repo secret npm-private set basic --user ci       # asks for the password

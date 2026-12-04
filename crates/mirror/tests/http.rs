@@ -1115,3 +1115,43 @@ fn http_mirror_trace_and_inrelease_read_again() {
     assert!(err.contains("changed upstream again"), "{err}");
     assert!(!trace.exists());
 }
+
+/// An http mirror's upstream secret goes with what it asks its source's
+/// origin, and with nothing else: not to another origin a redirect
+/// leads to (which serves the file all the same).
+#[test]
+fn http_mirror_secret_goes_to_its_origin_alone() {
+    let Some(e) = Env::new() else { return };
+    let a = e.up.deb("aa", "1.0", "amd64", "a");
+    e.up.publish("stable", &["amd64"], &[("main", vec![a.clone()])]);
+    let pa = e.up.pool_of("main", &a);
+    let other = Server::start(&e.up.root);
+    e.srv
+        .faults()
+        .redirect
+        .insert(pa.clone(), format!("{}{pa}", other.url));
+    let value = "Bearer hello-token-1";
+    let origin = common::source(&e.srv.url).origin();
+    let http = common::http(Duration::from_secs(10))
+        .with_auth(origin, value)
+        .unwrap();
+    let m = e.mirror(&["stable"]);
+    let ctx = Ctx {
+        http: &http,
+        dest: &e.dest(),
+        state_dir: &e.out.path().join("state"),
+        cancel: &AtomicBool::new(false),
+        log: &|l: &str| eprintln!("mirror: {l}"),
+    };
+    ok(&sync(&m, &ctx).unwrap());
+    assert!(e.same(&pa));
+    let asked = e.srv.faults().auths.clone();
+    assert!(asked.iter().any(|(p, _)| *p == pa), "{asked:?}");
+    let without: Vec<_> = asked
+        .iter()
+        .filter(|(_, v)| v.as_deref() != Some(value))
+        .collect();
+    assert!(without.is_empty(), "{without:?}");
+    let there = other.faults().auths.clone();
+    assert_eq!(there, [(pa.clone(), None)]);
+}

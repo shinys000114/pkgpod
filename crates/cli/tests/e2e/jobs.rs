@@ -3468,3 +3468,60 @@ fn deb_mirror_trace_and_rsync_checks() {
     assert_eq!(jobs[0]["report"]["reruns"], 2, "{jobs}");
     assert!(!trees.join("rs/project/trace/rs.example.org").exists());
 }
+
+/// An http mirror of a private upstream logs in with its upstream
+/// secret, set as a proxy's is (for its source's origin); the value is
+/// in no job's log, summary or report, nor in the repository. A mirror
+/// with no http(s) source has no origin to name one by.
+#[test]
+fn http_mirror_logs_in_with_its_upstream_secret() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    key(&s, "main");
+    s.add_repo("up deb");
+    s.pkgpod("op up dist-set name=stable components=main -y");
+    upload_deb(&s, "up", "hello", "1.0", "amd64", "");
+    s.add_user("acme", &[("up", "read")]);
+    s.add_repo(&format!(
+        "mir deb mirror source={} dists=stable",
+        s.url("/up/")
+    ));
+    // Without one: the upstream answers 401.
+    assert!(s.try_pkgpod("sync mir --wait").is_err());
+    let jobs = s.json(&["jobs", "mir"]);
+    let summary = jobs[0]["summary"].as_str().unwrap();
+    assert!(summary.contains("401"), "{summary}");
+    let set = ["repo", "secret", "mir", "set", "basic", "--user", "acme"];
+    let out = s.cli_in(&[&set[..], &["--secret-stdin"]].concat(), "acme-password");
+    let origin = s.url("/").trim_end_matches('/').to_string();
+    assert_eq!(
+        out.unwrap().trim(),
+        format!("mir: basic secret set for {origin}")
+    );
+    let rows = s.json(&["repo", "secret", "mir", "list"]);
+    assert_eq!(rows[0]["used"], true, "{rows}");
+    s.pkgpod("sync mir --wait");
+    let tree = s.dir.path().join("data/storages/main/trees/mir");
+    assert!(
+        tree.join("pool/main/h/hello/hello_1.0_amd64.deb").is_file(),
+        "{}",
+        s.pkgpod("jobs mir")
+    );
+    // Never shown: not in the jobs, their logs, the repository.
+    let basic = "YWNtZTphY21lLXBhc3N3b3Jk"; // acme:acme-password
+    let mut shown = s.json(&["jobs", "mir"]).to_string();
+    for j in s.json(&["jobs", "mir"]).as_array().unwrap() {
+        shown.push_str(&s.json(&["job", &j["id"].to_string()]).to_string());
+    }
+    shown.push_str(&s.json(&["repo", "show", "mir"]).to_string());
+    for v in ["acme-password", basic] {
+        assert!(!shown.contains(v), "{v}: {shown}");
+    }
+    // An rsync source has no http(s) origin of its own.
+    s.add_repo("rs deb mirror source=rsync://127.0.0.1:9/m/");
+    let set = ["repo", "secret", "rs", "set", "bearer", "--secret-stdin"];
+    let e = s.cli_in(&set, "hello-token-1").unwrap_err();
+    assert!(e.contains("no http(s) upstream"), "{e}");
+}

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A proxy's upstream secrets, `/api/v1/repos/{repo}/secrets`: what it
-//! logs in to its upstream with, one per origin (`scheme://host[:port]`,
-//! its upstream's unless another is named). Set by those who may change
-//! the upstream, the repository's admins. A value is written, never
-//! read back: a read shows the origin, the kind, who set it and when,
-//! and whether the upstream or a fallback is at that origin now (a
-//! changed upstream leaves the secret unused); a fallback's origin is
-//! sent the secret for it. Sealed at rest ([`crate::auth::seal`]).
+//! A proxy's or a mirror's upstream secrets,
+//! `/api/v1/repos/{repo}/secrets`: what it logs in to its upstream with,
+//! one per origin (`scheme://host[:port]`, its upstream's, a mirror's
+//! http(s) source's, unless another is named). Set by those who may
+//! change the upstream, the repository's admins. A value is written,
+//! never read back: a read shows the origin, the kind, who set it and
+//! when, and whether the upstream (a proxy's fallback, a mirror's
+//! source) is at that origin now (a changed upstream leaves the secret
+//! unused); a fallback's origin is sent the secret for it. Sealed at
+//! rest ([`crate::auth::seal`]).
 
 use std::sync::Arc;
 
@@ -34,19 +36,28 @@ pub fn router() -> Router<Arc<App>> {
     )
 }
 
-/// The origin of `text`, an address of `r`'s upstream.
+/// The origin of `text`, an address of `r`'s upstream (a mirror's
+/// source).
 fn origin_of(r: &RepoInfo, text: &str) -> Result<Origin> {
-    Address::parse(text, Use::ProxyUpstream { format: &r.format })
+    let used = match r.kind {
+        Kind::Mirror => Use::MirrorSource { format: &r.format },
+        _ => Use::ProxyUpstream { format: &r.format },
+    };
+    Address::parse(text, used)
         .map_err(|e| Error::Invalid(e.to_string()))?
         .origin()
         .ok_or_else(|| Error::Invalid("an upstream secret is for an http(s) origin".into()))
 }
 
-/// The origin of `r`'s upstream now, if it has one.
+/// The origin of `r`'s upstream now (a proxy's upstream, a mirror's
+/// http(s) source), if it has one.
 fn upstream_origin(r: &RepoInfo) -> Option<Origin> {
-    (r.kind == Kind::Proxy)
-        .then(|| origin_of(r, r.setting_str("upstream")).ok())
-        .flatten()
+    let setting = match r.kind {
+        Kind::Proxy => "upstream",
+        Kind::Mirror => "source",
+        _ => return None,
+    };
+    origin_of(r, r.setting_str(setting)).ok()
 }
 
 /// The origin a request names, or else `r`'s upstream's.
@@ -55,7 +66,7 @@ fn named_or_upstream(r: &RepoInfo, named: Option<&str>) -> Result<Origin> {
         Some(o) => origin_of(r, o),
         None => upstream_origin(r).ok_or_else(|| {
             Error::Invalid(format!(
-                "{} has no upstream to name the origin by: give one",
+                "{} has no http(s) upstream to name the origin by: give one",
                 r.name
             ))
         }),
@@ -135,9 +146,9 @@ pub(crate) async fn secret_set(
         // the one checked.
         let _held = app.hold_names();
         let r = app.repo_for(&c, &repo, Role::Admin)?;
-        if r.kind != Kind::Proxy {
+        if !matches!(r.kind, Kind::Proxy | Kind::Mirror) {
             return Err(Error::Invalid(format!(
-                "{repo} is not a proxy: upstream secrets are a proxy's"
+                "{repo} is neither a proxy nor a mirror: upstream secrets are theirs"
             )));
         }
         let kind = SecretKind::parse(&req.kind)?;
