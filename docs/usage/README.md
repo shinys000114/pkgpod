@@ -674,11 +674,11 @@ a list replaces it whole. `repo set` changes only the keys it names.
 | `description` | Description | empty | all | What the repository is for. |
 | `urls` | Addresses | none | all | Addresses it is served at (`https://host/path/`); without one, `/<name>/` on every serving listener. Set by server admins, since an address takes the paths under it. |
 | `visibility` | Visibility | private | all | Who may read it without a grant: `public`, anyone without logging in; `internal`, every user who logs in; `private`, those granted read. The console sets it with a select. |
-| `keep_versions` | Versions to keep | 50 | hosted | Versions kept besides labelled ones and the current one. |
+| `keep_versions` | Versions to keep | 50 | hosted | Versions kept besides labelled ones and the current one (a mirror that keeps its syncs has its own, 0 by default: [deb](deb.md#versions-of-a-mirror)). |
 | `keep_days` | Days to keep | 30 | hosted | Versions younger than this many days are kept too. |
 | `label_path` | Label path | none | hosted | Labels a version goes through, in order (`dev,staging,prod`): each after the first names only the version of the one before it, and only the first may be rolling (see [Versions](#versions-labels-and-snapshots)). |
 | `label_note_required` | Label note required | false | hosted | A label is set only with a note (`--note`). |
-| `members` | Members | none | group | The repositories it reads, in order, hosted and mirror ones before proxies; `<name>@<label>` pins a hosted one at its label (see [Groups](#groups)). |
+| `members` | Members | none | group | The repositories it reads, in order, hosted and mirror ones before proxies; `<name>@<label>` pins a hosted one, or a mirror that keeps its syncs, at its label (see [Pinning a member at a label](#pinning-a-member-at-a-label)). |
 | `deploy` | Publishes go to | none | group | Its first member, a hosted one, that what is published through the group goes to (npm, pypi, cargo, maven, go and files groups). |
 | `reserve` | Never from a proxy | none | group | Names (a `*` at the end matches the rest) that never come from a proxy member, published yet or not (see above). |
 | `block` | Blocked | none | group | Names (a `*` at the end matches the rest) no member answers; listings and searches leave them out. |
@@ -868,13 +868,14 @@ versions`' ORIGIN, the API's `origin`, `{"kind": ...}` and what that
 names): `create` (the first, empty version), `upload` (the API, the
 console, a package client), `change` (an operation, a removal),
 `cleanup`, `rollback` to a version (`version`), `promote` from another
-repository (`repo`, and `version` unless it came from a mirror's
-dist), `republish`, `import` (an import job's; a dump's names the
-`version` it was and where that came from, `was`), `hotfix` (on a
-label, `label`, and the version it named, `version`; from another
-repository's version, `repo` and `from`, where its files came from
-one), `sync` (a mirror's). As a promotion's summary does, its origin
-names the source only to those who may read it.
+repository (`repo`, and `version` unless it came from a mirror's dist),
+`republish`, `import` (an import job's; a dump's names the `version` it
+was and where that came from, `was`), `hotfix` (on a label, `label`, and
+the version it named, `version`; from another repository's version,
+`repo` and `from`, where its files came from one), `sync` (a mirror's
+that keeps its syncs, with the upstream's archive `serial` where it has
+one). As a promotion's summary does, its origin names the source only to
+those who may read it.
 
 `pkgpod diff --packages` (the API's `diff?by=package`) compares two
 versions by package: for each package and the place its clients pick
@@ -941,16 +942,17 @@ at its own address: `<address>@<label>/`, for example
 `https://pkg.example.org/ppa/@release-1/`. A version number works there
 too (`@12/`), and a time, `@YYYYMMDDTHHMMSSZ/` or `@YYYYMMDD/` (the
 end of that day, UTC), as `apt --snapshot` gives it: a read there is
-sent (302, asked again each time) to the same path at the number of
-the version current then (`@20261101/dists/noble/InRelease` to
+sent (302, asked again each time) to the same path and query at the
+number of the version current then (`@20261101/dists/noble/InRelease` to
 `@12/dists/noble/InRelease`); a time to come is now, and a time before
 the first version, or whose version retention took since, is not found
 (404). Such an address is read only: an upload to it is refused
 before its body is taken in (405; 404 where the label is not there;
 401 first to a caller who has not logged in).
-Mirrors, groups and proxies have no versions, so no such
-addresses; OCI registries have versions and labels but no snapshot
-addresses (image names cannot carry them).
+A mirror has these addresses where it keeps its syncs as versions
+(`versions=true`, see [deb](deb.md#versions-of-a-mirror)); groups and
+proxies have no versions, so none; OCI registries have versions and
+labels but no snapshot addresses (image names cannot carry them).
 
 A **rollback** makes a new version with the state of an old one:
 `pkgpod rollback ppa release-1` (a label or a number). Nothing is
@@ -1065,17 +1067,18 @@ anew each hour, so one fetched is valid for 23 hours more at least.
 ```
 
 A client that trusts the key and keeps the last serial it saw tells a
-current state from one held back or served again by a mirror or a
-cache in between: `pkgpod verify-state` checks the signature against a
-key you give (`--key`, the `key.asc` or `pkgpod key public` you kept),
-that the state is the repository's and has not expired, and with
-`--serial` that it is not older than one seen before; it prints what
-it says (`--json` the document) and exits 1 where it does not check.
-It asks the API, or checks a document fetched from a serving listener
-(`--file`, `-` for standard input). Who may read the repository reads
-its state; to others it is not there (404). A group or a proxy keeps
-no versions, so has no state (404); a repository no key signs has none
-either (409).
+current state from one held back or served again by a mirror or a cache
+in between: `pkgpod verify-state` checks the signature against a key you
+give (`--key`, the `key.asc` or `pkgpod key public` you kept), that the
+state is the repository's and has not expired, and with `--serial` that
+it is not older than one seen before; it prints what it says (`--json`
+the document) and exits 1 where it does not check. It asks the API, or
+checks a document fetched from a serving listener (`--file`, `-` for
+standard input). Who may read the repository reads its state; to others
+it is not there (404). A mirror's is that of the syncs it keeps as
+versions (`versions=true`; one that has kept none names no current
+version and no label). A group or a proxy keeps no versions, so has no
+state (404); a repository no key signs has none either (409).
 
 ```sh
 pkgpod key public main > ppa.asc            # once, kept
@@ -1592,11 +1595,13 @@ pkgpod job 42 --cancel        # stop it
 ```
 
 A **mirror** syncs when asked, or on its `schedule` (cron: `0 */6 * *
-*`, or `@hourly`, `@daily`, ...; all of them on the console's
-Schedules page, or `pkgpod schedule list`). A sync that fails leaves the served
-tree as it was. Mirrors take no uploads and have no versions;
-promotion (deb) takes chosen packages of a mirror into a hosted
-repository, where they stay whatever the mirror does later.
+*`, or `@hourly`, `@daily`, ...; all of them on the console's Schedules
+page, or `pkgpod schedule list`). A sync that fails leaves the served
+tree as it was. Mirrors take no uploads, and keep no versions unless
+told to (`versions=true`: each sync that went well, see
+[deb](deb.md#versions-of-a-mirror)); promotion (deb) takes chosen
+packages of a mirror into a hosted repository, where they stay whatever
+the mirror does later.
 
 A sync's log names the mirror's source as it fetches, and a failed
 sync's summary holds the error, with the address it could not reach:

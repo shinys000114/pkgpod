@@ -53,8 +53,9 @@ replaces one, it publishes again every repository whose key that
 changed, signed with the new one (a job of kind `republish` each;
 `pkgpod jobs --kind republish`). Clients need the new key before that
 (`key.asc` below); one that trusts only the old key refuses the
-repository after it. A labelled version keeps the old key's signature
-(see [Clients](#clients)).
+repository after it, at its snapshot addresses too, which are signed
+by the key as it is now ([Snapshots](#snapshots)). Rotating the key
+(below) gives clients the time to take the new one.
 
 `key.asc` at the repository's address is the public key its Release
 files are signed with (also `GET /api/v1/repos/<repo>/key`). With
@@ -76,20 +77,22 @@ In the console, Server, Signing keys shows a running rotation on the
 old key (the next key, the end, what each signs meanwhile) with Cancel
 rotation, and marks the next key with whose place it takes and when.
 
-For those days every deb repository main signs (by its `key` setting,
-or as the default) is published again with its Release files signed by
-both keys, in one `InRelease` and one `Release.gpg`, as Debian signs
-with each archive key in use: apt takes them with either key.
-`key.asc` holds both keys, and the Release names both in `Signed-By:`
-(apt reads it where the Release has `Valid-Until`, `valid_days`, and
-then takes the next Release only signed by one of them). Clients fetch
-the new `key.asc` meanwhile. When the days are over, next signs alone
-in main's place: it becomes the default where main was, and the key of
-each repository whose `key` named main (an audit row `key rotation
-end`), and what they sign is published again (the republish check, at
-start and hourly). A re-signed mirror is signed by both keys too, and
-its `key.asc` holds both (its Release, the upstream's, names none in
-`Signed-By:`). A key is in one rotation at a time, and neither key may
+For those days every deb repository main signs (by its `key` setting, or
+as the default) is published again with its Release files signed by both
+keys, in one `InRelease` and one `Release.gpg`, as Debian signs with
+each archive key in use: apt takes them with either key. Its snapshot
+addresses are signed so too. `key.asc` holds both keys, and the Release
+names both in `Signed-By:` (apt reads it where the Release has
+`Valid-Until`, `valid_days`, and then takes the next Release only signed
+by one of them; outside a rotation a Release names none). Clients fetch
+the new `key.asc` meanwhile. When the days are over, next signs alone in
+main's place: it becomes the default where main was, and the key of each
+repository whose `key` named main (an audit row `key rotation end`), and
+what they sign is published again (the republish check, at start and
+hourly). A re-signed mirror is signed by both keys too, its
+`key.asc` holds both, and its Release names both in `Signed-By:` in
+place of the upstream's ([Re-signing](#re-signing)). A key is in one
+rotation at a time, and neither key may
 be deleted, or replaced by another key (`--replace`), while it runs;
 importing the same key again (its expiry extended) is allowed.
 
@@ -117,10 +120,10 @@ cleanup rules:
 | Setting | Console | Default | Meaning |
 | --- | --- | --- | --- |
 | `key` | Signing key | empty | Signing key for the Release files; empty: the server's default key. |
-| `origin` | Origin | empty (its name, for one made with `urls`) | `Origin:` field of the Release files; apt reads the `Snapshots:` line only where it or `label` is set (see [Clients](#clients)). |
+| `origin` | Origin | empty (its name, for one made with `urls`) | `Origin:` field of the Release files; apt reads the `Snapshots:` line only where it or `label` is set (see [Snapshots](#snapshots)). |
 | `label` | Label | empty | `Label:` field of the Release files. |
 | `sign` | Sign | true | Sign the Release files (InRelease, Release.gpg). |
-| `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. The server publishes the repository again in the last day of that (the last half of it for 1 day); a snapshot address serves a version without it (see [Clients](#clients)). |
+| `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. The server publishes the repository again in the last day of that (the last half of it for 1 day); a snapshot address serves a version without it (see [Snapshots](#snapshots)). |
 | `by_hash` | By-hash indexes | true | Index files can be fetched by hash (`Acquire-By-Hash`). |
 | `pool_layout` | Pool layout | name | Where the pool puts a package, chosen when the repository is made (a later change is refused): `name`, `pool/<component>/<prefix>/<source>/<file>` as Debian has it; `digest`, one directory further, named by the package's sha256 (a source package's by its `.dsc`'s), so a package rebuilt under the same name gets a new address, which no cache on the way holds with the old content. |
 | `deps_from` | Dependencies from | none | Where packages' dependencies are found besides their own dist: deb repositories you may read (a mirror of Debian, another hosted one), each `repo` (the dist of the same name there) or `repo/dist`. See [Dependencies](#dependencies). |
@@ -371,13 +374,14 @@ architecture, in apt's version order; pre-releases are versions with a
 ## Dependencies
 
 A change that would make a version (a plan, an upload, a promotion, a
-rollback, a cleanup) checks the packages of each dist it touches: each
-`Depends` and `Pre-Depends` of their binary packages must be met by a
-package of that dist (any component) or of the dists `deps_from` names,
-as apt on a client of the dist's architectures would meet it. What the
-change adds, a need unmet now that no package of the same name and
-architecture had unmet before it, is told with its plan and in the
-upload's answer (`warnings`):
+hotfix, an import, a rollback, a cleanup) checks the packages of each
+dist it touches: each `Depends` and `Pre-Depends` of their binary
+packages must be met by a package of that dist (any component) or of
+the dists `deps_from` names, as apt on a client of the dist's
+architectures would meet it. What the change adds, a need unmet now
+that no package of the same name and architecture had unmet before it,
+is told with its plan and in the upload's answer (`warnings`; the
+first 20, then how many more):
 
 ```text
 warning: hello 1.0.0 (amd64) in stable needs libacme (>= 2), which neither stable nor deps_from has
@@ -476,75 +480,75 @@ echo 'deb-src [signed-by=/etc/apt/keyrings/ppa.asc] https://pkg.example.org/ppa/
 Not signed (`sign=false`): `[trusted=yes]` in place of `[signed-by=...]`
 (`Trusted: yes` in deb822).
 
-A repository with an address (`urls`) says in its Release files where
-it is found as it was at a time, at its first address:
+### Snapshots
+
+A version is served as it was at its snapshot addresses: a label's
+(`@release-1/`), a number's (`@12/`) and a time's (`@20261101T000000Z/`
+or `@20261101/`, sent to the number of the version current then), as
+[Versions, labels and snapshots](README.md#versions-labels-and-snapshots)
+has them:
+
+```text
+deb [signed-by=/etc/apt/keyrings/ppa.asc] https://pkg.example.org/ppa/@release-1/ noble main
+```
+
+There the version's packages and indexes are as published, but its
+dists' Release files are made for the address: the Release the version
+holds without `Valid-Until`, so it does not expire, signed by the
+repository's key as it is now (by both keys during a
+[rotation](#rotating-a-key), with `Signed-By` naming both), and
+`key.asc` there is that key. So after a key change a snapshot is signed
+by the new key, and a client trusts one key for the current address and
+every snapshot. A component's Release (`main/binary-amd64/Release`)
+stays as published, as the dist's Release lists it by its hash. The
+current address is served as published, `Valid-Until` too.
+
+A repository with an address (`urls`) names its snapshots in its
+Release files, at its first address:
 
 ```text
 Snapshots: https://pkg.example.org/ppa/@@SNAPSHOTID@/
 ```
 
 apt 2.7 and later read it for `apt update --snapshot <id>` and a
-deb822 `Snapshot: <id>`, with nothing set on the client, where the
-Release has an `Origin` or a `Label`: apt 2.8 ignores the line
-otherwise (`apt update --snapshot` then reads the current version, and
-`Snapshot: enable` fails with "Snapshots not supported"). A hosted
-repository made with `urls` therefore gets its name as `origin` unless
-one is given. One that has `urls` but neither `origin` nor `label`
-(made before, or emptied since) is warned of by `pkgpod repo show`
-(the API's `warnings`) and `pkgpod doctor`; it is not given an origin
-on its own, as apt may refuse a Release whose `Origin` changed until
-told to take it (`apt-get update --allow-releaseinfo-change-origin`,
-once per client). After one `apt update`, apt asks for `@<id>/`
-(`@20261101T000000Z/`) under that address. A change of the
-addresses publishes the repository again with the new first one. One
-without an address (served at `/<name>/` of every listener) has no
-such line, as apt takes only an absolute address there.
+deb822 `Snapshot: <id>`, with nothing set on the client: after one
+`apt update`, apt asks for `@<id>/` (`@20261101T000000Z/`) under that
+address.
 
 ```sh
 sudo apt update --snapshot 20261101T000000Z
 sudo apt install --snapshot 20261101T000000Z <package>
 ```
 
+apt reads the line only where the Release has an `Origin` or a
+`Label`: apt 2.8 ignores it otherwise (`apt update --snapshot` then
+reads the current version, and `Snapshot: enable` fails with
+"Snapshots not supported"). A hosted repository made with `urls`
+therefore gets its name as `origin` unless one is given. One that has
+`urls` but neither `origin` nor `label` (made before, or emptied since)
+is warned of by `pkgpod repo show` (the API's `warnings`) and `pkgpod
+doctor`; it is not given an origin on its own, as apt may refuse a
+Release whose `Origin` changed until told to take it (`apt-get update
+--allow-releaseinfo-change-origin`, once per client). A change of the
+addresses publishes the repository again with the new first one. One
+without an address (served at `/<name>/` of every listener) has no
+such line, as apt takes only an absolute address there.
+
 How to use's Pin a snapshot gives these lines, and the `.sources` file
 with `Snapshot:`, for a time chosen there (the current version's at
 first), or the address of a label chosen; for a repository whose
-Release has no `Snapshots:` it gives the time's address below.
-
-A time's address, `@<YYYYMMDDTHHMMSSZ>/` or `@<YYYYMMDD>/` (the end of
-that day, UTC), is sent (302) to the number of the version that was
-current then, the rest of the path and the query kept
-(`@20261101T000000Z/dists/noble/InRelease` to
-`@12/dists/noble/InRelease`); a time to come is now. A time before the
-first version, or one whose version retention took since, is not found
-(404). A labelled version, as it was when labelled, at its label's
-address, or a version by its number (`@12/`):
-
-```text
-deb [signed-by=/etc/apt/keyrings/ppa.asc] https://pkg.example.org/ppa/@release-1/ noble main
-```
-
-At these snapshot addresses (a label's, a number's, a time's) the
-version's packages and indexes are as published, but its dists'
-Release files are made for the address: the Release the version holds
-without `Valid-Until`, so it does not expire, signed by the
-repository's key as it is now (by both keys during a rotation, with
-`Signed-By` naming both), and `key.asc` there is that key. So after a
-key change a snapshot is signed by the new key, and a client trusts
-one key for the current address and every snapshot. A component's
-Release (`main/binary-amd64/Release`) stays as published, as the
-dist's Release lists it by its hash. The current address is served as
-published, `Valid-Until` too.
+Release has no `Snapshots:` it gives the time's address.
 
 ### Offline copies
 
 `pkgpod export` writes a version as one tar for a network pkgpod does
 not reach ([Offline export](README.md#offline-export)). It holds what
-the version's snapshot address serves: the packages and indexes as
-published, the dists' Release files without `Valid-Until`, signed by
-the repository's key as it is now, and `key.asc`, that key (both
-during a rotation). Unpacked where any web server serves, it is an apt
-repository that does not expire; clients trust the `key.asc` it holds,
-or the one they already have.
+the version's snapshot address serves ([Snapshots](#snapshots)): the
+packages and indexes as published, the dists' Release files without
+`Valid-Until`, signed by the key as it is now, and `key.asc`. Unpacked
+where any web server serves, it is an apt repository that does not
+expire; clients trust the `key.asc` it holds, or the one they already
+have.
 
 ```sh
 pkgpod export ppa@release-1 -o ppa-release-1.tar
@@ -714,24 +718,22 @@ trace and `_hierarchy`, is in no version.
 
 The current files are served from the tree as before. Earlier syncs
 are served from the store at the snapshot addresses a hosted
-repository has: `@<n>/` (a version's number), `@<label>/`, and
-`@<time>/` (`@20261101T000000Z/`, as `apt --snapshot` gives it, or
-`@20261101/`, sent to the number of the version current then). On such
-a mirror a path whose first part starts with `@` is a version's
-address. A re-signed mirror's earlier Release files are made as a
-hosted repository's are at those addresses: the upstream's Release the
-version holds, checked against the `keyring`, without its
-`Valid-Until`, signed with our key as it is now.
+repository has ([Snapshots](#snapshots)): `@<n>/`, `@<label>/` and
+`@<time>/`. On such a mirror a path whose first part starts with `@`
+is a version's address. A re-signed mirror's Release files there are
+made as a hosted repository's are: the upstream's Release the version
+holds, checked against the `keyring`, without its `Valid-Until`,
+signed with our key as it is now.
 
 A re-signed one with an address (`urls`) names its snapshots in the
 Release files it signs, the tree's and each version's: `Snapshots:
-<first address>@@SNAPSHOTID@/` in place of the upstream's own, so
-`apt update --snapshot` and deb822 `Snapshot:` read its syncs with
-nothing set on the client, as for a hosted repository
-([Clients](#clients)). apt reads the line only where the Release has an
-Origin or a Label, so it is put only where the upstream's has one
-(Debian's and Ubuntu's do). A mirror that keeps the upstream's
-signature adds no line, which that signature does not cover.
+<first address>@@SNAPSHOTID@/` in place of the upstream's own, so `apt
+update --snapshot` and deb822 `Snapshot:` read its syncs with nothing
+set on the client, as for a hosted repository ([Snapshots](#snapshots)).
+apt reads the line only where the Release has an Origin or a Label, so
+it is put only where the upstream's has one (Debian's and Ubuntu's do).
+A mirror that keeps the upstream's signature adds no line, which that
+signature does not cover.
 
 ```sh
 pkgpod repo set debian versions=true
@@ -751,15 +753,10 @@ listed in every architecture's index). Retention is `keep_versions`
 labelled ones) and `keep_days` (default 30). A mirror's version
 takes no upload, rollback or hotfix: what it holds is the upstream's.
 
-The first version reads the whole tree and hashes each file once:
-hours for a large archive on disks. The job's log says how far it got
-every half minute; a sync stopped meanwhile goes on from there the next
-time. After it, a sync reads only what changed: a file of the size and
-time its entry has is taken as it is, one the http engine fetched is
-known by its index's sum, and the rest is hashed. Where the store is on
-another filesystem than the tree (or a union filesystem keeps them on
-other branches), the files are copied instead, taking their space
-twice; the job's log says so once. See
+The first version reads the whole tree and hashes each file once
+(hours for a large archive on disks; a sync stopped meanwhile goes on
+from there), later ones only what changed; where the store cannot link
+the tree's files they are copied, taking their space twice. See
 [the disk it takes](../operations.md#versioned-mirrors). A dump (`admin
 export`) holds no mirror's versions or labels: the tree is served again
 where it lies, and the next sync makes a version.
@@ -821,12 +818,15 @@ echo 'deb [signed-by=/etc/apt/keyrings/debian.asc] https://pkg.example.org/debia
 ```
 
 A mirror that keeps its syncs as versions serves them to `apt
---snapshot` too, but its Release is the upstream's: apt takes the
-snapshots where that names them (`Snapshots:`) or where its own
-settings send the archive (`snapshot.debian.org` for Debian). A setting
-by the Release's `Label` (else its `Origin`) sends them to the mirror
-instead, before either; How to use's Pin a snapshot gives it with the
-mirror's address:
+--snapshot` too. A re-signed one with an address names them in the
+Release files it signs ([Versions of a mirror](#versions-of-a-mirror)),
+so apt needs nothing set. Otherwise its Release is the upstream's: apt
+takes the snapshots where that names them (`Snapshots:`) or where its
+own settings send the archive (`snapshot.debian.org` for Debian). A
+setting by the Release's `Label` (else its `Origin`) sends them to the
+mirror instead, before either; How to use's Pin a snapshot gives it
+with the mirror's address (to a re-signed mirror's clients too, where
+it is not needed):
 
 ```sh
 echo 'Acquire::Snapshots::URI::Override::Label::Debian "https://pkg.example.org/debian/@@SNAPSHOTID@/";' | sudo tee /etc/apt/apt.conf.d/50debian-snapshots

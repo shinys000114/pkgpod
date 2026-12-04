@@ -4,7 +4,7 @@ A light package server for a team: it hosts, mirrors and serves
 packages. Every hosted repository keeps its history: each change is a
 version, labels make snapshots that stay reachable at their own address,
 any two versions can be compared, and an old version can be made current
-again.
+again. A mirror may keep each of its syncs as a version too.
 
 Status: in development, nothing released.
 
@@ -144,8 +144,9 @@ repositories: `<address>/-/label/release-1/`); `@12/` serves version
 12, and `@20261101T000000Z/` (or `@20261101/`, the end of that day)
 the version current then. apt finds them with `apt update --snapshot
 20261101T000000Z` and nothing set on the client, where the repository
-has an address and an `origin`, as above; a snapshot's Release files
-do not expire and are signed by the current key.
+has an address and an `origin` or a `label` (one made with an address
+gets its name as `origin`); a snapshot's Release files do not expire
+and are signed by the current key.
 
 Other formats are made the same way (`pkgpod repo create <name> -f
 files|oci|pypi|npm|cargo|go|apk|rpm|helm|maven|gems|arch|nuget|composer|conda|cran|pub|ipk|terraform|galaxy|conan|swift`); each repository's page in the console says how its
