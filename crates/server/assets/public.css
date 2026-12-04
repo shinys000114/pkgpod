@@ -72,7 +72,7 @@ table.mirrors td.mirror { min-width: 12rem; }
 table.mirrors .name { font-weight: 650; }
 table.mirrors details { margin-top: .4rem; font-size: 13px; }
 table.mirrors summary { cursor: pointer; color: var(--muted); }
-table.mirrors .meta { display: block; }
+table.mirrors td .meta { display: block; }
 table.mirrors td.up { color: var(--muted); overflow-wrap: anywhere; }
 .nowrap { white-space: nowrap; }
 .lag { display: inline-block; font-size: 12.5px; font-weight: 600; padding: 0 .5rem; border-radius: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }

@@ -2910,3 +2910,59 @@ fn console_contents_search_hides_repositories_the_viewer_may_not_read() {
     assert_eq!(many.matches("<td class=\"mono-wrap\">").count(), 200);
     assert!(!many.contains("/r/debian/p/"), "{many}");
 }
+
+/// The console's Mirrors page links the mirrors.json of each host that
+/// lists a mirror its viewer reads: the host of a mirror's address, and
+/// the serving listener for those without one. A host only of mirrors
+/// the viewer may not read is not named. Each lists its mirrors there.
+#[test]
+fn console_mirrors_page_links_each_host_s_mirrors_json() {
+    let s = Server::start();
+    s.add_repo("near files mirror source=http://127.0.0.1:9/ visibility=public");
+    s.add_repo(
+        "far files mirror source=http://127.0.0.1:9/ urls=http://mirror.example.invalid/far/",
+    );
+    s.add_repo(
+        "hush files mirror source=http://127.0.0.1:9/ urls=http://hush.example.invalid/hush/",
+    );
+    s.add_user("ann", &[("far", "read")]);
+    let ann = Console::login(&s, "ann", "ann-password");
+    let list = ann.text("/mirrors");
+    let listener = s.url("/.well-known/pkgpod/mirrors.json");
+    let at = listener
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    for want in [
+        format!("<a class=\"mono\" href=\"{listener}\">mirrors.json of {at}</a>"),
+        "<a class=\"mono\" href=\"http://mirror.example.invalid/.well-known/pkgpod/mirrors.json\">mirrors.json of mirror.example.invalid</a>".to_string(),
+    ] {
+        assert!(list.contains(&want), "{want}: {list}");
+    }
+    assert!(!list.contains("hush"), "{list}");
+    let boss = Console::admin(&s, "boss");
+    let all = boss.text("/mirrors");
+    assert!(
+        all.contains("href=\"http://hush.example.invalid/.well-known/pkgpod/mirrors.json\""),
+        "{all}"
+    );
+    // Where it links, each is listed.
+    let (st, body) = get(&listener, None);
+    assert!(
+        st == 200 && body.contains("\"name\": \"near\""),
+        "{st} {body}"
+    );
+    let r = reqwest::blocking::Client::new()
+        .get(&listener)
+        .header("host", "mirror.example.invalid")
+        .basic_auth("ann", Some("ann-password"))
+        .send()
+        .unwrap();
+    let body = r.text().unwrap();
+    assert!(
+        body.contains("\"name\": \"far\"") && !body.contains("hush"),
+        "{body}"
+    );
+}

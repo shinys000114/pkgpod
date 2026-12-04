@@ -24,7 +24,7 @@
     </tr>{% endfor %}
     </tbody>
   </table></div>
-  <div class="card-body muted small">Behind upstream: how long the upstream has had a newer archive, as the hourly lag watch last found (deb mirrors with a schedule); red past the mirror's lag_alert_hours. Who may write a mirror sees its whole upstream, the others its host name.</div>
+  <div class="card-body muted small">Behind upstream: how long the upstream has had a newer archive, as the hourly lag watch last found (deb mirrors with a schedule); red past the mirror's lag_alert_hours. Who may write a mirror sees its whole upstream, the others its host name.{% if !json.is_empty() %} The same as JSON, in tunasync's fields, for a mirror site's status page: {% for (href, host) in json %}<a class="mono" href="{{ href }}">mirrors.json of {{ host }}</a>{% if !loop.last %}, {% endif %}{% endfor %}.{% endif %}</div>
   {% endif %}
 </div>
 {% endblock %}

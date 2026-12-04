@@ -16,6 +16,14 @@ pub(crate) fn base_url(
     if let Some(u) = urls.first() {
         return u.clone();
     }
+    format!("{}/{}/", serving_origin(app, host), r.name)
+}
+
+/// Where the serving listeners are, as the console is reached at `host`:
+/// its host name with the first enabled listener's scheme and port
+/// (`http://pkg.example.org:8080`), where repositories without an
+/// address are served.
+pub(crate) fn serving_origin(app: &App, host: &str) -> String {
     let l = crate::ops::listeners::list(&app.db)
         .ok()
         .and_then(|v| v.into_iter().find(|l| l.enabled));
@@ -30,9 +38,9 @@ pub(crate) fn base_url(
     let name = if name.is_empty() { "localhost" } else { name };
     let default = (scheme == "http" && port == "80") || (scheme == "https" && port == "443");
     if default {
-        format!("{scheme}://{name}/{}/", r.name)
+        format!("{scheme}://{name}")
     } else {
-        format!("{scheme}://{name}:{port}/{}/", r.name)
+        format!("{scheme}://{name}:{port}")
     }
 }
 

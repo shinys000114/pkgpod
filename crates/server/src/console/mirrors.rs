@@ -5,7 +5,8 @@
 //! from [`crate::serving::mirrors`]'s status data: each mirror's last
 //! sync, its last good one, how far its upstream is ahead (as the lag
 //! watch last found), its next run, its size and its upstream, whole
-//! to who may write it, else its host name alone.
+//! to who may write it, else its host name alone. The page links each
+//! host's `mirrors.json` that lists a mirror its viewer reads.
 
 use pkgpod_engine::RepoInfo;
 
@@ -154,6 +155,9 @@ pub struct MirrorStatusRow {
 pub(crate) struct MirrorsPage {
     pub(crate) s: Shell,
     pub(crate) rows: Vec<MirrorStatusRow>,
+    /// (address, host) of each host's `mirrors.json` that lists some of
+    /// them, by host.
+    pub(crate) json: Vec<(String, String)>,
 }
 
 /// The mirrors the viewer may read, how each stands. Blocking.
@@ -175,11 +179,50 @@ fn mirror_rows(app: &App, c: &Caller) -> Result<Vec<MirrorStatusRow>> {
     Ok(out)
 }
 
-pub(crate) async fn mirrors_page(State(app): St, v: Viewer) -> Response {
+/// Where the `mirrors.json` of a host lists mirrors of `names` (those
+/// the viewer `c` reads): (its address, the host), by host. The hosts of
+/// their addresses, and for those without one the serving listener as
+/// the console is reached at `host`; each only where its list, as `c`
+/// gets it, has one of them.
+fn status_json(app: &App, c: &Caller, host: &str, names: &[String]) -> Vec<(String, String)> {
+    let Ok(table) = app.routes() else {
+        return Vec::new();
+    };
+    let mut hosts: std::collections::BTreeMap<String, String> = Default::default();
+    for r in table.routes.iter().filter(|r| names.contains(&r.repo)) {
+        hosts
+            .entry(r.host.clone())
+            .or_insert_with(|| format!("{}://{}", r.scheme(), r.host));
+    }
+    if names.iter().any(|n| table.unrouted.contains(n)) {
+        let origin = serving_origin(app, host);
+        let h = origin.split_once("://").map_or("", |x| x.1).to_string();
+        hosts.entry(h).or_insert(origin);
+    }
+    let path = crate::serving::mirrors::PATH.join("/");
+    hosts
+        .into_iter()
+        .filter(|(h, _)| {
+            crate::serving::mirrors::on_host(app, c, h)
+                .is_ok_and(|l| l.iter().any(|m| names.contains(&m.name)))
+        })
+        .map(|(h, origin)| (format!("{origin}/{path}"), h))
+        .collect()
+}
+
+pub(crate) async fn mirrors_page(State(app): St, v: Viewer, headers: HeaderMap) -> Response {
     let s = v.shell("mirrors").await;
-    let c = v.caller.clone();
-    let rows = api::blocking(&app, move |app| mirror_rows(app, &c)).await;
-    page(s.clone(), rows.map(|rows| render(&MirrorsPage { s, rows })))
+    let (c, host) = (v.caller.clone(), host_of(&headers));
+    let page_of = api::blocking(&app, move |app| {
+        let rows = mirror_rows(app, &c)?;
+        let names: Vec<String> = rows.iter().map(|r| r.line.name.clone()).collect();
+        Ok((rows, status_json(app, &c, &host, &names)))
+    })
+    .await;
+    page(
+        s.clone(),
+        page_of.map(|(rows, json)| render(&MirrorsPage { s, rows, json })),
+    )
 }
 
 #[cfg(test)]

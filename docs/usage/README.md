@@ -1680,7 +1680,9 @@ naming the repositories not looked through in time. Mirrors
 shows how each mirror you may read stands, as a host's page does: its
 last sync (linked to its job), its last good one, how far its upstream
 is ahead, its next run, its size and its upstream (whole to who may
-write the mirror, else its host name). Schedules shows every mirror's schedule
+write the mirror, else its host name), and links the `mirrors.json` of
+each host that lists one of them (the host of a mirror's address, the
+serving listener for those without one). Schedules shows every mirror's schedule
 on one page, with the syncs of the next day (see
 [operations](../operations.md#scheduled-mirror-syncs)). Account holds
 your tokens and password; Teams the teams you are in, with their roles,
