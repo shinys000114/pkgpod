@@ -1243,6 +1243,127 @@ pub(crate) struct UseQ {
     pub(crate) dist: String,
 }
 
+/// One way to use a repository, a tab of How to use: its steps.
+pub struct Method {
+    /// `steps`, `deb822`, `pin`, `publish` or `use` (one way for all).
+    pub id: &'static str,
+    pub label: &'static str,
+    pub lead: String,
+    pub steps: Vec<UseLine>,
+}
+
+/// How to use lines in ways to follow, and the lines beside them (a
+/// deb repository's dists, a note): a deb repository's by step, as one
+/// deb822 file, pinned to a label and, to who may write, publishing;
+/// another format's in one way.
+pub(crate) fn methods(format: &str, lines: Vec<UseLine>) -> (Vec<Method>, Vec<UseLine>) {
+    let (aside, lines): (Vec<UseLine>, Vec<UseLine>) = lines
+        .into_iter()
+        .partition(|l| l.label == "Dists" || l.label == "Note");
+    if format != "deb" {
+        let one = Method {
+            id: "use",
+            label: "Use",
+            lead: String::new(),
+            steps: lines,
+        };
+        let ways = if one.steps.is_empty() {
+            vec![]
+        } else {
+            vec![one]
+        };
+        return (ways, aside);
+    }
+    let has = |l: &UseLine, w: &str| l.label.to_lowercase().starts_with(w);
+    let copy = |l: &&UseLine| UseLine {
+        label: l.label.clone(),
+        text: l.text.clone(),
+    };
+    // Logging in and the key come first in every way but publishing.
+    let first: Vec<&UseLine> = lines
+        .iter()
+        .filter(|l| has(l, "log in") || l.label == "Login" || l.label == "Key")
+        .collect();
+    let key = lines.iter().any(|l| l.label == "Key");
+    let way = |f: &dyn Fn(&UseLine) -> bool| -> Vec<UseLine> {
+        first
+            .iter()
+            .chain(lines.iter().filter(|l| f(l)).collect::<Vec<_>>().iter())
+            .map(copy)
+            .collect()
+    };
+    let mut out = vec![
+        Method {
+            id: "steps",
+            label: "Step by step",
+            lead: if key {
+                "The key, the source, then install.".into()
+            } else {
+                "The source, then install.".into()
+            },
+            steps: way(&|l| matches!(l.label.as_str(), "Source" | "Install" | "Sources")),
+        },
+        Method {
+            id: "deb822",
+            label: "deb822",
+            lead: "One .sources file, for apt 2.x.".into(),
+            steps: way(&|l| has(l, "or as deb822") || l.label == "Install"),
+        },
+        Method {
+            id: "pin",
+            label: "Pin a label",
+            lead: "Every labelled version stays served at its own address: a machine pinned to a label gets what the label holds, and moves only when someone moves the label.".into(),
+            steps: way(&|l| has(l, "pinned to")),
+        },
+    ];
+    // A way with nothing of its own (only the key and the login) is
+    // none.
+    out.retain(|m| m.steps.len() > first.len());
+    let publish: Vec<UseLine> = lines
+        .iter()
+        .filter(|l| for_publishing(&l.label))
+        .map(|l| copy(&l))
+        .collect();
+    if !publish.is_empty() {
+        out.push(Method {
+            id: "publish",
+            label: "Publish",
+            lead: "Upload packages into a dist, with a token that may write here.".into(),
+            steps: publish,
+        });
+    }
+    (out, aside)
+}
+
+/// How to use a repository as its readers are told it where they need
+/// no account of this server's (its root page, a host page): neither
+/// publishing nor the note; for a public repository nothing that asks
+/// for a token, nor what is left empty without it.
+pub(crate) fn reader_lines(
+    app: &App,
+    caller: &Caller,
+    r: &pkgpod_engine::RepoInfo,
+    urls: &[String],
+    host: &str,
+    place: &str,
+) -> Vec<UseLine> {
+    let public = crate::serving::visibility(app, r).is_public();
+    use_lines(app, caller, r, urls, host, place)
+        .into_iter()
+        .filter(|l| !for_publishing(&l.label) && !l.label.eq_ignore_ascii_case("note"))
+        .filter_map(|l| {
+            if !public {
+                return Some(l);
+            }
+            let text = without_token(&l.text);
+            (!text.is_empty()).then_some(UseLine {
+                label: l.label,
+                text,
+            })
+        })
+        .collect()
+}
+
 /// Is a How to use line, by its label, for publishing (or for labels)?
 /// Readers through a proxy or a group, and of a host page, do not.
 pub(crate) fn for_publishing(label: &str) -> bool {

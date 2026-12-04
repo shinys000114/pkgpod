@@ -1561,7 +1561,10 @@ async fn get(
             } else {
                 Default::default()
             };
-            listing_counted(raw_path, entries, &query, head, &notes, None, &files_notes)
+            let root =
+                crate::console::root_of(app, &s, &version, &rel, raw_path, &query, req.headers())
+                    .await;
+            listing_root(raw_path, entries, &query, head, &notes, &files_notes, root)
         }
         Entry::Blob { sha256, meta, .. } => {
             let mtime = meta.get("mtime").and_then(Value::as_i64);
@@ -2609,20 +2612,55 @@ pub(crate) fn listing_counted(
     files: &std::collections::BTreeMap<String, history::Note>,
 ) -> Response {
     entries.retain(|e| e.dir || !notes.shown(&e.name));
+    let page = listing_html_counted(path, entries, sort_of(query), notes, incomplete, files);
+    listing_answer(page, head)
+}
+
+/// [`listing_counted`] of a hosted repository's directory: its root,
+/// where `root` is the page of it ([`crate::console::root_of`]), with
+/// what the repository is and how to use it above its files.
+pub(crate) fn listing_root(
+    path: &str,
+    mut entries: Vec<ListEntry>,
+    query: &str,
+    head: bool,
+    notes: &crate::ops::notes::Notes,
+    files: &std::collections::BTreeMap<String, history::Note>,
+    root: Option<crate::console::RootPage>,
+) -> Response {
+    let Some(root) = root else {
+        return listing_counted(path, entries, query, head, notes, None, files);
+    };
+    entries.retain(|e| e.dir || !notes.shown(&e.name));
+    #[cfg(test)]
+    LISTINGS_MADE.with(|n| n.set(n.get() + 1));
+    let (summary, table) = listing_table(path, entries, sort_of(query), files);
+    let (head_note, foot_note) = note_sections(notes);
+    let page = crate::console::root_html(&root, &table, &summary, &head_note, &foot_note);
+    listing_answer(page, head)
+}
+
+/// A listing's order, as its query asks: by name, size or time, and
+/// whether reversed.
+fn sort_of(query: &str) -> (&'static str, bool) {
     let q = |k: &str| {
         query
             .split('&')
             .find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
     };
-    let sort = (
+    (
         match q("sort") {
             Some("size") => "size",
             Some("time") => "time",
             _ => "name",
         },
         q("order") == Some("desc"),
-    );
-    let page = listing_html_counted(path, entries, sort, notes, incomplete, files);
+    )
+}
+
+/// A listing page's answer; a HEAD's has the GET's headers, its
+/// Content-Length too, and no body.
+fn listing_answer(page: String, head: bool) -> Response {
     let len = page.len();
     let mut r = (
         [
@@ -2731,17 +2769,29 @@ pub fn listing_html(
     listing_html_counted(path, entries, sort, notes, incomplete, &none)
 }
 
-/// [`listing_html`], with files' versions linked ([`listing_counted`]).
-fn listing_html_counted(
+/// A directory's notes as the page shows them, above and below its
+/// files.
+fn note_sections(notes: &crate::ops::notes::Notes) -> (String, String) {
+    let section = |h: &Option<String>, class: &str| {
+        h.as_deref()
+            .map(|h| format!("<section class=\"note {class}\">{h}</section>"))
+            .unwrap_or_default()
+    };
+    (
+        section(&notes.header, "head"),
+        section(&notes.footer, "foot"),
+    )
+}
+
+/// A listing's summary (directories, files, bytes) and its table, the
+/// directories first, then in `key`'s order; files with versions link
+/// their page, with their metadata.
+fn listing_table(
     path: &str,
     mut entries: Vec<ListEntry>,
     (key, desc): (&str, bool),
-    notes: &crate::ops::notes::Notes,
-    incomplete: Option<&str>,
     file_notes: &std::collections::BTreeMap<String, history::Note>,
-) -> String {
-    #[cfg(test)]
-    LISTINGS_MADE.with(|n| n.set(n.get() + 1));
+) -> (String, String) {
     entries.sort_by(|a, b| {
         let o = match key {
             "size" => a.size.cmp(&b.size),
@@ -2750,15 +2800,6 @@ fn listing_html_counted(
         };
         b.dir.cmp(&a.dir).then(if desc { o.reverse() } else { o })
     });
-    let shown = String::from_utf8_lossy(&percent_decode(path)).into_owned();
-    let mut crumbs = String::from("<a href=\"/\">/</a>");
-    let mut acc = String::from("/");
-    for seg in path.split('/').filter(|s| !s.is_empty()) {
-        acc.push_str(seg);
-        acc.push('/');
-        let name = String::from_utf8_lossy(&percent_decode(seg)).into_owned();
-        crumbs.push_str(&format!("<a href=\"{}\">{}</a>/", html(&acc), html(&name)));
-    }
     let dirs = entries.iter().filter(|e| e.dir).count();
     let files = entries.len() - dirs;
     let total: u64 = entries.iter().filter_map(|e| e.size).sum();
@@ -2776,7 +2817,7 @@ fn listing_html_counted(
     };
     let mut rows = String::new();
     if path != "/" {
-        rows.push_str("<tr><td><a href=\"../\">⬑ ../</a></td><td></td><td></td></tr>\n");
+        rows.push_str("<tr><td><a href=\"../\">../</a></td><td></td><td></td></tr>\n");
     }
     for e in &entries {
         let href = percent_encode(&e.name) + if e.dir { "/" } else { "" };
@@ -2801,8 +2842,8 @@ fn listing_html_counted(
         rows.push_str(&format!(
             "<tr><td><a href=\"{}\">{}{}</a>{kept}</td><td class=\"num\">{}</td><td>{}</td></tr>\n",
             html(&href),
-            if e.dir { "📁 " } else { "" },
             html(&e.name),
+            if e.dir { "/" } else { "" },
             match e.size {
                 Some(n) if !e.dir => human(n),
                 _ => "—".into(),
@@ -2810,70 +2851,55 @@ fn listing_html_counted(
             when
         ));
     }
-    format!(
-        r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}</title>
-<style>
-:root {{ color-scheme: light dark; --fg:#1d2433; --muted:#667085; --line:#e4e7ec; --bg:#fff; --head:#f6f7f9; --link:#1d4ed8; }}
-@media (prefers-color-scheme: dark) {{ :root {{ --fg:#e6e8ec; --muted:#98a2b3; --line:#2a313c; --bg:#11151b; --head:#171c23; --link:#7aa2ff; }} }}
-body {{ margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--fg); background:var(--bg); }}
-header {{ padding:1.2rem 1.5rem; border-bottom:1px solid var(--line); background:var(--head); }}
-h1 {{ margin:0; font-size:1.25rem; font-weight:600; overflow-wrap:anywhere; }}
-h1 a {{ color:inherit; text-decoration:none; }} h1 a:hover {{ color:var(--link); }}
-.meta {{ color:var(--muted); font-size:13px; margin-top:.3rem; }}
-main {{ padding:0 1.5rem 2rem; }}
-table {{ border-collapse:collapse; }}
-th, td {{ text-align:left; padding:.45rem .6rem; border-bottom:1px solid var(--line); }}
-.list {{ width:100%; }}
-.list th {{ font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }}
-.list th a {{ color:inherit; text-decoration:none; }}
-.list td a {{ color:var(--link); text-decoration:none; overflow-wrap:anywhere; }} .list td a:hover {{ text-decoration:underline; }}
-.num {{ text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }}
-.list td a.ver {{ color:var(--muted); font-size:12px; margin-left:.4rem; white-space:nowrap; }}
-.list td .tag {{ color:var(--muted); font-size:12px; margin-left:.4rem; overflow-wrap:anywhere; }}
-.list td:last-child {{ white-space:nowrap; color:var(--muted); font-variant-numeric:tabular-nums; }}
-@media (max-width:640px) {{ .list td:last-child, .list th:last-child {{ display:none; }} header, main {{ padding-left:1rem; padding-right:1rem; }} }}
-.note {{ max-width:56rem; overflow-wrap:anywhere; }}
-.note.head {{ padding:1rem 0 .6rem; border-bottom:1px solid var(--line); margin-bottom:.4rem; }}
-.note.foot {{ padding:1.2rem 0 0; }}
-.note > :first-child {{ margin-top:0; }} .note > :last-child {{ margin-bottom:0; }}
-.note h1 {{ font-size:1.4rem; }} .note h2 {{ font-size:1.15rem; }} .note h3 {{ font-size:1rem; }}
-.note a {{ color:var(--link); }}
-.note img {{ max-width:100%; height:auto; vertical-align:middle; }}
-.note code {{ font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--head); padding:.1rem .3rem; border-radius:4px; }}
-.note pre {{ background:var(--head); border:1px solid var(--line); border-radius:6px; padding:.7rem .9rem; overflow-x:auto; }}
-.note pre code {{ background:none; padding:0; }}
-.note blockquote {{ margin:.6rem 0; padding:.1rem .9rem; border-left:3px solid var(--line); color:var(--muted); }}
-.note table {{ margin:.6rem 0; display:block; overflow-x:auto; }} .note th, .note td {{ padding:.3rem .6rem; }}
-.note th {{ font-weight:600; border-bottom-width:2px; }}
-</style></head>
-<body><header><h1>{crumbs}</h1><div class="meta">{dirs} director{dies}, {files} file{fs}, {total}</div>{incomplete}</header>
-<main>{note_head}<table class="list"><thead><tr><th>{h_name}</th><th class="num">{h_size}</th><th>{h_time}</th></tr></thead>
-<tbody>
-{rows}</tbody></table>{note_foot}</main></body></html>
-"#,
-        note_head = notes
-            .header
-            .as_deref()
-            .map(|h| format!("<section class=\"note head\">{h}</section>"))
-            .unwrap_or_default(),
-        note_foot = notes
-            .footer
-            .as_deref()
-            .map(|h| format!("<section class=\"note foot\">{h}</section>"))
-            .unwrap_or_default(),
+    let summary = format!(
+        "{dirs} director{}, {files} file{}, {}",
+        if dirs == 1 { "y" } else { "ies" },
+        if files == 1 { "" } else { "s" },
+        human(total),
+    );
+    let table = format!(
+        "<table class=\"list\"><thead><tr><th>{}</th><th class=\"num\">{}</th><th>{}</th></tr></thead>\n<tbody>\n{rows}</tbody></table>",
+        sort_link("name", "Name"),
+        sort_link("size", "Size"),
+        sort_link("time", "Modified"),
+    );
+    (summary, table)
+}
+
+/// [`listing_html`], with files' versions linked ([`listing_counted`]).
+fn listing_html_counted(
+    path: &str,
+    entries: Vec<ListEntry>,
+    sort: (&str, bool),
+    notes: &crate::ops::notes::Notes,
+    incomplete: Option<&str>,
+    file_notes: &std::collections::BTreeMap<String, history::Note>,
+) -> String {
+    #[cfg(test)]
+    LISTINGS_MADE.with(|n| n.set(n.get() + 1));
+    let (summary, table) = listing_table(path, entries, sort, file_notes);
+    let shown = String::from_utf8_lossy(&percent_decode(path)).into_owned();
+    let mut crumbs = String::from("<a href=\"/\">/</a>");
+    let mut acc = String::from("/");
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        acc.push_str(seg);
+        acc.push('/');
+        let name = String::from_utf8_lossy(&percent_decode(seg)).into_owned();
+        crumbs.push_str(&format!("<a href=\"{}\">{}</a>/", html(&acc), html(&name)));
+    }
+    let (note_head, note_foot) = note_sections(notes);
+    let body = format!(
+        "<div><h1 class=\"path\">{crumbs}</h1><p class=\"meta\">{summary}</p>{incomplete}</div>\n\
+         {note_head}<section class=\"card\"><div class=\"table-wrap\">{table}</div></section>{note_foot}\n",
         incomplete = incomplete
-            .map(|l| format!("<div class=\"meta\" role=\"status\">{}</div>", html(l)))
+            .map(|l| format!("<p class=\"meta\" role=\"status\">{}</p>", html(l)))
             .unwrap_or_default(),
-        title = html(&shown),
-        dies = if dirs == 1 { "y" } else { "ies" },
-        fs = if files == 1 { "" } else { "s" },
-        total = human(total),
-        h_name = sort_link("name", "Name"),
-        h_size = sort_link("size", "Size"),
-        h_time = sort_link("time", "Modified"),
-    )
+    );
+    let bar = format!(
+        "<span class=\"site\">Index of</span><span class=\"where\">{}</span>",
+        html(&shown)
+    );
+    crate::console::frame(&shown, &bar, &body)
 }
 
 #[cfg(test)]

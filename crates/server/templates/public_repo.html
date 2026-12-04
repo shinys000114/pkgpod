@@ -1,0 +1,50 @@
+{# SPDX-License-Identifier: AGPL-3.0-only #}
+{# A repository's root page on the serving listeners (no script: the
+   ways to use it are radio buttons). `files`, `summary` and the notes
+   are HTML the listing made. #}
+<div>
+  <div class="head"><h1>{{ p.name }}</h1><span class="fmt">{{ p.format }}</span>{% if !p.visibility.is_empty() %}<span class="tag">{{ p.visibility }}</span>{% endif %}{% if !p.signed.is_empty() %}<span class="pill ok">signed</span>{% endif %}<span class="meta">version {{ p.version }} · updated {{ p.updated }}</span></div>
+  {% if !p.description.is_empty() %}<p class="desc">{{ p.description }}</p>{% endif %}
+</div>
+{{ note_head|safe }}
+{% if !p.ways.is_empty() || !p.signed.is_empty() %}
+<section class="card" id="use">
+  <div class="card-head"><h2>Use this repository</h2></div>
+  <div class="card-body">
+    {% if !p.ways.is_empty() %}
+    <div class="ways" role="radiogroup" aria-label="How">
+      {% for w in p.ways %}<input type="radio" name="way" id="way-{{ w.id }}"{% if loop.first %} checked{% endif %}><label for="way-{{ w.id }}">{{ w.label }}</label>{% endfor %}
+      {% for w in p.ways %}<div class="way way-{{ w.id }}">
+        {% if !w.lead.is_empty() %}<p class="lead">{{ w.lead }}</p>{% endif %}
+        {% for st in w.steps %}<div><p class="step-label">{{ st.label }}</p><pre class="code">{{ st.text }}</pre></div>{% endfor %}
+      </div>{% endfor %}
+    </div>
+    {% endif %}
+    <div class="facts">
+      {% if !p.signed.is_empty() %}<span><span class="k">Signed with</span> {% for f in p.signed %}<span class="mono">{{ f }}</span>{% if !loop.last %}, {% endif %}{% endfor %}</span> <a href="key.asc">key.asc</a>{% endif %}
+      {% for a in p.aside %}<span><span class="k">{{ a.label }}:</span> {{ a.text }}</span>{% endfor %}
+    </div>
+    {% if !p.tech.is_empty() %}
+    <details class="tech"><summary>Technical details</summary>
+      <dl class="kv">{% for (k, v) in p.tech %}<dt>{{ k }}</dt><dd>{{ v }}</dd>{% endfor %}</dl>
+    </details>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+{% if p.pkg_total > 0 %}
+<section class="card" id="packages">
+  <div class="card-head"><h2>{{ p.pkg_title }}</h2>{% if !p.picks.is_empty() %}<nav class="picks" aria-label="Dist">{% for (href, name, on) in p.picks %}<a href="{{ href }}"{% if on %} aria-current="true"{% endif %}>{{ name }}</a>{% endfor %}</nav>{% endif %}</div>
+  {% if p.pkgs.is_empty() %}<p class="empty">None here.</p>{% else %}
+  <div class="table-wrap"><table>
+    <thead><tr><th>{{ p.pkg_cols[0] }}</th><th>{{ p.pkg_cols[1] }}</th><th>{{ p.pkg_cols[2] }}</th>{% if p.show_size %}<th class="num">Size</th>{% endif %}</tr></thead>
+    <tbody>{% for k in p.pkgs %}<tr><td><b>{{ k.name }}</b></td><td class="mono">{{ k.version }}</td><td class="mono">{{ k.place }}</td>{% if p.show_size %}<td class="num">{{ k.size }}</td>{% endif %}</tr>{% endfor %}</tbody>
+  </table></div>{% endif %}
+  <div class="card-foot">{{ p.pkg_here }}{% if p.pkg_here != p.pkg_total %} of {{ p.pkg_total }}{% endif %}{% if p.pkg_here > p.pkgs.len() %}, the first {{ p.pkgs.len() }} shown{% endif %}</div>
+</section>
+{% endif %}
+<section class="card" id="files">
+  <div class="card-head"><h2>Files</h2><span class="meta">{{ summary|safe }}</span></div>
+  <div class="table-wrap">{{ files|safe }}</div>
+</section>
+{{ note_foot|safe }}

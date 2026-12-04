@@ -580,3 +580,131 @@ fn tree_gate_405s_say_what_they_allow() {
     let (st, out) = at_root(Method::GET, "/v2/conans/hello/1.0/_/_/revisions", "");
     assert_eq!(st, 404, "{out}");
 }
+
+/// What an anonymous page holds that would load anything: a script, a
+/// stylesheet or an image from anywhere (its style is inline).
+fn loads_of(page: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for not in ["<script", "<link", " src=", "url(", "@import", "<iframe"] {
+        if page.contains(not) {
+            out.push(not.to_string());
+        }
+    }
+    out
+}
+
+/// A repository's root, to anyone who reads it: what it is, how to use
+/// it in ways to pick (no script), its signing key's fingerprint and
+/// what its Release files say, its packages by dist, then its files;
+/// nothing of publishing or tokens to a public repository's readers,
+/// and nothing loaded from anywhere. A label's address and another
+/// directory are plain listings; a private repository's root says
+/// nothing to a stranger.
+#[test]
+fn console_public_root_page_of_a_repository() {
+    let s = Server::start();
+    s.cli(&["key", "generate", "main", "acme <acme@example.invalid>"])
+        .unwrap();
+    s.add_repo_with(
+        "web deb visibility=public origin=Acme valid_days=7",
+        &["description=Our <b>tools</b>"],
+    );
+    s.pkgpod("op web dist-set name=noble -y");
+    s.pkgpod("op web dist-set name=jammy -y");
+    if have("dpkg-deb") {
+        let deb = pkgpod_deb::testutil::build_deb(s.dir.path(), "hello", "1.0", "all", "gzip", "");
+        s.pkgpod(&format!("upload web {} -s dists=noble", deb.display()));
+    }
+    s.pkgpod("label web stable");
+    let fpr = s.json(&["key", "list"])[0]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, page) = get(&s.url("/web/"), None);
+    assert_eq!(st, 200, "{page}");
+    let four = fpr[..4].to_string();
+    for want in [
+        "<title>web</title>",
+        "<h1>web</h1>",
+        "<span class=\"fmt\">Debian</span>",
+        "<span class=\"pill ok\">signed</span>",
+        "Our &#60;b&#62;tools&#60;/b&#62;",
+        "<h2>Use this repository</h2>",
+        "<input type=\"radio\" name=\"way\" id=\"way-steps\" checked>",
+        "id=\"way-deb822\"",
+        "id=\"way-pin\"",
+        "@stable/",
+        "Signed with</span> <span class=\"mono\">",
+        &four,
+        "<a href=\"key.asc\">key.asc</a>",
+        "<dt>Origin</dt><dd>Acme</dd>",
+        "<dt>Valid-Until</dt><dd>7 days after each signing</dd>",
+        "<table class=\"list\">",
+        "href=\"dists/\"",
+    ] {
+        assert!(page.contains(want), "{want}: {page}");
+    }
+    for not in [
+        "<b>tools</b>",
+        "Upload",
+        "upload/?dists",
+        "&#60;token&#62;",
+        "token:",
+        "main ·",
+    ] {
+        assert!(!page.contains(not), "{not}: {page}");
+    }
+    assert!(loads_of(&page).is_empty(), "{:?}", loads_of(&page));
+    if have("dpkg-deb") {
+        let ok = page.contains("<td><b>hello</b></td><td class=\"mono\">1.0</td><td class=\"mono\">noble/main all</td>")
+            && page.contains("href=\"?dist=jammy\"");
+        assert!(ok, "{page}");
+        let (_, jammy) = get(&s.url("/web/?dist=jammy"), None);
+        let ok = jammy.contains("href=\"?dist=jammy\" aria-current=\"true\"")
+            && !jammy.contains("<td><b>hello</b>")
+            && jammy.contains(" jammy main");
+        assert!(ok, "{jammy}");
+    }
+    // A HEAD says the GET's length.
+    let r = reqwest::blocking::Client::new()
+        .head(s.url("/web/"))
+        .send()
+        .unwrap();
+    assert_eq!(
+        r.headers()["content-length"].to_str().unwrap(),
+        page.len().to_string()
+    );
+    // A label's root and a directory: listings, in the same design.
+    for p in ["/web/@stable/", "/web/dists/"] {
+        let (st, l) = get(&s.url(p), None);
+        assert_eq!(st, 200, "{p}: {l}");
+        let ok = l.contains("<table class=\"list\">")
+            && !l.contains("Use this repository")
+            && loads_of(&l).is_empty();
+        assert!(ok, "{p}: {l}");
+    }
+    // A private repository: nothing to a stranger, its page to a reader,
+    // with what its readers need (a login) and tagged.
+    s.add_repo("acme deb visibility=private sign=false");
+    let (st, said) = get(&s.url("/acme/"), None);
+    assert!(st == 401 && !said.contains("acme deb"), "{st} {said}");
+    s.add_user("dev", &[("acme", "read")]);
+    let (st, own) = get(&s.url("/acme/"), Some(("dev", "dev-password")));
+    let ok = st == 200
+        && own.contains("<span class=\"tag\">private</span>")
+        && own.contains("machine http")
+        && !own.contains("signed</span>");
+    assert!(ok, "{st} {own}");
+    // A host's page, in the same design and loading nothing either.
+    s.add_repo("tools files visibility=public urls=http://pkgs.test/tools/");
+    let page = on_host(&s, Method::GET, "pkgs.test", "/")
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    let ok = page.contains("<h1>pkgs.test</h1>")
+        && page.contains("<a class=\"name\" href=\"tools/\">tools</a>")
+        && page.contains("<header class=\"bar\">");
+    assert!(ok, "{page}");
+    assert!(loads_of(&page).is_empty(), "{page}");
+}

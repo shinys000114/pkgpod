@@ -775,6 +775,22 @@ Server admins give a host's page a title and Markdown above and below
 the list (rendered as a files repository's `.HEADER.md`: tables, links,
 images; raw HTML shown as text). In the console: Server, Host pages.
 
+A hosted repository's own address (`https://pkg.example.org/ppa/`)
+shows its page to whoever may read it: its name, format, version and
+description; Use this repository, its How to use as a reader is told
+it (a deb repository's in ways to pick: step by step, one deb822 file,
+pinned to a label), with the signing key's fingerprint and `key.asc`,
+a deb repository's dists and what its Release files say (Origin, Label,
+Valid-Until, by-hash); its packages (a deb repository's by dist, from
+`?dist=<dist>`, which the commands then name too); then its files, as
+any directory's listing, with a files repository's `.HEADER.md` and
+`.FOOTER.md`. Nothing of publishing is on it, and for a public
+repository nothing that asks for a token. A label's address
+(`ppa/@stable/`), a mirror's tree and every other directory are plain
+listings. These pages, the host pages and the listings run no script
+and load nothing from anywhere (their style is in the page); light or
+dark follows the system.
+
 ```sh
 pkgpod host list                                   # hosts, their repositories, their pages
 pkgpod host set pkg.example.org --title "Team packages" --header README.md --footer footer.md
