@@ -512,7 +512,7 @@ fn schemas() -> Value {
                     ("total_changes", integer()),
                     (
                         "warnings",
-                        json!({"type": "array", "items": string(), "description": "The links it leaves pointing at nothing."}),
+                        json!({"type": "array", "items": string(), "description": "The links it leaves pointing at nothing; a deb package's dependencies it leaves unmet (deps_check), and the deps_from it could not read."}),
                     ),
                 ],
                 &[
@@ -554,7 +554,7 @@ fn schemas() -> Value {
                     ("total_changes", integer()),
                     (
                         "warnings",
-                        json!({"type": "array", "items": string(), "description": "The links it leaves pointing at nothing."}),
+                        json!({"type": "array", "items": string(), "description": "The links it leaves pointing at nothing; a deb package's dependencies it leaves unmet (deps_check), and the deps_from it could not read."}),
                     ),
                 ],
                 &[
@@ -806,8 +806,12 @@ fn schemas() -> Value {
                         "version",
                         nullable("integer", "The new version; null: nothing changed."),
                     ),
+                    (
+                        "warnings",
+                        json!({"type": "array", "items": string(), "description": "The links it leaves pointing at nothing; a deb package's dependencies it leaves unmet (deps_check)."}),
+                    ),
                 ],
-                &["summary", "version"],
+                &["summary", "version", "warnings"],
             ),
         ),
         (

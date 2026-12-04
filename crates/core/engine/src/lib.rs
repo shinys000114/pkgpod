@@ -25,7 +25,9 @@ mod storage;
 
 pub use engine::{CatalogRow, Engine, Found, NewRepo, Origin, Outcome, Plan, Trust, Version};
 pub use engine::{Label, LabelKind, LabelSet};
-pub use format::{Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload};
+pub use format::{
+    CheckCx, Checked, Cx, FormHints, Format, Item, PublishCx, RepoInfo, Signer, Upload,
+};
 pub use gc::{GRACE, GcReport, MAX_GRACE};
 pub use group::{Leave, Left, Listed, Via, read_members};
 pub use history::FileVersion;

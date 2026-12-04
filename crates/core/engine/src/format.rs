@@ -16,8 +16,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::settings::{Addresses, Field};
-use crate::tree::{Edit, Entry, Objects};
-use crate::{Kind, Result};
+use crate::tree::{Change, Edit, Entry, Objects};
+use crate::{Engine, Kind, Result};
 
 /// A repository as formats see it.
 #[derive(Debug, Clone, Serialize)]
@@ -186,6 +186,36 @@ impl PublishCx<'_> {
     pub fn key(&self) -> Option<&str> {
         Some(self.repo.setting_str("key")).filter(|k| !k.is_empty())
     }
+}
+
+/// What a format checks the tree a change makes with
+/// ([`Format::check`]).
+pub struct CheckCx<'a> {
+    /// Other repositories are read through it (their current versions,
+    /// a mirror's tree).
+    pub engine: &'a Engine,
+    pub repo: &'a RepoInfo,
+    /// The state tree the change was made on, and what the checks of
+    /// that version found (none: they did not run).
+    pub base: Digest,
+    pub base_checks: Option<&'a Value>,
+    /// The state tree the change makes, and its changes from `base`.
+    pub root: Digest,
+    pub changes: &'a [Change],
+}
+
+/// What a format's checks found of the tree a change makes
+/// ([`Format::check`]).
+#[derive(Debug, Clone, Default)]
+pub struct Checked {
+    /// Kept with the version the change makes ([`crate::Version::checks`]).
+    pub found: Value,
+    /// Told with its plan, or with its upload's answer: the problems the
+    /// change adds.
+    pub warnings: Vec<String>,
+    /// Why the change is refused, where the repository's settings say
+    /// that the problems it adds refuse it. An import is not refused.
+    pub refuse: Option<String>,
 }
 
 /// A row of the catalog: what search and the console list.
@@ -395,5 +425,13 @@ pub trait Format: Send + Sync {
     fn check_copy(&self, edit: &mut Edit, paths: &[(String, Entry)]) -> Result<()> {
         let _ = (edit, paths);
         Ok(())
+    }
+    /// Checks the tree a change of a repository would make (a plan, an
+    /// upload, any change that is previewed): what it finds is kept
+    /// with the version, the problems the change adds are told with it,
+    /// and may refuse it. `None`: the format checks nothing.
+    fn check(&self, cx: &CheckCx) -> Result<Option<Checked>> {
+        let _ = cx;
+        Ok(None)
     }
 }

@@ -1,0 +1,1056 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Whether the packages of a dist find what they depend on.
+//!
+//! A change of a hosted repository is checked as it would make a version
+//! (its plan, an upload): each dist it touches, the `Depends` and
+//! `Pre-Depends` of its binary packages, against the packages of that
+//! dist (all its components) and of the dists the setting `deps_from`
+//! names (`repo` reads the dist of the same name there, `repo/dist`
+//! that one): a mirror's indexes as its Release lists them, a hosted
+//! repository's current version. What is found is kept with the version
+//! (`checks.deps`); the problems the change adds are warnings, which
+//! refuse it with `deps_check=block`.
+//!
+//! The rules are apt's for one client architecture: an alternative
+//! (`a | b`) is met by a package of that name, or one that provides it
+//! (an unversioned `Provides` meets only an unversioned need; a
+//! versioned one, `= v`, is compared), of the dist's architecture or
+//! `all`; `name:any` needs one that is `Multi-Arch: allowed`, and
+//! `name:<arch>` one of that architecture. An alternative an
+//! architecture list (`[amd64 !arm64]`) leaves out does not count, and a
+//! need whose alternatives are all left out is met. An `all` package is
+//! met if it is on any of the dist's architectures. Not checked:
+//! `Recommends`, `Conflicts`, `Breaks`, source packages' build needs,
+//! and whether what meets a need can itself be installed.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+
+use pkgpod_base::Digest;
+use pkgpod_engine::tree::Entry;
+use pkgpod_engine::{CheckCx, Checked, Error, Kind, RepoInfo, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::version::compare;
+
+/// A version relation of a need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Lt,
+    Le,
+    Eq,
+    Ge,
+    Gt,
+}
+
+impl Op {
+    /// The relation at the start of `s`, and the rest. The old `<` and
+    /// `>` mean `<=` and `>=`.
+    fn parse(s: &str) -> Option<(Op, &str)> {
+        for (t, op) in [
+            ("<<", Op::Lt),
+            ("<=", Op::Le),
+            (">>", Op::Gt),
+            (">=", Op::Ge),
+            ("=", Op::Eq),
+            ("<", Op::Le),
+            (">", Op::Ge),
+        ] {
+            if let Some(rest) = s.strip_prefix(t) {
+                return Some((op, rest));
+            }
+        }
+        None
+    }
+
+    fn holds(self, o: Ordering) -> bool {
+        match self {
+            Op::Lt => o == Ordering::Less,
+            Op::Le => o != Ordering::Greater,
+            Op::Eq => o == Ordering::Equal,
+            Op::Ge => o != Ordering::Less,
+            Op::Gt => o == Ordering::Greater,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Op::Lt => "<<",
+            Op::Le => "<=",
+            Op::Eq => "=",
+            Op::Ge => ">=",
+            Op::Gt => ">>",
+        }
+    }
+}
+
+/// One alternative of a need: `name[:qualifier] [(op version)]
+/// [[arch ...]]` (build profiles, `<...>`, are left out).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alt {
+    pub name: String,
+    /// `any`, `native` or an architecture.
+    pub qual: Option<String>,
+    pub rel: Option<(Op, String)>,
+    /// The architectures it is for (`amd64`) or not for (`!arm64`).
+    pub archs: Vec<String>,
+}
+
+impl Alt {
+    /// Whether it counts on architecture `arch` (none: any).
+    fn applies(&self, arch: Option<&str>) -> bool {
+        let Some(arch) = arch else {
+            return true;
+        };
+        if self.archs.is_empty() {
+            return true;
+        }
+        let (not, yes): (Vec<&String>, Vec<&String>) =
+            self.archs.iter().partition(|a| a.starts_with('!'));
+        if !yes.is_empty() {
+            return yes.iter().any(|a| *a == arch);
+        }
+        !not.iter().any(|a| &a[1..] == arch)
+    }
+}
+
+impl std::fmt::Display for Alt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)?;
+        if let Some(q) = &self.qual {
+            write!(f, ":{q}")?;
+        }
+        if let Some((op, v)) = &self.rel {
+            write!(f, " ({} {v})", op.as_str())?;
+        }
+        if !self.archs.is_empty() {
+            write!(f, " [{}]", self.archs.join(" "))?;
+        }
+        Ok(())
+    }
+}
+
+/// A need as written again: its alternatives with ` | `.
+pub fn need_text(group: &[Alt]) -> String {
+    group
+        .iter()
+        .map(Alt::to_string)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// The needs of a relation field (`Depends`), each a list of
+/// alternatives. What does not read is left out, a need with it: no
+/// need is made up.
+pub fn parse_relations(text: &str) -> Vec<Vec<Alt>> {
+    let mut out = Vec::new();
+    for group in text.split(',') {
+        if group.trim().is_empty() {
+            continue;
+        }
+        let alts: Option<Vec<Alt>> = group.split('|').map(parse_alt).collect();
+        if let Some(alts) = alts.filter(|a| !a.is_empty()) {
+            out.push(alts);
+        }
+    }
+    out
+}
+
+fn parse_alt(s: &str) -> Option<Alt> {
+    let s = s.trim();
+    let end = s
+        .find(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '<'))
+        .unwrap_or(s.len());
+    let (word, mut rest) = (&s[..end], s[end..].trim_start());
+    let (name, qual) = match word.split_once(':') {
+        Some((n, q)) => (n, Some(q.to_string()).filter(|q| !q.is_empty())),
+        None => (word, None),
+    };
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | '_');
+    if name.is_empty() || !name.chars().all(ok) {
+        return None;
+    }
+    let mut rel = None;
+    if let Some(r) = rest.strip_prefix('(') {
+        let close = r.find(')')?;
+        let (op, v) = Op::parse(r[..close].trim())?;
+        let v = v.trim();
+        if v.is_empty() || v.contains(char::is_whitespace) {
+            return None;
+        }
+        rel = Some((op, v.to_string()));
+        rest = r[close + 1..].trim_start();
+    }
+    let mut archs = Vec::new();
+    if let Some(r) = rest.strip_prefix('[') {
+        let close = r.find(']')?;
+        archs = r[..close].split_whitespace().map(String::from).collect();
+    }
+    Some(Alt {
+        name: name.to_string(),
+        qual,
+        rel,
+        archs,
+    })
+}
+
+/// `Multi-Arch:` as the resolver reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiArch {
+    No,
+    Same,
+    Foreign,
+    Allowed,
+}
+
+impl MultiArch {
+    fn parse(s: &str) -> MultiArch {
+        match s.trim() {
+            "same" => MultiArch::Same,
+            "foreign" => MultiArch::Foreign,
+            "allowed" => MultiArch::Allowed,
+            _ => MultiArch::No,
+        }
+    }
+}
+
+/// A binary package as the resolver sees it.
+#[derive(Debug, Clone)]
+pub struct Pkg {
+    pub name: String,
+    pub version: String,
+    pub arch: String,
+    pub multi_arch: MultiArch,
+    /// What it provides: a name, with a version where it says one
+    /// (`= v`).
+    pub provides: Vec<(String, Option<String>)>,
+    /// `Pre-Depends` and `Depends`, one relation text (empty for a
+    /// package of an index read for what it offers).
+    pub depends: String,
+}
+
+/// The fields of one paragraph that the resolver reads, continuation
+/// lines joined.
+fn wanted(text: &str, depends: bool) -> Option<Pkg> {
+    let mut f: BTreeMap<&str, String> = BTreeMap::new();
+    let mut cur: Option<&str> = None;
+    for line in text.lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some(k) = cur
+                && let Some(v) = f.get_mut(k)
+            {
+                v.push(' ');
+                v.push_str(line.trim());
+            }
+            continue;
+        }
+        cur = None;
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let k = [
+            "Package",
+            "Version",
+            "Architecture",
+            "Multi-Arch",
+            "Provides",
+            "Depends",
+            "Pre-Depends",
+        ]
+        .into_iter()
+        .find(|w| w.eq_ignore_ascii_case(k));
+        if let Some(k) = k {
+            f.insert(k, v.trim().to_string());
+            cur = Some(k);
+        }
+    }
+    let provides = f
+        .get("Provides")
+        .map(|p| {
+            parse_relations(p)
+                .into_iter()
+                .filter_map(|g| g.into_iter().next())
+                .map(|a| {
+                    let v = a.rel.filter(|(op, _)| *op == Op::Eq).map(|(_, v)| v);
+                    (a.name, v)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let depends = if depends {
+        [f.get("Pre-Depends"), f.get("Depends")]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        String::new()
+    };
+    Some(Pkg {
+        name: f.remove("Package")?,
+        version: f.remove("Version")?,
+        arch: f.remove("Architecture")?,
+        multi_arch: MultiArch::parse(f.get("Multi-Arch").map_or("", |s| s.as_str())),
+        provides,
+        depends,
+    })
+}
+
+/// A package's control paragraph, its needs read.
+pub fn control_pkg(control: &str) -> Option<Pkg> {
+    wanted(control, true)
+}
+
+/// The packages of a `Packages` index, for what they offer (their own
+/// needs are not read).
+pub fn parse_packages(text: &str) -> Vec<Pkg> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    // Paragraphs end at an empty line.
+    while i <= bytes.len() {
+        let at_end = i == bytes.len();
+        let blank = !at_end && bytes[i] == b'\n' && (i == start || bytes[i - 1] == b'\n');
+        if at_end || blank {
+            let para = &text[start..i];
+            if !para.trim().is_empty()
+                && let Some(p) = wanted(para, false)
+            {
+                out.push(p);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// One package that may meet a need: a package of that name, or one
+/// that provides it.
+#[derive(Debug, Clone, Copy)]
+struct Cand<'a> {
+    /// The package's version, or the version it provides the name at;
+    /// none: provided without one.
+    version: Option<&'a str>,
+    arch: &'a str,
+    multi_arch: MultiArch,
+}
+
+/// The packages a client of one architecture sees, by the names they
+/// meet.
+#[derive(Default)]
+struct Universe<'a> {
+    names: HashMap<&'a str, Vec<Cand<'a>>>,
+}
+
+impl<'a> Universe<'a> {
+    fn add(&mut self, p: &'a Pkg) {
+        self.names.entry(&p.name).or_default().push(Cand {
+            version: Some(&p.version),
+            arch: &p.arch,
+            multi_arch: p.multi_arch,
+        });
+        for (n, v) in &p.provides {
+            self.names.entry(n).or_default().push(Cand {
+                version: v.as_deref(),
+                arch: &p.arch,
+                multi_arch: p.multi_arch,
+            });
+        }
+    }
+
+    /// Whether alternative `a` is met for a package of architecture
+    /// `arch` (none: any).
+    fn meets(&self, a: &Alt, arch: Option<&str>) -> bool {
+        let Some(cands) = self.names.get(a.name.as_str()) else {
+            return false;
+        };
+        cands.iter().any(|c| {
+            let version_ok = match (&a.rel, c.version) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some((op, want)), Some(v)) => op.holds(compare(v, want)),
+            };
+            let arch_ok = match a.qual.as_deref() {
+                // Of any architecture, where it says it may be.
+                Some("any") => c.multi_arch == MultiArch::Allowed,
+                // Of the package's own (or none), or one that says any
+                // architecture's will do.
+                None | Some("native") => arch.is_none_or(|x| {
+                    c.arch == x || c.arch == "all" || c.multi_arch == MultiArch::Foreign
+                }),
+                Some(q) => c.arch == q || c.arch == "all",
+            };
+            version_ok && arch_ok
+        })
+    }
+}
+
+/// A need of a package that nothing meets.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Missing {
+    pub package: String,
+    pub version: String,
+    pub arch: String,
+    /// The need as written again (its alternatives).
+    pub needs: String,
+}
+
+/// What the check of one dist found.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DistFound {
+    /// Its binary packages.
+    pub packages: usize,
+    pub missing: Vec<Missing>,
+}
+
+/// The needs of `pkgs` (of a dist publishing `archs`; empty: of
+/// architecture-independent packages alone) that neither they nor
+/// `from` (the indexes of the dists `deps_from` names) meet.
+pub fn unmet(pkgs: &[Pkg], from: &[Arc<Vec<Pkg>>], archs: &[String]) -> Vec<Missing> {
+    let archs: Vec<Option<&str>> = if archs.is_empty() {
+        vec![None]
+    } else {
+        archs.iter().map(|a| Some(a.as_str())).collect()
+    };
+    // One for every architecture: a need names its package's
+    // architecture, or another (`:arm64`, a Multi-Arch: foreign one).
+    let mut u = Universe::default();
+    for p in pkgs.iter().chain(from.iter().flat_map(|f| f.iter())) {
+        u.add(p);
+    }
+    let mut out = BTreeSet::new();
+    for p in pkgs {
+        if p.depends.is_empty() {
+            continue;
+        }
+        // An `all` package is met on any of the dist's architectures;
+        // another on its own (one the dist does not publish: not
+        // published, not checked).
+        let on: Vec<Option<&str>> = archs
+            .iter()
+            .copied()
+            .filter(|a| p.arch == "all" || a.is_none_or(|a| a == p.arch))
+            .collect();
+        if on.is_empty() {
+            continue;
+        }
+        for group in parse_relations(&p.depends) {
+            let met = on.iter().any(|a| {
+                let alts: Vec<&Alt> = group.iter().filter(|x| x.applies(*a)).collect();
+                alts.is_empty() || alts.iter().any(|x| u.meets(x, *a))
+            });
+            if !met {
+                out.insert(Missing {
+                    package: p.name.clone(),
+                    version: p.version.clone(),
+                    arch: p.arch.clone(),
+                    needs: need_text(&group),
+                });
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+// ---- indexes of other repositories ----
+
+/// Packages held at most by the indexes kept read, all together.
+const KEPT_PACKAGES: usize = 500_000;
+
+/// Indexes read, by their sha256 (as a Release lists it, or as a
+/// version's tree holds it), the last used last.
+static INDEXES: Mutex<Vec<(String, Arc<Vec<Pkg>>)>> = Mutex::new(Vec::new());
+
+/// An index read, or why it was not.
+type Got = std::result::Result<Arc<Vec<Pkg>>, String>;
+
+/// The index of sha256 `sha`, read by `read` (its text) unless kept.
+fn index(sha: &str, read: impl FnOnce() -> std::result::Result<String, String>) -> Got {
+    {
+        let mut kept = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = kept.iter().position(|(s, _)| s == sha) {
+            let hit = kept.remove(i);
+            let pkgs = hit.1.clone();
+            kept.push(hit);
+            return Ok(pkgs);
+        }
+    }
+    let pkgs = Arc::new(parse_packages(&read()?));
+    let mut kept = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
+    kept.push((sha.to_string(), pkgs.clone()));
+    while kept.len() > 1 && kept.iter().map(|(_, p)| p.len()).sum::<usize>() > KEPT_PACKAGES {
+        kept.remove(0);
+    }
+    Ok(pkgs)
+}
+
+/// `bytes`, uncompressed as its name says.
+fn unpack(name: &str, bytes: Vec<u8>) -> std::result::Result<String, String> {
+    let mut out = String::new();
+    let r = if name.ends_with(".xz") {
+        liblzma::read::XzDecoder::new(&bytes[..]).read_to_string(&mut out)
+    } else if name.ends_with(".gz") {
+        flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut out)
+    } else {
+        return String::from_utf8(bytes).map_err(|e| e.to_string());
+    };
+    r.map(|_| out).map_err(|e| format!("{name}: {e}"))
+}
+
+/// A dist `deps_from` names: `repo`, the checked dist's name there, or
+/// `repo/dist`.
+fn named(entry: &str, dist: &str) -> (String, String) {
+    match entry.split_once('/') {
+        Some((r, d)) if !d.is_empty() => (r.to_string(), d.to_string()),
+        _ => (entry.trim_end_matches('/').to_string(), dist.to_string()),
+    }
+}
+
+/// Checks a `deps_from` entry as it is set: `repo` or `repo/dist`, of
+/// names a repository and a dist may have.
+pub fn check_from(entry: &str) -> Result<()> {
+    let (r, d) = named(entry, "x");
+    pkgpod_engine::check_name("repository", &r)
+        .and_then(|_| crate::format::check_name("dist", &d))
+        .map_err(|_| {
+            Error::Invalid(format!(
+                "deps_from {entry:?}: give a repository (the same dist there) or repository/dist"
+            ))
+        })
+}
+
+/// The indexes of dist `dist` of repository `r` for client
+/// architectures `archs` (none: architecture-independent packages
+/// alone, read with the first architecture `r` publishes), each read or
+/// why not; or why there are none.
+fn indexes_of(
+    cx: &CheckCx,
+    r: &RepoInfo,
+    dist: &str,
+    archs: &[String],
+) -> std::result::Result<Vec<Got>, String> {
+    if r.format != "deb" {
+        return Err(format!("{} is a {} repository", r.name, r.format));
+    }
+    match r.kind {
+        Kind::Mirror => mirror_indexes(r, dist, archs),
+        Kind::Hosted => hosted_indexes(cx, r, dist, archs),
+        k => Err(format!("{} is a {} repository", r.name, k.as_str())),
+    }
+}
+
+/// The SHA256 lines of a Release: path -> (sha256, size).
+fn release_sums(text: &str) -> BTreeMap<String, (String, u64)> {
+    let mut out = BTreeMap::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if !line.starts_with([' ', '\t']) {
+            inside = line.trim_end() == "SHA256:";
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let mut w = line.split_whitespace();
+        if let (Some(sha), Some(size), Some(path)) = (w.next(), w.next(), w.next()) {
+            out.insert(
+                path.to_string(),
+                (sha.to_ascii_lowercase(), size.parse().unwrap_or(0)),
+            );
+        }
+    }
+    out
+}
+
+fn release_list(text: &str, field: &str) -> Vec<String> {
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case(field)
+        {
+            return v.split_whitespace().map(String::from).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The architectures read: `archs` and `all`; none given, the first
+/// one `listed` (the Release's) has.
+fn read_archs(archs: &[String], listed: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = archs.to_vec();
+    if out.is_empty()
+        && let Some(a) = listed.iter().find(|a| *a != "all" && *a != "source")
+    {
+        out.push(a.clone());
+    }
+    out.push("all".into());
+    out
+}
+
+fn mirror_indexes(
+    r: &RepoInfo,
+    dist: &str,
+    archs: &[String],
+) -> std::result::Result<Vec<Got>, String> {
+    let dir = r.tree_dir().join("dists").join(dist);
+    let text = match std::fs::read_to_string(dir.join("Release")) {
+        Ok(t) => t,
+        Err(_) => std::fs::read(dir.join("InRelease"))
+            .ok()
+            .and_then(|ir| crate::verify::inrelease_text_unverified(&ir).ok())
+            .ok_or_else(|| format!("{} has no dist {dist}", r.name))?,
+    };
+    let sums = release_sums(&text);
+    let mut out = Vec::new();
+    for comp in release_list(&text, "Components") {
+        for arch in read_archs(archs, &release_list(&text, "Architectures")) {
+            // The smallest form the Release lists that the tree has.
+            for ext in [".xz", ".gz", ""] {
+                let path = format!("{comp}/binary-{arch}/Packages{ext}");
+                let Some((sha, _)) = sums.get(&path) else {
+                    continue;
+                };
+                let file = dir.join(&path);
+                if !file.is_file() {
+                    continue;
+                }
+                let read = || {
+                    let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+                    // Read in the middle of a sync: not what the
+                    // Release says, so not kept under its sum.
+                    if Digest::of(&bytes).hex() != *sha {
+                        return Err(format!("{path} changed since its Release"));
+                    }
+                    unpack(&path, bytes)
+                };
+                out.push(index(sha, read).map_err(|e| format!("{} {dist}: {e}", r.name)));
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn hosted_indexes(
+    cx: &CheckCx,
+    r: &RepoInfo,
+    dist: &str,
+    archs: &[String],
+) -> std::result::Result<Vec<Got>, String> {
+    let objs = cx.engine.objects();
+    let served = match cx.engine.current(r) {
+        Ok(Some(v)) => v.served(),
+        _ => return Err(format!("{} has no versions", r.name)),
+    };
+    let top = format!("dists/{dist}");
+    let Ok(Some(t)) = objs.dir(&served, &top) else {
+        return Err(format!("{} has no dist {dist}", r.name));
+    };
+    let mut listed = BTreeSet::new();
+    let mut comps = Vec::new();
+    for (c, e) in t.iter() {
+        if !e.is_dir() || c == "by-hash" {
+            continue;
+        }
+        comps.push(c.clone());
+        if let Ok(Some(ct)) = objs.dir(&served, &format!("{top}/{c}")) {
+            for b in ct.keys() {
+                if let Some(a) = b.strip_prefix("binary-") {
+                    listed.insert(a.to_string());
+                }
+            }
+        }
+    }
+    let listed: Vec<String> = listed.into_iter().collect();
+    let store = r.store();
+    let mut out = Vec::new();
+    for c in comps {
+        for a in read_archs(archs, &listed) {
+            let path = format!("{top}/{c}/binary-{a}/Packages");
+            if let Ok(Some(Entry::Blob { sha256, .. })) = objs.resolve(&served, &path) {
+                let read =
+                    || std::fs::read_to_string(store.path(&sha256)).map_err(|e| e.to_string());
+                out.push(index(&sha256.hex(), read).map_err(|e| format!("{path}: {e}")));
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---- the check of a change ----
+
+/// The binary packages of dist `d` of state tree `root`.
+fn dist_pkgs(cx: &CheckCx, root: &Digest, d: &str) -> Result<Vec<Pkg>> {
+    let mut out = Vec::new();
+    for (path, e) in cx.engine.objects().walk(root, &format!("dists/{d}"))? {
+        if crate::format::split_pkg_path(&path).is_none() {
+            continue;
+        }
+        if let Some((_, _, m)) = crate::format::pkg_meta(&e)
+            && let Some(p) = control_pkg(&m.control)
+        {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// The architectures dist `d` publishes: those it names, else those of
+/// its packages (none: only architecture-independent ones).
+fn dist_archs(def: &crate::format::DistDef, pkgs: &[Pkg]) -> Vec<String> {
+    if !def.architectures.is_empty() {
+        return def.architectures.clone();
+    }
+    let set: BTreeSet<&str> = pkgs
+        .iter()
+        .map(|p| p.arch.as_str())
+        .filter(|a| *a != "all")
+        .collect();
+    set.into_iter().map(String::from).collect()
+}
+
+/// The dists of state tree `root`.
+fn dists_of(cx: &CheckCx, root: Digest) -> Result<BTreeMap<String, crate::format::DistDef>> {
+    let mut e = pkgpod_engine::tree::Edit::new(cx.engine.objects(), root);
+    crate::format::dists(&mut e)
+}
+
+/// Checks dist `d` (as `def` says) of state tree `root`, the indexes of
+/// `deps_from` read once for each set of architectures (`from`), what
+/// could not be read noted.
+fn check_dist(
+    cx: &CheckCx,
+    root: &Digest,
+    d: &str,
+    def: &crate::format::DistDef,
+    from: &mut FromRead,
+) -> Result<DistFound> {
+    let pkgs = dist_pkgs(cx, root, d)?;
+    let archs = dist_archs(def, &pkgs);
+    let ext = from.read(cx, d, &archs);
+    Ok(DistFound {
+        packages: pkgs.len(),
+        missing: unmet(&pkgs, &ext, &archs),
+    })
+}
+
+/// The dists of `deps_from` read in one check, and what was not.
+#[derive(Default)]
+struct FromRead {
+    read: BTreeSet<String>,
+    notes: BTreeSet<String>,
+}
+
+impl FromRead {
+    fn read(&mut self, cx: &CheckCx, dist: &str, archs: &[String]) -> Vec<Arc<Vec<Pkg>>> {
+        let mut out = Vec::new();
+        for entry in cx.repo.setting_list("deps_from") {
+            let (name, d) = named(&entry, dist);
+            let found = cx
+                .engine
+                .repo(&name)
+                .map_err(|_| format!("no repository {name}"))
+                .and_then(|r| indexes_of(cx, &r, &d, archs));
+            match found {
+                Ok(i) => {
+                    self.read.insert(format!("{name}/{d}"));
+                    for x in i {
+                        match x {
+                            Ok(i) => out.push(i),
+                            Err(why) => {
+                                self.notes.insert(format!("deps_from {entry}: {why}"));
+                            }
+                        }
+                    }
+                }
+                Err(why) => {
+                    self.notes.insert(format!("deps_from {entry}: {why}"));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Warnings told of a change at most, before one that says how many
+/// more.
+const MAX_TOLD: usize = 20;
+
+/// The dists a change touches: those under whose path it changes
+/// something.
+fn touched(changes: &[pkgpod_engine::Change]) -> BTreeSet<String> {
+    changes
+        .iter()
+        .filter_map(|c| {
+            let mut s = c.path.strip_prefix("dists/")?.split('/');
+            s.next().map(String::from)
+        })
+        .collect()
+}
+
+/// The check of a change of hosted repository `cx.repo`
+/// ([`pkgpod_engine::Format::check`]): the dists it touches checked
+/// again (all of them where its base was not checked), the others
+/// as its base found them. What it adds, the needs unmet now that
+/// were met in its base (checked again with what deps_from holds now),
+/// is told, and refuses it with `deps_check=block`; a deps_from that
+/// cannot be read is told too.
+pub fn check(cx: &CheckCx) -> Result<Option<Checked>> {
+    let mode = cx.repo.setting_str("deps_check");
+    if cx.repo.kind != Kind::Hosted || mode == "off" {
+        return Ok(None);
+    }
+    let was: Option<BTreeMap<String, DistFound>> = cx
+        .base_checks
+        .and_then(|c| serde_json::from_value(c["deps"]["dists"].clone()).ok());
+    let now = dists_of(cx, cx.root)?;
+    let redo: BTreeSet<String> = match &was {
+        Some(_) => touched(cx.changes),
+        None => now.keys().cloned().collect(),
+    };
+    let mut dists: BTreeMap<String, DistFound> = BTreeMap::new();
+    if let Some(w) = &was {
+        for (d, f) in w {
+            if now.contains_key(d) && !redo.contains(d) {
+                dists.insert(d.clone(), f.clone());
+            }
+        }
+    }
+    let mut from = FromRead::default();
+    // What the change adds: the base's dist checked again as things are
+    // now (deps_from read once for both), not as its version found it.
+    let before_dists = dists_of(cx, cx.base)?;
+    let mut added: Vec<(String, Missing)> = Vec::new();
+    for (d, def) in now.iter().filter(|(d, _)| redo.contains(*d)) {
+        let found = check_dist(cx, &cx.root, d, def, &mut from)?;
+        let before = match before_dists.get(d) {
+            Some(old) => check_dist(cx, &cx.base, d, old, &mut from)?.missing,
+            None => Vec::new(),
+        };
+        for m in &found.missing {
+            if !before.contains(m) {
+                added.push((d.clone(), m.clone()));
+            }
+        }
+        dists.insert(d.clone(), found);
+    }
+    let mut warnings: Vec<String> = added
+        .iter()
+        .take(MAX_TOLD)
+        .map(|(d, m)| {
+            format!(
+                "{} {} ({}) in {d} needs {}, which neither {d} nor deps_from has",
+                m.package, m.version, m.arch, m.needs
+            )
+        })
+        .collect();
+    if added.len() > MAX_TOLD {
+        warnings.push(format!(
+            "and {} more needs nothing meets",
+            added.len() - MAX_TOLD
+        ));
+    }
+    warnings.extend(from.notes.iter().cloned());
+    let refuse = (mode == "block" && !added.is_empty()).then(|| {
+        let first = &added[0];
+        format!(
+            "{} {} ({}) in {} needs {}, which neither {} nor deps_from has{} (deps_check=block)",
+            first.1.package,
+            first.1.version,
+            first.1.arch,
+            first.0,
+            first.1.needs,
+            first.0,
+            match added.len() {
+                1 => String::new(),
+                n => format!(", and {} more needs nothing meets", n - 1),
+            }
+        ) + &from
+            .notes
+            .iter()
+            .map(|n| format!("; {n}"))
+            .collect::<String>()
+    });
+    let found = json!({"deps": {
+        "dists": dists,
+        "from": from.read,
+        "notes": from.notes,
+    }});
+    Ok(Some(Checked {
+        found,
+        warnings,
+        refuse,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkg(name: &str, version: &str, arch: &str, extra: &str) -> Pkg {
+        control_pkg(&format!(
+            "Package: {name}\nVersion: {version}\nArchitecture: {arch}\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    fn needs(pkgs: &[Pkg], archs: &[&str]) -> Vec<String> {
+        let archs: Vec<String> = archs.iter().map(|a| a.to_string()).collect();
+        unmet(pkgs, &[], &archs)
+            .into_iter()
+            .map(|m| format!("{}: {}", m.package, m.needs))
+            .collect()
+    }
+
+    #[test]
+    fn deps_relations_read_as_apt_writes_them() {
+        let g = parse_relations(
+            "libc6 (>= 2.34), libfoo:any (<< 2) | libbar [amd64 !arm64] <!nocheck>, , python3:native",
+        );
+        assert_eq!(g.len(), 3);
+        assert_eq!(need_text(&g[0]), "libc6 (>= 2.34)");
+        assert_eq!(
+            need_text(&g[1]),
+            "libfoo:any (<< 2) | libbar [amd64 !arm64]"
+        );
+        assert_eq!(g[2][0].qual.as_deref(), Some("native"));
+        // The old forms: < is <=, > is >=.
+        let old = parse_relations("a (< 1), b (> 2), c (=3)");
+        let ops: Vec<Op> = old.iter().map(|g| g[0].rel.as_ref().unwrap().0).collect();
+        assert_eq!(ops, [Op::Le, Op::Ge, Op::Eq]);
+        // What does not read is no need.
+        assert!(parse_relations("a (>= ), (b)").is_empty());
+        let p = pkg(
+            "hello",
+            "1.0.0",
+            "amd64",
+            "Pre-Depends: dpkg\nDepends: libc6,\n libfoo\nProvides: hi (= 1.0), greeter\nMulti-Arch: foreign\n",
+        );
+        assert_eq!(p.depends, "dpkg, libc6, libfoo");
+        assert_eq!(
+            p.provides,
+            [
+                ("hi".to_string(), Some("1.0".to_string())),
+                ("greeter".to_string(), None)
+            ]
+        );
+        assert_eq!(p.multi_arch, MultiArch::Foreign);
+    }
+
+    #[test]
+    fn deps_versions_alternatives_and_provides() {
+        let base = [
+            pkg("libfoo", "2.1", "amd64", ""),
+            pkg("mail-transport", "1", "all", "Provides: mta\n"),
+            pkg("virt", "1", "amd64", "Provides: acme (= 3.0)\n"),
+        ];
+        let with = |extra: &str| {
+            let mut v = base.to_vec();
+            v.push(pkg("hello", "1.0.0", "amd64", extra));
+            needs(&v, &["amd64"])
+        };
+        assert!(with("Depends: libfoo (>= 2)\n").is_empty());
+        assert_eq!(
+            with("Depends: libfoo (>> 2.1)\n"),
+            ["hello: libfoo (>> 2.1)"]
+        );
+        assert!(with("Depends: libnone | libfoo (= 2.1)\n").is_empty());
+        // An unversioned Provides meets only an unversioned need.
+        assert!(with("Depends: mta\n").is_empty());
+        assert_eq!(with("Depends: mta (>= 1)\n"), ["hello: mta (>= 1)"]);
+        // A versioned one is compared.
+        assert!(with("Depends: acme (>= 2)\n").is_empty());
+        assert_eq!(with("Depends: acme (>= 4)\n"), ["hello: acme (>= 4)"]);
+        assert_eq!(with("Pre-Depends: libnone\n"), ["hello: libnone"]);
+    }
+
+    #[test]
+    fn deps_architectures_and_qualifiers() {
+        let base = [
+            pkg("libarm", "1", "arm64", ""),
+            pkg("tool", "1", "arm64", "Multi-Arch: foreign\n"),
+            pkg("perl", "5", "amd64", "Multi-Arch: allowed\n"),
+            pkg("plain", "1", "amd64", ""),
+        ];
+        let with = |p: Pkg, archs: &[&str]| {
+            let mut v = base.to_vec();
+            v.push(p);
+            needs(&v, archs)
+        };
+        // Another architecture's package does not meet an amd64 need.
+        let h = pkg("hello", "1", "amd64", "Depends: libarm\n");
+        assert_eq!(with(h, &["amd64", "arm64"]), ["hello: libarm"]);
+        // :any needs Multi-Arch: allowed.
+        let h = pkg("hello", "1", "amd64", "Depends: perl:any, plain:any\n");
+        assert_eq!(with(h, &["amd64"]), ["hello: plain:any"]);
+        // An explicit architecture, and an architecture list that
+        // leaves the alternative out.
+        let h = pkg(
+            "hello",
+            "1",
+            "amd64",
+            "Depends: libarm:arm64, libnone [arm64]\n",
+        );
+        assert!(with(h, &["amd64", "arm64"]).is_empty());
+        // An all package is met on any of the dist's architectures.
+        let h = pkg("hello", "1", "all", "Depends: libarm\n");
+        assert!(with(h, &["amd64", "arm64"]).is_empty());
+        let h = pkg("hello", "1", "all", "Depends: libnone\n");
+        assert_eq!(with(h, &["amd64", "arm64"]), ["hello: libnone"]);
+        // Architectures unknown: any package counts.
+        let h = pkg("hello", "1", "all", "Depends: libarm\n");
+        assert!(with(h, &[]).is_empty());
+    }
+
+    #[test]
+    fn deps_packages_index_and_its_cache() {
+        let text = "Package: libfoo\nVersion: 2.0\nArchitecture: amd64\nDescription: x\n more\n\nPackage: libbar\nVersion: 1.0\nArchitecture: all\nProvides: bar\n";
+        let p = parse_packages(text);
+        let names: Vec<&str> = p.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["libfoo", "libbar"]);
+        // Read once by its sum; kept, not read again.
+        let sha = "00ff".repeat(16);
+        let one = index(&sha, || Ok(text.to_string())).unwrap();
+        let again = index(&sha, || Err("read again".into())).unwrap();
+        assert!(Arc::ptr_eq(&one, &again));
+        assert_eq!(
+            index(&"11".repeat(32), || Err("gone".into()))
+                .err()
+                .as_deref(),
+            Some("gone")
+        );
+        let hello = pkg("hello", "1", "amd64", "Depends: libfoo (>= 2), bar\n");
+        let archs = ["amd64".to_string()];
+        assert!(unmet(std::slice::from_ref(&hello), &[one], &archs).is_empty());
+    }
+
+    #[test]
+    fn deps_release_sums_and_names() {
+        let rel = "Origin: x\nComponents: main contrib\nArchitectures: amd64 arm64\nSHA256:\n 0A 10 main/binary-amd64/Packages\n 0b 20 main/binary-amd64/Packages.xz\nMD5Sum:\n cc 1 main/binary-amd64/Packages\n";
+        let s = release_sums(rel);
+        assert_eq!(s["main/binary-amd64/Packages"], ("0a".to_string(), 10));
+        assert_eq!(s.len(), 2);
+        assert_eq!(release_list(rel, "Components"), ["main", "contrib"]);
+        assert_eq!(
+            named("debian", "stable"),
+            ("debian".into(), "stable".into())
+        );
+        assert_eq!(
+            named("debian/bookworm", "stable"),
+            ("debian".into(), "bookworm".into())
+        );
+        assert!(check_from("debian/bookworm").is_ok());
+        assert!(check_from("de bian").is_err());
+        assert_eq!(
+            read_archs(&[], &["all".into(), "arm64".into()]),
+            ["arm64", "all"]
+        );
+    }
+}

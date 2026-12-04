@@ -6,6 +6,7 @@
 
 pub mod control;
 pub mod deb;
+pub mod deps;
 pub mod dsc;
 pub mod format;
 pub mod hash;

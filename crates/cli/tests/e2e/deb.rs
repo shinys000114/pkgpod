@@ -1017,3 +1017,180 @@ fn deb_snapshot_by_hash_of_an_older_version() {
     }
     assert_eq!(get(&s.url(&names[1][0]), None).0, 200);
 }
+
+/// A file of `body` at `path` under mirror `name`'s tree, its
+/// directories made.
+fn mirror_file(s: &Server, name: &str, path: &str, body: &str) {
+    let p = s
+        .dir
+        .path()
+        .join("data/storages/main/trees")
+        .join(name)
+        .join(path);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+/// A change that leaves a package's dependency unmet says so (its plan,
+/// the upload's answer), keeps what it found with its version, and is
+/// refused with deps_check=block; the dists deps_from names (a mirror,
+/// a hosted repository) meet what the dist does not.
+#[test]
+fn deb_deps_plan_warns_blocks_and_reads_deps_from() {
+    if !have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    for r in ["acme", "base"] {
+        repo(&s, &format!("{r} -s sign=false"));
+        s.cli(&[
+            "op",
+            r,
+            "dist-set",
+            "name=stable",
+            "components=main",
+            "architectures=amd64",
+            "-y",
+        ])
+        .unwrap();
+    }
+    let debs = s.dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    let deb = |name: &str, version: &str, extra: &str| {
+        let p = build_deb(&debs, name, version, "amd64", "xz", extra);
+        p.to_str().unwrap().to_string()
+    };
+    let missing = |s: &Server| {
+        let v = s.json(&["versions", "acme"]);
+        let m = &v[0]["checks"]["deps"]["dists"]["stable"]["missing"];
+        m.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| {
+                format!(
+                    "{} {}",
+                    x["package"].as_str().unwrap(),
+                    x["needs"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // A need nothing meets: told, and kept with the version.
+    let hello = deb(
+        "hello",
+        "1.0.0",
+        "Depends: libacme (>= 2), libc6 | libc6.1\n",
+    );
+    let out = s.cli(&["upload", "acme", &hello]).unwrap();
+    let said = "warning: hello 1.0.0 (amd64) in stable needs libacme (>= 2), which neither stable nor deps_from has";
+    assert!(out.contains(said), "{out}");
+    assert!(out.contains("needs libc6 | libc6.1"), "{out}");
+    assert_eq!(
+        missing(&s),
+        ["hello libacme (>= 2)", "hello libc6 | libc6.1"]
+    );
+    // What was unmet before is not told again.
+    let tool = deb("tool", "1.0.0", "");
+    let out = s.cli(&["upload", "acme", &tool]).unwrap();
+    assert!(!out.contains("warning"), "{out}");
+    assert_eq!(missing(&s).len(), 2);
+
+    // A plan says it before it is applied; with deps_check=block it is
+    // refused, an upload too, and no version is made.
+    let extra = deb("hello-extra", "1.0.0", "Depends: libnone\n");
+    s.cli(&["upload", "base", &extra]).unwrap();
+    let path = "dists/stable/main/hello-extra_1.0.0_amd64.deb";
+    let out = s.cli(&["promote", "base", "acme", path]).unwrap();
+    assert!(
+        out.contains("warning: hello-extra 1.0.0 (amd64) in stable needs libnone"),
+        "{out}"
+    );
+    assert!(out.contains("not applied"), "{out}");
+    s.cli(&["repo", "set", "acme", "deps_check=block"]).unwrap();
+    let before = s.json(&["versions", "acme"]).as_array().unwrap().len();
+    let err = s.cli(&["promote", "base", "acme", path, "-y"]).unwrap_err();
+    assert!(
+        err.contains("needs libnone") && err.contains("deps_check=block"),
+        "{err}"
+    );
+    let err = s.cli(&["upload", "acme", &extra]).unwrap_err();
+    assert!(err.contains("deps_check=block"), "{err}");
+    assert_eq!(
+        s.json(&["versions", "acme"]).as_array().unwrap().len(),
+        before
+    );
+
+    // deps_from names repositories there, of deb, that its setter reads.
+    for (bad, why) in [
+        ("deps_from=nothing", "no repository nothing"),
+        ("deps_from=a:b", "give a repository"),
+    ] {
+        let err = s.cli(&["repo", "set", "acme", bad]).unwrap_err();
+        assert!(err.contains(why), "{bad}: {err}");
+    }
+    s.mkrepo("notes -f files");
+    let err = s
+        .cli(&["repo", "set", "acme", "deps_from=notes"])
+        .unwrap_err();
+    assert!(err.contains("not a deb hosted one or mirror"), "{err}");
+
+    // A mirror's dist, read by the sums its Release lists.
+    repo(
+        &s,
+        "debian -k mirror -s source=http://127.0.0.1:9/ -s dists=stable",
+    );
+    let packages = "Package: libacme\nVersion: 2.1\nArchitecture: amd64\nDescription: x\n\nPackage: libc6\nVersion: 2.36\nArchitecture: amd64\nMulti-Arch: same\n";
+    let sha: String = {
+        use sha2::Digest as _;
+        let d = sha2::Sha256::digest(packages.as_bytes());
+        d.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let release = format!(
+        "Suite: stable\nComponents: main\nArchitectures: amd64\nSHA256:\n {sha} {} main/binary-amd64/Packages\n",
+        packages.len()
+    );
+    mirror_file(&s, "debian", "dists/stable/Release", &release);
+    mirror_file(
+        &s,
+        "debian",
+        "dists/stable/main/binary-amd64/Packages",
+        packages,
+    );
+    s.cli(&["repo", "set", "acme", "deps_from=debian"]).unwrap();
+    let again = deb("hello", "1.0.1", "Depends: libacme (>= 2), libc6\n");
+    let out = s.cli(&["upload", "acme", &again]).unwrap();
+    assert!(!out.contains("warning"), "{out}");
+    assert!(missing(&s).is_empty(), "{:?}", missing(&s));
+    let v = s.json(&["versions", "acme"]);
+    assert_eq!(
+        v[0]["checks"]["deps"]["from"],
+        serde_json::json!(["debian/stable"]),
+        "{v}"
+    );
+
+    // A hosted one's current version: what base holds meets libnone.
+    let libnone = deb("libnone", "1.0", "");
+    s.cli(&["upload", "base", &libnone]).unwrap();
+    s.cli(&["repo", "set", "acme", "deps_from=debian,base"])
+        .unwrap();
+    let out = s.cli(&["promote", "base", "acme", path, "-y"]).unwrap();
+    assert!(!out.contains("warning"), "{out}");
+    assert!(missing(&s).is_empty(), "{:?}", missing(&s));
+    // A deps_from that cannot be read is told; what the change adds is
+    // judged against its base checked so too.
+    std::fs::remove_dir_all(s.dir.path().join("data/storages/main/trees/debian/dists")).unwrap();
+    let three = deb("hello", "1.0.2", "Depends: libnone\n");
+    let out = s.cli(&["upload", "acme", &three]).unwrap();
+    assert!(
+        out.contains("warning: deps_from debian: debian has no dist stable"),
+        "{out}"
+    );
+    // Off: nothing checked, nothing kept.
+    s.cli(&["repo", "set", "acme", "deps_check=off"]).unwrap();
+    let four = deb("hello", "1.0.3", "Depends: libgone\n");
+    let out = s.cli(&["upload", "acme", &four]).unwrap();
+    assert!(!out.contains("warning"), "{out}");
+    let v = s.json(&["versions", "acme"]);
+    assert!(v[0]["checks"].is_null(), "{v}");
+}

@@ -175,13 +175,31 @@ pub struct Plan {
     /// same name (which may get the same id).
     #[serde(skip)]
     pub(crate) made_in: (i64, i64, String),
-    /// Where the version it makes comes from ([`Edit::set_origin`]).
+    /// What the version it makes is written with besides its tree.
     #[serde(skip)]
+    pub(crate) made: Made,
+}
+
+/// What a version is written with besides its tree.
+#[derive(Debug, Clone)]
+pub(crate) struct Made {
+    /// Where it comes from ([`Edit::set_origin`]).
     pub(crate) origin: Origin,
     /// Versions of files it names ([`Edit::add_version`]), written as it
     /// is committed.
-    #[serde(skip)]
     pub(crate) versions: Vec<(String, Entry)>,
+    /// What the checks of its tree found ([`Format::check`]).
+    pub(crate) checks: Option<Value>,
+}
+
+impl Made {
+    fn of(origin: Origin) -> Made {
+        Made {
+            origin,
+            versions: Vec::new(),
+            checks: None,
+        }
+    }
 }
 
 /// What an applied change did.
@@ -597,8 +615,7 @@ impl Engine {
                     "repository created",
                     actor,
                     true,
-                    &Origin::Create,
-                    &[],
+                    &Made::of(Origin::Create),
                 )
                 .map(|_| ()),
         };
@@ -911,9 +928,10 @@ impl Engine {
         })
     }
 
-    /// Writes a version with state `root`, which came from `origin`, if
-    /// the repository is still at `base` (a version number). Same root
-    /// as now: nothing, unless `force` (which republishes).
+    /// Writes a version with state `root`, with what `made` says (where
+    /// it came from), if the repository is still at `base` (a version
+    /// number). Same root as now: nothing, unless `force` (which
+    /// republishes).
     #[allow(clippy::too_many_arguments)]
     fn commit(
         &self,
@@ -923,8 +941,7 @@ impl Engine {
         summary: &str,
         actor: &str,
         force: bool,
-        origin: &Origin,
-        versions: &[(String, Entry)],
+        made: &Made,
     ) -> Result<Option<Version>> {
         if !r.kind.versioned() {
             return Err(Error::Invalid(format!(
@@ -937,9 +954,7 @@ impl Engine {
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
-        let v = self.commit_locked(
-            r, base, root, summary, actor, force, None, None, origin, versions,
-        )?;
+        let v = self.commit_locked(r, base, root, summary, actor, force, None, None, made)?;
         drop(g);
         if v.is_some() {
             self.bump();
@@ -951,11 +966,12 @@ impl Engine {
     /// [`Engine::commit`] with the repository's lock held; `via`, a
     /// write through a group to its deploy member, guarded
     /// ([`group::Via`]): read with the lock held, checked in the
-    /// transaction that writes the version. `provenance` and `origin`
-    /// are written with the version ([`Version::provenance`],
-    /// [`Version::origin`]), and the versions of files it makes
-    /// ([`crate::history`]), `versions` those it names; and the paths
-    /// of its served tree that hold a blob they had not held
+    /// transaction that writes the version. `provenance` and `made`'s
+    /// origin and checks are written with the version
+    /// ([`Version::provenance`], [`Version::origin`],
+    /// [`Version::checks`]), and the versions of files it makes
+    /// ([`crate::history`]), `made`'s versions those it names; and the
+    /// paths of its served tree that hold a blob they had not held
     /// ([`crate::seen`]). It becomes the current version: the one before
     /// is replaced, and the rolling labels follow it.
     #[allow(clippy::too_many_arguments)]
@@ -969,8 +985,7 @@ impl Engine {
         force: bool,
         via: Option<&group::Via>,
         provenance: Option<&Value>,
-        origin: &Origin,
-        versions: &[(String, Entry)],
+        made: &Made,
     ) -> Result<Option<Version>> {
         // Re-read under the lock.
         let r = &{
@@ -1048,6 +1063,7 @@ impl Engine {
         }
         let guard = via.map(|v| self.guard_of(v, r)).transpose()?;
         let provenance = provenance.map(Value::to_string);
+        let checks = made.checks.as_ref().map(Value::to_string);
         // What clients are served: where a format builds no tree of its
         // own, the state's changes are its.
         let prev_served = cur
@@ -1074,8 +1090,8 @@ impl Engine {
             }
             tx.execute(
                 "INSERT INTO versions (repo, seq, root, view, parent, created, actor, summary,
-                                       provenance, origin)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                       provenance, origin, checks)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     r.id,
                     seq,
@@ -1086,7 +1102,8 @@ impl Engine {
                     actor,
                     summary,
                     provenance,
-                    origin.json()
+                    made.origin.json(),
+                    checks
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -1109,7 +1126,7 @@ impl Engine {
             crate::seen::record(tx, r.id, seq, created, served.as_deref().unwrap_or(&changes))?;
             // Before the catalog rows go: a file kept as a version came
             // in when its row says.
-            crate::history::record(tx, r, &changes, versions, created)?;
+            crate::history::record(tx, r, &changes, &made.versions, created)?;
             let mut del = tx.prepare_cached("DELETE FROM catalog WHERE repo = ?1 AND path = ?2")?;
             let mut ins = tx.prepare_cached(
                 "INSERT OR REPLACE INTO catalog (repo, path, name, version, extra, sha256, size, added)
@@ -1176,7 +1193,9 @@ impl Engine {
                 r.kind.as_str()
             )));
         }
-        let (base, root) = self.current_root(r)?;
+        let cur = self.current(r)?;
+        let base = cur.as_ref().map(|v| v.seq);
+        let root = cur.as_ref().map_or_else(tree::empty, |v| v.root);
         let store = r.store();
         let mut edit = Edit::new(&self.objects, root);
         let summary = f(
@@ -1191,7 +1210,15 @@ impl Engine {
         let origin = edit.take_origin();
         let new = edit.finish()?;
         let changes = self.objects.diff(&root, &new)?;
-        let warnings = dangling(&self.objects, &root, &new, &changes)?;
+        let mut warnings = dangling(&self.objects, &root, &new, &changes)?;
+        let checks = self.checked(
+            r,
+            (root, cur.as_ref().and_then(|v| v.checks.as_ref())),
+            new,
+            &changes,
+            &origin,
+            &mut warnings,
+        )?;
         Ok(Plan {
             repo: r.name.clone(),
             base,
@@ -1200,9 +1227,51 @@ impl Engine {
             changes,
             warnings,
             made_in: made_in(r),
-            origin,
-            versions,
+            made: Made {
+                origin,
+                versions,
+                checks,
+            },
         })
+    }
+
+    /// What the checks of repository `r`'s format find of `new`, the
+    /// tree a change from `base` (its tree, and what its checks found)
+    /// makes, `changes`: kept with the version it makes. The problems it
+    /// adds are added to `warnings`; where its settings say they refuse
+    /// it, a conflict, unless it is an import (`origin`), whose version
+    /// keeps what was found. Nothing where it changes nothing.
+    fn checked(
+        &self,
+        r: &RepoInfo,
+        base: (Digest, Option<&Value>),
+        new: Digest,
+        changes: &[Change],
+        origin: &Origin,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Value>> {
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let f = self.format(&r.format)?;
+        let cx = crate::format::CheckCx {
+            engine: self,
+            repo: r,
+            base: base.0,
+            base_checks: base.1,
+            root: new,
+            changes,
+        };
+        let Some(c) = f.check(&cx)? else {
+            return Ok(None);
+        };
+        if let Some(why) = c.refuse
+            && !matches!(origin, Origin::Import { .. })
+        {
+            return Err(Error::Conflict(why));
+        }
+        warnings.extend(c.warnings);
+        Ok(Some(c.found))
     }
 
     /// Repository `r` as it is now (its current version and settings),
@@ -1247,8 +1316,7 @@ impl Engine {
             &plan.summary,
             actor,
             false,
-            &plan.origin,
-            &plan.versions,
+            &plan.made,
         )?;
         Ok(Outcome {
             version: v,
@@ -1303,16 +1371,7 @@ impl Engine {
         let r = &self.still(r)?;
         let p = self.preview_of(r, actor, f)?;
         let v = self.commit_locked(
-            r,
-            p.base,
-            p.root,
-            &p.summary,
-            actor,
-            false,
-            via,
-            provenance,
-            &p.origin,
-            &p.versions,
+            r, p.base, p.root, &p.summary, actor, false, via, provenance, &p.made,
         )?;
         drop(g);
         if v.is_some() {
@@ -1355,8 +1414,7 @@ impl Engine {
                 changes: out.changes.clone(),
                 warnings: out.warnings.clone(),
                 made_in: made_in(&r),
-                origin: Origin::Change,
-                versions: Vec::new(),
+                made: Made::of(Origin::Change),
             };
             return Ok((plan, Some(out)));
         }
@@ -1442,17 +1500,17 @@ impl Engine {
         let mut r = self.repo(name)?;
         let mut tries = 0;
         loop {
-            let (base, root) = self.current_root(&r)?;
-            let res = self.commit(
-                &r,
-                base,
-                root,
-                "republished",
-                actor,
-                true,
-                &Origin::Republish,
-                &[],
-            );
+            // The same tree: what its checks found stays true of it.
+            let cur = self.current(&r)?;
+            let (base, root) = match &cur {
+                Some(v) => (Some(v.seq), v.root),
+                None => (None, tree::empty()),
+            };
+            let made = Made {
+                checks: cur.and_then(|v| v.checks),
+                ..Made::of(Origin::Republish)
+            };
+            let res = self.commit(&r, base, root, "republished", actor, true, &made);
             if !matches!(res, Err(Error::Conflict(_))) || tries == 3 {
                 return res;
             }

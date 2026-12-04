@@ -107,6 +107,16 @@ Formats:
   chosen when a hosted repository is made (another layout is refused
   later), puts each package one pool directory further, named by its
   sha256, so a package rebuilt under the same name gets a new address.
+  A change of a hosted repository (a plan, an upload, a promotion)
+  checks the `Depends` and `Pre-Depends` of the packages of the dists
+  it touches against those dists and the ones `deps_from` names (a
+  mirror of Debian, another hosted repository; `repo` or `repo/dist`),
+  as apt does (alternatives, version relations, `Provides`, `:any` and
+  architecture qualifiers and lists): the needs it leaves unmet that
+  were met before are warnings of its plan and its upload's answer,
+  refuse it with `deps_check=block` (`off` checks nothing), and what
+  was found is kept with the version (`checks.deps` in the versions
+  API).
 - **Files**: trees uploaded by path, each file with the modification
   time given (`mtime`, whole unix seconds up to the end of the year
   9999; another value is refused) or the upload's; links (`master/latest`) that

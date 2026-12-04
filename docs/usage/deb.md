@@ -103,6 +103,8 @@ cleanup rules:
 | `valid_days` | Valid for days | 0 | `Valid-Until:` this many days after publishing; 0: none. The server publishes the repository again in the last day of that (the last half of it for 1 day); a snapshot address serves a version without it (see [Clients](#clients)). |
 | `by_hash` | By-hash indexes | true | Index files can be fetched by hash (`Acquire-By-Hash`). |
 | `pool_layout` | Pool layout | name | Where the pool puts a package, chosen when the repository is made (a later change is refused): `name`, `pool/<component>/<prefix>/<source>/<file>` as Debian has it; `digest`, one directory further, named by the package's sha256 (a source package's by its `.dsc`'s), so a package rebuilt under the same name gets a new address, which no cache on the way holds with the old content. |
+| `deps_from` | Dependencies from | none | Where packages' dependencies are found besides their own dist: deb repositories you may read (a mirror of Debian, another hosted one), each `repo` (the dist of the same name there) or `repo/dist`. See [Dependencies](#dependencies). |
+| `deps_check` | Dependency check | warn | What a change that leaves a package's dependency unmet does: `warn`, it is told with the plan or the upload's answer; `block`, it is refused (409); `off`, nothing is checked. |
 
 Mirror, besides `description`, `urls` and `visibility`:
 
@@ -289,6 +291,51 @@ Cleanup rules (see [Common settings](README.md#common-settings)) keep
 each package's newest versions in each dist, component and
 architecture, in apt's version order; pre-releases are versions with a
 `~`.
+
+## Dependencies
+
+A change that would make a version (a plan, an upload, a promotion, a
+rollback, a cleanup) checks the packages of each dist it touches: each
+`Depends` and `Pre-Depends` of their binary packages must be met by a
+package of that dist (any component) or of the dists `deps_from` names,
+as apt on a client of the dist's architectures would meet it. What the
+change adds, a need unmet now that was met before it, is told with its
+plan and in the upload's answer (`warnings`):
+
+```text
+warning: hello 1.0.0 (amd64) in stable needs libacme (>= 2), which neither stable nor deps_from has
+```
+
+With `deps_check=block` such a change is refused (409), its first
+unmet need named; what was unmet before it does not refuse it. An
+import is never refused: what it leaves unmet is told and kept. What
+was found is kept with each version (`pkgpod versions --json`, the
+versions API's `checks.deps`): for each dist checked, its packages and
+the needs nothing meets (package, version, architecture, the need with
+its alternatives), and which `deps_from` dists were read (`from`) or
+could not be (`notes`, told as warnings too: a repository gone, a
+dist it lacks). A dist the change does not touch keeps what the
+version before found.
+
+```sh
+pkgpod repo set ppa deps_from=debian,debian/bookworm-updates deps_check=block
+```
+
+The rules are apt's: alternatives (`a | b`), version relations (`<<`,
+`<=`, `=`, `>=`, `>>`), `Provides` (an unversioned one meets only an
+unversioned need, a versioned one, `= v`, is compared), architecture
+qualifiers (`name:any` needs a package that is `Multi-Arch: allowed`,
+`name:arm64` one of that architecture; otherwise one of the package's
+architecture, `all`, or `Multi-Arch: foreign`) and architecture lists
+(`[amd64 !arm64]`, an alternative they leave out does not count). An
+`all` package's need is met if it is on any architecture the dist
+publishes (its `architectures`, else those of its packages). A
+mirror's indexes are read as its Release lists them and kept by their
+SHA-256 (read again when a sync changes them); a hosted repository's
+are its current version's. Not checked: `Recommends`, `Conflicts`,
+`Breaks`, source packages' build dependencies, and whether what meets a
+need can be installed itself. Without `deps_from`, every package that
+needs something of the distribution (`libc6`) is told so.
 
 ## Clients
 

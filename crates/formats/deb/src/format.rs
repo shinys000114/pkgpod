@@ -305,7 +305,7 @@ pub struct PkgMeta {
     pub sha512: String,
 }
 
-fn pkg_meta(e: &Entry) -> Option<(Digest, u64, PkgMeta)> {
+pub(crate) fn pkg_meta(e: &Entry) -> Option<(Digest, u64, PkgMeta)> {
     match e {
         Entry::Blob { sha256, size, meta } => serde_json::from_value(meta.clone())
             .ok()
@@ -315,7 +315,7 @@ fn pkg_meta(e: &Entry) -> Option<(Digest, u64, PkgMeta)> {
 }
 
 /// `dists/<dist>/<component>/<file>`, split.
-fn split_pkg_path(p: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn split_pkg_path(p: &str) -> Option<(&str, &str, &str)> {
     let rest = p.strip_prefix("dists/")?;
     let mut it = rest.split('/');
     let (d, c, f) = (it.next()?, it.next()?, it.next()?);
@@ -1032,6 +1032,9 @@ impl Format for Deb {
         for k in ["origin", "label"] {
             check_line(k, str_of(settings, k))?;
         }
+        for d in str_list(settings, "deps_from") {
+            crate::deps::check_from(&d)?;
+        }
         if kind != Kind::Mirror {
             return Ok(());
         }
@@ -1092,6 +1095,16 @@ impl Format for Deb {
                 Layout::NAMES.to_vec(),
                 Layout::NAMES[0],
                 "Where the pool puts a package, chosen when the repository is made: name, pool/<component>/<prefix>/<source>/<file> (as Debian); digest, one directory further named by its sha256, so a package rebuilt under the same name gets a new address.",
+            ),
+            Field::list(
+                "deps_from",
+                "Where packages' dependencies are found besides their own dist: deb repositories (a mirror of Debian, another hosted one), each repo (the dist of the same name there) or repo/dist.",
+            ),
+            Field::choice(
+                "deps_check",
+                vec!["warn", "block", "off"],
+                "warn",
+                "What a change that leaves a dependency of a package unmet (in its dist and deps_from) does: warn, it is told with the plan or the upload; block, it is refused; off, nothing is checked.",
             ),
         ]
     }
@@ -1492,6 +1505,12 @@ impl Format for Deb {
 
     fn publish(&self, cx: &PublishCx) -> Result<Option<Digest>> {
         publish(cx)
+    }
+
+    /// Whether the packages of the dists a change touches find their
+    /// dependencies ([`crate::deps`]).
+    fn check(&self, cx: &pkgpod_engine::CheckCx) -> Result<Option<pkgpod_engine::Checked>> {
+        crate::deps::check(cx)
     }
 }
 

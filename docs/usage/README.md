@@ -804,7 +804,10 @@ hour and is applied only if the repository has not changed meanwhile.
 Uploads are applied at once. A plan that leaves a link (a files
 repository's link, an image's or a package's tag) pointing at nothing
 says so, before it is applied and with what was done: `warning: link
-<path> points at <target>, which is not there`.
+<path> points at <target>, which is not there`. A Debian repository's
+plan, or upload, says which package's dependencies it leaves unmet, and
+may be refused for it ([deb](deb.md#dependencies)); each version keeps
+what its checks found (the versions API's `checks`).
 
 ```sh
 pkgpod versions ppa                   # number, time, who, origin, labels, summary

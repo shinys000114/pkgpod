@@ -817,6 +817,12 @@ pub(crate) async fn repo_create(
                     &req.settings,
                 )?;
             }
+            if req.format == "deb"
+                && let Ok(kind) = Kind::parse(&req.kind)
+            {
+                let (next, _) = app.engine.read_settings(&req.format, kind, &req.settings)?;
+                check_deps_from(app, &c, &[], &next)?;
+            }
             if req.kind == "proxy" {
                 // Its upstream as the engine will keep it: parsed for
                 // the format's proxies, its default if none is given.
@@ -1212,6 +1218,45 @@ pub(crate) async fn repo_patch(
     .await
 }
 
+/// Checks the dists a deb repository's settings `next` take
+/// dependencies from (`deps_from`), those not among `had` (the console
+/// sends every field back): each of a deb repository, hosted or a
+/// mirror, that `c` may read. A change's warnings would otherwise tell
+/// what one it may not read holds; to it, that one is not there.
+pub(crate) fn check_deps_from(app: &App, c: &Caller, had: &[String], next: &Value) -> Result<()> {
+    let list = next
+        .get("deps_from")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    for entry in list.filter(|e| !had.iter().any(|h| h == e)) {
+        pkgpod_deb::deps::check_from(entry).map_err(|e| Error::field("deps_from", e))?;
+        let name = entry.split('/').next().unwrap_or(entry);
+        let gone = || {
+            Error::field(
+                "deps_from",
+                format!("deps_from {entry}: no repository {name}"),
+            )
+        };
+        let r = app.engine.repo(name).map_err(|_| gone())?;
+        if crate::serving::role(app, c, &r).is_none() {
+            return Err(gone());
+        }
+        if r.format != "deb" || !matches!(r.kind, Kind::Hosted | Kind::Mirror) {
+            return Err(Error::field(
+                "deps_from",
+                format!(
+                    "deps_from {entry}: {name} is a {} {} repository, not a deb hosted one or mirror",
+                    r.format,
+                    r.kind.as_str()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// [`repo_patch`]'s change of `repo`'s settings by `c`, with the names
 /// and `repo`'s settings held by the caller ([`App::hold_names`], then
 /// [`App::hold_settings`]), from before it read anything the change is
@@ -1315,6 +1360,9 @@ pub(crate) fn patch_held(
     // would be kept: what is checked is what is used.
     let merged = pkgpod_engine::settings::merge(&r0.settings, &req.settings);
     let (next, addrs) = app.engine.read_settings(&r0.format, r0.kind, &merged)?;
+    if r0.format == "deb" {
+        check_deps_from(app, c, &r0.setting_list("deps_from"), &next)?;
+    }
     // The addresses it fetches from sent back as they are (the console
     // sends every field) keep their trust and are not checked again;
     // where one changed, all are trusted as who changed it is.
@@ -2077,9 +2125,11 @@ pub(crate) async fn upload_into(
             "upload",
             Box::new(move |cx, e| f.ingest_batch(cx, &files, &params, e)),
         )?;
-        Ok(Json(
-            json!([{"summary": out.summary, "version": out.version.map(|v| v.seq)}]),
-        ))
+        Ok(Json(json!([{
+            "summary": out.summary,
+            "version": out.version.map(|v| v.seq),
+            "warnings": out.warnings,
+        }])))
     })
     .await
 }

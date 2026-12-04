@@ -110,6 +110,35 @@ impl Format for Toy {
     fn name_key(&self, name: &str) -> Option<String> {
         Some(name.to_ascii_lowercase())
     }
+    /// Files named `broken...` are a problem: kept with the version,
+    /// those a change adds told, and refused where the greeting is
+    /// `strict`; a tree that never had one is not checked.
+    fn check(
+        &self,
+        cx: &pkgpod_engine::CheckCx,
+    ) -> pkgpod_engine::Result<Option<pkgpod_engine::Checked>> {
+        let broken = |root: &Digest| -> pkgpod_engine::Result<Vec<String>> {
+            Ok(cx
+                .engine
+                .objects()
+                .walk(root, "")?
+                .into_iter()
+                .map(|(p, _)| p)
+                .filter(|p| p.starts_with("broken"))
+                .collect())
+        };
+        let (was, now) = (broken(&cx.base)?, broken(&cx.root)?);
+        if was.is_empty() && now.is_empty() {
+            return Ok(None);
+        }
+        let added: Vec<String> = now.iter().filter(|p| !was.contains(p)).cloned().collect();
+        Ok(Some(pkgpod_engine::Checked {
+            found: json!({ "broken": now }),
+            warnings: added.iter().map(|p| format!("{p} is broken")).collect(),
+            refuse: (cx.repo.setting_str("greeting") == "strict" && !added.is_empty())
+                .then(|| format!("{} is broken", added[0])),
+        }))
+    }
     /// The blobs a file's metadata lists as `refs`, as an OCI
     /// manifest's layers.
     fn references(&self, entry: &Entry, _: &pkgpod_base::store::Store) -> Vec<Digest> {
@@ -3766,4 +3795,78 @@ fn held_before_finds_a_snapshot_s_file_through_the_record() {
         .unwrap();
     assert_eq!(held(4), None, "version 3 is detached");
     assert_eq!(held(5), of("three"));
+}
+
+/// What a format's checks find of a change is kept with its version and
+/// told with it, the problems it adds only; where they refuse it, its
+/// plan and its upload are refused, an import is not.
+#[test]
+fn plan_checks_are_kept_told_and_refuse_but_not_an_import() {
+    let (_d, e) = engine();
+    hosted(&e, "main");
+    let r = e.repo("main").unwrap();
+    let put = |path: &str| {
+        let (sha256, size) = r.store().put_bytes(path.as_bytes()).unwrap();
+        let up = Upload {
+            sha256,
+            size,
+            filename: None,
+        };
+        e.upload(
+            &e.repo("main").unwrap(),
+            &up,
+            &json!({ "path": path }),
+            "test",
+        )
+    };
+    let checks = || e.versions("main").unwrap()[0].checks.clone();
+    let out = put("broken_1").unwrap();
+    assert_eq!(out.warnings, ["broken_1 is broken"]);
+    assert_eq!(checks(), Some(json!({"broken": ["broken_1"]})));
+    let out = put("fine_1").unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(checks(), Some(json!({"broken": ["broken_1"]})));
+    // A plan says it before it is applied, and its version keeps it.
+    let plan = e
+        .preview("main", "test", |_, ed| {
+            ed.put("broken_2", Entry::Value { value: json!(2) })?;
+            Ok("broken_2".into())
+        })
+        .unwrap();
+    assert_eq!(plan.warnings, ["broken_2 is broken"]);
+    e.apply(&plan, "test").unwrap();
+    assert_eq!(checks(), Some(json!({"broken": ["broken_1", "broken_2"]})));
+    // Refused: the upload, the plan; no version made.
+    e.update_settings("main", &json!({"greeting": "strict"}))
+        .unwrap();
+    let n = e.versions("main").unwrap().len();
+    let err = put("broken_3").unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m == "broken_3 is broken"),
+        "{err}"
+    );
+    let err = e
+        .preview("main", "test", |_, ed| {
+            ed.put("broken_4", Entry::Value { value: json!(4) })?;
+            Ok("broken_4".into())
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err}");
+    assert_eq!(e.versions("main").unwrap().len(), n);
+    // An import is taken in, told, and keeps what was found.
+    let out = e
+        .change(&e.repo("main").unwrap(), "test", |_, ed| {
+            ed.set_origin(Origin::Import {
+                version: None,
+                was: None,
+            });
+            ed.put("broken_5", Entry::Value { value: json!(5) })?;
+            Ok("imported".into())
+        })
+        .unwrap();
+    assert_eq!(out.warnings, ["broken_5 is broken"]);
+    assert_eq!(
+        checks(),
+        Some(json!({"broken": ["broken_1", "broken_2", "broken_5"]}))
+    );
 }
