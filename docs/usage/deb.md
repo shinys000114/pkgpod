@@ -805,12 +805,14 @@ echo 'deb [signed-by=/etc/apt/keyrings/debian.asc] https://pkg.example.org/debia
 
 Labels, `pkgpod diff` and retention are a hosted repository's. `pkgpod
 diff --packages` reads the Packages and Sources the two versions hold
-differently, of the components a change touched (the pool's files
-name no package by themselves): a package upgraded upstream is
-`changed`, one new `added`, one dropped `removed`, each at its dist's
-component and its own architecture (`stable/main all` for an
-architecture-independent one, listed in every architecture's index,
-and in both versions while an index that did not change lists it).
+differently, of the components a change of their `dists` touched
+(their pools, whose files name no package by themselves, are not
+compared at all, however many files syncs far apart changed there):
+a package upgraded upstream is `changed`, one new `added`, one dropped
+`removed`, each at its dist's component and its own architecture
+(`stable/main all` for an architecture-independent one, listed in
+every architecture's index, and in both versions while an index that
+did not change lists it).
 Each index is read a stanza at a time, compared and dropped; what a
 component's comparison found is kept in memory for the next view. On a
 large archive a sync changes every architecture's Packages of its

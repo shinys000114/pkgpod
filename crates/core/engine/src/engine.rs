@@ -1131,9 +1131,9 @@ impl Engine {
     /// written.
     ///
     /// Of the paths it changed, only those `recorded` takes (the ones
-    /// its format names by their content) are recorded ([`crate::seen`]),
-    /// in batches as the change is read (never held whole: a first
-    /// version changes every file), before the version is written.
+    /// its format names by their content) are recorded (the `seen`
+    /// table), in batches as the change is read (never held whole: a
+    /// first version changes every file), before the version is written.
     ///
     /// `checked`: of a re-signed mirror, the Release files of its tree
     /// that checked against its keyring as it was made, by their sha256,
@@ -2186,16 +2186,39 @@ impl Engine {
     /// mirror's versions (a sync's tree names no package the catalog
     /// reads) by the indexes they hold, where its format reads them
     /// ([`Format::index_diff`]: a deb mirror's Packages), within the
-    /// bounds it sets.
+    /// bounds it sets; of such a mirror only the directories its indexes
+    /// lie under are compared ([`Format::index_dirs`]), never its pool.
     pub fn package_diff(&self, name: &str, a: i64, b: i64) -> Result<Vec<PackageChange>> {
         let r = self.repo(name)?;
         let f = self.format(&r.format)?.clone();
-        let changes = self.diff(name, a, b)?;
+        let roots = [self.version(name, a)?.root, self.version(name, b)?.root];
+        let dirs = match r.kind {
+            Kind::Mirror => f.index_dirs(),
+            _ => &[],
+        };
+        let changes = if dirs.is_empty() {
+            self.objects.diff(&roots[0], &roots[1])?
+        } else {
+            let mut out = Vec::new();
+            for dir in dirs {
+                let at = |root: &Digest| -> Result<Digest> {
+                    Ok(match self.objects.resolve(root, dir)? {
+                        Some(Entry::Dir { id }) => id,
+                        _ => tree::empty(),
+                    })
+                };
+                let found = self.objects.diff(&at(&roots[0])?, &at(&roots[1])?)?;
+                out.extend(found.into_iter().map(|c| Change {
+                    path: format!("{dir}/{}", c.path),
+                    ..c
+                }));
+            }
+            out
+        };
         type Side = BTreeMap<String, Option<Digest>>;
         let mut rows: BTreeMap<(String, String), (Option<String>, Side, Side)> = BTreeMap::new();
         if r.kind == Kind::Mirror {
             let changed: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
-            let roots = [self.version(name, a)?.root, self.version(name, b)?.root];
             let found =
                 f.index_diff(&self.objects, &r.store(), [&roots[0], &roots[1]], &changed)?;
             for (pkgs, new) in found.into_iter().flatten().zip([false, true]) {

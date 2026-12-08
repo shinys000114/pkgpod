@@ -511,15 +511,24 @@ pub trait Format: Send + Sync {
     fn ready_check(&self, engine: &Engine, repo: &RepoInfo) {
         let _ = (engine, repo);
     }
+    /// The directories of a mirror's tree the indexes
+    /// [`Format::index_diff`] reads lie under (a deb mirror's `dists`): a
+    /// package diff of two of its versions compares these alone, never
+    /// the files beside them (the pool, of which syncs far apart change
+    /// every file). None: the whole trees are compared.
+    fn index_dirs(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// The packages two versions of a mirror (the trees `roots`, their
     /// blobs in `store`) list differently in the indexes they hold, where
     /// their paths name no package [`Format::catalog`] reads (a deb
     /// mirror's dists' Packages): of the indexes `changed` touches (the
-    /// paths a diff of the two found changed), those the first lists and
-    /// the second does not, and the other way round. Bounded as the
-    /// format chooses: refused ([`crate::Error::Invalid`]) where they
-    /// differ by too much, or take too long, to compare so. `None`: the
-    /// format reads no mirror's indexes.
+    /// paths of [`Format::index_dirs`] a diff of the two found changed),
+    /// those the first lists and the second does not, and the other way
+    /// round. Bounded as the format chooses: refused
+    /// ([`crate::Error::Invalid`]) where they differ by too much, or take
+    /// too long, to compare so. `None`: the format reads no mirror's
+    /// indexes.
     fn index_diff(
         &self,
         objects: &Objects,

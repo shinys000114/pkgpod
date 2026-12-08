@@ -3,6 +3,7 @@
 //! The engine with a toy format: files at paths, packages named by the
 //! file name before the first `_`.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,8 +15,8 @@ use pkgpod_engine::secrets::SecretKind;
 use pkgpod_engine::settings::Field;
 use pkgpod_engine::tree::{Edit, Entry};
 use pkgpod_engine::{
-    Cx, Engine, Error, Format, Item, Kind, LabelKind, LabelSet, MARK, NewRepo, Origin, PublishCx,
-    Trust, Upload,
+    Cx, Engine, Error, Format, Indexed, Item, Kind, LabelKind, LabelSet, MARK, NewRepo, Origin,
+    PublishCx, Trust, Upload,
 };
 use serde_json::{Value, json};
 
@@ -151,6 +152,48 @@ impl Format for Toy {
             .flatten()
             .filter_map(|d| d.as_str()?.parse().ok())
             .collect()
+    }
+    /// A mirror's indexes lie under `idx/`.
+    fn index_dirs(&self) -> &'static [&'static str] {
+        &["idx"]
+    }
+    /// The packages its indexes list a line each, `<name> <version>`,
+    /// at place `idx`. A path handed that is no index refuses the diff.
+    fn index_diff(
+        &self,
+        objects: &pkgpod_engine::Objects,
+        store: &pkgpod_base::store::Store,
+        roots: [&Digest; 2],
+        changed: &[String],
+    ) -> pkgpod_engine::Result<Option<[Vec<Indexed>; 2]>> {
+        if let Some(p) = changed.iter().find(|p| !p.starts_with("idx/")) {
+            return Err(Error::Invalid(format!("handed {p}, no index")));
+        }
+        type Listed = BTreeSet<(String, String)>;
+        let listed = |root: &Digest| -> pkgpod_engine::Result<Listed> {
+            let mut out = BTreeSet::new();
+            for p in changed {
+                if let Some(Entry::Blob { sha256, .. }) = objects.resolve(root, p)? {
+                    let text = String::from_utf8(store.read(&sha256)?).unwrap();
+                    let pkgs = text.lines().filter_map(|l| l.split_once(' '));
+                    out.extend(pkgs.map(|(n, v)| (n.to_string(), v.to_string())));
+                }
+            }
+            Ok(out)
+        };
+        let (a, b) = (listed(roots[0])?, listed(roots[1])?);
+        let only = |x: &Listed, y: &Listed| -> Vec<Indexed> {
+            x.difference(y)
+                .map(|(name, version)| Indexed {
+                    place: "idx".into(),
+                    name: name.clone(),
+                    version: version.clone(),
+                    arch: None,
+                    sha256: None,
+                })
+                .collect()
+        };
+        Ok(Some([only(&a, &b), only(&b, &a)]))
     }
 }
 
@@ -4223,6 +4266,64 @@ fn mirror_syncs_are_versions_where_it_keeps_them() {
     e.update_settings("m", &json!({"versions": false})).unwrap();
     let five = synced(&e, &m, &[("a.txt", "five")]);
     assert!(sync_version(&e, "m", five, None, none).is_err());
+}
+
+/// A mirror's syncs compared by package are compared by the directories
+/// its format names for its indexes alone: of two syncs that changed a
+/// thousand pool files and one index, the format is handed that index
+/// (any other path refuses the diff), and no pool file is a row of its
+/// own, though the catalog would name each. By path, every change is
+/// there.
+#[test]
+fn mirror_package_diff_compares_its_index_dirs_alone() {
+    let (_d, e) = engine();
+    let m = versioned_mirror(&e, "m", json!({}));
+    let none: pkgpod_engine::Ensure<'_> = &|p, _| panic!("{p} was in the store");
+    let sync = |build: &str, list: &str| {
+        let pool: Vec<(String, String)> = (0..1000)
+            .map(|i| (format!("pool/p{i}_{build}"), format!("acme {i} {build}")))
+            .collect();
+        let mut files: Vec<(&str, &str)> =
+            pool.iter().map(|(p, b)| (p.as_str(), b.as_str())).collect();
+        files.push(("idx/list", list));
+        files.push(("README", build));
+        let root = synced(&e, &m, &files);
+        sync_version(&e, "m", root, None, none).unwrap().unwrap()
+    };
+    let one = sync("1", "hello 1.0.0\nacme 1.0.0\n");
+    let two = sync("2", "hello 1.1.0\nacme 1.0.0\nworld 1.0.0\n");
+    assert_eq!(e.diff("m", one, two).unwrap().len(), 2002);
+    let rows = |a: i64, b: i64| -> Vec<String> {
+        e.package_diff("m", a, b)
+            .unwrap()
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} {} {} {:?} {:?}",
+                    p.change, p.place, p.package, p.old, p.new
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        rows(one, two),
+        [
+            r#"changed idx hello ["1.0.0"] ["1.1.0"]"#,
+            r#"added idx world [] ["1.0.0"]"#,
+        ]
+    );
+    assert_eq!(
+        rows(two, one),
+        [
+            r#"changed idx hello ["1.1.0"] ["1.0.0"]"#,
+            r#"removed idx world ["1.0.0"] []"#,
+        ]
+    );
+    // A sync without the directory: its indexes list nothing.
+    let bare = synced(&e, &m, &[("README", "bare")]);
+    let three = sync_version(&e, "m", bare, None, none).unwrap().unwrap();
+    assert_eq!(rows(three, one).len(), 2, "{:?}", rows(three, one));
+    assert!(rows(three, three).is_empty());
 }
 
 /// A mirror's versions go by its retention (keep_days alone, labelled

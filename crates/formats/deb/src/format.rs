@@ -1567,6 +1567,12 @@ impl Format for Deb {
         crate::deps::ready(engine, repo)
     }
 
+    /// A mirror's indexes are its dists': its pool is never compared by
+    /// package.
+    fn index_dirs(&self) -> &'static [&'static str] {
+        &["dists"]
+    }
+
     /// What a mirror's versions list differently in their dists'
     /// Packages and Sources ([`crate::mirror::diff`]).
     fn index_diff(
