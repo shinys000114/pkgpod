@@ -773,8 +773,12 @@ repository has ([Snapshots](#snapshots)): `@<n>/`, `@<label>/` and
 `@<time>/`. On such a mirror a path whose first part starts with `@`
 is a version's address. A re-signed mirror's Release files there are
 made as a hosted repository's are: the upstream's Release the version
-holds, checked against the `keyring`, without its `Valid-Until`,
-signed with our key as it is now.
+holds, without its `Valid-Until`, signed with our key as it is now.
+It was checked against the `keyring` as the version was made, which
+the version records: a key dropped from the keyring since (the
+upstream's rotated) takes no kept sync away. One whose Release did not
+check then is checked against the keyring as it is asked for (503
+while no key of it signed it).
 
 A re-signed one with an address (`urls`) names its snapshots in the
 Release files it signs, the tree's and each version's: `Snapshots:

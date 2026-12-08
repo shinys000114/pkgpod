@@ -770,7 +770,7 @@ fn keyrings(db: &Db, now: i64) -> Vec<Item> {
         }
         checked += 1;
         let fix = format!(
-            "the upstream's key: add its new key to the keyring, keeping the old one while syncs it signed are kept (pkgpod repo set {name} keyring=\"$(cat OLD.asc NEW.asc)\"), or ask the upstream to replace it"
+            "the upstream's key: add its new key to the keyring (pkgpod repo set {name} keyring=\"$(cat OLD.asc NEW.asc)\"), keeping the old one only while the upstream still signs with it (the syncs kept need neither: they were checked as they were made), or ask the upstream to replace it"
         );
         match pkgpod_deb::verify::Keyring::from_bytes(text.as_bytes()) {
             Ok(ring) => out.extend(

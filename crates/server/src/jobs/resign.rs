@@ -14,7 +14,11 @@
 //! expire), signed by the repository's key as it is now, so that a key
 //! rotated since is followed and no old key is needed. So are a
 //! re-signed mirror's versions (one that keeps its syncs): the
-//! upstream's Release its version holds, checked against the keyring.
+//! upstream's Release its version holds, checked against the keyring as
+//! the version was made ([`checked_releases`], recorded with it), so
+//! that a keyring changed since (the upstream's key rotated, the old
+//! one dropped) still serves the syncs kept; one not recorded so is
+//! checked against the keyring as it is now.
 //!
 //! A re-signed Release names what we sign it with, not the upstream: its
 //! `Signed-By` (the keys that sign the next one) is ours during a
@@ -30,6 +34,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use pkgpod_base::Digest;
 use pkgpod_deb::sign::{PgpKey, Signer as _};
+use pkgpod_engine::tree::Entry;
+use pkgpod_engine::{Objects, RepoInfo};
 
 use crate::auth::keys::Keys;
 use crate::{Error, Result};
@@ -224,19 +230,25 @@ impl Resigner {
 
     /// The Release files of a dist of a re-signed mirror's version at a
     /// snapshot address, from the upstream's the version holds
-    /// (`files`: its InRelease, Release and Release.gpg, those there),
-    /// checked against `keyring` as the tree's are (a version may have
-    /// been made before the keyring was set): without its `Valid-Until`,
-    /// signed with `key` as it is now, as a hosted version's are
-    /// ([`Resigner::snapshot`]), its `Snapshots:` `snapshots` where it
-    /// is some, as the tree's ([`Resigner::dist`]). `None` where the
-    /// dist has none; `what` names it in an error.
+    /// (`files`: its InRelease, Release and Release.gpg, those there):
+    /// one the version recorded as checked as it was made (`checked`,
+    /// by its sha256: the file its text is taken from, its InRelease
+    /// where there is one, [`checked_releases`]) is not checked again;
+    /// another is checked against `keyring` as the tree's are (a version
+    /// made before the keyring was set, or whose files did not check
+    /// then). Without its `Valid-Until`, signed with `key` as it is now,
+    /// as a hosted version's are ([`Resigner::snapshot`]), its
+    /// `Snapshots:` `snapshots` where it is some, as the tree's
+    /// ([`Resigner::dist`]). `None` where the dist has none; `what` names
+    /// it in an error.
+    #[allow(clippy::too_many_arguments)]
     pub fn mirror_snapshot(
         &self,
         keys: &Keys,
         key: Option<&str>,
         keyring: &str,
         files: ReleaseFiles<'_>,
+        checked: &[Digest],
         what: &str,
         snapshots: Option<&str>,
     ) -> Result<Option<Arc<Signed>>> {
@@ -244,17 +256,26 @@ impl Resigner {
             return Ok(None);
         }
         let (signers, fpr) = signers_now(keys, key)?;
-        let mut h = Digest::of(keyring.as_bytes()).hex();
-        for b in [files.0, files.1, files.2] {
+        let sums = [files.0, files.1, files.2].map(|b| b.map(Digest::of));
+        let trusted = sums[0].or(sums[1]).is_some_and(|d| checked.contains(&d));
+        // Checked as it was made: whatever the keyring is now.
+        let mut h = match trusted {
+            true => "checked".to_string(),
+            false => Digest::of(keyring.as_bytes()).hex(),
+        };
+        for d in sums {
             h.push(':');
-            h.push_str(&b.map(|b| Digest::of(b).hex()).unwrap_or_default());
+            h.push_str(&d.map(|d| d.hex()).unwrap_or_default());
         }
         h.push(':');
         h.push_str(snapshots.unwrap_or_default());
         // Apart from the dists of trees, whose keys are their paths.
         let k = (PathBuf::from("@snapshot"), h, fpr);
         let s = self.kept(k, || {
-            let text = upstream_release(keyring, files, what)?;
+            let text = match trusted {
+                true => release_text(files, what)?,
+                false => upstream_release(keyring, files, what)?,
+            };
             let ours = Ours {
                 valid_until: false,
                 signed_by: &named(&signers),
@@ -308,6 +329,80 @@ fn upstream_release(keyring: &str, files: ReleaseFiles<'_>, what: &str) -> Resul
             )));
         }
     })
+}
+
+/// The Release text of an upstream's dist (`files`: its InRelease,
+/// Release and Release.gpg, those there) whose signature was checked
+/// before ([`checked_releases`]): its InRelease's signed text, else its
+/// Release; `what` names the dist in an error.
+fn release_text(files: ReleaseFiles<'_>, what: &str) -> Result<Vec<u8>> {
+    match files {
+        (Some(ir), _, _) => pkgpod_deb::verify::inrelease_text_unverified(ir)
+            .map(String::into_bytes)
+            .map_err(|e| Error::Invalid(format!("{what}: {e}"))),
+        (None, Some(r), _) => Ok(r.to_vec()),
+        _ => Err(Error::Invalid(format!("{what}: no Release"))),
+    }
+}
+
+/// The Release files of version tree `root` of re-signed deb mirror `r`
+/// (its received tree as an ingest read it) that check against its
+/// keyring as it is now, as the version is made: of each dist its
+/// `dists` names (a link followed), the sha256 of the file its text is
+/// taken from (its InRelease, else its Release, with Release.gpg), as
+/// [`Resigner::mirror_snapshot`] takes them. A file is read from the
+/// tree, else the store, as the version names it (its bytes checked
+/// against its sha256). A dist whose files do not check is left out,
+/// the log says so: its snapshot addresses check it against the
+/// keyring as they are asked, as they would without the record.
+pub(crate) fn checked_releases(
+    r: &RepoInfo,
+    objects: &Objects,
+    root: &Digest,
+    log: &dyn Fn(&str),
+) -> Vec<Digest> {
+    let keyring = r.setting_str("keyring");
+    if keyring.trim().is_empty() {
+        return Vec::new();
+    }
+    let (tree, store) = (r.tree_dir(), r.store());
+    let read = |path: &str| -> Option<(Digest, Vec<u8>)> {
+        let Ok(Some((at, Entry::Blob { sha256, .. }))) = objects.follow(root, path) else {
+            return None;
+        };
+        let whole = |b: &Vec<u8>| Digest::of(b) == sha256;
+        let bytes = std::fs::read(tree.join(&at))
+            .ok()
+            .filter(whole)
+            .or_else(|| store.read(&sha256).ok().filter(whole))?;
+        Some((sha256, bytes))
+    };
+    let mut out = Vec::new();
+    for d in r.setting_list("dists") {
+        let Ok(Some((dir, Entry::Dir { .. }))) = objects.follow(root, &format!("dists/{d}")) else {
+            continue;
+        };
+        let [ir, rel, gpg] =
+            ["InRelease", "Release", "Release.gpg"].map(|f| read(&format!("{dir}/{f}")));
+        let Some((text, _)) = ir.as_ref().or(rel.as_ref()) else {
+            continue;
+        };
+        let files = (bytes_of(&ir), bytes_of(&rel), bytes_of(&gpg));
+        match upstream_release(keyring, files, &format!("dists/{d}")) {
+            Ok(_) => out.push(*text),
+            Err(e) => log(&format!(
+                "versions: {e}: its snapshot addresses check it against the keyring as they are asked"
+            )),
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The bytes of a file read with its sha256, if it was there.
+fn bytes_of(f: &Option<(Digest, Vec<u8>)>) -> Option<&[u8]> {
+    f.as_ref().map(|(_, b)| b.as_slice())
 }
 
 /// A dist's Release text as a snapshot address serves it: without its

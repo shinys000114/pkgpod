@@ -2033,9 +2033,11 @@ checks:
   again with `'*'` for the subkeys, then `pkgpod key import <name> FILE
   --replace`); an algorithm only by another key ([`pkgpod key
   rotate`](#signing-keys)). A mirror's keyring is the upstream's key:
-  add its new one, keeping the old while syncs it signed are kept (a
-  re-signed mirror's kept syncs are checked against the keyring when
-  asked for, and answer 503 once no key of it signed them);
+  add its new one, keeping the old only while the upstream still signs
+  with it (a re-signed mirror's kept syncs were checked against the
+  keyring as they were made, and stay served after a key of it goes;
+  one whose Release files did not check then is checked as it is
+  asked for, and answers 503 while no key of it signed them);
 - each mirror's `schedule` reads (one kept from before this build's
   reading, or an import's, fails: it never syncs by it, and the server
   warns of it once as it starts);

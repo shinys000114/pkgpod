@@ -33,6 +33,11 @@
 //! (a dump holds none) hashes nothing again where its tree and state
 //! are still in place. The job's log tells how far it got.
 //!
+//! A re-signed deb mirror's version records the Release files of its
+//! dists that check against its keyring as it is made
+//! ([`super::resign::checked_releases`]): its snapshot addresses serve
+//! them re-signed after a change of the keyring too.
+//!
 //! What the engines keep for themselves (partial files, rsync's
 //! temporary files) and what serving hides is left out, as is what a
 //! deb mirror writes of its own syncs (`project/trace/<host>` and
@@ -209,15 +214,20 @@ fn read_in(
         Some(s) => format!("synced (archive serial {s})"),
         None => "synced".to_string(),
     };
+    let checked = if r.format == "deb" && r.setting_bool("resign") {
+        let objects = app.engine.objects();
+        super::resign::checked_releases(r, objects, &root, log)
+    } else {
+        Vec::new()
+    };
     let ensure = |path: &str, d: &Digest| link.put(path, d);
     // Of its paths, those a snapshot address may ask of an earlier
     // version (serving's `kept_from_earlier`) are recorded.
     let named = app.registry.tree(&r.format).content_named;
     let recorded = |path: &str| named.is_some_and(|f| f(path));
-    let v = match app
-        .engine
-        .commit_sync(r, base, root, serial, &summary, actor, &ensure, &recorded)
-    {
+    let v = match app.engine.commit_sync(
+        r, base, root, serial, &checked, &summary, actor, &ensure, &recorded,
+    ) {
         Ok(v) => v,
         Err(e) => {
             save(&mut cache)?;

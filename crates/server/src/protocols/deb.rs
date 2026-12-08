@@ -126,10 +126,11 @@ fn tree_real(tree: &Path, dist: &str) -> Option<String> {
 /// its versions (it keeps its syncs) in place of the version's: as
 /// [`resigned`] does in its tree, `key.asc`, the keys that sign now,
 /// and the Release files of the dists it follows, made of the
-/// upstream's the version holds (checked against its keyring), without
-/// `Valid-Until` and signed with its key as it is now, as a hosted
-/// version's are at such an address ([`snapshot`]). Never the
-/// upstream's signature: where signing fails, 503, as in its tree.
+/// upstream's the version holds (checked against its keyring as the
+/// version was made, else as it is now), without `Valid-Until` and
+/// signed with its key as it is now, as a hosted version's are at such
+/// an address ([`snapshot`]). Never the upstream's signature: where
+/// signing fails, 503, as in its tree.
 async fn mirror_snapshot(
     app: &Arc<App>,
     repo: &RepoInfo,
@@ -148,7 +149,7 @@ async fn mirror_snapshot(
     let dir = rel[..rel.len() - 1].join("/");
     let what = format!("{} version {} {dir}", repo.name, version.seq);
     let snapshots = pkgpod_deb::format::mirror_snapshots(&repo.settings);
-    let (app2, repo2, root) = (app.clone(), repo.clone(), version.served());
+    let (app2, repo2, root, id) = (app.clone(), repo.clone(), version.served(), version.id);
     let rel2 = rel.to_vec();
     // None: not one it makes (from the version); Some(None): not there.
     type Made = Option<Option<Vec<u8>>>;
@@ -176,11 +177,13 @@ async fn mirror_snapshot(
         let (inrelease, release, gpg) =
             (read("InRelease")?, read("Release")?, read("Release.gpg")?);
         let files = (inrelease.as_deref(), release.as_deref(), gpg.as_deref());
+        let checked = app2.engine.release_checked(id)?;
         let signed = app2.resigner.mirror_snapshot(
             &app2.keys,
             key.as_deref(),
             &keyring,
             files,
+            &checked,
             &what,
             snapshots.as_deref(),
         )?;

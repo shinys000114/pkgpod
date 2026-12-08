@@ -4242,7 +4242,10 @@ fn mirror_status_json_after_a_sync() {
 /// the client reads the sync current then. A sync exported is what its
 /// snapshot address serves: our key, which the version does not hold,
 /// and its Release files with that line, without the upstream's
-/// Valid-Until, signed by us; its number exports it too.
+/// Valid-Until, signed by us; its number exports it too. A keyring that
+/// drops the upstream's key keeps the syncs kept, checked as they were
+/// made; one without that record (made before), and the tree, answer
+/// 503.
 #[test]
 fn versioned_deb_mirror_snapshots_line_and_export() {
     if !have("dpkg-deb") || !have("gpg") || !have("tar") {
@@ -4354,6 +4357,26 @@ fn versioned_deb_mirror_snapshots_line_and_export() {
             "{paths:?}"
         );
         assert!(!paths.iter().any(|p| p.contains("hello_2.0")), "{paths:?}");
+    }
+
+    // The upstream's key dropped from the keyring: the syncs checked as
+    // they were made stay; version 2 without that record does not.
+    sql(
+        &s,
+        "UPDATE versions SET release_checked = NULL
+         WHERE seq = 2 AND repo = (SELECT id FROM repos WHERE name = 'mir')",
+    );
+    let at_1 = read("/mir/@1/dists/stable/InRelease").1;
+    s.cli(&["repo", "set", "mir", &format!("keyring={our_key}")])
+        .unwrap();
+    assert_eq!(read("/mir/@1/dists/stable/InRelease"), (200, at_1));
+    let (st, text) = read("/mir/@first/dists/stable/Release");
+    assert!(st == 200 && text.contains(&line), "{st}: {text}");
+    for at in [
+        "/mir/@2/dists/stable/InRelease",
+        "/mir/dists/stable/InRelease",
+    ] {
+        assert_eq!(read(at).0, 503, "{at}");
     }
 }
 

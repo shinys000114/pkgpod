@@ -849,7 +849,9 @@ Operations:
   origin; a sync that changed nothing makes none. The current files are
   still served from the tree; earlier syncs from the store at `@<n>/`,
   `@<label>/` and `@<time>/` (a re-signed deb mirror's Release files
-  signed with our key, without the upstream's `Valid-Until`), with
+  signed with our key, without the upstream's `Valid-Until`, checked
+  against the keyring as the version was made, so a key dropped from it
+  since keeps the syncs kept), with
   labels, diffs, retention (`keep_versions`, default 0: by age alone;
   `keep_days`, 30) and the collection as for a hosted repository, which
   never touches the tree. The first version hashes the whole tree once,

@@ -4133,6 +4133,7 @@ fn sync_version(
         base,
         root,
         serial.map(String::from),
+        &[],
         "synced",
         "server",
         ensure,

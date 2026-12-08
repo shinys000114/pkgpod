@@ -660,7 +660,10 @@ linked file). What the engine writes of its own syncs (a deb mirror's
 trace) is left out of the versions. A re-signed deb mirror's Release
 files at a version's address are the upstream's the version holds,
 checked against the keyring and signed anew (`jobs::resign`), as a
-hosted one's are.
+hosted one's are: checked as the version is made, by the ingest, which
+records with the version the sha256 of those that checked
+(`versions.release_checked`), so a keyring changed since does not
+withdraw a kept sync; one not recorded is checked as it is asked for.
 A mirror set back to `versions=false` has no current version (its
 versions go by retention, the last one too); `repos.last_seq` keeps the
 number of its last version, so a number is never given twice.

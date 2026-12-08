@@ -76,6 +76,12 @@ CREATE TABLE versions (
     -- a row of `checks`, which the versions that found the same share;
     -- NULL until they ran.
     checks INTEGER REFERENCES checks(id),
+    -- A re-signed deb mirror's sync: the Release files of its dists
+    -- that checked against the mirror's keyring as the version was made,
+    -- each by its sha256 (a dist's InRelease, else its Release), in a
+    -- JSON array; NULL for none. Its snapshot addresses re-sign them
+    -- without checking them again, so a keyring changed since keeps it.
+    release_checked TEXT,
     UNIQUE (repo, seq)
 );
 CREATE INDEX versions_checks ON versions(checks);
@@ -344,21 +350,21 @@ mod tests {
             .unwrap();
         assert_eq!(count("SELECT count(*) FROM names"), 0);
         // A label is not protected and pinned, a version has no
-        // provenance and no checks' results, is not detached and was
-        // not replaced, unless they are said; where it came from is
-        // always said.
+        // provenance, no checks' results and no Release files checked,
+        // is not detached and was not replaced, unless they are said;
+        // where it came from is always said.
         let cols = count(
             "SELECT count(*) FROM pragma_table_info('labels')
              WHERE (name = 'protected' AND dflt_value = '0' AND \"notnull\" = 1)
                 OR (name = 'kind' AND dflt_value = '''pinned''' AND \"notnull\" = 1)",
         ) + count(
             "SELECT count(*) FROM pragma_table_info('versions')
-             WHERE (name IN ('provenance', 'checks', 'replaced')
+             WHERE (name IN ('provenance', 'checks', 'replaced', 'release_checked')
                     AND dflt_value IS NULL AND \"notnull\" = 0)
                 OR (name = 'detached' AND dflt_value = '0' AND \"notnull\" = 1)
                 OR (name = 'origin' AND dflt_value IS NULL AND \"notnull\" = 1)",
         );
-        assert_eq!(cols, 7);
+        assert_eq!(cols, 8);
         // A blob's paths go with their repository.
         db.write(|tx| {
             tx.execute_batch(

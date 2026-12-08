@@ -244,6 +244,9 @@ pub(crate) struct Made {
     pub(crate) checks: Option<Value>,
     /// Made beside the current version ([`Engine::plan_hotfix`]).
     pub(crate) detach: Option<Detach>,
+    /// A re-signed mirror's sync: its Release files that checked against
+    /// the keyring ([`Engine::commit_sync`]).
+    pub(crate) release_checked: Vec<Digest>,
 }
 
 impl Made {
@@ -253,6 +256,7 @@ impl Made {
             versions: Vec::new(),
             checks: None,
             detach: None,
+            release_checked: Vec::new(),
         }
     }
 }
@@ -953,6 +957,26 @@ impl Engine {
         Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
     }
 
+    /// The Release files of version `id`, of a re-signed mirror, that
+    /// checked against the mirror's keyring as it was made, by their
+    /// sha256 ([`Engine::commit_sync`]): none for another version, or
+    /// one whose files did not check then.
+    pub fn release_checked(&self, id: i64) -> Result<Vec<Digest>> {
+        let list: Option<String> = self.db.read(|c| {
+            c.query_row(
+                "SELECT release_checked FROM versions WHERE id = ?1",
+                [id],
+                |x| x.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+        })?;
+        let hex: Vec<String> = list
+            .and_then(|l| serde_json::from_str(&l).ok())
+            .unwrap_or_default();
+        Ok(hex.iter().filter_map(|h| h.parse().ok()).collect())
+    }
+
     /// The versions that were current at some time since `since` (unix
     /// seconds), newest first: those made since, and the one that was
     /// current then, however long before it was made; never a detached
@@ -1110,6 +1134,10 @@ impl Engine {
     /// its format names by their content) are recorded ([`crate::seen`]),
     /// in batches as the change is read (never held whole: a first
     /// version changes every file), before the version is written.
+    ///
+    /// `checked`: of a re-signed mirror, the Release files of its tree
+    /// that checked against its keyring as it was made, by their sha256,
+    /// kept with the version ([`Engine::release_checked`]).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_sync(
         &self,
@@ -1117,6 +1145,7 @@ impl Engine {
         base: Option<i64>,
         root: Digest,
         serial: Option<String>,
+        checked: &[Digest],
         summary: &str,
         actor: &str,
         ensure: Ensure<'_>,
@@ -1132,7 +1161,10 @@ impl Engine {
         let _gc = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let l = self.lock(r.id);
         let g = l.lock().unwrap_or_else(|e| e.into_inner());
-        let made = Made::of(Origin::Sync { serial });
+        let made = Made {
+            release_checked: checked.to_vec(),
+            ..Made::of(Origin::Sync { serial })
+        };
         let v = self.commit_locked(
             r,
             base,
@@ -1398,10 +1430,14 @@ impl Engine {
                 }
             }
             let checks = checks.as_deref().map(|b| checks_row(tx, b)).transpose()?;
+            let release_checked = (!made.release_checked.is_empty()).then(|| {
+                let hex: Vec<String> = made.release_checked.iter().map(Digest::hex).collect();
+                serde_json::to_string(&hex).expect("a list of strings encodes")
+            });
             tx.execute(
                 "INSERT INTO versions (repo, seq, root, view, parent, created, actor, summary,
-                                       provenance, origin, checks, detached)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                       provenance, origin, checks, detached, release_checked)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     r.id,
                     seq,
@@ -1414,7 +1450,8 @@ impl Engine {
                     provenance,
                     made.origin.json(),
                     checks,
-                    made.detach.is_some()
+                    made.detach.is_some(),
+                    release_checked
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -1621,6 +1658,7 @@ impl Engine {
                 versions,
                 checks,
                 detach,
+                release_checked: Vec::new(),
             },
         })
     }
