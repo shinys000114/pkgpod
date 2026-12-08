@@ -810,7 +810,23 @@ impl Engine {
             tx.execute(
                 "UPDATE repos SET settings = ?1, addr_trusted = ?2 WHERE id = ?3",
                 params![s.to_string(), trust.after(address_changed, trusted), r.id],
-            )
+            )?;
+            // A mirror that keeps its syncs no more has no current
+            // version: its versions go as retention lets them, the last
+            // one too (labelled ones stay while labelled), and no time
+            // after now finds it.
+            if r.kind == Kind::Mirror
+                && was.get("versions") == Some(&Value::Bool(true))
+                && s.get("versions") != Some(&Value::Bool(true))
+            {
+                tx.execute(
+                    "UPDATE versions SET replaced = ?1
+                     WHERE id = (SELECT current FROM repos WHERE id = ?2)",
+                    params![now(), r.id],
+                )?;
+                tx.execute("UPDATE repos SET current = NULL WHERE id = ?1", [r.id])?;
+            }
+            Ok::<_, Error>(())
         })?;
         self.bump();
         self.repo(name)
@@ -1092,7 +1108,8 @@ impl Engine {
     ///
     /// Of the paths it changed, only those `recorded` takes (the ones
     /// its format names by their content) are recorded ([`crate::seen`]),
-    /// in batches before the version is written.
+    /// in batches as the change is read (never held whole: a first
+    /// version changes every file), before the version is written.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_sync(
         &self,
@@ -1224,26 +1241,64 @@ impl Engine {
         }
         let store = r.store();
         let f = self.format(&r.format)?;
-        let changes = match ensure {
+        // A number is never given twice: the next is beyond a detached
+        // version too, and beyond those retention took (all of a mirror
+        // that keeps no more versions, the last one included).
+        let last: i64 = self.db.read(|c| {
+            c.query_row(
+                "SELECT max(last_seq, ifnull((SELECT max(seq) FROM versions WHERE repo = ?1), 0))
+                 FROM repos WHERE id = ?1",
+                [r.id],
+                |x| x.get(0),
+            )
+        })?;
+        let seq = last + 1;
+        let created = now();
+        let changes = match ensure.zip(recorded) {
             // Its tree objects were stored by the ingest, a moment ago:
             // only a collection without a grace period takes them first.
-            // Its blobs may not all be there.
-            Some(ensure) => {
+            // Its blobs may not all be there. Its change is read as it
+            // goes, never held (a first version changes every file of
+            // the tree): each blob put back where missing, and its paths
+            // recorded a batch at a time before its version, so a large
+            // first version holds the writer briefly at a time.
+            Some((ensure, recorded)) => {
                 if let Some(what) = self.objects.missing(&prev_root, &root, &|_| true)? {
                     return Err(Error::Conflict(format!(
                         "{}: the sync's tree names {what}, which garbage collection has removed since; sync again",
                         r.name
                     )));
                 }
-                let changes = self.objects.diff(&prev_root, &root)?;
-                for c in &changes {
-                    if let Some(Entry::Blob { sha256, .. }) = &c.new
-                        && !store.has(sha256)
-                    {
-                        ensure(&c.path, sha256)?;
+                let mut rows: Vec<(String, Digest)> = Vec::new();
+                let write = |rows: &mut Vec<(String, Digest)>| -> Result<()> {
+                    let batch: Vec<(&str, &Digest)> =
+                        rows.iter().map(|(p, d)| (p.as_str(), d)).collect();
+                    self.db
+                        .write(|tx| crate::seen::record_paths(tx, r.id, seq, created, &batch))?;
+                    rows.clear();
+                    Ok(())
+                };
+                self.objects.diff_each(&prev_root, &root, &mut |c| {
+                    let Some(Entry::Blob { sha256, .. }) = c.new else {
+                        return Ok(());
+                    };
+                    if !store.has(&sha256) {
+                        ensure(&c.path, &sha256)?;
                     }
+                    if recorded(&c.path) {
+                        rows.push((c.path, sha256));
+                        if rows.len() >= crate::seen::BATCH {
+                            write(&mut rows)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                if !rows.is_empty() {
+                    write(&mut rows)?;
                 }
-                changes
+                // Nothing after reads a sync's change: it has no tree of
+                // its own (`served`), and no catalog.
+                Vec::new()
             }
             None => {
                 // A plan computed before a garbage collection may name
@@ -1275,17 +1330,6 @@ impl Engine {
                 changes
             }
         };
-        // A number is never given twice: the next is beyond a detached
-        // version too (the newest by number is always kept).
-        let last: i64 = self.db.read(|c| {
-            c.query_row(
-                "SELECT ifnull(max(seq), 0) FROM versions WHERE repo = ?1",
-                [r.id],
-                |x| x.get(0),
-            )
-        })?;
-        let seq = last + 1;
-        let created = now();
         let signer = self
             .signer
             .read()
@@ -1315,23 +1359,6 @@ impl Engine {
         {
             return Ok(None);
         }
-        // A mirror's paths before its version: a large first version
-        // holds the writer a batch at a time.
-        if let Some(recorded) = recorded {
-            let rows: Vec<(&str, &Digest)> = changes
-                .iter()
-                .filter_map(|c| match &c.new {
-                    Some(Entry::Blob { sha256, .. }) if recorded(&c.path) => {
-                        Some((c.path.as_str(), sha256))
-                    }
-                    _ => None,
-                })
-                .collect();
-            for batch in rows.chunks(crate::seen::BATCH) {
-                self.db
-                    .write(|tx| crate::seen::record_paths(tx, r.id, seq, created, batch))?;
-            }
-        }
         let guard = via.map(|v| self.guard_of(v, r)).transpose()?;
         let provenance = provenance.map(Value::to_string);
         let checks = made.checks.as_ref().map(Value::to_string);
@@ -1348,16 +1375,27 @@ impl Engine {
         let id = self.db.write(|tx| {
             // With the writer held, so no delete comes between (one by
             // another process included): the repository is still the
-            // one read, by name and id.
-            let there = tx
+            // one read, by name and id; a mirror's sync, one that still
+            // keeps versions (a change of its settings does not wait for
+            // the repository's lock).
+            let there: Option<String> = tx
                 .query_row(
-                    "SELECT 1 FROM repos WHERE id = ?1 AND name = ?2",
+                    "SELECT settings FROM repos WHERE id = ?1 AND name = ?2",
                     params![r.id, r.name],
-                    |_| Ok(()),
+                    |x| x.get(0),
                 )
                 .optional()?;
-            if there.is_none() {
+            let Some(settings) = there else {
                 return Err(deleted(&r.name));
+            };
+            if sync {
+                let settings: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
+                if settings.get("versions") != Some(&Value::Bool(true)) {
+                    return Err(Error::Conflict(format!(
+                        "{} keeps no versions now (versions)",
+                        r.name
+                    )));
+                }
             }
             let checks = checks.as_deref().map(|b| checks_row(tx, b)).transpose()?;
             tx.execute(
@@ -1380,6 +1418,10 @@ impl Engine {
                 ],
             )?;
             let id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE repos SET last_seq = max(last_seq, ?1) WHERE id = ?2",
+                params![seq, r.id],
+            )?;
             match &made.detach {
                 None => {
                     tx.execute(
@@ -2843,7 +2885,8 @@ const PRUNABLE: &str = "repo = ?1
    AND id NOT IN (SELECT id FROM versions WHERE repo = ?1 ORDER BY seq DESC LIMIT ?3)";
 
 /// What retention keeps of a repository: how many newest versions (the
-/// current one and `keep_versions` more), and since when (`keep_days`).
+/// current one and `keep_versions` more; a mirror that keeps its syncs
+/// no more has no current one), and since when (`keep_days`).
 fn retention(r: &RepoInfo) -> (i64, i64) {
     let int = |name: &str, default: i64| {
         r.settings
@@ -2852,7 +2895,8 @@ fn retention(r: &RepoInfo) -> (i64, i64) {
             .unwrap_or(default)
             .max(0)
     };
-    let keep = int("keep_versions", 50).saturating_add(1);
+    let current = i64::from(r.makes_versions());
+    let keep = int("keep_versions", 50).saturating_add(current);
     let before = now().saturating_sub(int("keep_days", 30).saturating_mul(86400));
     (keep, before)
 }

@@ -4276,6 +4276,60 @@ fn mirror_retention_and_gc_free_only_old_versions_blobs() {
     }
 }
 
+/// A mirror set back to versions=false has no current version: its
+/// versions go as retention lets them, the last one too, a labelled one
+/// while it is labelled, and a collection frees their blobs (a tree
+/// file linked into the store loses only the store's name). Set on
+/// again, its next sync is a first version again, numbered after the
+/// last one it made.
+#[test]
+fn versioned_mirror_set_back_lets_its_versions_go() {
+    let (_d, e) = engine();
+    let m = versioned_mirror(&e, "m", json!({"keep_days": 0}));
+    let none: pkgpod_engine::Ensure<'_> = &|p, _| panic!("{p} was in the store");
+    let store = m.store();
+    let tree = m.tree_dir();
+    std::fs::write(tree.join("b.txt"), "two").unwrap();
+    let two = Digest::of(b"two");
+    std::fs::create_dir_all(store.path(&two).parent().unwrap()).unwrap();
+    std::fs::hard_link(tree.join("b.txt"), store.path(&two)).unwrap();
+    let mut ed = Edit::new(e.objects(), pkgpod_engine::tree::empty());
+    ed.put("b.txt", Entry::blob(two, 3, Value::Null)).unwrap();
+    let first = ed.finish().unwrap();
+    assert_eq!(sync_version(&e, "m", first, None, none).unwrap(), Some(1));
+    e.label("m", "first", Some(1), "", false, "test").unwrap();
+    let next = synced(&e, &m, &[("a.txt", "one")]);
+    assert_eq!(sync_version(&e, "m", next, None, none).unwrap(), Some(2));
+    let last = synced(&e, &m, &[("a.txt", "three")]);
+    assert_eq!(sync_version(&e, "m", last, None, none).unwrap(), Some(3));
+    let seqs =
+        |e: &Engine| -> Vec<i64> { e.versions("m").unwrap().iter().map(|v| v.seq).collect() };
+    assert_eq!(seqs(&e), [3, 1]);
+
+    let m = e.update_settings("m", &json!({"versions": false})).unwrap();
+    assert_eq!(m.current, None);
+    assert!(e.current(&m).unwrap().is_none());
+    let err = e.resolve_at("m", pkgpod_base::now()).unwrap_err();
+    assert!(err.to_string().contains("no longer keeps"), "{err}");
+    gc_age(&e, &store);
+    let rep = e.gc(Duration::ZERO, false).unwrap();
+    assert_eq!(rep.versions, 1, "{rep:?}");
+    assert_eq!(seqs(&e), [1]);
+    assert!(!store.has(&Digest::of(b"three")));
+    assert!(store.has(&two), "labelled");
+    e.unlabel("m", "first").unwrap();
+    e.gc(Duration::ZERO, false).unwrap();
+    assert!(seqs(&e).is_empty());
+    assert!(!store.has(&two));
+    assert_eq!(std::fs::read_to_string(tree.join("b.txt")).unwrap(), "two");
+
+    e.update_settings("m", &json!({"versions": true})).unwrap();
+    let again = synced(&e, &m, &[("a.txt", "four")]);
+    assert_eq!(sync_version(&e, "m", again, None, none).unwrap(), Some(4));
+    let m = e.repo("m").unwrap();
+    assert_eq!(e.current(&m).unwrap().unwrap().parent, None);
+}
+
 /// A deep check reads through the blobs only versioned mirrors name
 /// only when asked (`mirrors`), checking their size otherwise; one a
 /// hosted repository names too is read through for that one. A backup

@@ -26,12 +26,12 @@
 //! entry's after all (an index the engine wrote again) keeps the entry,
 //! its time too: no version is made of times alone. So the first
 //! version of a tree hashes every file once; what it hashed is kept in
-//! a cache of its own as that goes (`versions/hashes.tsv` in the
-//! mirror's state, saved at growing intervals), and a sync stopped
-//! meanwhile goes on from there the next time. That cache keeps every
-//! file of the current version: a mirror whose versions are gone (a
-//! dump holds none) hashes nothing again where its tree and state are
-//! still in place. The job's log tells how far it got.
+//! a cache of its own as that goes (`versions/` in the mirror's state,
+//! [`cache`]: what changed appended at growing intervals), and a sync
+//! stopped meanwhile goes on from there the next time. That cache keeps
+//! every file of the current version: a mirror whose versions are gone
+//! (a dump holds none) hashes nothing again where its tree and state
+//! are still in place. The job's log tells how far it got.
 //!
 //! What the engines keep for themselves (partial files, rsync's
 //! temporary files) and what serving hides is left out, as is what a
@@ -42,7 +42,6 @@
 //!
 //! [`Engine::commit_sync`]: pkgpod_engine::Engine::commit_sync
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -57,15 +56,20 @@ use serde_json::{Value, json};
 
 use crate::App;
 
+mod cache;
+
+use cache::IngestCache;
+
 /// How often the log tells how far reading the tree got.
 const SAY: Duration = Duration::from_secs(30);
 /// How long after it starts what was hashed is saved first, so a sync
 /// stopped meanwhile does not hash it again; each save waits twice as
-/// long as the one before, up to [`SAVE_MOST`]: the cache is written
-/// whole each time, and grows as the reading goes.
+/// long as the one before, up to [`SAVE_MOST`]. A save appends what was
+/// hashed since the last ([`IngestCache`]), after a flush of the
+/// mirror's filesystem.
 const SAVE: Duration = Duration::from_secs(60);
 /// The longest wait between two saves of what was hashed.
-const SAVE_MOST: Duration = Duration::from_secs(30 * 60);
+const SAVE_MOST: Duration = Duration::from_secs(5 * 60);
 /// Tree objects stored at once.
 const OBJECTS: usize = 1024;
 
@@ -151,7 +155,7 @@ fn read_in(
     link.links = links;
     link.copies = r.setting_bool("versions_copy");
     link.probe()?;
-    let cache = HashCache::load(&state.join("versions"));
+    let cache = IngestCache::load(&state.join("versions"));
     if cur.is_none() {
         log(
             "versions: the first version reads the whole tree, each file hashed once; stopped, the next sync goes on from where it got",
@@ -163,7 +167,6 @@ fn read_in(
         link: &link,
         engines: HashCache::load(&state),
         cache,
-        files: HashSet::new(),
         disk: &disk,
         plain: app.registry.tree(&r.format).plain,
         own: own_files(r),
@@ -182,8 +185,7 @@ fn read_in(
         .and_then(|root| walk.store_objects().map(|()| root));
     let (looked, hashed, bytes) = (walk.looked, walk.hashed, walk.bytes);
     let mut cache = walk.cache;
-    let files = walk.files;
-    let save = |cache: &mut HashCache| cache.save(&disk).map_err(|e| e.to_string());
+    let save = |cache: &mut IngestCache| cache.save(&disk).map_err(|e| e.to_string());
     let root = match walked {
         Ok(root) => root.unwrap_or_else(tree::empty),
         Err(e) => {
@@ -223,7 +225,7 @@ fn read_in(
         }
     };
     // Every file of the tree, for a reading with no version to go by.
-    cache.retain(|rel| files.contains(rel));
+    cache.retain_marked();
     save(&mut cache)?;
     match &v {
         Some(v) => log(&format!("versions: version {} made", v.seq)),
@@ -405,10 +407,8 @@ struct Walk<'a> {
     engines: HashCache,
     /// The ingest's own: the sha256 of every file of the current
     /// version, and of those this reading hashed (for the next where it
-    /// stops).
-    cache: HashCache,
-    /// The files of the tree, by path: what the cache keeps.
-    files: HashSet<String>,
+    /// stops); each file looked at marked, what the cache keeps.
+    cache: IngestCache,
     disk: &'a MirrorFs,
     /// A files mirror's: dot-files are served, so kept.
     plain: bool,
@@ -519,7 +519,7 @@ impl Walk<'_> {
     ) -> Result<Entry, String> {
         use std::os::unix::fs::MetadataExt;
         self.looked += 1;
-        self.files.insert(rel.to_string());
+        self.cache.mark(rel);
         let (size, mtime, nsec) = (md.len(), md.mtime(), md.mtime_nsec());
         let was = match had {
             Some(Entry::Blob { sha256, size, meta }) => {
@@ -956,13 +956,8 @@ mod tests {
             ingest(&app, &r, None, "test", &cancel, &log).unwrap(),
             Some(2)
         );
-        let cached =
-            std::fs::read_to_string(r.storage_path.join("state/m/versions/hashes.tsv")).unwrap();
-        let paths: Vec<&str> = cached
-            .lines()
-            .filter_map(|l| l.rsplit('\t').next())
-            .collect();
-        assert_eq!(paths, ["a.txt", "d.txt", "z/c.txt"]);
+        let cached = IngestCache::load(&r.storage_path.join("state/m/versions"));
+        assert_eq!(cached.paths(), ["a.txt", "d.txt", "z/c.txt"]);
 
         app.engine.delete_repo("m").unwrap();
         let r = mirror(&app);

@@ -853,9 +853,14 @@ Operations:
   labels, diffs, retention (`keep_versions`, default 0: by age alone;
   `keep_days`, 30) and the collection as for a hosted repository, which
   never touches the tree. The first version hashes the whole tree once,
-  resumed by the next sync where a sync stopped, its progress in the
-  job's log; later ones look at every file and hash only those whose
-  size or time (to the nanosecond) changed. A dump holds no mirror's
+  resumed by the next sync where a sync stopped (what it hashed appended
+  to a cache in the mirror's state, never rewritten whole at each
+  save), its progress in the job's log; later ones look at every file
+  and hash only those whose size or time (to the nanosecond) changed,
+  and commit their change as they read it. Set back to
+  `versions=false`, a mirror's versions go by its retention, the last
+  one too (labelled ones while labelled), and a version's number is
+  never given again. A dump holds no mirror's
   versions; a mirror taken in again with its tree and state in place
   hashes nothing again. Its versions record only their by-hash names
   (rpm: repodata) for the blob search and earlier snapshots' indexes,
@@ -988,8 +993,9 @@ Operations:
   too, and once it caught up. A sync's report `measure`s it: how long,
   and the memory peaks of the server, its cgroup and its rsync while
   it ran; after a good sync its tree's files and bytes (a file under
-  several names once), walked at most once a day, past the sync's
-  slot, one walk at a time.
+  several names once, as far as 262 144 such files are remembered; a
+  versioned mirror's files are not, for the store's name alone),
+  walked at most once a day, past the sync's slot, one walk at a time.
 - Health and readiness without a login: `/healthz` and `/readyz` on the
   management listener, `/.well-known/pkgpod/healthz` and `readyz` on
   every serving listener. readyz is 503 while the server stops or its

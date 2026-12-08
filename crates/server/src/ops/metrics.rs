@@ -795,12 +795,15 @@ const TREE_EVERY: i64 = 86_400;
 static WALKING: AtomicBool = AtomicBool::new(false);
 
 /// A mirror's tree as last walked: its regular files and their bytes,
-/// and when.
+/// and when; `capped`: more files of several names than a walk
+/// remembers ([`REMEMBER`]), so some may count more than once.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Walked {
     files: u64,
     bytes: u64,
     at: i64,
+    #[serde(default)]
+    capped: bool,
 }
 
 /// The server's `state` row of mirror `id`'s last walk.
@@ -808,12 +811,34 @@ fn walked_row(id: i64) -> String {
     format!("tree_walked:{id}")
 }
 
+/// The files of several names a walk remembers at most, by device and
+/// inode (some tens of bytes each, 8 MiB or so in all): past them, such
+/// a file is counted at each of its names in the tree.
+const REMEMBER: usize = 1 << 18;
+
+/// A tree as [`tree_size`] walked it.
+#[derive(Debug, Default, PartialEq)]
+struct Size {
+    files: u64,
+    bytes: u64,
+    /// The files of several names it remembered.
+    remembered: usize,
+    /// More than [`REMEMBER`] were: some counted more than once.
+    capped: bool,
+}
+
 /// The regular files under `root` and their bytes, links not followed,
 /// a file under several names (hard links: a Debian archive's by-hash)
-/// once; None once `cancel` is set.
-fn tree_size(root: &Path, cancel: &AtomicBool) -> Option<(u64, u64)> {
+/// once, as far as `most` of them are remembered; None once `cancel` is
+/// set. `store`: the device of the store a versioned mirror links its
+/// tree's files into: a file there of two names is taken as the tree's
+/// and the store's, counted and not remembered (every file of such a
+/// tree has two), so the walk holds what the tree names more than once
+/// alone; one the tree names twice and the store not (a rare file whose
+/// content the store holds under another) counts twice.
+fn tree_size(root: &Path, store: Option<u64>, most: usize, cancel: &AtomicBool) -> Option<Size> {
     use std::os::unix::fs::MetadataExt;
-    let (mut files, mut bytes) = (0, 0);
+    let mut size = Size::default();
     let mut seen = std::collections::HashSet::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(d) = dirs.pop() {
@@ -825,17 +850,27 @@ fn tree_size(root: &Path, cancel: &AtomicBool) -> Option<(u64, u64)> {
                 Ok(t) if t.is_dir() => dirs.push(e.path()),
                 Ok(t) if t.is_file() => {
                     let Ok(m) = e.metadata() else { continue };
-                    if m.nlink() > 1 && !seen.insert((m.dev(), m.ino())) {
-                        continue;
+                    let linked = store == Some(m.dev()) && m.nlink() == 2;
+                    if m.nlink() > 1 && !linked {
+                        let ino = (m.dev(), m.ino());
+                        if seen.contains(&ino) {
+                            continue;
+                        }
+                        if seen.len() < most {
+                            seen.insert(ino);
+                        } else {
+                            size.capped = true;
+                        }
                     }
-                    files += 1;
-                    bytes += m.len();
+                    size.files += 1;
+                    size.bytes += m.len();
                 }
                 _ => {}
             }
         }
     }
-    Some((files, bytes))
+    size.remembered = seen.len();
+    Some(size)
 }
 
 /// Mirror `r`'s tree after a good sync, for its report's `measure`
@@ -868,13 +903,23 @@ pub fn tree_measured(
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
     {
-        let size = tree_size(&r.tree_dir(), cancel);
+        // A versioned mirror's files linked into its store, as it is
+        // now: each has the store's name too.
+        let store = app
+            .engine
+            .repo(&r.name)
+            .ok()
+            .filter(|n| n.id == r.id && n.versioned_mirror() && !n.setting_bool("versions_copy"))
+            .and_then(|n| std::fs::metadata(n.store().root()).ok())
+            .map(|m| std::os::unix::fs::MetadataExt::dev(&m));
+        let size = tree_size(&r.tree_dir(), store, REMEMBER, cancel);
         WALKING.store(false, Ordering::Release);
-        if let Some((files, bytes)) = size {
+        if let Some(s) = size {
             let w = Walked {
-                files,
-                bytes,
+                files: s.files,
+                bytes: s.bytes,
                 at: now,
+                capped: s.capped,
             };
             let v = serde_json::to_string(&w).expect("json");
             if let Err(e) = crate::auth::keys::set_state(&app.db, &row, Some(&v)) {
@@ -893,8 +938,14 @@ pub fn tree_measured(
     } else {
         format!("as walked {} s ago", now - w.at)
     };
+    let capped = match w.capped {
+        true => format!(
+            "; files of several names past the first {REMEMBER} counted at each name in the tree"
+        ),
+        false => String::new(),
+    };
     log(&format!(
-        "the tree: {} in {} files ({when})",
+        "the tree: {} in {} files ({when}{capped})",
         crate::serving::human(w.bytes),
         w.files
     ));
@@ -1216,6 +1267,46 @@ mod tests {
         assert_eq!(rep, Value::Null);
         let failed = measured("sync", &log, || Err("no source".into()));
         assert_eq!(failed.unwrap_err(), "no source");
+    }
+
+    /// A versioned mirror's tree, its files linked into the store: a
+    /// file of two names there is counted once and not remembered, one
+    /// the tree names twice too is remembered; without the store, every
+    /// file of several names is. Past the files it remembers at most, one
+    /// of several names in the tree counts at each, and the walk says so.
+    #[test]
+    fn versioned_mirror_tree_walk_remembers_no_file_the_store_names() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let (tree, store) = (d.path().join("tree"), d.path().join("store"));
+        for p in [&tree, &store] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let put = |name: &str, body: &str| std::fs::write(tree.join(name), body).unwrap();
+        let link = |from: &Path, to: &Path| std::fs::hard_link(from, to).unwrap();
+        put("a", "hello");
+        link(&tree.join("a"), &store.join("a"));
+        put("b", "acme");
+        link(&tree.join("b"), &tree.join("b2"));
+        link(&tree.join("b"), &store.join("b"));
+        put("c", "1.0.0");
+        let dev = std::fs::metadata(&store).unwrap().dev();
+        let cancel = AtomicBool::new(false);
+        let size =
+            |store: Option<u64>, most: usize| tree_size(&tree, store, most, &cancel).unwrap();
+        let want = |remembered: usize, capped: bool| Size {
+            files: 3,
+            bytes: 14,
+            remembered,
+            capped,
+        };
+        assert_eq!(size(Some(dev), REMEMBER), want(1, false));
+        assert_eq!(size(None, REMEMBER), want(2, false));
+        // Past what it remembers: b and b2 counted each.
+        let capped = size(None, 1);
+        assert!(capped.capped && capped.remembered == 1, "{capped:?}");
+        assert!(capped.files == 3 || capped.files == 4, "{capped:?}");
+        assert_eq!(size(None, 0).files, 4);
     }
 
     /// The memory of a job's processes is that of each process its

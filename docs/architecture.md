@@ -661,6 +661,9 @@ trace) is left out of the versions. A re-signed deb mirror's Release
 files at a version's address are the upstream's the version holds,
 checked against the keyring and signed anew (`jobs::resign`), as a
 hosted one's are.
+A mirror set back to `versions=false` has no current version (its
+versions go by retention, the last one too); `repos.last_seq` keeps the
+number of its last version, so a number is never given twice.
 
 ## Proxy repositories
 

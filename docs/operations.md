@@ -815,18 +815,23 @@ What it costs, at the first version and at each sync after:
 
 - The first version reads every file once (on disks, hours for a
   Debian archive); the job's log says how far it got every half
-  minute. What it hashed is kept in `state/<mirror>/versions/hashes.tsv`
-  (a line per file, about 150 bytes), written whole a minute after the
-  reading starts, then at intervals that double up to half an hour: a
-  sync stopped meanwhile (a restart) goes on from the last save. The
-  job holds a map of every file it read and, as it commits, the list
-  of the version's files: a few hundred bytes per file, hundreds of MiB
-  for a million files. Turn versions on for a large mirror as for its
+  minute. What it hashed is kept in `state/<mirror>/versions/` (a line
+  per file, about 150 bytes): what was hashed since the last save is
+  appended to `hashes.log` a minute after the reading starts, then at
+  intervals that double up to five minutes, each after a flush of the
+  mirror's filesystem, and the log is folded into `hashes.tsv` (written
+  whole) once it holds more lines than that, so a first version writes
+  each line a few times at most. A sync stopped meanwhile (a restart)
+  goes on from the last save. The job holds the cache's entry of every
+  file it read: a few hundred bytes per file, hundreds of MiB for a
+  million files; the commit reads the version's change as it goes,
+  holding none of it. Turn versions on for a large mirror as for its
   first sync: alone, and [measured](#measuring-a-large-sync).
 - Each sync after looks at every file of the tree (a `stat` each, as
   rsync does) and hashes only those whose size or time (to the
   nanosecond) is not their entry's in the current version; it reads
-  `hashes.tsv` whole, and writes it whole again when a file changed.
+  `hashes.tsv` and `hashes.log` whole, and appends a line for each
+  file that changed or went.
   The tree objects of its versions go into the database, a row per
   directory a sync changed (a first version writes the whole tree's,
   some tens of thousands for a Debian archive).
@@ -836,7 +841,7 @@ What it costs, at the first version and at each sync after:
   for a Debian archive, written in batches before the version, so a
   first version holds the database's writer briefly at a time. The
   garbage collection forgets the rows of the files it removes.
-- `hashes.tsv` keeps every file of the current version: a mirror whose
+- The cache keeps every file of the current version: a mirror whose
   versions are gone while its tree and `state/` stay (an export and
   import, which carry no mirror's versions, with its storage taken over
   in place) makes its next version without hashing a file again.
@@ -851,6 +856,14 @@ tree's. A linked file keeps its tree's time (the upstream's, which the
 sync compares); when an upload, an import or a promotion finds the
 same bytes in the store, the file's mark beside it, `<sha256>.kept`,
 gives it the grace period from then.
+
+Set back to `versions=false`, a mirror has no current version: its
+versions go as retention lets them (`keep_versions`, `keep_days`), the
+last one too, and the collection then frees what only they hold; a
+labelled one stays while it is labelled (`pkgpod unlabel` lets it go).
+Set on again before they went, they are served again; the next sync
+makes a version of the whole tree (from the cache, hashing nothing
+again), numbered on from the last one made.
 
 ### A storage offline
 
@@ -1076,8 +1089,9 @@ Without `--mirrors`, a mirror that keeps its syncs as versions is in
 the backup as a dump has it: its versions and their labels are left
 out of the copied database, and the files only they name out of the
 stores (a large archive's every file; one a hosted repository holds
-too stays). After a restore its next sync makes a version again, and
-its numbers start over. The backup says how many it left out.
+too stays). After a restore its next sync makes a version again,
+numbered on from the last one it made. The backup says how many it
+left out.
 
 Store files never change once written, so they are hard-linked when the
 backup is on the same filesystem and copied otherwise, with their
@@ -1669,6 +1683,13 @@ its log a `measured:` line (and a `the tree:` line after a good sync):
 - `tree_files` and `tree_bytes`: the mirror's tree after a good sync,
   its regular files and their bytes, a file under several names (hard
   links) once, and `tree_walked`, when the tree was walked for them.
+  The walk remembers 262 144 files of several names at most (about 8
+  MiB); past that, the log says so, and such a file counts at each of
+  its names in the tree. A [versioned mirror](#versioned-mirrors)'s
+  files are linked into its store, so every one has two names: one of
+  two names on the store's filesystem is taken as the tree's and the
+  store's and not remembered (a rare file the tree names twice and the
+  store not counts twice; with `versions_copy=true` none is so taken).
   A walk reads every directory and file's metadata, so it is done at
   most once a day, after the sync gave its slot on the storage back,
   one at a time in the server; the syncs between carry the last walk's

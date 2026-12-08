@@ -827,8 +827,9 @@ export`) holds no mirror's versions or labels: the tree is served again
 where it lies, and the next sync makes a version.
 
 Set back to `versions=false`, a mirror makes no more versions and `@`
-is a name again; those it kept go as retention lets them (not the last
-one, nor labelled ones).
+is a name again; those it kept go as retention lets them, the last one
+too (labelled ones while they are labelled), unless versions are set
+on again first.
 
 ### The Debian installer
 

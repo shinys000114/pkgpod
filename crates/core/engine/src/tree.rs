@@ -579,8 +579,23 @@ impl Objects {
     /// What differs between two trees, as leaf changes in path order.
     pub fn diff(&self, a: &Digest, b: &Digest) -> Result<Vec<Change>> {
         let mut out = Vec::new();
-        self.diff_into(Some(a), Some(b), "", &mut out)?;
+        self.diff_each(a, b, &mut |c| {
+            out.push(c);
+            Ok(())
+        })?;
         Ok(out)
+    }
+
+    /// [`Objects::diff`], each change given to `each` as it is found,
+    /// none held: a first version of a large tree differs by every
+    /// file. An error of `each` ends it.
+    pub fn diff_each(
+        &self,
+        a: &Digest,
+        b: &Digest,
+        each: &mut dyn FnMut(Change) -> Result<()>,
+    ) -> Result<()> {
+        self.diff_into(Some(a), Some(b), "", each)
     }
 
     fn diff_into(
@@ -588,7 +603,7 @@ impl Objects {
         a: Option<&Digest>,
         b: Option<&Digest>,
         prefix: &str,
-        out: &mut Vec<Change>,
+        out: &mut dyn FnMut(Change) -> Result<()>,
     ) -> Result<()> {
         if a == b {
             return Ok(());
@@ -626,27 +641,27 @@ impl Objects {
                 // A leaf replaced by a directory or the other way round:
                 // the leaf side as its own change, the directory walked.
                 if let (Some(e), None) = (ea, da) {
-                    out.push(Change {
+                    out(Change {
                         path: p.clone(),
                         old: Some(e.clone()),
                         new: None,
-                    });
+                    })?;
                 }
                 if let (Some(e), None) = (eb, db) {
-                    out.push(Change {
+                    out(Change {
                         path: p.clone(),
                         old: None,
                         new: Some(e.clone()),
-                    });
+                    })?;
                 }
                 self.diff_into(da, db, &p, out)?;
                 continue;
             }
-            out.push(Change {
+            out(Change {
                 path: p,
                 old: ea.cloned(),
                 new: eb.cloned(),
-            });
+            })?;
         }
         Ok(())
     }

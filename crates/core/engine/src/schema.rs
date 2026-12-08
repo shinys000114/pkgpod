@@ -35,7 +35,10 @@ CREATE TABLE repos (
     addr_trusted INTEGER NOT NULL DEFAULT 0,
     -- Raised with each change of a proxy's upstream: what a fetch from
     -- an earlier one brings is not kept.
-    upstream_gen INTEGER NOT NULL DEFAULT 0
+    upstream_gen INTEGER NOT NULL DEFAULT 0,
+    -- The number of its last version made: the next is beyond it, also
+    -- where retention took every version (a mirror that keeps no more).
+    last_seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX repos_storage ON repos(storage);
 -- Version and label ids are never given again either (a deleted

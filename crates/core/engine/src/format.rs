@@ -32,7 +32,7 @@ pub struct RepoInfo {
     /// Settings with defaults filled in.
     pub settings: Value,
     /// Id of the current version (`None` for groups, proxies and
-    /// mirrors that never kept a version).
+    /// mirrors that keep no versions, or have made none yet).
     pub current: Option<i64>,
     pub created: i64,
 }
