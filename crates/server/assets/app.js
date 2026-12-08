@@ -344,7 +344,7 @@
           document.querySelectorAll("td[data-sync]").forEach(function (td) {
             var st = all[td.getAttribute("data-sync")];
             if (!st) return;
-            var key = [st.state, st.content, st.when, st.job].join("|");
+            var key = [st.state, st.content, st.when, st.job, st.good].join("|");
             if (td.getAttribute("data-shown") === key) return;
             td.setAttribute("data-shown", key);
             td.classList.remove("st-ok", "st-bad", "st-run");
@@ -366,6 +366,18 @@
               parts.push(why);
             }
             td.replaceChildren.apply(td, parts);
+            // Its Contents cell: when the last good sync ended.
+            var cell = td.parentElement && td.parentElement.querySelector("td.contents");
+            if (cell) {
+              if (st.good) {
+                var at2 = document.createElement("div");
+                at2.className = "muted small nowrap";
+                at2.textContent = st.good;
+                cell.replaceChildren("last good sync", at2);
+              } else {
+                cell.replaceChildren("no good sync yet");
+              }
+            }
           });
         })
         .catch(function () {})

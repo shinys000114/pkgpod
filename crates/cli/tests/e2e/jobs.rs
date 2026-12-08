@@ -1252,6 +1252,10 @@ fn deb_mirror_of_a_hosted_repository() {
     let when = syncs["mir"]["when"].as_str().unwrap();
     let ok = syncs["mir"]["content"] == "synced ·" && when.len() == 16;
     assert!(ok, "{syncs}");
+    // The Contents cell follows as well: when the last good sync ended
+    // (none for mir2, whose only sync failed).
+    assert_eq!(syncs["mir"]["good"], when, "{syncs}");
+    assert!(syncs["mir2"]["good"].is_null(), "{syncs}");
     assert!(syncs.get("ppa").is_none(), "{syncs}");
     let allowed = logs.send(&format!("/c/jobs/{failed}/allow-missing"), &[]);
     assert!(allowed.contains("Allowed 1 file(s)"), "{allowed}");

@@ -781,7 +781,8 @@ table.repos td.acts { vertical-align: top; }
 tr.on td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 
 /* ---- the server's status --------------------------------------------- */
-.status { display: flex; flex-direction: column; gap: 1rem; margin-bottom: 1rem; }
+/* div.status only: the repository list has td.status cells, which must stay table cells. */
+div.status { display: flex; flex-direction: column; gap: 1rem; margin-bottom: 1rem; }
 .job-card {
   display: flex; align-items: center; gap: .6rem 1rem; flex-wrap: wrap; padding: .8rem 1.1rem;
   border-color: color-mix(in srgb, var(--run) 35%, var(--line)); background: color-mix(in srgb, var(--run-soft) 60%, var(--surface));

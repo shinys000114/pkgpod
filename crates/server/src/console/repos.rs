@@ -111,10 +111,17 @@ pub(crate) async fn repo_syncs(State(app): St, v: Viewer) -> Result<Response> {
                 continue;
             };
             let cause = sync_cause(app, &c, &r, &j);
+            // The Contents cell follows too: when the last good sync ended.
+            let good = if j.state == "ok" {
+                Some(j.clone())
+            } else {
+                last_sync(app, &r, Some("ok"))
+            }
+            .map(|g| when(g.finished));
             let (content, at, state, job) = sync_state(Some(&j));
             out.insert(
                 r.name.clone(),
-                json!({"content": content, "when": at, "state": state, "job": job, "cause": cause}),
+                json!({"content": content, "when": at, "state": state, "job": job, "cause": cause, "good": good}),
             );
         }
         Ok(Value::Object(out))
