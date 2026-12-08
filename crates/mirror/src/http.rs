@@ -16,7 +16,7 @@ use pkgpod_deb::verify::{Keyring, inrelease_text_unverified};
 use serde::Serialize;
 
 use crate::cache::HashCache;
-use crate::fetch::{FetchError, Http, PART, join_url, sha256_file};
+use crate::fetch::{FetchError, Hashed, Http, PART, join_url};
 use crate::release::{
     Entry, ListedIndexes, PoolFile, Release, ReleaseError, VARIANTS, checked_release, decompress,
     diff_downloads, packages_files, parseable, sources_files, variant_path,
@@ -503,16 +503,17 @@ fn run(
     }
 
     // 2. Pool files of the staged dists. The first dist to list a path
-    // decides its content; a dist that disagrees fails.
+    // decides its content; a dist that disagrees fails. One that lists
+    // it by another hash (SHA512 where the first gave SHA256) adds that:
+    // the file is checked by both.
     let mut wanted: BTreeMap<String, PoolFile> = BTreeMap::new();
     let mut keep = Vec::new();
     let mut clashed: Vec<String> = Vec::new();
     for s in staged {
-        let clash = s.files.values().find(|f| {
-            wanted
-                .get(&f.path)
-                .is_some_and(|w| w.sha256 != f.sha256 || w.size != f.size)
-        });
+        let clash = s
+            .files
+            .values()
+            .find(|f| wanted.get(&f.path).is_some_and(|w| !w.agrees(f)));
         if let Some(f) = clash {
             let why = format!("{} has other content than in an earlier dist", f.path);
             (ctx.log)(&format!("{}: FAILED: {why}", s.dist));
@@ -526,7 +527,12 @@ fn run(
             continue;
         }
         for f in s.files.values() {
-            wanted.insert(f.path.clone(), f.clone());
+            match wanted.get_mut(&f.path) {
+                Some(w) => w.sums.merge(&f.sums),
+                None => {
+                    wanted.insert(f.path.clone(), f.clone());
+                }
+            }
         }
         keep.push(s);
     }
@@ -592,12 +598,12 @@ fn run(
         // Its pool files of new content under an old name, in place only
         // now: until this switch the indices served named the old content.
         for f in s.files.values() {
-            if let Some(n) = replacements.take(&f.path) {
+            if let Some((n, hashed)) = replacements.take(&f.path) {
                 let full = ctx.dest.join(&f.path);
                 fs::rename(&n, &full).inspect_err(|_| {
                     let _ = fs::remove_file(&n);
                 })?;
-                cache.put(&f.path, &full, &f.sha256);
+                cache.put_hashed(&f.path, &full, &hashed);
             }
         }
         crate::swap_dir(&s.staging, &target)?;
@@ -887,14 +893,11 @@ fn stage_dist(
         let text = fs::read_to_string(staging.join(path))
             .map_err(|e| DistErr::Fatal(format!("{path}: {e}")))?;
         let listed = diff_downloads(&text).map_err(|e| DistErr::Fatal(format!("{path}: {e}")))?;
-        patches.extend(listed.into_iter().map(|(name, size, sha256)| {
-            let entry = Entry {
-                size,
-                sha256,
-                sha512: None,
-            };
-            (format!("{dir}/{name}"), entry)
-        }));
+        patches.extend(
+            listed
+                .into_iter()
+                .map(|(name, entry)| (format!("{dir}/{name}"), entry)),
+        );
     }
     // Those the Release lists as well came with it.
     patches.retain(|(p, _)| !todo.contains(p));
@@ -932,15 +935,18 @@ fn stage_dist(
                     f.path
                 )));
             }
-            if let Some(old) = files.get(&f.path)
-                && (old.sha256 != f.sha256 || old.size != f.size)
-            {
-                return Err(DistErr::Fatal(format!(
-                    "{} is listed twice with different content",
-                    f.path
-                )));
+            match files.get_mut(&f.path) {
+                Some(old) if !old.agrees(&f) => {
+                    return Err(DistErr::Fatal(format!(
+                        "{} is listed twice with different content",
+                        f.path
+                    )));
+                }
+                Some(old) => old.sums.merge(&f.sums),
+                None => {
+                    files.insert(f.path.clone(), f);
+                }
             }
-            files.insert(f.path.clone(), f);
         }
     }
     // The by-hash files of the Release this one replaces stay until the
@@ -1108,8 +1114,8 @@ impl IndexFetch<'_> {
             retry_fs(|| fs::create_dir_all(p.parent().expect("has parent"))).map_err(|e| at(p, e))
         };
         let write = |p: &Path, data: &[u8]| retry_fs(|| fs::write(p, data)).map_err(|e| at(p, e));
-        let checked = |r: Result<bool, Error>| match r {
-            Ok(ok) => Ok(ok),
+        let checked = |r: Result<Option<Hashed>, Error>| match r {
+            Ok(h) => Ok(h),
             Err(Error::Interrupted) => Err(DistErr::Interrupted),
             Err(e) => Err(DistErr::Fatal(format!("{path}: {e}"))),
         };
@@ -1141,11 +1147,11 @@ impl IndexFetch<'_> {
             }
         };
         let mut urls = vec![];
-        if self.by_hash {
-            urls.push(join_url(
-                self.base,
-                &format!("{dir}{sep}by-hash/SHA256/{}", entry.sha256),
-            ));
+        // By its SHA256 where listed, else its SHA512.
+        if self.by_hash
+            && let Some(name) = entry.by_hash().first()
+        {
+            urls.push(join_url(self.base, &format!("{dir}{sep}{name}")));
         }
         urls.push(join_url(self.base, path));
         let local = self.current.join(path);
@@ -1186,10 +1192,18 @@ impl IndexFetch<'_> {
         let cached = entry.size >= (1 << 20);
         let known = same_size
             && cached
-            && self.cache.lock().unwrap().get(&rel, &local) == Some(entry.sha256.as_str());
-        if same_size && (known || checked(entry.matches_file(&local, ctx.cancel))?) {
-            if cached && !known {
-                self.cache.lock().unwrap().put(&rel, &local, &entry.sha256);
+            && self
+                .cache
+                .lock()
+                .unwrap()
+                .vouches(&rel, &local, &entry.sums);
+        let read = match same_size && !known {
+            true => checked(entry.matches_file(&local, ctx.cancel))?,
+            false => None,
+        };
+        if known || read.is_some() {
+            if cached && let Some(h) = &read {
+                self.cache.lock().unwrap().put_hashed(&rel, &local, h);
             }
             take_over(&local, None)?;
             by_hash_copy(&out)?;
@@ -1197,10 +1211,11 @@ impl IndexFetch<'_> {
         }
         mkdir(&out)?;
         let mut fetched = false;
+        // Checked by every hash Release lists as it comes.
         for url in &urls {
             match ctx
                 .http
-                .download(url, &out, entry.size, &entry.sha256, m.retries, ctx.cancel)
+                .download(url, &out, entry.size, &entry.sums, m.retries, ctx.cancel)
             {
                 Ok(_) => {
                     fetched = true;
@@ -1218,9 +1233,6 @@ impl IndexFetch<'_> {
         }
         if !fetched {
             return Ok(None);
-        }
-        if entry.sha512.is_some() && !checked(entry.matches_file(&out, ctx.cancel))? {
-            return Err(DistErr::Changed(format!("{path} does not match Release")));
         }
         by_hash_copy(&out)?;
         Ok(Some((Vec::new(), false)))
@@ -1263,20 +1275,21 @@ pub(crate) fn par_map<T: Sync, R: Send>(
 
 /// Pool files fetched to replace present ones of other content: kept
 /// beside them (`<file>.pkgpod-next`) until a dist that lists them
-/// switches, since the indices served until then name the old content.
-/// Those left are removed when this is dropped (on every return).
+/// switches, since the indices served until then name the old content;
+/// with their hashes, read as they came. Those left are removed when
+/// this is dropped (on every return).
 #[derive(Default)]
-struct Replacements(Mutex<BTreeMap<String, PathBuf>>);
+struct Replacements(Mutex<BTreeMap<String, (PathBuf, Hashed)>>);
 
 impl Replacements {
-    fn take(&self, rel: &str) -> Option<PathBuf> {
+    fn take(&self, rel: &str) -> Option<(PathBuf, Hashed)> {
         self.0.lock().unwrap().remove(rel)
     }
 }
 
 impl Drop for Replacements {
     fn drop(&mut self) {
-        for p in self.0.get_mut().unwrap().values() {
+        for (p, _) in self.0.get_mut().unwrap().values() {
             let _ = fs::remove_file(p);
         }
     }
@@ -1324,18 +1337,15 @@ fn fetch_pool(
                     let outcome = (|| -> Result<Outcome, Error> {
                         let mut replaced = false;
                         if let Ok(meta) = fs::metadata(&full) {
-                            let known = if m.verify_all {
-                                None
-                            } else {
-                                cache.lock().unwrap().get(&f.path, &full).map(String::from)
-                            };
-                            if known.as_deref() == Some(f.sha256.as_str()) {
+                            if !m.verify_all
+                                && cache.lock().unwrap().vouches(&f.path, &full, &f.sums)
+                            {
                                 return Ok(Outcome::Present);
                             }
                             if meta.len() == f.size {
-                                let h = sha256_file(&full, ctx.cancel)?;
-                                if h == f.sha256 {
-                                    cache.lock().unwrap().put(&f.path, &full, &h);
+                                let h = f.sums.hash_file(&full, ctx.cancel)?;
+                                if f.sums.matched_by(&h) {
+                                    cache.lock().unwrap().put_hashed(&f.path, &full, &h);
                                     return Ok(Outcome::Present);
                                 }
                             }
@@ -1351,13 +1361,14 @@ fn fetch_pool(
                         };
                         match ctx
                             .http
-                            .download(&url, &to, f.size, &f.sha256, m.retries, ctx.cancel)
+                            .download(&url, &to, f.size, &f.sums, m.retries, ctx.cancel)
                         {
                             Ok(d) => {
                                 if replaced {
-                                    replacements.0.lock().unwrap().insert(f.path.clone(), to);
+                                    let r = (to, d.hashed.clone());
+                                    replacements.0.lock().unwrap().insert(f.path.clone(), r);
                                 } else {
-                                    cache.lock().unwrap().put(&f.path, &full, &f.sha256);
+                                    cache.lock().unwrap().put_hashed(&f.path, &full, &d.hashed);
                                 }
                                 Ok(Outcome::Downloaded {
                                     bytes: d.bytes,

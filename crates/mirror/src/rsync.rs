@@ -33,11 +33,12 @@ use serde::Serialize;
 
 use crate::Error;
 use crate::cache::HashCache;
-use crate::fetch::sha256_file;
+use crate::fetch::Sums;
 use crate::files::Excludes;
 use crate::http::MirrorFs;
 use crate::release::{
-    ReleaseError, VARIANTS, checked_release, decompress, packages_files, parseable, sources_files,
+    PoolFile, ReleaseError, VARIANTS, checked_release, decompress, packages_files, parseable,
+    sources_files,
 };
 use crate::trace::{self, Trace};
 
@@ -742,8 +743,9 @@ fn check_tree(
     let verified = Mutex::new(verified);
     // A pool file received: read but where it was found good in this run
     // and is unchanged since (the cache does not keep pool files: an
-    // rsync mirror's would hold its whole tree).
-    let pooled = |rel: &str, size: u64, sha256: &str| -> Result<bool, Error> {
+    // rsync mirror's would hold its whole tree). Checked by every hash
+    // its lists give (SHA256, SHA512).
+    let pooled = |rel: &str, size: u64, sums: &Sums| -> Result<bool, Error> {
         let full = ctx.dest.join(rel);
         let Ok(meta) = std::fs::metadata(&full) else {
             return Ok(false);
@@ -755,14 +757,14 @@ fn check_tree(
         if verified.lock().unwrap().get(rel) == Some(&stamp) {
             return Ok(true);
         }
-        let ok = sha256_file(&full, ctx.cancel)? == sha256;
+        let ok = sums.matched_by(&sums.hash_file(&full, ctx.cancel)?);
         if ok {
             verified.lock().unwrap().insert(rel.to_string(), stamp);
         }
         Ok(ok)
     };
     // Known unchanged by the cache, else read (and then known).
-    let hashed = |rel: &str, size: u64, sha256: &str| -> Result<bool, Error> {
+    let hashed = |rel: &str, size: u64, sums: &Sums| -> Result<bool, Error> {
         let full = ctx.dest.join(rel);
         if std::fs::metadata(&full).map(|x| x.len()).ok() != Some(size) {
             return Ok(false);
@@ -771,15 +773,15 @@ fn check_tree(
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|c| c.get(rel, &full).map(String::from));
-        if known.as_deref() == Some(sha256) {
+            .is_some_and(|c| c.vouches(rel, &full, sums));
+        if known {
             return Ok(true);
         }
-        let h = sha256_file(&full, ctx.cancel)?;
+        let h = sums.hash_file(&full, ctx.cancel)?;
         if let Some(c) = cache.lock().unwrap().as_mut() {
-            c.put(rel, &full, &h);
+            c.put_hashed(rel, &full, &h);
         }
-        Ok(h == sha256)
+        Ok(sums.matched_by(&h))
     };
     let mut problems = Vec::new();
     let mut stale = Vec::new();
@@ -826,10 +828,13 @@ fn check_tree(
             if skip(&at) || !ctx.dest.join(&at).is_file() {
                 continue;
             }
-            // By its SHA512 too where the Release lists one (not cached).
-            let ok = match entry.sha512 {
-                None => hashed(&at, entry.size, &entry.sha256)?,
-                Some(_) => entry.matches_file(&ctx.dest.join(&at), ctx.cancel)?,
+            // By its SHA512 too where the Release lists one, read each
+            // time (not taken from the cache).
+            let ok = match entry.sums.sha512 {
+                None => hashed(&at, entry.size, &entry.sums)?,
+                Some(_) => entry
+                    .matches_file(&ctx.dest.join(&at), ctx.cancel)?
+                    .is_some(),
             };
             if !ok && waive(&at) {
                 waived.push(at);
@@ -883,7 +888,9 @@ fn check_tree(
             waived,
         });
     }
-    let mut want: HashMap<String, (u64, String)> = HashMap::new();
+    // By path: what the lists give, the hashes of each (one may list a
+    // file by SHA256, another by SHA512).
+    let mut want: HashMap<String, PoolFile> = HashMap::new();
     for (at, ext, sources) in &lists {
         let data = std::fs::read(ctx.dest.join(at))?;
         let listed = decompress(ext, &data).and_then(|t| {
@@ -904,21 +911,20 @@ fn check_tree(
             .into_iter()
             .filter(|f| pool.contains(f.path.as_str()))
         {
-            let this = (f.size, f.sha256);
-            match want.get(&f.path) {
-                Some(w) if *w != this => {
+            match want.get_mut(&f.path) {
+                Some(w) if !w.agrees(&f) => {
                     problems.push(format!("{} is listed with other content in {at}", f.path))
                 }
-                Some(_) => {}
+                Some(w) => w.sums.merge(&f.sums),
                 None => {
-                    want.insert(f.path, this);
+                    want.insert(f.path.clone(), f);
                 }
             }
         }
     }
-    let items: Vec<(&String, &(u64, String))> = want.iter().collect();
-    let results = crate::http::par_map(&items, 4, |(p, (size, sha256))| {
-        pooled(p, *size, sha256).map(|ok| (!ok).then_some(*p))
+    let items: Vec<(&String, &PoolFile)> = want.iter().collect();
+    let results = crate::http::par_map(&items, 4, |(p, f)| {
+        pooled(p, f.size, &f.sums).map(|ok| (!ok).then_some(*p))
     });
     let mut bad = Vec::new();
     for r in results {

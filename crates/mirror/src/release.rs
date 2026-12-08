@@ -1,73 +1,55 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Upstream `Release` files: fields and the SHA256 and SHA512 tables,
-//! which index files a selection needs, and reading package lists.
+//! which index files a selection needs, and reading package lists. An
+//! archive may list SHA256, SHA512 or both: a file is checked by every
+//! one of them listed, and one listed by neither is not taken.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use pkgpod_deb::control::{Paragraph, parse_paragraph, parse_paragraphs};
 use pkgpod_deb::verify::{Keyring, inrelease_text_unverified, verify_detached, verify_inrelease};
-use sha2::Digest as _;
 
-use crate::fetch::sha256_hex;
+use crate::fetch::{Hashed, Sums};
 use crate::{Error, safe_rel};
 
 /// A checksum entry of `Release` (path relative to `dists/<dist>/`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub size: u64,
-    pub sha256: String,
-    /// When Release lists one: apt then asks for the file by this hash.
-    pub sha512: Option<String>,
+    /// Its hashes, those the Release lists: apt asks for the file by
+    /// each of them (`by-hash/`).
+    pub sums: Sums,
 }
 
 impl Entry {
     /// Whether `data` is the file Release lists: its size and every hash
-    /// listed that is checked.
+    /// listed.
     pub fn matches(&self, data: &[u8]) -> bool {
-        data.len() as u64 == self.size
-            && sha256_hex(data) == self.sha256
-            && self.sha512.as_ref().is_none_or(|h| sha512_hex(data) == *h)
+        data.len() as u64 == self.size && self.sums.matched_by(&self.sums.hash(data))
     }
 
     /// [`Entry::matches`] for the file at `path`, read as a stream (an
     /// index may be large: Contents, dep11 icons), `cancel` checked as
-    /// it reads.
-    pub fn matches_file(&self, path: &Path, cancel: &AtomicBool) -> Result<bool, Error> {
+    /// it reads: the hashes read when it is.
+    pub fn matches_file(&self, path: &Path, cancel: &AtomicBool) -> Result<Option<Hashed>, Error> {
         if std::fs::metadata(path)?.len() != self.size {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut f = std::fs::File::open(path)?;
-        let (mut h256, mut h512) = (sha2::Sha256::new(), sha2::Sha512::new());
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::Interrupted);
-            }
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            h256.update(&buf[..n]);
-            if self.sha512.is_some() {
-                h512.update(&buf[..n]);
-            }
-        }
-        Ok(hex(&h256.finalize()) == self.sha256
-            && self
-                .sha512
-                .as_ref()
-                .is_none_or(|h| hex(&h512.finalize()) == *h))
+        let h = self.sums.hash_file(path, cancel)?;
+        Ok(self.sums.matched_by(&h).then_some(h))
     }
 
     /// Its by-hash names (`by-hash/<family>/<hash>`, relative to its
-    /// directory), one for each hash it is checked by.
+    /// directory), one for each hash it is listed by.
     pub fn by_hash(&self) -> Vec<String> {
-        let mut out = vec![format!("by-hash/SHA256/{}", self.sha256)];
-        if let Some(h) = &self.sha512 {
+        let mut out = Vec::new();
+        if let Some(h) = &self.sums.sha256 {
+            out.push(format!("by-hash/SHA256/{h}"));
+        }
+        if let Some(h) = &self.sums.sha512 {
             out.push(format!("by-hash/SHA512/{h}"));
         }
         out
@@ -82,25 +64,40 @@ pub struct Release {
 
 impl Release {
     /// Parses verified `Release` text. The SHA256 table says which files
-    /// there are; the SHA512 one, when there, adds its hashes to them.
+    /// there are; the SHA512 one, when there, adds its hashes to them. A
+    /// Release without a SHA256 table (Ubuntu's newest) lists its files
+    /// by SHA512 alone; one with neither is refused.
     pub fn parse(text: &str) -> Result<Self, Error> {
         let fields = parse_paragraph(text).map_err(|e| Error::Upstream(format!("Release: {e}")))?;
-        let table = fields
-            .get("SHA256")
-            .ok_or_else(|| Error::Upstream("Release has no SHA256 checksums".into()))?;
+        let sha512 = hash_table("SHA512", fields.get("SHA512").unwrap_or(""), 128)?;
         let mut files = BTreeMap::new();
+        let Some(table) = fields.get("SHA256") else {
+            if fields.get("SHA512").is_none() {
+                return Err(Error::Upstream(
+                    "Release has no SHA256 or SHA512 checksums".into(),
+                ));
+            }
+            for (path, size, hash) in sha512 {
+                safe_rel(&path)?;
+                let sums = Sums {
+                    sha256: None,
+                    sha512: Some(hash),
+                };
+                files.insert(path, Entry { size, sums });
+            }
+            return Ok(Self { fields, files });
+        };
         for (path, size, hash) in hash_table("SHA256", table, 64)? {
             safe_rel(&path)?;
             files.insert(
                 path,
                 Entry {
                     size,
-                    sha256: hash,
-                    sha512: None,
+                    sums: Sums::sha256(&hash),
                 },
             );
         }
-        for (path, size, hash) in hash_table("SHA512", fields.get("SHA512").unwrap_or(""), 128)? {
+        for (path, size, hash) in sha512 {
             let Some(e) = files.get_mut(&path) else {
                 continue;
             };
@@ -110,7 +107,7 @@ impl Release {
                     e.size
                 )));
             }
-            e.sha512 = Some(hash);
+            e.sums.sha512 = Some(hash);
         }
         Ok(Self { fields, files })
     }
@@ -197,14 +194,6 @@ pub fn checked_release(
     Ok(rel)
 }
 
-fn sha512_hex(data: &[u8]) -> String {
-    hex(&sha2::Sha512::digest(data))
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 /// Which files a dist's Release lists are its index files for the
 /// components and architectures chosen (`indexes=all`): every file under
 /// a chosen component, and at the dist's root, but one of an
@@ -285,13 +274,34 @@ impl ListedIndexes {
 }
 
 /// The patches a pdiff `Index` (`Packages.diff/Index`) lists for
-/// download (`SHA256-Download:`): (file name in its directory, size,
-/// sha256). An Index of the older form, which lists none, gives none.
-pub fn diff_downloads(text: &str) -> Result<Vec<(String, u64, String)>, Error> {
+/// download (`SHA256-Download:`, else `SHA512-Download:`): (file name in
+/// its directory, what it is). An Index of the older form, which lists
+/// none, gives none.
+pub fn diff_downloads(text: &str) -> Result<Vec<(String, Entry)>, Error> {
     let fields = parse_paragraph(text).map_err(|e| Error::Upstream(format!("diff Index: {e}")))?;
-    let table = fields.get("SHA256-Download").unwrap_or("");
-    let out = hash_table("SHA256-Download", table, 64)?;
-    for (name, _, _) in &out {
+    let out: Vec<(String, Entry)> = match fields.get("SHA256-Download") {
+        Some(table) => hash_table("SHA256-Download", table, 64)?
+            .into_iter()
+            .map(|(name, size, h)| {
+                let sums = Sums::sha256(&h);
+                (name, Entry { size, sums })
+            })
+            .collect(),
+        None => {
+            let table = fields.get("SHA512-Download").unwrap_or("");
+            hash_table("SHA512-Download", table, 128)?
+                .into_iter()
+                .map(|(name, size, h)| {
+                    let sums = Sums {
+                        sha256: None,
+                        sha512: Some(h),
+                    };
+                    (name, Entry { size, sums })
+                })
+                .collect()
+        }
+    };
+    for (name, _) in &out {
         if name.contains('/') || name.starts_with('.') {
             return Err(Error::Upstream(format!("diff Index: bad name {name:?}")));
         }
@@ -361,10 +371,31 @@ pub fn decompress(ext: &str, data: &[u8]) -> Result<String, Error> {
 pub struct PoolFile {
     pub path: String,
     pub size: u64,
-    pub sha256: String,
+    /// Its SHA256 where the list gives one, else its SHA512.
+    pub sums: Sums,
 }
 
-/// Files of a `Packages` list (binary or udeb).
+impl PoolFile {
+    /// Whether `other` may be the same file: the same size, and no hash
+    /// both list differs (one dist may list a file by SHA256, another
+    /// by SHA512).
+    pub fn agrees(&self, other: &PoolFile) -> bool {
+        self.size == other.size && self.sums.agrees(&other.sums)
+    }
+}
+
+/// A file's hash as a package list gives it, of `what`: (`field`, the
+/// length of its hex), checked.
+fn listed_hash(what: &str, field: &str, hex: usize, value: &str) -> Result<String, Error> {
+    let h = value.trim();
+    if h.len() != hex || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Upstream(format!("{what}: bad {field}")));
+    }
+    Ok(h.to_ascii_lowercase())
+}
+
+/// Files of a `Packages` list (binary or udeb), each by its `SHA256`,
+/// else its `SHA512`.
 pub fn packages_files(text: &str) -> Result<Vec<PoolFile>, Error> {
     let mut out = Vec::new();
     for p in parse_paragraphs(text).map_err(|e| Error::Upstream(format!("Packages: {e}")))? {
@@ -379,10 +410,23 @@ pub fn packages_files(text: &str) -> Result<Vec<PoolFile>, Error> {
         let size = field("Size")?
             .parse()
             .map_err(|_| Error::Upstream(format!("Packages: bad Size for {name}")))?;
+        let what = format!("Packages: {name}");
+        let sums = match (p.get("SHA256"), p.get("SHA512")) {
+            (Some(h), _) => Sums::sha256(&listed_hash(&what, "SHA256", 64, h)?),
+            (None, Some(h)) => Sums {
+                sha256: None,
+                sha512: Some(listed_hash(&what, "SHA512", 128, h)?),
+            },
+            (None, None) => {
+                return Err(Error::Upstream(format!(
+                    "Packages: {name} has no SHA256 or SHA512"
+                )));
+            }
+        };
         out.push(PoolFile {
             path: path.to_string(),
             size,
-            sha256: field("SHA256")?.to_ascii_lowercase(),
+            sums,
         });
     }
     Ok(out)
@@ -419,35 +463,56 @@ pub fn packages_entries(text: &str) -> Result<Vec<PackageEntry>, Error> {
     Ok(out)
 }
 
-/// Files of a `Sources` list (`Directory` + `Checksums-Sha256`).
+/// Files of a `Sources` list ([`source_files`] of each stanza).
 pub fn sources_files(text: &str) -> Result<Vec<PoolFile>, Error> {
     let mut out = Vec::new();
     for p in parse_paragraphs(text).map_err(|e| Error::Upstream(format!("Sources: {e}")))? {
-        let name = p.get("Package").unwrap_or("?");
-        let dir = p
-            .get("Directory")
-            .map(str::trim)
-            .ok_or_else(|| Error::Upstream(format!("Sources: {name} has no Directory")))?;
-        let sums = p
-            .get("Checksums-Sha256")
-            .ok_or_else(|| Error::Upstream(format!("Sources: {name} has no Checksums-Sha256")))?;
-        for line in sums.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let mut it = line.split_whitespace();
-            let (Some(hash), Some(size), Some(file)) = (it.next(), it.next(), it.next()) else {
-                return Err(Error::Upstream(format!(
-                    "Sources: bad line {line:?} for {name}"
-                )));
-            };
-            let path = format!("{dir}/{file}");
-            safe_rel(&path)?;
-            out.push(PoolFile {
-                path,
-                size: size
-                    .parse()
-                    .map_err(|_| Error::Upstream(format!("Sources: bad size for {name}")))?,
-                sha256: hash.to_ascii_lowercase(),
-            });
+        out.extend(source_files(&p)?);
+    }
+    Ok(out)
+}
+
+/// The files of a source package's stanza of a `Sources` list:
+/// `Directory` and `Checksums-Sha256`, else `Checksums-Sha512`.
+pub fn source_files(p: &Paragraph) -> Result<Vec<PoolFile>, Error> {
+    let name = p.get("Package").unwrap_or("?");
+    let dir = p
+        .get("Directory")
+        .map(str::trim)
+        .ok_or_else(|| Error::Upstream(format!("Sources: {name} has no Directory")))?;
+    let (field, hex, sums) = match (p.get("Checksums-Sha256"), p.get("Checksums-Sha512")) {
+        (Some(s), _) => ("Checksums-Sha256", 64, s),
+        (None, Some(s)) => ("Checksums-Sha512", 128, s),
+        (None, None) => {
+            return Err(Error::Upstream(format!(
+                "Sources: {name} has no Checksums-Sha256 or Checksums-Sha512"
+            )));
         }
+    };
+    let mut out = Vec::new();
+    for line in sums.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut it = line.split_whitespace();
+        let (Some(hash), Some(size), Some(file)) = (it.next(), it.next(), it.next()) else {
+            return Err(Error::Upstream(format!(
+                "Sources: bad line {line:?} for {name}"
+            )));
+        };
+        let path = format!("{dir}/{file}");
+        safe_rel(&path)?;
+        let hash = listed_hash(&format!("Sources: {name}"), field, hex, hash)?;
+        out.push(PoolFile {
+            path,
+            size: size
+                .parse()
+                .map_err(|_| Error::Upstream(format!("Sources: bad size for {name}")))?,
+            sums: match hex {
+                64 => Sums::sha256(&hash),
+                _ => Sums {
+                    sha256: None,
+                    sha512: Some(hash),
+                },
+            },
+        });
     }
     Ok(out)
 }
@@ -497,11 +562,95 @@ mod tests {
         assert!(!other.files["Packages"].matches(data));
         // A file only the SHA512 table lists is not taken.
         let r = Release::parse(&text(&h.sha512, 3, "Sources")).unwrap();
-        assert_eq!(r.files["Packages"].sha512, None);
+        assert_eq!(r.files["Packages"].sums.sha512, None);
         assert_eq!(r.files["Packages"].by_hash().len(), 1);
         assert!(!r.files.contains_key("Sources"));
         assert!(Release::parse(&text(&h.sha256, data.len(), "Packages")).is_err());
         assert!(Release::parse(&text(&h.sha512, 3, "Packages")).is_err());
+    }
+
+    /// A Release that lists SHA512 alone (Ubuntu's newest): its files
+    /// by that table, checked and asked for by-hash by it; one wrong
+    /// SHA512 of the right size is not it; a Release with neither table
+    /// is refused, as is a SHA512 that is no hash.
+    #[test]
+    fn sha512_only_release() {
+        let data = b"Package: a\n";
+        let h = pkgpod_deb::hash::hash_bytes(data);
+        let text = |sha512: &str| {
+            format!(
+                "Origin: Ubuntu\nSuite: tenacious\nArchitectures: amd64\nComponents: main\n\
+                 SHA512:\n {sha512} {} main/binary-amd64/Packages\nAcquire-By-Hash: yes\n",
+                data.len()
+            )
+        };
+        let r = Release::parse(&text(&h.sha512)).unwrap();
+        assert!(r.by_hash());
+        let e = &r.files["main/binary-amd64/Packages"];
+        assert_eq!(e.sums.sha256, None);
+        assert!(e.matches(data));
+        assert_eq!(e.by_hash(), [format!("by-hash/SHA512/{}", h.sha512)]);
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("Packages");
+        std::fs::write(&f, data).unwrap();
+        let never = AtomicBool::new(false);
+        let read = e.matches_file(&f, &never).unwrap().unwrap();
+        assert_eq!(read.sha256, h.sha256, "its sha256 read as well");
+        let wrong = Release::parse(&text(&"c".repeat(128))).unwrap();
+        let e = &wrong.files["main/binary-amd64/Packages"];
+        assert!(!e.matches(data));
+        assert_eq!(e.matches_file(&f, &never).unwrap(), None);
+        assert!(Release::parse(&text(&h.sha256)).is_err());
+        let e = Release::parse("Origin: X\nMD5Sum:\n 00 1 Packages\n").unwrap_err();
+        assert!(e.to_string().contains("no SHA256 or SHA512"), "{e}");
+    }
+
+    /// Package lists that give SHA512 alone: each file by it; by its
+    /// SHA256 where a stanza gives both; refused with neither, or with
+    /// one that is no hash.
+    #[test]
+    fn sha512_only_package_lists() {
+        let (a, b) = ("a".repeat(128), "B".repeat(64));
+        let p = format!(
+            "Package: hello\nFilename: pool/main/h/hello/hello_1.0.0_amd64.deb\nSize: 10\nSHA512: {a}\n\n\
+             Package: acme\nFilename: pool/main/a/acme/acme_1.0.0_all.deb\nSize: 3\nSHA256: {b}\nSHA512: {a}\n"
+        );
+        let files = packages_files(&p).unwrap();
+        assert_eq!(files[0].sums.sha256, None);
+        assert_eq!(files[0].sums.sha512.as_deref(), Some(a.as_str()));
+        assert_eq!(files[1].sums, Sums::sha256(&"b".repeat(64)));
+        let e = packages_files("Package: x\nFilename: pool/x.deb\nSize: 1\nMD5sum: 00\n");
+        assert!(e.unwrap_err().to_string().contains("no SHA256 or SHA512"));
+        let e = packages_files("Package: x\nFilename: pool/x.deb\nSize: 1\nSHA512: 00\n");
+        assert!(e.unwrap_err().to_string().contains("bad SHA512"));
+        let s = format!(
+            "Package: hello\nDirectory: pool/main/h/hello\nChecksums-Sha512:\n {a} 5 hello_1.0.0.dsc\n {a} 7 hello_1.0.0.tar.xz\n"
+        );
+        let files = sources_files(&s).unwrap();
+        assert_eq!(files[1].path, "pool/main/h/hello/hello_1.0.0.tar.xz");
+        assert_eq!(files[1].sums.sha512.as_deref(), Some(a.as_str()));
+        let none = "Package: hello\nDirectory: pool/main/h/hello\nFiles:\n 00 5 hello_1.0.0.dsc\n";
+        assert!(sources_files(none).is_err());
+        // Of two dists, one may list a file by SHA256, the other by
+        // SHA512: the same file; another size is not.
+        let x = PoolFile {
+            path: "pool/x".into(),
+            size: 1,
+            sums: Sums::sha256(&b),
+        };
+        let mut y = x.clone();
+        y.sums = Sums {
+            sha256: None,
+            sha512: Some(a.clone()),
+        };
+        assert!(x.agrees(&y));
+        y.size = 2;
+        assert!(!x.agrees(&y));
+        // A pdiff Index that lists its patches by SHA512 alone.
+        let index = format!("SHA512-Download:\n {a} 12 T-2026-12-08-0000.00.gz\n");
+        let got = diff_downloads(&index).unwrap();
+        assert_eq!(got[0].0, "T-2026-12-08-0000.00.gz");
+        assert_eq!(got[0].1.sums.sha512.as_deref(), Some(a.as_str()));
     }
 
     #[test]
@@ -530,7 +679,7 @@ mod tests {
         );
         assert!(packages_files(&p).is_err());
         let ok = packages_files(p.split("\n\n").next().unwrap()).unwrap();
-        assert_eq!(ok[0].sha256, "b".repeat(64));
+        assert_eq!(ok[0].sums, Sums::sha256(&"b".repeat(64)));
         let s = format!(
             "Package: a\nDirectory: pool/main/a\nChecksums-Sha256:\n {h} 5 a_1.dsc\n {h} 7 a_1.tar.xz\n"
         );

@@ -109,8 +109,8 @@ pub fn plan<'a>(
         .filter(|a| pick.architectures.is_empty() || pick.architectures.contains(a))
         .collect();
 
-    // The chosen pool files, once each: (component, path, sha256, size).
-    let mut chosen: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
+    // The chosen pool files, once each: (component, path, sums, size).
+    let mut chosen: BTreeMap<String, (String, pkgpod_mirror::fetch::Sums, u64)> = BTreeMap::new();
     for c in &comps {
         for a in &archs {
             let dir = dist_dir.join(c).join(format!("binary-{a}"));
@@ -140,7 +140,7 @@ pub fn plan<'a>(
                 if hit {
                     chosen.entry(en.file.path.clone()).or_insert((
                         c.clone(),
-                        en.file.sha256.clone(),
+                        en.file.sums.clone(),
                         en.file.size,
                     ));
                 }
@@ -165,12 +165,22 @@ pub fn plan<'a>(
     // Into the target's store, each file as its index says it is.
     let store = dst.store();
     let mut uploads = Vec::new();
-    for (path, (comp, sha, size)) in &chosen {
+    for (path, (comp, sums, size)) in &chosen {
         let p = tree.join(path);
         let (got, got_size) = store
             .put_file(&p)
             .map_err(|e| Error::Invalid(format!("{path}: {e}")))?;
-        if got.hex() != *sha || got_size != *size {
+        // An index that lists SHA512 alone: the copy taken read by it.
+        let listed = match &sums.sha256 {
+            Some(sha) => got.hex() == *sha,
+            None => sums
+                .hash_file(
+                    &store.path(&got),
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .is_ok_and(|h| sums.matched_by(&h)),
+        };
+        if !listed || got_size != *size {
             return Err(Error::Conflict(format!(
                 "{path} in {} is not what its index says (a sync in progress?); try again",
                 from.name

@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::{Resign, Server, Upstream, read, tree};
+use common::{Resign, Server, Upstream, read, spoil, tree};
 use pkgpod_base::addr::Address;
 use pkgpod_deb::verify::Keyring;
 use pkgpod_mirror::Error;
@@ -463,6 +463,135 @@ fn by_hash_for_every_hash_release_lists() {
             assert_eq!(read(&e.dest().join(p)), data, "{index} by {family}");
         }
     }
+}
+
+/// An archive that lists SHA512 alone (Ubuntu's newest: its Release, its
+/// Packages and Sources) is mirrored, each file checked by its SHA512
+/// and its index files by-hash by it alone; the hash cache keeps each
+/// file's sha256, read as it came (what a mirror's versions take it
+/// by), and knows it unchanged by its SHA512 the next time. A pool file
+/// another dist lists by SHA256 is the same file. An index file, or a
+/// pool file, of the size listed but another SHA512 is refused: the
+/// dist stays as it was.
+#[test]
+fn http_mirror_of_a_sha512_only_archive() {
+    let Some(e) = Env::new() else { return };
+    let a = e.up.deb("aa", "1.0", "amd64", "a");
+    let pa = e.up.pool_of("main", &a);
+    let resign = |dist: &str| {
+        let how = Resign {
+            by_hash: true,
+            sha512_only: true,
+            ..Default::default()
+        };
+        e.up.resign(dist, &["amd64"], &["main"], &how);
+    };
+    // Its older dist lists SHA256 (and SHA512) as ever.
+    e.up.publish("resolute", &["amd64"], &[("main", vec![a.clone()])]);
+    e.up.publish("tenacious", &["amd64"], &[("main", vec![a.clone()])]);
+    let dir = "pool/main/a/aa";
+    let mut sums = String::new();
+    for (name, body) in [("aa_1.0.dsc", "dsc"), ("aa_1.0.tar.xz", "tarball")] {
+        std::fs::write(e.up.root.join(dir).join(name), body).unwrap();
+        let h = pkgpod_deb::hash::hash_bytes(body.as_bytes());
+        sums.push_str(&format!(" {} {} {name}\n", h.sha512, body.len()));
+    }
+    let sources = format!("Package: aa\nVersion: 1.0\nDirectory: {dir}\nChecksums-Sha512:\n{sums}");
+    e.up.write_index("tenacious", "main/source/Sources", &sources);
+    e.up.sha512_only("tenacious");
+    resign("tenacious");
+    let rel = String::from_utf8(read(&e.up.dist_dir("tenacious").join("Release"))).unwrap();
+    assert!(
+        rel.contains("\nSHA512:\n") && !rel.contains("SHA256"),
+        "{rel}"
+    );
+    let packages =
+        e.up.dist_dir("tenacious")
+            .join("main/binary-amd64/Packages");
+    let packages = String::from_utf8(read(&packages)).unwrap();
+    assert!(packages.contains("\nSHA512: ") && !packages.contains("SHA256"));
+    let mut m = e.mirror(&["resolute", "tenacious"]);
+    m.sources = true;
+    m.sources_if_listed = true;
+    let r = e.run(&m);
+    ok(&r);
+    assert_eq!(r.pool_files, 3, "{r:#?}");
+    for f in [
+        &pa,
+        &format!("{dir}/aa_1.0.tar.xz"),
+        &"dists/tenacious/InRelease".to_string(),
+    ] {
+        assert!(e.same(f), "{f}");
+    }
+    let gz = "main/binary-amd64/Packages.gz";
+    let h = pkgpod_deb::hash::hash_file(&e.up.dist_dir("tenacious").join(gz)).unwrap();
+    let by_hash = format!(
+        "dists/tenacious/main/binary-amd64/by-hash/SHA512/{}",
+        h.sha512
+    );
+    assert!(e.same(&by_hash));
+    let sha256 = e
+        .dest()
+        .join("dists/tenacious/main/binary-amd64/by-hash/SHA256");
+    assert!(!sha256.exists());
+    let state = e.out.path().join("state");
+    let cache = pkgpod_mirror::cache::HashCache::load(&state);
+    let tarball = format!("{dir}/aa_1.0.tar.xz");
+    let want = pkgpod_mirror::fetch::sha256_hex(b"tarball");
+    assert_eq!(
+        cache.get(&tarball, &e.dest().join(&tarball)),
+        Some(want.as_str())
+    );
+    // Again: nothing fetched, the cache knows each file by its SHA512.
+    let r = e.run(&m);
+    ok(&r);
+    assert_eq!(r.downloaded, 0, "{r:#?}");
+
+    // An index of the size listed, another SHA512 (as upstream serves it
+    // by-hash and by name): refused after the dist is started over.
+    let b = e.up.deb("bb", "1.0", "amd64", "b");
+    let pb = e.up.pool_of("main", &b);
+    e.up.publish(
+        "tenacious",
+        &["amd64"],
+        &[("main", vec![a.clone(), b.clone()])],
+    );
+    e.up.write_index("tenacious", "main/source/Sources", &sources);
+    e.up.sha512_only("tenacious");
+    resign("tenacious");
+    let index = e.up.dist_dir("tenacious").join(gz);
+    let good = read(&index);
+    let h = pkgpod_deb::hash::hash_bytes(&good);
+    let by_hash =
+        e.up.dist_dir("tenacious")
+            .join("main/binary-amd64/by-hash/SHA512")
+            .join(&h.sha512);
+    spoil(&index);
+    spoil(&by_hash);
+    let m = e.mirror(&["tenacious"]);
+    let r = e.run(&m);
+    assert!(!r.ok(), "{r:#?}");
+    let err = r.dists[0].error.clone().unwrap();
+    assert!(
+        err.contains(&format!("{gz} does not match Release")),
+        "{err}"
+    );
+    assert!(!e.dest().join(&pb).exists());
+    assert!(!e.same("dists/tenacious/InRelease"));
+    std::fs::write(&index, &good).unwrap();
+    std::fs::write(&by_hash, &good).unwrap();
+    // A pool file of the size listed, another SHA512: not taken.
+    spoil(&e.up.root.join(&pb));
+    let r = e.run(&m);
+    assert!(!r.ok(), "{r:#?}");
+    let err = r.dists[0].error.clone().unwrap();
+    assert!(err.contains(&format!("{pb}: sha512 ")), "{err}");
+    assert!(!e.dest().join(&pb).exists());
+    assert!(!e.same("dists/tenacious/InRelease"));
+    std::fs::remove_file(e.up.root.join(&pb)).unwrap();
+    std::fs::copy(&b, e.up.root.join(&pb)).unwrap();
+    ok(&e.run(&m));
+    assert!(e.same(&pb) && e.same("dists/tenacious/InRelease"));
 }
 
 /// A validly signed Release older than the one served is not taken

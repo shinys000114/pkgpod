@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::cache::HashCache;
-use crate::fetch::{FetchError, Http, sha256_file};
+use crate::fetch::{FetchError, Http, Sums, sha256_file};
 use crate::{Error, safe_rel};
 
 /// A file an index names: where it goes (relative to the mirror), where
@@ -84,7 +84,8 @@ pub fn fetch_all(
                                 return Ok(Outcome::Present);
                             }
                         }
-                        match http.download(&w.url, &full, w.size, &w.sha256, retries, cancel) {
+                        let sums = Sums::sha256(&w.sha256);
+                        match http.download(&w.url, &full, w.size, &sums, retries, cancel) {
                             Ok(d) => {
                                 cache.lock().unwrap().put(&w.path, &full, &w.sha256);
                                 Ok(Outcome::Downloaded(d.bytes))

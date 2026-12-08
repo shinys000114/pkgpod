@@ -1613,6 +1613,165 @@ fn import_a_new_dist_takes_the_source_s_origin_and_label() {
     assert!(rel.starts_with(head), "{rel}");
 }
 
+/// An archive that lists SHA512 alone, as Ubuntu's newest (its Release
+/// a SHA512 table and Acquire-By-Hash, its Packages and Sources stanzas
+/// no MD5sum, SHA1 or SHA256), is imported as any other: each file
+/// checked by its SHA512, the repository's own indexes listing SHA256
+/// and SHA512 of each; mirrored and promoted from the mirror the same
+/// way. A pool file of the size listed whose SHA512 is another is
+/// refused, and nothing is taken in.
+#[test]
+fn import_an_apt_archive_that_lists_sha512_only() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    key(&s, "main");
+    let up = s.dir.path().join("tenacious-archive");
+    let at = "pool/main/h/hello";
+    let pool = up.join(at);
+    std::fs::create_dir_all(&pool).unwrap();
+    let built = build_deb(
+        &s.dir.path().join("debs"),
+        "hello",
+        "1.0.0",
+        "amd64",
+        "xz",
+        "",
+    );
+    let deb = pool.join("hello_1.0.0_amd64.deb");
+    std::fs::copy(&built, &deb).unwrap();
+    let info = pkgpod_deb::deb::read_deb(&deb).unwrap();
+    let parts: [(&str, &[u8]); 2] = [
+        ("hello_1.0.0.orig.tar.gz", b"upstream\n"),
+        ("hello_1.0.0-1.debian.tar.xz", b"packaging\n"),
+    ];
+    let dsc = write_source(&pool, "1.0.0-1", &parts);
+    let sha512 = |p: &Path| pkgpod_deb::hash::hash_file(p).unwrap();
+    let only512 = |stanza: &str| {
+        let drop = ["MD5sum:", "SHA1:", "SHA256:"];
+        let lines = stanza
+            .lines()
+            .filter(|l| !drop.iter().any(|d| l.starts_with(d)));
+        lines.map(|l| format!("{l}\n")).collect::<String>()
+    };
+    let packages = only512(
+        &pkgpod_deb::index::IndexPackage {
+            control: info.control.clone(),
+            filename: format!("{at}/hello_1.0.0_amd64.deb"),
+            hashes: info.hashes.clone(),
+        }
+        .stanza(),
+    );
+    assert!(packages.contains("\nSHA512: ") && !packages.contains("SHA256"));
+    let mut sums = String::new();
+    for name in ["hello_1.0.0-1.dsc", parts[0].0, parts[1].0] {
+        let h = sha512(&pool.join(name));
+        sums.push_str(&format!("\n {} {} {name}", h.sha512, h.size));
+    }
+    let sources = format!(
+        "Package: hello\nBinary: hello\nVersion: 1.0.0-1\nMaintainer: e2e <e2e@example.invalid>\n\
+         Architecture: any\nFormat: 3.0 (quilt)\nDirectory: {at}\nChecksums-Sha512:{sums}\n"
+    );
+    let dist = up.join("dists/tenacious");
+    let mut table = String::new();
+    for (path, text) in [
+        ("main/binary-amd64/Packages", &packages),
+        ("main/source/Sources", &sources),
+    ] {
+        let p = dist.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+        let h = sha512(&p);
+        let by_hash = p.parent().unwrap().join("by-hash/SHA512");
+        std::fs::create_dir_all(&by_hash).unwrap();
+        std::fs::write(by_hash.join(&h.sha512), text).unwrap();
+        table.push_str(&format!("\n {} {} {path}", h.sha512, h.size));
+    }
+    let release = format!(
+        "Origin: Acme\nLabel: Acme\nSuite: tenacious\nVersion: 27.04\nCodename: tenacious\n\
+         Date: Tue, 08 Dec 2026 00:00:00 UTC\nArchitectures: amd64\nComponents: main\n\
+         Description: Acme 27.04\nSHA512:{table}\nAcquire-By-Hash: yes\n"
+    );
+    std::fs::write(dist.join("Release"), &release).unwrap();
+    s.add_repo("new deb");
+    let import = |into: &str| {
+        let line = format!("import {into} {} --dists tenacious --wait", up.display());
+        s.try_pkgpod(&line)
+    };
+    let out = import("new").unwrap();
+    let all = "imported 1 package file(s) and 1 source package(s)";
+    assert!(out.contains(all), "{out}");
+    let hits = s.json(&["repo", "packages", "new"]);
+    let mut names: Vec<String> = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            format!(
+                "{} {}",
+                h["name"].as_str().unwrap(),
+                h["extra"].as_str().unwrap()
+            )
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["hello tenacious/main amd64", "hello tenacious/main source"]
+    );
+    let pw = admin_password(&s);
+    let auth = Some(("admin", pw.as_str()));
+    let (_, ours) = get(
+        &s.url("/new/dists/tenacious/main/binary-amd64/Packages"),
+        auth,
+    );
+    let h = &info.hashes;
+    let both = [
+        format!("SHA256: {}", h.sha256),
+        format!("SHA512: {}", h.sha512),
+    ];
+    assert!(both.iter().all(|l| ours.contains(l.as_str())), "{ours}");
+    let (_, rel) = get(&s.url("/new/dists/tenacious/Release"), auth);
+    assert!(
+        rel.contains("\nSHA256:\n") && rel.contains("\nSHA512:\n"),
+        "{rel}"
+    );
+    let (st, _) = get(&s.url(&format!("/new/{at}/hello_1.0.0-1.dsc")), auth);
+    assert_eq!(st, 200, "{}", dsc.display());
+    // Mirrored, and promoted from the mirror: its copy checked by its
+    // SHA512 too.
+    s.add_repo(&format!(
+        "m512 deb mirror source={} dists=tenacious",
+        up.display()
+    ));
+    let out = s.pkgpod("sync m512 --wait");
+    assert!(out.contains("ok:"), "{out}");
+    s.add_repo("kept deb");
+    s.pkgpod("op kept dist-set name=tenacious components=main -y");
+    let promote = || s.try_pkgpod("promote m512 kept --dist tenacious hello -y");
+    promote().unwrap();
+    let ls = s.pkgpod("ls kept dists/tenacious/main");
+    assert!(ls.contains("hello_1.0.0_amd64.deb"), "{ls}");
+    let mirrored = s.dir.path().join("data/storages/main/trees/m512").join(at);
+    let mirrored = mirrored.join("hello_1.0.0_amd64.deb");
+    let good = std::fs::read(&mirrored).unwrap();
+    let mut spoilt = good.clone();
+    let last = spoilt.len() - 1;
+    spoilt[last] ^= 0xff;
+    std::fs::write(&mirrored, &spoilt).unwrap();
+    let e = promote().unwrap_err();
+    assert!(e.contains("not what its index says"), "{e}");
+    std::fs::write(&mirrored, &good).unwrap();
+    // The deb of the size listed, another SHA512: refused.
+    std::fs::write(&deb, &spoilt).unwrap();
+    s.add_repo("new2 deb");
+    let e = import("new2").unwrap_err();
+    assert!(e.contains("hello_1.0.0_amd64.deb: sha512 "), "{e}");
+    let v = s.json(&["versions", "new2"]);
+    assert_eq!(v.as_array().unwrap().len(), 1, "nothing taken in: {v}");
+}
+
 #[test]
 fn resigned_deb_mirror_with_apt() {
     if !have("dpkg-deb") || !have("gpg") || !have("apt-get") {

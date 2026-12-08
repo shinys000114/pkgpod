@@ -20,8 +20,9 @@
 //! Only what changed is read. A file of the size and time (to the
 //! nanosecond) the current version's entry has is that entry; another
 //! is looked up in the mirror's hash cache (the http engine puts there
-//! the sums its indexes give, the rsync checks the indexes they hashed),
-//! then in the ingest's own, else hashed. A file whose content is the
+//! the sha256 of each file it checked against its indexes, read as it
+//! came where they list SHA512 alone; the rsync checks the indexes they
+//! hashed), then in the ingest's own, else hashed. A file whose content is the
 //! entry's after all (an index the engine wrote again) keeps the entry,
 //! its time too: no version is made of times alone. So the first
 //! version of a tree hashes every file once; what it hashed is kept in

@@ -2,7 +2,10 @@
 
 //! Known hashes of mirrored files, so a sync does not re-read every pool
 //! file: an entry is trusted while the file's size and mtime are unchanged.
-//! Kept in the mirror's state directory, outside the served tree.
+//! Kept in the mirror's state directory, outside the served tree. An
+//! entry is a file's sha256, and its SHA512 where it was checked by one
+//! (an index that lists SHA512 alone): what the store and a mirror's
+//! versions take a file by is its sha256 either way.
 //!
 //! The cache never vouches for a file that may not be on the disk. An
 //! entry put in a run is trusted in that run at once, but saved only
@@ -25,6 +28,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
+use crate::fetch::{Hashed, Sums};
 use crate::http::MirrorFs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +36,7 @@ struct Known {
     size: u64,
     mtime_ns: i128,
     sha256: String,
+    sha512: Option<String>,
 }
 
 pub struct HashCache {
@@ -54,24 +59,31 @@ fn stamp(meta: &fs::Metadata) -> i128 {
 }
 
 impl HashCache {
-    /// Loads `<state_dir>/hashes.tsv`; a missing or damaged file is an
-    /// empty cache (everything gets hashed once).
+    /// Loads `<state_dir>/hashes.tsv` (a line per file: its sha256, a
+    /// comma and its SHA512 where known, its size, its mtime, its path);
+    /// a missing or damaged file is an empty cache (everything gets
+    /// hashed once).
     pub fn load(state_dir: &Path) -> Self {
         let path = state_dir.join("hashes.tsv");
         let mut entries = HashMap::new();
         if let Ok(text) = fs::read_to_string(&path) {
             for line in text.lines() {
                 let mut it = line.splitn(4, '\t');
-                if let (Some(sha), Some(size), Some(mtime), Some(rel)) =
+                if let (Some(sums), Some(size), Some(mtime), Some(rel)) =
                     (it.next(), it.next(), it.next(), it.next())
                     && let (Ok(size), Ok(mtime_ns)) = (size.parse(), mtime.parse())
                 {
+                    let (sha256, sha512) = match sums.split_once(',') {
+                        Some((a, b)) => (a, Some(b.to_string())),
+                        None => (sums, None),
+                    };
                     entries.insert(
                         rel.to_string(),
                         Known {
                             size,
                             mtime_ns,
-                            sha256: sha.to_string(),
+                            sha256: sha256.to_string(),
+                            sha512,
                         },
                     );
                 }
@@ -86,23 +98,55 @@ impl HashCache {
         }
     }
 
+    /// The entry of `rel` if the file at `full` still has the recorded
+    /// size and mtime.
+    fn known(&self, rel: &str, full: &Path) -> Option<&Known> {
+        let k = self.unflushed.get(rel).or_else(|| self.entries.get(rel))?;
+        let meta = fs::metadata(full).ok()?;
+        (meta.len() == k.size && stamp(&meta) == k.mtime_ns).then_some(k)
+    }
+
     /// The recorded sha256 of `rel` if the file at `full` still has the
     /// recorded size and mtime.
     pub fn get(&self, rel: &str, full: &Path) -> Option<&str> {
-        let k = self.unflushed.get(rel).or_else(|| self.entries.get(rel))?;
-        let meta = fs::metadata(full).ok()?;
-        (meta.len() == k.size && stamp(&meta) == k.mtime_ns).then_some(k.sha256.as_str())
+        self.known(rel, full).map(|k| k.sha256.as_str())
+    }
+
+    /// Whether the file at `full` is known to be what `sums` lists:
+    /// unchanged since it was found to have every hash they list (one
+    /// recorded without a SHA512 is not known by a SHA512).
+    pub fn vouches(&self, rel: &str, full: &Path, sums: &Sums) -> bool {
+        self.known(rel, full).is_some_and(|k| {
+            sums.matched_by(&Hashed {
+                sha256: k.sha256.clone(),
+                sha512: k.sha512.clone(),
+            })
+        })
     }
 
     /// Records `rel`'s sha256 for the file at `full` as it is now:
     /// trusted at once, saved only after a flush that goes well (see
     /// [`HashCache::flush`]).
     pub fn put(&mut self, rel: &str, full: &Path, sha256: &str) {
+        self.put_hashed(
+            rel,
+            full,
+            &Hashed {
+                sha256: sha256.to_string(),
+                sha512: None,
+            },
+        );
+    }
+
+    /// [`HashCache::put`] of the hashes read of the file, its SHA512 too
+    /// where it was read.
+    pub fn put_hashed(&mut self, rel: &str, full: &Path, h: &Hashed) {
         if let Ok(meta) = fs::metadata(full) {
             let k = Known {
                 size: meta.len(),
                 mtime_ns: stamp(&meta),
-                sha256: sha256.to_string(),
+                sha256: h.sha256.clone(),
+                sha512: h.sha512.clone(),
             };
             if self.entries.get(rel) == Some(&k) {
                 // Vouched for already, the file unchanged since.
@@ -177,7 +221,10 @@ impl HashCache {
         keys.sort();
         for k in keys {
             let e = &self.entries[k];
-            writeln!(f, "{}\t{}\t{}\t{k}", e.sha256, e.size, e.mtime_ns)?;
+            match &e.sha512 {
+                Some(h) => writeln!(f, "{},{h}\t{}\t{}\t{k}", e.sha256, e.size, e.mtime_ns)?,
+                None => writeln!(f, "{}\t{}\t{}\t{k}", e.sha256, e.size, e.mtime_ns)?,
+            }
         }
         f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         fs::rename(&tmp, &self.path)?;
@@ -204,6 +251,43 @@ mod tests {
         assert_eq!(c.get("x", &f), Some("h1"));
         fs::write(&f, "abcd").unwrap();
         assert!(c.get("x", &f).is_none(), "size changed");
+    }
+
+    /// A file checked by a SHA512 keeps it with its sha256: known by
+    /// either, and by both; one recorded by its sha256 alone is not
+    /// known by a SHA512.
+    #[test]
+    fn a_cache_keeps_a_sha512_with_the_sha256() {
+        let d = tempfile::tempdir().unwrap();
+        let disk = MirrorFs::open(d.path()).unwrap();
+        let (x, y) = (d.path().join("x"), d.path().join("y"));
+        fs::write(&x, "hello").unwrap();
+        fs::write(&y, "acme").unwrap();
+        let (a, b) = (Sums::default().hash(b"hello"), "b".repeat(128));
+        let sums = |sha256: Option<&str>, sha512: Option<&str>| Sums {
+            sha256: sha256.map(String::from),
+            sha512: sha512.map(String::from),
+        };
+        let mut c = HashCache::load(&d.path().join("state"));
+        c.put_hashed(
+            "x",
+            &x,
+            &Hashed {
+                sha256: a.sha256.clone(),
+                sha512: Some(b.clone()),
+            },
+        );
+        c.put("y", &y, "h1");
+        c.save(&disk).unwrap();
+        let c = HashCache::load(&d.path().join("state"));
+        assert_eq!(c.get("x", &x), Some(a.sha256.as_str()));
+        assert!(c.vouches("x", &x, &sums(None, Some(&b))));
+        assert!(c.vouches("x", &x, &sums(Some(&a.sha256), Some(&b))));
+        assert!(c.vouches("x", &x, &sums(Some(&a.sha256), None)));
+        assert!(!c.vouches("x", &x, &sums(None, Some(&"c".repeat(128)))));
+        assert!(!c.vouches("x", &x, &sums(None, None)));
+        assert!(c.vouches("y", &y, &sums(Some("h1"), None)));
+        assert!(!c.vouches("y", &y, &sums(Some("h1"), Some(&b))));
     }
 
     #[test]

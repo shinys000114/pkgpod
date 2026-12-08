@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Upstream, read, tree};
+use common::{Resign, Upstream, read, spoil, tree};
 use pkgpod_base::addr::{Address, Use};
 use pkgpod_deb::testutil::have;
 use pkgpod_deb::verify::Keyring;
@@ -739,6 +739,57 @@ fn apt_mirror_failed_check_ends_failed_without_a_trace() {
     m.keyring = None;
     let r = failed(&m, "is not what its index lists");
     assert!(r.passes[2..].iter().all(|p| p.received.contains(&pa)));
+}
+
+/// An archive that lists SHA512 alone (Ubuntu's newest: its Release and
+/// Packages) passes the check after an rsync sync, each file checked
+/// by its SHA512; an index file, or a pool file received, of the size
+/// listed but another SHA512 fails it, as any file not as listed.
+#[test]
+fn apt_mirror_checks_a_sha512_only_archive() {
+    let Some(up) = Upstream::new() else { return };
+    let a = up.deb("aa", "1.0", "amd64", "a");
+    up.publish("tenacious", &["amd64"], &[("main", vec![a.clone()])]);
+    up.sha512_only("tenacious");
+    let how = Resign {
+        by_hash: true,
+        sha512_only: true,
+        ..Default::default()
+    };
+    up.resign("tenacious", &["amd64"], &["main"], &how);
+    let rel = String::from_utf8(read(&up.dist_dir("tenacious").join("InRelease"))).unwrap();
+    assert!(
+        rel.contains("\nSHA512:\n") && !rel.contains("SHA256"),
+        "{rel}"
+    );
+    let Some(d) = Daemon::start(&up.root) else {
+        return;
+    };
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("m");
+    let mut m = mirror(&d.url, Mode::Apt);
+    m.keyring = Some(keyring(&up));
+    let (r, _) = ok(&m, &dest);
+    assert!(r.checks.is_empty(), "{r:#?}");
+    let pa = up.pool_of("main", &a);
+    assert_eq!(read(&dest.join(&pa)), read(&up.root.join(&pa)));
+    let failed = |why: &str| {
+        let (r, _) = run(&m, &dest, &AtomicBool::new(false));
+        let r = r.unwrap();
+        assert!(!r.ok, "{r:#?}");
+        let err = r.error.clone().unwrap();
+        assert!(err.contains(why), "{err}");
+    };
+    // An index of the size listed, another SHA512.
+    let rel = "dists/tenacious/main/binary-amd64/Packages.gz";
+    let good = read(&up.root.join(rel));
+    spoil(&up.root.join(rel));
+    failed(&format!("{rel} is not what its Release lists"));
+    std::fs::write(up.root.join(rel), &good).unwrap();
+    ok(&m, &dest);
+    // A pool file received of the size listed, another SHA512.
+    spoil(&up.root.join(&pa));
+    failed(&format!("{pa} is not what its index lists"));
 }
 
 /// One file of the source read for the mirror status's lag watch: its

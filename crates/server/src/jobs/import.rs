@@ -375,13 +375,12 @@ fn fetch_and_take_in(
                 for p in pkgpod_deb::control::parse_paragraphs(&text)
                     .map_err(|e| format!("{}: {e}", dir.display()))?
                 {
-                    let dir_s = p.get("Directory").unwrap_or("").trim().to_string();
-                    let mut names: Vec<String> = p
-                        .get("Checksums-Sha256")
-                        .unwrap_or("")
-                        .lines()
-                        .filter_map(|l| l.split_whitespace().nth(2))
-                        .map(|n| format!("{dir_s}/{n}"))
+                    // Listed by Checksums-Sha256, else Checksums-Sha512
+                    // (as the sync checked them).
+                    let mut names: Vec<String> = pkgpod_mirror::release::source_files(&p)
+                        .map_err(|e| format!("{}: {e}", dir.display()))?
+                        .into_iter()
+                        .map(|f| f.path)
                         .collect();
                     // The .dsc first.
                     names.sort_by_key(|n| !n.ends_with(".dsc"));

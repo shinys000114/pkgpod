@@ -96,8 +96,11 @@ Formats:
   strongest; a Release whose SHA512 table is malformed or gives a file
   another size than its SHA256 one, or whose InRelease and Release
   differ in either, is refused (imports read Release files the same
-  way). It keeps every index file the Release lists for the components
-  and architectures chosen (`indexes=all`, the default: translations,
+  way). An archive whose Release and package lists give SHA512 alone
+  (Ubuntu's newest releases) is mirrored, over HTTP or rsync, and
+  imported, each file checked by its SHA512. It keeps every index file
+  the Release lists for the components and architectures chosen
+  (`indexes=all`, the default: translations,
   Contents, dep11, cnf, pdiffs with the patches their Index lists,
   component Release files, the debian-installer ones with `udebs`);
   `indexes=packages` keeps the package lists alone. The usage guide

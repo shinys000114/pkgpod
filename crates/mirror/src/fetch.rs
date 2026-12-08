@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! HTTP fetching: small files into memory, pool files to disk with
-//! resume, size and sha256 checks, retries and cancellation.
+//! resume, size and hash checks ([`Sums`]), retries and cancellation.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use pkgpod_base::addr::{Address, Origin, Use};
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, HeaderValue, RANGE};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::Error;
 
@@ -114,10 +114,149 @@ fn unanswered(e: &reqwest::Error) -> FetchError {
 }
 
 /// What a successful download did.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Downloaded {
     pub bytes: u64,
     pub resumed: bool,
+    /// The file's hashes, read as it came.
+    pub hashed: Hashed,
+}
+
+/// The hashes a file is checked by, as an index lists them (lower-case
+/// hex): its SHA256, its SHA512, or both. An apt archive may list
+/// either alone (Ubuntu's newest list SHA512 only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Sums {
+    pub sha256: Option<String>,
+    pub sha512: Option<String>,
+}
+
+/// A file's hashes as read for its [`Sums`]: its sha256 always (what
+/// the store, the hash cache and a mirror's versions key files by), its
+/// SHA512 where the sums list one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hashed {
+    pub sha256: String,
+    pub sha512: Option<String>,
+}
+
+impl Sums {
+    /// A sha256 alone.
+    pub fn sha256(hex: &str) -> Sums {
+        Sums {
+            sha256: Some(hex.to_string()),
+            sha512: None,
+        }
+    }
+
+    /// Whether it lists no hash at all: no file is checked by that.
+    pub fn is_empty(&self) -> bool {
+        self.sha256.is_none() && self.sha512.is_none()
+    }
+
+    /// Whether `other` may list the same file: no hash both list
+    /// differs.
+    pub fn agrees(&self, other: &Sums) -> bool {
+        let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        same(&self.sha256, &other.sha256) && same(&self.sha512, &other.sha512)
+    }
+
+    /// Takes the hashes `other` lists that it does not.
+    pub fn merge(&mut self, other: &Sums) {
+        if self.sha256.is_none() {
+            self.sha256.clone_from(&other.sha256);
+        }
+        if self.sha512.is_none() {
+            self.sha512.clone_from(&other.sha512);
+        }
+    }
+
+    /// Whether `h`, a file's hashes read for these sums, is what they
+    /// list: every hash they list (none listed is never matched).
+    pub fn matched_by(&self, h: &Hashed) -> bool {
+        self.mismatch(h).is_none()
+    }
+
+    /// Which hash of `h` is not what these sums list, and how: none
+    /// when every one listed is (and one is).
+    pub fn mismatch(&self, h: &Hashed) -> Option<String> {
+        if self.is_empty() {
+            return Some("no SHA256 or SHA512 listed".into());
+        }
+        if let Some(want) = &self.sha256
+            && *want != h.sha256
+        {
+            return Some(format!(
+                "sha256 {} does not match the index ({want})",
+                h.sha256
+            ));
+        }
+        if let Some(want) = &self.sha512
+            && h.sha512.as_ref() != Some(want)
+        {
+            let got = h.sha512.as_deref().unwrap_or("?");
+            return Some(format!("sha512 {got} does not match the index ({want})"));
+        }
+        None
+    }
+
+    /// The hashes of `data` these sums are checked by.
+    pub fn hash(&self, data: &[u8]) -> Hashed {
+        let mut h = self.hasher();
+        h.update(data);
+        h.finish()
+    }
+
+    /// The hashes of the file at `path` these sums are checked by,
+    /// `cancel` checked as it reads.
+    pub fn hash_file(&self, path: &Path, cancel: &AtomicBool) -> Result<Hashed, Error> {
+        let mut f = fs::File::open(path)?;
+        let mut h = self.hasher();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Interrupted);
+            }
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        Ok(h.finish())
+    }
+
+    fn hasher(&self) -> Hasher {
+        Hasher {
+            sha256: Sha256::new(),
+            sha512: self.sha512.as_ref().map(|_| Sha512::new()),
+        }
+    }
+}
+
+/// Reads [`Hashed`] for some [`Sums`], a piece at a time.
+struct Hasher {
+    sha256: Sha256,
+    sha512: Option<Sha512>,
+}
+
+impl Hasher {
+    fn update(&mut self, data: &[u8]) {
+        self.sha256.update(data);
+        if let Some(h) = &mut self.sha512 {
+            h.update(data);
+        }
+    }
+
+    fn finish(self) -> Hashed {
+        Hashed {
+            sha256: hex(&self.sha256.finalize()),
+            sha512: self.sha512.map(|h| hex(&h.finalize())),
+        }
+    }
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -130,20 +269,7 @@ fn hex(b: &[u8]) -> String {
 
 /// sha256 of a file, checking `cancel` as it reads.
 pub fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String, Error> {
-    let mut f = fs::File::open(path)?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Interrupted);
-        }
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(hex(&h.finalize()))
+    Ok(Sums::default().hash_file(path, cancel)?.sha256)
 }
 
 impl Http {
@@ -256,16 +382,22 @@ impl Http {
     }
 
     /// Downloads `url` to `dest` (via `dest` + [`PART`], resuming a partial
-    /// file), checking size and sha256; retries transient failures.
+    /// file), checking its size and every hash `sums` lists; retries
+    /// transient failures.
     pub fn download(
         &self,
         url: &str,
         dest: &Path,
         size: u64,
-        sha256: &str,
+        sums: &Sums,
         retries: u32,
         cancel: &AtomicBool,
     ) -> Result<Downloaded, FetchError> {
+        if sums.is_empty() {
+            return Err(FetchError::Bad(format!(
+                "{url}: its index lists no SHA256 or SHA512"
+            )));
+        }
         let part = part_path(dest);
         if let Some(dir) = dest.parent() {
             crate::retry_fs(|| fs::create_dir_all(dir))
@@ -285,27 +417,33 @@ impl Http {
             }
             let bytes = fs::copy(&src, &part)
                 .map_err(|e| FetchError::Local(format!("{}: {e}", part.display())))?;
-            if bytes != size
-                || sha256_file(&part, cancel).map_err(|e| FetchError::Local(e.to_string()))?
-                    != sha256
-            {
+            let hashed = match sums.hash_file(&part, cancel) {
+                Ok(h) => h,
+                Err(Error::Interrupted) => return Err(FetchError::Interrupted),
+                Err(e) => return Err(FetchError::Local(e.to_string())),
+            };
+            let wrong = match sums.mismatch(&hashed) {
+                _ if bytes != size => {
+                    Some(format!("{bytes} bytes, not the {size} the index lists"))
+                }
+                w => w,
+            };
+            if let Some(why) = wrong {
                 let _ = fs::remove_file(&part);
-                return Err(FetchError::Bad(format!(
-                    "{} does not match its index (size or sha256)",
-                    src.display()
-                )));
+                return Err(FetchError::Bad(format!("{}: {why}", src.display())));
             }
             fs::rename(&part, dest)
                 .map_err(|e| FetchError::Local(format!("{}: {e}", dest.display())))?;
             return Ok(Downloaded {
                 bytes,
                 resumed: false,
+                hashed,
             });
         }
         let mut attempt = 0;
         let mut fresh_retry_left = true;
         loop {
-            match self.try_download(url, &part, size, sha256, cancel) {
+            match self.try_download(url, &part, size, sums, cancel) {
                 Ok(d) => {
                     fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o644))
                         .and_then(|()| fs::rename(&part, dest))
@@ -339,11 +477,11 @@ impl Http {
         url: &str,
         part: &Path,
         size: u64,
-        sha256: &str,
+        sums: &Sums,
         cancel: &AtomicBool,
     ) -> Result<Downloaded, (FetchError, bool)> {
         self.rt
-            .block_on(self.try_download_async(url, part, size, sha256, cancel))
+            .block_on(self.try_download_async(url, part, size, sums, cancel))
     }
 
     async fn try_download_async(
@@ -351,7 +489,7 @@ impl Http {
         url: &str,
         part: &Path,
         size: u64,
-        sha256: &str,
+        sums: &Sums,
         cancel: &AtomicBool,
     ) -> Result<Downloaded, (FetchError, bool)> {
         let io = |e: std::io::Error| (FetchError::Local(format!("{}: {e}", part.display())), false);
@@ -402,7 +540,7 @@ impl Http {
             false
         };
 
-        let mut hasher = Sha256::new();
+        let mut hasher = sums.hasher();
         let mut file = if resumed {
             let mut f = fs::File::open(part).map_err(io)?;
             let mut buf = vec![0u8; 256 * 1024];
@@ -461,16 +599,14 @@ impl Http {
                 resumed,
             ));
         }
-        let got = hex(&hasher.finalize());
-        if got != sha256 {
-            return Err((
-                FetchError::Bad(format!("sha256 {got} does not match the index ({sha256})")),
-                resumed,
-            ));
+        let hashed = hasher.finish();
+        if let Some(why) = sums.mismatch(&hashed) {
+            return Err((FetchError::Bad(why), resumed));
         }
         Ok(Downloaded {
             bytes: total - have,
             resumed,
+            hashed,
         })
     }
 }

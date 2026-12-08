@@ -18,7 +18,7 @@ use quick_xml::events::{BytesStart, Event};
 use serde::Serialize;
 
 use crate::cache::HashCache;
-use crate::fetch::{FetchError, dir_url, join_url, sha256_file, sha256_hex};
+use crate::fetch::{FetchError, Sums, dir_url, join_url, sha256_file, sha256_hex};
 use crate::http::{Ctx, MirrorFs};
 use crate::pkgs::{Wanted, fetch_all, fetch_optional, index_path, prune, write_atomic};
 use crate::{Error, swap_dir};
@@ -524,7 +524,14 @@ fn sync_repo(
             match d.size {
                 Some(size) => {
                     ctx.http
-                        .download(&url, &target, size, &d.sha256, m.retries, ctx.cancel)
+                        .download(
+                            &url,
+                            &target,
+                            size,
+                            &Sums::sha256(&d.sha256),
+                            m.retries,
+                            ctx.cancel,
+                        )
                         .map_err(|e| match e {
                             FetchError::Interrupted => Error::Interrupted,
                             e => Error::Http(format!("{}: {e}", d.href)),

@@ -257,6 +257,31 @@ pub struct Resign {
     pub extra_components: Vec<String>,
     /// The Release's `Date:` (now if not given).
     pub date: Option<time::OffsetDateTime>,
+    /// A SHA512 table alone, as Ubuntu's newest (no MD5Sum, SHA1 or
+    /// SHA256; by-hash by SHA512, `Acquire-By-Hash` after the table).
+    pub sha512_only: bool,
+}
+
+/// `text` (deb822) without the fields `names` and their continuation
+/// lines.
+pub fn without_fields(text: &str, names: &[&str]) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with([' ', '\t']) {
+            if !skipping {
+                out.push_str(line);
+            }
+            continue;
+        }
+        skipping = line
+            .split_once(':')
+            .is_some_and(|(k, _)| names.iter().any(|n| k.eq_ignore_ascii_case(n)));
+        if !skipping {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 impl Upstream {
@@ -362,9 +387,13 @@ impl Upstream {
         if how.by_hash {
             for f in &files {
                 let (d, _) = f.path.rsplit_once('/').unwrap_or(("", ""));
-                let bh = dir.join(d).join("by-hash/SHA256");
+                let (family, hash) = match how.sha512_only {
+                    true => ("SHA512", &f.hashes.sha512),
+                    false => ("SHA256", &f.hashes.sha256),
+                };
+                let bh = dir.join(d).join("by-hash").join(family);
                 std::fs::create_dir_all(&bh).unwrap();
-                std::fs::copy(dir.join(&f.path), bh.join(&f.hashes.sha256)).unwrap();
+                std::fs::copy(dir.join(&f.path), bh.join(hash)).unwrap();
             }
         }
         for p in &how.phantom {
@@ -387,7 +416,12 @@ impl Upstream {
             meta.date = d;
         }
         let mut text = release_text(&meta, &archs, &all_comps, &files);
-        if how.by_hash {
+        if how.sha512_only {
+            text = without_fields(&text, &["MD5Sum", "SHA1", "SHA256"]);
+            if how.by_hash {
+                text.push_str("Acquire-By-Hash: yes\n");
+            }
+        } else if how.by_hash {
             text = text.replacen(
                 "\nArchitectures:",
                 "\nAcquire-By-Hash: yes\nArchitectures:",
@@ -409,6 +443,41 @@ impl Upstream {
                 signer.detach_sign(text.as_bytes()).unwrap(),
             )
             .unwrap();
+        }
+    }
+
+    /// Rewrites the package lists of `dist` (each `Packages` and
+    /// `Sources`, plain and gz) to give files by SHA512 alone, as
+    /// Ubuntu's newest: no MD5sum, SHA1 or SHA256 in a stanza, no Files,
+    /// Checksums-Sha1 or Checksums-Sha256. Call [`Upstream::resign`]
+    /// afterwards.
+    pub fn sha512_only(&self, dist: &str) {
+        let dir = self.dist_dir(dist);
+        let mut lists = Vec::new();
+        fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() && e.file_name() != "by-hash" {
+                    walk(&p, out);
+                } else if ["Packages", "Sources"].iter().any(|n| e.file_name() == *n) {
+                    out.push(p);
+                }
+            }
+        }
+        walk(&dir, &mut lists);
+        for p in lists {
+            let text = std::fs::read_to_string(&p).unwrap();
+            let names = [
+                "MD5sum",
+                "SHA1",
+                "SHA256",
+                "Files",
+                "Checksums-Sha1",
+                "Checksums-Sha256",
+            ];
+            let text = without_fields(&text, &names);
+            let rel = p.strip_prefix(&dir).unwrap().to_string_lossy().to_string();
+            self.write_index(dist, &rel, &text);
         }
     }
 
@@ -435,6 +504,20 @@ pub fn tree(dir: &Path) -> Vec<String> {
     walk(dir, dir, &mut out);
     out.sort();
     out
+}
+
+/// The file at `p` replaced by another of its size (its last byte
+/// other), dated 2020-01-01: a new file, so a link of it elsewhere
+/// stays as it was.
+pub fn spoil(p: &Path) {
+    let mut b = read(p);
+    let last = b.len() - 1;
+    b[last] ^= 0xff;
+    std::fs::remove_file(p).unwrap();
+    std::fs::write(p, b).unwrap();
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+    let f = std::fs::File::options().write(true).open(p).unwrap();
+    f.set_modified(then).unwrap();
 }
 
 pub fn read(p: &Path) -> Vec<u8> {

@@ -506,6 +506,35 @@ mod tests {
         assert_eq!(bare, "Suite: noble\nSigned-By: CCCC,DDDD\n");
     }
 
+    /// A re-signed Release of an upstream that lists SHA512 alone (as
+    /// Ubuntu's newest, its Acquire-By-Hash after the table) lists what
+    /// the upstream listed, byte for byte: ours goes before its
+    /// Architectures, no other table is added.
+    #[test]
+    fn a_resigned_sha512_only_release_lists_what_the_upstream_listed() {
+        let table = format!(
+            "SHA512:\n {} 1234 main/binary-amd64/Packages.xz\n {} 56 main/source/Sources.xz\n",
+            "a".repeat(128),
+            "b".repeat(128)
+        );
+        let text = format!(
+            "Origin: Acme\nLabel: Acme\nSuite: tenacious\nVersion: 27.04\nCodename: tenacious\n\
+             Date: Tue, 08 Dec 2026 00:00:00 UTC\nArchitectures: amd64\nComponents: main\n\
+             Description: Acme 27.04\n{table}Acquire-By-Hash: yes\n"
+        );
+        let two = ["CCCC".to_string(), "DDDD".to_string()];
+        let o = Ours {
+            valid_until: true,
+            signed_by: &two,
+            upstream: true,
+            snapshots: None,
+        };
+        let got = String::from_utf8(restamped(text.as_bytes(), &o)).unwrap();
+        let want = text.replace("Architectures:", "Signed-By: CCCC,DDDD\nArchitectures:");
+        assert_eq!(got, want);
+        assert!(got.contains(&table) && !got.contains("SHA256"), "{got}");
+    }
+
     /// A re-signed mirror's Release names its own snapshots in place of
     /// the upstream's, before the keys that sign it, where it has an
     /// Origin or a Label; the upstream's Signed-By (and its folded

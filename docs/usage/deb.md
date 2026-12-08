@@ -619,7 +619,10 @@ the job's log says the signature is not checked. Each index is checked against i
 Release's SHA256 and, when given, SHA512 and served under `by-hash/` by
 each, as apt asks by the strongest; a Release whose SHA512 table is
 malformed or gives a file another size than its SHA256 one, or whose
-InRelease and Release differ in either, is refused. A Release older
+InRelease and Release differ in either, is refused. An archive whose
+Release and package lists give SHA512 alone (as Ubuntu's newest
+releases do) is mirrored, over http or rsync, and imported the same
+way, each file checked by its SHA512. A Release older
 (by its `Date:`) than the one served is not taken unless `allow_older`
 is set, and a pool file upstream rebuilt under the same name is put in
 place only when its dist switches. The by-hash files of the Release a
