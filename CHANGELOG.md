@@ -944,10 +944,13 @@ Operations:
   on the server's host, the server stopped or running (the
   configuration file, the data directory's owner and modes, the
   database, its schema and `quick_check`, the storages' marks, the
-  disks, signing keys and their expiry, signing keys and mirrors'
-  keyrings by apt's signature policy (SHA-1 self-signatures, SHA-224,
-  version 3 keys, DSA and RSA under 2048 bits fail; Brainpool and RSA
-  under 3072 bits warn until apt refuses them in 2028 and 2030), deb
+  disks, signing keys and their expiry, signing keys and the keyrings
+  of deb mirrors that do not sign again by apt's signature policy as
+  apt applies it (SHA-1 self-signatures, SHA-224, version 3 keys, DSA
+  and RSA under 2048 bits fail; Brainpool and RSA under 3072 bits warn
+  until apt refuses them in 2028 and 2030; an older self-signature apt
+  accepts still counts; a mirror's key is told once apt refuses all it
+  may sign with, the server's own by the key it signs with), deb
   repositories whose `Snapshots:` line apt would ignore (above),
   mirrors' schedules that do not read, TLS
   files, the listeners'

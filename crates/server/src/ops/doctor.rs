@@ -9,13 +9,13 @@
 //!   directory (its owner and modes), the database (it opens, its schema
 //!   is this build's, `quick_check`), the storages' marks, the disks,
 //!   the signing keys and their expiry, what apt's signature policy
-//!   refuses of them and of every mirror's keyring, the deb repositories
-//!   whose Snapshots line apt ignores, the TLS files, the
-//!   listeners' addresses (free, when the server is stopped), the limit
-//!   of open files, the admin-password file, the kernel's clock, the last
-//!   collections and checks, and the settings. It only reads, and opens
-//!   the database only as the data directory's owner (root's would leave
-//!   files the server cannot write).
+//!   refuses of them and of every deb mirror's keyring apt reads, the
+//!   deb repositories whose Snapshots line apt ignores, the TLS files,
+//!   the listeners' addresses (free, when the server is stopped), the
+//!   limit of open files, the admin-password file, the kernel's clock,
+//!   the last collections and checks, and the settings. It only reads,
+//!   and opens the database only as the data directory's owner (root's
+//!   would leave files the server cannot write).
 //! - `GET /api/v1/doctor` ([`running`], server admins): the same of the
 //!   running server, and what only it knows: its listeners' errors,
 //!   storages offline since it started or whose mark went since, the
@@ -23,8 +23,9 @@
 //!   whether proxies' and mirrors' upstreams answer (a `HEAD` each,
 //!   [`UPSTREAM_WAIT`] at most; warnings only), password logins through
 //!   a proxy `trusted_proxies` does not list, and failing webhooks.
-//! - the console's Server overview ([`quick`]): the disks, the storages
-//!   offline, the last runs and the clock, read without a request out.
+//! - the console's Server page, its Status tab ([`quick`]), and the
+//!   admins' notices on the overview: the disks, the storages offline,
+//!   the last runs and the clock, read without a request out.
 //!
 //! `pkgpod doctor` adds what its own host finds (the server reached,
 //! TLS, the versions, its token's expiry, the clocks' difference) and,
@@ -698,7 +699,7 @@ fn keys(k: &Keys, now: i64) -> Vec<Item> {
             .public_key(Some(&key.name))
             .ok()
             .and_then(|b| pkgpod_deb::verify::Keyring::from_bytes(&b).ok());
-        for w in ring.map(|r| r.apt_policy(now)).unwrap_or_default() {
+        for w in ring.map(|r| r.apt_policy_own(now)).unwrap_or_default() {
             let fix = if w.resign {
                 format!(
                     "give it new self-signatures in gpg (gpg --quick-set-expire {} 1y, and again with '*' for its subkeys: SHA-256 or better), then {again}",
@@ -737,14 +738,16 @@ fn policy(w: &pkgpod_deb::verify::Weak, now: i64, id: &str, fix: String) -> Item
     }
 }
 
-/// Every mirror's `keyring` (the upstream's keys its syncs check, and
-/// apt on the clients of a mirror that does not sign again) by apt's
-/// signature policy: what it refuses, or will. Read from the database,
-/// the server running or not.
+/// Every deb mirror's `keyring` that apt on the clients reads (the
+/// upstream's keys, of a mirror that does not sign again) by apt's
+/// signature policy: what it refuses, or will. A re-signed mirror's
+/// clients check the server's key instead, and an rpm mirror's no apt.
+/// Read from the database, the server running or not.
 fn keyrings(db: &Db, now: i64) -> Vec<Item> {
     let rows: rusqlite::Result<Vec<(String, String)>> = db.read(|c| {
-        let mut st =
-            c.prepare("SELECT name, settings FROM repos WHERE kind = 'mirror' ORDER BY name")?;
+        let mut st = c.prepare(
+            "SELECT name, settings FROM repos WHERE kind = 'mirror' AND format = 'deb' ORDER BY name",
+        )?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     });
     let rows = match rows {
@@ -762,7 +765,7 @@ fn keyrings(db: &Db, now: i64) -> Vec<Item> {
     for (name, settings) in rows {
         let settings: Value = serde_json::from_str(&settings).unwrap_or_default();
         let text = settings["keyring"].as_str().unwrap_or("").trim();
-        if text.is_empty() {
+        if text.is_empty() || settings["resign"] == Value::Bool(true) {
             continue;
         }
         checked += 1;
@@ -1535,8 +1538,9 @@ pub async fn running(app: &Arc<App>) -> Vec<Item> {
 
 // ---- the console ----
 
-/// The console's quick checks: the disks as last read, the storages
-/// offline, the last runs and the kernel's clock. Blocking (it reads the
+/// The console's quick checks, on the Server page's Status tab and in
+/// the admins' notices: the disks as last read, the storages offline,
+/// the last runs and the kernel's clock. Blocking (it reads the
 /// database), and nothing more.
 pub fn quick(app: &App) -> Vec<Item> {
     let mut out = disks(&app.disk.reading());
@@ -1928,26 +1932,48 @@ mod tests {
         assert_eq!(find(&items, "snapshots", "").level, Level::Ok, "{items:#?}");
     }
 
-    /// A mirror's keyring whose key's self-signature is made with SHA-1
-    /// fails, apt refusing what that key signs since 2026-02-01, with
-    /// the mirror named and the fix, in both doctors; a key as pkgpod
-    /// makes one passes, the server's own too.
+    /// A deb mirror's keyring whose key's self-signature is made with
+    /// SHA-1 fails, apt refusing what that key signs since 2026-02-01,
+    /// with the mirror named and the fix, in both doctors; a key as
+    /// pkgpod makes one passes, the server's own too. The same keyring
+    /// of a re-signed deb mirror, or of an rpm mirror, is none of apt's.
     #[test]
     fn doctor_fails_a_sha1_signed_mirror_keyring() {
         let (_d, app, cfg) = data();
         let good = pkgpod_deb::sign::PgpKey::generate("acme <acme@example.org>").unwrap();
         let fine = String::from_utf8(good.armored_public().unwrap()).unwrap();
         let old = sha1_signed(&good);
-        for (name, keyring) in [("good", fine), ("old", old)] {
+        let rows = [
+            ("good", "deb", fine),
+            ("old", "deb", old.clone()),
+            ("resigned", "deb", old.clone()),
+            ("hello", "rpm", old),
+        ];
+        for (name, format, keyring) in rows {
+            let settings = match format {
+                "deb" => {
+                    json!({"source": "http://127.0.0.1:9/", "dists": ["x"], "keyring": keyring})
+                }
+                _ => json!({"source": "http://127.0.0.1:9/", "keyring": keyring}),
+            };
             let n = pkgpod_engine::NewRepo {
                 name: name.into(),
-                format: "deb".into(),
+                format: format.into(),
                 kind: Kind::Mirror,
                 storage: None,
-                settings: json!({"source": "http://127.0.0.1:9/", "dists": ["x"], "keyring": keyring}),
+                settings,
             };
             app.engine.create_repo(n, "test").unwrap();
         }
+        app.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE repos SET settings = json_set(settings, '$.resign', json('true'))
+                     WHERE name = 'resigned'",
+                    [],
+                )
+            })
+            .unwrap();
         app.keys
             .generate("main", "acme <acme@example.org>", false)
             .unwrap();
