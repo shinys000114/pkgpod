@@ -1096,8 +1096,10 @@ checks a document fetched from a serving listener (`--file`, `-` for
 standard input). Who may read the repository reads its state; to others
 it is not there (404). A mirror's is that of the syncs it keeps as
 versions (`versions=true`; one that has kept none names no current
-version and no label). A group or a proxy keeps no versions, so has no
-state (404); a repository no key signs has none either (409).
+version and no label). A repository that keeps no versions has no
+state (404): a mirror without `versions=true` (one whose `versions`
+was turned off too), a group, a proxy. A repository no key signs has
+none either (409).
 
 ```sh
 pkgpod key public main > ppa.asc            # once, kept

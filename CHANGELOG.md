@@ -337,8 +337,9 @@ for each client, another answered 503), a repository's
 signed state (`/.well-known/pkgpod/state/<repo>`, `GET
 /api/v1/repos/<repo>/state`: the version each label names and the
 current one, under a serial that grows with each change, valid a day,
-signed with its key; none, 404, of a group, a proxy or a mirror that
-does not keep its syncs as versions; `pkgpod verify-state` checks it
+signed with its key, outside the database's writer and once when many
+ask together; none, 404, of a group, a proxy or a mirror that does
+not keep its syncs as versions; `pkgpod verify-state` checks it
 against a key you keep, and with `--serial` refuses an older one),
 rollback
 and promotion as previewed plans, which say which links (files links,
@@ -849,10 +850,12 @@ Operations:
   or a Label; `repo show` and the doctor warn of a dist whose has
   neither), so `apt update --snapshot` reads its syncs with nothing
   set on the client; a re-signed mirror's Release no longer carries
-  the upstream's `Signed-By`, with which apt would refuse the next. A
-  sync is exported as a hosted version is (`pkgpod export
-  mirror@label`): its links as symbolic links, and a re-signed one's
-  Release files and `key.asc` as its snapshot address makes them.
+  the upstream's `Signed-By`, with which apt would refuse the next,
+  nor its `Snapshots:`, which names the upstream's snapshots our key
+  does not sign. A sync is exported as a hosted version is (`pkgpod
+  export mirror@label`): its links as symbolic links, and a re-signed
+  one's Release files and `key.asc` as its snapshot address makes them,
+  under the dist a link in `dists` leads to too.
   `pkgpod diff --packages` compares a deb mirror's syncs by the
   Packages and Sources each holds, of the components a change touched.
 - Jobs: syncs, imports and the server's republishes, one at a time per
@@ -981,8 +984,10 @@ Operations:
 - Republishing on the server's own (a job of kind `republish`): a deb
   repository with `valid_days` in the last day of its validity, and a
   repository whose signing key is no longer the one it was signed with
-  (`key default` naming another, a key replaced, a new RSA or usign
-  key), checked at start, hourly and after a key changes.
+  (`key default` naming another, a key replaced, one imported again
+  under its fingerprint with its expiry extended, a new RSA or usign
+  key), checked at start, hourly and after a key changes. A re-signed
+  mirror's `key.asc` is the key as it is now, at once.
 - The public address of the console (`console_url`) and the GitHub
   action's place (`ci_action`) are server settings, which the install
   script and the console's CI examples name; without `console_url` a

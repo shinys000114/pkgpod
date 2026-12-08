@@ -24,14 +24,16 @@
 //! grows after a dump's import too.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pkgpod_base::Digest;
-use pkgpod_engine::{Kind, RepoInfo, Signer as _, Version};
+use pkgpod_deb::sign::Signer as _;
+use pkgpod_engine::{Kind, RepoInfo, Version};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -84,11 +86,23 @@ fn said(app: &App, r: &RepoInfo) -> Result<Value> {
     Ok(json!({"repo": r.name, "format": r.format, "current": current, "labels": labels}))
 }
 
+/// States are signed one at a time: the requests that find one an hour
+/// old at once sign it once, the others take the one it kept. Signing
+/// (a passphrase's unlock, two signatures during a rotation) is done
+/// outside the database's writer, which every other change waits for.
+static SIGNING: Mutex<()> = Mutex::new(());
+
+/// How many times a state signed is signed again when its row changed
+/// meanwhile (by another process on the same database: none here).
+const SIGN_TRIES: usize = 3;
+
 /// The signed state of `r` now: the one kept while it says the same,
 /// the same keys signed it and it is younger than an hour; else made
 /// and signed anew, under a new serial where what it says changed.
-/// A repository that makes no versions (a group, a proxy, a mirror
-/// without `versions`) has none (404), nor one no key signs (409).
+/// A repository that makes no versions now (a group, a proxy, a mirror
+/// without `versions`, one turned off too) has none (404), nor one no
+/// key signs (409). The keys are read once: those that sign it are
+/// those its row names.
 pub fn document(app: &App, r: &RepoInfo) -> Result<String> {
     let r = &app.engine.repo(&r.name)?;
     if !r.makes_versions() {
@@ -102,34 +116,33 @@ pub fn document(app: &App, r: &RepoInfo) -> Result<String> {
         )));
     }
     let key = Some(r.setting_str("key")).filter(|k| !k.is_empty());
-    let keys = app.keys.fingerprints(key).join(",");
-    if keys.is_empty() {
+    let signers = app.keys.signers(key).unwrap_or_default();
+    if signers.is_empty() {
         return Err(Error::Conflict(format!(
             "no key signs {}, so its state is not signed: make one (pkgpod key generate)",
             r.name
         )));
     }
+    let keys = pkgpod_deb::sign::fingerprints(&signers).join(",");
     let now_says = said(app, r)?;
     let digest = Digest::of(now_says.to_string().as_bytes()).hex();
     let now = pkgpod_base::now();
     let fresh = |k: &Kept| {
         k.said == digest && k.keys == keys && k.issued <= now && now - k.issued < RESIGN_AFTER
     };
-    let read = |v: Option<String>| v.and_then(|v| serde_json::from_str::<Kept>(&v).ok());
-    if let Some(k) = read(crate::auth::keys::get_state(&app.db, &row(&r.name))?)
+    let parse = |v: &str| serde_json::from_str::<Kept>(v).ok();
+    let name = row(&r.name);
+    let kept = crate::auth::keys::get_state(&app.db, &name)?;
+    if let Some(k) = kept.as_deref().and_then(parse)
         && fresh(&k)
     {
         return Ok(k.signed);
     }
-    app.db.write(|tx| -> Result<String> {
-        let last = read(
-            tx.query_row(
-                "SELECT value FROM state WHERE name = ?1",
-                [row(&r.name)],
-                |x| x.get(0),
-            )
-            .ok(),
-        );
+    let _one = SIGNING.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..SIGN_TRIES {
+        // Signed meanwhile, by the request before.
+        let raw = crate::auth::keys::get_state(&app.db, &name)?;
+        let last = raw.as_deref().and_then(parse);
         if let Some(k) = &last
             && fresh(k)
         {
@@ -152,7 +165,10 @@ pub fn document(app: &App, r: &RepoInfo) -> Result<String> {
         });
         let mut text = serde_json::to_string_pretty(&doc).expect("json");
         text.push('\n');
-        let signed = app.keys.clearsign_all(key, text.as_bytes())?;
+        let signed = signers
+            .as_slice()
+            .clearsign(text.as_bytes())
+            .map_err(pkgpod_engine::Error::from)?;
         let k = Kept {
             serial,
             said: digest.clone(),
@@ -161,9 +177,28 @@ pub fn document(app: &App, r: &RepoInfo) -> Result<String> {
             signed: String::from_utf8_lossy(&signed).into_owned(),
         };
         let v = serde_json::to_string(&k).expect("json");
-        crate::auth::keys::set_state_in(tx, &row(&r.name), Some(&v))?;
-        Ok(k.signed)
-    })
+        // Kept only over the row it was made from: a serial is never
+        // taken back.
+        let written = app.db.write(|tx| -> rusqlite::Result<bool> {
+            let now_raw: Option<String> = tx
+                .query_row("SELECT value FROM state WHERE name = ?1", [&name], |x| {
+                    x.get(0)
+                })
+                .optional()?;
+            if now_raw != raw {
+                return Ok(false);
+            }
+            crate::auth::keys::set_state_in(tx, &name, Some(&v))?;
+            Ok(true)
+        })?;
+        if written {
+            return Ok(k.signed);
+        }
+    }
+    Err(Error::Conflict(format!(
+        "the state of {} changed while it was signed: ask again",
+        r.name
+    )))
 }
 
 /// A state document `doc` checked: signed by a key of `keyring` (armored
@@ -367,6 +402,54 @@ mod tests {
             .unwrap();
         let theirs = app.keys.public_key(Some("other")).unwrap();
         assert!(verify(two.as_bytes(), &theirs, "acme", now, None).is_err());
+    }
+
+    /// A state kept an hour asked for by many at once is signed anew
+    /// once: each is answered the one kept, under the serial it had
+    /// (what it says did not change), issued now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stale_state_asked_at_once_is_signed_once() {
+        let (_d, app) = crate::serving::proxy::tests::app();
+        let r = repo(&app, "acme", Kind::Hosted, json!({}));
+        app.keys
+            .generate("main", "pkgpod test <test@example.invalid>", false)
+            .unwrap();
+        let key = app.keys.public_keys(None).unwrap();
+        let now = pkgpod_base::now();
+        let s1 = verify(
+            document(&app, &r).unwrap().as_bytes(),
+            &key,
+            "acme",
+            now,
+            None,
+        )
+        .unwrap()["serial"]
+            .as_i64()
+            .unwrap();
+        let name = row("acme");
+        let raw = crate::auth::keys::get_state(&app.db, &name)
+            .unwrap()
+            .unwrap();
+        let mut k: Kept = serde_json::from_str(&raw).unwrap();
+        k.issued -= RESIGN_AFTER;
+        let aged = serde_json::to_string(&k).unwrap();
+        crate::auth::keys::set_state(&app.db, &name, Some(&aged)).unwrap();
+
+        let all: Vec<String> = std::thread::scope(|s| {
+            let asks: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| document(&app, &r).unwrap()))
+                .collect();
+            asks.into_iter().map(|a| a.join().unwrap()).collect()
+        });
+        assert!(all.iter().all(|d| *d == all[0]), "one signing");
+        let kept = crate::auth::keys::get_state(&app.db, &name)
+            .unwrap()
+            .unwrap();
+        let kept: Kept = serde_json::from_str(&kept).unwrap();
+        assert_eq!(kept.signed, all[0]);
+        assert!(kept.issued > k.issued, "issued anew");
+        let v = verify(all[0].as_bytes(), &key, "acme", now, Some(s1)).unwrap();
+        assert_eq!(v["serial"].as_i64().unwrap(), s1, "{v}");
     }
 
     /// A group keeps no versions, nor does a mirror without `versions`:

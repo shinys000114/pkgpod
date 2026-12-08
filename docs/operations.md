@@ -997,7 +997,11 @@ The server keeps which key each repository was last signed with
 after `key default`, `key generate` or `key import`, it publishes again
 each repository whose key is another now (a job of kind `republish`,
 by `server`, one at a time on each storage): what signed with the default signs with the new default
-at once, and what a replaced key signed, with its new one. A deb
+at once, and what a replaced key signed, with its new one. A key
+imported again under its own fingerprint (its expiry extended, its
+self-signatures made anew) counts as another: the marker is the
+fingerprints and a digest of the public keys, so the `key.asc` beside
+what it signs is the new one too. A deb
 repository with `valid_days` is published again the same way in the
 last day of its validity, so its current Release files never lapse; a
 version at a snapshot address (a label's, a number's, a time's) is

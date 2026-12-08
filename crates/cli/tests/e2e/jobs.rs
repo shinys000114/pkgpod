@@ -742,6 +742,83 @@ fn jobs_d9_key_default_republishes_what_signs_with_the_default() {
     assert_eq!(s.json(&["versions", "own"]).as_array().unwrap().len(), own);
 }
 
+/// A key imported again under its fingerprint (its expiry extended, as
+/// gpg does it) is served at once as a re-signed mirror's `key.asc`, and
+/// what signs with it is published again with the new one.
+#[test]
+fn jobs_d9_keyasc_follows_a_key_imported_again() {
+    if !have("gpg") || !have("dpkg-deb") {
+        return;
+    }
+    let s = Server::start();
+    let home = tempfile::Builder::new().prefix("gpgh").tempdir_in("/tmp");
+    let home = home.unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(home.path(), mode).unwrap();
+    let gpg = |args: &[&str]| {
+        let o = Command::new("gpg")
+            .arg("--homedir")
+            .arg(home.path())
+            .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let uid = "acme <acme@example.invalid>";
+    gpg(&["--quick-gen-key", uid, "default", "default", "1y"]);
+    let secret = s.dir.path().join("secret.asc");
+    std::fs::write(&secret, gpg(&["--armor", "--export-secret-keys"])).unwrap();
+    let secret = secret.to_str().unwrap();
+    s.cli(&["key", "import", "main", secret]).unwrap();
+    public_deb(&s, "ppa", "name=noble components=main");
+    upload_deb(&s, "ppa", "hello", "1.0", "all", "-s dists=noble");
+    let served = |r: &str| get(&s.url(&format!("/{r}/key.asc")), None).1;
+    let old = served("ppa");
+    s.add_repo_with(
+        &format!(
+            "mir deb mirror source={} dists=noble visibility=public resign=true key=main",
+            s.url("/ppa/")
+        ),
+        &[&format!("keyring={old}")],
+    );
+    let out = s.pkgpod("sync mir --wait");
+    assert!(out.contains("ok:"), "{out}");
+    assert_eq!(served("mir").trim(), old.trim());
+    // Published by hand: the key it was signed with is known.
+    s.pkgpod("repo republish ppa");
+    let versions = || s.json(&["versions", "ppa"]).as_array().unwrap().len();
+    let (n, seqs) = (republishes(&s, "ppa").len(), versions());
+
+    // Its expiry extended: the same fingerprint, another public key.
+    let fpr = gpg(&["--with-colons", "--list-secret-keys"])
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("fpr:")
+                .map(|f| f.trim_matches(':').to_string())
+        })
+        .unwrap();
+    gpg(&["--quick-set-expire", &fpr, "2y"]);
+    std::fs::write(secret, gpg(&["--armor", "--export-secret-keys"])).unwrap();
+    let _ = Command::new("gpgconf")
+        .arg("--homedir")
+        .arg(home.path())
+        .args(["--kill", "all"])
+        .status();
+    s.cli(&["key", "import", "main", secret, "--replace"])
+        .unwrap();
+    let new = s.cli(&["key", "public", "main"]).unwrap();
+    assert_ne!(new.trim(), old.trim());
+    assert_eq!(served("mir").trim(), new.trim(), "at once");
+    let jobs = republished(&s, "ppa", n + 1);
+    assert_eq!(jobs[0]["state"], "ok", "{jobs:?}");
+    let log = s.pkgpod(&format!("job {}", jobs[0]["id"]));
+    assert!(log.contains("its signing key changed"), "{log}");
+    assert_eq!(served("ppa").trim(), new.trim());
+    assert_eq!(versions(), seqs + 1);
+}
+
 /// The server's RSA key (apk) and usign key (ipk) made anew, the old
 /// files moved aside as the docs say: as it starts, the server publishes
 /// every apk and ipk repository again, signed with the new keys, whose

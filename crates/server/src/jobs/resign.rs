@@ -59,13 +59,14 @@ struct Kept {
     uses: u64,
 }
 
-/// Signatures and public keys made so far, kept by what each was made
-/// for and the keys that made it, and the repositories whose failure to
-/// sign was logged.
+/// Signatures made so far, kept by what each was made for and the keys
+/// that made it, and the repositories whose failure to sign was logged.
+/// The public keys are not kept: a key imported again under its
+/// fingerprint (its expiry extended, new self-signatures) is served as
+/// it is now.
 #[derive(Default)]
 pub struct Resigner {
     signed: Mutex<Kept>,
-    public: Mutex<HashMap<String, Arc<Vec<u8>>>>,
     warned: Mutex<HashSet<String>>,
 }
 
@@ -148,6 +149,7 @@ impl Resigner {
             let ours = Ours {
                 valid_until: true,
                 signed_by: &named(&signers),
+                upstream: true,
                 snapshots,
             };
             signed_by(&signers, restamped(&text, &ours))
@@ -256,6 +258,7 @@ impl Resigner {
             let ours = Ours {
                 valid_until: false,
                 signed_by: &named(&signers),
+                upstream: true,
                 snapshots,
             };
             signed_by(&signers, restamped(&text, &ours))
@@ -263,17 +266,11 @@ impl Resigner {
         Ok(Some(s))
     }
 
-    /// The armored public keys clients trust.
-    pub fn public_key(&self, keys: &Keys, key: Option<&str>) -> Result<Arc<Vec<u8>>> {
-        let (signers, fpr) = signers_now(keys, key)?;
-        if let Some(p) = held(&self.public).get(&fpr) {
-            return Ok(p.clone());
-        }
-        let p = pkgpod_deb::sign::armored_public_keys(&signers)
-            .map_err(|e| Error::Engine(pkgpod_engine::Error::from(e)))?;
-        let p = Arc::new(p);
-        held(&self.public).insert(fpr, p.clone());
-        Ok(p)
+    /// The armored public keys clients trust, as the keys are now.
+    pub fn public_key(&self, keys: &Keys, key: Option<&str>) -> Result<Vec<u8>> {
+        let signers = keys.signers(key)?;
+        pkgpod_deb::sign::armored_public_keys(&signers)
+            .map_err(|e| Error::Engine(pkgpod_engine::Error::from(e)))
     }
 }
 
@@ -321,6 +318,7 @@ pub fn snapshot_release(text: &[u8], signed_by: &[String]) -> Vec<u8> {
     let ours = Ours {
         valid_until: false,
         signed_by,
+        upstream: false,
         snapshots: None,
     };
     restamped(text, &ours)
@@ -334,9 +332,13 @@ struct Ours<'a> {
     /// The keys `Signed-By` names: those that sign during a rotation,
     /// none otherwise ([`named`]).
     signed_by: &'a [String],
+    /// The text is an upstream's (a re-signed mirror's): its own
+    /// `Snapshots:` goes, ours or none in its place, as it names the
+    /// upstream's snapshots, whose Release files our key does not sign.
+    /// A hosted version's own stays where `snapshots` is none.
+    upstream: bool,
     /// The `Snapshots:` field in place of the one it has (some: a
-    /// mirror's, [`pkgpod_deb::format::mirror_snapshots`]); none: the
-    /// one it has stays.
+    /// mirror's, [`pkgpod_deb::format::mirror_snapshots`]).
     snapshots: Option<&'a str>,
 }
 
@@ -346,8 +348,8 @@ struct Ours<'a> {
 /// published now has them (before `Architectures`, else before the
 /// first table of hashes, else last), the former only where the text
 /// has an Origin or a Label, which apt reads it with (its own then left
-/// out); the rest as it is, byte for byte. A field left out goes with
-/// its continuation lines.
+/// out, as an upstream's always is); the rest as it is, byte for byte.
+/// A field left out goes with its continuation lines.
 fn restamped(text: &[u8], ours: &Ours) -> Vec<u8> {
     let field = |l: &[u8], name: &str| {
         l.len() > name.len()
@@ -361,7 +363,7 @@ fn restamped(text: &[u8], ours: &Ours) -> Vec<u8> {
     if !ours.valid_until {
         gone.push("Valid-Until");
     }
-    if snapshots.is_some() {
+    if snapshots.is_some() || ours.upstream {
         gone.push("Snapshots");
     }
     let mut add = String::new();
@@ -509,7 +511,9 @@ mod tests {
     /// Origin or a Label; the upstream's Signed-By (and its folded
     /// lines) goes, the current address keeps Valid-Until, a snapshot
     /// address does not. Without an Origin or a Label, or without a
-    /// line of ours, its own Snapshots stays.
+    /// line of ours (a mirror that keeps no syncs), the upstream's
+    /// Snapshots goes all the same: our key does not sign what it names.
+    /// A hosted version's own stays.
     #[test]
     fn snapshot_line_of_a_resigned_mirror_release() {
         let text = "Origin: Debian\nSuite: stable\nValid-Until: Fri, 11 Dec 2026 00:00:00 UTC\n\
@@ -521,6 +525,7 @@ mod tests {
             let o = Ours {
                 valid_until,
                 signed_by,
+                upstream: true,
                 snapshots,
             };
             String::from_utf8(restamped(text.as_bytes(), &o)).unwrap()
@@ -540,25 +545,26 @@ mod tests {
             .replace("Valid-Until: Fri, 11 Dec 2026 00:00:00 UTC\n", "")
             .replace("Architectures:", "Signed-By: CCCC,DDDD\nArchitectures:");
         assert_eq!(snap, want);
-        // No line of ours: the upstream's own stays.
-        let kept = ours(true, &[], None);
-        assert!(
-            kept.contains("Snapshots: https://snapshot.example.org/"),
-            "{kept}"
-        );
-        assert!(!kept.contains("BBBB"), "{kept}");
+        // No line of ours: the upstream's goes too.
+        let none = ours(true, &[], None);
+        assert_eq!(none, tree.replace(&format!("Snapshots: {at}\n"), ""));
+        assert!(!none.contains("BBBB"), "{none}");
         // Neither an Origin nor a Label: apt would not read ours.
         let bare = text.replace("Origin: Debian\n", "");
         let o = Ours {
             valid_until: true,
             signed_by: &[],
+            upstream: true,
             snapshots: Some(at),
         };
         let got = String::from_utf8(restamped(bare.as_bytes(), &o)).unwrap();
-        assert!(!got.contains(at), "{got}");
+        assert!(!got.contains("Snapshots:"), "{got}");
+        // A hosted version's own stays.
+        let hosted = snapshot_release(text.as_bytes(), &[]);
+        let hosted = String::from_utf8(hosted).unwrap();
         assert!(
-            got.contains("Snapshots: https://snapshot.example.org/"),
-            "{got}"
+            hosted.contains("Snapshots: https://snapshot.example.org/"),
+            "{hosted}"
         );
         let labelled = format!("Label: Debian\n{bare}");
         let got = String::from_utf8(restamped(labelled.as_bytes(), &o)).unwrap();

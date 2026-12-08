@@ -7,6 +7,7 @@
 //! mirror's versions' so too; and the by-hash names of earlier
 //! indexes.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -74,23 +75,51 @@ impl crate::registry::TreeHooks for Hooks {
     }
 }
 
-/// Whether `rel` is a Release file of a dist re-signed mirror `repo`
-/// follows (`dists/<dist>/`, where a dist may have a slash), not a
-/// component's, nor one under a dot-name.
-fn followed_release(repo: &RepoInfo, rel: &[String]) -> bool {
-    let Some(name) = rel.last() else {
-        return false;
-    };
+/// Whether `rel` is a Release file of a dist (`dists/<dist>/`, where a
+/// dist may have a slash) or of a component, none under a dot-name: what
+/// [`followed_release`] looks at.
+fn dist_release(rel: &[String]) -> bool {
     rel.len() >= 3
         && rel[0] == "dists"
-        && crate::jobs::resign::replaced(name)
+        && rel.last().is_some_and(|n| crate::jobs::resign::replaced(n))
         && !rel.iter().any(|s| s.starts_with('.'))
-        && {
-            let dist = rel[1..rel.len() - 1].join("/");
-            repo.settings["dists"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|d| d.as_str() == Some(dist.as_str())))
-        }
+}
+
+/// Whether `rel` is a Release file of a dist re-signed mirror `repo`
+/// follows, not a component's ([`dist_release`]): of a dist its `dists`
+/// names, or of the directory one of those is a link to (`real`: where
+/// `dists/<dist>` comes to, its links followed, as a path of the tree),
+/// as a link dist (`stable`) is exported, and may be asked for, by its
+/// codename's path. `real` is asked only where no name is the dist's.
+fn followed_release(
+    repo: &RepoInfo,
+    rel: &[String],
+    real: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if !dist_release(rel) {
+        return false;
+    }
+    let dist = rel[1..rel.len() - 1].join("/");
+    let named: Vec<&str> = repo.settings["dists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str())
+        .collect();
+    if named.contains(&dist.as_str()) {
+        return true;
+    }
+    let at = format!("dists/{dist}");
+    named.iter().any(|d| real(d).is_some_and(|r| r == at))
+}
+
+/// Where `dists/<dist>` of the tree in `tree` comes to, its links
+/// followed, as a path of the tree; none where it is not in it.
+fn tree_real(tree: &Path, dist: &str) -> Option<String> {
+    let root = std::fs::canonicalize(tree).ok()?;
+    let at = std::fs::canonicalize(tree.join("dists").join(dist)).ok()?;
+    let rel = at.strip_prefix(&root).ok()?;
+    rel.to_str().map(String::from)
 }
 
 /// The files a re-signed mirror serves at a snapshot address of one of
@@ -111,7 +140,7 @@ async fn mirror_snapshot(
 ) -> Option<Response> {
     let name = rel.last()?.clone();
     let is_key = rel.len() == 1 && name == "key.asc";
-    if !is_key && !followed_release(repo, rel) {
+    if !is_key && !dist_release(rel) {
         return None;
     }
     let key = Some(repo.setting_str("key").to_string()).filter(|k| !k.is_empty());
@@ -120,10 +149,21 @@ async fn mirror_snapshot(
     let what = format!("{} version {} {dir}", repo.name, version.seq);
     let snapshots = pkgpod_deb::format::mirror_snapshots(&repo.settings);
     let (app2, repo2, root) = (app.clone(), repo.clone(), version.served());
-    let body = tokio::task::spawn_blocking(move || -> crate::Result<Option<Vec<u8>>> {
+    let rel2 = rel.to_vec();
+    // None: not one it makes (from the version); Some(None): not there.
+    type Made = Option<Option<Vec<u8>>>;
+    let body = tokio::task::spawn_blocking(move || -> crate::Result<Made> {
         if is_key {
             let k = app2.resigner.public_key(&app2.keys, key.as_deref())?;
-            return Ok(Some(k.to_vec()));
+            return Ok(Some(Some(k)));
+        }
+        let objects = app2.engine.objects();
+        let real = |d: &str| match objects.follow(&root, &format!("dists/{d}")) {
+            Ok(Some((at, Entry::Dir { .. }))) => Some(at),
+            _ => None,
+        };
+        if !followed_release(&repo2, &rel2, real) {
+            return Ok(None);
         }
         // Its links followed: a dist may be one (stable, of a codename).
         let read = |file: &str| -> crate::Result<Option<Vec<u8>>> {
@@ -144,16 +184,17 @@ async fn mirror_snapshot(
             &what,
             snapshots.as_deref(),
         )?;
-        Ok(signed.map(|s| match name.as_str() {
+        Ok(Some(signed.map(|s| match name.as_str() {
             "InRelease" => s.inrelease.clone(),
             "Release.gpg" => s.gpg.clone(),
             _ => s.release.clone(),
-        }))
+        })))
     })
     .await;
     let body = match signed(app, repo, body) {
-        Ok(Ok(Some(b))) => b,
-        Ok(Ok(None)) => return Some(status(StatusCode::NOT_FOUND)),
+        Ok(Ok(Some(Some(b)))) => b,
+        Ok(Ok(Some(None))) => return Some(status(StatusCode::NOT_FOUND)),
+        Ok(Ok(None)) => return None,
         Ok(Err(e)) => {
             if app.resigner.warn_once(&repo.name) {
                 tracing::warn!("{}: re-signing a version: {e}{ONCE}", repo.name);
@@ -256,41 +297,44 @@ async fn resigned(
     let keyring = repo.setting_str("keyring").to_string();
     let is_key = rel.len() == 1 && name == "key.asc";
     // Only the Release files of the dists followed.
-    let in_dist = followed_release(repo, rel);
-    if !is_key && !in_dist {
+    if !is_key && !dist_release(rel) {
         return None;
     }
     let tree = repo.tree_dir();
     let dir = tree.join(rel[..rel.len() - 1].join("/"));
     let snapshots = pkgpod_deb::format::mirror_snapshots(&repo.settings);
-    let app2 = app.clone();
-    let body = tokio::task::spawn_blocking(move || -> crate::Result<Option<Vec<u8>>> {
+    let (app2, repo2, rel2) = (app.clone(), repo.clone(), rel.to_vec());
+    // None: not one it makes (from the tree); Some(None): not there.
+    type Made = Option<Option<Vec<u8>>>;
+    let body = tokio::task::spawn_blocking(move || -> crate::Result<Made> {
         if is_key {
-            return Ok(Some(
-                app2.resigner
-                    .public_key(&app2.keys, key.as_deref())?
-                    .to_vec(),
-            ));
+            let k = app2.resigner.public_key(&app2.keys, key.as_deref())?;
+            return Ok(Some(Some(k)));
         }
-        Ok(app2
-            .resigner
-            .dist(
-                &app2.keys,
-                key.as_deref(),
-                &keyring,
-                &dir,
-                snapshots.as_deref(),
-            )?
-            .map(|s| match name.as_str() {
-                "InRelease" => s.inrelease.clone(),
-                "Release.gpg" => s.gpg.clone(),
-                _ => s.release.clone(),
-            }))
+        if !followed_release(&repo2, &rel2, |d| tree_real(&tree, d)) {
+            return Ok(None);
+        }
+        Ok(Some(
+            app2.resigner
+                .dist(
+                    &app2.keys,
+                    key.as_deref(),
+                    &keyring,
+                    &dir,
+                    snapshots.as_deref(),
+                )?
+                .map(|s| match name.as_str() {
+                    "InRelease" => s.inrelease.clone(),
+                    "Release.gpg" => s.gpg.clone(),
+                    _ => s.release.clone(),
+                }),
+        ))
     })
     .await;
     let body = match signed(app, repo, body) {
-        Ok(Ok(Some(b))) => b,
-        Ok(Ok(None)) => return Some(status(StatusCode::NOT_FOUND)),
+        Ok(Ok(Some(Some(b)))) => b,
+        Ok(Ok(Some(None))) => return Some(status(StatusCode::NOT_FOUND)),
+        Ok(Ok(None)) => return None,
         Ok(Err(e)) => {
             if app.resigner.warn_once(&repo.name) {
                 tracing::warn!("{}: re-signing: {e}{ONCE}", repo.name);
@@ -353,4 +397,59 @@ fn answer(
         return pkgpod_proto::reply::not_modified(r).map(Body::new);
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rel(p: &str) -> Vec<String> {
+        p.split('/').map(String::from).collect()
+    }
+
+    /// A re-signed mirror's dist named by a link (`stable`) is re-signed
+    /// at its codename's path too, as an export walks the tree by it and
+    /// a client may ask by it; a dist not followed, a component's
+    /// Release, a dot-name's or another file are not.
+    #[test]
+    fn export_resigns_the_codename_a_link_dist_names() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().join("trees").join("mir");
+        std::fs::create_dir_all(tree.join("dists/bookworm/main")).unwrap();
+        std::fs::create_dir_all(tree.join("dists/trixie")).unwrap();
+        std::os::unix::fs::symlink("bookworm", tree.join("dists/stable")).unwrap();
+        let repo = RepoInfo {
+            id: 1,
+            name: "mir".into(),
+            format: "deb".into(),
+            kind: Kind::Mirror,
+            storage: "main".into(),
+            storage_path: d.path().to_path_buf(),
+            settings: serde_json::json!({"dists": ["stable"]}),
+            current: None,
+            created: 0,
+        };
+        let real = |dist: &str| tree_real(&tree, dist);
+        let followed = |p: &str| followed_release(&repo, &rel(p), real);
+        for p in [
+            "dists/stable/InRelease",
+            "dists/bookworm/InRelease",
+            "dists/bookworm/Release",
+            "dists/bookworm/Release.gpg",
+        ] {
+            assert!(followed(p), "{p}");
+        }
+        for p in [
+            "dists/trixie/InRelease",
+            "dists/bookworm/main/Release",
+            "dists/.x/InRelease",
+            "dists/bookworm/Contents-amd64.gz",
+            "key.asc",
+        ] {
+            assert!(!followed(p), "{p}");
+        }
+        assert_eq!(real("stable").as_deref(), Some("dists/bookworm"));
+        assert_eq!(real("bookworm").as_deref(), Some("dists/bookworm"));
+        assert_eq!(real("nope"), None);
+    }
 }

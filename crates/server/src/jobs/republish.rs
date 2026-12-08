@@ -10,7 +10,11 @@
 //! written as its republish ends; one with none is published again
 //! once, as one may have been published since the last check with a
 //! key that has changed since. A republish of what is published already
-//! makes no version (unless it lapses).
+//! makes no version (unless it lapses). An OpenPGP key's marker is the
+//! digest of the public keys as served (`key.asc`), not their
+//! fingerprints alone: a key imported again under its fingerprint (its
+//! expiry extended, its self-signatures made anew, as the doctor's fix
+//! of a weak one says) is published again too.
 //!
 //! The check runs as the server starts, every hour after, and after a
 //! key changes ([`soon`]). It first ends the rotations of signing keys
@@ -31,8 +35,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use pkgpod_base::now;
-use pkgpod_engine::{RepoInfo, Signer};
+use pkgpod_base::{Digest, now};
+use pkgpod_engine::RepoInfo;
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
@@ -62,9 +66,10 @@ pub(crate) fn lapses(created: i64, days: i64, now: i64) -> bool {
 
 /// What tells apart the key repository `r` signs with now: the OpenPGP
 /// keys' fingerprints (its `key` setting's, or the default's, and during
-/// its rotation the next key's too), the RSA key's name (apk), the usign
-/// key's number (ipk). None when it signs nothing, or its key cannot be
-/// read (its publish says why).
+/// its rotation the next key's too) and the digest of their public keys
+/// as `key.asc` serves them, the RSA key's name (apk), the usign key's
+/// number (ipk). None when it signs nothing, or its key cannot be read
+/// (its publish says why).
 pub(crate) fn key_now(app: &App, r: &RepoInfo) -> Option<String> {
     if !r.kind.versioned() {
         return None;
@@ -82,8 +87,11 @@ pub(crate) fn key_now(app: &App, r: &RepoInfo) -> Option<String> {
                 return None;
             }
             let key = Some(key.trim()).filter(|k| !k.is_empty());
-            let f = app.keys.fingerprints(key);
-            (!f.is_empty()).then(|| format!("openpgp {}", f.join(",")))
+            // One reading: the fingerprints of the keys armored.
+            let signers = app.keys.signers(key).ok().filter(|s| !s.is_empty())?;
+            let public = pkgpod_deb::sign::armored_public_keys(&signers).ok()?;
+            let f = pkgpod_deb::sign::fingerprints(&signers).join(",");
+            Some(format!("openpgp {f} {}", Digest::of(&public).hex()))
         }
     }
 }
@@ -331,6 +339,7 @@ pub fn worker(app: Arc<App>) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pkgpod_engine::Signer as _;
 
     fn app() -> (tempfile::TempDir, Arc<App>) {
         let d = tempfile::tempdir().unwrap();

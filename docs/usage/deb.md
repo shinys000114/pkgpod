@@ -713,7 +713,13 @@ serves them again, and a change of key is followed without a sync.
 The Release text served is the upstream's but for its `Signed-By`,
 which names the upstream's keys (apt would then refuse the next
 Release, signed by ours): it goes, and names our keys during a
-rotation of ours, as a hosted repository's does.
+rotation of ours, as a hosted repository's does. Its `Snapshots:`
+goes too, as it names the upstream's snapshot service, whose Release
+files our key does not sign; ours is put in its place where the mirror
+names its own (below). A dist named in `dists` that is a link (`stable`
+to `bookworm`, say) is re-signed under the name it leads to as well,
+in an export too. `key.asc` is the key as it is now: one imported
+again under its fingerprint (its expiry extended) is served at once.
 
 ```sh
 pkgpod repo set debian resign=true key=main
