@@ -2135,7 +2135,7 @@ impl Engine {
     /// Puts `picked`, entries of repository `src`'s tree at their paths,
     /// into `e`, a change of repository `to` (as its format allows a
     /// copy: [`Format::check_copy`]), their bytes into `to`'s storage
-    /// where it is another.
+    /// where it is another, with their side files.
     pub fn copy_entries(
         &self,
         e: &mut Edit,
@@ -2156,14 +2156,17 @@ impl Engine {
                 let mut need = vec![*sha256];
                 need.extend(f.references(entry, &src_store));
                 for d in need {
-                    if dst_store.keep(&d)
-                        || src_store.root() == dst_store.root()
-                        || !src_store.has(&d)
-                        || src_store.damaged(&d)
-                    {
+                    let kept = dst_store.keep(&d);
+                    if src_store.root() == dst_store.root() {
                         continue;
                     }
-                    dst_store.put_copy(&src_store.path(&d), &d)?;
+                    if !kept {
+                        if !src_store.has(&d) || src_store.damaged(&d) {
+                            continue;
+                        }
+                        dst_store.put_copy(&src_store.path(&d), &d)?;
+                    }
+                    copy_sides(&src_store, &dst_store, &d)?;
                 }
             }
             e.put(p, entry.clone())?;
@@ -2929,6 +2932,30 @@ fn checks_row(tx: &rusqlite::Transaction, body: &str) -> rusqlite::Result<i64> {
 
 fn made_in(r: &RepoInfo) -> (i64, i64, String) {
     (r.id, r.created, r.format.clone())
+}
+
+/// Copies blob `d`'s side files (what was read of it once: a Debian
+/// package's files) from store `src` to store `dst`, which has the blob,
+/// where `dst` has none of them (or an empty one, which a crash may
+/// leave): its format then need not read the blob again. One that
+/// cannot be read, or is empty, is left behind.
+fn copy_sides(
+    src: &pkgpod_base::store::Store,
+    dst: &pkgpod_base::store::Store,
+    d: &Digest,
+) -> Result<()> {
+    for ext in pkgpod_base::store::SIDES {
+        let there = std::fs::metadata(dst.side_path(d, ext)).is_ok_and(|m| m.len() > 0);
+        if there {
+            continue;
+        }
+        if let Some(data) = src.read_side(d, ext).ok().flatten()
+            && !data.is_empty()
+        {
+            dst.put_side(d, ext, &data)?;
+        }
+    }
+    Ok(())
 }
 
 /// A write refused: repository `name`, as its caller found it, is

@@ -1144,6 +1144,58 @@ fn scrub_promotion_replaces_a_copy_marked_damaged() {
     assert_eq!(main.list().unwrap().len(), blobs);
 }
 
+/// A blob copied to another storage (a promotion, a hotfix from another
+/// repository) takes its side files along (a deb package's list of
+/// files, for its dist's Contents), also where that storage had the
+/// blob without them; an empty one (a crash's) is none, not copied, and
+/// one there already is kept.
+#[test]
+fn contents_side_files_go_with_blobs_copied_to_another_storage() {
+    let (d, e) = engine();
+    e.set_storage("hdd", &d.path().join("hdd"), false).unwrap();
+    hosted(&e, "testing");
+    hosted_on(&e, "stable", "hdd");
+    let (main, hdd) = (
+        e.repo("testing").unwrap().store(),
+        e.repo("stable").unwrap().store(),
+    );
+    let mut paths = Vec::new();
+    for (name, side) in [
+        ("hello", &b"usr/share/hello/marker\n"[..]),
+        ("acme", b"usr/share/acme/marker\n"),
+        ("world", b""),
+        ("tool", b"usr/share/tool/marker\n"),
+    ] {
+        let path = format!("x/{name}_1");
+        upload(&e, "testing", &path, &format!("{name} 1.0.0"));
+        let sha = Digest::of(format!("{name} 1.0.0").as_bytes());
+        main.put_side(&sha, "files", side).unwrap();
+        paths.push(path);
+    }
+    let sha = |name: &str| Digest::of(format!("{name} 1.0.0").as_bytes());
+    // acme on hdd already, without its list; tool with one of its own.
+    hdd.put_bytes(b"acme 1.0.0").unwrap();
+    hdd.put_bytes(b"tool 1.0.0").unwrap();
+    hdd.put_side(&sha("tool"), "files", b"usr/share/tool/other\n")
+        .unwrap();
+    let p = e
+        .plan_promote("testing", None, &paths, "stable", "test")
+        .unwrap();
+    e.apply(&p, "test").unwrap();
+    let side =
+        |s: &pkgpod_base::store::Store, name: &str| s.read_side(&sha(name), "files").unwrap();
+    for name in ["hello", "acme"] {
+        assert!(hdd.has(&sha(name)), "{name}");
+        assert_eq!(side(&hdd, name), side(&main, name), "{name}");
+    }
+    assert!(hdd.has(&sha("world")));
+    assert_eq!(side(&hdd, "world"), None);
+    assert_eq!(
+        side(&hdd, "tool").as_deref(),
+        Some(&b"usr/share/tool/other\n"[..])
+    );
+}
+
 /// A storage's mark: a new data directory's `main` and a storage set
 /// on an empty directory are marked with their ids; a directory with
 /// other files and no mark of the storage's is refused, one its files

@@ -322,14 +322,18 @@ Hosted repositories take no installer packages (udebs), so there are
 no `Contents-udeb-<arch>` files.
 
 Packages uploaded before pkgpod read their files have no list until
-their dist is published again. The first version a pkgpod with
-Contents makes of a repository publishes every dist anew (its next
-change, or `pkgpod repo republish <repo>`), and reads each such
-package of them once: that publish takes as long as reading them.
-`pkgpod admin import` publishes the dists it takes in so too. A stored
-file found then not to be its sha256 is marked damaged, as a check
-marks it, and gets no list until a good copy replaces it
-([Scrub](../operations.md#scrub)) and its dist is published again.
+they are read once: before the next upload to their repository takes
+its locks, every package of its current version without a list is
+read, whatever dist the upload goes to, so its publish only reads what
+is kept and other changes of the repository are not held up meanwhile.
+A version made otherwise (a plan applied: an operation, a removal, a
+promotion; `pkgpod repo republish <repo>`; `pkgpod admin import`)
+reads those of the dists it publishes as it publishes them. A
+promotion or a hotfix that copies a package to another storage copies
+its list with it. A stored file found not to
+be its sha256 is marked damaged, as a check marks it, and gets no
+list until a good copy replaces it ([Scrub](../operations.md#scrub))
+and its dist is published again.
 
 **Which package has a file**: `pkgpod contents <path>` (`GET
 /api/v1/contents?path=`) looks through the deb repositories you may

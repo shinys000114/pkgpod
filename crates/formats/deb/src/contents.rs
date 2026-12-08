@@ -6,8 +6,11 @@
 //! uploaded ([`crate::deb::read_deb_listed`]) and kept beside its blob
 //! in the store, its side file [`SIDE`] ([`keep`]); not in the tree's
 //! entry, which every version and plan carries (a kernel's headers are
-//! tens of thousands of paths). A package taken in before has none
-//! until a version that publishes its dist again reads it ([`ensure`]).
+//! tens of thousands of paths). A package without one (taken in before,
+//! or its list lost) has it read before the next change of its
+//! repository takes the locks ([`ready`]); a version published by
+//! another way (a plan applied, a republish) reads it as it publishes
+//! its dist ([`ensure`]).
 //!
 //! Each dist publishes `<component>/Contents-<arch>.gz` from them
 //! ([`contents_text`]), as Debian's archive does and apt-file reads: a
@@ -19,14 +22,15 @@
 //! mirror, from the Contents files its dists' Release files list (the
 //! packages' versions from its Packages indexes).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use pkgpod_base::Digest;
 use pkgpod_base::store::Store;
-use pkgpod_engine::{Engine, RepoInfo, Result};
+use pkgpod_engine::{Engine, Kind, RepoInfo, Result};
 use serde::Serialize;
 
 use crate::bounded::Line;
@@ -129,11 +133,12 @@ pub(crate) fn side_len(store: &Store, sha: &Digest) -> Option<u64> {
 }
 
 /// Makes sure package blob `sha` has its files kept: read from the
-/// package in the store where none were ([`side_len`]). Nothing is kept
-/// of a blob the store does not have, has marked damaged, or cannot read
-/// now (an error of the disk: read again next time); one whose bytes,
-/// read through, are not of its sha256 is marked damaged instead (as a
-/// check marks it), so that the copy that replaces it is read.
+/// package in the store where none were (or only an empty side file,
+/// which a crash may leave of one being written). Nothing is kept of a
+/// blob the store does not have, has marked damaged, or cannot read now
+/// (an error of the disk: read again next time); one whose bytes, read
+/// through, are not of its sha256 is marked damaged instead (as a check
+/// marks it), so that the copy that replaces it is read.
 pub fn ensure(store: &Store, sha: &Digest) -> Result<()> {
     if side_len(store, sha).is_some() || store.damaged(sha) {
         return Ok(());
@@ -162,6 +167,42 @@ pub fn ensure(store: &Store, sha: &Digest) -> Result<()> {
         return Ok(());
     }
     keep(store, sha, &listing)
+}
+
+/// Held while a package is read for [`ready`]: one at a time, so that
+/// changes made at once (parallel uploads) do not each read the same
+/// packages.
+static READING: Mutex<()> = Mutex::new(());
+
+/// Reads the files of every package of hosted repository `repo`'s
+/// current version that has none kept ([`ensure`]), before a change of
+/// it takes the repository's lock and the collection's
+/// ([`pkgpod_engine::Format::ready_check`]): the version the change
+/// makes publishes its dists from what is kept, never reading a package
+/// whole under those locks. A package is looked at again once its turn
+/// comes, so that one a change made meanwhile read is not read twice.
+/// What cannot be read now is left to the publish.
+pub fn ready(engine: &Engine, repo: &RepoInfo) {
+    if repo.kind != Kind::Hosted {
+        return;
+    }
+    let Ok(Some(v)) = engine.current(repo) else {
+        return;
+    };
+    let Ok(leaves) = engine.objects().walk(&v.root, "dists") else {
+        return;
+    };
+    let store = repo.store();
+    let unlisted: BTreeSet<Digest> = leaves
+        .iter()
+        .filter(|(p, _)| crate::format::split_pkg_path(p).is_some())
+        .filter_map(|(_, e)| crate::format::pkg_meta(e).map(|(sha, _, _)| sha))
+        .filter(|sha| side_len(&store, sha).is_none())
+        .collect();
+    for sha in unlisted {
+        let _one = READING.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = ensure(&store, &sha);
+    }
 }
 
 /// Whether reading a package failed on the disk under it (an error of

@@ -176,9 +176,11 @@ Formats:
   searches at once and two for one client, every caller who has not
   logged in being one (another is answered 503 with `Retry-After`), a
   mirror's Contents line past 64 KiB passed over. Packages uploaded
-  before have no list until their dist is published again: the first
-  publish after the upgrade reads each of them once (a stored file not
-  of its sha256 is marked damaged, not listed). A data.tar is listed
+  before have no list until they are read once: before the next upload
+  to their repository takes its locks, whatever dist it goes to (a
+  republish or a plan applied reads them as it publishes their dist; a
+  stored file not of its sha256 is marked damaged, not listed); a copy
+  to another storage takes the list along. A data.tar is listed
   up to 8 GiB inflated, an xz one within 128 MiB of memory; a dist's
   Contents files are built again only where their packages changed.
 - **Files**: trees uploaded by path, each file with the modification

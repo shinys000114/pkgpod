@@ -1041,8 +1041,8 @@ fn deps_added_by_name_and_deps_from_read_whole() {
 /// Each component publishes Contents-<arch>.gz of its packages' files
 /// (architecture-independent ones in every architecture's, as in the
 /// Packages indexes), listed in the Release; a package whose files were
-/// not kept (taken in before pkgpod read them) has them read when its
-/// dist is published again.
+/// not kept (taken in before pkgpod read them) has them read before the
+/// next change of its repository takes the locks.
 #[test]
 fn contents_of_a_dist_by_architecture_and_of_packages_kept_before() {
     let Some(f) = fx() else { return };
@@ -1081,7 +1081,7 @@ fn contents_of_a_dist_by_architecture_and_of_packages_kept_before() {
     assert!(rel.contains(" main/Contents-amd64.gz\n"), "{rel}");
 
     // hello's list gone, as for a package taken in before: read again
-    // when its dist is published next.
+    // before the next change.
     let r = f.e.repo("ppa").unwrap();
     let sha = r.store().put_file(&hello).unwrap().0;
     let side = r.store().side_path(&sha, pkgpod_deb::contents::SIDE);
@@ -1158,8 +1158,8 @@ fn contents_are_built_again_only_where_their_packages_changed() {
 }
 
 /// A list cut short (empty, or not whole, as a crash may leave one) is
-/// read from the package again: an empty one as the dist is published,
-/// one that cannot be read as its Contents is built.
+/// read from the package again: an empty one before the next change
+/// takes the locks, one that cannot be read as its Contents is built.
 #[test]
 fn contents_lists_cut_short_are_read_again() {
     let Some(f) = fx() else { return };
@@ -1185,4 +1185,28 @@ fn contents_lists_cut_short_are_read_again() {
             "{lines:?}"
         );
     }
+}
+
+/// A package whose files were not kept has them read before the next
+/// change of its repository takes the locks, whichever dist the change
+/// touches: the dists it leaves as they were are not published again,
+/// yet their packages are listed for the next version that publishes
+/// them.
+#[test]
+fn contents_of_packages_kept_before_are_read_before_any_change() {
+    let Some(f) = fx() else { return };
+    for d in ["noble", "jammy"] {
+        f.op("dist-set", json!({"name": d, "architectures": ["amd64"]}))
+            .unwrap();
+    }
+    let hello = build_deb(f.dir.path(), "hello", "1.0.0", "amd64", "xz", "");
+    f.upload(&hello, json!({"dists": ["noble"]})).unwrap();
+    let r = f.e.repo("ppa").unwrap();
+    let sha = r.store().put_file(&hello).unwrap().0;
+    let side = r.store().side_path(&sha, pkgpod_deb::contents::SIDE);
+    std::fs::remove_file(&side).unwrap();
+    let world = build_deb(f.dir.path(), "world", "1.0.0", "amd64", "gzip", "");
+    f.upload(&world, json!({"dists": ["jammy"]})).unwrap();
+    let listed = Some(Ok(vec!["usr/share/hello/marker".to_string()]));
+    assert_eq!(pkgpod_deb::contents::files_of(&r.store(), &sha), listed);
 }

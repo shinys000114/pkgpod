@@ -276,11 +276,15 @@ over it), nor to the registry, which answers a HEAD of it 404 so that
 a push sends it again.
 A blob may have side files beside it, `<sha256>.<ext>`
 (`store::SIDES`): what was read of it once, kept to be read again,
-removed with it and never taken for a blob. A Debian package's is
+removed with it, copied with it to another storage (a promotion, a
+hotfix) and never taken for a blob. A Debian package's is
 `<sha256>.files`, the paths of its data.tar (gzipped, a line each),
-written at its upload or, for one taken in before, at the next publish
-of its dist (`pkgpod_deb::contents`); not in its tree entry, which
-every version and plan carries.
+written at its upload or, for one without it (taken in before, its
+list lost), before the next upload to its repository takes the locks
+(`Format::ready_check`, of every change made at once; a version made
+otherwise, as a plan applied, reads it at the publish of its dist:
+`pkgpod_deb::contents`); not in its tree entry, which every version
+and plan carries.
 
 A hosted repository's content is a **state tree**
 (`pkgpod_engine::tree`): directories stored as content-addressed

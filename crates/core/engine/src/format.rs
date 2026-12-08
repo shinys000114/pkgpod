@@ -507,7 +507,9 @@ pub trait Format: Send + Sync {
     /// repositories' indexes, kept read), before the change takes the
     /// repository's lock and the collection's ([`crate::Engine::change`]):
     /// the check, made under them, then finds it read. What does not
-    /// read is left to the check to tell. Nothing by default.
+    /// read is left to the check to tell. So too what its publish reads
+    /// of the blobs the repository holds (a deb package's files, kept
+    /// beside it in the store once read). Nothing by default.
     fn ready_check(&self, engine: &Engine, repo: &RepoInfo) {
         let _ = (engine, repo);
     }

@@ -1561,9 +1561,11 @@ impl Format for Deb {
         crate::deps::check(cx)
     }
 
-    /// The indexes of the dists `deps_from` names, read before a change
-    /// takes its locks ([`crate::deps::ready`]).
+    /// The indexes of the dists `deps_from` names, and the files of the
+    /// packages that have none kept, read before a change takes its
+    /// locks ([`crate::deps::ready`], [`crate::contents::ready`]).
     fn ready_check(&self, engine: &pkgpod_engine::Engine, repo: &pkgpod_engine::RepoInfo) {
+        crate::contents::ready(engine, repo);
         crate::deps::ready(engine, repo)
     }
 
@@ -2109,10 +2111,12 @@ fn generate_dist(
             );
         }
         // The files of its packages by architecture, as Packages lists
-        // them, for apt-file: those kept at their upload, or read now
-        // (once) of a package taken in before. A Contents file of the
-        // packages, and lists, the previous version's had is that one
-        // again ([`contents_key`]), not built anew.
+        // them, for apt-file: those kept at their upload, or read before
+        // the change took its locks ([`crate::contents::ready`]); a
+        // package still without them (a version published otherwise: a
+        // plan applied, a republish) is read now, once. A Contents file
+        // of the packages, and lists, the previous version's had is that
+        // one again ([`contents_key`]), not built anew.
         let named = |p: &Pkg| crate::contents::qualified(p.ip.control.get("Section"), p.ip.name());
         let key_of = |sel: &[&Pkg]| {
             contents_key(sel.iter().map(|p| {
