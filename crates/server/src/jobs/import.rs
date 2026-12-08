@@ -521,10 +521,11 @@ fn fetch_and_take_in(
                     }
                     // A new dist names itself as the source's did, so
                     // that clients moved over take its Release as they
-                    // took the source's.
+                    // took the source's: with no field where the
+                    // source has none and the repository its own.
                     None => {
-                        params["origin"] = json!(d.origin);
-                        params["label"] = json!(d.label);
+                        params["origin"] = json!(as_source(&d.origin, &own.0));
+                        params["label"] = json!(as_source(&d.label, &own.1));
                     }
                 }
                 if existing.is_none() || comps.len() != existing.as_ref().map_or(0, |x| x.components.len()) {
@@ -538,12 +539,11 @@ fn fetch_and_take_in(
                 f.ingest_batch(cx, ups, &json!({"dists": [d], "component": c, "replace": req.replace}), e)?;
             }
             // Each new dist, with the Origin and Label it publishes: the
-            // source's, else the repository's (where the source has
-            // none, which apt takes as a change).
+            // source's.
             let new: Vec<String> = plan
                 .iter()
                 .filter(|d| !have.contains(&d.name))
-                .map(|d| new_dist_words(&d.name, [&d.origin, &d.label], [&own.0, &own.1]))
+                .map(|d| new_dist_words(&d.name, [&d.origin, &d.label]))
                 .collect();
             Ok(format!(
                 "imported {n} package file(s){} from {source} into {}{}",
@@ -564,33 +564,35 @@ fn fetch_and_take_in(
     ))
 }
 
+/// A new dist's origin or label, as the source's Release has it
+/// (`source`): where that has none and the repository its own (`own`),
+/// [`pkgpod_deb::format::NONE`], which leaves the field out.
+fn as_source(source: &str, own: &str) -> String {
+    match (source, own) {
+        ("", "") => String::new(),
+        ("", _) => pkgpod_deb::format::NONE.to_string(),
+        (source, _) => source.to_string(),
+    }
+}
+
 /// What an import's summary says of dist `name` it made: the Origin
-/// and Label it publishes, those of the source's Release (`source`),
-/// else those of the repository (`own`), which a client of the source
-/// takes as a change.
-fn new_dist_words(name: &str, source: [&str; 2], own: [&str; 2]) -> String {
-    let (mut theirs, mut ours) = (Vec::new(), Vec::new());
-    for ((k, src), own) in ["Origin", "Label"].into_iter().zip(source).zip(own) {
-        if !src.is_empty() {
-            theirs.push(format!("{k} {src:?}"));
-        } else if !own.is_empty() {
-            ours.push(format!("{k} {own:?}"));
+/// and Label it publishes, those of the source's Release (`source`).
+fn new_dist_words(name: &str, source: [&str; 2]) -> String {
+    let (mut named, mut none) = (Vec::new(), Vec::new());
+    for (k, src) in ["Origin", "Label"].into_iter().zip(source) {
+        match src {
+            "" => none.push(k),
+            src => named.push(format!("{k} {src:?}")),
         }
     }
-    let mut said = Vec::new();
-    if !theirs.is_empty() {
-        said.push(format!("the source's {}", theirs.join(" and ")));
-    }
-    if !ours.is_empty() {
-        said.push(format!(
-            "the repository's {}, which the source's Release has not",
-            ours.join(" and ")
-        ));
-    }
-    if said.is_empty() {
-        format!("{name}, whose source names no Origin or Label")
-    } else {
-        format!("{name} with {}", said.join(", and "))
+    match (named.is_empty(), none.is_empty()) {
+        (true, _) => format!("{name}, whose source names no Origin or Label"),
+        (false, true) => format!("{name} with the source's {}", named.join(" and ")),
+        (false, false) => format!(
+            "{name} with the source's {} and no {}, as the source",
+            named.join(" and "),
+            none.join(" or ")
+        ),
     }
 }
 
@@ -1024,24 +1026,27 @@ mod tests {
 
     use super::*;
 
-    /// The summary names the Origin and Label a new dist publishes: the
-    /// source's, and the repository's where the source has none (which
-    /// its clients take as a change).
+    /// A new dist publishes the Origin and Label of the source, and no
+    /// field the source has none of (the repository's notwithstanding),
+    /// as the summary says.
     #[test]
     fn import_summary_names_a_new_dist_s_origin_and_label() {
         let w = new_dist_words;
         assert_eq!(
-            w("focal", ["Acme", "Acme tools"], ["ppa", ""]),
+            w("focal", ["Acme", "Acme tools"]),
             "focal with the source's Origin \"Acme\" and Label \"Acme tools\""
         );
         assert_eq!(
-            w("focal", ["", "Acme"], ["ppa", "x"]),
-            "focal with the source's Label \"Acme\", and the repository's Origin \"ppa\", which the source's Release has not"
+            w("focal", ["", "Acme"]),
+            "focal with the source's Label \"Acme\" and no Origin, as the source"
         );
         assert_eq!(
-            w("focal", ["", ""], ["", ""]),
+            w("focal", ["", ""]),
             "focal, whose source names no Origin or Label"
         );
+        assert_eq!(as_source("Acme", "ppa"), "Acme");
+        assert_eq!(as_source("", "ppa"), pkgpod_deb::format::NONE);
+        assert_eq!(as_source("", ""), "");
     }
 
     /// An import stages by its repository's id: one made again under the

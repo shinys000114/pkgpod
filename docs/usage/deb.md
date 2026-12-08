@@ -191,7 +191,7 @@ its value.
 | `architectures` | those of the packages | Architectures to publish (not `all`: arch-all packages go into every one). An upload of another architecture is refused, and so is a list that leaves out an architecture the dist has packages of (it names the first five), unless the same change drops their component. |
 | `suite` | the name | `Suite:` field. |
 | `codename` | the name | `Codename:` field. |
-| `origin`, `label` | the repository's | `Origin:`, `Label:` for this dist. |
+| `origin`, `label` | the repository's | `Origin:`, `Label:` for this dist; `none`: no such field, whatever the repository's. |
 | `description` | empty | `Description:` field. |
 | `not_automatic` | false | `NotAutomatic: yes`. |
 | `but_automatic_upgrades` | false | `ButAutomaticUpgrades: yes`. |
@@ -932,7 +932,11 @@ then apply the plan.
 An import takes an existing apt repository (aptly, reprepro, another
 server) into a hosted repository as one version: each dist as upstream
 defines it (suite, components), its packages, and its source packages
-unless `--no-sources`.
+unless `--no-sources`. A dist it makes publishes the source's Origin
+and Label, and neither where the source has none (`origin=none`,
+`label=none` on the dist), as apt refuses a Release whose Origin or
+Label changed until told to take it; a dist the repository has keeps
+its own.
 
 ```sh
 pkgpod import ppa https://apt.example.org/ppa/ --dists focal,jammy --keyring upstream.asc --wait

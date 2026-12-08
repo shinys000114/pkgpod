@@ -75,7 +75,9 @@ Formats:
   the archive (a README, a keyring), imports of existing apt
   repositories (binaries and sources, from a URL or a directory on the
   server; a dist made takes the source's Suite, Codename, Origin and
-  Label, so that apt takes its Release as it took the source's);
+  Label, and has no Origin or Label the source has not, so that apt
+  takes its Release as it took the source's; a dist's `origin` or
+  `label` `none` leaves the field out);
   mirrors over HTTP (the dists named, signature checked) or
   rsync, optionally re-signed with your key, packages promoted from
   them. Uploads are held to dpkg's rules for `Package`, `Version` and

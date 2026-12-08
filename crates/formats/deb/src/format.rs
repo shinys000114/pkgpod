@@ -203,6 +203,10 @@ pub fn mirror_settings() -> Vec<Field> {
     v
 }
 
+/// A dist's origin or label that leaves the field out of its Release,
+/// the repository's notwithstanding.
+pub const NONE: &str = "none";
+
 /// Settings of one dist (`dists/<dist>/_dist`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DistDef {
@@ -216,7 +220,8 @@ pub struct DistDef {
     /// Architectures published; empty: those of its packages.
     #[serde(default)]
     pub architectures: Vec<String>,
-    /// Override the repository's Origin / Label for this dist.
+    /// This dist's `Origin:` / `Label:`; empty: the repository's;
+    /// [`NONE`]: no such field (as a source an import took has none).
     #[serde(default)]
     pub origin: String,
     #[serde(default)]
@@ -1166,12 +1171,12 @@ impl Format for Deb {
                     Field::text(
                         "origin",
                         "",
-                        "Origin: for this dist; empty: the repository's.",
+                        "Origin: for this dist; empty: the repository's; none: no Origin field.",
                     ),
                     Field::text(
                         "label",
                         "",
-                        "Label: for this dist; empty: the repository's.",
+                        "Label: for this dist; empty: the repository's; none: no Label field.",
                     ),
                     Field::text("description", "", "Description: field."),
                     Field::bool("not_automatic", false, "NotAutomatic: yes."),
@@ -1914,12 +1919,10 @@ fn generate_dist(
     signed_by: &[String],
 ) -> Result<(DistFiles, Value)> {
     let settings = &cx.repo.settings;
-    let pick = |own: &str, repo: &str| {
-        if own.is_empty() {
-            str_of(settings, repo).to_string()
-        } else {
-            own.to_string()
-        }
+    let pick = |own: &str, repo: &str| match own {
+        "" => str_of(settings, repo).to_string(),
+        NONE => String::new(),
+        own => own.to_string(),
     };
     let date =
         OffsetDateTime::from_unix_timestamp(cx.created).unwrap_or(OffsetDateTime::UNIX_EPOCH);

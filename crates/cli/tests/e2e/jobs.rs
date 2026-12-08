@@ -1563,8 +1563,10 @@ fn import_an_apt_repository_as_one_version() {
 /// A dist an import makes names itself as the source's did: its
 /// Origin and Label, which apt (2.8) refuses to see change, '' to a
 /// value too, until told to take it, so every client moved over would
-/// fail apt-get update. The summary says what it took; a dist the
-/// repository has keeps its own.
+/// fail apt-get update; where the source has none, no field, the
+/// repository's own notwithstanding (a dist's origin and label `none`).
+/// The summary says what it took; a dist the repository has keeps its
+/// own.
 #[test]
 fn import_a_new_dist_takes_the_source_s_origin_and_label() {
     if !have("dpkg-deb") || !have("gpg") {
@@ -1575,19 +1577,21 @@ fn import_a_new_dist_takes_the_source_s_origin_and_label() {
     s.add_repo("old deb visibility=public origin=Acme label=AcmeArchive");
     s.pkgpod("op old dist-set name=focal suite=stable -y");
     s.pkgpod("op old dist-set name=jammy -y");
+    s.pkgpod("op old dist-set name=noble origin=none label=none -y");
     upload_deb(&s, "old", "hello", "1.0.0", "amd64", "-s dists=focal");
     upload_deb(&s, "old", "acme", "1.0.0", "amd64", "-s dists=jammy");
+    upload_deb(&s, "old", "acme-tools", "1.0.0", "amd64", "-s dists=noble");
     let (_, key) = get(&s.url("/old/key.asc"), None);
     let kf = s.dir.path().join("old.asc");
     std::fs::write(&kf, &key).unwrap();
     let old = s.url("/old/");
-    s.add_repo("new deb");
+    s.add_repo("new deb origin=Ours");
     s.pkgpod("op new dist-set name=jammy origin=Own -y");
     let out = s.pkgpod(&format!(
-        "import new {old} --dists focal,jammy --keyring {} --wait",
+        "import new {old} --dists focal,jammy,noble --keyring {} --wait",
         kf.display()
     ));
-    let said = "into focal, jammy (new: focal with the source's Origin \"Acme\" and Label \"AcmeArchive\")";
+    let said = "into focal, jammy, noble (new: focal with the source's Origin \"Acme\" and Label \"AcmeArchive\"; noble, whose source names no Origin or Label)";
     assert!(out.contains(said), "{out}");
     let pw = admin_password(&s);
     let auth = Some(("admin", pw.as_str()));
@@ -1598,6 +1602,11 @@ fn import_a_new_dist_takes_the_source_s_origin_and_label() {
     assert!(rel.starts_with(head), "{rel}");
     let (_, rel) = get(&s.url("/new/dists/jammy/Release"), auth);
     assert!(rel.starts_with("Origin: Own\nSuite: jammy\n"), "{rel}");
+    let (_, up) = get(&s.url("/old/dists/noble/Release"), None);
+    let (_, rel) = get(&s.url("/new/dists/noble/Release"), auth);
+    let head = "Suite: noble\nCodename: noble\n";
+    assert!(up.starts_with(head), "{up}");
+    assert!(rel.starts_with(head), "{rel}");
 }
 
 #[test]
