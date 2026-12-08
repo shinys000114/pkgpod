@@ -1206,6 +1206,9 @@ fn http_mirror_trace_and_inrelease_read_again() {
         host: "mirror.example".into(),
         upstream: "up.example".into(),
     });
+    // The states' Dates are a second apart when their publishing spans
+    // one: going back to the older is a change here, not a refusal.
+    m.allow_older = true;
     // The upstream moves on once, as the first run switches.
     let moved = AtomicBool::new(false);
     let (root, next) = (e.up.root.clone(), states.join("0"));
