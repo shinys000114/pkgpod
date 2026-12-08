@@ -314,6 +314,11 @@ fn fetch_and_take_in(
         name: String,
         suite: String,
         codename: String,
+        /// Its Origin and Label, which a dist made here takes: apt
+        /// refuses a Release whose Origin or Label changed ('' to a
+        /// value too) until told to take it.
+        origin: String,
+        label: String,
         description: String,
         components: Vec<String>,
         files: Vec<(String, String)>, // (component, path in staging)
@@ -391,6 +396,8 @@ fn fetch_and_take_in(
             name: d.clone(),
             suite: field("Suite"),
             codename: field("Codename"),
+            origin: field("Origin"),
+            label: field("Label"),
             // A dist's description is one line here; an upstream one
             // that goes on is cut at its first line.
             description: field("Description")
@@ -478,6 +485,10 @@ fn fetch_and_take_in(
         .map_err(|e| e.to_string())?
         .clone();
     let source = src.to_string();
+    let own = (
+        r.setting_str("origin").trim().to_string(),
+        r.setting_str("label").trim().to_string(),
+    );
     let n = uploads.len();
     let out = app
         .engine
@@ -501,11 +512,20 @@ fn fetch_and_take_in(
                     "codename": existing.as_ref().map(|x| x.codename.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| if d.codename == d.name { String::new() } else { d.codename.clone() }),
                     "description": existing.as_ref().map(|x| x.description.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| d.description.clone()),
                 });
-                if let Some(x) = &existing {
-                    params["origin"] = json!(x.origin);
-                    params["label"] = json!(x.label);
-                    params["not_automatic"] = json!(x.not_automatic);
-                    params["but_automatic_upgrades"] = json!(x.but_automatic_upgrades);
+                match &existing {
+                    Some(x) => {
+                        params["origin"] = json!(x.origin);
+                        params["label"] = json!(x.label);
+                        params["not_automatic"] = json!(x.not_automatic);
+                        params["but_automatic_upgrades"] = json!(x.but_automatic_upgrades);
+                    }
+                    // A new dist names itself as the source's did, so
+                    // that clients moved over take its Release as they
+                    // took the source's.
+                    None => {
+                        params["origin"] = json!(d.origin);
+                        params["label"] = json!(d.label);
+                    }
                 }
                 if existing.is_none() || comps.len() != existing.as_ref().map_or(0, |x| x.components.len()) {
                     f.op(cx, "dist-set", &params, e)?;
@@ -517,12 +537,19 @@ fn fetch_and_take_in(
             for (d, c, ups) in &src_uploads {
                 f.ingest_batch(cx, ups, &json!({"dists": [d], "component": c, "replace": req.replace}), e)?;
             }
-            let new: Vec<&str> = plan.iter().map(|d| d.name.as_str()).filter(|d| !have.contains(*d)).collect();
+            // Each new dist, with the Origin and Label it publishes: the
+            // source's, else the repository's (where the source has
+            // none, which apt takes as a change).
+            let new: Vec<String> = plan
+                .iter()
+                .filter(|d| !have.contains(&d.name))
+                .map(|d| new_dist_words(&d.name, [&d.origin, &d.label], [&own.0, &own.1]))
+                .collect();
             Ok(format!(
                 "imported {n} package file(s){} from {source} into {}{}",
                 if n_src > 0 { format!(" and {n_src} source package(s)") } else { String::new() },
                 plan.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "),
-                if new.is_empty() { String::new() } else { format!(" (new: {})", new.join(", ")) }
+                if new.is_empty() { String::new() } else { format!(" (new: {})", new.join("; ")) }
             ))
         })
         .map_err(|e| e.to_string())?;
@@ -535,6 +562,36 @@ fn fetch_and_take_in(
         summary,
         json!({"files": n, "sources": n_src, "changes": out.changes.len()}),
     ))
+}
+
+/// What an import's summary says of dist `name` it made: the Origin
+/// and Label it publishes, those of the source's Release (`source`),
+/// else those of the repository (`own`), which a client of the source
+/// takes as a change.
+fn new_dist_words(name: &str, source: [&str; 2], own: [&str; 2]) -> String {
+    let (mut theirs, mut ours) = (Vec::new(), Vec::new());
+    for ((k, src), own) in ["Origin", "Label"].into_iter().zip(source).zip(own) {
+        if !src.is_empty() {
+            theirs.push(format!("{k} {src:?}"));
+        } else if !own.is_empty() {
+            ours.push(format!("{k} {own:?}"));
+        }
+    }
+    let mut said = Vec::new();
+    if !theirs.is_empty() {
+        said.push(format!("the source's {}", theirs.join(" and ")));
+    }
+    if !ours.is_empty() {
+        said.push(format!(
+            "the repository's {}, which the source's Release has not",
+            ours.join(" and ")
+        ));
+    }
+    if said.is_empty() {
+        format!("{name}, whose source names no Origin or Label")
+    } else {
+        format!("{name} with {}", said.join(", and "))
+    }
 }
 
 /// Imports a plain tree into a hosted files repository: fetched into a
@@ -966,6 +1023,26 @@ mod tests {
     use pkgpod_engine::{Kind, NewRepo};
 
     use super::*;
+
+    /// The summary names the Origin and Label a new dist publishes: the
+    /// source's, and the repository's where the source has none (which
+    /// its clients take as a change).
+    #[test]
+    fn import_summary_names_a_new_dist_s_origin_and_label() {
+        let w = new_dist_words;
+        assert_eq!(
+            w("focal", ["Acme", "Acme tools"], ["ppa", ""]),
+            "focal with the source's Origin \"Acme\" and Label \"Acme tools\""
+        );
+        assert_eq!(
+            w("focal", ["", "Acme"], ["ppa", "x"]),
+            "focal with the source's Label \"Acme\", and the repository's Origin \"ppa\", which the source's Release has not"
+        );
+        assert_eq!(
+            w("focal", ["", ""], ["", ""]),
+            "focal, whose source names no Origin or Label"
+        );
+    }
 
     /// An import stages by its repository's id: one made again under the
     /// name never finds what another left, and removing an import's

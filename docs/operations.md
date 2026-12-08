@@ -2197,6 +2197,14 @@ pkgpod import ppa https://old.example.org/debian/ --dists bookworm,trixie \
 - OCI: a registry and `--image name[:tag]` or `name@sha256:...`;
   `--platform`; `--username` (the password on standard input).
 
+A Debian dist the repository does not have yet is made as the
+source's Release has it: its Suite, Codename, Description, Origin and
+Label (the job's summary names the Origin and Label it took); a dist
+it has keeps its own. On a cutover keep the Origin, Label, Suite and
+Codename the clients saw: apt refuses a Release whose Origin or Label
+changed, from none to one too, so every client set up before would
+need `apt-get update --allow-releaseinfo-change` once.
+
 An http(s) source, or an OCI import's registry, takes no user or
 password in its address: the source is shown in the job's log and
 summary and in the version's, which every reader of the repository

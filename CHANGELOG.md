@@ -72,7 +72,9 @@ Formats:
   `by-hash` by SHA256 and SHA512), source packages, other files beside
   the archive (a README, a keyring), imports of existing apt
   repositories (binaries and sources, from a URL or a directory on the
-  server); mirrors over HTTP (the dists named, signature checked) or
+  server; a dist made takes the source's Suite, Codename, Origin and
+  Label, so that apt takes its Release as it took the source's);
+  mirrors over HTTP (the dists named, signature checked) or
   rsync, optionally re-signed with your key, packages promoted from
   them. Uploads are held to dpkg's rules for `Package`, `Version` and
   `Architecture` (a refusal names the field and the rule); copy, move

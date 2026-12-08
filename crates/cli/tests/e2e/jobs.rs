@@ -1483,6 +1483,46 @@ fn import_an_apt_repository_as_one_version() {
     assert_eq!(get(&s.url("/new/README.md"), auth).0, 200);
 }
 
+/// A dist an import makes names itself as the source's did: its
+/// Origin and Label, which apt (2.8) refuses to see change, '' to a
+/// value too, until told to take it, so every client moved over would
+/// fail apt-get update. The summary says what it took; a dist the
+/// repository has keeps its own.
+#[test]
+fn import_a_new_dist_takes_the_source_s_origin_and_label() {
+    if !have("dpkg-deb") || !have("gpg") {
+        return;
+    }
+    let s = Server::start();
+    key(&s, "main");
+    s.add_repo("old deb visibility=public origin=Acme label=AcmeArchive");
+    s.pkgpod("op old dist-set name=focal suite=stable -y");
+    s.pkgpod("op old dist-set name=jammy -y");
+    upload_deb(&s, "old", "hello", "1.0.0", "amd64", "-s dists=focal");
+    upload_deb(&s, "old", "acme", "1.0.0", "amd64", "-s dists=jammy");
+    let (_, key) = get(&s.url("/old/key.asc"), None);
+    let kf = s.dir.path().join("old.asc");
+    std::fs::write(&kf, &key).unwrap();
+    let old = s.url("/old/");
+    s.add_repo("new deb");
+    s.pkgpod("op new dist-set name=jammy origin=Own -y");
+    let out = s.pkgpod(&format!(
+        "import new {old} --dists focal,jammy --keyring {} --wait",
+        kf.display()
+    ));
+    let said = "into focal, jammy (new: focal with the source's Origin \"Acme\" and Label \"AcmeArchive\")";
+    assert!(out.contains(said), "{out}");
+    let pw = admin_password(&s);
+    let auth = Some(("admin", pw.as_str()));
+    let (_, up) = get(&s.url("/old/dists/focal/Release"), None);
+    let (_, rel) = get(&s.url("/new/dists/focal/Release"), auth);
+    let head = "Origin: Acme\nLabel: AcmeArchive\nSuite: stable\nCodename: focal\n";
+    assert!(up.starts_with(head), "{up}");
+    assert!(rel.starts_with(head), "{rel}");
+    let (_, rel) = get(&s.url("/new/dists/jammy/Release"), auth);
+    assert!(rel.starts_with("Origin: Own\nSuite: jammy\n"), "{rel}");
+}
+
 #[test]
 fn resigned_deb_mirror_with_apt() {
     if !have("dpkg-deb") || !have("gpg") || !have("apt-get") {
